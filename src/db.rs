@@ -3756,8 +3756,8 @@ mod tests {
         .unwrap();
         let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
         let ny = crate::tz::DisplayTz::parse("America/New_York").unwrap();
-        let utc_days = db.usage_by_day_tz(30, &utc).unwrap();
-        let ny_days = db.usage_by_day_tz(30, &ny).unwrap();
+        let utc_days = db.usage_by_day_tz(36500, &utc).unwrap();
+        let ny_days = db.usage_by_day_tz(36500, &ny).unwrap();
         assert!(
             utc_days
                 .iter()
