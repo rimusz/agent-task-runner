@@ -680,6 +680,7 @@ enabled = true
 max_load = 0.85          # 1-minute load / cores; 0 ignores CPU
 min_memory_mb = 512      # available RAM; 0 ignores memory
 settle = "30s"           # gap between starts while gating is on
+# runner_lock_path = "~/.local/state/runner.lock"   # optional, see below
 ```
 
 Before starting a new task, atr samples host load and free memory (macOS and
@@ -692,6 +693,73 @@ the dashboard show why. While the gate is on, queued work starts one at a
 time with `settle` between starts so a burst does not pile on. A sample
 failure fails open (does not stall the scheduler). `enabled = false` turns
 the gate off. Separate from per-provider `max_parallel`.
+
+`runner_lock_path` (optional, default empty): a mkdir-style lock directory some
+host tooling uses to keep heavy jobs (emulators, gradle) exclusive. atr never
+creates or removes it. It only reports it in `/status` as `runner_lock`
+(`{configured, held, stale, since, owner}`): `held` is true when the directory
+exists and the pid in its `pid` file is alive; a dead pid is `stale` and counts
+as free; a directory with no readable pid counts as held. `owner` and `started`
+files, when present, fill `owner` and `since`. `/status` also reports
+`capabilities` (`ios`: `xcrun simctl help` works on macOS; `android`: `adb` on
+`PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`; cached for
+ten minutes). Both are read-only and hold no secrets; [hub mode](HUB.md) reads
+them.
+
+### Hub mode (`[hub]` and `[[worker]]`)
+
+Opt-in. With `[hub]` absent or `enabled = false` nothing changes. Design,
+labels, fail path and follow-ups: [HUB.md](HUB.md).
+
+```toml
+[hub]
+enabled = false
+intake_labels = ["atr:go"]    # Nixer labels an issue with one of these
+coding_labels = []            # intake labels that go whole to one worker; the rest are proof labels
+proof_labels = []             # optional, same as the default for intake labels not in coding_labels
+repos = []                    # [[repo]] names the hub watches; empty = all enabled [[repo]] with a GitHub slug
+poll_interval = "60s"         # GitHub intake (>= 5s)
+status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
+retry_once = true             # retry a local lane / move a remote lane once
+notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
+listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
+audit_comment = false         # post "atr-hub: assigned ..." on the issue
+
+[[worker]]
+name = "mini"                 # letters, digits, - or _; unique
+label = "atr:mini"            # default atr:<name>; starts with atr:, no lane suffix; unique
+local = true                  # this process; exactly one enabled local worker when the hub is on
+capabilities = ["ios", "android"]   # default both
+daytime_only = false
+window = ""                   # HH:MM-HH:MM in the display timezone; default 08:00-20:00 when daytime_only
+runner_lock = false           # treat the worker's /status runner_lock.held as busy
+enabled = true
+
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
+```
+
+Validation (a bad value is a config error): worker names and labels are unique;
+labels start with `atr:` and do not already carry `:ios`/`:android`; a worker
+label is never an intake label; `coding_labels`/`proof_labels` are a subset of
+`intake_labels` and disjoint; capabilities are `ios`/`android`; with the hub
+enabled there is exactly one enabled `local = true` worker and every remote
+worker has a `status_url`. An intake label in neither list is a proof label, so
+with only `atr:go` the kind is proof (iOS and Android lanes). Unknown keys are
+ignored as everywhere else.
+
+`atr config get|set` reaches `hub.<key>` and `worker.<name>.<key>`. Edit the
+worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)).
+`atr doctor` adds a `hub` line, an end-wake check (`[notify.tincan]` must be
+on), a warning when a hub repo's `[[repo]] label` holds an intake label, and one
+line per remote worker (`/status` reachable, GitHub auth, live capabilities); a
+`daytime_only` worker that is off outside its window is a warning, not a
+failure.
+
+On every atr (hub or not), a `[[repo]] label` like `atr:m1:ios` makes a
+lane-scoped task: key `<repo>-<issue>-ios`, plus one prompt line telling the
+agent to run only that lane. See [GITHUB.md](GITHUB.md).
 
 ### Task `after` (dependencies)
 

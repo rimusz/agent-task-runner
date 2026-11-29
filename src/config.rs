@@ -113,6 +113,12 @@ pub struct RawConfig {
     /// Automatic reaper, sealed-summary settle, cleanup, and health file.
     #[serde(default)]
     pub selfheal: RawSelfheal,
+    /// Opt-in hub mode (`docs/HUB.md`). Off unless `enabled = true`.
+    #[serde(default)]
+    pub hub: crate::hub_config::RawHub,
+    /// Hub worker list (`[[worker]]`).
+    #[serde(rename = "worker", default)]
+    pub workers: Vec<crate::hub_config::RawWorker>,
     /// When a run hits the wall-clock cap and same-session resumes are
     /// exhausted: `true` always overflow, `false` never overflow. Omit =
     /// overflow only if the task did not pin a provider.
@@ -806,6 +812,10 @@ pub struct Config {
     /// Re-queue in-flight turns cut off only because `atr serve` restarted.
     pub restart: RestartConfig,
     pub host: HostConfig,
+    /// `[hub]`: off by default.
+    pub hub: crate::hub_config::HubConfig,
+    /// `[[worker]]` entries (used only when the hub is enabled).
+    pub workers: Vec<crate::hub_config::WorkerEntry>,
     /// Automatic reaper, sealed-summary settle, cleanup, and health file.
     pub selfheal: SelfhealConfig,
     /// Omit = overflow on cap only when the task did not pin a provider.
@@ -1149,6 +1159,10 @@ pub struct RawHost {
     pub min_memory_mb: u64,
     #[serde(default = "default_host_settle")]
     pub settle: String,
+    /// mkdir-style runner lock dir (`owner`/`pid`/`started` inside). Shown in
+    /// `/status` as `runner_lock`; empty = not reported.
+    #[serde(default)]
+    pub runner_lock_path: String,
 }
 
 impl Default for RawHost {
@@ -1158,6 +1172,7 @@ impl Default for RawHost {
             max_load: default_host_load(),
             min_memory_mb: default_host_mem(),
             settle: default_host_settle(),
+            runner_lock_path: String::new(),
         }
     }
 }
@@ -1168,6 +1183,7 @@ pub struct HostConfig {
     pub max_load: f64,
     pub min_memory_mb: u64,
     pub settle: Duration,
+    pub runner_lock_path: PathBuf,
 }
 
 impl Default for HostConfig {
@@ -1177,6 +1193,7 @@ impl Default for HostConfig {
             max_load: default_host_load(),
             min_memory_mb: default_host_mem(),
             settle: Duration::from_secs(30),
+            runner_lock_path: PathBuf::new(),
         }
     }
 }
@@ -1636,6 +1653,11 @@ fn parse_host(raw: RawHost) -> Result<HostConfig> {
         max_load: raw.max_load,
         min_memory_mb: raw.min_memory_mb,
         settle: parse_duration(&settle).context("[host] settle")?,
+        runner_lock_path: if raw.runner_lock_path.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_path(raw.runner_lock_path.trim())
+        },
     })
 }
 
@@ -2635,6 +2657,8 @@ fn known_field_names() -> Vec<String> {
         introspect::fields::<RawRestart>(),
         introspect::fields::<RawSelfheal>(),
         introspect::fields::<RawHost>(),
+        introspect::fields::<crate::hub_config::RawHub>(),
+        introspect::fields::<crate::hub_config::RawWorker>(),
         introspect::fields::<RawLabelPolicy>(),
         introspect::fields::<RawHandoff>(),
         introspect::fields::<RawShadow>(),
@@ -3067,6 +3091,7 @@ impl Config {
             Ok(tz) => (tz, None),
             Err(e) => (crate::tz::DisplayTz::system(), Some(e.to_string())),
         };
+        let hub = crate::hub_config::parse_hub(raw.hub)?;
         Ok(Config {
             unknown_keys: Vec::new(),
             listen: raw.listen,
@@ -3295,6 +3320,8 @@ impl Config {
                 resume: raw.restart.resume,
             },
             host: parse_host(raw.host)?,
+            workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
+            hub,
             selfheal: parse_selfheal(raw.selfheal)?,
             repos: {
                 let mut seen = std::collections::BTreeSet::new();

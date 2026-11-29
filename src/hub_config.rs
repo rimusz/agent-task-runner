@@ -1,0 +1,643 @@
+//! `[hub]` and `[[worker]]` config: opt-in hub mode (see `docs/HUB.md`).
+//!
+//! With `[hub]` absent or `enabled = false` nothing here is read at runtime.
+
+use crate::duration::parse_duration;
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::time::Duration;
+
+pub const LANES: [&str; 2] = ["ios", "android"];
+pub const DEFAULT_INTAKE_LABEL: &str = "atr:go";
+const DEFAULT_WINDOW: &str = "08:00-20:00";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_intake_labels() -> Vec<String> {
+    vec![DEFAULT_INTAKE_LABEL.to_string()]
+}
+
+fn default_poll() -> String {
+    "60s".into()
+}
+
+fn default_status_poll() -> String {
+    "2m".into()
+}
+
+fn default_notify_agent() -> String {
+    "nixer".into()
+}
+
+/// `[hub]`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawHub {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Labels Nixer sets to ask for work. Default `["atr:go"]`.
+    #[serde(default = "default_intake_labels")]
+    pub intake_labels: Vec<String>,
+    /// Intake labels whose issues are split into iOS/Android lanes.
+    /// An intake label in neither list is a proof label.
+    #[serde(default)]
+    pub proof_labels: Vec<String>,
+    /// Intake labels whose issues go whole to exactly one worker.
+    #[serde(default)]
+    pub coding_labels: Vec<String>,
+    /// `[[repo]]` names the hub watches for intake. Empty = every enabled
+    /// `[[repo]]` that has a GitHub slug.
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default = "default_poll")]
+    pub poll_interval: String,
+    #[serde(default = "default_status_poll")]
+    pub status_poll_interval: String,
+    /// Retry (local worker) or move (remote worker) a failed lane once.
+    #[serde(default = "default_true")]
+    pub retry_once: bool,
+    /// The Tincan agent that gets the one end-wake per issue.
+    #[serde(default = "default_notify_agent")]
+    pub notify_agent: String,
+    /// Reserved for pushed worker events (not built yet; see docs/HUB.md).
+    #[serde(default)]
+    pub listen_agent: String,
+    /// Post a one-line `atr-hub: assigned ...` comment on the issue.
+    #[serde(default)]
+    pub audit_comment: bool,
+}
+
+impl Default for RawHub {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intake_labels: default_intake_labels(),
+            proof_labels: Vec::new(),
+            coding_labels: Vec::new(),
+            repos: Vec::new(),
+            poll_interval: default_poll(),
+            status_poll_interval: default_status_poll(),
+            retry_once: true,
+            notify_agent: default_notify_agent(),
+            listen_agent: String::new(),
+            audit_comment: false,
+        }
+    }
+}
+
+/// `[[worker]]`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawWorker {
+    pub name: String,
+    /// `atr:<name>`; lane labels are `<label>:ios` and `<label>:android`.
+    #[serde(default)]
+    pub label: String,
+    /// Tailnet `/status` URL (no token). Ignored for the local worker.
+    #[serde(default)]
+    pub status_url: String,
+    /// This worker runs in the hub's own process (exactly one when the hub is on).
+    #[serde(default)]
+    pub local: bool,
+    /// Subset of `["ios", "android"]`. Empty = both.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub daytime_only: bool,
+    /// `HH:MM-HH:MM` in the display timezone. Empty = 08:00-20:00.
+    #[serde(default)]
+    pub window: String,
+    /// Honour this worker's `runner_lock` from its `/status` (busy while held).
+    #[serde(default)]
+    pub runner_lock: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntakeKind {
+    Proof,
+    Coding,
+}
+
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    pub enabled: bool,
+    pub intake_labels: Vec<String>,
+    pub proof_labels: Vec<String>,
+    pub coding_labels: Vec<String>,
+    pub repos: Vec<String>,
+    pub poll_interval: Duration,
+    pub status_poll_interval: Duration,
+    pub retry_once: bool,
+    pub notify_agent: String,
+    pub listen_agent: String,
+    pub audit_comment: bool,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intake_labels: default_intake_labels(),
+            proof_labels: Vec::new(),
+            coding_labels: Vec::new(),
+            repos: Vec::new(),
+            poll_interval: Duration::from_secs(60),
+            status_poll_interval: Duration::from_secs(120),
+            retry_once: true,
+            notify_agent: default_notify_agent(),
+            listen_agent: String::new(),
+            audit_comment: false,
+        }
+    }
+}
+
+impl HubConfig {
+    /// Coding when listed in `coding_labels`; every other intake label is proof.
+    pub fn kind_of(&self, label: &str) -> IntakeKind {
+        if self.coding_labels.iter().any(|l| l == label) {
+            IntakeKind::Coding
+        } else {
+            IntakeKind::Proof
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerEntry {
+    pub name: String,
+    pub label: String,
+    pub status_url: String,
+    pub local: bool,
+    /// Normalised, never empty (`ios`, `android`).
+    pub capabilities: Vec<String>,
+    pub daytime_only: bool,
+    /// Minutes since local midnight, `[start, end)`. Wraps past midnight when start > end.
+    pub window: Option<(u32, u32)>,
+    pub window_raw: String,
+    pub runner_lock: bool,
+    pub enabled: bool,
+}
+
+impl WorkerEntry {
+    pub fn lane_label(&self, lane: &str) -> String {
+        format!("{}:{lane}", self.label)
+    }
+
+    /// Every label this worker's poller watches.
+    pub fn all_labels(&self) -> Vec<String> {
+        let mut v = vec![self.label.clone()];
+        v.extend(LANES.iter().map(|l| self.lane_label(l)));
+        v
+    }
+
+    pub fn can(&self, lane: &str) -> bool {
+        self.capabilities.iter().any(|c| c == lane)
+    }
+
+    /// False outside the window of a `daytime_only` worker. `hm` is the
+    /// current (hour, minute) in the display timezone.
+    pub fn in_window(&self, hm: (u32, u32)) -> bool {
+        if !self.daytime_only {
+            return true;
+        }
+        let Some((start, end)) = self.window else {
+            return true;
+        };
+        let now = hm.0 * 60 + hm.1;
+        if start <= end {
+            now >= start && now < end
+        } else {
+            now >= start || now < end
+        }
+    }
+}
+
+/// `HH:MM-HH:MM` to minutes since midnight.
+pub fn parse_window(raw: &str) -> Result<(u32, u32)> {
+    let (a, b) = raw
+        .trim()
+        .split_once('-')
+        .with_context(|| format!("window {raw:?} must look like 08:00-20:00"))?;
+    let one = |s: &str| -> Result<u32> {
+        let (h, m) = s
+            .trim()
+            .split_once(':')
+            .with_context(|| format!("window time {s:?} must be HH:MM"))?;
+        let h: u32 = h.parse().with_context(|| format!("window hour {h:?}"))?;
+        let m: u32 = m.parse().with_context(|| format!("window minute {m:?}"))?;
+        if h > 23 || m > 59 {
+            bail!("window time {s:?} is out of range");
+        }
+        Ok(h * 60 + m)
+    };
+    let (s, e) = (one(a)?, one(b)?);
+    if s == e {
+        bail!("window {raw:?} is empty");
+    }
+    Ok((s, e))
+}
+
+/// `atr:<name>:ios` / `atr:<name>:android` -> the lane. Anything else (a plain
+/// `atr:<name>`, or a label outside the `atr:` scheme) is not a lane label.
+pub fn lane_of_label(label: &str) -> Option<&'static str> {
+    let l = label.trim().to_ascii_lowercase();
+    let rest = l.strip_prefix("atr:")?;
+    let (name, lane) = rest.split_once(':')?;
+    if name.is_empty() {
+        return None;
+    }
+    LANES.iter().copied().find(|x| *x == lane)
+}
+
+/// Task key for one lane of an issue: `<base>-ios` / `<base>-android`.
+pub fn lane_task_key(base: &str, lane: Option<&str>) -> String {
+    match lane {
+        Some(l) => format!("{base}-{l}"),
+        None => base.to_string(),
+    }
+}
+
+/// The lanes an issue asks of this worker. `watched` is the repo's label list,
+/// `issue_labels` what the issue carries. Plain `atr:<worker>` (or any non-lane
+/// label) gives `[None]`, exactly today's single task; lane labels give one
+/// entry per lane (plus `None` when a plain label is there too).
+pub fn lanes_for_issue(watched: &[String], issue_labels: &[&str]) -> Vec<Option<&'static str>> {
+    let hit = |w: &String| issue_labels.iter().any(|l| l.eq_ignore_ascii_case(w));
+    let mut plain = false;
+    let mut lanes: Vec<&'static str> = Vec::new();
+    for w in watched.iter().filter(|w| hit(w)) {
+        match lane_of_label(w) {
+            Some(l) => {
+                if !lanes.contains(&l) {
+                    lanes.push(l);
+                }
+            }
+            None => plain = true,
+        }
+    }
+    let mut out: Vec<Option<&'static str>> = Vec::new();
+    if plain || lanes.is_empty() {
+        out.push(None);
+    }
+    out.extend(lanes.into_iter().map(Some));
+    out
+}
+
+/// The one prompt line a lane task gets.
+pub fn lane_prompt(lane: &str) -> String {
+    format!(
+        "Lane: run only the {lane} proof lane for this issue. Another worker may be running the other lane; do not run it."
+    )
+}
+
+/// A label worth putting on a GitHub issue: `atr:` prefix, no spaces or commas.
+fn valid_label(l: &str) -> bool {
+    l.len() > "atr:".len()
+        && l.starts_with("atr:")
+        && !l.contains(char::is_whitespace)
+        && !l.contains(',')
+}
+
+fn norm_labels(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in raw {
+        let l = l.trim().to_string();
+        if !l.is_empty() && !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
+    let intake = norm_labels(&raw.intake_labels);
+    if intake.is_empty() {
+        bail!("[hub] intake_labels must not be empty");
+    }
+    for l in &intake {
+        if !valid_label(l) {
+            bail!("[hub] intake label {l:?} must start with `atr:` and have no spaces or commas");
+        }
+    }
+    let proof = norm_labels(&raw.proof_labels);
+    let coding = norm_labels(&raw.coding_labels);
+    for l in proof.iter().chain(&coding) {
+        if !intake.contains(l) {
+            bail!("[hub] {l:?} is in proof_labels/coding_labels but not in intake_labels");
+        }
+    }
+    if let Some(l) = proof.iter().find(|l| coding.contains(l)) {
+        bail!("[hub] {l:?} is both a proof label and a coding label");
+    }
+    let poll = parse_duration(if raw.poll_interval.trim().is_empty() {
+        "60s"
+    } else {
+        &raw.poll_interval
+    })
+    .context("[hub] poll_interval")?;
+    let status_poll = parse_duration(if raw.status_poll_interval.trim().is_empty() {
+        "2m"
+    } else {
+        &raw.status_poll_interval
+    })
+    .context("[hub] status_poll_interval")?;
+    if poll < Duration::from_secs(5) || status_poll < Duration::from_secs(5) {
+        bail!("[hub] poll_interval and status_poll_interval must be at least 5s");
+    }
+    let notify_agent = if raw.notify_agent.trim().is_empty() {
+        default_notify_agent()
+    } else {
+        crate::tincan::validate_agent("hub.notify_agent", &raw.notify_agent)?
+    };
+    let listen_agent = if raw.listen_agent.trim().is_empty() {
+        String::new()
+    } else {
+        crate::tincan::validate_agent("hub.listen_agent", &raw.listen_agent)?
+    };
+    Ok(HubConfig {
+        enabled: raw.enabled,
+        intake_labels: intake,
+        proof_labels: proof,
+        coding_labels: coding,
+        repos: raw
+            .repos
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect(),
+        poll_interval: poll,
+        status_poll_interval: status_poll,
+        retry_once: raw.retry_once,
+        notify_agent,
+        listen_agent,
+        audit_comment: raw.audit_comment,
+    })
+}
+
+pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerEntry>> {
+    let mut out: Vec<WorkerEntry> = Vec::new();
+    for w in raw {
+        let name = w.name.trim().to_string();
+        if !crate::config::valid_repo_name(&name) {
+            bail!("[[worker]] name {name:?} must be letters, digits, '-' or '_'");
+        }
+        if out.iter().any(|o| o.name == name) {
+            bail!("duplicate [[worker]] name {name}");
+        }
+        let label = if w.label.trim().is_empty() {
+            format!("atr:{name}")
+        } else {
+            w.label.trim().to_string()
+        };
+        if !valid_label(&label) {
+            bail!("[[worker]] {name}: label {label:?} must start with `atr:` and have no spaces or commas");
+        }
+        let tail = label.trim_start_matches("atr:");
+        if tail.contains(':') {
+            bail!("[[worker]] {name}: label {label:?} must be `atr:<name>` (lane suffixes are added by the hub)");
+        }
+        if hub.intake_labels.contains(&label) {
+            bail!("[[worker]] {name}: label {label:?} is a hub intake label; workers never watch intake");
+        }
+        if let Some(o) = out.iter().find(|o| o.label == label) {
+            bail!(
+                "[[worker]] {name}: label {label} is already used by worker {}",
+                o.name
+            );
+        }
+        let mut caps: Vec<String> = Vec::new();
+        for c in &w.capabilities {
+            let c = c.trim().to_ascii_lowercase();
+            if c.is_empty() {
+                continue;
+            }
+            if !LANES.contains(&c.as_str()) {
+                bail!("[[worker]] {name}: capability {c:?} must be ios or android");
+            }
+            if !caps.contains(&c) {
+                caps.push(c);
+            }
+        }
+        if caps.is_empty() {
+            caps = LANES.iter().map(|s| s.to_string()).collect();
+        }
+        let window_raw = w.window.trim().to_string();
+        let window = if window_raw.is_empty() {
+            if w.daytime_only {
+                Some(parse_window(DEFAULT_WINDOW)?)
+            } else {
+                None
+            }
+        } else {
+            Some(parse_window(&window_raw).with_context(|| format!("[[worker]] {name} window"))?)
+        };
+        let status_url = w.status_url.trim().to_string();
+        if !status_url.is_empty()
+            && !(status_url.starts_with("http://") || status_url.starts_with("https://"))
+        {
+            bail!("[[worker]] {name}: status_url must be http(s)://...");
+        }
+        out.push(WorkerEntry {
+            name,
+            label,
+            status_url,
+            local: w.local,
+            capabilities: caps,
+            daytime_only: w.daytime_only,
+            window,
+            window_raw,
+            runner_lock: w.runner_lock,
+            enabled: w.enabled,
+        });
+    }
+    if hub.enabled {
+        let active: Vec<&WorkerEntry> = out.iter().filter(|w| w.enabled).collect();
+        let locals = active.iter().filter(|w| w.local).count();
+        if locals != 1 {
+            bail!(
+                "[hub] enabled needs exactly one enabled [[worker]] with local = true (found {locals})"
+            );
+        }
+        for w in &active {
+            if !w.local && w.status_url.is_empty() {
+                bail!(
+                    "[[worker]] {}: status_url is required for a remote worker",
+                    w.name
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Result<crate::config::Config> {
+        crate::config::parse_config_toml(text)
+    }
+
+    const BASE: &str = r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#;
+
+    #[test]
+    fn lane_labels_give_lane_keys_and_plain_labels_keep_todays_key() {
+        assert_eq!(lane_of_label("atr:m1:ios"), Some("ios"));
+        assert_eq!(lane_of_label("atr:m1:Android"), Some("android"));
+        assert_eq!(lane_of_label("atr:m1"), None);
+        assert_eq!(lane_of_label("atr:m1:other"), None);
+        assert_eq!(lane_of_label("for:atr"), None);
+        assert_eq!(lane_of_label("foo:m1:ios"), None);
+        assert_eq!(lane_task_key("nixer-337", Some("ios")), "nixer-337-ios");
+        assert_eq!(lane_task_key("nixer-337", None), "nixer-337");
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let watched = w(&["atr:m1", "atr:m1:ios", "atr:m1:android"]);
+        assert_eq!(lanes_for_issue(&watched, &["atr:m1"]), vec![None]);
+        assert_eq!(lanes_for_issue(&watched, &["bug"]), vec![None]);
+        assert_eq!(
+            lanes_for_issue(&watched, &["atr:m1:android"]),
+            vec![Some("android")]
+        );
+        assert_eq!(
+            lanes_for_issue(&watched, &["atr:m1:ios", "atr:m1:android"]),
+            vec![Some("ios"), Some("android")]
+        );
+        assert_eq!(
+            lanes_for_issue(&watched, &["atr:m1", "atr:m1:ios"]),
+            vec![None, Some("ios")]
+        );
+        // Another worker's lane label is not watched here.
+        assert_eq!(
+            lanes_for_issue(&w(&["atr:m1"]), &["atr:mini:ios"]),
+            vec![None]
+        );
+        assert!(lane_prompt("ios").contains("only the ios proof lane"));
+    }
+
+    #[test]
+    fn hub_absent_is_off_with_defaults() {
+        let c = cfg(BASE).unwrap();
+        assert!(!c.hub.enabled);
+        assert_eq!(c.hub.intake_labels, vec!["atr:go"]);
+        assert!(c.workers.is_empty());
+        assert_eq!(c.hub.poll_interval, Duration::from_secs(60));
+        assert_eq!(c.hub.status_poll_interval, Duration::from_secs(120));
+        assert!(c.hub.retry_once);
+        assert_eq!(c.hub.notify_agent, "nixer");
+        assert!(c.host.runner_lock_path.as_os_str().is_empty());
+        assert_eq!(c.hub.kind_of("atr:go"), IntakeKind::Proof);
+    }
+
+    #[test]
+    fn hub_and_workers_parse() {
+        let c = cfg(&format!(
+            r#"{BASE}
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+status_poll_interval = "90s"
+audit_comment = true
+[host]
+runner_lock_path = "/tmp/x.lock"
+[[worker]]
+name = "mini"
+label = "atr:mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+capabilities = ["android"]
+runner_lock = true
+daytime_only = true
+window = "22:00-06:00"
+"#
+        ))
+        .unwrap();
+        assert!(c.hub.enabled && c.hub.audit_comment);
+        assert_eq!(c.hub.kind_of("atr:code"), IntakeKind::Coding);
+        assert_eq!(c.hub.kind_of("atr:go"), IntakeKind::Proof);
+        assert_eq!(c.hub.status_poll_interval, Duration::from_secs(90));
+        assert_eq!(c.workers.len(), 2);
+        let m1 = &c.workers[1];
+        assert_eq!(m1.label, "atr:m1", "label defaults to atr:<name>");
+        assert_eq!(m1.capabilities, vec!["android"]);
+        assert_eq!(m1.lane_label("android"), "atr:m1:android");
+        assert_eq!(
+            m1.all_labels(),
+            vec!["atr:m1", "atr:m1:ios", "atr:m1:android"]
+        );
+        // Overnight window wraps midnight.
+        assert!(m1.in_window((23, 0)));
+        assert!(m1.in_window((5, 59)));
+        assert!(!m1.in_window((12, 0)));
+        assert_eq!(c.workers[0].capabilities, vec!["ios", "android"]);
+        assert!(
+            c.workers[0].in_window((3, 0)),
+            "always in window unless daytime_only"
+        );
+        assert_eq!(c.host.runner_lock_path.to_str(), Some("/tmp/x.lock"));
+    }
+
+    #[test]
+    fn daytime_only_defaults_to_08_20() {
+        let c = cfg(&format!(
+            r#"{BASE}
+[[worker]]
+name = "rsmbp"
+daytime_only = true
+"#
+        ))
+        .unwrap();
+        let w = &c.workers[0];
+        assert!(w.in_window((9, 0)));
+        assert!(!w.in_window((21, 0)));
+        assert!(!w.in_window((7, 59)));
+    }
+
+    #[test]
+    fn validation_rejects_bad_hub_and_worker_config() {
+        let bad = |extra: &str| cfg(&format!("{BASE}\n{extra}")).unwrap_err().to_string();
+        assert!(bad("[[worker]]\nname = \"a\"\n[[worker]]\nname = \"a\"\n").contains("duplicate"));
+        assert!(
+            bad("[[worker]]\nname = \"a\"\nlabel = \"atr:x\"\n[[worker]]\nname = \"b\"\nlabel = \"atr:x\"\n")
+                .contains("already used")
+        );
+        assert!(bad("[[worker]]\nname = \"a\"\nlabel = \"go\"\n").contains("atr:"));
+        assert!(bad("[[worker]]\nname = \"a\"\nlabel = \"atr:a:ios\"\n").contains("lane suffixes"));
+        assert!(bad("[[worker]]\nname = \"a\"\nlabel = \"atr:go\"\n").contains("intake"));
+        assert!(bad("[[worker]]\nname = \"a\"\ncapabilities = [\"mac\"]\n").contains("capability"));
+        assert!(
+            bad("[[worker]]\nname = \"a\"\ndaytime_only = true\nwindow = \"9-5\"\n")
+                .contains("window")
+        );
+        assert!(bad("[hub]\nintake_labels = [\"go\"]\n").contains("atr:"));
+        assert!(bad("[hub]\ncoding_labels = [\"atr:x\"]\n").contains("intake_labels"));
+        assert!(bad("[hub]\nenabled = true\n").contains("exactly one"));
+        assert!(
+            bad("[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nlocal = true\n[[worker]]\nname = \"b\"\nlocal = true\nstatus_url = \"https://b/status\"\n")
+                .contains("exactly one")
+        );
+        assert!(
+            bad("[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nlocal = true\n[[worker]]\nname = \"b\"\n")
+                .contains("status_url")
+        );
+    }
+
+    #[test]
+    fn workers_are_not_validated_as_hub_when_hub_is_off() {
+        // Hub off: a worker list without a local worker still loads.
+        let c = cfg(&format!(
+            "{BASE}\n[[worker]]\nname = \"a\"\nstatus_url = \"https://a/status\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.workers.len(), 1);
+    }
+}

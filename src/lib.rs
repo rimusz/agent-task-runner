@@ -23,7 +23,10 @@ pub mod github_auth;
 pub mod grok_stdio;
 pub mod handoff;
 pub mod host;
+pub mod hostcaps;
 pub mod http;
+pub mod hub;
+pub mod hub_config;
 pub mod inbox;
 pub mod init;
 pub mod intake;
@@ -71,6 +74,7 @@ pub mod upgrade;
 pub mod usage;
 pub mod util;
 pub mod verify;
+pub mod worker_cmd;
 pub mod worktree;
 
 pub use app::{

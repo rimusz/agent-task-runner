@@ -122,8 +122,14 @@ fn probe_one(home: &Path, p: &Provider, now: Timestamp, ssh: bool) -> Option<Not
 }
 
 fn claude(home: &Path, now: Timestamp) -> (Status, String) {
-    let path = home.join(".claude/.credentials.json");
     let env_set = std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|v| !v.is_empty());
+    claude_with(home, now, env_set)
+}
+
+/// `env_set` is whether `CLAUDE_CODE_OAUTH_TOKEN` is non-empty (injected so
+/// tests do not depend on the process environment).
+fn claude_with(home: &Path, now: Timestamp, env_set: bool) -> (Status, String) {
+    let path = home.join(".claude/.credentials.json");
     let text = std::fs::read_to_string(&path).ok();
     let v = text
         .as_deref()
@@ -139,7 +145,16 @@ fn claude(home: &Path, now: Timestamp) -> (Status, String) {
             "logged out (no Claude credentials and CLAUDE_CODE_OAUTH_TOKEN is unset)".into(),
         );
     }
-    let exp = oauth.and_then(claude_expiry);
+    // A wiped credentials file (empty tokens, expiresAt 0) next to a live
+    // CLAUDE_CODE_OAUTH_TOKEN is not an expiry: the env token is the login.
+    if env_set && !has_access {
+        return (
+            Status::Ok,
+            "logged in via CLAUDE_CODE_OAUTH_TOKEN; expiry is not in a credentials file".into(),
+        );
+    }
+    // expiresAt 0 (or negative) is "unset", never "expired in 1970".
+    let exp = oauth.and_then(claude_expiry).filter(|t| t.as_second() > 0);
     match exp {
         Some(t) if t <= now => (
             Status::Fail,
@@ -192,12 +207,15 @@ fn grok(home: &Path, now: Timestamp) -> (Status, String) {
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return (Status::Fail, "grok auth file is not json".into());
     };
+    // Newer grok writes `{ "<account-id>": { refresh_token, expires_at, .. } }`.
+    // Look at the top level first, then one level down. Values never leave here.
+    let v = grok_token_object(&v);
     let refresh = v
         .get("refresh_token")
         .and_then(|t| t.as_str())
         .is_some_and(|t| !t.trim().is_empty());
-    let exp = grok_expiry(&v);
-    if !refresh && exp.is_none() && !has_access(&v) {
+    let exp = grok_expiry(v);
+    if !refresh && exp.is_none() && !has_access(v) {
         return (Status::Warn, "logged out (grok auth has no token)".into());
     }
     match exp {
@@ -232,6 +250,23 @@ fn grok(home: &Path, now: Timestamp) -> (Status, String) {
         ),
         None => (Status::Ok, "logged in; no expires_at".into()),
     }
+}
+
+/// The object that holds grok's token fields: the file itself, or its only
+/// nested object (keyed by account id) that has one of them.
+fn grok_token_object(v: &Value) -> &Value {
+    const FIELDS: [&str; 3] = ["refresh_token", "access_token", "expires_at"];
+    if FIELDS.iter().any(|f| v.get(f).is_some()) {
+        return v;
+    }
+    if let Some(map) = v.as_object() {
+        for child in map.values() {
+            if child.is_object() && FIELDS.iter().any(|f| child.get(f).is_some()) {
+                return child;
+            }
+        }
+    }
+    v
 }
 
 fn has_access(v: &Value) -> bool {
@@ -502,6 +537,83 @@ mod tests {
         assert_eq!(st, Status::Ok);
         assert_eq!(detail, "API key; no expiry");
         assert!(!detail.contains("sk-test"));
+    }
+
+    fn write_claude_creds(home: &Path, body: &str) {
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), body).unwrap();
+    }
+
+    #[test]
+    fn claude_wiped_credentials_with_env_token_is_logged_in() {
+        let home = tempfile::tempdir().unwrap();
+        write_claude_creds(
+            home.path(),
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#,
+        );
+        let (st, detail) = claude_with(home.path(), Timestamp::now(), true);
+        assert_eq!(st, Status::Ok, "{detail}");
+        assert!(detail.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{detail}");
+        assert!(!detail.contains("1970"), "{detail}");
+        // Missing expiresAt behaves the same.
+        write_claude_creds(
+            home.path(),
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#,
+        );
+        let (st, _) = claude_with(home.path(), Timestamp::now(), true);
+        assert_eq!(st, Status::Ok);
+        // Without the env token the wiped file is logged out, not an epoch expiry.
+        let (st, detail) = claude_with(home.path(), Timestamp::now(), false);
+        assert_eq!(st, Status::Warn, "{detail}");
+        assert!(detail.contains("logged out"), "{detail}");
+    }
+
+    #[test]
+    fn claude_real_past_expiry_without_env_token_still_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let past = (Timestamp::now() - SignedDuration::from_hours(5)).as_second() * 1000;
+        write_claude_creds(
+            home.path(),
+            &format!(r#"{{"claudeAiOauth":{{"accessToken":"t","expiresAt":{past}}}}}"#),
+        );
+        let (st, detail) = claude_with(home.path(), Timestamp::now(), false);
+        assert_eq!(st, Status::Fail, "{detail}");
+        assert!(detail.contains("expired"), "{detail}");
+        // expiresAt 0 with a real access token is "unknown expiry", not 1970.
+        write_claude_creds(
+            home.path(),
+            r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":0}}"#,
+        );
+        let (st, detail) = claude_with(home.path(), Timestamp::now(), false);
+        assert_eq!(st, Status::Ok, "{detail}");
+        assert!(!detail.contains("1970"), "{detail}");
+    }
+
+    #[test]
+    fn grok_reads_tokens_nested_under_an_account_id() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".grok")).unwrap();
+        let future = (Timestamp::now() + SignedDuration::from_hours(6)).to_string();
+        std::fs::write(
+            home.path().join(".grok/auth.json"),
+            format!(
+                r#"{{"acct-1234":{{"refresh_token":"SECRET-REFRESH","expires_at":"{future}","create_time":"2026-11-28T07:21:22Z"}}}}"#
+            ),
+        )
+        .unwrap();
+        let (st, detail) = grok(home.path(), Timestamp::now());
+        assert_eq!(st, Status::Ok, "{detail}");
+        assert!(detail.contains("refreshable"), "{detail}");
+        assert!(!detail.contains("SECRET-REFRESH"), "{detail}");
+        assert!(!detail.contains("acct-1234"), "{detail}");
+        // A nested object with no token fields is still logged out.
+        std::fs::write(
+            home.path().join(".grok/auth.json"),
+            r#"{"acct-1234":{"create_time":"2026-11-28T07:21:22Z"}}"#,
+        )
+        .unwrap();
+        let (st, detail) = grok(home.path(), Timestamp::now());
+        assert_eq!(st, Status::Warn, "{detail}");
     }
 
     #[test]
