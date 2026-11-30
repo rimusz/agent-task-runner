@@ -47,6 +47,8 @@ pub fn with_task_model(mut view: Value, task: &Task) -> Value {
         view["model"] = json!(task.model_override);
     }
     view["check_only"] = json!(task.check_only);
+    view["loop_flows"] = json!(task.loop_flows);
+    view["loop_flows_note"] = json!(task.loop_flows_note);
     view
 }
 

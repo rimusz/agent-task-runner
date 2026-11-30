@@ -143,6 +143,19 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
+        /// Touched Dev Client flows for a Nixer proof lane
+        /// (`--loop-flows customer.smoke,provider.smoke`).
+        /// Comma-separated ids; whitespace is trimmed, empty entries are
+        /// dropped, order is kept, duplicates are dropped. Unknown or empty
+        /// tokens are an error and the task is not started. On a task that
+        /// is not a Nixer proof lane the list is stored and ignored. A brief
+        /// line `loop-flows:` is used only when this flag is absent.
+        #[arg(long, value_name = "FLOWS")]
+        loop_flows: Option<String>,
+        /// Pull request number used to derive touched flows when
+        /// `--loop-flows` and a brief `loop-flows:` line are both absent.
+        #[arg(long, value_name = "N")]
+        pr: Option<u64>,
     },
     /// One-shot in-process turn for CI and scripts (`atr serve` is not required).
     /// Never opens the interactive TUI.
@@ -919,6 +932,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             run_timeout,
             stall_resumes,
             overflow_on_cap,
+            loop_flows,
+            pr,
         } => {
             let needs = atr::task::parse_needs(&needs)?;
             let text = if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
@@ -1024,6 +1039,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 run_timeout.as_deref(),
                 stall_resumes,
                 overflow_on_cap,
+                loop_flows.as_deref(),
+                pr,
             ) {
                 println!("{key}");
                 return Ok(match status {
@@ -1057,6 +1074,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     run_timeout: run_timeout.clone().unwrap_or_default(),
                     stall_resumes,
                     overflow_on_cap,
+                    loop_flows,
+                    pr,
+                    changed_files: None,
                 },
                 model.as_deref(),
             )?;
@@ -1763,6 +1783,8 @@ fn http_create(
     run_timeout: Option<&str>,
     stall_resumes: Option<u32>,
     overflow_on_cap: Option<bool>,
+    loop_flows: Option<&str>,
+    pr: Option<u64>,
 ) -> Result<u16> {
     let url = format!("http://{listen}/tasks");
     let mut payload = serde_json::json!({
@@ -1806,6 +1828,12 @@ fn http_create(
     }
     if let Some(v) = overflow_on_cap {
         payload["overflow_on_cap"] = serde_json::Value::Bool(v);
+    }
+    if let Some(flows) = loop_flows {
+        payload["loop_flows"] = serde_json::Value::String(flows.into());
+    }
+    if let Some(n) = pr {
+        payload["pr"] = serde_json::json!(n);
     }
     if let Some(spec) = output_spec {
         if output == "webhook" {
@@ -1931,6 +1959,8 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 &[],
                 false,
                 &[],
+                None,
+                None,
                 None,
                 None,
                 None,

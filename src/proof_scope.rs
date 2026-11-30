@@ -1,0 +1,1247 @@
+//! Nixer proof-lane scope (E-ATR-PROOF-SCOPE).
+//!
+//! One full pass of the Dev Client suite, then [`DEFAULT_LOOP_COUNT`] loops of
+//! only the flows the pull request touches. The suite and path map live in
+//! `config/proof-scope.toml` (or a repo-local override). Coding tasks are
+//! unchanged. A non-proof task that passes an explicit list stores it and
+//! records [`NOTE_IGNORED`].
+
+use crate::config::Config;
+use crate::db::Task;
+use serde::Deserialize;
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// Loops of the touched set after the single full-suite pass.
+pub const DEFAULT_LOOP_COUNT: u32 = 5;
+
+pub const NOTE_IGNORED: &str = "loop-flows ignored: not a Nixer proof lane";
+pub const NOTE_EXPLICIT: &str = "loop-flows explicit";
+pub const NOTE_BODY: &str = "loop-flows from brief";
+pub const NOTE_DERIVED_PREFIX: &str = "loop-flows derived from PR files: ";
+pub const NOTE_FALLBACK_NO_PR: &str =
+    "loop-flows fallback: all suite flows (no PR, no changed files)";
+pub const NOTE_FALLBACK_NO_HIT: &str = "loop-flows fallback: all suite flows (no mapping hit)";
+pub const NOTE_FALLBACK_UNKNOWN: &str = "loop-flows fallback: all suite flows (unknown repo)";
+pub const NOTE_FALLBACK_GH: &str = "loop-flows fallback: all suite flows (could not list PR files)";
+pub const NOTE_FALLBACK_EMPTY_DIFF: &str =
+    "loop-flows fallback: all suite flows (no changed files)";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub loop_count: u32,
+    pub suite: Vec<String>,
+    pub repos: Vec<String>,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub flow: String,
+    pub globs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phase {
+    pub name: String,
+    pub flows: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub flows: String,
+    pub note: String,
+}
+
+/// Changed-file input for [`resolve`]. Production fetch stays outside this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileList {
+    /// No list and no pull request to list.
+    Missing,
+    /// Caller-supplied list, including an empty diff.
+    Known(Vec<String>),
+    /// A pull request was identified but its files could not be listed.
+    Unreadable,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawScope {
+    #[serde(default)]
+    loop_count: u32,
+    #[serde(default)]
+    suite: Vec<String>,
+    #[serde(default)]
+    repos: Vec<String>,
+    #[serde(default)]
+    rule: Vec<RawRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRule {
+    #[serde(default)]
+    flow: String,
+    #[serde(default)]
+    globs: Vec<String>,
+}
+
+pub fn embedded_scope() -> Scope {
+    static CELL: OnceLock<Scope> = OnceLock::new();
+    CELL.get_or_init(|| {
+        parse_scope(include_str!("../config/proof-scope.toml"))
+            .expect("built-in config/proof-scope.toml")
+    })
+    .clone()
+}
+
+pub fn parse_scope(text: &str) -> Result<Scope, String> {
+    let raw: RawScope = toml::from_str(text).map_err(|e| e.to_string())?;
+    let mut suite = Vec::new();
+    for id in raw.suite {
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if suite.iter().any(|s: &String| s.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        suite.push(id.to_string());
+    }
+    let rules = raw
+        .rule
+        .into_iter()
+        .filter_map(|r| {
+            let flow = suite
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(r.flow.trim()))?
+                .clone();
+            let globs: Vec<String> = r
+                .globs
+                .into_iter()
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .collect();
+            if globs.is_empty() {
+                return None;
+            }
+            Some(Rule { flow, globs })
+        })
+        .collect();
+    let repos = raw
+        .repos
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let loop_count = if raw.loop_count == 0 {
+        DEFAULT_LOOP_COUNT
+    } else {
+        raw.loop_count
+    };
+    Ok(Scope {
+        loop_count,
+        suite,
+        repos,
+        rules,
+    })
+}
+
+/// Repo-local override, else the built-in file. An unreadable or empty
+/// override is logged and ignored.
+pub fn load_scope(repo: Option<&str>) -> Scope {
+    let embedded = embedded_scope();
+    let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) else {
+        return embedded;
+    };
+    let root = Path::new(repo);
+    if !root.is_dir() {
+        return embedded;
+    }
+    for rel in [".atr/proof-scope.toml", "qa/e2e/proof-scope.toml"] {
+        let path = root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_scope(&text) {
+                Ok(scope) if !scope.suite.is_empty() => {
+                    tracing::info!(path = %path.display(), "proof scope override");
+                    return scope;
+                }
+                Ok(_) => {
+                    tracing::info!(
+                        path = %path.display(),
+                        "proof scope override has an empty suite; using the built-in map"
+                    );
+                }
+                Err(e) => {
+                    tracing::info!(path = %path.display(), "proof scope override ignored: {e}");
+                }
+            },
+            Err(e) => {
+                tracing::info!(path = %path.display(), "proof scope override unreadable: {e}");
+            }
+        }
+    }
+    embedded
+}
+
+pub fn phase_plan(suite: &[String], loop_flows: &[String], loop_count: u32) -> Vec<Phase> {
+    let n = if loop_count == 0 {
+        DEFAULT_LOOP_COUNT
+    } else {
+        loop_count
+    };
+    let mut out = vec![Phase {
+        name: "full".into(),
+        flows: suite.to_vec(),
+    }];
+    for i in 1..=n {
+        out.push(Phase {
+            name: format!("loop{i}"),
+            flows: loop_flows.to_vec(),
+        });
+    }
+    out
+}
+
+pub fn prompt_block(scope: &Scope, loop_flows_csv: &str) -> String {
+    let n = scope.loop_count;
+    let suite = scope.suite.join(", ");
+    let flaky_hi = n.saturating_sub(1);
+    format!(
+        "## Proof scope (E-ATR-PROOF-SCOPE)\n\
+         Run these phases on this platform, in order. Do not rewrite the brief above.\n\
+         - full: {suite}\n\
+         - loop1..loop{n}: {loop_flows_csv} each\n\
+         Phase full is one pass of the whole suite ({suite}).\n\
+         PASS only if loop1..loop{n} are {n}/{n} pass. 1–{flaky_hi}/{n} is FLAKY (not PASS). 0/{n} is FAIL.\n\
+         Untouched flows must pass the single full-suite run.\n\
+         Do not rerun the whole suite on each loop.\n\
+         ATR_LOOP_FLOWS={loop_flows_csv}\n"
+    )
+}
+
+/// Trim, drop empty entries, keep order, drop duplicates (case-insensitive).
+/// An explicit list that is empty after that, or that names an id outside
+/// `suite`, is an error. Known ids are stored with the suite's spelling.
+pub fn parse_loop_flows(raw: &str, suite: &[String]) -> Result<Vec<String>, String> {
+    let mut unknown = Vec::new();
+    let mut flows = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(id) = suite.iter().find(|s| s.eq_ignore_ascii_case(token)) {
+            if !flows.iter().any(|f: &String| f == id) {
+                flows.push(id.clone());
+            }
+        } else if !unknown
+            .iter()
+            .any(|u: &String| u.eq_ignore_ascii_case(token))
+        {
+            unknown.push(token.to_string());
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "unknown loop-flows: {} (known: {})",
+            unknown.join(","),
+            suite.join(",")
+        ));
+    }
+    if flows.is_empty() {
+        return Err("loop-flows is empty".into());
+    }
+    Ok(flows)
+}
+
+/// First `loop-flows:` line (or the same key inside frontmatter). `Some("")`
+/// means the field is present and empty.
+pub fn body_loop_flows(body: &str) -> Option<String> {
+    body_field(body, "loop-flows")
+}
+
+fn body_field(body: &str, key: &str) -> Option<String> {
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .unwrap_or(line)
+            .trim();
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let mut value = v.trim().to_string();
+        if value.len() >= 2 {
+            let bytes = value.as_bytes();
+            let quote = bytes[0];
+            if (quote == b'"' || quote == b'\'') && bytes[value.len() - 1] == quote {
+                value = value[1..value.len() - 1].trim().to_string();
+            }
+        }
+        return Some(value);
+    }
+    None
+}
+
+pub fn pr_from_labels(labels: &str) -> Option<u64> {
+    for label in labels.split([',', ' ']) {
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let Some(rest) = strip_prefix_ci(label, "pr-").or_else(|| strip_prefix_ci(label, "pr:"))
+        else {
+            continue;
+        };
+        if let Some(n) = parse_positive(rest) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+pub fn pr_from_body(body: &str) -> Option<u64> {
+    if let Some(v) = body_field(body, "pr") {
+        if let Some(n) = parse_positive(v.trim().trim_start_matches('#')) {
+            return Some(n);
+        }
+    }
+    let bytes = body.as_bytes();
+    let needle = b"/pull/";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                if let Some(n) = std::str::from_utf8(&bytes[start..end])
+                    .ok()
+                    .and_then(parse_positive)
+                {
+                    return Some(n);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_positive(raw: &str) -> Option<u64> {
+    let n: u64 = raw.trim().parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+pub fn is_nixer_repo(repo: &str) -> bool {
+    repo_basename(repo).eq_ignore_ascii_case("nixer-app")
+}
+
+pub fn repo_basename(repo: &str) -> String {
+    let trimmed = repo.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn has_label(labels: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    labels
+        .split(',')
+        .any(|l| l.trim().eq_ignore_ascii_case(name))
+}
+
+fn has_proof_label(labels: &str, proof_class: &str) -> bool {
+    has_label(labels, "proof")
+        || has_label(labels, "atr:test")
+        || has_label(labels, proof_class.trim())
+}
+
+fn has_coding_label(labels: &str, coding_class: &str) -> bool {
+    has_label(labels, "atr:code") || has_label(labels, coding_class.trim())
+}
+
+/// Nixer proof lane: repo basename `nixer-app`, a proof label, and no coding
+/// class label. A `proof` label on any other repo is not this lane.
+pub fn nixer_proof_lane(repo: &str, labels: &str, proof_class: &str, coding_class: &str) -> bool {
+    is_nixer_repo(repo)
+        && has_proof_label(labels, proof_class)
+        && !has_coding_label(labels, coding_class)
+}
+
+/// First matching glob wins per path. The union follows suite order.
+/// Paths that match nothing are ignored.
+pub fn derive(scope: &Scope, files: &[String]) -> Vec<String> {
+    let mut hit = Vec::new();
+    for file in files {
+        let path = file.trim();
+        if path.is_empty() {
+            continue;
+        }
+        for rule in &scope.rules {
+            if rule.globs.iter().any(|g| glob_match(g, path)) {
+                if !hit.iter().any(|f: &String| f == &rule.flow) {
+                    hit.push(rule.flow.clone());
+                }
+                break;
+            }
+        }
+    }
+    scope
+        .suite
+        .iter()
+        .filter(|id| hit.iter().any(|h| h == *id))
+        .cloned()
+        .collect()
+}
+
+pub struct ResolveIn<'a> {
+    pub repo: &'a str,
+    pub labels: &'a str,
+    pub body: &'a str,
+    pub explicit: Option<&'a str>,
+    pub files: FileList,
+    pub proof_class_label: &'a str,
+    pub coding_class_label: &'a str,
+    pub scope: &'a Scope,
+}
+
+pub fn resolve(input: ResolveIn<'_>) -> Result<Decision, String> {
+    let suite = &input.scope.suite;
+    let body_raw = if input.explicit.is_some() {
+        None
+    } else {
+        body_loop_flows(input.body)
+    };
+    let provided = if let Some(raw) = input.explicit {
+        Some(parse_loop_flows(raw, suite)?)
+    } else if let Some(raw) = body_raw.as_deref() {
+        Some(parse_loop_flows(raw, suite)?)
+    } else {
+        None
+    };
+    let lane = nixer_proof_lane(
+        input.repo,
+        input.labels,
+        input.proof_class_label,
+        input.coding_class_label,
+    );
+    if !lane {
+        return Ok(match provided {
+            Some(flows) => Decision {
+                flows: flows.join(","),
+                note: NOTE_IGNORED.into(),
+            },
+            None => Decision {
+                flows: String::new(),
+                note: String::new(),
+            },
+        });
+    }
+    if let Some(flows) = provided {
+        let note = if input.explicit.is_some() {
+            NOTE_EXPLICIT
+        } else {
+            NOTE_BODY
+        };
+        return Ok(Decision {
+            flows: flows.join(","),
+            note: note.into(),
+        });
+    }
+    let base = repo_basename(input.repo);
+    let unknown = !input.scope.repos.is_empty()
+        && !input
+            .scope
+            .repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&base));
+    if unknown {
+        return Ok(fallback_all(input.scope, NOTE_FALLBACK_UNKNOWN));
+    }
+    Ok(match &input.files {
+        FileList::Unreadable => fallback_all(input.scope, NOTE_FALLBACK_GH),
+        FileList::Missing => fallback_all(input.scope, NOTE_FALLBACK_NO_PR),
+        FileList::Known(files) if files.iter().all(|f| f.trim().is_empty()) => {
+            fallback_all(input.scope, NOTE_FALLBACK_EMPTY_DIFF)
+        }
+        FileList::Known(files) => {
+            let derived = derive(input.scope, files);
+            if derived.is_empty() {
+                fallback_all(input.scope, NOTE_FALLBACK_NO_HIT)
+            } else {
+                Decision {
+                    flows: derived.join(","),
+                    note: format!("{NOTE_DERIVED_PREFIX}{}", derived.join(",")),
+                }
+            }
+        }
+    })
+}
+
+fn fallback_all(scope: &Scope, note: &str) -> Decision {
+    Decision {
+        flows: scope.suite.join(","),
+        note: note.into(),
+    }
+}
+
+pub struct PrepareOpts<'a> {
+    pub repo: &'a str,
+    pub labels: &'a str,
+    pub body: &'a str,
+    pub issue: Option<i64>,
+    pub explicit: Option<&'a str>,
+    pub pr: Option<u64>,
+    pub changed_files: Option<Vec<String>>,
+    pub cfg: &'a Config,
+    pub config_path: &'a Path,
+}
+
+/// Decide the stored list. Does not call `gh` when `changed_files` is `Some`,
+/// when an explicit flag or brief field is present, or when the task is not a
+/// Nixer proof lane.
+pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
+    let scope = load_scope(Some(opts.repo));
+    let body_present = opts.explicit.is_none() && body_loop_flows(opts.body).is_some();
+    let lane = nixer_proof_lane(
+        opts.repo,
+        opts.labels,
+        &opts.cfg.hub.proof_class_label,
+        &opts.cfg.hub.coding_class_label,
+    );
+    let files = if !lane || opts.explicit.is_some() || body_present {
+        FileList::Missing
+    } else if let Some(list) = opts.changed_files {
+        FileList::Known(list)
+    } else {
+        match resolve_pr(opts.pr, opts.labels, opts.body, opts.issue) {
+            None => FileList::Missing,
+            Some(pr) => match github_slug(opts.cfg, opts.repo) {
+                None => FileList::Unreadable,
+                Some(slug) => match fetch_pr_files(opts.cfg, opts.config_path, &slug, pr) {
+                    Ok(list) => FileList::Known(list),
+                    Err(e) => {
+                        tracing::info!("loop-flows could not list PR files: {e}");
+                        FileList::Unreadable
+                    }
+                },
+            },
+        }
+    };
+    let decision = resolve(ResolveIn {
+        repo: opts.repo,
+        labels: opts.labels,
+        body: opts.body,
+        explicit: opts.explicit,
+        files,
+        proof_class_label: &opts.cfg.hub.proof_class_label,
+        coding_class_label: &opts.cfg.hub.coding_class_label,
+        scope: &scope,
+    })?;
+    if !decision.note.is_empty() {
+        tracing::info!("{}", decision.note);
+    }
+    Ok(decision)
+}
+
+fn resolve_pr(pr: Option<u64>, labels: &str, body: &str, issue: Option<i64>) -> Option<u64> {
+    if let Some(n) = pr.filter(|n| *n > 0) {
+        return Some(n);
+    }
+    if let Some(n) = pr_from_labels(labels) {
+        return Some(n);
+    }
+    if let Some(n) = pr_from_body(body) {
+        return Some(n);
+    }
+    issue.filter(|n| *n > 0).map(|n| n as u64)
+}
+
+fn github_slug(cfg: &Config, repo: &str) -> Option<String> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return None;
+    }
+    let looks_slug = !repo.starts_with('/')
+        && !repo.starts_with('.')
+        && !repo.contains('\\')
+        && repo.matches('/').count() == 1
+        && !Path::new(repo).exists();
+    if looks_slug {
+        return Some(repo.to_string());
+    }
+    let task = Task {
+        repo: Some(repo.to_string()),
+        ..Task::default()
+    };
+    if let Some(entry) = cfg.repo_for_task(&task) {
+        let github = entry.github.trim();
+        if !github.is_empty() {
+            return Some(github.to_string());
+        }
+    }
+    if crate::config::paths_eq(&cfg.repo_path, Path::new(repo)) {
+        let github = cfg.github.repo.trim();
+        if !github.is_empty() {
+            return Some(github.to_string());
+        }
+    }
+    if let Some(entry) = cfg.resolve_repo_filter(repo) {
+        let github = entry.github.trim();
+        if !github.is_empty() {
+            return Some(github.to_string());
+        }
+    }
+    None
+}
+
+pub fn fetch_pr_files(
+    cfg: &Config,
+    config_path: &Path,
+    slug: &str,
+    pr: u64,
+) -> Result<Vec<String>, String> {
+    let cli = if cfg.github.cli.trim().is_empty() {
+        "gh"
+    } else {
+        cfg.github.cli.trim()
+    };
+    let mut cmd = std::process::Command::new(cli);
+    crate::gh_token::apply_std(&mut cmd, cfg, Some(config_path), Some(slug));
+    let api = format!("repos/{slug}/pulls/{pr}/files");
+    let out = cmd
+        .args(["api", &api, "--paginate", "--jq", ".[].filename"])
+        .output()
+        .map_err(|e| scrub(&e.to_string()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(scrub(&err));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn scrub(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        if lower.contains("ghp_") || lower.contains("github_pat_") || lower.contains("gho_") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.len() >= 180 {
+            out.truncate(180);
+            break;
+        }
+    }
+    if out.is_empty() {
+        "could not list PR files".into()
+    } else {
+        out
+    }
+}
+
+fn scope_active(task: &Task) -> bool {
+    !task.loop_flows.trim().is_empty() && !task.loop_flows_note.starts_with("loop-flows ignored")
+}
+
+pub fn injection_for_task(task: &Task) -> Option<String> {
+    if !scope_active(task) {
+        return None;
+    }
+    let scope = load_scope(task.repo.as_deref());
+    Some(prompt_block(&scope, task.loop_flows.trim()))
+}
+
+pub fn env_value(task: &Task) -> Option<String> {
+    scope_active(task).then(|| task.loop_flows.trim().to_string())
+}
+
+fn glob_match(pattern: &str, path: &str) -> bool {
+    let pattern = normalize_path(pattern);
+    let path = normalize_path(path);
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let text: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs(&pat, 0, &text, 0)
+}
+
+fn normalize_path(raw: &str) -> String {
+    let raw = raw.replace('\\', "/");
+    let raw = raw.trim().trim_start_matches("./");
+    raw.to_ascii_lowercase()
+}
+
+fn segs(pat: &[&str], pi: usize, text: &[&str], ti: usize) -> bool {
+    if pi == pat.len() {
+        return ti == text.len();
+    }
+    if pat[pi] == "**" {
+        if pi + 1 == pat.len() {
+            return true;
+        }
+        let mut k = ti;
+        loop {
+            if segs(pat, pi + 1, text, k) {
+                return true;
+            }
+            if k == text.len() {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    if ti == text.len() {
+        return false;
+    }
+    seg_match(pat[pi], text[ti]) && segs(pat, pi + 1, text, ti + 1)
+}
+
+fn seg_match(pat: &str, text: &str) -> bool {
+    rec_seg(pat.as_bytes(), 0, text.as_bytes(), 0)
+}
+
+fn rec_seg(pat: &[u8], pi: usize, text: &[u8], ti: usize) -> bool {
+    if pi == pat.len() {
+        return ti == text.len();
+    }
+    if pat[pi] == b'*' {
+        if rec_seg(pat, pi + 1, text, ti) {
+            return true;
+        }
+        let mut k = ti;
+        while k < text.len() {
+            k += 1;
+            if rec_seg(pat, pi + 1, text, k) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ti == text.len() {
+        return false;
+    }
+    if pat[pi] == b'?' || pat[pi] == text[ti] {
+        return rec_seg(pat, pi + 1, text, ti + 1);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn embedded() -> Scope {
+        embedded_scope()
+    }
+
+    fn decide(
+        repo: &str,
+        labels: &str,
+        body: &str,
+        explicit: Option<&str>,
+        files: FileList,
+        custom: Option<&Scope>,
+    ) -> Result<Decision, String> {
+        let fallback;
+        let scope = match custom {
+            Some(s) => s,
+            None => {
+                fallback = embedded();
+                &fallback
+            }
+        };
+        resolve(ResolveIn {
+            repo,
+            labels,
+            body,
+            explicit,
+            files,
+            proof_class_label: "",
+            coding_class_label: "",
+            scope,
+        })
+    }
+
+    #[test]
+    fn built_in_suite_is_data_not_a_hardcoded_length() {
+        let s = embedded();
+        assert!(s.suite.len() >= 2, "{}", s.suite.len());
+        assert_eq!(s.loop_count, DEFAULT_LOOP_COUNT);
+        assert_eq!(DEFAULT_LOOP_COUNT, 5);
+        assert!(s.suite.iter().any(|id| id == "customer.smoke"));
+        assert!(s.suite.iter().any(|id| id == "provider.smoke"));
+        assert!(s.suite.iter().any(|id| id == "negative.mobile"));
+        assert_eq!(s.repos, vec!["nixer-app".to_string()]);
+    }
+
+    #[test]
+    fn flag_parse_trims_dedupes_and_rejects() {
+        let suite = embedded().suite;
+        assert_eq!(
+            parse_loop_flows(" customer.smoke, customer.smoke , provider.smoke ", &suite).unwrap(),
+            vec!["customer.smoke".to_string(), "provider.smoke".to_string()]
+        );
+        assert_eq!(
+            parse_loop_flows("customer.smoke,, provider.smoke,", &suite).unwrap(),
+            vec!["customer.smoke".to_string(), "provider.smoke".to_string()]
+        );
+        assert_eq!(
+            parse_loop_flows("Provider.Smoke, customer.smoke", &suite).unwrap(),
+            vec!["provider.smoke".to_string(), "customer.smoke".to_string()]
+        );
+        let empty = parse_loop_flows(" , , ", &suite).unwrap_err();
+        assert_eq!(empty, "loop-flows is empty");
+        let unknown = parse_loop_flows("customer.smoke,nope", &suite).unwrap_err();
+        assert!(
+            unknown.starts_with("unknown loop-flows: nope (known: "),
+            "{unknown}"
+        );
+        assert!(unknown.contains("customer.smoke"));
+    }
+
+    #[test]
+    fn body_field_and_flag_wins() {
+        let body = "---\nloop-flows: \"provider.smoke\"\n---\n\nDo the thing\n";
+        assert_eq!(body_loop_flows(body).as_deref(), Some("provider.smoke"));
+        let plain = "Title\n\nloop-flows: customer.smoke, provider.smoke\n";
+        assert_eq!(
+            body_loop_flows(plain).as_deref(),
+            Some("customer.smoke, provider.smoke")
+        );
+        assert_eq!(body_loop_flows("loop-flows:\n").as_deref(), Some(""));
+        assert!(body_loop_flows("no field here").is_none());
+
+        let flag = decide(
+            "/src/nixer-app",
+            "proof",
+            plain,
+            Some("customer.smoke"),
+            FileList::Known(vec!["mobile/src/components/provider/ProviderHome.js".into()]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(flag.flows, "customer.smoke");
+        assert_eq!(flag.note, NOTE_EXPLICIT);
+
+        let from_body = decide(
+            "/src/nixer-app",
+            "atr:test",
+            plain,
+            None,
+            FileList::Known(vec!["mobile/src/components/provider/ProviderHome.js".into()]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(from_body.flows, "customer.smoke,provider.smoke");
+        assert_eq!(from_body.note, NOTE_BODY);
+    }
+
+    #[test]
+    fn derivation_uses_suite_order_and_first_glob() {
+        let files = vec![
+            "mobile/src/components/provider/screens/ProviderHome.js".into(),
+            "mobile/src/components/customer/CustomerHomePresentation.js".into(),
+            "mobile/src/components/customer/PostJobLocationModal.js".into(),
+            "mobile/src/components/customer/CustomerQuoteRequestForm.js".into(),
+            "README.md".into(),
+            "mobile/App.js".into(),
+        ];
+        let got = derive(&embedded(), &files);
+        assert_eq!(
+            got,
+            vec![
+                "customer.smoke".to_string(),
+                "customer.marketplace-post-job".to_string(),
+                "customer.post-job-location-empty".to_string(),
+                "provider.smoke".to_string(),
+            ]
+        );
+        let decision = decide(
+            "/src/nixer-app",
+            "proof",
+            "prove it",
+            None,
+            FileList::Known(files),
+            None,
+        )
+        .unwrap();
+        assert_eq!(decision.flows, got.join(","));
+        assert_eq!(
+            decision.note,
+            format!("{NOTE_DERIVED_PREFIX}{}", got.join(","))
+        );
+        let only_location = derive(
+            &embedded(),
+            &["mobile/src/components/customer/PostJobLocationModal.js".into()],
+        );
+        assert_eq!(
+            only_location,
+            vec!["customer.post-job-location-empty".to_string()]
+        );
+    }
+
+    #[test]
+    fn explicit_list_is_not_overlaid_with_derivation() {
+        let d = decide(
+            "/src/nixer-app",
+            "proof",
+            "loop-flows: provider.smoke\n",
+            Some("customer.smoke"),
+            FileList::Known(vec![
+                "mobile/src/components/provider/ProviderHome.js".into(),
+                "qa/e2e/maestro/flows/negative/recovery.yaml".into(),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(d.flows, "customer.smoke");
+        assert_eq!(d.note, NOTE_EXPLICIT);
+    }
+
+    #[test]
+    fn empty_derivation_falls_back_and_logs_a_reason() {
+        let no_hit = decide(
+            "/src/nixer-app",
+            "proof",
+            "prove",
+            None,
+            FileList::Known(vec!["README.md".into(), "mobile/App.js".into()]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_hit.note, NOTE_FALLBACK_NO_HIT);
+        assert_eq!(no_hit.flows, embedded().suite.join(","));
+
+        let no_pr = decide(
+            "/src/nixer-app",
+            "proof",
+            "prove",
+            None,
+            FileList::Missing,
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_pr.note, NOTE_FALLBACK_NO_PR);
+        assert_eq!(no_pr.flows, no_hit.flows);
+
+        let empty_diff = decide(
+            "/src/nixer-app",
+            "proof",
+            "prove",
+            None,
+            FileList::Known(vec![]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(empty_diff.note, NOTE_FALLBACK_EMPTY_DIFF);
+
+        let gh = decide(
+            "/src/nixer-app",
+            "proof",
+            "prove",
+            None,
+            FileList::Unreadable,
+            None,
+        )
+        .unwrap();
+        assert_eq!(gh.note, NOTE_FALLBACK_GH);
+
+        let mut custom = embedded();
+        custom.repos = vec!["other-app".into()];
+        custom.suite = vec!["customer.smoke".into(), "provider.smoke".into()];
+        let unknown = decide(
+            "/src/nixer-app",
+            "proof",
+            "prove",
+            None,
+            FileList::Known(vec!["mobile/src/components/provider/ProviderHome.js".into()]),
+            Some(&custom),
+        )
+        .unwrap();
+        assert_eq!(unknown.note, NOTE_FALLBACK_UNKNOWN);
+        assert_eq!(unknown.flows, "customer.smoke,provider.smoke");
+    }
+
+    #[test]
+    fn non_proof_stores_and_ignores_and_coding_is_not_a_lane() {
+        let stored = decide(
+            "/src/acme",
+            "proof",
+            "loop-flows: provider.smoke\n",
+            Some("customer.smoke,provider.smoke"),
+            FileList::Missing,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stored.flows, "customer.smoke,provider.smoke");
+        assert_eq!(stored.note, NOTE_IGNORED);
+
+        let absent = decide("/src/acme", "", "hello", None, FileList::Missing, None).unwrap();
+        assert!(absent.flows.is_empty());
+        assert!(absent.note.is_empty());
+
+        let coding = decide(
+            "/src/nixer-app",
+            "atr:code,proof",
+            "",
+            Some("customer.smoke"),
+            FileList::Missing,
+            None,
+        )
+        .unwrap();
+        assert_eq!(coding.note, NOTE_IGNORED);
+
+        let bad = decide(
+            "/src/acme",
+            "",
+            "",
+            Some("not-a-flow"),
+            FileList::Missing,
+            None,
+        )
+        .unwrap_err();
+        assert!(bad.contains("unknown loop-flows"), "{bad}");
+
+        let task = Task {
+            loop_flows: stored.flows.clone(),
+            loop_flows_note: stored.note.clone(),
+            ..Task::default()
+        };
+        assert!(injection_for_task(&task).is_none());
+        assert!(env_value(&task).is_none());
+    }
+
+    #[test]
+    fn phase_plan_is_one_full_pass_plus_five_touched_loops() {
+        let suite = vec!["a".into(), "b".into(), "c".into()];
+        let touched = vec!["b".into()];
+        let phases = phase_plan(&suite, &touched, DEFAULT_LOOP_COUNT);
+        assert_eq!(phases.len(), 6);
+        assert_eq!(phases[0].name, "full");
+        assert_eq!(phases[0].flows, suite);
+        for (i, phase) in phases.iter().enumerate().skip(1) {
+            assert_eq!(phase.name, format!("loop{i}"));
+            assert_eq!(phase.flows, touched);
+        }
+        let custom = phase_plan(&suite, &touched, 0);
+        assert_eq!(custom.len(), 1 + DEFAULT_LOOP_COUNT as usize);
+        let block = prompt_block(&embedded(), "customer.smoke,provider.smoke");
+        assert!(block.contains("## Proof scope (E-ATR-PROOF-SCOPE)"));
+        assert!(block.contains("1–4/5 is FLAKY (not PASS)"));
+        assert!(block.contains("ATR_LOOP_FLOWS=customer.smoke,provider.smoke"));
+        assert!(block.contains("Do not rewrite the brief above."));
+        let active = Task {
+            repo: Some("/src/nixer-app".into()),
+            loop_flows: "customer.smoke".into(),
+            loop_flows_note: NOTE_EXPLICIT.into(),
+            ..Task::default()
+        };
+        let injected = injection_for_task(&active).unwrap();
+        assert!(injected.contains("loop1..loop5: customer.smoke"));
+        assert_eq!(env_value(&active).as_deref(), Some("customer.smoke"));
+    }
+
+    #[test]
+    fn pr_identity_precedence_helpers() {
+        assert_eq!(pr_from_labels("for:atr, pr-347, proof"), Some(347));
+        assert_eq!(pr_from_labels("PR:12"), Some(12));
+        assert_eq!(pr_from_body("pr: 88\n"), Some(88));
+        assert_eq!(
+            pr_from_body("see https://github.com/acme/nixer-app/pull/15/files"),
+            Some(15)
+        );
+        assert!(pr_from_body("Source: GitHub acme/nixer-app#15").is_none());
+    }
+
+    #[test]
+    fn repo_basename_recognises_nixer_app_only() {
+        assert!(is_nixer_repo("/home/src/nixer-app"));
+        assert!(is_nixer_repo("acme/nixer-app"));
+        assert!(is_nixer_repo("Nixer-App"));
+        assert!(!is_nixer_repo("nixer-app-ios"));
+        assert!(!is_nixer_repo(""));
+        assert!(!is_nixer_repo("/tmp/acme-lane-test"));
+    }
+
+    #[test]
+    fn override_file_replaces_the_built_in_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("nixer-app");
+        std::fs::create_dir_all(root.join(".atr")).unwrap();
+        std::fs::write(
+            root.join(".atr/proof-scope.toml"),
+            "loop_count = 5\nrepos = [\"nixer-app\"]\nsuite = [\"customer.smoke\", \"provider.smoke\"]\n[[rule]]\nflow = \"customer.smoke\"\nglobs = [\"**/*home*\"]\n",
+        )
+        .unwrap();
+        let loaded = load_scope(Some(root.to_str().unwrap()));
+        assert_eq!(loaded.suite.len(), 2);
+        let bad = root.join("qa/e2e");
+        std::fs::remove_dir_all(root.join(".atr")).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("proof-scope.toml"), "this is not toml [[[").unwrap();
+        let fell = load_scope(Some(root.to_str().unwrap()));
+        assert_eq!(fell.suite, embedded().suite);
+    }
+
+    #[test]
+    fn scrub_drops_token_shapes_and_caps_length() {
+        let raw = format!("ghp_{} boom {}", "A".repeat(20), "x".repeat(400));
+        let got = scrub(&raw);
+        assert!(!got.contains("ghp_"));
+        assert!(got.len() <= 180);
+        assert!(got.starts_with("boom"));
+    }
+
+    fn temp_cfg(dir: &Path) -> (crate::config::Config, PathBuf) {
+        let cfg_path = dir.join("config.toml");
+        let prompt = dir.join("p.md");
+        std::fs::write(&prompt, "p\n").unwrap();
+        let repo = dir.join("nixer-app");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{repo}"
+system_prompt_file = "{prompt}"
+display_timezone = "UTC"
+[github]
+cli = "/no/such/gh-proof-scope"
+repo = "acme/nixer-app"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+                db = dir.join("s.db").display(),
+                root = dir.display(),
+                repo = repo.display(),
+                prompt = prompt.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = crate::config::load_config(&cfg_path).unwrap();
+        (cfg, cfg_path)
+    }
+
+    #[test]
+    fn prepare_uses_a_supplied_file_list_and_does_not_spawn_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = temp_cfg(dir.path());
+        let repo = cfg.repo_path.display().to_string();
+        let hit = prepare(PrepareOpts {
+            repo: &repo,
+            labels: "proof",
+            body: "prove",
+            issue: Some(12),
+            explicit: None,
+            pr: Some(12),
+            changed_files: Some(vec!["README.md".into()]),
+            cfg: &cfg,
+            config_path: &cfg_path,
+        })
+        .unwrap();
+        assert_eq!(hit.note, NOTE_FALLBACK_NO_HIT);
+
+        let no_pr = prepare(PrepareOpts {
+            repo: &repo,
+            labels: "atr:test",
+            body: "prove",
+            issue: None,
+            explicit: None,
+            pr: None,
+            changed_files: None,
+            cfg: &cfg,
+            config_path: &cfg_path,
+        })
+        .unwrap();
+        assert_eq!(no_pr.note, NOTE_FALLBACK_NO_PR);
+
+        let gh = prepare(PrepareOpts {
+            repo: &repo,
+            labels: "proof",
+            body: "prove",
+            issue: None,
+            explicit: None,
+            pr: Some(9),
+            changed_files: None,
+            cfg: &cfg,
+            config_path: &cfg_path,
+        })
+        .unwrap();
+        assert_eq!(gh.note, NOTE_FALLBACK_GH);
+
+        let ignored = prepare(PrepareOpts {
+            repo: "/tmp/acme",
+            labels: "proof",
+            body: "",
+            issue: None,
+            explicit: Some("customer.smoke"),
+            pr: None,
+            changed_files: None,
+            cfg: &cfg,
+            config_path: &cfg_path,
+        })
+        .unwrap();
+        assert_eq!(ignored.note, NOTE_IGNORED);
+        assert_eq!(ignored.flows, "customer.smoke");
+    }
+
+    #[test]
+    fn migration_persists_loop_flows_on_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let db = crate::db::Db::open(&path).unwrap();
+        db.upsert_task("k", "/src/nixer-app", Some(3)).unwrap();
+        let fresh = db.get_task("k").unwrap().unwrap();
+        assert!(fresh.loop_flows.is_empty());
+        assert!(fresh.loop_flows_note.is_empty());
+        db.set_loop_flows("k", "customer.smoke,provider.smoke", NOTE_EXPLICIT)
+            .unwrap();
+        let t = db.get_task("k").unwrap().unwrap();
+        assert_eq!(t.loop_flows, "customer.smoke,provider.smoke");
+        assert_eq!(t.loop_flows_note, NOTE_EXPLICIT);
+        let view = crate::output::with_task_model(serde_json::json!({"key": "k"}), &t);
+        assert_eq!(view["loop_flows"], "customer.smoke,provider.smoke");
+        assert_eq!(view["loop_flows_note"], NOTE_EXPLICIT);
+    }
+}

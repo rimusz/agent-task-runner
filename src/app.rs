@@ -142,6 +142,14 @@ pub struct SubmitOpts {
     pub stall_resumes: Option<u32>,
     /// Per-task overflow-on-cap. `None` = inherit.
     pub overflow_on_cap: Option<bool>,
+    /// Explicit `--loop-flows`. `None` = absent (brief field or derivation).
+    /// `Some` wins over the brief, including an empty string.
+    pub loop_flows: Option<String>,
+    /// Pull request number used when deriving touched flows.
+    pub pr: Option<u64>,
+    /// Changed files for derivation. `None` lists them with `gh` when needed.
+    /// `Some` is used as-is and never fetches.
+    pub changed_files: Option<Vec<String>>,
 }
 
 impl Shared {
@@ -275,6 +283,43 @@ impl Shared {
             None if shadow => crate::shadow::shadow_repo_path(&cfg).display().to_string(),
             None => cfg.repo_path.display().to_string(),
         };
+        // New tasks, and an explicit --loop-flows on a follow-up, decide the
+        // proof scope before any row is written so a bad list leaves no task.
+        let scope_decision = if existing.is_none() || opts.loop_flows.is_some() {
+            let labels_for_scope = if !opts.labels.trim().is_empty() {
+                opts.labels.trim().to_string()
+            } else {
+                existing
+                    .as_ref()
+                    .map(|t| t.labels.clone())
+                    .unwrap_or_default()
+            };
+            let repo_for_scope = if !repo.is_empty() {
+                repo.clone()
+            } else {
+                existing
+                    .as_ref()
+                    .and_then(|t| t.repo.clone())
+                    .unwrap_or_default()
+            };
+            let issue_for_scope = issue.or_else(|| existing.as_ref().and_then(|t| t.issue));
+            match crate::proof_scope::prepare(crate::proof_scope::PrepareOpts {
+                repo: &repo_for_scope,
+                labels: &labels_for_scope,
+                body,
+                issue: issue_for_scope,
+                explicit: opts.loop_flows.as_deref(),
+                pr: opts.pr,
+                changed_files: opts.changed_files.clone(),
+                cfg: &cfg,
+                config_path: &self.config_path,
+            }) {
+                Ok(d) => Some(d),
+                Err(e) => bail!("{e}"),
+            }
+        } else {
+            None
+        };
         self.db.upsert_task_spec(
             key,
             &repo,
@@ -313,6 +358,11 @@ impl Shared {
         }
         if opts.overflow_on_cap.is_some() {
             self.db.set_overflow_on_cap(key, opts.overflow_on_cap)?;
+        }
+        if let Some(d) = scope_decision.as_ref() {
+            if !d.flows.is_empty() || !d.note.is_empty() {
+                self.db.set_loop_flows(key, &d.flows, &d.note)?;
+            }
         }
         if let Some(h) = opts
             .provider_hint
@@ -790,6 +840,9 @@ impl Shared {
                 {
                     why = reason;
                 }
+            }
+            if why.is_empty() && !t.loop_flows_note.is_empty() {
+                why = t.loop_flows_note.clone();
             }
             let (elapsed, elapsed_s) = match open {
                 Some(r) => (

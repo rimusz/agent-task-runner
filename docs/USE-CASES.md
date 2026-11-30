@@ -122,13 +122,16 @@ Queue **one platform per task**, wait for it to finish, then queue the next. Do 
 
 Pin the worker with `--provider` and keep it there when the wall-clock cap is hit (`--overflow-on-cap false`). Give a long `--run-timeout`, tag the task `--labels proof`, and put the brief in `--body-file`. The brief pins the head SHA, the pass criteria for that one platform, and the evidence path.
 
+For a `nixer-app` proof lane atr does not depend on the brief rewriting SCORE or DONE WHEN. It runs one full pass of the Dev Client suite, then 5 loops of only the flows the pull request touches (5/5 PASS, 1–4/5 FLAKY, 0/5 FAIL). Name them with `--loop-flows customer.smoke,provider.smoke` or a brief line `loop-flows: customer.smoke,provider.smoke`. When both are absent, atr derives the set from the PR. The worker reads `ATR_LOOP_FLOWS`.
+
 Before the flows: `adb kill-server` then `adb start-server`, check the device is online, `pm clear` after install, and take a device lock so nothing else drives it.
 
 The verdict should report counts per platform, the first real failure, the evidence path, elapsed time, and keep infrastructure failures separate from app failures.
 
 ```bash
 atr add --provider claude --overflow-on-cap false --run-timeout 3h \
-  --labels proof --body-file ios-brief.md --repo ~/src/my-repo
+  --labels proof --loop-flows customer.smoke,provider.smoke \
+  --body-file ios-brief.md --repo ~/src/nixer-app
 # wait until that task is done, then:
 atr add --provider claude --overflow-on-cap false --run-timeout 3h \
   --labels proof --body-file android-brief.md --repo ~/src/my-repo

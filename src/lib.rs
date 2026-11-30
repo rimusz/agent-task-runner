@@ -44,6 +44,7 @@ pub mod plugin;
 pub mod presets;
 pub mod probe;
 pub mod prompt;
+pub mod proof_scope;
 pub mod providers;
 pub mod providers_edit;
 pub mod quota;

@@ -112,6 +112,9 @@ pub fn snapshot_period(
             } else if !t.deps.is_empty() {
                 j["reason"] = json!(format!("after {}", t.deps));
             }
+            if j["reason"].is_null() && !t.loop_flows_note.is_empty() {
+                j["reason"] = json!(t.loop_flows_note);
+            }
             queued.push(j);
         }
     }
@@ -402,6 +405,8 @@ fn task_json(shared: &Shared, cfg: &Config, t: &crate::db::Task, state: &str) ->
         "retry_reason": t.retry_reason,
         "retry_next_at": t.retry_next_at,
         "check_only": t.check_only,
+        "loop_flows": t.loop_flows,
+        "loop_flows_note": t.loop_flows_note,
     })
 }
 

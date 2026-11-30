@@ -602,6 +602,15 @@ atr add --provider claude --labels proof --run-timeout 3h --stall-resumes 4 \
 `tasks.labels` (GitHub issue labels, `--labels`, HTTP/MCP `labels`)
 case-insensitively.
 
+`--labels proof` on a repo other than `nixer-app` is this timeout and class
+label. It does not start the Dev Client proof scope. That scope applies when
+the repo basename is `nixer-app` and the labels include `proof` and/or
+`atr:test` (or `[hub] proof_class_label`) and not `atr:code`. See
+[Proof scope](HOW-IT-WORKS.md#proof-scope). The touched-flow list is
+`atr add --loop-flows customer.smoke,provider.smoke` or a brief line
+`loop-flows: customer.smoke,provider.smoke`. The default map is
+`config/proof-scope.toml`.
+
 ### Serve restart recovery
 
 ```toml

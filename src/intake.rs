@@ -64,6 +64,10 @@ pub struct CreateIn {
     pub run_timeout: String,
     pub stall_resumes: Option<u32>,
     pub overflow_on_cap: Option<bool>,
+    /// Explicit loop-flows list. `None` = absent. `Some` wins over the brief.
+    pub loop_flows: Option<String>,
+    /// Pull request number used when deriving touched flows.
+    pub pr: Option<u64>,
     pub files: Vec<AttachFile>,
     pub idempotency_key: Option<String>,
     /// MCP uses the watch-repo name as the allocated-key prefix when that
@@ -432,6 +436,9 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             run_timeout: spec.run_timeout.clone(),
             stall_resumes: spec.stall_resumes,
             overflow_on_cap: spec.overflow_on_cap,
+            loop_flows: spec.loop_flows.clone(),
+            pr: spec.pr,
+            changed_files: None,
         },
         spec.model.as_deref(),
     ) {
@@ -440,6 +447,10 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             remove_attachments(&cfg.state_db, &key);
             if let Some(id_key) = spec.idempotency_key.as_deref() {
                 let _ = shared.db.delete_idempotency(id_key);
+            }
+            let msg = e.to_string();
+            if msg.contains("loop-flows") {
+                return Err(CreateError::BadRequest(msg));
             }
             return Err(CreateError::Internal(e));
         }
@@ -621,6 +632,17 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     }
     if let Some(v) = spec.overflow_on_cap {
         put(&mut h, b"overflow_on_cap", if v { b"1" } else { b"0" });
+    }
+    if let Some(v) = spec
+        .loop_flows
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put(&mut h, b"loop_flows", v.as_bytes());
+    }
+    if let Some(n) = spec.pr {
+        put(&mut h, b"pr", n.to_string().as_bytes());
     }
     for f in &spec.files {
         put(&mut h, b"file.name", f.name.as_bytes());
@@ -1059,5 +1081,44 @@ cli = "/bin/true"
         assert!(s.db.get_task(&out.key).unwrap().unwrap().check_only);
         let out = create(&s, off).unwrap();
         assert!(!s.db.get_task(&out.key).unwrap().unwrap().check_only);
+    }
+
+    #[test]
+    fn loop_flows_changes_idempotency_hash_only_when_set() {
+        let with = CreateIn {
+            loop_flows: Some("customer.smoke".into()),
+            ..spec("x")
+        };
+        let blank = CreateIn {
+            loop_flows: Some("  ".into()),
+            ..spec("x")
+        };
+        let none = spec("x");
+        let pr = CreateIn {
+            pr: Some(12),
+            ..spec("x")
+        };
+        assert_ne!(request_hash(&with, "t"), request_hash(&none, "t"));
+        assert_eq!(request_hash(&blank, "t"), request_hash(&none, "t"));
+        assert_ne!(request_hash(&pr, "t"), request_hash(&none, "t"));
+    }
+
+    #[test]
+    fn unknown_loop_flows_is_a_bad_request_and_writes_no_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+        let err = create(
+            &s,
+            CreateIn {
+                loop_flows: Some("nope".into()),
+                ..spec("x")
+            },
+        )
+        .unwrap_err();
+        match err {
+            CreateError::BadRequest(msg) => assert!(msg.contains("unknown loop-flows"), "{msg}"),
+            other => panic!("expected bad request, got {other:?}"),
+        }
+        assert!(s.db.list_tasks().unwrap().is_empty());
     }
 }

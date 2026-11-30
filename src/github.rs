@@ -137,7 +137,7 @@ async fn poll_repo(
                 let needs = crate::task::needs_from_labels(&labels);
                 let (provider_hint, model) =
                     crate::task::label_overrides(cfg, &key, &labels, &needs);
-                shared.submit_with_model(
+                if let Err(e) = shared.submit_with_model(
                     &key,
                     &body,
                     "github",
@@ -161,7 +161,14 @@ async fn poll_repo(
                         ..Default::default()
                     },
                     model.as_deref(),
-                )?;
+                ) {
+                    let msg = e.to_string();
+                    if msg.contains("loop-flows") {
+                        tracing::warn!(issue = issue.number, "{msg}");
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
             if !labels.is_empty() {
                 let _ = shared.db.set_task_labels(&key, &labels.join(","));
