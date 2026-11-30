@@ -366,6 +366,7 @@ pub async fn run_cli(
     if dir_workspace {
         crate::providers::apply_dir_confinement(provider, &mut spec, worktree);
     }
+    let mut atr_loop_flows = None;
     if let Ok(Some(task)) = db.get_task(task_key) {
         if crate::deny::applies(cfg, &task) {
             crate::deny::apply_to_spec(
@@ -374,6 +375,7 @@ pub async fn run_cli(
                 &crate::deny::effective_rules(&cfg.telegram.deny),
             );
         }
+        atr_loop_flows = crate::proof_scope::env_value(&task);
     }
     tracing::info!(
         provider = %provider.name,
@@ -397,6 +399,9 @@ pub async fn run_cli(
 
     let mut cmd = agent_command(&spec);
     cmd.env("ATR_PROVIDER", &provider.name);
+    if let Some(flows) = atr_loop_flows {
+        cmd.env("ATR_LOOP_FLOWS", flows);
+    }
     if let Some(extra) = path_prepend {
         let mut path = extra.display().to_string();
         if let Ok(old) = std::env::var("PATH") {

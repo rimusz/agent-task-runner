@@ -381,6 +381,8 @@ fn tool_schema(name: &str) -> Value {
                 "run_timeout": {"type": "string", "description": "Per-task run wall-clock cap (90m, 3h). Empty inherits provider/label/default."},
                 "stall_resumes": {"type": "integer", "description": "Per-task same-session resume budget after a cap or stall"},
                 "overflow_on_cap": {"type": "boolean", "description": "Overflow to another provider when the run cap is exhausted"},
+                "loop_flows": {"type": "string", "description": "Comma-separated Dev Client flow ids for a Nixer proof lane, e.g. customer.smoke,provider.smoke. Unknown or empty tokens are an error. Stored and ignored when the task is not a Nixer proof lane."},
+                "pr": {"type": "integer", "description": "Pull request number used to derive touched flows when loop_flows is omitted"},
                 "hint": {"type": "string"},
                 "idempotency_key": {"type": "string", "description": "Optional. Same key + same request returns the existing task; same key + different body/files is a conflict."},
                 "files": {
@@ -537,6 +539,21 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+/// Present even when the string is empty, so an explicit empty list is rejected.
+fn arg_loop_flows(args: &Value) -> Option<String> {
+    for k in ["loop_flows", "loop-flows"] {
+        if let Some(v) = args.get(k) {
+            if v.is_null() {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn arg_str(args: &Value, keys: &[&str]) -> Option<String> {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
@@ -642,6 +659,8 @@ fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok()),
             overflow_on_cap: args.get("overflow_on_cap").and_then(|v| v.as_bool()),
+            loop_flows: arg_loop_flows(args),
+            pr: args.get("pr").and_then(|v| v.as_u64()).filter(|n| *n > 0),
             files,
             idempotency_key: arg_str(args, &["idempotency_key", "idempotencyKey"]),
             repo_named_prefix: true,
@@ -1034,6 +1053,33 @@ cli = "/bin/true"
         let t = s.db.get_task("task-hinted").unwrap().unwrap();
         assert_eq!(t.provider_hint, "grok");
         assert_eq!(t.status, "queued");
+    }
+
+    #[tokio::test]
+    async fn add_task_accepts_loop_flows_and_rejects_unknown_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path());
+        let bad = handle_raw(
+            &s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Bad","body":"x","loop_flows":"nope"}}}"#,
+        )
+        .await;
+        assert_eq!(bad[0]["result"]["isError"], true, "{}", bad[0]);
+        let text = bad[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(text.contains("unknown loop-flows"), "{text}");
+        assert!(s.db.list_tasks().unwrap().is_empty());
+        let add = handle_raw(
+            &s,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Flows","body":"x","loop_flows":"customer.smoke, provider.smoke","pr":347}}}"#,
+        )
+        .await;
+        assert_eq!(add[0]["result"]["isError"], false, "{}", add[0]);
+        let tasks = s.db.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].loop_flows, "customer.smoke,provider.smoke");
+        assert_eq!(tasks[0].loop_flows_note, crate::proof_scope::NOTE_IGNORED);
     }
 
     #[tokio::test]

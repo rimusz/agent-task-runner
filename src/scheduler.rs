@@ -1585,6 +1585,9 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
             rendered =
                 crate::task::insert_before_messages(&rendered, crate::task::check_only_note());
         }
+        if let Some(block) = crate::proof_scope::injection_for_task(&task) {
+            rendered = crate::task::insert_before_messages(&rendered, &block);
+        }
         // Repo lessons go in the per-task tail (never the cached prefix), on
         // first runs only, and never for plan/review/reflect or the assistant.
         if let Some((block, ids)) = crate::lessons::block_for_task(
