@@ -418,6 +418,26 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
     }
 
     #[tokio::test]
+    async fn a_class_label_on_the_issue_is_kept_on_both_lane_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        lane_issue(
+            dir.path(),
+            r#"{"name":"atr:m1:ios"},{"name":"atr:m1:android"},{"name":"atr:test"}"#,
+        );
+        let s = shared(dir.path(), LANE_EXTRA);
+        poll_once(&s).await.unwrap();
+        for key in ["acme-5-ios", "acme-5-android"] {
+            let t = s.db.get_task(key).unwrap().expect(key);
+            let labels: Vec<&str> = t.labels.split(',').map(str::trim).collect();
+            assert!(
+                labels.contains(&"atr:test"),
+                "{key} labels {labels:?} should keep the class label"
+            );
+            assert!(labels.iter().any(|l| l.starts_with("atr:m1:")));
+        }
+    }
+
+    #[tokio::test]
     async fn both_lane_labels_give_two_tasks_for_one_issue_on_one_worker() {
         let dir = tempfile::tempdir().unwrap();
         lane_issue(

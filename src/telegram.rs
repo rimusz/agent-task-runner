@@ -3093,6 +3093,10 @@ fn format_providers(shared: &Shared) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    for list in cfg.class_lists() {
+        out.push_str(&list.line());
+        out.push('\n');
+    }
     sanitize(&out, &[])
 }
 

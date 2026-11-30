@@ -11,8 +11,26 @@ GitHub tokens and `gh`: [GITHUB.md](GITHUB.md).
 
 A `[[provider]]` block can be just `name` + `kind`. CLI path, flags, and
 `reported_usage` are filled from the kind. Order in the file is the failover
-order. A bare `atr` / `atr tui` / `atr ask` follows the session pin, then
-`--provider`, then optional `[tui] providers`, then this list. Serve
+order. A task is picked in this order: a strict model pin (always, even
+outside a class list), then the Telegram assistant list for a `tg<chat>` task
+(unchanged), then the driver role / task provider / soft hint (`provider:` or
+`--provider`; skipped when it sits outside a strict class list, and allowed
+to win when it sits inside one), then a label class list
+(`[labels.<name>] providers` on a label the task already carries; `needs:`
+still filters it; a strict list never falls through, a non-strict list does
+when nothing on it can run), then the TUI list, then this global order.
+Failover stops at the end of a strict list. A task with two class labels
+(two `[labels.<name>]` blocks that each name a provider list) never starts:
+it is `needs_attention` with reason `more than one class label: a, b (one allowed)`,
+which `atr status` and the dashboard show like any other reason. `atr add --labels`,
+`POST /tasks` and MCP `add_task` reject that set up front. On a hub, an intake
+label may be the class label (`atr:test`, `atr:code`): the claim keeps it, and
+the end of the cycle removes it so the next poll does not claim the same issue
+again. Runnable order is label
+`priority` (lower first, unset counts as 0), then cache window, then
+same-provider batch, then age. A bare `atr` / `atr tui` / `atr ask` follows
+the session pin, then `--provider`, then any class list, then optional
+`[tui] providers`, then this list. Serve
 never auto-dispatches `cli-*` TUI sessions. TUI and serve share `state.db`:
 each process registers as an owner (pid + start token) and stamps the runs
 it starts. `reap_orphans_at_start` and `reconcile` skip a run whose owner

@@ -70,6 +70,17 @@ struct Cache {
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
+/// Serializes tests that read or write [`CACHE`]. The cache is process-global,
+/// so a parallel `cache_put` otherwise changes another test's status table.
+#[cfg(test)]
+pub(crate) static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Poison-tolerant. A panicked holder must not wedge the rest of the suite.
+#[cfg(test)]
+pub(crate) fn test_cache_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn cache_clear() {
     *CACHE.lock().expect("plan cache") = None;
 }
@@ -2012,6 +2023,7 @@ mod tests {
 
     #[test]
     fn codex_api_key_line_has_no_unknown_prefix() {
+        let _plan_cache = test_cache_lock();
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();
         std::fs::write(

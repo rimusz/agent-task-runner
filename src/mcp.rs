@@ -1236,6 +1236,36 @@ cli = "/bin/true"
     }
 
     #[tokio::test]
+    async fn add_task_rejects_two_class_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path());
+        {
+            let mut cfg = s.config.write().unwrap();
+            for name in ["atr:code", "atr:test"] {
+                cfg.labels.insert(
+                    name.into(),
+                    crate::config::LabelPolicy {
+                        providers: Some(vec!["claude".into()]),
+                        ..crate::config::LabelPolicy::default()
+                    },
+                );
+            }
+        }
+        let add = handle_raw(
+            &s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_task","arguments":{"body":"x","labels":"atr:test,atr:code"}}}"#,
+        )
+        .await;
+        assert_eq!(add[0]["result"]["isError"], true, "{}", add[0]);
+        let text = add[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("more than one class label: atr:test, atr:code (one allowed)"),
+            "{text}"
+        );
+        assert!(s.db.list_tasks().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn add_task_rejects_oversized_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");

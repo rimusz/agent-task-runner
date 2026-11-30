@@ -725,6 +725,16 @@ impl Db {
                 at TEXT NOT NULL,
                 PRIMARY KEY (repo, issue)
             );
+            -- One row per hub note (multi-class comment, class-label release).
+            -- Extra table: a 0.1.66 binary never reads or drops it.
+            CREATE TABLE IF NOT EXISTS hub_notes (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                sig TEXT NOT NULL,
+                at TEXT NOT NULL,
+                PRIMARY KEY (repo, issue, kind, sig)
+            );
             "#,
         )?;
         // One owner task per pool worktree. Released when that task is no
@@ -3348,6 +3358,39 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// `created` of the current lane rows: one claim writes one timestamp.
+    pub fn hub_cycle_id(&self, repo: &str, issue: i64) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT created FROM hub_lanes WHERE repo = ?1 AND issue = ?2 ORDER BY created LIMIT 1",
+                params![repo, issue],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// True when this issue+kind+signature was already recorded.
+    pub fn hub_noted(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Record a hub note. A repeat of the same signature is a no-op.
+    pub fn hub_note(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![repo, issue, kind, sig, now_rfc3339()],
+        )?;
+        Ok(())
     }
 
     pub fn hub_set_wake(

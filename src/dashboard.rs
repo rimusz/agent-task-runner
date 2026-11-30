@@ -170,6 +170,50 @@ pub fn snapshot_period(
         }
     }
 
+    // A task parked before it ever started (no run row) still shows, with the
+    // same reason `atr status` reads from `result_text`.
+    let have_run: std::collections::HashSet<String> = finished
+        .iter()
+        .filter_map(|j| j.get("key").and_then(|k| k.as_str()).map(str::to_string))
+        .collect();
+    for t in &tasks {
+        if t.status != "needs_attention" || have_run.contains(t.key.as_str()) {
+            continue;
+        }
+        if inflight.contains_key(&t.key) {
+            continue;
+        }
+        if let Some(f) = repo {
+            if !cfg.task_matches_repo(t, f) {
+                continue;
+            }
+        }
+        let reason = t
+            .result_text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        finished.push(json!({
+            "key": t.key,
+            "repo": short_repo(t.repo.as_deref()),
+            "provider": t.provider.clone().unwrap_or_else(|| "-".into()),
+            "model": "-",
+            "elapsed": "-",
+            "state": "needs_attention",
+            "result": "needs_attention",
+            "reason": reason,
+            "finished_at": tz.format_str(&t.updated),
+            "ended_utc": t.updated,
+            "tokens": 0,
+            "cost_usd": Value::Null,
+            "prompt": t.title,
+            "result_url": format!("tasks/{}/result", t.key),
+            "title": t.title,
+        }));
+    }
+
     let since_5h = crate::rfc3339::millis(now - SignedDuration::from_hours(5));
     let since_7d = crate::rfc3339::millis(now - SignedDuration::from_hours(24 * 7));
     let stats_5h = shared.db.provider_run_stats(&since_5h).unwrap_or_default();
@@ -301,6 +345,7 @@ pub fn snapshot_period(
         "listen": cfg.listen,
         "intake_paused": shared.intake_paused.load(std::sync::atomic::Ordering::Relaxed),
         "driver": cfg.driver_name(),
+        "class_lists": cfg.class_lists_value(),
         "stats_today": stats_today,
         "health": health(&cfg, &shared.config_path, now),
         "selfheal": crate::selfheal::status_json(shared),
@@ -1371,6 +1416,7 @@ kind = "claude"
 
     #[test]
     fn plan_line_short_dates_drop_billing_and_spark_is_blank() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
         let claude = display_plan_line(
             "unknown: stored claude_stream window resets_at 2026-10-31T17:40:00.000Z has passed; not a current meter; seven_day 4.0% resets 2026-11-28T00:00:00.000Z",
