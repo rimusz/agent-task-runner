@@ -329,9 +329,10 @@ filters task notifies; command replies, health, token-expiry and the daily
 summary stay unfiltered. There is no `/sh` and no Telegram path that execs
 a shell.
 
-`/add [repo|host] [--provider P] [--model M] [--agent A] <prompt>` parses
+`/add [repo|host] [--provider P] [--model M] [--agent A] [--labels a,b] <prompt>` parses
 flags, then posts Confirm (workspace, provider, model, agent, prompt
-preview). Queueing happens only in `handle_add` after Confirm from the
+preview; `labels:` and the class list only when `--labels` is present).
+Two class labels are refused before Confirm. Queueing happens only in `handle_add` after Confirm from the
 same allowed chat. `host` is workspace kind `dir` at `telegram.host_dir`
 (default `~/atr-ops`, created if missing; `mini_dir` is a deprecated
 alias) — not a git worktree, and not the assistant throwaway repo under
@@ -356,6 +357,17 @@ cursor-agent, gemini and spark/opencode have no matching flag. Optional
 `telegram.deny.wrapper` PATH-prepends git/rm/launchctl/sudo shims
 (`deny-bin/` next to the state db, or the hardened worktree `.atr/bin`).
 These are best-effort. GitHub branch protection is the hard backstop.
+
+`[telegram.agent]` (default off) is a separate module. With the table
+absent, the paths above are unchanged. When `enabled = true`, the
+assistant's stable instructions carry the name and persona. Memory and the
+live hub/swarm block are appended after the variable marker on each turn
+(no extra HTTP: worker rows come from the hub's last `/status` poll, and a
+cache older than 5 minutes is labelled stale). Typed `/memory`, `/remember`,
+`/forget`, `/hub`, `/swarm`, `/whoami`, and `/label` exist only then.
+`/forget` and `/label` need Confirm. `/remember` does not. Queued task keys
+live in `queued.json` in the memory dir; a terminal status appends one log
+line. Nothing is added to the database schema.
 
 ## Tincan notifications
 

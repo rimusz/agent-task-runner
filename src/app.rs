@@ -840,7 +840,7 @@ impl Shared {
             });
         }
         let groups = status::assemble_groups(grouped);
-        json!({
+        let mut v = json!({
             "version": crate::VERSION,
             "listen": cfg.listen,
             "timezone": cfg.display_timezone.label,
@@ -876,7 +876,12 @@ impl Shared {
             "planner": cfg.planner.mode.as_str(),
             "review": cfg.review.enabled,
             "cache": cache,
-        })
+        });
+        // telegram agent: counts only, and only while the agent is on.
+        if let Some(extra) = crate::tgagent::dashboard_field(&cfg) {
+            v["telegram_agent"] = extra;
+        }
+        v
     }
 }
 
@@ -1569,6 +1574,11 @@ pub fn format_status_table_opts(shared: &Shared, cli: &StatusCli) -> String {
         .get("telegram_assistant")
         .and_then(crate::dashboard::telegram_assistant_line)
     {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    // telegram agent: one line only while the agent is on.
+    if let Some(line) = crate::tgagent::status_line(&cfg) {
         out.push_str(&line);
         out.push('\n');
     }

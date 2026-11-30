@@ -513,9 +513,14 @@ Commands (allowed private chats only; also registered in the `/` menu via setMyC
 | `/cancel <id>` | cancel a task (asks Confirm) |
 | `/doctor` | `atr doctor`, warn/FAIL lines only |
 | `/tokens` | GitHub tokens: owner, env var, ok/warn/fail, days left — never values |
-| `/add [repo or host] [--provider P] [--model M] [--agent A] <prompt>` | answer-only, an enabled `[[repo]]` git worktree, or the `host` ops dir. Every `/add` waits for Confirm |
+| `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] <prompt>` | answer-only, an enabled `[[repo]]` git worktree, or the `host` ops dir. Every `/add` waits for Confirm. `--labels` is optional and uses the same one-class rule as `atr add --labels` |
 | `/assistant [provider]` | show or set this chat's default assistant provider |
 | `/usage`, `/ui`, `/help` | spend, dashboard link, everything else |
+| whoami, memory, remember TEXT, forget N | only when telegram.agent is enabled. Name and memory; save a fact; forget fact N after Confirm |
+| hub, swarm | only when the agent is on. Queue and workers, no LLM turn |
+| label REPO ISSUE LABEL | only when the agent is on and allow_issue_labels is true. Confirm, then one hub intake label |
+
+When `[telegram.agent]` is enabled the bot also accepts /whoami, /memory, /remember, /forget, /hub, /swarm, and /label (typed with a leading slash). They are absent while the agent is off. /forget and /label wait for Confirm. /remember does not.
 
 Buttons: GitHub auth-failure and token-expiry alerts carry **Run doctor**; the
 assistant's "⏳ working" message carries **Cancel** (only cancels that chat's

@@ -107,6 +107,8 @@ enum Action {
     Add {
         raw: String,
     },
+    /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
+    Agent(crate::tgagent::AgentAction),
 }
 
 struct Pending {
@@ -302,6 +304,8 @@ pub(crate) fn pending_notify_lines() -> Vec<String> {
 }
 
 pub fn flush_due(shared: &Shared) {
+    // telegram agent: settle queued task keys on the existing notify tick (no-op when off).
+    crate::tgagent::on_notify_tick(shared);
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap();
@@ -1031,6 +1035,30 @@ pub fn bot_commands_payload() -> Value {
     json!({"commands": BOT_COMMANDS.iter().map(|(c, d)| json!({"command": c, "description": d})).collect::<Vec<_>>()})
 }
 
+/// Same payload as [`bot_commands_payload`] unless the agent is on, in which
+/// case the extra `/` menu commands are appended. The base list is unchanged.
+fn agent_commands_payload(cfg: &TelegramConfig) -> Value {
+    let mut v = bot_commands_payload();
+    if !cfg.agent.enabled {
+        return v;
+    }
+    let Some(arr) = v.get_mut("commands").and_then(|c| c.as_array_mut()) else {
+        return v;
+    };
+    for (c, d) in [
+        ("whoami", "Name, chat providers, memory"),
+        ("memory", "Show durable memory"),
+        ("remember", "Save a fact: /remember <text>"),
+        ("forget", "Forget fact n (Confirm)"),
+        ("hub", "Hub queue and providers"),
+        ("swarm", "Worker health and jobs"),
+        ("label", "Hub intake label (Confirm)"),
+    ] {
+        arr.push(json!({"command": c, "description": d}));
+    }
+    v
+}
+
 static COMMANDS_SET: OnceLock<()> = OnceLock::new();
 
 fn register_commands_once(cfg: &TelegramConfig) {
@@ -1041,9 +1069,10 @@ fn register_commands_once(cfg: &TelegramConfig) {
         return;
     };
     let url = format!("{}/bot{}/setMyCommands", api_base(cfg), token);
+    let payload = agent_commands_payload(cfg);
     match crate::util::ureq_agent(Duration::from_secs(10))
         .post(&url)
-        .send_json(bot_commands_payload())
+        .send_json(payload)
     {
         Ok(_) => {
             let _ = COMMANDS_SET.set(());
@@ -1137,6 +1166,10 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
         return Ok(Vec::new());
     }
     if text.starts_with('/') {
+        // telegram agent: extra typed commands exist only while the agent is on.
+        if let Some(pages) = crate::tgagent::try_pages(shared, chat, text) {
+            return Ok(pages);
+        }
         let cmd = text.split('@').next().unwrap_or(text).trim();
         if cmd == "/status" || cmd.starts_with("/status ") {
             Ok(status_messages(shared, chat, cmd))
@@ -1157,7 +1190,7 @@ fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     match cmd {
-        "/help" | "/start" => help_outgoing(chat),
+        "/help" | "/start" => help_outgoing(shared, chat),
         "/ui" => {
             let cfg = shared.config.read().unwrap().clone();
             Outgoing {
@@ -1304,12 +1337,12 @@ fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 &format!("Disable {name}?"),
             )
         }
-        _ => help_outgoing(chat),
+        _ => help_outgoing(shared, chat),
     }
 }
 
 fn add_usage() -> String {
-    "usage: /add [repo|host] [--provider P] [--model M] [--agent A] [--check-only] <prompt>\n\
+    "usage: /add [repo|host] [--provider P] [--model M] [--agent A] [--labels a,b] [--check-only] <prompt>\n\
      repo = enabled [[repo]] name (git worktree)\n\
      host = ops dir (telegram.host_dir, default ~/atr-ops)\n\
      omit workspace = answer-only"
@@ -1343,6 +1376,8 @@ struct AddSpec {
     model: Option<String>,
     agent: Option<String>,
     check_only: bool,
+    /// Empty when `--labels` is absent. Additive: today's `/add` lines stay the same.
+    labels: String,
     prompt: String,
 }
 
@@ -1360,6 +1395,7 @@ fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<AddSpec, St
     let mut model = None;
     let mut agent = None;
     let mut check_only = false;
+    let mut labels = String::new();
     let mut i = 0;
     let mut saw_workspace = false;
     while i < tokens.len() {
@@ -1398,6 +1434,13 @@ fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<AddSpec, St
                 "check-only" | "check_only" => {
                     check_only = true;
                     i += 1;
+                }
+                "labels" => {
+                    let Some(v) = value else {
+                        return Err("usage: --labels a,b".into());
+                    };
+                    labels = v.to_string();
+                    i += 2;
                 }
                 _ => return Err(format!("unknown flag --{flag}")),
             }
@@ -1465,6 +1508,7 @@ fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<AddSpec, St
         model,
         agent,
         check_only,
+        labels,
         prompt,
     })
 }
@@ -1482,21 +1526,49 @@ fn add_summary(cfg: &Config, spec: &AddSpec) -> String {
     let agent = spec.agent.as_deref().unwrap_or("(none)");
     let check_only = if spec.check_only { "yes" } else { "no" };
     let preview: String = spec.prompt.chars().take(200).collect();
-    format!(
+    let mut text = format!(
         "Queue this task?\n\nworkspace: {workspace}\nprovider: {provider}\nmodel: {model}\nagent: {agent}\ncheck-only: {check_only}\nprompt: {preview}"
-    )
+    );
+    // `--labels` absent: the summary bytes stay exactly as before.
+    if !spec.labels.is_empty() {
+        let class = cfg
+            .label_policy(&spec.labels)
+            .list_line()
+            .unwrap_or_else(|| "(no class list — global order)".into());
+        text.push_str(&format!("\nlabels: {}\nclass list: {class}", spec.labels));
+    }
+    text
+}
+
+fn class_label_refusal(cfg: &Config, spec: &AddSpec) -> Option<String> {
+    if spec.labels.is_empty() {
+        return None;
+    }
+    match cfg.ensure_one_class_label(&spec.labels) {
+        Ok(()) => None,
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     match parse_add_command(&cfg, raw) {
-        Ok(spec) => confirm(
-            chat,
-            Action::Add {
-                raw: raw.to_string(),
-            },
-            &add_summary(&cfg, &spec),
-        ),
+        Ok(spec) => {
+            if let Some(err) = class_label_refusal(&cfg, &spec) {
+                return Outgoing {
+                    chat_id: chat,
+                    text: err,
+                    markup: None,
+                };
+            }
+            confirm(
+                chat,
+                Action::Add {
+                    raw: raw.to_string(),
+                },
+                &add_summary(&cfg, &spec),
+            )
+        }
         Err(e) => Outgoing {
             chat_id: chat,
             text: e,
@@ -1531,6 +1603,13 @@ fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             }
         }
     };
+    if let Some(err) = class_label_refusal(&cfg, &spec) {
+        return Outgoing {
+            chat_id: chat,
+            text: err,
+            markup: None,
+        };
+    }
     let prompt = spec.prompt.clone();
     let title: String = prompt
         .lines()
@@ -1599,20 +1678,28 @@ fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             after: Vec::new(),
             agent,
             check_only: spec.check_only,
+            labels: spec.labels.clone(),
             ..Default::default()
         },
         model.as_deref(),
     ) {
-        Ok(SubmitOutcome::Accepted) => Outgoing {
-            chat_id: chat,
-            text: format!("queued {key} ({kind_label})"),
-            markup: None,
-        },
-        Ok(SubmitOutcome::Queued) => Outgoing {
-            chat_id: chat,
-            text: format!("queued follow-up on {key} ({kind_label})"),
-            markup: None,
-        },
+        Ok(SubmitOutcome::Accepted) => {
+            // telegram agent: remember the key (no-op unless memory is on).
+            crate::tgagent::note_queued(shared, &key);
+            Outgoing {
+                chat_id: chat,
+                text: format!("queued {key} ({kind_label})"),
+                markup: None,
+            }
+        }
+        Ok(SubmitOutcome::Queued) => {
+            crate::tgagent::note_queued(shared, &key);
+            Outgoing {
+                chat_id: chat,
+                text: format!("queued follow-up on {key} ({kind_label})"),
+                markup: None,
+            }
+        }
         Err(e) => Outgoing {
             chat_id: chat,
             text: format!("{e:#}"),
@@ -1621,10 +1708,15 @@ fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
-fn help_outgoing(chat: i64) -> Outgoing {
+fn help_outgoing(shared: &Shared, chat: i64) -> Outgoing {
+    let mut text = COMMANDS.to_string();
+    // telegram agent: extra help lines only while the agent is on.
+    if shared.config.read().unwrap().telegram.agent.enabled {
+        text.push_str(crate::tgagent::help_extra());
+    }
     Outgoing {
         chat_id: chat,
-        text: COMMANDS.into(),
+        text,
         markup: None,
     }
 }
@@ -1647,6 +1739,16 @@ pub fn is_assistant_key(key: &str) -> bool {
 
 pub fn chat_from_assistant_key(key: &str) -> Option<i64> {
     key.strip_prefix(ASSISTANT_PREFIX)?.parse().ok()
+}
+
+/// Stable assistant prefix: today's suffix, plus the agent persona only when
+/// `[telegram.agent] enabled`. With the agent off this is exactly
+/// [`assistant_stable_suffix`].
+pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String) {
+    prefix.push_str(&assistant_stable_suffix());
+    if cfg.telegram.agent.enabled {
+        prefix.push_str(&crate::tgagent::stable_instructions(cfg));
+    }
 }
 
 /// Stable prompt suffix: skill + no-shell contract. Same bytes every assistant turn.
@@ -1774,14 +1876,17 @@ fn handle_assistant_cmd<'a>(
 
 pub fn ensure_assistant_repo(cfg: &Config) -> Result<PathBuf> {
     let path = cfg.worktree_root.join("_src").join("assistant");
-    if path.join(".git").exists() {
-        return Ok(path);
+    if !path.join(".git").exists() {
+        crate::worktree::init_sample_repo(&path)?;
+        std::fs::write(
+            path.join("README.md"),
+            "atr Telegram assistant workspace. Do not edit files here.\n",
+        )?;
     }
-    crate::worktree::init_sample_repo(&path)?;
-    std::fs::write(
-        path.join("README.md"),
-        "atr Telegram assistant workspace. Do not edit files here.\n",
-    )?;
+    // telegram agent: persona README only while the agent is on.
+    if cfg.telegram.agent.enabled {
+        crate::tgagent::sync_workspace_readme(&path, cfg)?;
+    }
     Ok(path)
 }
 
@@ -1794,7 +1899,7 @@ fn handle_assistant(
     let cfg = shared.config.read().unwrap().clone();
     let ast = &cfg.telegram.assistant;
     if !ast.enabled {
-        return help_outgoing(chat);
+        return help_outgoing(shared, chat);
     }
     let key = assistant_task_key(chat);
     if ast.providers.is_empty()
@@ -1948,7 +2053,15 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
                 .and_then(|r| r.outcome.clone())
         })
         .unwrap_or_else(|| "(no assistant text)".into());
-    let cmds = parse_atr_commands(&raw);
+    let mut cmds = parse_atr_commands(&raw);
+    // telegram agent: /remember and /label are driveable only while the agent is on.
+    if shared.config.read().unwrap().telegram.agent.enabled {
+        for extra in crate::tgagent::extra_commands(&raw) {
+            if !cmds.iter().any(|c| c == &extra) {
+                cmds.push(extra);
+            }
+        }
+    }
     let mut visible = strip_atr_lines(&raw);
     if visible.is_empty() {
         visible = if cmds.is_empty() {
@@ -1963,7 +2076,9 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         markup: None,
     }];
     for cmd in cmds {
-        if cmd == "/add" || cmd.starts_with("/add ") {
+        if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
+            outs.extend(pages);
+        } else if cmd == "/add" || cmd.starts_with("/add ") {
             outs.push(propose_add(shared, chat, &cmd));
         } else {
             outs.push(handle_command(shared, chat, &cmd));
@@ -1994,6 +2109,8 @@ pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome
             send_one(&cfg, o.chat_id, &o.text, o.markup);
         }
     }
+    // telegram agent: turn log + terminal task lines (no-op when the agent is off).
+    crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
 }
 
 pub async fn assistant_snapshot(shared: &Shared) -> String {
@@ -2279,6 +2396,14 @@ fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
     }
 }
 
+pub(crate) fn confirm_agent(
+    chat: i64,
+    action: crate::tgagent::AgentAction,
+    prompt: &str,
+) -> Outgoing {
+    confirm(chat, Action::Agent(action), prompt)
+}
+
 fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
     let id = next_id();
     pending().lock().unwrap().insert(
@@ -2425,6 +2550,7 @@ fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoing {
                 .map(|()| format!("set provider.{name}.model → {model}"))
         }),
         Action::Add { raw } => return handle_add(shared, chat, &raw),
+        Action::Agent(action) => return crate::tgagent::apply_confirmed(shared, chat, action),
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
     Outgoing {

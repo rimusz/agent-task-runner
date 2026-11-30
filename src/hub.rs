@@ -470,6 +470,8 @@ impl Hub<'_> {
             };
             m.insert(w.name.clone(), st);
         }
+        // telegram agent: remember this poll. No extra HTTP. No-op when the hub is off.
+        crate::tgagent::note_worker_poll(self.cfg, &m);
         m
     }
 

@@ -400,6 +400,90 @@ Every outbound Telegram text (assistant replies, task output, notifications,
 (`digits:35+` alphanumerics), `KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=`
 assignments, and Bearer headers. Short or ordinary text is left alone.
 
+`/add` also accepts `--labels a,b` (typed or `ATR: /add … --labels …`).
+The flag is optional. Without it the Confirm summary is unchanged. With it,
+atr uses the same one-class rule as `atr add --labels` (`more than one class
+label: a, b (one allowed)` is refused before Confirm). The Confirm summary
+adds `labels:` and the class list that will pick the provider
+(`class atr:test: claude > grok`, or `(no class list — global order)`).
+Chat turns themselves still use `[telegram.assistant] providers`.
+
+### Telegram agent (`[telegram.agent]`)
+
+Off unless `enabled = true`. Deleting the table is the off switch: no new
+commands, no memory, no extra status or doctor line, and dashboard JSON has
+no `telegram_agent` field. The assistant chat list is unchanged.
+
+```toml
+[telegram.agent]
+enabled = false
+name = "atr"                 # empty = atr
+personality = ""             # empty = built-in persona (concise operator for Rimas)
+persona_file = ""            # wins over personality; a file that looks like a secret is ignored
+allow_issue_labels = false   # /label and ATR: /label
+status_inject_chars = 4000   # cap on the live status block
+
+[telegram.agent.memory]
+enabled = false
+dir = ""                     # empty = <worktree_root>/_src/assistant/memory
+max_inject_chars = 12000
+log_days = 7
+context_files = []           # read-only extras, never written
+```
+
+When it is on, the assistant has a name and persona in the stable prompt
+(so the prefix hash stays put) and, after the variable marker, a `## Memory
+(atr)` block plus a `## atr status (live)` block. Memory is `MEMORY.md`
+(one UTC-dated bullet per fact) and `log/YYYY-MM-DD.md` on the host. The
+directory is mode 0700, files 0600, and a local git repo with no remote
+(committed after each write, never pushed). `/remember` and `ATR: /remember`
+save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
+looks like a token, key, or password is refused and not stored. Turn-log
+lines are redacted the same way.
+
+`/hub` and `/swarm` print the live block with no LLM turn. `/whoami` prints
+the name, the chat provider list, and whether memory is on. `/label <repo>
+<issue> <label>` (Confirm) is refused unless this host is a hub, the repo
+is a hub repo, the label is a hub intake label, and the issue does not
+already carry another class or intake label. One `gh issue edit --add-label`
+runs after Confirm. The bot token is not read into memory.
+
+Only when the agent is on, `atr status` and `atr doctor` add
+`telegram agent: on (<name>, memory <dir>, N facts, M log days)`. Doctor
+warns when the memory directory exists and is not mode 0700. Dashboard JSON
+gains `telegram_agent` with `{name, memory, facts, log_days}` and never the
+memory text.
+
+Mini example (chat on grok then agy; work routed by class list; memory on
+the hub host). Existing installs leave this whole table out.
+
+```toml
+[telegram.assistant]
+enabled = true
+providers = ["grok", "agy"]
+
+[telegram.agent]
+enabled = true
+name = "atr"
+allow_issue_labels = false
+
+[telegram.agent.memory]
+enabled = true
+
+[labels."atr:test"]
+providers = ["claude", "grok"]
+priority = 0
+
+[labels."atr:code"]
+providers = ["claude", "agy"]
+strict = true
+priority = 10
+
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:test", "atr:code"]
+```
+
 A Telegram assistant task (`tg<chat>`) that hits its timeout or stall fails
 only that run. The chat is told it timed out. The provider is not marked
 degraded and other tasks are not retried or failed over. Normal tasks keep

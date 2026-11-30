@@ -1,0 +1,435 @@
+//! Optional Telegram agent: name, persona, durable memory, plain-language
+//! tasks, and a live hub/swarm status block.
+//!
+//! `[telegram.agent] enabled = false` (the default, and the result of deleting
+//! the table) leaves every existing path unchanged. Delete this module and
+//! the marked hook calls to compile back to today's behaviour.
+
+mod label;
+mod memory;
+mod status;
+
+use crate::app::Shared;
+use crate::config::Config;
+use crate::github_auth::redact_secrets;
+use crate::telegram::Outgoing;
+use serde_json::Value;
+
+pub use status::{
+    clear_worker_cache_for_test, note_worker_poll, set_worker_cache_for_test,
+    with_worker_cache_for_test,
+};
+
+/// Confirmed by the existing Telegram Confirm button. No other side effect.
+#[derive(Clone, Debug)]
+pub enum AgentAction {
+    Forget {
+        n: usize,
+    },
+    Label {
+        repo: String,
+        issue: i64,
+        label: String,
+    },
+}
+
+pub fn default_personality(name: &str) -> String {
+    format!(
+        "{name} is a concise, direct, friendly operator for Rimas. \
+Answer in plain language. Give times in UTC with Dubai in brackets (UTC+4). \
+Say plainly when you are unsure. Never invent status."
+    )
+}
+
+fn personality_text(cfg: &Config) -> String {
+    let file = &cfg.telegram.agent.persona_file;
+    if !file.as_os_str().is_empty() {
+        if let Ok(raw) = std::fs::read_to_string(file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let redacted = redact_secrets(trimmed);
+                if redacted == trimmed {
+                    return redacted;
+                }
+            }
+        }
+    }
+    let inline = cfg.telegram.agent.personality.trim();
+    if !inline.is_empty() {
+        return inline.to_string();
+    }
+    default_personality(&cfg.telegram.agent.name)
+}
+
+/// Stable instructions (name + persona + routing). Not placed after
+/// `prompt::VARIABLE_MARKER`, so the prompt-cache prefix stays put while
+/// memory and live status change.
+pub fn stable_instructions(cfg: &Config) -> String {
+    let name = &cfg.telegram.agent.name;
+    let persona = personality_text(cfg);
+    let labels = if cfg.telegram.agent.allow_issue_labels {
+        "For a hub GitHub issue emit exactly one `ATR: /label <repo> <issue> <intake label>`.\n"
+    } else {
+        ""
+    };
+    format!(
+        "\n## {name}\n\
+Name: {name}\n\
+{persona}\n\n\
+You serve the allowed Telegram user. Answer status questions only from the live status block. \
+Say plainly when you are unsure. Never invent queue counts, worker health, or task results.\n\
+For work, emit exactly one `ATR: /add <repo|host> --labels <one class: atr:test|atr:code|atr:go> [--provider P] <prompt>`.\n\
+{labels}\
+Save a durable fact with `ATR: /remember <text>` (no secrets).\n\
+Never ask for or store tokens, keys, passwords, or env values.\n"
+    )
+}
+
+/// Workspace README when the agent is on. The assistant CLI reads this file.
+pub fn sync_workspace_readme(dir: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
+    if !cfg.telegram.agent.enabled {
+        return Ok(());
+    }
+    let mut text = stable_instructions(cfg);
+    if cfg.telegram.agent.memory.enabled {
+        text.push_str(
+            "\nMemory stays on this host (`MEMORY.md` and `log/`). \
+Use `ATR: /remember` for facts. Never store a token, key, password, or env value. \
+Do not push the memory git repo.\n",
+        );
+    }
+    text.push_str("Do not edit files here. Do not use the shell.\n");
+    std::fs::write(dir.join("README.md"), text)?;
+    Ok(())
+}
+
+/// Memory block then live status. Both belong after `VARIABLE_MARKER`.
+pub fn variable_tail(shared: &Shared) -> String {
+    let cfg = shared.config.read().unwrap().clone();
+    if !cfg.telegram.agent.enabled {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mem = memory::inject_block(&cfg);
+    if !mem.is_empty() {
+        out.push_str(&mem);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    let live = status::live_block(shared);
+    if !live.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&live);
+    }
+    redact_secrets(&out)
+}
+
+pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
+    let cfg = shared.config.read().unwrap().clone();
+    if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
+        return;
+    }
+    let user = shared
+        .db
+        .run_prompt(key, run_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let reply = if outcome == "success" {
+        let events = shared.db.events_for_run(run_id).unwrap_or_default();
+        crate::handoff::last_assistant_text(&events).unwrap_or_default()
+    } else {
+        outcome.to_string()
+    };
+    let provider = shared
+        .db
+        .list_runs(Some(key))
+        .ok()
+        .and_then(|rows| rows.into_iter().rev().find(|r| r.id == run_id))
+        .map(|r| r.provider)
+        .unwrap_or_else(|| "-".into());
+    let mut proposed = crate::telegram::parse_atr_commands(&reply);
+    for extra in extra_commands(&reply) {
+        if !proposed.iter().any(|c| c == &extra) {
+            proposed.push(extra);
+        }
+    }
+    let proposed = if proposed.is_empty() {
+        "-".to_string()
+    } else {
+        proposed.join("; ")
+    };
+    let _ = memory::log_turn(&cfg, &provider, &user, &reply, &proposed, "-");
+    let _ = memory::settle(&cfg, &shared.db);
+}
+
+pub fn on_notify_tick(shared: &Shared) {
+    let cfg = shared.config.read().unwrap().clone();
+    if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
+        let _ = memory::settle(&cfg, &shared.db);
+    }
+}
+
+pub fn note_queued(shared: &Shared, key: &str) {
+    let cfg = shared.config.read().unwrap().clone();
+    let _ = memory::note_queued(&cfg, key);
+}
+
+/// `ATR:` lines that exist only while the agent is on.
+pub fn extra_commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let cmd = if let Some(rest) = line
+            .strip_prefix("ATR:")
+            .or_else(|| line.strip_prefix("atr:"))
+        {
+            rest.trim()
+        } else if line.starts_with('/') {
+            line
+        } else {
+            continue;
+        };
+        let name = cmd.split_whitespace().next().unwrap_or("");
+        if matches!(
+            name,
+            "/remember" | "/forget" | "/memory" | "/label" | "/hub" | "/swarm" | "/whoami"
+        ) && !out.iter().any(|c| c == cmd)
+        {
+            out.push(cmd.to_string());
+        }
+    }
+    out
+}
+
+fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
+    let body = redact_secrets(body);
+    let parts = crate::status::split_telegram_text(&body, 3200);
+    if parts.is_empty() {
+        return vec![Outgoing {
+            chat_id: chat,
+            text: "(empty)".into(),
+            markup: None,
+        }];
+    }
+    parts
+        .into_iter()
+        .map(|text| Outgoing {
+            chat_id: chat,
+            text,
+            markup: None,
+        })
+        .collect()
+}
+
+fn one(chat: i64, text: String) -> Vec<Outgoing> {
+    vec![Outgoing {
+        chat_id: chat,
+        text: redact_secrets(&text),
+        markup: None,
+    }]
+}
+
+/// Typed commands and `ATR:` lines. `None` when the agent is off or the
+/// command is not an agent command (caller keeps today's path).
+pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>> {
+    let cfg = shared.config.read().unwrap().clone();
+    if !cfg.telegram.agent.enabled {
+        return None;
+    }
+    let text = raw.split('@').next().unwrap_or(raw).trim();
+    let mut parts = text.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    match cmd {
+        "/whoami" => Some(one(chat, whoami(&cfg))),
+        "/memory" => Some(pages(chat, &memory::show(&cfg))),
+        "/remember" => {
+            let rest = text
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            Some(one(
+                chat,
+                memory::remember(&cfg, rest).unwrap_or_else(|e| e),
+            ))
+        }
+        "/forget" => {
+            let n = parts.next().unwrap_or("");
+            let Ok(n) = n.parse::<usize>() else {
+                return Some(one(chat, "usage: /forget <n>".into()));
+            };
+            if n == 0 {
+                return Some(one(chat, "usage: /forget <n>".into()));
+            }
+            match memory::preview_fact(&cfg, n) {
+                Ok(fact) => Some(vec![crate::telegram::confirm_agent(
+                    chat,
+                    AgentAction::Forget { n },
+                    &format!("Forget fact {n}?\n{fact}"),
+                )]),
+                Err(e) => Some(one(chat, e)),
+            }
+        }
+        "/hub" => Some(pages(chat, &status::hub_text(shared))),
+        "/swarm" => Some(pages(chat, &status::swarm_text(shared))),
+        "/label" => Some(label_proposal(shared, chat, &cfg, text)),
+        _ => None,
+    }
+}
+
+fn whoami(cfg: &Config) -> String {
+    let providers = if !cfg.telegram.assistant.providers.is_empty() {
+        cfg.telegram.assistant.providers.join(", ")
+    } else if !cfg.telegram.assistant.provider.trim().is_empty() {
+        cfg.telegram.assistant.provider.clone()
+    } else {
+        "(first available)".into()
+    };
+    let memory = if cfg.telegram.agent.memory.enabled {
+        format!(
+            "on ({}, {} facts, {} log days)",
+            cfg.telegram.agent.memory.dir.display(),
+            memory::fact_count(cfg),
+            cfg.telegram.agent.memory.log_days
+        )
+    } else {
+        "off".into()
+    };
+    format!(
+        "{}\n{}\nchat providers: {providers}\nmemory: {memory}",
+        cfg.telegram.agent.name,
+        personality_text(cfg)
+    )
+}
+
+fn label_proposal(_shared: &Shared, chat: i64, cfg: &Config, text: &str) -> Vec<Outgoing> {
+    let rest = text
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim())
+        .unwrap_or("");
+    let mut bits = rest.split_whitespace();
+    let repo = bits.next().unwrap_or("");
+    let issue = bits.next().unwrap_or("");
+    let label = bits.next().unwrap_or("");
+    if repo.is_empty() || issue.is_empty() || label.is_empty() {
+        return one(chat, "usage: /label <repo> <issue> <label>".into());
+    }
+    let Ok(issue_n) = issue.parse::<i64>() else {
+        return one(chat, "usage: /label <repo> <issue> <label>".into());
+    };
+    match label::proposal(cfg, repo, issue_n, label) {
+        Ok(summary) => vec![crate::telegram::confirm_agent(
+            chat,
+            AgentAction::Label {
+                repo: repo.to_string(),
+                issue: issue_n,
+                label: label.to_string(),
+            },
+            &summary,
+        )],
+        Err(e) => one(chat, e),
+    }
+}
+
+pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    let text = match action {
+        AgentAction::Forget { n } => memory::forget(&cfg, n).unwrap_or_else(|e| e),
+        AgentAction::Label { repo, issue, label } => {
+            label::apply(&cfg, &shared.config_path, &repo, issue, &label).unwrap_or_else(|e| e)
+        }
+    };
+    Outgoing {
+        chat_id: chat,
+        text: redact_secrets(&text),
+        markup: None,
+    }
+}
+
+pub fn help_extra() -> &'static str {
+    "\n\nAgent\n\
+• /whoami — name, chat providers, memory\n\
+• /memory · /remember <text> · /forget <n> (Confirm)\n\
+• /hub · /swarm — queue and workers, no LLM turn\n\
+• /label <repo> <issue> <label> — hub intake label (Confirm)"
+}
+
+fn memory_place(cfg: &Config) -> String {
+    if cfg.telegram.agent.memory.enabled {
+        cfg.telegram.agent.memory.dir.display().to_string()
+    } else {
+        "off".into()
+    }
+}
+
+/// `on (<name>, memory <dir>, N facts, M log days)`.
+pub fn status_detail(cfg: &Config) -> String {
+    let facts = if cfg.telegram.agent.memory.enabled {
+        memory::fact_count(cfg)
+    } else {
+        0
+    };
+    let days = if cfg.telegram.agent.memory.enabled {
+        cfg.telegram.agent.memory.log_days
+    } else {
+        0
+    };
+    format!(
+        "on ({}, memory {}, {facts} facts, {days} log days)",
+        cfg.telegram.agent.name,
+        memory_place(cfg)
+    )
+}
+
+pub fn status_line(cfg: &Config) -> Option<String> {
+    if !cfg.telegram.agent.enabled {
+        return None;
+    }
+    Some(format!("telegram agent: {}", status_detail(cfg)))
+}
+
+pub fn dashboard_field(cfg: &Config) -> Option<Value> {
+    if !cfg.telegram.agent.enabled {
+        return None;
+    }
+    let facts = if cfg.telegram.agent.memory.enabled {
+        memory::fact_count(cfg)
+    } else {
+        0
+    };
+    let days = if cfg.telegram.agent.memory.enabled {
+        cfg.telegram.agent.memory.log_days
+    } else {
+        0
+    };
+    Some(serde_json::json!({
+        "name": cfg.telegram.agent.name,
+        "memory": cfg.telegram.agent.memory.enabled,
+        "facts": facts,
+        "log_days": days,
+    }))
+}
+
+pub fn doctor_check(cfg: &Config) -> Option<crate::doctor::Check> {
+    if !cfg.telegram.agent.enabled {
+        return None;
+    }
+    let bad = cfg.telegram.agent.memory.enabled
+        && memory::mode_of(&cfg.telegram.agent.memory.dir).is_some_and(|m| m != 0o700);
+    Some(crate::doctor::Check {
+        name: "telegram agent".into(),
+        status: if bad {
+            crate::doctor::Status::Warn
+        } else {
+            crate::doctor::Status::Ok
+        },
+        detail: status_detail(cfg),
+        hint: bad.then(|| "chmod 700 the telegram agent memory dir".into()),
+    })
+}
+
+#[cfg(test)]
+mod tests;

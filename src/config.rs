@@ -519,6 +519,9 @@ pub struct RawTelegram {
     pub mini_dir: String,
     #[serde(default)]
     pub deny: RawTelegramDeny,
+    /// Optional conversational agent. Absent = off (today's bot).
+    #[serde(default)]
+    pub agent: RawTelegramAgent,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -572,6 +575,170 @@ pub struct TelegramDeny {
     pub wrapper: bool,
 }
 
+fn default_agent_name() -> String {
+    "atr".into()
+}
+
+fn default_status_inject_chars() -> usize {
+    4000
+}
+
+fn default_memory_inject_chars() -> usize {
+    12_000
+}
+
+fn default_memory_log_days() -> u32 {
+    7
+}
+
+/// `[telegram.agent.memory]`. All defaults keep memory off.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTelegramAgentMemory {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Empty = `<worktree_root>/_src/assistant/memory`.
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default = "default_memory_inject_chars")]
+    pub max_inject_chars: usize,
+    #[serde(default = "default_memory_log_days")]
+    pub log_days: u32,
+    /// Extra read-only files injected after the log. Never written.
+    #[serde(default)]
+    pub context_files: Vec<String>,
+}
+
+impl Default for RawTelegramAgentMemory {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: String::new(),
+            max_inject_chars: default_memory_inject_chars(),
+            log_days: default_memory_log_days(),
+            context_files: Vec::new(),
+        }
+    }
+}
+
+/// `[telegram.agent]`. `enabled = false` is the full off-switch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTelegramAgent {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_agent_name")]
+    pub name: String,
+    /// Short inline persona. Empty = the built-in operator text.
+    #[serde(default)]
+    pub personality: String,
+    /// File wins over `personality` when set and readable.
+    #[serde(default)]
+    pub persona_file: String,
+    /// `ATR: /label` and typed `/label`. Off unless this host is a hub.
+    #[serde(default)]
+    pub allow_issue_labels: bool,
+    #[serde(default = "default_status_inject_chars")]
+    pub status_inject_chars: usize,
+    #[serde(default)]
+    pub memory: RawTelegramAgentMemory,
+}
+
+impl Default for RawTelegramAgent {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: default_agent_name(),
+            personality: String::new(),
+            persona_file: String::new(),
+            allow_issue_labels: false,
+            status_inject_chars: default_status_inject_chars(),
+            memory: RawTelegramAgentMemory::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramAgentMemory {
+    pub enabled: bool,
+    pub dir: PathBuf,
+    pub max_inject_chars: usize,
+    pub log_days: u32,
+    pub context_files: Vec<PathBuf>,
+}
+
+impl Default for TelegramAgentMemory {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: PathBuf::from("_src/assistant/memory"),
+            max_inject_chars: default_memory_inject_chars(),
+            log_days: default_memory_log_days(),
+            context_files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramAgent {
+    pub enabled: bool,
+    pub name: String,
+    pub personality: String,
+    pub persona_file: PathBuf,
+    pub allow_issue_labels: bool,
+    pub status_inject_chars: usize,
+    pub memory: TelegramAgentMemory,
+}
+
+impl Default for TelegramAgent {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: default_agent_name(),
+            personality: String::new(),
+            persona_file: PathBuf::new(),
+            allow_issue_labels: false,
+            status_inject_chars: default_status_inject_chars(),
+            memory: TelegramAgentMemory::default(),
+        }
+    }
+}
+
+fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) -> TelegramAgent {
+    let name = raw.name.trim();
+    TelegramAgent {
+        enabled: raw.enabled,
+        name: if name.is_empty() {
+            default_agent_name()
+        } else {
+            name.to_string()
+        },
+        personality: raw.personality,
+        persona_file: if raw.persona_file.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_path(raw.persona_file.trim())
+        },
+        allow_issue_labels: raw.allow_issue_labels,
+        status_inject_chars: raw.status_inject_chars,
+        memory: TelegramAgentMemory {
+            enabled: raw.memory.enabled,
+            dir: if raw.memory.dir.trim().is_empty() {
+                worktree_root.join("_src").join("assistant").join("memory")
+            } else {
+                expand_path(raw.memory.dir.trim())
+            },
+            max_inject_chars: raw.memory.max_inject_chars,
+            log_days: raw.memory.log_days,
+            context_files: raw
+                .memory
+                .context_files
+                .into_iter()
+                .map(|p| expand_path(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TelegramConfig {
     pub enabled: bool,
@@ -589,6 +756,8 @@ pub struct TelegramConfig {
     pub assistant: TelegramAssistant,
     pub host_dir: String,
     pub deny: TelegramDeny,
+    /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
+    pub agent: TelegramAgent,
 }
 
 impl Default for TelegramConfig {
@@ -608,6 +777,7 @@ impl Default for TelegramConfig {
             assistant: TelegramAssistant::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
+            agent: TelegramAgent::default(),
         }
     }
 }
@@ -2779,6 +2949,8 @@ fn known_field_names() -> Vec<String> {
         introspect::fields::<RawTelegram>(),
         introspect::fields::<RawTelegramAssistant>(),
         introspect::fields::<RawTelegramDeny>(),
+        introspect::fields::<RawTelegramAgent>(),
+        introspect::fields::<RawTelegramAgentMemory>(),
         introspect::fields::<RawProvider>(),
         introspect::fields::<RawHealth>(),
         introspect::fields::<RawQuota>(),
@@ -3205,11 +3377,12 @@ impl Config {
             Err(e) => (crate::tz::DisplayTz::system(), Some(e.to_string())),
         };
         let hub = crate::hub_config::parse_hub(raw.hub)?;
+        let worktree_root = expand_path(&raw.worktree_root);
         Ok(Config {
             unknown_keys: Vec::new(),
             listen: raw.listen,
             state_db: resolve_state_db(expand_path(&raw.state_db)),
-            worktree_root: expand_path(&raw.worktree_root),
+            worktree_root: worktree_root.clone(),
             repo_path: expand_path(&raw.repo_path),
             repo_default_branch: raw.repo_default_branch,
             worktree_branch_prefix: raw.worktree_branch_prefix,
@@ -3296,6 +3469,7 @@ impl Config {
                             .collect(),
                         wrapper: t.deny.wrapper,
                     },
+                    agent: parse_telegram_agent(t.agent, &worktree_root),
                 }
             },
             handoff: HandoffConfig {
