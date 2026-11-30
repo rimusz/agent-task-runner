@@ -48,7 +48,16 @@ pub async fn page(shared: &Shared) -> Response {
     }
     (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+            ),
+        ],
         Html(PAGE),
     )
         .into_response()
@@ -82,7 +91,8 @@ pub fn snapshot_period(
     let inflight = shared.inflight.lock().unwrap().clone();
     let tasks = shared.db.list_tasks().unwrap_or_default();
     let runs = shared.db.list_runs(None).unwrap_or_default();
-    let secrets = collect_secrets(&cfg);
+    let secrets = collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let now = crate::clock::Clock::system().now();
 
     let mut running = Vec::new();
@@ -96,14 +106,18 @@ pub fn snapshot_period(
         let live = inflight.contains_key(&t.key) || t.status == "running";
         if live {
             let mut j = task_json(shared, &cfg, t, "running");
+            j["title"] = json!(redact(&t.title, &secret_refs));
             j["progress"] = json!(progress_for(shared, t, &secrets));
             running.push(j);
         } else if t.status == "queued" || t.status == "held" {
             let mut j = task_json(shared, &cfg, t, t.status.as_str());
+            j["title"] = json!(redact(&t.title, &secret_refs));
+            j["hold_reason"] = json!(redact(&t.hold_reason, &secret_refs));
+            j["retry_reason"] = json!(redact(&t.retry_reason, &secret_refs));
             if t.status == "held" && !t.hold_reason.is_empty() {
-                j["reason"] = json!(t.hold_reason);
+                j["reason"] = json!(redact(&t.hold_reason, &secret_refs));
             } else if !t.retry_reason.is_empty() {
-                let mut why = format!("retry: {}", t.retry_reason);
+                let mut why = format!("retry: {}", redact(&t.retry_reason, &secret_refs));
                 if !t.retry_next_at.is_empty() {
                     why.push_str(" at ");
                     why.push_str(&t.retry_next_at);
@@ -113,7 +127,7 @@ pub fn snapshot_period(
                 j["reason"] = json!(format!("after {}", t.deps));
             }
             if j["reason"].is_null() && !t.loop_flows_note.is_empty() {
-                j["reason"] = json!(t.loop_flows_note);
+                j["reason"] = json!(redact(&t.loop_flows_note, &secret_refs));
             }
             queued.push(j);
         }
@@ -191,13 +205,15 @@ pub fn snapshot_period(
                 continue;
             }
         }
-        let reason = t
-            .result_text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .to_string();
+        let reason = redact(
+            t.result_text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(""),
+            &secret_refs,
+        );
+        let red_title = redact(&t.title, &secret_refs);
         finished.push(json!({
             "key": t.key,
             "repo": short_repo(t.repo.as_deref()),
@@ -211,9 +227,9 @@ pub fn snapshot_period(
             "ended_utc": t.updated,
             "tokens": 0,
             "cost_usd": Value::Null,
-            "prompt": t.title,
+            "prompt": red_title,
             "result_url": format!("tasks/{}/result", t.key),
-            "title": t.title,
+            "title": red_title,
         }));
     }
 
@@ -985,13 +1001,32 @@ fn tail_logs(cfg: &Config, secrets: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn collect_secrets(cfg: &Config) -> Vec<String> {
+    collect_secrets_with_path(cfg, None)
+}
+
+pub(crate) fn collect_secrets_with_path(
+    cfg: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Vec<String> {
     let mut s = Vec::new();
+    let mut push = |val: String| {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() && !s.contains(&trimmed) {
+            s.push(trimmed);
+        }
+    };
     if let Some(t) = crate::telegram::bot_token(&cfg.telegram) {
-        s.push(t);
+        push(t);
     }
-    for name in [
+    if let Some(t) = crate::mcp::read_token(&cfg.mcp) {
+        push(t);
+    }
+    let mut names: Vec<&str> = vec![
         cfg.telegram.bot_token_env.as_str(),
+        cfg.mcp.token_env.as_str(),
+        cfg.shadow.gh_token_env.as_str(),
         "ATR_TELEGRAM_TOKEN",
+        "ATR_MCP_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
         "ATR_SHADOW_GH_TOKEN",
@@ -999,17 +1034,36 @@ pub(crate) fn collect_secrets(cfg: &Config) -> Vec<String> {
         "MOONSHOT_API_KEY",
         "DASHSCOPE_API_KEY",
         "MIMO_API_KEY",
-    ] {
+    ];
+    for env_name in cfg.github.tokens.values() {
+        names.push(env_name.as_str());
+    }
+    let shadow_env = config_path.map(crate::telegram_setup::shadow_env_path);
+    for name in names {
+        let name = name.trim();
         if name.is_empty() {
             continue;
         }
         if let Ok(v) = std::env::var(name) {
-            if !v.trim().is_empty() {
-                s.push(v);
+            push(v);
+        }
+        if let Some(ref p) = shadow_env {
+            if let Some(v) = crate::telegram_setup::read_shadow_env_var(p, name) {
+                push(v);
             }
         }
     }
     s
+}
+
+pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
+    let mut s = text.replace('\u{0000}', "");
+    for sec in secrets {
+        if !sec.is_empty() {
+            s = s.replace(sec.as_str(), "***");
+        }
+    }
+    crate::github_auth::redact_secrets(&s)
 }
 
 fn redact(text: &str, secrets: &[&str]) -> String {

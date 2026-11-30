@@ -33,6 +33,7 @@ pub fn ensure_dir_workspace(path: &Path) -> Result<PathBuf> {
 
 /// Scratch folder for answer-only tasks (not a git repo).
 pub fn ensure_none_workspace(root: &Path, key: &str) -> Result<PathBuf> {
+    crate::intake::validate_task_key(key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let dest = root.join("_none").join(key);
     std::fs::create_dir_all(&dest)
         .with_context(|| format!("create none workspace {}", dest.display()))?;
@@ -46,6 +47,7 @@ pub fn ensure_worktree(
     branch_prefix: &str,
     main: &str,
 ) -> Result<PathBuf> {
+    crate::intake::validate_task_key(key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let repo_name = repo
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -406,56 +408,10 @@ pub fn ensure_atr_exclude(worktree: &Path) -> Result<()> {
 
 /// Block `git push` from a shadow worktree: local pre-push hook + pushurl.
 pub fn ensure_shadow_no_push(worktree: &Path) -> Result<()> {
-    let hooks = worktree.join(".atr").join("hooks");
-    std::fs::create_dir_all(&hooks).with_context(|| format!("create {}", hooks.display()))?;
-    let hook = hooks.join("pre-push");
-    std::fs::write(
-        &hook,
-        "#!/bin/sh\necho \"atr shadow: git push is disabled in this worktree\" >&2\nexit 1\n",
+    ensure_worktree_no_push_with_msg(
+        worktree,
+        "atr shadow: git push is disabled in this worktree",
     )
-    .with_context(|| format!("write {}", hook.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let hooks_rel = ".atr/hooks";
-    let st = quiet_git()
-        .current_dir(worktree)
-        .args(["config", "--local", "core.hooksPath", hooks_rel])
-        .status()
-        .context("git config core.hooksPath")?;
-    if !st.success() {
-        bail!(
-            "git config core.hooksPath failed for {}",
-            worktree.display()
-        );
-    }
-    let remotes = capture_git()
-        .current_dir(worktree)
-        .args(["remote"])
-        .output()
-        .context("git remote")?;
-    let mut names: Vec<String> = String::from_utf8_lossy(&remotes.stdout)
-        .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !names.iter().any(|n| n == "origin") {
-        names.push("origin".into());
-    }
-    for remote in names {
-        let key = format!("remote.{remote}.pushurl");
-        let st = quiet_git()
-            .current_dir(worktree)
-            .args(["config", "--local", &key, "no_push"])
-            .status()
-            .with_context(|| format!("git config {key}"))?;
-        if !st.success() {
-            tracing::debug!(remote, "shadow pushurl config failed");
-        }
-    }
-    Ok(())
 }
 
 /// Compare-arm variant of [`ensure_shadow_no_push`] for a linked worktree of
@@ -464,7 +420,11 @@ pub fn ensure_shadow_no_push(worktree: &Path) -> Result<()> {
 /// `pushurl = no_push` go into this worktree's own `config.worktree`
 /// (`extensions.worktreeConfig`). Undo with [`clear_worktree_no_push`].
 pub fn ensure_worktree_no_push(worktree: &Path) -> Result<()> {
-    write_no_push_hook(worktree)?;
+    ensure_worktree_no_push_with_msg(worktree, "atr: git push is disabled in this worktree")
+}
+
+fn ensure_worktree_no_push_with_msg(worktree: &Path, msg: &str) -> Result<()> {
+    write_no_push_hook(worktree, msg)?;
     git_ok(worktree, &["config", "extensions.worktreeConfig", "true"])?;
     git_ok(
         worktree,
@@ -495,15 +455,12 @@ pub fn clear_worktree_no_push(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_no_push_hook(worktree: &Path) -> Result<()> {
+fn write_no_push_hook(worktree: &Path, msg: &str) -> Result<()> {
     let hooks = worktree.join(".atr").join("hooks");
     std::fs::create_dir_all(&hooks).with_context(|| format!("create {}", hooks.display()))?;
     let hook = hooks.join("pre-push");
-    std::fs::write(
-        &hook,
-        "#!/bin/sh\necho \"atr: git push is disabled in this worktree\" >&2\nexit 1\n",
-    )
-    .with_context(|| format!("write {}", hook.display()))?;
+    std::fs::write(&hook, format!("#!/bin/sh\necho \"{msg}\" >&2\nexit 1\n"))
+        .with_context(|| format!("write {}", hook.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -704,6 +661,24 @@ mod tests {
             !push.status.success(),
             "git push must fail in a shadow worktree: {}",
             String::from_utf8_lossy(&push.stderr)
+        );
+        let parent_pushurl = Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "--get", "remote.origin.pushurl"])
+            .output()
+            .unwrap();
+        assert!(
+            !parent_pushurl.status.success(),
+            "shadow worktree must not set pushurl=no_push on the parent repo"
+        );
+        let parent_hooks = Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "--get", "core.hooksPath"])
+            .output()
+            .unwrap();
+        assert!(
+            !parent_hooks.status.success(),
+            "shadow worktree must not set core.hooksPath on the parent repo"
         );
     }
 

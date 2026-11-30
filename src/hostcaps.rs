@@ -77,6 +77,9 @@ pub fn runner_lock_with(path: &Path, alive: &dyn Fn(i32) -> bool) -> RunnerLock 
 }
 
 fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: kill with signal 0 only probes for existence.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)

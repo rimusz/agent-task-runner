@@ -335,7 +335,14 @@ impl Alert {
 
 pub(crate) fn is_token_var(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    n.contains("GH_TOKEN") || n.contains("GITHUB_TOKEN")
+    n.contains("GH_TOKEN")
+        || n.contains("GITHUB_TOKEN")
+        || n.contains("ATR_MCP_TOKEN")
+        || n.contains("ATR_TELEGRAM_TOKEN")
+        || n.ends_with("_TOKEN")
+        || n.ends_with("_SECRET")
+        || n.ends_with("_API_KEY")
+        || n.ends_with("_APIKEY")
 }
 
 /// Run `[notify] command` via `sh -c` with ATR_ALERT_* env, killed after

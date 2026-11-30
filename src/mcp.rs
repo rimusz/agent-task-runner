@@ -51,7 +51,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "plan_usage",
-        "Read-only vendor plan meters (Claude, Cursor, Codex, Grok Build, Gemini, OpenCode and local presets). GET allow-list only. One provider failing does not fail the rest. No session token is returned.",
+        "Read-only vendor plan meters (Claude, Cursor, Codex, Grok Build, Gemini, OpenCode and local presets). Allow-listed GET endpoints (plus Cursor OAuth token refresh). One provider failing does not fail the rest. No session token is returned.",
     ),
     ("doctor", "Run atr doctor (ok/warn/FAIL). Secrets redacted."),
     (
@@ -68,20 +68,24 @@ pub fn write_token_file(path: &Path, token: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
         .open(path)
         .with_context(|| format!("write {}", path.display()))?;
-    f.write_all(token.trim().as_bytes())?;
-    f.write_all(b"\n")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 0600 {}", path.display()))?;
     }
+    f.write_all(token.trim().as_bytes())?;
+    f.write_all(b"\n")?;
     Ok(())
 }
 

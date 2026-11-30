@@ -242,6 +242,31 @@ pub fn sanitize_filename(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+pub const MAX_TASK_KEY: usize = 128;
+
+pub fn validate_task_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("task key is empty".into());
+    }
+    if key.len() > MAX_TASK_KEY {
+        return Err(format!(
+            "task key is {} bytes; max is {MAX_TASK_KEY}",
+            key.len()
+        ));
+    }
+    if key == "." || key == ".." || key.starts_with('.') || key.contains("..") {
+        return Err(format!("invalid task key `{key}`"));
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'#'))
+    {
+        return Err(format!("invalid task key `{key}`: disallowed character"));
+    }
+    Ok(key.to_string())
+}
+
 pub fn attachments_dir(state_db: &Path, key: &str) -> PathBuf {
     state_db
         .parent()
@@ -251,6 +276,7 @@ pub fn attachments_dir(state_db: &Path, key: &str) -> PathBuf {
 }
 
 pub fn store_attachments(state_db: &Path, key: &str, files: &[AttachFile]) -> Result<()> {
+    validate_task_key(key).map_err(|e| anyhow::anyhow!("{e}"))?;
     let dir = attachments_dir(state_db, key);
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
@@ -307,6 +333,9 @@ pub fn materialize_attachments(state_db: &Path, key: &str, worktree: &Path) -> R
 }
 
 pub fn remove_attachments(state_db: &Path, key: &str) {
+    if validate_task_key(key).is_err() {
+        return;
+    }
     let dir = attachments_dir(state_db, key);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -374,7 +403,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
     }
 
     let proposed_key = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(k) => k.to_string(),
+        Some(k) => validate_task_key(k).map_err(CreateError::BadRequest)?,
         None => allocate_create_key(shared, &cfg, &spec, &title).map_err(CreateError::Internal)?,
     };
 
@@ -1120,5 +1149,39 @@ cli = "/bin/true"
             other => panic!("expected bad request, got {other:?}"),
         }
         assert!(s.db.list_tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn task_key_rejects_path_traversal_and_preserves_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "safe").unwrap();
+        let s = override_shared(dir.path());
+        for bad in [
+            victim.to_string_lossy().into_owned(),
+            "../victim".into(),
+            "../../etc".into(),
+            "..".into(),
+            ".hidden".into(),
+            "foo/bar".into(),
+            "foo\\bar".into(),
+        ] {
+            let err = bad_request(create(
+                &s,
+                CreateIn {
+                    key: Some(bad.clone()),
+                    ..spec("x")
+                },
+            ));
+            assert!(
+                err.contains("invalid task key"),
+                "expected invalid task key for {bad:?}, got {err}"
+            );
+        }
+        assert!(
+            victim.join("keep.txt").exists(),
+            "victim directory must not be deleted by invalid task key"
+        );
     }
 }

@@ -104,7 +104,9 @@ pub fn write_pid(cfg: &Config) -> Result<()> {
 
 pub fn read_pid(cfg: &Config) -> Option<i32> {
     let text = fs::read_to_string(pid_path(cfg)).ok()?;
-    parse_pidfile(&text).map(|(pid, _)| pid as i32)
+    parse_pidfile(&text)
+        .filter(|(pid, _)| *pid > 0)
+        .and_then(|(pid, _)| i32::try_from(pid).ok())
 }
 
 /// `(pid, Some(start_token))`, or `(pid, None)` for a legacy bare-pid file.
@@ -136,9 +138,9 @@ pub fn pidfile_owner_alive(cfg: &Config) -> bool {
         Err(_) => return false,
     };
     match parse_pidfile(&text) {
-        Some((pid, Some(started))) => crate::owner::owner_alive(pid, started),
-        Some((pid, None)) => crate::db::pid_alive(pid),
-        None => false,
+        Some((pid, Some(started))) if pid > 0 => crate::owner::owner_alive(pid, started),
+        Some((pid, None)) if pid > 0 => crate::db::pid_alive(pid),
+        _ => false,
     }
 }
 
@@ -146,6 +148,9 @@ pub fn sighup_daemon(cfg: &Config) -> Result<()> {
     let Some(pid) = read_pid(cfg) else {
         bail!("daemon pid file not found; is atr serve running?");
     };
+    if !pidfile_owner_alive(cfg) {
+        bail!("daemon pid {pid} is not alive or start token mismatched");
+    }
     let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
     if rc != 0 {
         bail!("SIGHUP {pid} failed");
@@ -320,5 +325,11 @@ cli = "{cli}"
         // Legacy bare-pid files still count as live.
         std::fs::write(pid_path(&cfg), format!("{}\n", owner.pid)).unwrap();
         assert!(pidfile_owner_alive(&cfg));
+        for bad in ["0\n", "-1\n", "-99 12345\n"] {
+            std::fs::write(pid_path(&cfg), bad).unwrap();
+            assert_eq!(read_pid(&cfg), None, "must reject non-positive pid {bad:?}");
+            assert!(!pidfile_owner_alive(&cfg));
+            assert!(sighup_daemon(&cfg).is_err());
+        }
     }
 }
