@@ -114,51 +114,61 @@ async fn poll_repo(
             Err(e) => failed = Some(e),
         }
     }
+    let watched = repo.labels();
     for issue in issues {
-        let key = cfg.issue_task_key(repo, issue.number);
-        let existed = shared.db.get_task(&key)?.is_some();
-        if !existed {
-            let body = format!(
-                "# {}\n\n{}\n\nSource: GitHub {github}#{}",
-                issue.title,
-                issue.body.unwrap_or_default(),
-                issue.number
-            );
-            let labels: Vec<&str> = issue.labels.iter().map(|l| l.name.as_str()).collect();
-            let needs = crate::task::needs_from_labels(&labels);
-            let (provider_hint, model) = crate::task::label_overrides(cfg, &key, &labels, &needs);
-            shared.submit_with_model(
-                &key,
-                &body,
-                "github",
-                Some(&repo_path),
-                Some(issue.number),
-                false,
-                false,
-                crate::app::SubmitOpts {
-                    workspace_kind: Some("git".into()),
-                    output_kind: Some("reply".into()),
-                    output_spec: None,
-                    source_kind: Some("github".into()),
-                    title: Some(issue.title.clone()),
-                    allow_empty_repo: false,
-                    provider_hint,
-                    needs,
-                    after: Vec::new(),
-                    agent: None,
-                    check_only: false,
-                    labels: labels.join(","),
-                    ..Default::default()
-                },
-                model.as_deref(),
-            )?;
-        }
-        let names: Vec<_> = issue.labels.iter().map(|l| l.name.as_str()).collect();
-        if !names.is_empty() {
-            let _ = shared.db.set_task_labels(&key, &names.join(","));
-        }
-        if let Err(e) = ingest_comments(shared, cfg, gh, github, &key, issue.number).await {
-            tracing::debug!(task = %key, "comment poll: {e:#}");
+        let base = cfg.issue_task_key(repo, issue.number);
+        let labels: Vec<&str> = issue.labels.iter().map(|l| l.name.as_str()).collect();
+        // `atr:<worker>:ios|android` labels give a lane-scoped task per lane;
+        // anything else is the single task under the plain key, as before.
+        for lane in crate::hub_config::lanes_for_issue(&watched, &labels) {
+            let key = crate::hub_config::lane_task_key(&base, lane);
+            let existed = shared.db.get_task(&key)?.is_some();
+            if !existed {
+                let mut body = format!(
+                    "# {}\n\n{}\n\nSource: GitHub {github}#{}",
+                    issue.title,
+                    issue.body.clone().unwrap_or_default(),
+                    issue.number
+                );
+                if let Some(l) = lane {
+                    body.push_str("\n\n");
+                    body.push_str(&crate::hub_config::lane_prompt(l));
+                }
+                let needs = crate::task::needs_from_labels(&labels);
+                let (provider_hint, model) =
+                    crate::task::label_overrides(cfg, &key, &labels, &needs);
+                shared.submit_with_model(
+                    &key,
+                    &body,
+                    "github",
+                    Some(&repo_path),
+                    Some(issue.number),
+                    false,
+                    false,
+                    crate::app::SubmitOpts {
+                        workspace_kind: Some("git".into()),
+                        output_kind: Some("reply".into()),
+                        output_spec: None,
+                        source_kind: Some("github".into()),
+                        title: Some(issue.title.clone()),
+                        allow_empty_repo: false,
+                        provider_hint,
+                        needs,
+                        after: Vec::new(),
+                        agent: None,
+                        check_only: false,
+                        labels: labels.join(","),
+                        ..Default::default()
+                    },
+                    model.as_deref(),
+                )?;
+            }
+            if !labels.is_empty() {
+                let _ = shared.db.set_task_labels(&key, &labels.join(","));
+            }
+            if let Err(e) = ingest_comments(shared, cfg, gh, github, &key, issue.number).await {
+                tracing::debug!(task = %key, "comment poll: {e:#}");
+            }
         }
     }
     match failed {
@@ -251,6 +261,10 @@ async fn ingest_comments(
             .unwrap_or_else(|| "unknown".into());
         let body = c.body.unwrap_or_default();
         if body.trim().is_empty() {
+            continue;
+        }
+        // The hub's audit line is for people, not a follow-up for the agent.
+        if body.trim_start().starts_with("atr-hub:") {
             continue;
         }
         let text = format!("GitHub comment by {login}:\n{body}");
@@ -352,6 +366,96 @@ cli = "/bin/true"
         assert!(msgs.iter().any(|m| m.source == "github"));
         assert!(
             msgs.iter().any(|m| m.source == "github-comment"),
+            "{msgs:?}"
+        );
+    }
+
+    const LANE_EXTRA: &str = r#"
+[[repo]]
+name = "acme"
+path = "/tmp/acme-lane-test"
+github = "owner/acme"
+label = "atr:m1,atr:m1:ios,atr:m1:android"
+"#;
+
+    fn lane_issue(dir: &std::path::Path, labels: &str) {
+        let fake = dir.join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-issues.json"),
+            format!(r#"[{{"number":5,"title":"Proof","body":"run it","labels":[{labels}]}}]"#),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_worker_label_keeps_todays_task_key_and_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        lane_issue(dir.path(), r#"{"name":"atr:m1"}"#);
+        let s = shared(dir.path(), LANE_EXTRA);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-5").unwrap().expect("plain key");
+        assert!(s.db.get_task("acme-5-ios").unwrap().is_none());
+        let msgs = s.db.pending_messages("acme-5").unwrap();
+        assert!(msgs.iter().all(|m| !m.body.contains("Lane:")), "{msgs:?}");
+        assert_eq!(t.issue, Some(5));
+    }
+
+    #[tokio::test]
+    async fn lane_label_makes_a_lane_scoped_task_with_a_lane_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        lane_issue(dir.path(), r#"{"name":"atr:m1:android"}"#);
+        let s = shared(dir.path(), LANE_EXTRA);
+        poll_once(&s).await.unwrap();
+        assert!(s.db.get_task("acme-5").unwrap().is_none());
+        assert!(s.db.get_task("acme-5-ios").unwrap().is_none());
+        let t = s.db.get_task("acme-5-android").unwrap().expect("lane key");
+        assert_eq!(t.issue, Some(5));
+        let msgs = s.db.pending_messages("acme-5-android").unwrap();
+        let body = &msgs[0].body;
+        assert!(body.contains("only the android proof lane"), "{body}");
+        assert!(body.contains("Source: GitHub owner/acme#5"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn both_lane_labels_give_two_tasks_for_one_issue_on_one_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        lane_issue(
+            dir.path(),
+            r#"{"name":"atr:m1:ios"},{"name":"atr:m1:android"}"#,
+        );
+        let s = shared(dir.path(), LANE_EXTRA);
+        poll_once(&s).await.unwrap();
+        assert!(s.db.get_task("acme-5-ios").unwrap().is_some());
+        assert!(s.db.get_task("acme-5-android").unwrap().is_some());
+        // A second poll adds nothing.
+        poll_once(&s).await.unwrap();
+        let n = s.db.list_tasks().unwrap().len();
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn hub_audit_comments_are_not_ingested_as_follow_ups() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-issues.json"),
+            r#"[{"number":12,"title":"Fix","body":"b","labels":[{"name":"for:atr"}]}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("gh-comments.json"),
+            r#"[{"id":98,"body":"atr-hub: assigned ios -> mini","user":{"login":"rimusz","type":"User"}},
+                {"id":99,"body":"real follow-up","user":{"login":"alice","type":"User"}}]"#,
+        )
+        .unwrap();
+        let s = shared(dir.path(), "");
+        poll_once(&s).await.unwrap();
+        let msgs = s.db.pending_messages("task-12").unwrap();
+        assert!(msgs.iter().any(|m| m.body.contains("real follow-up")));
+        assert!(
+            !msgs.iter().any(|m| m.body.contains("atr-hub:")),
             "{msgs:?}"
         );
     }

@@ -1,0 +1,550 @@
+//! `atr worker list | add | remove`: edit the hub's `[[worker]]` list.
+//!
+//! `add` checks the worker before it can be given tasks: `/status` reachable,
+//! GitHub auth ok on that worker, and the iOS/Android capabilities. A failed
+//! check refuses (non-zero exit) unless `--disabled` writes the entry off.
+
+use crate::config::Config;
+use crate::hub_config::{parse_window, WorkerEntry, LANES};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::path::Path;
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
+
+pub struct AddOpts<'a> {
+    pub name: &'a str,
+    pub label: Option<&'a str>,
+    pub status_url: Option<&'a str>,
+    pub local: bool,
+    pub daytime_only: bool,
+    pub window: Option<&'a str>,
+    /// Requested capabilities. Empty = take what the worker reports.
+    pub capabilities: &'a [String],
+    pub disabled: bool,
+    pub runner_lock: bool,
+}
+
+/// What is wrong with a worker's `/status` for hub use. Empty = good.
+pub fn check_status(status: &Value, wanted: &[String]) -> Vec<String> {
+    let mut bad = Vec::new();
+    let level = status
+        .pointer("/github_auth/level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if level != "ok" {
+        bad.push(format!(
+            "github_auth is {} (need ok)",
+            if level.is_empty() { "missing" } else { level }
+        ));
+    }
+    match status.get("capabilities") {
+        None => bad.push("/status has no capabilities field (worker atr too old?)".into()),
+        Some(c) => {
+            let have = |lane: &str| c.get(lane).and_then(|v| v.as_bool()).unwrap_or(false);
+            if wanted.is_empty() {
+                if !LANES.iter().any(|l| have(l)) {
+                    bad.push("worker reports neither ios nor android capability".into());
+                }
+            } else {
+                for lane in wanted {
+                    if !have(lane) {
+                        bad.push(format!("worker does not report {lane} capability"));
+                    }
+                }
+            }
+        }
+    }
+    bad
+}
+
+fn detected_capabilities(status: &Value) -> Vec<String> {
+    LANES
+        .iter()
+        .filter(|l| {
+            status
+                .pointer(&format!("/capabilities/{l}"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        })
+        .map(|l| l.to_string())
+        .collect()
+}
+
+fn read_doc(path: &Path) -> Result<DocumentMut> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("read {}", path.display()))?
+        .parse()
+        .with_context(|| format!("parse {}", path.display()))
+}
+
+fn sighup(path: &Path) {
+    if let Ok(cfg) = crate::config::load_config(path) {
+        match crate::util::sighup_daemon(&cfg) {
+            Ok(()) => eprintln!("sent SIGHUP to atr serve"),
+            Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
+        }
+    }
+}
+
+/// `fetch` reads a worker's `/status` from its URL (injected for tests).
+pub fn add(
+    config_path: &Path,
+    o: AddOpts<'_>,
+    fetch: &dyn Fn(&str) -> Result<Value>,
+) -> Result<String> {
+    let name = o.name.trim();
+    if !crate::config::valid_repo_name(name) {
+        bail!("worker name {name:?} must be letters, digits, '-' or '_'");
+    }
+    let label = o
+        .label
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| format!("atr:{name}"));
+    let url = o.status_url.map(str::trim).unwrap_or("");
+    if o.local && !url.is_empty() {
+        bail!("--local workers run in the hub process; drop --status-url");
+    }
+    if !o.local && url.is_empty() {
+        bail!("--status-url is required for a remote worker (or pass --local)");
+    }
+    if let Some(w) = o.window {
+        parse_window(w)?;
+    }
+    if o.window.is_some() && !o.daytime_only {
+        bail!("--window needs --daytime-only");
+    }
+    for c in o.capabilities {
+        if !LANES.contains(&c.as_str()) {
+            bail!("capability {c:?} must be ios or android");
+        }
+    }
+
+    // Health check before the worker can get a task.
+    let mut caps: Vec<String> = o.capabilities.to_vec();
+    let mut problems: Vec<String> = Vec::new();
+    if o.local {
+        if caps.is_empty() {
+            caps = LANES.iter().map(|s| s.to_string()).collect();
+        }
+    } else {
+        match fetch(url) {
+            Err(e) => problems.push(format!("{url} not reachable: {e:#}")),
+            Ok(st) => {
+                problems.extend(check_status(&st, o.capabilities));
+                if caps.is_empty() {
+                    caps = detected_capabilities(&st);
+                }
+            }
+        }
+    }
+    if !problems.is_empty() && !o.disabled {
+        bail!(
+            "worker {name} failed its check, not added:\n  - {}\n(re-run with --disabled to write it off and fix it later)",
+            problems.join("\n  - ")
+        );
+    }
+
+    let mut doc = read_doc(config_path)?;
+    if !doc.contains_key("worker") {
+        doc["worker"] = Item::ArrayOfTables(ArrayOfTables::new());
+    }
+    let arr = doc["worker"]
+        .as_array_of_tables_mut()
+        .ok_or_else(|| anyhow::anyhow!("[[worker]] is not an array of tables"))?;
+    let mut t = Table::new();
+    t["name"] = Item::Value(TomlValue::from(name));
+    t["label"] = Item::Value(TomlValue::from(label.as_str()));
+    if o.local {
+        t["local"] = Item::Value(TomlValue::from(true));
+    } else {
+        t["status_url"] = Item::Value(TomlValue::from(url));
+    }
+    if !caps.is_empty() {
+        let mut a = Array::new();
+        for c in &caps {
+            a.push(c.as_str());
+        }
+        t["capabilities"] = Item::Value(TomlValue::Array(a));
+    }
+    if o.daytime_only {
+        t["daytime_only"] = Item::Value(TomlValue::from(true));
+        if let Some(w) = o.window {
+            t["window"] = Item::Value(TomlValue::from(w.trim()));
+        }
+    }
+    if o.runner_lock {
+        t["runner_lock"] = Item::Value(TomlValue::from(true));
+    }
+    if !problems.is_empty() || o.disabled {
+        t["enabled"] = Item::Value(TomlValue::from(false));
+    }
+    arr.push(t);
+    let text = doc.to_string();
+    // Same validation the daemon applies (unique name/label, one local, ...).
+    crate::config::parse_config_toml(&text).context("the new [[worker]] entry is not valid")?;
+    crate::config_edit::backup_config(config_path)?;
+    std::fs::write(config_path, text)
+        .with_context(|| format!("write {}", config_path.display()))?;
+    sighup(config_path);
+
+    let mut msg = format!("added worker {name} (label {label})\n");
+    if problems.is_empty() {
+        msg.push_str("check passed: /status reachable, github_auth ok, capabilities match\n");
+    } else {
+        msg.push_str("written with enabled = false; failed check:\n");
+        for p in &problems {
+            msg.push_str(&format!("  - {p}\n"));
+        }
+    }
+    msg.push_str(&format!(
+        "make sure the repo has the labels {label}, {label}:ios and {label}:android; and the worker's [[repo]] label lists them\n"
+    ));
+    Ok(msg)
+}
+
+pub fn remove(config_path: &Path, name: &str) -> Result<String> {
+    let mut doc = read_doc(config_path)?;
+    let arr = doc
+        .get_mut("worker")
+        .and_then(|i| i.as_array_of_tables_mut())
+        .ok_or_else(|| anyhow::anyhow!("unknown worker {name}"))?;
+    let idx = arr
+        .iter()
+        .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        .ok_or_else(|| anyhow::anyhow!("unknown worker {name}"))?;
+    arr.remove(idx);
+    if arr.is_empty() {
+        doc.remove("worker");
+    }
+    let text = doc.to_string();
+    crate::config::parse_config_toml(&text).context(
+        "removing this worker would leave the config invalid (is it the hub's only local worker?)",
+    )?;
+    crate::config_edit::backup_config(config_path)?;
+    std::fs::write(config_path, text)
+        .with_context(|| format!("write {}", config_path.display()))?;
+    sighup(config_path);
+    Ok(format!(
+        "removed worker {name}; its host's token and tasks are untouched, and issues already labelled for it keep that label\n"
+    ))
+}
+
+/// One row of `atr worker list`.
+pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value {
+    let s = |p: &str| status.and_then(|v| v.pointer(p)).cloned();
+    json!({
+        "name": w.name,
+        "label": w.label,
+        "local": w.local,
+        "enabled": w.enabled,
+        "status_url": w.status_url,
+        "capabilities": w.capabilities,
+        "daytime_only": w.daytime_only,
+        "window": w.window_raw,
+        "runner_lock": w.runner_lock,
+        "reachable": status.is_some(),
+        "error": err,
+        "running": status.and_then(|v| v.get("running")).and_then(|r| r.as_array()).map(|a| a.len()),
+        "github_auth": s("/github_auth/level"),
+        "lock_held": s("/runner_lock/held"),
+        "live_capabilities": status.and_then(|v| v.get("capabilities")).cloned(),
+        "version": status.and_then(|v| v.get("version")).cloned(),
+    })
+}
+
+pub fn list(
+    cfg: &Config,
+    fetch: &dyn Fn(&WorkerEntry) -> Result<Value>,
+    check: bool,
+) -> Vec<Value> {
+    cfg.workers
+        .iter()
+        .map(|w| {
+            if !check || !w.enabled {
+                return row(w, None, None);
+            }
+            match fetch(w) {
+                Ok(st) => row(w, Some(&st), None),
+                Err(e) => row(w, None, Some(&format!("{e:#}"))),
+            }
+        })
+        .collect()
+}
+
+pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
+    let mut out = format!(
+        "hub: {}\n",
+        if cfg.hub.enabled {
+            format!(
+                "enabled (intake {}; notify {})",
+                cfg.hub.intake_labels.join(","),
+                cfg.hub.notify_agent
+            )
+        } else {
+            "off".to_string()
+        }
+    );
+    if rows.is_empty() {
+        out.push_str("no [[worker]] entries; add one with `atr worker add`\n");
+        return out;
+    }
+    for r in rows {
+        let g = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let b = |k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let state = if !b("enabled") {
+            "disabled".to_string()
+        } else if r.get("reachable").and_then(|v| v.as_bool()) == Some(true) {
+            let lock = match r.get("lock_held").and_then(|v| v.as_bool()) {
+                Some(true) => ", lock held",
+                _ => "",
+            };
+            format!(
+                "up, running {}, auth {}{lock}",
+                r.get("running").and_then(|v| v.as_u64()).unwrap_or(0),
+                match g("github_auth") {
+                    "" => "?",
+                    a => a,
+                }
+            )
+        } else if let Some(e) = r.get("error").and_then(|v| v.as_str()) {
+            format!("unreachable ({e})")
+        } else {
+            "not checked".to_string()
+        };
+        let caps = r
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .unwrap_or_default();
+        let day = if b("daytime_only") {
+            format!(
+                ", daytime {}",
+                match g("window") {
+                    "" => "08:00-20:00",
+                    w => w,
+                }
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "{:<10} {:<12} {} {}{day} [{state}]\n",
+            g("name"),
+            g("label"),
+            if b("local") { "local " } else { "remote" },
+            caps,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"# my config
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+
+[hub]
+enabled = true # keep me
+
+[[worker]]
+name = "mini"
+local = true
+"#;
+
+    fn cfg_file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, text).unwrap();
+        (d, p)
+    }
+
+    fn good() -> Value {
+        json!({"github_auth": {"level": "ok"}, "capabilities": {"ios": true, "android": true}})
+    }
+
+    fn opts<'a>(name: &'a str, url: &'a str) -> AddOpts<'a> {
+        AddOpts {
+            name,
+            label: None,
+            status_url: Some(url),
+            local: false,
+            daytime_only: false,
+            window: None,
+            capabilities: &[],
+            disabled: false,
+            runner_lock: false,
+        }
+    }
+
+    #[test]
+    fn add_passes_the_check_keeps_comments_and_takes_detected_capabilities() {
+        let (d, p) = cfg_file(BASE);
+        let msg = add(&p, opts("m1", "https://m1.example.ts.net/status"), &|_| {
+            Ok(good())
+        })
+        .unwrap();
+        assert!(msg.contains("check passed"), "{msg}");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# my config") && text.contains("# keep me"));
+        assert!(d.path().join("config.toml.bak").exists(), "backup written");
+        let c = crate::config::parse_config_toml(&text).unwrap();
+        let w = c.workers.iter().find(|w| w.name == "m1").unwrap();
+        assert!(w.enabled);
+        assert_eq!(w.label, "atr:m1");
+        assert_eq!(w.capabilities, vec!["ios", "android"]);
+        assert_eq!(w.status_url, "https://m1.example.ts.net/status");
+    }
+
+    #[test]
+    fn add_refuses_when_the_check_fails_and_writes_nothing() {
+        let (_d, p) = cfg_file(BASE);
+        for (st, needle) in [
+            (Err(anyhow::anyhow!("connection refused")), "not reachable"),
+            (
+                Ok(
+                    json!({"github_auth": {"level": "fail"}, "capabilities": {"ios": true, "android": true}}),
+                ),
+                "github_auth is fail",
+            ),
+            (
+                Ok(
+                    json!({"github_auth": {"level": "ok"}, "capabilities": {"ios": false, "android": true}}),
+                ),
+                "does not report ios",
+            ),
+            (
+                Ok(json!({"github_auth": {"level": "ok"}})),
+                "no capabilities",
+            ),
+        ] {
+            let caps = ["ios".to_string()];
+            let mut o = opts("m1", "https://m1/status");
+            if needle == "does not report ios" {
+                o.capabilities = &caps;
+            }
+            let st = std::cell::RefCell::new(Some(st));
+            let err = add(&p, o, &|_| st.borrow_mut().take().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "{err}");
+            assert!(err.contains("--disabled"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            BASE,
+            "config untouched"
+        );
+    }
+
+    #[test]
+    fn add_disabled_writes_the_entry_off_even_when_the_check_fails() {
+        let (_d, p) = cfg_file(BASE);
+        let mut o = opts("m1", "https://m1/status");
+        o.disabled = true;
+        let msg = add(&p, o, &|_| Err(anyhow::anyhow!("down"))).unwrap();
+        assert!(msg.contains("enabled = false"), "{msg}");
+        let c = crate::config::load_config(&p).unwrap();
+        assert!(!c.workers.iter().find(|w| w.name == "m1").unwrap().enabled);
+    }
+
+    #[test]
+    fn add_validates_names_labels_windows_and_duplicates() {
+        let (_d, p) = cfg_file(BASE);
+        let ok = |_: &str| Ok(good());
+        assert!(add(&p, opts("bad name", "https://x/s"), &ok).is_err());
+        let mut o = opts("a", "https://x/s");
+        o.label = Some("nope");
+        assert!(add(&p, o, &ok)
+            .unwrap_err()
+            .to_string()
+            .contains("not valid"));
+        let mut o = opts("a", "https://x/s");
+        o.window = Some("08:00-20:00");
+        assert!(add(&p, o, &ok)
+            .unwrap_err()
+            .to_string()
+            .contains("--daytime-only"));
+        let mut o = opts("a", "https://x/s");
+        o.daytime_only = true;
+        o.window = Some("8-5");
+        assert!(add(&p, o, &ok).is_err());
+        assert!(format!(
+            "{:#}",
+            add(&p, opts("mini", "https://x/s"), &ok).unwrap_err()
+        )
+        .contains("duplicate"));
+        let mut o = opts("a", "");
+        o.status_url = None;
+        assert!(add(&p, o, &ok)
+            .unwrap_err()
+            .to_string()
+            .contains("--status-url"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), BASE);
+    }
+
+    #[test]
+    fn add_daytime_window_and_remove_round_trip() {
+        let (_d, p) = cfg_file(BASE);
+        let mut o = opts("rsmbp", "https://rs/status");
+        o.daytime_only = true;
+        o.window = Some("09:00-18:00");
+        o.runner_lock = true;
+        add(&p, o, &|_| Ok(good())).unwrap();
+        let c = crate::config::load_config(&p).unwrap();
+        let w = c.workers.iter().find(|w| w.name == "rsmbp").unwrap();
+        assert!(w.daytime_only && w.runner_lock && w.in_window((10, 0)) && !w.in_window((19, 0)));
+        let msg = remove(&p, "rsmbp").unwrap();
+        assert!(msg.contains("removed worker rsmbp"));
+        let c = crate::config::load_config(&p).unwrap();
+        assert_eq!(c.workers.len(), 1);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("# keep me"));
+        assert!(remove(&p, "rsmbp")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown worker"));
+        // The hub's only local worker cannot be removed while the hub is on.
+        assert!(remove(&p, "mini").is_err());
+    }
+
+    #[test]
+    fn local_add_needs_no_status_and_list_reports_state() {
+        let (_d, p) =
+            cfg_file("[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n");
+        let mut o = opts("mini", "");
+        o.status_url = None;
+        o.local = true;
+        add(&p, o, &|_| panic!("local worker is not fetched")).unwrap();
+        let c = crate::config::load_config(&p).unwrap();
+        assert!(c.workers[0].local);
+        let rows = list(
+            &c,
+            &|_| {
+                Ok(
+                    json!({"running": ["a"], "github_auth": {"level": "ok"}, "runner_lock": {"held": true}}),
+                )
+            },
+            true,
+        );
+        let t = list_text(&c, &rows);
+        assert!(t.contains("hub: off"), "{t}");
+        assert!(
+            t.contains("mini") && t.contains("up, running 1, auth ok, lock held"),
+            "{t}"
+        );
+        let rows = list(&c, &|_| Err(anyhow::anyhow!("nope")), true);
+        assert!(list_text(&c, &rows).contains("unreachable (nope)"));
+        let rows = list(&c, &|_| unreachable!(), false);
+        assert!(list_text(&c, &rows).contains("not checked"));
+    }
+}

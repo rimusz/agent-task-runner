@@ -258,6 +258,19 @@ A proof run (MCP/HTTP `check_only`) tells the **worker** not to edit files. No f
 
 `atr triage run --repo R --issue N` is suggest-only: the suggestion (label + comment) is stored locally and nothing is posted until `atr triage approve <id>` (`list`, `show`, `reject` too). With `--output pr` atr commits, pushes and opens the PR (with a description) itself; `--output branch` commits and pushes the same way and does not open a PR (a clean tree is not an empty commit); a run with no diff is a no-op (`needs_attention`, result `NO-OP <key>: …`), never success. For no-shell providers (default `[scratch] scope = "no_shell"`; `"all"` for every provider), new untracked scratch files the task didn't name (root-level helpers, `debug*`/`run_test*`/`verify_*` names) are dropped before verify and commit and listed in the PR body (`[scratch] drop = false` keeps them), and tracked docs files (README, CHANGELOG, `*.md`, `docs/`) the task never mentions are restored when the run also changed code, listed under "Reverted unrequested edits" (`[scratch] revert_docs = false` keeps them). `--output issue_comment` posts the whole answer (sanitized, capped at GitHub's 65,000 characters); MCP `add_task` takes `issue` for it. Triage tasks skip verify. OpenCode workers have no shell and no `skill` tool (`allow_shell = true` on the provider gives the shell back); a no-shell provider gets `[verify] no_shell_extra_retries` (default 1) extra verify follow-ups.
 
+## Hub mode
+
+Opt-in (`[hub] enabled = true`, off by default). One atr (the hub) assigns GitHub issues labelled `atr:go` to workers (other atr hosts, and itself), with no LLM: proof issues split into iOS and Android lanes across free workers, coding issues go whole to one. Workers watch only `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android` (a lane label gives task key `<repo>-<issue>-ios|android` and a lane-only prompt line). The hub reads each worker's tokenless `/status` (`runner_lock`, `capabilities`, running tasks), claims with one `gh issue edit`, retries a failed local lane once or moves a failed remote lane to another healthy worker, and sends exactly one Tincan wake to `[hub] notify_agent` (all passed, or a final fail). It never calls a worker's `/mcp` and never copies a token.
+
+| Command | Does |
+|---|---|
+| `atr worker list [--json] [--no-check]` | workers with live `/status` check |
+| `atr worker add --name N --status-url URL [--label atr:N] [--daytime-only --window HH:MM-HH:MM] [--capabilities ios,android] [--runner-lock] [--disabled]` | check `/status` reachable, `github_auth` ok, capabilities; then write `[[worker]]` (refuses on a failed check unless `--disabled`) |
+| `atr worker add --name N --local` | the hub's own process as a worker |
+| `atr worker remove --name N` | delete the entry only |
+
+`atr doctor` adds hub lines (workers reachable, end-wake needs `[notify.tincan]`, a hub `[[repo]] label` must not hold an intake label). Pushed worker events are not built; outcomes come from polling `/status`. Settings: `docs/CONFIG.md#hub-mode-hub-and-worker`. Design and follow-ups: `docs/HUB.md`.
+
 ## Troubleshooting
 
 | Symptom | What to check |

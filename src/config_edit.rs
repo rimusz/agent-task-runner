@@ -168,6 +168,9 @@ fn lookup(doc: &DocumentMut, key: &str) -> Option<String> {
     } else if parts.first().copied() == Some("repo") && parts.len() >= 3 {
         let table = find_named_table(doc, "repo", parts[1])?;
         walk_table(table, &parts[2..])?
+    } else if parts.first().copied() == Some("worker") && parts.len() >= 3 {
+        let table = find_named_table(doc, "worker", parts[1])?;
+        walk_table(table, &parts[2..])?
     } else {
         walk_table(doc.as_table(), &parts)?
     };
@@ -205,6 +208,8 @@ fn set_in_doc(doc: &mut DocumentMut, key: &str, val: &Value) -> Result<()> {
         set_named_array(doc, "provider", "provider", &parts, val)
     } else if parts.first().copied() == Some("repo") {
         set_named_array(doc, "repo", "repo", &parts, val)
+    } else if parts.first().copied() == Some("worker") {
+        set_named_array(doc, "worker", "worker", &parts, val)
     } else {
         set_nested(doc.as_table_mut(), &parts, val)
     }

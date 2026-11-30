@@ -207,6 +207,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<ReposCmd>,
     },
+    /// List or edit the hub's [[worker]] list (preserves comments; SIGHUP the daemon).
+    Worker {
+        #[command(subcommand)]
+        cmd: Option<WorkerCmd>,
+    },
     /// Convert shorthand repo_path + [github].repo into [[repo]] (never automatic).
     Config {
         #[command(subcommand)]
@@ -556,6 +561,51 @@ enum ReposCmd {
         name: String,
     },
     Rm {
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WorkerCmd {
+    /// List workers with a live /status check (hub mode; see docs/HUB.md).
+    List {
+        #[arg(long)]
+        json: bool,
+        /// Do not contact the workers.
+        #[arg(long)]
+        no_check: bool,
+    },
+    /// Check a worker's /status, then write its [[worker]] entry.
+    Add {
+        #[arg(long)]
+        name: String,
+        /// Defaults to atr:<name>. The hub adds :ios / :android itself.
+        #[arg(long)]
+        label: Option<String>,
+        /// Tailnet /status URL of the worker (no token).
+        #[arg(long)]
+        status_url: Option<String>,
+        /// The worker is this atr (the hub's own process).
+        #[arg(long, conflicts_with = "status_url")]
+        local: bool,
+        #[arg(long)]
+        daytime_only: bool,
+        /// HH:MM-HH:MM in the display timezone (default 08:00-20:00).
+        #[arg(long)]
+        window: Option<String>,
+        /// ios,android. Default: what the worker reports.
+        #[arg(long, value_delimiter = ',')]
+        capabilities: Vec<String>,
+        /// Honour the worker's runner lock (busy while held).
+        #[arg(long)]
+        runner_lock: bool,
+        /// Write the entry with enabled = false even if the check fails.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Remove a [[worker]] entry (the worker's host is untouched).
+    Remove {
+        #[arg(long)]
         name: String,
     },
 }
@@ -1094,6 +1144,68 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     print!("{}", atr::repos::set_enabled(&path, &name, false)?)
                 }
                 ReposCmd::Rm { name } => print!("{}", atr::repos::remove(&path, &name)?),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Worker { cmd } => {
+            match cmd.unwrap_or(WorkerCmd::List {
+                json: false,
+                no_check: false,
+            }) {
+                WorkerCmd::List { json, no_check } => {
+                    let cfg = load_config(&path)?;
+                    let local = if !no_check && cfg.workers.iter().any(|w| w.local && w.enabled) {
+                        Shared::open(path.clone()).ok().map(|s| s.status_json())
+                    } else {
+                        None
+                    };
+                    let rows = atr::worker_cmd::list(
+                        &cfg,
+                        &|w| {
+                            if w.local {
+                                return local
+                                    .clone()
+                                    .ok_or_else(|| anyhow::anyhow!("cannot open local state"));
+                            }
+                            atr::hub::http_status(&w.status_url, std::time::Duration::from_secs(8))
+                        },
+                        !no_check,
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else {
+                        print!("{}", atr::worker_cmd::list_text(&cfg, &rows));
+                    }
+                }
+                WorkerCmd::Add {
+                    name,
+                    label,
+                    status_url,
+                    local,
+                    daytime_only,
+                    window,
+                    capabilities,
+                    runner_lock,
+                    disabled,
+                } => {
+                    let msg = atr::worker_cmd::add(
+                        &path,
+                        atr::worker_cmd::AddOpts {
+                            name: &name,
+                            label: label.as_deref(),
+                            status_url: status_url.as_deref(),
+                            local,
+                            daytime_only,
+                            window: window.as_deref(),
+                            capabilities: &capabilities,
+                            disabled,
+                            runner_lock,
+                        },
+                        &|u| atr::hub::http_status(u, std::time::Duration::from_secs(10)),
+                    )?;
+                    print!("{msg}");
+                }
+                WorkerCmd::Remove { name } => print!("{}", atr::worker_cmd::remove(&path, &name)?),
             }
             Ok(ExitCode::SUCCESS)
         }

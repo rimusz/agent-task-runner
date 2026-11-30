@@ -853,6 +853,8 @@ impl Shared {
             "tasks": task_vals,
             "groups": groups,
             "host": host,
+            "runner_lock": crate::hostcaps::runner_lock(&cfg.host.runner_lock_path).to_json(),
+            "capabilities": crate::hostcaps::capabilities().to_json(),
             "retry": {
                 "enabled": cfg.retry.enabled,
                 "max_attempts": cfg.retry.max_attempts,
@@ -951,6 +953,7 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
     let rec = shared.clone();
     let kw = shared.clone();
     let heal = shared.clone();
+    let hub = shared.clone();
 
     tokio::select! {
         r = axum::serve(listener, http::router(http)) => r?,
@@ -965,6 +968,7 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
         _ = sighup_loop(hup) => {}
         _ = crate::keepwarm::keepwarm_loop(kw) => {}
         _ = crate::auth_probe::daily_loop(shared.clone()) => {}
+        _ = crate::hub::run_loop(hub) => {}
     }
     Ok(())
 }
@@ -1033,6 +1037,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let auth = shared.clone();
     tokio::spawn(async move {
         crate::auth_probe::daily_loop(auth).await;
+    });
+    let hub = shared.clone();
+    tokio::spawn(async move {
+        crate::hub::run_loop(hub).await;
     });
     Ok(addr)
 }

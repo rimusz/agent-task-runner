@@ -219,6 +219,7 @@ mod tests {
             max_load: 0.85,
             min_memory_mb: 512,
             settle: Duration::from_secs(30),
+            runner_lock_path: Default::default(),
         }
     }
 

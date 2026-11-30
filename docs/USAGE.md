@@ -137,6 +137,20 @@ atr repos disable website
 
 `atr init` can offer the folder you are already in. Status, the dashboard, usage, and Telegram show which repo a task belongs to (`atr status --repo demo-1`, `/status demo-1`). How to write several repos in config: [CONFIG.md](CONFIG.md).
 
+### Hub workers
+
+Hub mode (opt-in, [HUB.md](HUB.md)) keeps a `[[worker]]` list. Edit it with comments preserved, a `config.toml.bak` backup and a SIGHUP to the daemon:
+
+```bash
+atr worker list [--json] [--no-check]
+atr worker add --name m1 --status-url https://m1.example.ts.net/status
+atr worker add --name rsmbp --status-url https://rs.example.ts.net/status --daytime-only --window 09:00-18:00
+atr worker add --name mini --local
+atr worker remove --name m1
+```
+
+`add` first fetches the worker's `/status`: it must answer, `github_auth.level` must be `ok`, and the capabilities (`--capabilities ios,android`, default what the worker reports) must be reported live. On a failed check it exits non-zero and writes nothing; `--disabled` writes the entry with `enabled = false` instead. `--local` registers this atr itself and needs no URL.
+
 ### Watching and steering
 
 **Interrupt and continue.** A message for a running task normally waits for

@@ -1,0 +1,174 @@
+# Hub mode
+
+One always-on atr (the **hub**) hands labelled GitHub issues to atr **workers** on other hosts. It splits a pull request's iOS and Android proof lanes across free workers, retries or moves a failed lane, and sends one wake when the work is done or has finally failed. There is no LLM, no persona and no memory in the hub: it is a job queue with a decision function.
+
+Hub mode is **opt-in**. With `[hub]` absent or `enabled = false`, atr behaves exactly as before: the hub loop is idle, `/status` only gains two read-only fields (below), and nothing is written to GitHub.
+
+Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
+
+## Who does what
+
+```mermaid
+sequenceDiagram
+  participant Nixer
+  participant GH as GitHub issue
+  participant Hub as Hub (one atr)
+  participant W as Worker atr
+
+  Nixer->>GH: add intake label (atr:go)
+  Hub->>GH: poll intake labels
+  Hub->>W: GET /status (tailnet, no token)
+  Hub->>GH: one edit: add worker or lane labels, remove intake label
+  W->>GH: poll its own labels, start a local task
+  Hub->>W: GET /status every status_poll_interval
+  alt lane failed
+    Hub->>W: local worker: retry in process
+    Hub->>GH: remote worker: move the lane label to another worker
+  end
+  Hub->>Nixer: one Tincan wake (all passed, or a final fail)
+```
+
+**Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, exactly one).
+
+**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller. It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
+
+## Labels
+
+| Label | Set by | Meaning |
+|---|---|---|
+| `atr:go` (config: `[hub] intake_labels`) | Nixer | "Someone run this." Removed by the hub when it claims. |
+| `atr:<worker>` | hub | Whole issue, one task (coding). |
+| `atr:<worker>:ios`, `atr:<worker>:android` | hub | That proof lane only. |
+
+Intake labels have a kind: **proof** (split into iOS and Android lanes) or **coding** (one worker, whole issue). List coding intake labels in `[hub] coding_labels`; every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only.
+
+The hub never puts two plain worker labels on one issue. The labels must exist in the GitHub repo (`gh issue edit --add-label` fails on a missing label; the hub logs that and retries on the next poll).
+
+### Worker-side lanes
+
+A lane label gives a lane-scoped task on the worker (`src/github.rs`):
+
+- the task key gets a suffix: `<repo>-<issue>-ios` / `<repo>-<issue>-android` (the plain `atr:<worker>` label keeps today's key `<repo>-<issue>`), so one worker can hold both lanes of one issue;
+- the task text gets one line: `Lane: run only the ios proof lane ...`;
+- only labels of the form `atr:<name>:ios|android` are lane labels, so labels outside that scheme are unchanged.
+
+This applies on every atr, hub or not, because workers do not know whether a hub exists.
+
+## Claim
+
+Per intake issue, once per `poll_interval`:
+
+1. Read each enabled worker's `/status`; compute free/busy (below).
+2. `decide` (a pure function) picks workers: proof = two free workers → iOS on one, Android on the other, whoever is lighter (no fixed host per platform); only one usable worker → both lanes to it; coding → one free worker, never one running a proof; nobody → wait.
+3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen labels, remove the intake label (and any stale worker/lane label of an earlier cycle).
+4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again; once the intake label is gone the issue is not listed and is left alone (idempotent).
+
+An optional audit comment `atr-hub: assigned ios -> a, android -> b` is posted when `[hub] audit_comment = true` (default off). Workers skip comments starting `atr-hub:` so the line never becomes agent input.
+
+## Free or busy
+
+From a worker's `/status` (no token) plus the hub's own unfinished lanes on it (so a lane the worker has not started yet still counts):
+
+| State | Meaning | Takes |
+|---|---|---|
+| free | nothing running, no hub lane pending | anything |
+| coding-busy | running or holding a non-proof task | a proof lane, only when no worker is free |
+| proof-busy | a `-ios`/`-android` task running or a hub proof lane pending | nothing |
+| blocked | unreachable, disabled, outside its `daytime_only` window, GitHub auth failing, intake paused, host gate (load/memory) active, or `runner_lock` held | nothing |
+
+Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
+
+`runner_lock` (per worker, `runner_lock = true`): the hub treats a held lock as busy. The lock is read from the worker's own `/status` (`[host] runner_lock_path` on that host), never over SSH. The worker keeps honouring its lock locally whatever the hub does.
+
+## Outcomes
+
+Source of truth: each worker's `/status`, polled every `status_poll_interval`. The lane's task is the one with the matching repo name and issue number whose key ends `-ios`/`-android` (whole-issue lane: no suffix). So the hub's `[[repo]] name` must equal the workers' repo names.
+
+| Worker state | Hub reads |
+|---|---|
+| `done`, `waiting` (parked after success) with a non-failing last outcome | passed |
+| `failed`, `needs_attention`, `cancelled`, or a parked task whose last outcome is `failed`, `stalled`, `error`, `task_timeout`, `unavailable`, `interrupted`, `reaped`, `cancelled` | failed |
+| `queued`, `running`, `held`, an automatic transient retry pending, or no task yet | pending |
+| worker unreachable `MISS_LIMIT` (3) polls in a row | failed ("worker unreachable") |
+
+## Fail path
+
+When `retry_once = true` (default) and the lane has not been retried or moved:
+
+- **Local worker**: `atr retry` in process (same code as `atr retry <key>`).
+- **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit`. The hub never calls a worker's `/mcp` and never copies a token.
+- No healthy worker to move to, or already retried/moved once: **final fail**.
+
+All lanes are recorded before any failure is handled, so one lane passing in the same poll frees its worker for the move.
+
+## End wake
+
+Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`), through the existing `[notify.tincan]` binary/timeout/scrubbing:
+
+- when every lane has passed, or
+- as soon as one lane has finally failed (after retry/move). Later results for the other lane do not ping again.
+
+Never on start, never mid-retry. The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
+
+A new claim of the same issue (Nixer re-applies the intake label) starts a new cycle and may wake again.
+
+## Config
+
+```toml
+[hub]
+enabled = true
+intake_labels = ["atr:go"]
+# coding_labels = []              # intake labels that mean "one worker, whole issue"
+# repos = ["nixer-app"]           # [[repo]] names; empty = every enabled [[repo]] with a GitHub slug
+poll_interval = "60s"             # GitHub intake
+status_poll_interval = "2m"       # worker /status
+retry_once = true
+notify_agent = "nixer"
+# audit_comment = false
+
+[[worker]]
+name = "mini"
+label = "atr:mini"                # default atr:<name>
+local = true                      # exactly one, this process
+capabilities = ["ios", "android"] # default both
+
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+runner_lock = true
+# daytime_only = true
+# window = "08:00-20:00"          # display timezone; this is the default
+```
+
+On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mini,atr:mini:ios,atr:mini:android`), never an intake label; `atr doctor` warns if it does.
+
+## Adding a worker
+
+1. On the new host: install atr, give it its own GitHub token (it stays there), set its `[[repo]] label` to `atr:<name>,atr:<name>:ios,atr:<name>:android`, and serve `/status` on the tailnet (Tailscale Serve, see [REMOTE-ACCESS.md](REMOTE-ACCESS.md)). It needs an atr that reports `capabilities` in `/status`.
+2. Make sure the GitHub repo has the three labels.
+3. On the hub: `atr worker add --name <name> --status-url https://<host>.<tailnet>.ts.net/status` (add `--daytime-only --window 09:00-18:00`, `--runner-lock`, `--capabilities ios,android` as needed).
+
+`add` fetches `/status` first. It requires the URL to answer, `github_auth.level` to be `ok`, and the requested capabilities (default: whatever the worker reports) to be reported live. It then writes the entry (comments kept, `config.toml.bak` backup, SIGHUP). If a check fails it exits non-zero and writes nothing; `--disabled` writes the entry with `enabled = false` so it can be fixed later. A disabled worker gets no tasks. `atr worker list` re-checks every worker live. `atr worker remove --name <name>` deletes the entry only; the host, its token and its tasks are untouched.
+
+## `/status` additions
+
+Read-only, no secrets (also shown to anyone who can already read `/status`):
+
+- `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started` files). `held` = the dir exists and its pid is alive; a dead pid is `stale` (free). A lock dir with no readable pid counts as held.
+- `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
+
+## Security
+
+Tokens stay on the host that holds them. The hub reads only `/status` (unauthenticated, tailnet only, already public to the tailnet) and writes only GitHub labels and an optional comment with its own token, and one Tincan ping. No `/mcp` call to a worker, no Funnel, no `0.0.0.0` bind.
+
+## Open follow-ups
+
+- **Pushed worker events.** `src/tincan.rs` is send-only (`ask`/`ping`); atr has no Tincan receive path, and a hub-side listener would be a new mesh member, so `[hub] listen_agent` is parsed but unused. Outcomes come from polling `/status` only. Latency is `status_poll_interval`.
+- **Lane never started.** A lane whose worker is reachable but never creates the task (missing label on the repo, worker watching the wrong label) stays pending; there is no timeout yet. Check `atr worker list` and the worker's `[[repo]] label`.
+- **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
+- **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
+- **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
+- **Read-only peers view** (`atr status --all`, dashboard) is not built; `atr worker list` is the view for now.
+- The final test/coding intake label names are not decided; set them in `intake_labels` / `coding_labels` when they are.
+- **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
+- **Tests write into the checkout they run in.** Test runs leave a "shadow-edit" line in README.md and create ATR_A.md / ATR_B.md. Fix separately.

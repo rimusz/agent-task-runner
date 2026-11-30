@@ -264,6 +264,26 @@ pub struct UsageDetail {
     pub is_resume: bool,
 }
 
+/// One lane of a hub-assigned issue (`lane` is `""` for a whole-issue task).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HubLane {
+    pub repo: String,
+    pub issue: i64,
+    pub lane: String,
+    pub intake: String,
+    pub kind: String,
+    pub worker: String,
+    pub label: String,
+    /// `assigned`, `passed`, or `failed`.
+    pub state: String,
+    /// Retries/moves used (0 or 1).
+    pub tries: i64,
+    /// Consecutive status polls that could not reach the worker.
+    pub misses: i64,
+    pub task_key: String,
+    pub detail: String,
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -674,6 +694,37 @@ impl Db {
                 note TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS keepwarm_task ON keepwarm_pings(task_key, provider);
+            "#,
+        )?;
+        // Hub mode (`docs/HUB.md`): one row per assigned lane, one per end-wake.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_lanes (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                lane TEXT NOT NULL DEFAULT '',
+                intake TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'proof',
+                worker TEXT NOT NULL,
+                label TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'assigned',
+                tries INTEGER NOT NULL DEFAULT 0,
+                misses INTEGER NOT NULL DEFAULT 0,
+                task_key TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                PRIMARY KEY (repo, issue, lane)
+            );
+            CREATE TABLE IF NOT EXISTS hub_wakes (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                verdict TEXT NOT NULL,
+                state TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                at TEXT NOT NULL,
+                PRIMARY KEY (repo, issue)
+            );
             "#,
         )?;
         // One owner task per pool worktree. Released when that task is no
@@ -3162,6 +3213,160 @@ impl Db {
             })
             .optional()?;
         Ok(v)
+    }
+
+    /// Replace every lane row (and the wake record) of one issue: a fresh
+    /// claim starts a new cycle.
+    pub fn hub_replace_issue(&self, repo: &str, issue: i64, lanes: &[HubLane]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM hub_lanes WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue],
+        )?;
+        tx.execute(
+            "DELETE FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue],
+        )?;
+        let now = now_rfc3339();
+        for l in lanes {
+            tx.execute(
+                "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
+                    tries, misses, task_key, detail, created, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?12)",
+                params![
+                    repo, issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
+                    l.task_key, l.detail, now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn hub_lane_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubLane> {
+        Ok(HubLane {
+            repo: r.get(0)?,
+            issue: r.get(1)?,
+            lane: r.get(2)?,
+            intake: r.get(3)?,
+            kind: r.get(4)?,
+            worker: r.get(5)?,
+            label: r.get(6)?,
+            state: r.get(7)?,
+            tries: r.get(8)?,
+            misses: r.get(9)?,
+            task_key: r.get(10)?,
+            detail: r.get(11)?,
+        })
+    }
+
+    const HUB_LANE_COLS: &'static str =
+        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail";
+
+    /// Lanes of one issue, `ios` before `android`, the whole-issue lane first.
+    pub fn hub_lanes_for(&self, repo: &str, issue: i64) -> Result<Vec<HubLane>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(&format!(
+            "SELECT {} FROM hub_lanes WHERE repo = ?1 AND issue = ?2 ORDER BY lane",
+            Self::HUB_LANE_COLS
+        ))?;
+        let rows = st
+            .query_map(params![repo, issue], Self::hub_lane_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every lane row (any state), oldest first.
+    pub fn hub_all_lanes(&self) -> Result<Vec<HubLane>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(&format!(
+            "SELECT {} FROM hub_lanes ORDER BY created, repo, issue, lane",
+            Self::HUB_LANE_COLS
+        ))?;
+        let rows = st
+            .query_map([], Self::hub_lane_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Lanes still waiting on their worker.
+    pub fn hub_active_lanes(&self) -> Result<Vec<HubLane>> {
+        Ok(self
+            .hub_all_lanes()?
+            .into_iter()
+            .filter(|l| l.state == "assigned")
+            .collect())
+    }
+
+    /// Issues that have lane rows but no finished wake record.
+    pub fn hub_unwoken_issues(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT l.repo, l.issue FROM hub_lanes l
+             WHERE NOT EXISTS (SELECT 1 FROM hub_wakes w
+                 WHERE w.repo = l.repo AND w.issue = l.issue AND w.state IN ('sent', 'gave_up'))
+             ORDER BY l.repo, l.issue",
+        )?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Update one lane after a status poll, retry, or move.
+    pub fn hub_update_lane(&self, l: &HubLane) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
+                 task_key = ?9, detail = ?10, updated = ?11
+             WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
+            params![
+                l.repo,
+                l.issue,
+                l.lane,
+                l.worker,
+                l.label,
+                l.state,
+                l.tries,
+                l.misses,
+                l.task_key,
+                l.detail,
+                now_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(state, attempts)` of the wake for one issue, if any.
+    pub fn hub_wake(&self, repo: &str, issue: i64) -> Result<Option<(String, i64)>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT state, attempts FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+                params![repo, issue],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn hub_set_wake(
+        &self,
+        repo: &str,
+        issue: i64,
+        verdict: &str,
+        state: &str,
+        attempts: i64,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_wakes (repo, issue, verdict, state, attempts, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo, issue) DO UPDATE SET verdict = excluded.verdict,
+                 state = excluded.state, attempts = excluded.attempts, at = excluded.at",
+            params![repo, issue, verdict, state, attempts, now_rfc3339()],
+        )?;
+        Ok(())
     }
 
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {

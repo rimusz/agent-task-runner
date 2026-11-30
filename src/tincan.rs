@@ -109,6 +109,28 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
     }
 }
 
+/// Send one message to `agent` and wait for the result (the hub's end-wake).
+/// Same binary, timeout and secret scrubbing as task pings; refuses when
+/// `[notify.tincan]` is off so a disabled Tincan never runs.
+pub fn send_message(cfg: &Config, agent: &str, message: &str, urgent: bool) -> Result<()> {
+    if !cfg.notify.tincan.enabled {
+        bail!("[notify.tincan] is disabled; the hub cannot send its end-wake");
+    }
+    let agent = validate_agent("hub.notify_agent", agent)?;
+    if agent.is_empty() {
+        bail!("no tincan agent to wake");
+    }
+    deliver(&Ping {
+        bin: cfg.notify.tincan.bin.clone(),
+        agent,
+        about: None,
+        urgent,
+        timeout: cfg.notify.tincan.timeout,
+        message: redact_secrets(message),
+        scrub: scrub_keys(cfg),
+    })
+}
+
 fn urgent_event(event: Event) -> bool {
     matches!(
         event,

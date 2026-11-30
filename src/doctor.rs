@@ -372,6 +372,28 @@ pub async fn run_with_listen(
     }
     mcp_check(&mut checks, cfg);
     path_check(&mut checks);
+    if cfg.hub.enabled || !cfg.workers.is_empty() {
+        let hub_cfg = cfg.clone();
+        // Workers are read over HTTP; keep that wait off the runtime worker.
+        match tokio::task::spawn_blocking(move || {
+            let mut extra = Vec::new();
+            hub_check(&mut extra, &hub_cfg, &|w| {
+                crate::hub::http_status(&w.status_url, std::time::Duration::from_secs(6))
+            });
+            extra
+        })
+        .await
+        {
+            Ok(extra) => checks.extend(extra),
+            Err(_) => push(
+                &mut checks,
+                "hub",
+                Status::Warn,
+                "check task failed".into(),
+                None,
+            ),
+        }
+    }
 
     if !cfg.system_prompt_file.exists() {
         push(
@@ -704,6 +726,31 @@ fn gemini_auth_check(checks: &mut Vec<Check>, p: &crate::config::Provider, confi
 /// https://antigravity.google/docs/cli/install/
 /// https://antigravity.google/docs/install
 fn agy_auth_check(checks: &mut Vec<Check>, p: &crate::config::Provider, config_path: &Path) {
+    agy_auth_check_with(checks, p, config_path, &agy_keyring_item_present);
+}
+
+/// macOS only: is the `gemini` / `antigravity` login-keychain item there?
+/// Presence check only: no `-w` / `-g`, so the secret is never read or printed.
+fn agy_keyring_item_present() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    std::process::Command::new("security")
+        .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `keyring_present` is injected so tests never touch a real keyring.
+fn agy_auth_check_with(
+    checks: &mut Vec<Check>,
+    p: &crate::config::Provider,
+    config_path: &Path,
+    keyring_present: &dyn Fn() -> bool,
+) {
     let shadow = crate::telegram_setup::shadow_env_path(config_path);
     let key_set = crate::detect::gemini_api_key_set()
         || crate::telegram_setup::read_shadow_env_var(&shadow, "GEMINI_API_KEY").is_some();
@@ -739,6 +786,16 @@ fn agy_auth_check(checks: &mut Vec<Check>, p: &crate::config::Provider, config_p
             &format!("auth {}", p.name),
             Status::Ok,
             "ADC (AGY_ADC_AUTH)".into(),
+            None,
+        );
+        return;
+    }
+    if keyring_present() {
+        push(
+            checks,
+            &format!("auth {}", p.name),
+            Status::Ok,
+            "Google sign-in keyring item present (secret not read)".into(),
             None,
         );
         return;
@@ -1438,6 +1495,136 @@ fn skip_at_check(checks: &mut Vec<Check>, cfg: &Config) {
     }
 }
 
+/// `[hub]` / `[[worker]]` health. Remote workers are read from their
+/// `/status` through `fetch` (injected for tests). A `daytime_only` worker
+/// that is off outside its window is a warning, never a failure.
+fn hub_check(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    fetch: &dyn Fn(&crate::hub_config::WorkerEntry) -> anyhow::Result<serde_json::Value>,
+) {
+    if !cfg.hub.enabled {
+        push(
+            checks,
+            "hub",
+            Status::Ok,
+            format!("off ({} [[worker]] entries configured)", cfg.workers.len()),
+            None,
+        );
+        return;
+    }
+    let active = cfg.workers.iter().filter(|w| w.enabled).count();
+    push(
+        checks,
+        "hub",
+        Status::Ok,
+        format!(
+            "enabled; {active} worker(s); intake {}; wake {}",
+            cfg.hub.intake_labels.join(","),
+            cfg.hub.notify_agent
+        ),
+        None,
+    );
+    if !cfg.notify.tincan.enabled {
+        push(
+            checks,
+            "hub end-wake",
+            Status::Warn,
+            "[notify.tincan] is disabled, so the hub cannot send its end-wake".into(),
+            Some("set notify.tincan.enabled = true".into()),
+        );
+    }
+    // The hub's own poller must not also take the intake label.
+    for r in cfg.enabled_watch_repos() {
+        let hub_repo = cfg.hub.repos.is_empty() || cfg.hub.repos.contains(&r.name);
+        if hub_repo && r.labels().iter().any(|l| cfg.hub.intake_labels.contains(l)) {
+            push(
+                checks,
+                &format!("hub repo {}", r.name),
+                Status::Warn,
+                format!(
+                    "[[repo]] label {:?} contains a hub intake label; the local poller would start the task itself",
+                    r.label
+                ),
+                Some("the [[repo]] label list should hold only this worker's atr:<name> labels".into()),
+            );
+        }
+    }
+    let hm = cfg.display_timezone.now_local_hm();
+    for w in cfg.workers.iter().filter(|w| w.enabled) {
+        let name = format!("hub worker {}", w.name);
+        if w.local {
+            push(
+                checks,
+                &name,
+                Status::Ok,
+                "local (this process)".into(),
+                None,
+            );
+            continue;
+        }
+        match fetch(w) {
+            Ok(st) => {
+                let level = st
+                    .pointer("/github_auth/level")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let live = |lane: &str| {
+                    st.pointer(&format!("/capabilities/{lane}"))
+                        .and_then(|v| v.as_bool())
+                };
+                let missing: Vec<&str> = crate::hub_config::LANES
+                    .iter()
+                    .copied()
+                    .filter(|l| w.can(l) && live(l) == Some(false))
+                    .collect();
+                if level == "fail" {
+                    push(
+                        checks,
+                        &name,
+                        Status::Fail,
+                        "reachable, but its GitHub auth is failing".into(),
+                        Some("fix the token on that host".into()),
+                    );
+                } else if !missing.is_empty() {
+                    push(
+                        checks,
+                        &name,
+                        Status::Warn,
+                        format!(
+                            "reachable; configured capability not reported live: {}",
+                            missing.join(",")
+                        ),
+                        None,
+                    );
+                } else {
+                    push(
+                        checks,
+                        &name,
+                        Status::Ok,
+                        format!("reachable; github auth {level}"),
+                        None,
+                    );
+                }
+            }
+            Err(e) if w.daytime_only && !w.in_window(hm) => push(
+                checks,
+                &name,
+                Status::Warn,
+                format!("unreachable outside its daytime window ({e:#})"),
+                None,
+            ),
+            Err(e) => push(
+                checks,
+                &name,
+                Status::Fail,
+                format!("{} unreachable: {e:#}", w.status_url),
+                Some("check Tailscale Serve on that host (`atr worker list`)".into()),
+            ),
+        }
+    }
+}
+
 fn tincan_check(checks: &mut Vec<Check>, cfg: &Config) {
     let tc = &cfg.notify.tincan;
     if !tc.enabled {
@@ -1743,6 +1930,127 @@ cli = "/bin/true"
         let mut checks = Vec::new();
         unknown_keys_check(&mut checks, &cfg);
         assert!(checks.is_empty());
+    }
+
+    #[test]
+    fn agy_keyring_item_present_is_ok_and_absent_keeps_the_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut p = crate::config::Provider::test_stub("agy");
+        p.kind = "agy".into();
+        let mut checks = Vec::new();
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| true);
+        let last = checks.last().unwrap();
+        // An ambient AGY_ADC_AUTH / API-key mode answers first; only assert
+        // the keyring branch when none applies.
+        if last.detail.contains("keyring item present") {
+            assert_eq!(last.status, Status::Ok);
+            assert!(last.detail.contains("secret not read"), "{}", last.detail);
+        }
+        let mut checks = Vec::new();
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| false);
+        let last = checks.last().unwrap();
+        assert!(
+            !last.detail.contains("keyring item present"),
+            "{}",
+            last.detail
+        );
+    }
+
+    fn hub_cfg(extra: &str) -> Config {
+        crate::config::parse_config_toml(&format!(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "nixer-app"
+path = "/tmp/nixer-app"
+github = "acme/nixer-app"
+label = "atr:mini"
+[hub]
+enabled = true
+{extra}
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example/status"
+[[worker]]
+name = "rsmbp"
+status_url = "https://rs.example/status"
+daytime_only = true
+window = "00:00-00:01"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn hub_check_reports_workers_and_warns_for_a_daytime_worker_that_is_off() {
+        let cfg = hub_cfg("");
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|w| {
+            if w.name == "m1" {
+                Ok(serde_json::json!({"github_auth": {"level": "ok"},
+                    "capabilities": {"ios": true, "android": true}}))
+            } else {
+                anyhow::bail!("timed out")
+            }
+        });
+        let get = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(get("hub").status, Status::Ok);
+        assert_eq!(get("hub worker mini").status, Status::Ok);
+        assert_eq!(get("hub worker m1").status, Status::Ok);
+        // The window is a minute at midnight, so this worker is "off" now
+        // (unless the suite runs in that minute).
+        let rs = get("hub worker rsmbp");
+        assert!(matches!(rs.status, Status::Warn | Status::Fail), "{rs:?}");
+        // Tincan is off in this config: the end-wake warns.
+        assert_eq!(get("hub end-wake").status, Status::Warn);
+    }
+
+    #[test]
+    fn hub_check_fails_an_always_on_worker_that_is_down_or_unauthenticated() {
+        let cfg = hub_cfg("");
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|w| {
+            if w.name == "m1" {
+                Ok(serde_json::json!({"github_auth": {"level": "fail"}}))
+            } else {
+                anyhow::bail!("refused")
+            }
+        });
+        let m1 = checks.iter().find(|c| c.name == "hub worker m1").unwrap();
+        assert_eq!(m1.status, Status::Fail);
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("refused"));
+        assert_eq!(
+            checks
+                .iter()
+                .find(|c| c.name == "hub worker m1")
+                .unwrap()
+                .status,
+            Status::Fail
+        );
+    }
+
+    #[test]
+    fn hub_check_warns_when_the_repo_label_holds_an_intake_label_and_is_quiet_when_off() {
+        let mut cfg = hub_cfg("");
+        cfg.repos[0].label = "atr:mini,atr:go".into();
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "hub repo nixer-app" && c.status == Status::Warn));
+        cfg.hub.enabled = false;
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| panic!("hub off: no fetch"));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Ok);
     }
 
     #[test]
