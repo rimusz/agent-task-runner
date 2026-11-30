@@ -161,6 +161,75 @@ cli = "/bin/true"
     }
 }
 
+#[cfg(test)]
+mod class_list_tests {
+    use super::*;
+
+    #[test]
+    fn warns_when_a_class_list_names_a_disabled_provider() {
+        let cfg = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+enabled = false
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+[labels."atr:test"]
+providers = ["claude", "grok"]
+[labels."atr:code"]
+providers = ["grok"]
+strict = true
+priority = 10
+"#,
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        class_list_checks(&mut checks, &cfg);
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|c| c.name == "class list"));
+        let test = checks
+            .iter()
+            .find(|c| c.detail.contains("atr:test"))
+            .unwrap();
+        assert!(matches!(test.status, Status::Warn), "{}", test.detail);
+        assert!(test.detail.contains("disabled: claude"), "{}", test.detail);
+        let code = checks
+            .iter()
+            .find(|c| c.detail.contains("atr:code"))
+            .unwrap();
+        assert!(matches!(code.status, Status::Ok), "{}", code.detail);
+        assert!(code.detail.contains("(strict)"), "{}", code.detail);
+    }
+}
+
+/// Class lists (`[labels.<name>] providers`). A disabled name is a warning.
+/// The check does not fail the doctor run.
+fn class_list_checks(checks: &mut Vec<Check>, cfg: &Config) {
+    for list in cfg.class_lists() {
+        let disabled: Vec<&str> = list
+            .providers
+            .iter()
+            .filter(|n| cfg.provider(n).is_some_and(|p| !p.enabled))
+            .map(|s| s.as_str())
+            .collect();
+        if disabled.is_empty() {
+            push(checks, "class list", Status::Ok, list.line(), None);
+        } else {
+            push(
+                checks,
+                "class list",
+                Status::Warn,
+                format!("{} (disabled: {})", list.line(), disabled.join(", ")),
+                Some("enable that provider or remove it from the class list".into()),
+            );
+        }
+    }
+}
+
 /// Compare judges on verify; without verify commands it can't pick a
 /// winner, and `atr add --compare` refuses that repo.
 fn compare_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -341,6 +410,7 @@ pub async fn run_with_listen(
     lessons_check(&mut checks, cfg);
     compare_check(&mut checks, cfg);
     assistant_providers_check(&mut checks, cfg);
+    class_list_checks(&mut checks, cfg);
 
     github_auth_checks(&mut checks, cfg, config_path);
     github_token_api_check(&mut checks, cfg, config_path).await;

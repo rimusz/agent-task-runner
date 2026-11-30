@@ -774,7 +774,7 @@ impl Shared {
                 .ok()
                 .and_then(|rs| rs.into_iter().last());
             let open = open_by_key.get(&t.key);
-            let why = match bucket {
+            let mut why = match bucket {
                 status::Bucket::Failing => status::failing_why(
                     &t.result_text,
                     last.as_ref().and_then(|r| r.outcome.as_deref()),
@@ -784,6 +784,13 @@ impl Shared {
                     String::new()
                 }
             };
+            if why.is_empty() && bucket == status::Bucket::Waiting {
+                if let Some(reason) =
+                    crate::scheduler::strict_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
+                    why = reason;
+                }
+            }
             let (elapsed, elapsed_s) = match open {
                 Some(r) => (
                     Some(crate::dashboard::format_elapsed(&r.started)),
@@ -865,6 +872,7 @@ impl Shared {
             },
             "selfheal": crate::selfheal::status_json(self),
             "driver": cfg.driver_name(),
+            "class_lists": cfg.class_lists_value(),
             "planner": cfg.planner.mode.as_str(),
             "review": cfg.review.enabled,
             "cache": cache,
@@ -1522,6 +1530,14 @@ pub fn format_status_table_opts(shared: &Shared, cli: &StatusCli) -> String {
             out.push('\n');
         }
     }
+    if let Some(lines) = v.get("class_lists").and_then(|c| c.as_array()) {
+        for c in lines {
+            if let Some(line) = c.get("line").and_then(|s| s.as_str()) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
     let running = v
         .get("running")
         .and_then(|x| x.as_array())
@@ -1904,6 +1920,8 @@ cli = "/bin/true"
 
     #[test]
     fn status_table_is_human_not_json() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        crate::plan_usage::cache_clear();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
         shared.db.upsert_task("acme-1", "/repo", None).unwrap();
@@ -1929,6 +1947,7 @@ cli = "/bin/true"
 
     #[test]
     fn status_usage_column_matches_dashboard_line() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
         let cfg = format!(
@@ -2052,6 +2071,7 @@ model = "spark/deepseek-v4-flash-0731"
 
     #[test]
     fn status_table_github_auth_when_configured_and_failing() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
         let cfg = format!(
@@ -2119,6 +2139,7 @@ cli = "/bin/true"
 
     #[test]
     fn status_groups_order_and_json_keeps_tasks() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
         seed_status_groups(&shared);
@@ -2201,6 +2222,7 @@ cli = "/bin/true"
 
     #[test]
     fn status_check_and_unknown_repo_exit_codes() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
         seed_status_groups(&shared);
@@ -2235,6 +2257,7 @@ cli = "/bin/true"
 
     #[test]
     fn status_json_all_includes_reflect_and_since_filters() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
         shared.db.upsert_task("work-1", "/repo", None).unwrap();
@@ -2400,6 +2423,7 @@ cli = "/bin/true"
 
     #[test]
     fn status_reset_shows_cooldown_end() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
         let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));

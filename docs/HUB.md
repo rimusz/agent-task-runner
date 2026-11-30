@@ -39,6 +39,7 @@ sequenceDiagram
 | `atr:go` (config: `[hub] intake_labels`) | Nixer | "Someone run this." Removed by the hub when it claims. |
 | `atr:<worker>` | hub | Whole issue, one task (coding). |
 | `atr:<worker>:ios`, `atr:<worker>:android` | hub | That proof lane only. |
+| `[hub] proof_class_label` / `coding_class_label` (example `atr:test`, `atr:code`) | hub, on claim | Class label added in the same edit. Empty = off. Must not also be an intake label. |
 
 Intake labels have a kind: **proof** (split into iOS and Android lanes) or **coding** (one worker, whole issue). List coding intake labels in `[hub] coding_labels`; every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only.
 
@@ -50,7 +51,8 @@ A lane label gives a lane-scoped task on the worker (`src/github.rs`):
 
 - the task key gets a suffix: `<repo>-<issue>-ios` / `<repo>-<issue>-android` (the plain `atr:<worker>` label keeps today's key `<repo>-<issue>`), so one worker can hold both lanes of one issue;
 - the task text gets one line: `Lane: run only the ios proof lane ...`;
-- only labels of the form `atr:<name>:ios|android` are lane labels, so labels outside that scheme are unchanged.
+- only labels of the form `atr:<name>:ios|android` are lane labels, so labels outside that scheme are unchanged;
+- every issue label is copied onto each lane task, so a class label already on the issue (`atr:test`, `atr:code`) applies to both lanes. The worker's `[labels.<name>]` then picks the provider list. The hub does not invent a class from the intake kind.
 
 This applies on every atr, hub or not, because workers do not know whether a hub exists.
 
@@ -60,7 +62,7 @@ Per intake issue, once per `poll_interval`:
 
 1. Read each enabled worker's `/status`; compute free/busy (below).
 2. `decide` (a pure function) picks workers: proof = two free workers → iOS on one, Android on the other, whoever is lighter (no fixed host per platform); only one usable worker → both lanes to it; coding → one free worker, never one running a proof; nobody → wait.
-3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen labels, remove the intake label (and any stale worker/lane label of an earlier cycle).
+3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen worker or lane labels, and when `[hub] proof_class_label` (proof intake) or `coding_class_label` (coding intake) is set and not already on the issue, add that class label too. Remove the intake label (and any stale worker/lane label of an earlier cycle). A class label that is already present is left in place and is not removed. Still exactly one edit. A class label must not also be an intake label (config refuses to load), so the claim never strips it.
 4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again; once the intake label is gone the issue is not listed and is left alone (idempotent).
 
 An optional audit comment `atr-hub: assigned ios -> a, android -> b` is posted when `[hub] audit_comment = true` (default off). Workers skip comments starting `atr-hub:` so the line never becomes agent input.
@@ -119,6 +121,8 @@ A new claim of the same issue (Nixer re-applies the intake label) starts a new c
 enabled = true
 intake_labels = ["atr:go"]
 # coding_labels = []              # intake labels that mean "one worker, whole issue"
+# proof_class_label = "atr:test" # added on a proof claim; empty = off; not an intake label
+# coding_class_label = "atr:code" # added on a coding claim; empty = off; not an intake label
 # repos = ["nixer-app"]           # [[repo]] names; empty = every enabled [[repo]] with a GitHub slug
 poll_interval = "60s"             # GitHub intake
 status_poll_interval = "2m"       # worker /status
@@ -169,6 +173,6 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
 - **Read-only peers view** (`atr status --all`, dashboard) is not built; `atr worker list` is the view for now.
-- The final test/coding intake label names are not decided; set them in `intake_labels` / `coding_labels` when they are.
+- The final test/coding intake label names are not decided; set them in `intake_labels` / `coding_labels` when they are. Class labels (`proof_class_label` / `coding_class_label`, for example `atr:test` and `atr:code`) are separate from intake: the worker's `[labels.<name>]` is what picks the provider list.
 - **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
 - **Tests write into the checkout they run in.** Test runs leave a "shadow-edit" line in README.md and create ATR_A.md / ATR_B.md. Fix separately.

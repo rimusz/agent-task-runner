@@ -301,6 +301,7 @@ pub fn snapshot_period(
         "listen": cfg.listen,
         "intake_paused": shared.intake_paused.load(std::sync::atomic::Ordering::Relaxed),
         "driver": cfg.driver_name(),
+        "class_lists": cfg.class_lists_value(),
         "stats_today": stats_today,
         "health": health(&cfg, &shared.config_path, now),
         "selfheal": crate::selfheal::status_json(shared),
@@ -1371,6 +1372,7 @@ kind = "claude"
 
     #[test]
     fn plan_line_short_dates_drop_billing_and_spark_is_blank() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
         let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
         let claude = display_plan_line(
             "unknown: stored claude_stream window resets_at 2026-10-31T17:40:00.000Z has passed; not a current meter; seven_day 4.0% resets 2026-11-28T00:00:00.000Z",

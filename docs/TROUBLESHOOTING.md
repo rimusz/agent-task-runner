@@ -106,6 +106,8 @@ Wrong provider planning or answering? `atr driver` shows the driver; see
 shell.** Verify commands don't inherit `ATR_*` or GitHub token variables. List
 the ones a check needs in `[verify] pass_env` (CONFIG.md).
 
+**Task stays `queued` and `atr status` `why` says `waiting on class …` or `no provider left in class … (strict)`.** The task's label matches a `[labels.<name>]` with `strict = true`. atr will not use a provider outside that list. A listed provider is busy, cooling, or limited (`waiting on`), or every listed provider is disabled or missing its CLI (`no provider left`). `atr providers` and `atr doctor` show the list (`class atr:code (strict): claude > agy > grok > spark`). Doctor warns when a listed provider is disabled. Enable one, wait out the cooldown, or change the list with `atr config set labels.<name>.providers` / `.strict`. A non-strict list with nothing usable falls through to the global `[[provider]]` order instead of waiting.
+
 **Task stays `queued` with a retry time.** A transient provider error
 (overloaded, 429 without a parsed reset, 5xx, 408 / request timeout,
 dropped stream) is waiting

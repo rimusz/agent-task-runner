@@ -523,7 +523,7 @@ fn order_runnable(shared: &Shared) -> Result<Vec<String>> {
     let keys = shared.db.runnable_keys()?;
     let last_provider = shared.db.latest_finished_provider().ok().flatten();
     let clock = Clock::system();
-    let mut scored: Vec<(u8, String, String)> = Vec::new();
+    let mut scored: Vec<(i32, u8, String, String)> = Vec::new();
     for key in keys {
         let Some(task) = shared.db.get_task(&key)? else {
             continue;
@@ -541,10 +541,13 @@ fn order_runnable(shared: &Shared) -> Result<Vec<String>> {
         } else {
             2
         };
-        scored.push((score, task.created.clone(), key));
+        // Class priority (lower first) outranks cache window, batch, and age.
+        // A task with no class priority counts as 0.
+        let priority = cfg.label_policy(&task.labels).priority_or_zero();
+        scored.push((priority, score, task.created.clone(), key));
     }
     scored.sort();
-    Ok(scored.into_iter().map(|(_, _, k)| k).collect())
+    Ok(scored.into_iter().map(|(_, _, _, k)| k).collect())
 }
 
 fn last_run_in_window(db: &Db, key: &str, provider: &Provider, clock: &Clock) -> bool {
@@ -563,6 +566,16 @@ fn last_run_in_window(db: &Db, key: &str, provider: &Provider, clock: &Clock) ->
         .unwrap_or(false)
 }
 
+/// Why `pick_provider` returned nothing, when a strict class list is the cause.
+struct Pick {
+    provider: Option<Provider>,
+    /// Set only for a strict class list. Visible on a waiting task and on
+    /// the failover failure line.
+    strict_reason: Option<String>,
+    /// Every name on the strict list has been tried, or none of them can run.
+    strict_exhausted: bool,
+}
+
 pub fn pick_provider(
     cfg: &Config,
     db: &Db,
@@ -570,6 +583,32 @@ pub fn pick_provider(
     task: &crate::db::Task,
     clock: &Clock,
 ) -> Result<Option<Provider>> {
+    Ok(pick_detail(cfg, db, inflight, task, clock)?.provider)
+}
+
+/// Short reason when a strict class list is why this task has no provider.
+/// Empty when a provider is available, or when the wait is for something else.
+pub fn strict_wait_reason(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    clock: &Clock,
+) -> Option<String> {
+    let pick = pick_detail(cfg, db, inflight, task, clock).ok()?;
+    if pick.provider.is_some() {
+        return None;
+    }
+    pick.strict_reason
+}
+
+fn pick_detail(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    clock: &Clock,
+) -> Result<Pick> {
     let tried = task
         .tried
         .as_deref()
@@ -581,31 +620,33 @@ pub fn pick_provider(
     let needs = crate::task::task_needs(&task.needs, &task.labels);
     if waiting_for_desktop(cfg, &needs) {
         tracing::debug!(task = %task.key, "desktop task waiting for an unlocked graphical session");
-        return Ok(None);
+        return Ok(Pick::none());
     }
     let capable = |p: &Provider| provider_has(p, &needs);
+    let class = cfg.label_policy(&task.labels);
 
     // Strict pin (compare arm, or a task that set a model): only that provider,
     // ever. Busy, cooling, degraded or over quota means wait; disabled/missing
-    // is failed by the dispatcher.
+    // is failed by the dispatcher. An explicit model pin wins over a class list,
+    // even when that provider is outside the list.
     if strictly_pinned(task) {
         let Some(name) = strict_provider(task) else {
-            return Ok(None);
+            return Ok(Pick::none());
         };
         // A model pin never fails over, so `tried` can only be a leftover from
         // soft runs before the model was set.
         if task.pin_strict && tried.contains(&name) {
-            return Ok(None);
+            return Ok(Pick::none());
         }
         let Some(p) = cfg.provider(name).filter(|p| capable(p)) else {
-            return Ok(None);
+            return Ok(Pick::none());
         };
         // A stall retry resumes on the same provider despite the degraded
         // mark it just set, exactly like a soft-pinned task.
         let resuming = task.stall_retries > 0 || (task.pin_strict && task.session_id.is_some());
         return Ok(match unavailable(cfg, p, db, inflight, resuming, clock)? {
-            None => Some(p.clone()),
-            Some(_) => None,
+            None => Pick::use_provider(p.clone()),
+            Some(_) => Pick::none(),
         });
     }
 
@@ -613,6 +654,7 @@ pub fn pick_provider(
     // listed provider that is usable right now; wait while a listed one is
     // only busy/cooling; fall through when none of them can ever run.
     // A per-chat `/assistant` pin or `@provider` hint wins over the list.
+    // This list is unchanged by class labels.
     if crate::telegram::is_assistant_key(&task.key)
         && task.provider_hint.is_empty()
         && !cfg.telegram.assistant.providers.is_empty()
@@ -624,9 +666,10 @@ pub fn pick_provider(
             &tried,
             clock,
             &cfg.telegram.assistant.providers,
+            |_| true,
         )? {
-            ListPick::Use(p) => return Ok(Some(*p)),
-            ListPick::Wait => return Ok(None),
+            ListPick::Use(p) => return Ok(Pick::use_provider(*p)),
+            ListPick::Wait => return Ok(Pick::none()),
             ListPick::NoneUsable => {}
         }
     }
@@ -645,9 +688,17 @@ pub fn pick_provider(
     if !task.provider_hint.is_empty() && !prefers.iter().any(|p| p == &task.provider_hint) {
         prefers.push(task.provider_hint.clone());
     }
+    // A soft hint or driver role outside a strict class list would leave the
+    // list, so it is skipped. One inside the list may still win. A strict
+    // model pin was already handled above and always wins.
+    if class.is_strict_list() {
+        if let Some(names) = &class.providers {
+            prefers.retain(|p| names.iter().any(|n| n == p));
+        }
+    }
 
-    // TUI session list is a fallback after the session pin / hint, before
-    // the global `[[provider]]` order.
+    // TUI session list is a fallback after the class list, before the
+    // global `[[provider]]` order.
     let tui_list = crate::tui::is_tui_key(&task.key) && !cfg.tui.providers.is_empty();
 
     for pref in &prefers {
@@ -657,21 +708,42 @@ pub fn pick_provider(
         if let Some(p) = cfg.provider(pref).filter(|p| capable(p)) {
             if let Some(reason) = unavailable(cfg, p, db, inflight, true, clock)? {
                 if reason == "full" {
-                    return Ok(None);
+                    // The preferred provider is at max_parallel. A strict class
+                    // list still must not fall through to an unlisted provider.
+                    if class.is_strict_list() {
+                        return Ok(class_block(&class, false));
+                    }
+                    return Ok(Pick::none());
                 }
                 if reason != "disabled" && reason != "missing-cli" {
-                    return Ok(Some(p.clone()));
+                    return Ok(Pick::use_provider(p.clone()));
                 }
             } else {
-                return Ok(Some(p.clone()));
+                return Ok(Pick::use_provider(p.clone()));
             }
         }
     }
 
+    if let Some(names) = class.providers.as_ref().filter(|n| !n.is_empty()) {
+        match list_pick(cfg, db, inflight, &tried, clock, names, |p| capable(p))? {
+            ListPick::Use(p) => return Ok(Pick::use_provider(*p)),
+            ListPick::Wait if class.is_strict_list() => {
+                return Ok(class_block(&class, false));
+            }
+            ListPick::Wait => return Ok(Pick::none()),
+            ListPick::NoneUsable if class.is_strict_list() => {
+                return Ok(class_block(&class, true));
+            }
+            ListPick::NoneUsable => {}
+        }
+    }
+
     if tui_list {
-        match list_pick(cfg, db, inflight, &tried, clock, &cfg.tui.providers)? {
-            ListPick::Use(p) => return Ok(Some(*p)),
-            ListPick::Wait => return Ok(None),
+        match list_pick(cfg, db, inflight, &tried, clock, &cfg.tui.providers, |_| {
+            true
+        })? {
+            ListPick::Use(p) => return Ok(Pick::use_provider(*p)),
+            ListPick::Wait => return Ok(Pick::none()),
             ListPick::NoneUsable => {}
         }
     }
@@ -683,9 +755,43 @@ pub fn pick_provider(
         if unavailable(cfg, p, db, inflight, false, clock)?.is_some() {
             continue;
         }
-        return Ok(Some(p.clone()));
+        return Ok(Pick::use_provider(p.clone()));
     }
-    Ok(None)
+    Ok(Pick::none())
+}
+
+impl Pick {
+    fn none() -> Self {
+        Self {
+            provider: None,
+            strict_reason: None,
+            strict_exhausted: false,
+        }
+    }
+
+    fn use_provider(provider: Provider) -> Self {
+        Self {
+            provider: Some(provider),
+            strict_reason: None,
+            strict_exhausted: false,
+        }
+    }
+}
+
+fn class_block(class: &crate::config::LabelPolicy, exhausted: bool) -> Pick {
+    let line = class
+        .list_line()
+        .unwrap_or_else(|| "class list".to_string());
+    let strict_reason = Some(if exhausted {
+        format!("no provider left in {line}")
+    } else {
+        format!("waiting on {line}")
+    });
+    Pick {
+        provider: None,
+        strict_reason,
+        strict_exhausted: exhausted,
+    }
 }
 
 enum ListPick {
@@ -695,14 +801,20 @@ enum ListPick {
 }
 
 /// Walk an ordered provider list, skipping `tried` ones.
-fn list_pick(
+/// `capable` filters the class list (`needs:`). Assistant and TUI lists pass
+/// a filter that accepts every provider, which is today's behaviour.
+fn list_pick<F>(
     cfg: &Config,
     db: &Db,
     inflight: &HashMap<String, InFlight>,
     tried: &[&str],
     clock: &Clock,
     names: &[String],
-) -> Result<ListPick> {
+    capable: F,
+) -> Result<ListPick>
+where
+    F: Fn(&Provider) -> bool,
+{
     let mut can_wait = false;
     for name in names {
         if tried.contains(&name.as_str()) {
@@ -711,6 +823,9 @@ fn list_pick(
         let Some(p) = cfg.provider(name) else {
             continue;
         };
+        if !capable(p) {
+            continue;
+        }
         match unavailable(cfg, p, db, inflight, false, clock)? {
             None => return Ok(ListPick::Use(Box::new(p.clone()))),
             Some("disabled") | Some("missing-cli") => {}
@@ -735,7 +850,15 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
     }
     let cfg = shared.config.read().unwrap().clone();
     let inflight = shared.inflight.lock().unwrap().clone();
-    match list_pick(&cfg, &shared.db, &inflight, &[], &Clock::system(), names) {
+    match list_pick(
+        &cfg,
+        &shared.db,
+        &inflight,
+        &[],
+        &Clock::system(),
+        names,
+        |_| true,
+    ) {
         Ok(ListPick::Use(p)) => Some(p.name),
         Ok(ListPick::Wait) => names
             .iter()
@@ -2246,18 +2369,29 @@ async fn handle_failover(
 
     let inflight = shared.inflight.lock().unwrap().clone();
     let task = shared.db.get_task(key)?.unwrap();
-    if pick_provider(cfg, &shared.db, &inflight, &task, &Clock::system())?.is_none() {
+    let picked = pick_detail(cfg, &shared.db, &inflight, &task, &Clock::system())?;
+    if picked.provider.is_none() {
         if waiting_for_desktop(cfg, &crate::task::task_needs(&task.needs, &task.labels)) {
             // stays queued until the graphical session is back
             shared.db.set_tried(key, None)?;
+        } else if picked.strict_reason.is_some() && !picked.strict_exhausted {
+            // A listed provider is only busy, cooling, or limited. Stay queued
+            // and do not clear `tried` (the failed provider stays skipped).
         } else if settle_no_provider(cfg, &shared.db, key, &Clock::system())? == "queued" {
             // wait until a cooldown or quota window ends
         } else {
+            let why = picked
+                .strict_reason
+                .clone()
+                .unwrap_or_else(|| "no remaining provider".into());
+            if picked.strict_reason.is_some() {
+                let _ = shared.db.set_task_result(key, &why, "", None);
+            }
             notify_run(
                 shared,
                 cfg,
                 notify::Event::Failed,
-                &format!("failed {key} (no remaining provider)"),
+                &format!("failed {key} ({why})"),
                 &task,
             );
         }
@@ -2266,7 +2400,8 @@ async fn handle_failover(
 }
 
 fn settle_no_provider(cfg: &Config, db: &Db, key: &str, clock: &Clock) -> Result<&'static str> {
-    if waiting_on_cooldown(cfg, db, clock)? {
+    let only = db.get_task(key)?.and_then(|t| strict_names(cfg, &t));
+    if waiting_on_cooldown(cfg, db, clock, only.as_deref())? {
         db.set_tried(key, None)?;
         db.set_status(key, "queued")?;
         Ok("queued")
@@ -2276,8 +2411,25 @@ fn settle_no_provider(cfg: &Config, db: &Db, key: &str, clock: &Clock) -> Result
     }
 }
 
-fn waiting_on_cooldown(cfg: &Config, db: &Db, clock: &Clock) -> Result<bool> {
+/// Providers a strict class list is allowed to wait on. `None` = every provider.
+fn strict_names(cfg: &Config, task: &crate::db::Task) -> Option<Vec<String>> {
+    let policy = cfg.label_policy(&task.labels);
+    if !policy.is_strict_list() {
+        return None;
+    }
+    policy.providers
+}
+
+fn waiting_on_cooldown(
+    cfg: &Config,
+    db: &Db,
+    clock: &Clock,
+    only: Option<&[String]>,
+) -> Result<bool> {
     for p in &cfg.providers {
+        if only.is_some_and(|names| !names.iter().any(|n| n == &p.name)) {
+            continue;
+        }
         let enabled = db
             .enabled_override(&p.name)
             .ok()
@@ -3594,7 +3746,7 @@ cli = "{cli}"
         db.set_cooldown("claude", &until).unwrap();
         db.set_cooldown("grok", &until).unwrap();
         let clock = crate::clock::Clock::system();
-        assert!(waiting_on_cooldown(&cfg, &db, &clock).unwrap());
+        assert!(waiting_on_cooldown(&cfg, &db, &clock, None).unwrap());
         assert_eq!(
             settle_no_provider(&cfg, &db, "acme-cool", &clock).unwrap(),
             "queued"
@@ -3611,7 +3763,7 @@ cli = "{cli}"
         let db = Db::open(&dir.path().join("state.db")).unwrap();
         db.upsert_task("acme-done", "/repo", None).unwrap();
         db.set_tried("acme-done", Some("claude,grok")).unwrap();
-        assert!(!waiting_on_cooldown(&cfg, &db, &crate::clock::Clock::system()).unwrap());
+        assert!(!waiting_on_cooldown(&cfg, &db, &crate::clock::Clock::system(), None).unwrap());
         assert_eq!(
             settle_no_provider(&cfg, &db, "acme-done", &crate::clock::Clock::system()).unwrap(),
             "failed"
@@ -3728,6 +3880,375 @@ cli = "{cli}"
             "last finished provider batched next: {keys:?}"
         );
         assert_eq!(keys[2], "other", "{keys:?}");
+    }
+
+    fn class_cfg(dir: &std::path::Path, labels: &str) -> crate::config::Config {
+        let cli = if std::path::Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        std::fs::write(dir.join("p.md"), "p\n").unwrap();
+        crate::config::parse_config_toml(&format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+driver = "cursor"
+{labels}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+max_parallel = 1
+capabilities = ["browser"]
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+max_parallel = 1
+[[provider]]
+name = "cursor"
+kind = "cursor"
+cli = "{cli}"
+max_parallel = 1
+capabilities = ["browser"]
+"#,
+            db = dir.join("s.db").display(),
+            root = dir.display(),
+            cli = cli,
+        ))
+        .unwrap()
+    }
+
+    fn labelled(db: &Db, key: &str, labels: &str) -> crate::db::Task {
+        db.upsert_task(key, "/repo", None).unwrap();
+        db.set_task_labels(key, labels).unwrap();
+        db.get_task(key).unwrap().unwrap()
+    }
+
+    #[test]
+    fn class_list_picks_the_first_usable_and_waits_when_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\n",
+        );
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let clock = crate::clock::Clock::system();
+        let task = labelled(&db, "t", "atr:test");
+        let inflight = HashMap::new();
+        assert_eq!(
+            pick_provider(&cfg, &db, &inflight, &task, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "grok",
+            "class order, not global claude-first"
+        );
+        let mut busy = HashMap::new();
+        busy.insert(
+            "other".into(),
+            InFlight {
+                provider: "grok".into(),
+                pid: 1,
+                run_id: 1,
+                kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                shadow: false,
+            },
+        );
+        // grok is full and still on the list, so the next listed name is used.
+        assert_eq!(
+            pick_provider(&cfg, &db, &busy, &task, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "claude"
+        );
+        let only = class_cfg(
+            dir.path(),
+            "[labels.\"atr:test\"]\nproviders = [\"grok\"]\n",
+        );
+        assert!(
+            pick_provider(&only, &db, &busy, &task, &clock)
+                .unwrap()
+                .is_none(),
+            "the only listed provider is full; do not use claude or cursor"
+        );
+        db.set_enabled_override("grok", false).unwrap();
+        assert_eq!(
+            pick_provider(&cfg, &db, &inflight, &task, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "claude"
+        );
+    }
+
+    #[test]
+    fn non_strict_disabled_list_falls_through_and_strict_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let loose = class_cfg(
+            dir.path(),
+            "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\n",
+        );
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        db.set_enabled_override("grok", false).unwrap();
+        db.set_enabled_override("claude", false).unwrap();
+        let clock = crate::clock::Clock::system();
+        let task = labelled(&db, "t", "atr:test");
+        let inflight = HashMap::new();
+        assert_eq!(
+            pick_provider(&loose, &db, &inflight, &task, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "cursor"
+        );
+        let strict = class_cfg(
+            dir.path(),
+            "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\nstrict = true\n",
+        );
+        assert!(pick_provider(&strict, &db, &inflight, &task, &clock)
+            .unwrap()
+            .is_none());
+        let why = strict_wait_reason(&strict, &db, &inflight, &task, &clock).unwrap();
+        assert!(why.contains("atr:test"), "{why}");
+        assert!(why.contains("strict"), "{why}");
+        assert!(why.contains("no provider left"), "{why}");
+    }
+
+    #[test]
+    fn soft_hint_outside_a_strict_list_is_skipped_and_one_inside_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:code\"]\nproviders = [\"grok\", \"claude\"]\nstrict = true\n",
+        );
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let clock = crate::clock::Clock::system();
+        let inflight = HashMap::new();
+        let mut outside = labelled(&db, "out", "atr:code");
+        db.set_provider_hint("out", "cursor").unwrap();
+        outside.provider_hint = "cursor".into();
+        assert_eq!(
+            pick_provider(&cfg, &db, &inflight, &outside, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "grok"
+        );
+        let mut inside = labelled(&db, "in", "atr:code");
+        db.set_provider_hint("in", "claude").unwrap();
+        inside.provider_hint = "claude".into();
+        assert_eq!(
+            pick_provider(&cfg, &db, &inflight, &inside, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "claude"
+        );
+        // A non-strict list still lets a soft hint outside the list win.
+        let loose = class_cfg(
+            dir.path(),
+            "[labels.\"atr:code\"]\nproviders = [\"grok\", \"claude\"]\n",
+        );
+        assert_eq!(
+            pick_provider(&loose, &db, &inflight, &outside, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "cursor"
+        );
+    }
+
+    #[test]
+    fn driver_role_outside_a_strict_list_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\n",
+        );
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        db.upsert_task("plan-1", "/repo", None).unwrap();
+        db.set_task_labels("plan-1", "atr:code").unwrap();
+        db.set_task_role("plan-1", "plan").unwrap();
+        let task = db.get_task("plan-1").unwrap().unwrap();
+        let clock = crate::clock::Clock::system();
+        assert_eq!(
+            pick_provider(&cfg, &db, &HashMap::new(), &task, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "grok"
+        );
+    }
+
+    #[test]
+    fn strict_model_pin_still_wins_outside_the_class_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\n",
+        );
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let mut task = labelled(&db, "pin", "atr:code");
+        db.set_provider_hint("pin", "cursor").unwrap();
+        db.set_model_override("pin", "gpt").unwrap();
+        task.provider_hint = "cursor".into();
+        task.model_override = "gpt".into();
+        assert_eq!(
+            pick_provider(
+                &cfg,
+                &db,
+                &HashMap::new(),
+                &task,
+                &crate::clock::Clock::system()
+            )
+            .unwrap()
+            .unwrap()
+            .name,
+            "cursor"
+        );
+    }
+
+    #[test]
+    fn class_list_respects_needs_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\nstrict = true\n",
+        );
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let mut task = labelled(&db, "b", "atr:test");
+        db.set_task_needs("b", "browser").unwrap();
+        task.needs = "browser".into();
+        let clock = crate::clock::Clock::system();
+        assert_eq!(
+            pick_provider(&cfg, &db, &HashMap::new(), &task, &clock)
+                .unwrap()
+                .unwrap()
+                .name,
+            "claude",
+            "grok has no browser capability"
+        );
+        let only_grok = class_cfg(
+            dir.path(),
+            "[labels.\"atr:test\"]\nproviders = [\"grok\"]\nstrict = true\n",
+        );
+        assert!(
+            pick_provider(&only_grok, &db, &HashMap::new(), &task, &clock)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn assistant_list_is_unchanged_by_a_class_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\n",
+        );
+        cfg.telegram.assistant.providers = vec!["claude".into()];
+        let db = Db::open(&dir.path().join("state.db")).unwrap();
+        let mut task = labelled(&db, "tg42", "atr:code");
+        task.key = "tg42".into();
+        assert_eq!(
+            pick_provider(
+                &cfg,
+                &db,
+                &HashMap::new(),
+                &task,
+                &crate::clock::Clock::system()
+            )
+            .unwrap()
+            .unwrap()
+            .name,
+            "claude"
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_stops_at_the_end_of_a_strict_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\npriority = 10\n",
+        );
+        let shared =
+            crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+        let task = labelled(&shared.db, "code-1", "atr:code");
+        let grok = cfg.provider("grok").unwrap().clone();
+        let result = runner::RunResult {
+            outcome: "failed".into(),
+            exit_code: Some(1),
+            session_id: None,
+            usage: Default::default(),
+            usage_raw: vec![],
+            snippet: String::new(),
+            classified: None,
+            stderr: String::new(),
+        };
+        handle_failover(&shared, &cfg, &task.key, &grok, &result, 1, dir.path())
+            .await
+            .unwrap();
+        let after = shared.db.get_task("code-1").unwrap().unwrap();
+        assert_eq!(after.status, "failed", "claude is outside the strict list");
+        assert!(
+            after.result_text.contains("atr:code") && after.result_text.contains("strict"),
+            "{}",
+            after.result_text
+        );
+        assert_eq!(after.tried.as_deref(), Some("grok"));
+    }
+
+    #[test]
+    fn order_runnable_starts_a_later_test_task_before_an_earlier_code_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            r#"
+[labels."atr:test"]
+providers = ["claude", "grok"]
+priority = 0
+[labels."atr:code"]
+providers = ["claude"]
+strict = true
+priority = 10
+"#,
+        );
+        let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap();
+        shared.db.upsert_task("code-old", "/repo", None).unwrap();
+        shared.db.upsert_task("test-new", "/repo", None).unwrap();
+        shared.db.set_task_labels("code-old", "atr:code").unwrap();
+        shared.db.set_task_labels("test-new", "atr:test").unwrap();
+        shared.db.set_status("code-old", "queued").unwrap();
+        shared.db.set_status("test-new", "queued").unwrap();
+        shared
+            .db
+            .set_timestamps("code-old", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
+            .unwrap();
+        shared
+            .db
+            .set_timestamps("test-new", "2026-06-01T00:00:00Z", "2026-06-01T00:00:00Z")
+            .unwrap();
+        shared
+            .db
+            .enqueue_message("code-old", "code", "test")
+            .unwrap();
+        shared
+            .db
+            .enqueue_message("test-new", "test", "test")
+            .unwrap();
+        let keys = order_runnable(&shared).unwrap();
+        assert_eq!(
+            keys[0], "test-new",
+            "priority 0 before priority 10: {keys:?}"
+        );
+        assert_eq!(keys[1], "code-old", "{keys:?}");
     }
 
     #[test]

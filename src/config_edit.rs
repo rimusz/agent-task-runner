@@ -424,6 +424,55 @@ model = "opus"
     }
 
     #[test]
+    fn set_and_get_label_class_list() {
+        let (_dir, path) = seed();
+        assert_eq!(
+            get_value(&path, "labels.atr:test.providers").unwrap(),
+            "(unset)"
+        );
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(
+            "\n[[provider]]\nname = \"grok\"\nkind = \"grok\"\nenabled = true\nmodel = \"m\"\n",
+        );
+        std::fs::write(&path, &text).unwrap();
+        apply_set(
+            &path,
+            "labels.atr:test.providers",
+            r#"["claude", "grok", "claude"]"#,
+        )
+        .unwrap();
+        apply_set(&path, "labels.atr:test.strict", "true").unwrap();
+        apply_set(&path, "labels.atr:test.priority", "10").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep this comment"), "{text}");
+        assert!(
+            text.contains("[labels.\"atr:test\"]") || text.contains("[\"atr:test\"]"),
+            "colon key must be quoted: {text}"
+        );
+        assert!(!text.contains("\natr:test "), "{text}");
+        let cfg = crate::config::load_config(&path).unwrap();
+        let policy = cfg.labels.get("atr:test").unwrap();
+        assert_eq!(
+            policy.providers.clone().unwrap(),
+            ["claude", "grok"].map(str::to_string).to_vec()
+        );
+        assert_eq!(policy.strict, Some(true));
+        assert_eq!(policy.priority, Some(10));
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = apply_set(&path, "labels.atr:test.providers", r#"["nope"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a [[provider]]"), "{err}");
+        assert_eq!(before, std::fs::read_to_string(&path).unwrap());
+        // strict with an empty list is refused and the file stays.
+        let err = apply_set(&path, "labels.atr:code.strict", "true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-empty providers"), "{err}");
+        assert_eq!(before, std::fs::read_to_string(&path).unwrap());
+    }
+
+    #[test]
     fn set_and_get_tui_providers() {
         let (_dir, path) = seed();
         assert_eq!(get_value(&path, "tui.providers").unwrap(), "(unset)");

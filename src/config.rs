@@ -734,7 +734,8 @@ pub struct RawHealth {
     pub unhealthy_cooldown: String,
 }
 
-/// `[labels.<name>]` overrides for the per-run wall-clock cap.
+/// `[labels.<name>]` overrides for the per-run wall-clock cap, and an
+/// optional ordered provider list for tasks that carry the label.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct RawLabelPolicy {
     #[serde(default)]
@@ -746,6 +747,16 @@ pub struct RawLabelPolicy {
     /// Agent Tincan teammate for tasks with this label (`[notify.tincan]`).
     #[serde(default)]
     pub notify_agent: String,
+    /// Ordered provider names. Empty or missing = no class list.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// When true, a task with this label never leaves `providers`.
+    /// Missing stays unset so a later label can fill it.
+    #[serde(default)]
+    pub strict: Option<bool>,
+    /// Lower runs first. Missing stays unset (a task with none counts as 0).
+    #[serde(default)]
+    pub priority: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1294,6 +1305,62 @@ pub struct LabelPolicy {
     pub stall_resumes: Option<u32>,
     pub overflow_on_cap: Option<bool>,
     pub notify_agent: Option<String>,
+    /// Ordered class list. `None` = this label does not name providers.
+    pub providers: Option<Vec<String>>,
+    /// `None` = this label did not set `strict`.
+    pub strict: Option<bool>,
+    /// `None` = this label did not set `priority` (callers treat that as 0).
+    pub priority: Option<i32>,
+    /// Config key of the label that supplied `providers`.
+    pub providers_from: Option<String>,
+}
+
+/// One `[labels.<name>]` that names a provider list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassList {
+    pub name: String,
+    pub providers: Vec<String>,
+    pub strict: bool,
+    pub priority: i32,
+}
+
+impl ClassList {
+    /// `class atr:test: claude > grok` or `class atr:code (strict): claude > agy`.
+    pub fn line(&self) -> String {
+        let strict = if self.strict { " (strict)" } else { "" };
+        format!(
+            "class {}{}: {}",
+            self.name,
+            strict,
+            self.providers.join(" > ")
+        )
+    }
+}
+
+impl LabelPolicy {
+    /// Merged class line, when some label named a provider list.
+    pub fn list_line(&self) -> Option<String> {
+        let names = self.providers.as_ref().filter(|n| !n.is_empty())?;
+        let name = self.providers_from.as_deref().unwrap_or("label");
+        Some(
+            ClassList {
+                name: name.to_string(),
+                providers: names.clone(),
+                strict: self.strict.unwrap_or(false),
+                priority: self.priority.unwrap_or(0),
+            }
+            .line(),
+        )
+    }
+
+    /// True when this policy must not leave its provider list.
+    pub fn is_strict_list(&self) -> bool {
+        self.strict.unwrap_or(false) && self.providers.as_ref().is_some_and(|p| !p.is_empty())
+    }
+
+    pub fn priority_or_zero(&self) -> i32 {
+        self.priority.unwrap_or(0)
+    }
 }
 
 /// Resolved run-cap policy for one task on one provider.
@@ -1681,11 +1748,29 @@ fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<LabelPolicy> {
             )?)
         }
     };
+    let mut providers: Vec<String> = Vec::new();
+    for n in &raw.providers {
+        let n = n.trim();
+        if !n.is_empty() && !providers.iter().any(|x| x == n) {
+            providers.push(n.to_string());
+        }
+    }
+    if raw.strict == Some(true) && providers.is_empty() {
+        bail!("[labels.{name}] strict = true needs a non-empty providers list");
+    }
     Ok(LabelPolicy {
         run_timeout,
         stall_resumes: raw.stall_resumes,
         overflow_on_cap: raw.overflow_on_cap,
         notify_agent,
+        providers: if providers.is_empty() {
+            None
+        } else {
+            Some(providers)
+        },
+        strict: raw.strict,
+        priority: raw.priority,
+        providers_from: None,
     })
 }
 
@@ -2540,6 +2625,7 @@ pub fn parse_config_toml(text: &str) -> Result<Config> {
     cfg.unknown_keys = unknown;
     validate_assistant_providers(&cfg)?;
     validate_tui_providers(&cfg)?;
+    validate_label_providers(&cfg)?;
     Ok(cfg)
 }
 
@@ -2552,6 +2638,25 @@ fn validate_assistant_providers(cfg: &Config) -> Result<()> {
                 "telegram.assistant.providers: {n:?} is not a [[provider]] (known: {})",
                 known.join(", ")
             );
+        }
+    }
+    Ok(())
+}
+
+/// Every `[labels.<name>] providers` name must be a `[[provider]]`.
+fn validate_label_providers(cfg: &Config) -> Result<()> {
+    for (name, policy) in &cfg.labels {
+        let Some(list) = &policy.providers else {
+            continue;
+        };
+        for n in list {
+            if cfg.provider(n).is_none() {
+                let known: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
+                bail!(
+                    "[labels.{name}] providers: {n:?} is not a [[provider]] (known: {})",
+                    known.join(", ")
+                );
+            }
         }
     }
     Ok(())
@@ -3508,11 +3613,10 @@ impl Config {
             if name.is_empty() {
                 continue;
             }
-            let Some(p) = self
+            let Some((key, p)) = self
                 .labels
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
             else {
                 continue;
             };
@@ -3528,8 +3632,56 @@ impl Config {
             if out.notify_agent.is_none() {
                 out.notify_agent = p.notify_agent.clone();
             }
+            if out.providers.is_none() {
+                if let Some(list) = &p.providers {
+                    if !list.is_empty() {
+                        out.providers = Some(list.clone());
+                        out.providers_from = Some(key.clone());
+                    }
+                }
+            }
+            if out.strict.is_none() {
+                out.strict = p.strict;
+            }
+            if out.priority.is_none() {
+                out.priority = p.priority;
+            }
         }
         out
+    }
+
+    /// Labels that name a provider list, in config-key order.
+    pub fn class_lists(&self) -> Vec<ClassList> {
+        self.labels
+            .iter()
+            .filter_map(|(name, p)| {
+                let providers = p.providers.clone().filter(|n| !n.is_empty())?;
+                Some(ClassList {
+                    name: name.clone(),
+                    providers,
+                    strict: p.strict.unwrap_or(false),
+                    priority: p.priority.unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// Read-only `class_lists` array for status and the dashboard.
+    pub fn class_lists_value(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.class_lists()
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "name": c.name,
+                        "providers": c.providers,
+                        "strict": c.strict,
+                        "priority": c.priority,
+                        "line": c.line(),
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// Task > label > global / provider default.
@@ -5104,5 +5256,139 @@ stall_resumes = 9
         let p = cfg.label_policy("for:atr,PROOF,later");
         assert_eq!(p.run_timeout, Some(Duration::from_secs(3 * 3600)));
         assert_eq!(p.stall_resumes, Some(4));
+    }
+}
+
+#[cfg(test)]
+mod label_class_tests {
+    use super::*;
+
+    const PROVIDERS: &str = r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[provider]]
+name = "grok"
+kind = "grok"
+[[provider]]
+name = "agy"
+kind = "agy"
+[[provider]]
+name = "spark"
+kind = "opencode"
+"#;
+
+    fn parse(extra: &str) -> Result<Config> {
+        parse_config_toml(&format!("{extra}\n{PROVIDERS}"))
+    }
+
+    #[test]
+    fn quoted_colon_keys_parse_dedupe_and_default() {
+        let cfg = parse(
+            r#"
+[labels."atr:test"]
+providers = ["claude", " grok ", "claude", "", "agy", "spark"]
+priority = 0
+[labels."atr:code"]
+providers = ["claude", "agy", "grok", "spark"]
+strict = true
+priority = 10
+[labels.proof]
+run_timeout = "3h"
+"#,
+        )
+        .unwrap();
+        let test = cfg.labels.get("atr:test").unwrap();
+        assert_eq!(
+            test.providers.clone().unwrap(),
+            ["claude", "grok", "agy", "spark"]
+                .map(str::to_string)
+                .to_vec()
+        );
+        assert_eq!(test.strict, None);
+        assert_eq!(test.priority, Some(0));
+        let code = cfg.labels.get("atr:code").unwrap();
+        assert_eq!(code.strict, Some(true));
+        assert_eq!(code.priority, Some(10));
+        let proof = cfg.labels.get("proof").unwrap();
+        assert!(proof.providers.is_none());
+        assert_eq!(proof.strict, None);
+        assert_eq!(proof.priority, None);
+        let lists = cfg.class_lists();
+        assert_eq!(
+            lists[0].line(),
+            "class atr:code (strict): claude > agy > grok > spark"
+        );
+        assert_eq!(
+            lists[1].line(),
+            "class atr:test: claude > grok > agy > spark"
+        );
+        let merged = cfg.label_policy("ATR:TEST");
+        assert_eq!(merged.providers_from.as_deref(), Some("atr:test"));
+        assert!(!merged.is_strict_list());
+        assert_eq!(merged.priority_or_zero(), 0);
+        let bare = cfg.label_policy("proof");
+        assert!(bare.providers.is_none());
+        assert_eq!(bare.priority_or_zero(), 0);
+    }
+
+    #[test]
+    fn first_label_fills_each_unset_class_field() {
+        let cfg = parse(
+            r#"
+[labels."atr:code"]
+providers = ["claude", "agy"]
+priority = 10
+[labels."atr:test"]
+providers = ["grok"]
+strict = true
+priority = 0
+"#,
+        )
+        .unwrap();
+        let both = cfg.label_policy("atr:code,atr:test");
+        assert_eq!(
+            both.providers.clone().unwrap(),
+            ["claude", "agy"].map(str::to_string).to_vec()
+        );
+        assert_eq!(both.providers_from.as_deref(), Some("atr:code"));
+        assert_eq!(
+            both.strict,
+            Some(true),
+            "strict was unset on the first label"
+        );
+        assert!(both.is_strict_list());
+        assert_eq!(both.priority, Some(10));
+        // strict on the first label is false when set, and blocks the later true.
+        let cfg = parse(
+            r#"
+[labels."atr:code"]
+providers = ["claude"]
+strict = false
+[labels."atr:test"]
+providers = ["grok"]
+strict = true
+"#,
+        )
+        .unwrap();
+        let p = cfg.label_policy("atr:code,atr:test");
+        assert_eq!(p.strict, Some(false));
+        assert!(!p.is_strict_list());
+    }
+
+    #[test]
+    fn unknown_provider_and_strict_without_a_list_are_load_errors() {
+        let err = parse("[labels.\"atr:test\"]\nproviders = [\"claude\", \"kimi\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"kimi\" is not a [[provider]]"), "{err}");
+        assert!(err.contains("[labels.atr:test]"), "{err}");
+        let err = parse("[labels.\"atr:code\"]\nstrict = true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("strict = true needs a non-empty providers list"),
+            "{err}"
+        );
     }
 }

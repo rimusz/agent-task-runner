@@ -46,6 +46,14 @@ pub struct RawHub {
     /// Intake labels whose issues go whole to exactly one worker.
     #[serde(default)]
     pub coding_labels: Vec<String>,
+    /// Added on a proof claim (same `gh issue edit`). Empty = do not add one.
+    /// Must not also be an intake label.
+    #[serde(default)]
+    pub proof_class_label: String,
+    /// Added on a coding claim (same `gh issue edit`). Empty = do not add one.
+    /// Must not also be an intake label.
+    #[serde(default)]
+    pub coding_class_label: String,
     /// `[[repo]]` names the hub watches for intake. Empty = every enabled
     /// `[[repo]]` that has a GitHub slug.
     #[serde(default)]
@@ -75,6 +83,8 @@ impl Default for RawHub {
             intake_labels: default_intake_labels(),
             proof_labels: Vec::new(),
             coding_labels: Vec::new(),
+            proof_class_label: String::new(),
+            coding_class_label: String::new(),
             repos: Vec::new(),
             poll_interval: default_poll(),
             status_poll_interval: default_status_poll(),
@@ -126,6 +136,10 @@ pub struct HubConfig {
     pub intake_labels: Vec<String>,
     pub proof_labels: Vec<String>,
     pub coding_labels: Vec<String>,
+    /// Class label added when claiming a proof issue. Empty = off.
+    pub proof_class_label: String,
+    /// Class label added when claiming a coding issue. Empty = off.
+    pub coding_class_label: String,
     pub repos: Vec<String>,
     pub poll_interval: Duration,
     pub status_poll_interval: Duration,
@@ -142,6 +156,8 @@ impl Default for HubConfig {
             intake_labels: default_intake_labels(),
             proof_labels: Vec::new(),
             coding_labels: Vec::new(),
+            proof_class_label: String::new(),
+            coding_class_label: String::new(),
             repos: Vec::new(),
             poll_interval: Duration::from_secs(60),
             status_poll_interval: Duration::from_secs(120),
@@ -331,6 +347,21 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     if let Some(l) = proof.iter().find(|l| coding.contains(l)) {
         bail!("[hub] {l:?} is both a proof label and a coding label");
     }
+    let proof_class = raw.proof_class_label.trim().to_string();
+    let coding_class = raw.coding_class_label.trim().to_string();
+    for (which, label) in [
+        ("proof_class_label", proof_class.as_str()),
+        ("coding_class_label", coding_class.as_str()),
+    ] {
+        if label.is_empty() {
+            continue;
+        }
+        if intake.iter().any(|l| l.eq_ignore_ascii_case(label)) {
+            bail!(
+                "[hub] {which} {label:?} is an intake label; a class label is added on claim and must not be removed"
+            );
+        }
+    }
     let poll = parse_duration(if raw.poll_interval.trim().is_empty() {
         "60s"
     } else {
@@ -361,6 +392,8 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         intake_labels: intake,
         proof_labels: proof,
         coding_labels: coding,
+        proof_class_label: proof_class,
+        coding_class_label: coding_class,
         repos: raw
             .repos
             .iter()
@@ -620,6 +653,14 @@ daytime_only = true
         );
         assert!(bad("[hub]\nintake_labels = [\"go\"]\n").contains("atr:"));
         assert!(bad("[hub]\ncoding_labels = [\"atr:x\"]\n").contains("intake_labels"));
+        assert!(
+            bad("[hub]\nproof_class_label = \"atr:go\"\n").contains("intake label"),
+            "a class label must not also be an intake label"
+        );
+        assert!(
+            bad("[hub]\ncoding_class_label = \" ATR:GO \"\n").contains("intake label"),
+            "trim and case-insensitive match against intake labels"
+        );
         assert!(bad("[hub]\nenabled = true\n").contains("exactly one"));
         assert!(
             bad("[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nlocal = true\n[[worker]]\nname = \"b\"\nlocal = true\nstatus_url = \"https://b/status\"\n")

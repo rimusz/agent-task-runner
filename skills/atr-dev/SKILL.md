@@ -59,6 +59,7 @@ cargo deny check                  # licenses/advisories (CI: deny job)
 ```
 
 Known flaky: none. Root-caused and fixed (do not reintroduce):
+- `app::tests::status_table_is_human_not_json` saw another test's `plan_usage` `CACHE` (`seven_day 4.0` → `5h 1% · 7d 4%` instead of `usage: not reported`). Hold `plan_usage::TEST_CACHE_LOCK` for the whole body of every test that calls `cache_put`/`cache_clear` or asserts an empty or filled cache, and `cache_clear()` inside that lock when the test expects empty.
 - `ETXTBSY` ("Text file busy") when a test writes a script and execs it while another thread forks: spawn scripts through `util::retry_exec_busy` / `util::output_retry_busy` (production does too).
 - Read-then-write status races with the scheduler: use atomic conditional updates (`Db::queue_unless_running`, `claim_task`), never `get_task` + `set_status`.
 - HTTP handlers that reject before reading the request body must drain it first, or the client can get RST and lose the response body.

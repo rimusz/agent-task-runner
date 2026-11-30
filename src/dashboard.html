@@ -430,6 +430,7 @@ function paint(d) {
   $("meta").textContent = tzPrefix + now +
     " · " + (d.listen || "") + (d.intake_paused ? " · intake paused" : "") +
     (d.driver ? " · driver " + d.driver : "") +
+    ((d.class_lists && d.class_lists.length) ? " · " + d.class_lists.map(c => c.line).join(" · ") : "") +
     (d.host && d.host.line ? " · " + d.host.line : "") + " · refresh 5s";
   const st = d.stats_today || {};
   const todayRows = d.today || [];

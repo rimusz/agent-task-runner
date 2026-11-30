@@ -118,6 +118,10 @@ pub fn list_text(cfg: &Config, shared: Option<&crate::app::Shared>) -> String {
         }
         out.push('\n');
     }
+    for list in cfg.class_lists() {
+        out.push_str(&list.line());
+        out.push('\n');
+    }
     out
 }
 

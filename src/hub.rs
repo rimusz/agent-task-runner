@@ -590,6 +590,16 @@ impl Hub<'_> {
                 ..HubLane::default()
             });
         }
+        let class = match kind {
+            IntakeKind::Proof => hub.proof_class_label.as_str(),
+            IntakeKind::Coding => hub.coding_class_label.as_str(),
+        };
+        if !class.is_empty()
+            && !issue.has(class)
+            && !add.iter().any(|a| a.eq_ignore_ascii_case(class))
+        {
+            add.push(class.to_string());
+        }
         // Remove every intake label and any stale worker/lane label of an
         // earlier (half-applied or finished) cycle that is not in the new set.
         let remove: Vec<String> = self
@@ -1533,6 +1543,50 @@ runner_lock = true
         assert!(!labels.contains(&"atr:mini".to_string()), "{labels:?}");
         assert!(!labels.contains(&"atr:go".to_string()));
         assert!(labels.contains(&"atr:mini:ios".to_string()));
+    }
+
+    #[test]
+    fn claim_adds_the_class_label_in_the_same_edit_and_stays_idempotent() {
+        let r = rig("proof_class_label = \"atr:test\"\ncoding_class_label = \"atr:code-class\"\n");
+        r.gh.issue(REPO, 7, &["atr:go", "bug"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        let edits = r.gh.edits.lock().unwrap().clone();
+        assert_eq!(edits.len(), 1, "still one edit per claim");
+        assert_eq!(
+            edits[0].1,
+            vec![
+                "atr:mini:ios".to_string(),
+                "atr:m1:android".to_string(),
+                "atr:test".to_string()
+            ]
+        );
+        assert_eq!(edits[0].2, vec!["atr:go".to_string()]);
+        assert!(r.gh.labels(7).contains(&"atr:test".to_string()));
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert_eq!(r.gh.edits.lock().unwrap().len(), 1);
+        // Free the workers the first claim just took.
+        r.db.hub_replace_issue(REPO, 7, &[]).unwrap();
+
+        // Already present: the edit does not add it a second time.
+        r.gh.issue(REPO, 8, &["atr:go", "atr:test"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        let edits = r.gh.edits.lock().unwrap().clone();
+        let add = &edits[1].1;
+        assert_eq!(add.iter().filter(|l| l.as_str() == "atr:test").count(), 0);
+        assert_eq!(
+            r.gh.labels(8).iter().filter(|l| *l == "atr:test").count(),
+            1
+        );
+        r.db.hub_replace_issue(REPO, 8, &[]).unwrap();
+
+        // Coding intake adds the coding class label, not the proof one.
+        r.gh.issue(REPO, 3, &["atr:code"]);
+        r.st.set("m1", Some(status(&["nixer-app-1-android"], vec![])));
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        let labels = r.gh.labels(3);
+        assert!(labels.contains(&"atr:code-class".to_string()), "{labels:?}");
+        assert!(!labels.contains(&"atr:test".to_string()), "{labels:?}");
+        assert!(labels.contains(&"atr:mini".to_string()), "{labels:?}");
     }
 
     #[test]
