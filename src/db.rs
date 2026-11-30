@@ -91,6 +91,10 @@ pub struct Task {
     pub stall_resumes: Option<u32>,
     /// Per-task overflow-on-cap. `None` = inherit.
     pub overflow_on_cap: Option<bool>,
+    /// Comma-separated Dev Client flow ids for a Nixer proof lane. Empty = none.
+    pub loop_flows: String,
+    /// Why `loop_flows` was chosen (explicit, derived, fallback, or ignored).
+    pub loop_flows_note: String,
 }
 
 impl Default for Task {
@@ -139,6 +143,8 @@ impl Default for Task {
             run_timeout: String::new(),
             stall_resumes: None,
             overflow_on_cap: None,
+            loop_flows: String::new(),
+            loop_flows_note: String::new(),
         }
     }
 }
@@ -152,7 +158,8 @@ const TASK_SELECT: &str = "key, repo, issue, status, provider, session_id, workt
                           pin_strict, compare_decision, clock_started,
                           retry_attempt, retry_next_at, retry_reason,
                           hold_reason, hold_notified, model_override, check_only,
-                          run_timeout, stall_resumes, overflow_on_cap";
+                          run_timeout, stall_resumes, overflow_on_cap,
+                          loop_flows, loop_flows_note";
 
 const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
@@ -668,6 +675,14 @@ impl Db {
         );
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN stall_resumes INTEGER", []);
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN overflow_on_cap INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN loop_flows TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN loop_flows_note TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS owners (
@@ -1029,6 +1044,16 @@ impl Db {
         conn.execute(
             "UPDATE tasks SET stall_resumes = ?1, updated = ?2 WHERE key = ?3",
             params![n.map(i64::from), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// Touched-flow list for a Nixer proof lane, plus the reason it was chosen.
+    pub fn set_loop_flows(&self, key: &str, flows: &str, note: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET loop_flows = ?1, loop_flows_note = ?2, updated = ?3 WHERE key = ?4",
+            params![flows, note, now_rfc3339(), key],
         )?;
         Ok(())
     }
@@ -3543,6 +3568,8 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<i64>>(41)?
             .and_then(|n| u32::try_from(n).ok()),
         overflow_on_cap: r.get::<_, Option<i64>>(42)?.map(|n| n != 0),
+        loop_flows: r.get::<_, Option<String>>(43)?.unwrap_or_default(),
+        loop_flows_note: r.get::<_, Option<String>>(44)?.unwrap_or_default(),
     })
 }
 
@@ -5056,11 +5083,16 @@ mod tests {
         write_v0_1_31_main_schema(&path);
         let cols = sqlite_columns(&path, "tasks");
         assert!(!cols.iter().any(|c| c == "check_only"), "{cols:?}");
+        assert!(!cols.iter().any(|c| c == "loop_flows"), "{cols:?}");
         let db = Db::open(&path).unwrap();
         let t = db.get_task("acme-12").unwrap().unwrap();
         assert!(!t.check_only);
+        assert!(t.loop_flows.is_empty(), "{}", t.loop_flows);
+        assert!(t.loop_flows_note.is_empty(), "{}", t.loop_flows_note);
         let cols = sqlite_columns(&path, "tasks");
         assert!(cols.iter().any(|c| c == "check_only"), "{cols:?}");
+        assert!(cols.iter().any(|c| c == "loop_flows"), "{cols:?}");
+        assert!(cols.iter().any(|c| c == "loop_flows_note"), "{cols:?}");
         db.set_check_only("acme-12", true).unwrap();
         assert!(db.get_task("acme-12").unwrap().unwrap().check_only);
         db.upsert_task("next", "/r", None).unwrap();
@@ -5411,6 +5443,8 @@ mod tests {
             "run_timeout",
             "stall_resumes",
             "overflow_on_cap",
+            "loop_flows",
+            "loop_flows_note",
         ] {
             assert!(task_cols.iter().any(|c| c == col), "missing tasks.{col}");
         }

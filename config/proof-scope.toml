@@ -1,0 +1,122 @@
+# Dev Client proof scope for a Nixer proof lane (E-ATR-PROOF-SCOPE).
+# One full pass of `suite`, then `loop_count` loops of only the flows the PR
+# touches. Suite length is this list, not a hardcoded count.
+# A repo checkout may override this file with `.atr/proof-scope.toml` or
+# `qa/e2e/proof-scope.toml` (used only when it parses and `suite` is non-empty).
+# `repos` is the basename allow-list. Empty means the caller already decided
+# the lane. A basename outside a non-empty list is the unknown-repo fallback.
+
+loop_count = 5
+repos = ["nixer-app"]
+
+suite = [
+  "customer.smoke",
+  "customer.marketplace-open-jobs",
+  "customer.marketplace-post-job",
+  "customer.post-job-location-empty",
+  "customer.account",
+  "customer.messaging",
+  "provider.smoke",
+  "negative.mobile",
+]
+
+# First matching glob wins for each changed path. The union is then ordered
+# like `suite`. Unknown paths add no flows. `mobile/App.js` is unmapped on
+# purpose: it is a monolith, and a lone edit falls back to the whole suite.
+# Globs are case-insensitive. `*` does not cross `/`. `**` does.
+
+[[rule]]
+flow = "customer.post-job-location-empty"
+globs = [
+  "**/*post-job-location*",
+  "**/*postjoblocation*",
+  "**/*location-picker*",
+  "**/*locationpicker*",
+  "**/*location-empty*",
+  "**/*locationempty*",
+  "qa/e2e/maestro/flows/customer/**/*location*",
+]
+
+[[rule]]
+flow = "customer.marketplace-open-jobs"
+globs = [
+  "**/*marketplace-open-jobs*",
+  "**/*open-jobs*",
+  "**/*openjobs*",
+  "qa/e2e/maestro/flows/customer/marketplace-open-jobs.yaml",
+]
+
+[[rule]]
+flow = "customer.marketplace-post-job"
+globs = [
+  "**/*marketplace-post-job*",
+  "**/*post-job*",
+  "**/*postjob*",
+  "**/*customerquoterequest*",
+  "qa/e2e/maestro/flows/customer/marketplace.yaml",
+  "qa/e2e/maestro/flows/customer/marketplace-post-job.yaml",
+]
+
+[[rule]]
+flow = "customer.account"
+globs = [
+  "**/*customerpublicprofile*",
+  "**/*customerprofile*",
+  "**/accountrefresh*",
+  "**/*account-settings*",
+  "**/*customeraccount*",
+  "mobile/src/components/customer/**/*profile*",
+  "mobile/src/components/customer/**/*account*",
+  "qa/e2e/maestro/flows/customer/account.yaml",
+]
+
+[[rule]]
+flow = "customer.messaging"
+globs = [
+  "**/*customermessages*",
+  "**/*customerchat*",
+  "**/*messaging*",
+  "mobile/src/components/chat/**",
+  "mobile/src/media/chat*",
+  "**/chat/**",
+  "qa/e2e/maestro/flows/customer/messaging.yaml",
+]
+
+[[rule]]
+flow = "provider.smoke"
+globs = [
+  "**/*providerhome*",
+  "**/*provider-home*",
+  "**/*providerdashboard*",
+  "**/*provider-dashboard*",
+  "mobile/src/components/provider/**",
+  "qa/e2e/maestro/flows/provider/**",
+]
+
+[[rule]]
+flow = "negative.mobile"
+globs = [
+  "**/negative/**",
+  "**/*auth-guard*",
+  "**/*authguard*",
+  "mobile/src/security/**",
+  "mobile/src/components/auth/**",
+  "mobile/src/components/safety/**",
+  "qa/e2e/maestro/flows/negative/**",
+  "qa/e2e/maestro/flows/guest/**",
+]
+
+[[rule]]
+flow = "customer.smoke"
+globs = [
+  "**/*customerhome*",
+  "**/*customersaved*",
+  "**/*bottom-nav*",
+  "**/*bottomnav*",
+  "**/*favourit*",
+  "**/*favorit*",
+  "**/*dashboard*",
+  "mobile/src/components/customer/**/*home*",
+  "mobile/src/components/customer/**/*dashboard*",
+  "qa/e2e/maestro/flows/customer/smoke.yaml",
+]

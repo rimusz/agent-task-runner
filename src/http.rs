@@ -191,6 +191,12 @@ struct TaskIn {
     stall_resumes: Option<u32>,
     #[serde(default)]
     overflow_on_cap: Option<bool>,
+    /// Touched Dev Client flows (`customer.smoke,provider.smoke`). Alias `loop-flows`.
+    #[serde(default, alias = "loop-flows")]
+    loop_flows: Option<String>,
+    /// Pull request number used when deriving touched flows.
+    #[serde(default)]
+    pr: Option<u64>,
 }
 
 fn de_labels<'de, D>(d: D) -> std::result::Result<String, D::Error>
@@ -296,6 +302,8 @@ async fn create_task(
             run_timeout: payload.run_timeout.unwrap_or_default(),
             stall_resumes: payload.stall_resumes,
             overflow_on_cap: payload.overflow_on_cap,
+            loop_flows: payload.loop_flows,
+            pr: payload.pr,
             files,
             idempotency_key,
             repo_named_prefix: false,
@@ -338,6 +346,8 @@ async fn get_task(State(shared): State<Arc<Shared>>, Path(key): Path<String>) ->
                 "repo": t.repo,
                 "issue": t.issue,
                 "title": t.title,
+                "loop_flows": t.loop_flows,
+                "loop_flows_note": t.loop_flows_note,
             });
             if !files.is_empty() {
                 body["files"] = json!(files);
@@ -1017,6 +1027,47 @@ providers = ["claude"]
             assert!(text.contains(want), "{body} -> {text}");
         }
         assert!(s.db.list_tasks().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_task_rejects_unknown_loop_flows_and_stores_a_non_proof_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s.clone()).await;
+        let url = format!("{base}/tasks");
+        let (code, text) = status_body(
+            post_json(
+                &url,
+                r#"{"body":"prove","workspace":"none","output":"text","loop_flows":"nope"}"#,
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(code, 400, "{text}");
+        assert!(text.contains("unknown loop-flows"), "{text}");
+        assert!(s.db.list_tasks().unwrap().is_empty());
+        let (code, text) = status_body(
+            post_json(
+                &url,
+                r#"{"body":"prove","workspace":"none","output":"text","loop-flows":" , "}"#,
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(code, 400, "{text}");
+        assert!(text.contains("loop-flows is empty"), "{text}");
+        let resp = post_json(
+            &url,
+            r#"{"body":"prove","title":"Stored","workspace":"none","output":"text","loop_flows":"customer.smoke,provider.smoke","labels":"proof"}"#,
+        )
+        .unwrap();
+        assert!(
+            resp.status() == 200 || resp.status() == 202,
+            "{}",
+            resp.status()
+        );
+        let tasks = s.db.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].loop_flows, "customer.smoke,provider.smoke");
+        assert_eq!(tasks[0].loop_flows_note, crate::proof_scope::NOTE_IGNORED);
     }
 
     #[tokio::test(flavor = "multi_thread")]

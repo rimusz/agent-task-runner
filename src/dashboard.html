@@ -502,7 +502,7 @@ function paint(d) {
   const run = (d.running || []).filter(t => keep(t, "running", t.started_utc));
   $("running").innerHTML = rows("running", ["key","repo","role","provider / model","elapsed","progress"], run, t => [
     taskKey(t.key), esc(t.repo), esc(t.role || "worker"), provModel(t.provider, t.model),
-    '<span class="live" data-since="' + esc(t.started_utc) + '">' + elapsedSince(t.started_utc) + '</span>', esc(t.progress || "-")
+    '<span class="live" data-since="' + esc(t.started_utc) + '">' + elapsedSince(t.started_utc) + '</span>', esc(t.progress || "-") + (t.loop_flows ? ' <span class="meta">loops ' + esc(t.loop_flows) + "</span>" : "")
   ], null, ["","","","","","wrap"], true);
   const q = (d.queued || []).filter(t => keep(t, t.state || "queued", t.started_utc));
   $("queued").innerHTML = rows("queued", ["key","repo","role","parent","provider","model","waiting"], q, t => [

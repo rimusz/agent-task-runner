@@ -535,6 +535,32 @@ request is a conflict (HTTP 409; MCP `isError`). `files` is
 written under that filename (basename only).
 Config cannot be changed over MCP. Resources: `atr://status`, `atr://dashboard`.
 
+### Proof scope
+
+A Nixer proof lane is a task whose repo basename is `nixer-app` and whose labels include `proof` and/or `atr:test` (or `[hub] proof_class_label` when that is set). `atr:code` (or `[hub] coding_class_label`) is not a proof lane. A `proof` label on any other repo is only the `[labels.proof]` timeout class.
+
+On a proof lane the worker runs one full pass of the Dev Client suite, then `loop_count` loops (default 5) of only the flows the pull request touches. 5/5 is PASS. 1–4/5 is FLAKY (not PASS). 0/5 is FAIL. Untouched flows must pass the single full pass. The suite length is the `suite` list in the mapping file, not a hardcoded 8.
+
+Precedence, first match wins:
+
+1. `atr add --loop-flows customer.smoke,provider.smoke`, or the same string as `loop_flows` on `POST /tasks` and MCP `add_task` (alias `loop-flows`). Whitespace is trimmed, empty entries are dropped, order is kept, duplicates are dropped. Unknown or empty tokens reject the create.
+2. A brief or issue line `loop-flows: customer.smoke,provider.smoke` (also YAML frontmatter). The flag wins when both are set.
+3. Otherwise atr derives the set from the pull request's changed files. The PR number is `--pr` / `pr`, else a `pr-347` or `pr:347` label, else a `pr:` line or a `/pull/N` URL, else the issue number tried as a PR. The map is `config/proof-scope.toml`, replaced by `<repo>/.atr/proof-scope.toml` or `<repo>/qa/e2e/proof-scope.toml` when that file parses and its suite is non-empty. The first matching glob wins per path. The union follows suite order. Unknown paths add no flows. `mobile/App.js` is unmapped on purpose.
+4. An empty derived set loops the whole suite and records one of: `loop-flows fallback: all suite flows (no PR, no changed files)`, `(no changed files)`, `(no mapping hit)`, `(unknown repo)`, or `(could not list PR files)`.
+
+The list is stored on the task as `loop_flows` and `loop_flows_note`, shown by `atr status --json` and the dashboard, and injected as `ATR_LOOP_FLOWS` plus a `## Proof scope (E-ATR-PROOF-SCOPE)` block after the cached prompt prefix. The user's brief is not rewritten. A non-proof task that passes the flag stores the list and records `loop-flows ignored: not a Nixer proof lane` (no env var, no block).
+
+| Changed paths | Flow |
+|---|---|
+| post-job location empty, location picker | `customer.post-job-location-empty` |
+| marketplace open jobs | `customer.marketplace-open-jobs` |
+| post job, quote request (not the empty-location paths) | `customer.marketplace-post-job` |
+| customer account, profile, settings | `customer.account` |
+| messaging, chat | `customer.messaging` |
+| provider home and `mobile/src/components/provider/` | `provider.smoke` |
+| negative, auth-guard, `mobile/src/security/`, auth, safety | `negative.mobile` |
+| customer home, dashboard, bottom nav, favourites | `customer.smoke` |
+
 `atr serve` must be running for queued work to dispatch. `atr mcp` stdio talks
 to the same database; it does not start the scheduler.
 
