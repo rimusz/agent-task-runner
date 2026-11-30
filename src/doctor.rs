@@ -421,6 +421,10 @@ pub async fn run_with_listen(
     reported_usage_check(&mut checks, cfg);
     skip_at_check(&mut checks, cfg);
     telegram_check(&mut checks, cfg, config_path);
+    // telegram agent: one check only while the agent is on.
+    if let Some(c) = crate::tgagent::doctor_check(cfg) {
+        checks.push(c);
+    }
     // Pings block for up to a few seconds. Self-heal, MCP, and `/doctor`
     // await this function on the runtime; keep that wait off the worker.
     let tincan_cfg = cfg.clone();

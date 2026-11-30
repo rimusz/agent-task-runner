@@ -1476,7 +1476,8 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
     });
     let mut prefix = prompt::assemble_stable_with(&cfg, &provider, &repo, prompt_override);
     if assistant {
-        prefix.push_str(&crate::telegram::assistant_stable_suffix());
+        // telegram agent: name and persona stay in the stable prefix (no-op when off).
+        crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
     }
     let prefix_hash = prompt::hash_prefix(&prefix);
     if let Some(sid) = session.as_deref() {
@@ -1598,6 +1599,21 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
         ) {
             rendered = crate::task::insert_before_messages(&rendered, &block);
             let _ = shared.db.record_lessons_injected(run_id, &ids);
+        }
+    }
+    // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
+    if assistant && cfg.telegram.agent.enabled {
+        let tail = crate::tgagent::variable_tail(&shared);
+        if !tail.is_empty() {
+            if resume_delta {
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                rendered.push_str(&tail);
+                rendered.push('\n');
+            } else {
+                rendered = crate::task::insert_before_messages(&rendered, &tail);
+            }
         }
     }
     if assistant {

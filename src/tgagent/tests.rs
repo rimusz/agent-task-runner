@@ -1,0 +1,545 @@
+//! Telegram agent. New tests only. With the agent off, prompt bytes, `/add`
+//! summaries, status text, doctor, and dashboard JSON match today.
+
+use super::*;
+use crate::app::Shared;
+use crate::config::{Config, Provider};
+use crate::prompt::{self, VARIABLE_MARKER};
+use crate::telegram::{self, handle_update};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use std::sync::Arc;
+
+fn shared_with(extra: &str) -> Arc<Shared> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display().to_string();
+    let dbp = dir.path().join("s.db");
+    let cfg = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[github]
+poll_interval = "60s"
+[telegram]
+enabled = true
+bot_token_env = "ATR_TEST_TG_TOKEN"
+allowed_chat_ids = [42]
+prefix = "atr:"
+notify_interval = "1s"
+daily_summary = ""
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+        db = dbp.display(),
+        extra = extra.replace("{root}", &root),
+    );
+    fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let path = dir.path().join("c.toml");
+    fs::write(&path, &cfg).unwrap();
+    let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
+    let parsed = Config::from_raw(raw).unwrap();
+    let shared = Shared::from_config(path, parsed).unwrap();
+    std::mem::forget(dir);
+    shared
+}
+
+fn msg(text: &str) -> Value {
+    json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":text}})
+}
+
+fn press(shared: &Shared, out: &telegram::Outgoing) -> Vec<telegram::Outgoing> {
+    let data = out.markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap();
+    let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"chat":{"id":42,"type":"private"}}}});
+    handle_update(shared, &cb).unwrap()
+}
+
+fn prefix_of(cfg: &Config) -> String {
+    let provider = Provider::test_stub("grok");
+    let mut prefix = prompt::assemble_stable_with(cfg, &provider, &cfg.repo_path, None);
+    telegram::extend_assistant_prefix(cfg, &mut prefix);
+    prefix
+}
+
+fn agent_toml(mem_extra: &str) -> String {
+    format!(
+        r#"
+[telegram.assistant]
+enabled = true
+providers = ["grok", "claude"]
+[telegram.agent]
+enabled = true
+name = "Termo"
+personality = "short and direct"
+[telegram.agent.memory]
+enabled = true
+dir = "{{root}}/mem"
+max_inject_chars = 12000
+log_days = 7
+{mem_extra}
+[[repo]]
+name = "demo"
+path = "{{root}}"
+github = "acme/demo"
+enabled = true
+[labels."atr:test"]
+providers = ["claude"]
+[labels."atr:code"]
+providers = ["grok"]
+"#
+    )
+}
+
+#[test]
+fn agent_off_matches_today() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with("");
+    let cfg = shared.config.read().unwrap().clone();
+    assert!(!cfg.telegram.agent.enabled);
+    let provider = Provider::test_stub("grok");
+    let mut bare = prompt::assemble_stable_with(&cfg, &provider, &cfg.repo_path, None);
+    bare.push_str(&telegram::assistant_stable_suffix());
+    assert_eq!(prefix_of(&cfg), bare, "agent off: prefix bytes unchanged");
+    assert!(!prefix_of(&cfg).contains("friendly operator for Rimas"));
+
+    let upd = msg("/add demo say hello");
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Queue this task?"), "{}", out[0].text);
+    assert!(!out[0].text.contains("\nlabels:"), "{}", out[0].text);
+
+    let help = handle_update(&shared, &msg("/hub")).unwrap();
+    assert!(!help[0].text.contains("swarm:"), "{}", help[0].text);
+    assert!(!help[0].text.contains("Agent\n"), "{}", help[0].text);
+
+    let status = crate::app::format_status_table(&shared, None);
+    assert!(!status.contains("telegram agent:"), "{status}");
+    assert!(doctor_check(&cfg).is_none());
+    assert!(shared.status_json().get("telegram_agent").is_none());
+    let dash = crate::dashboard::snapshot(&shared);
+    assert!(dash.get("telegram_agent").is_none(), "{dash}");
+}
+
+#[test]
+fn name_and_persona_stay_in_the_stable_prefix() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let prefix = prefix_of(&cfg);
+    assert!(prefix.contains("Name: Termo"), "{prefix}");
+    assert!(prefix.contains("short and direct"), "{prefix}");
+    assert!(!prefix.contains(VARIABLE_MARKER));
+    let hash = prompt::hash_prefix(&prefix);
+    memory::remember(&cfg, "likes tea").unwrap();
+    assert_eq!(prompt::hash_prefix(&prefix_of(&cfg)), hash);
+
+    let rendered = format!("{prefix}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
+    let tail = variable_tail(&shared);
+    assert!(tail.contains("## Memory (atr)"), "{tail}");
+    assert!(tail.contains("## atr status (live)"), "{tail}");
+    let injected = crate::task::insert_before_messages(&rendered, &tail);
+    let (head, rest) = prompt::split_variable(&injected).unwrap();
+    assert_eq!(prompt::hash_prefix(head), hash);
+    assert!(rest.contains("## Memory (atr)"), "{rest}");
+    assert!(rest.contains("likes tea"), "{rest}");
+    assert!(!head.contains("## Memory (atr)"));
+    assert!(!head.contains("## atr status (live)"));
+
+    let bare = shared_with("");
+    let off = bare.config.read().unwrap().clone();
+    assert!(stable_instructions(&off).contains("friendly operator for Rimas"));
+}
+
+#[test]
+fn memory_init_permissions_and_injection_cap() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(
+        r#"
+[telegram.agent]
+enabled = true
+name = "Termo"
+[telegram.agent.memory]
+enabled = true
+dir = "{root}/mem"
+max_inject_chars = 90
+log_days = 7
+"#,
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    let dir = memory::ensure(&cfg).unwrap();
+    let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "memory dir mode {mode:o}");
+    let mem = dir.join("MEMORY.md");
+    let fmode = fs::metadata(&mem).unwrap().permissions().mode() & 0o777;
+    assert_eq!(fmode, 0o600, "MEMORY.md mode {fmode:o}");
+    assert!(dir.join(".git").is_dir());
+    let remote = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["remote"])
+        .output()
+        .unwrap();
+    assert!(remote.status.success());
+    assert!(String::from_utf8_lossy(&remote.stdout).trim().is_empty());
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        head.status.success(),
+        "{}",
+        String::from_utf8_lossy(&head.stderr)
+    );
+
+    memory::remember(&cfg, &format!("OLD {}", "x".repeat(400))).unwrap();
+    memory::remember(&cfg, "NEWFACT-UNIQUE").unwrap();
+    let block = memory::inject_block(&cfg);
+    assert!(block.contains("NEWFACT-UNIQUE"), "{block}");
+    assert!(!block.contains("OLD "), "{block}");
+    assert!(block.contains("…[truncated]"), "{block}");
+    let at = block.find("## Memory (atr)").unwrap();
+    assert!(block[at..].contains("NEWFACT-UNIQUE"));
+}
+
+#[test]
+fn remember_forget_and_secret_refusal() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let out = handle_update(&shared, &msg("/remember likes tea")).unwrap();
+    assert!(out[0].text.contains("remembered"), "{}", out[0].text);
+    assert!(out[0].markup.is_none());
+    assert_eq!(memory::fact_count(&cfg), 1);
+
+    let atr = extra_commands("noted\nATR: /remember ships on Fridays\n");
+    assert_eq!(atr, vec!["/remember ships on Fridays".to_string()]);
+    let saved = try_pages(&shared, 42, &atr[0]).unwrap();
+    assert!(saved[0].text.contains("remembered"), "{}", saved[0].text);
+    assert_eq!(memory::fact_count(&cfg), 2);
+
+    let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
+    let refused = handle_update(&shared, &msg(&format!("/remember token {secret}"))).unwrap();
+    assert!(
+        refused[0].text.contains("looks like a secret"),
+        "{}",
+        refused[0].text
+    );
+    let mem = fs::read_to_string(cfg.telegram.agent.memory.dir.join("MEMORY.md")).unwrap();
+    assert!(!mem.contains("ghp_"), "{mem}");
+    assert_eq!(memory::fact_count(&cfg), 2);
+
+    let ask = handle_update(&shared, &msg("/forget 1")).unwrap();
+    assert!(ask[0].markup.is_some(), "forget needs Confirm");
+    assert_eq!(memory::fact_count(&cfg), 2);
+    let done = press(&shared, &ask[0]);
+    assert!(done[0].text.contains("forgot 1"), "{}", done[0].text);
+    assert_eq!(memory::fact_count(&cfg), 1);
+    let left = fs::read_to_string(cfg.telegram.agent.memory.dir.join("MEMORY.md")).unwrap();
+    assert!(left.contains("ships on Fridays"), "{left}");
+    assert!(!left.contains("likes tea"), "{left}");
+}
+
+#[test]
+fn turn_log_redacts_secrets() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
+    memory::log_turn(
+        &cfg,
+        "grok",
+        &format!("use {secret} please"),
+        "ok",
+        "-",
+        "-",
+    )
+    .unwrap();
+    let day = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    let log = fs::read_to_string(
+        cfg.telegram
+            .agent
+            .memory
+            .dir
+            .join("log")
+            .join(format!("{day}.md")),
+    )
+    .unwrap();
+    assert!(!log.contains("ghp_"), "{log}");
+    assert!(log.contains("provider=grok"), "{log}");
+    assert!(log.contains("***"), "{log}");
+}
+
+#[test]
+fn add_labels_show_class_list_and_refuse_two() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let bad = handle_update(
+        &shared,
+        &msg("/add demo --labels atr:test,atr:code fix the flake"),
+    )
+    .unwrap();
+    assert!(
+        bad[0].text.contains("more than one class label"),
+        "{}",
+        bad[0].text
+    );
+    assert!(bad[0].markup.is_none());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+
+    let ok = handle_update(&shared, &msg("/add demo --labels atr:test run the proof")).unwrap();
+    assert!(ok[0].markup.is_some(), "{}", ok[0].text);
+    assert!(ok[0].text.contains("labels: atr:test"), "{}", ok[0].text);
+    assert!(ok[0].text.contains("class atr:test:"), "{}", ok[0].text);
+    assert!(
+        shared.db.list_tasks().unwrap().is_empty(),
+        "Confirm has not queued"
+    );
+
+    let plain = handle_update(&shared, &msg("/add demo just talk")).unwrap();
+    assert!(!plain[0].text.contains("\nlabels:"), "{}", plain[0].text);
+}
+
+#[test]
+fn label_gating_and_one_gh_edit() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let off = shared_with(
+        r#"
+[telegram.agent]
+enabled = true
+allow_issue_labels = false
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+"#,
+    );
+    let refused = handle_update(&off, &msg("/label nixer-app 350 atr:go")).unwrap();
+    assert!(
+        refused[0].text.contains("issue labels are off"),
+        "{}",
+        refused[0].text
+    );
+    assert!(refused[0].markup.is_none());
+
+    let no_hub = shared_with(
+        r#"
+[telegram.agent]
+enabled = true
+allow_issue_labels = true
+[hub]
+enabled = false
+"#,
+    );
+    let refused = handle_update(&no_hub, &msg("/label nixer-app 350 atr:go")).unwrap();
+    assert!(refused[0].text.contains("not a hub"), "{}", refused[0].text);
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("gh.log");
+    let labels = dir.path().join("labels.json");
+    fs::write(&labels, "{\"labels\":[]}\n").unwrap();
+    let script = dir.path().join("fake-gh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = issue ] && [ \"$2\" = view ]; then cat '{}'; exit 0; fi\nif [ \"$1\" = issue ] && [ \"$2\" = edit ]; then exit 0; fi\necho unexpected >&2\nexit 1\n",
+            log.display(),
+            labels.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let shared = shared_with(
+        r#"
+[telegram.agent]
+enabled = true
+allow_issue_labels = true
+[telegram.agent.memory]
+enabled = false
+[hub]
+enabled = true
+intake_labels = ["atr:go"]
+[[worker]]
+name = "mini"
+local = true
+[[repo]]
+name = "nixer-app"
+path = "{root}"
+github = "acme/nixer-app"
+enabled = true
+[labels."atr:code"]
+providers = ["claude"]
+"#,
+    );
+    shared.config.write().unwrap().github.cli = script.display().to_string();
+    let bad_label = handle_update(&shared, &msg("/label nixer-app 350 bug")).unwrap();
+    assert!(
+        bad_label[0].text.contains("not a hub intake label"),
+        "{}",
+        bad_label[0].text
+    );
+
+    fs::write(&labels, "{\"labels\":[{\"name\":\"atr:code\"}]}\n").unwrap();
+    let ask = handle_update(&shared, &msg("/label nixer-app 350 atr:go")).unwrap();
+    assert!(ask[0].markup.is_some(), "{}", ask[0].text);
+    assert!(!log.exists(), "no gh call before Confirm");
+    let done = press(&shared, &ask[0]);
+    assert!(done[0].text.contains("already has"), "{}", done[0].text);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("issue view"), "{calls}");
+    assert!(!calls.contains("issue edit"), "{calls}");
+
+    fs::write(&labels, "{\"labels\":[]}\n").unwrap();
+    fs::write(&log, "").unwrap();
+    let ask = handle_update(&shared, &msg("/label nixer-app 350 atr:go")).unwrap();
+    let done = press(&shared, &ask[0]);
+    assert!(done[0].text.contains("labelled"), "{}", done[0].text);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("issue edit").count(), 1, "{calls}");
+    assert_eq!(calls.matches("issue view").count(), 1, "{calls}");
+    std::mem::forget(dir);
+}
+
+#[test]
+fn terminal_task_logs_once() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    shared
+        .db
+        .upsert_task("k-term", &cfg.repo_path.display().to_string(), None)
+        .unwrap();
+    shared.db.set_status("k-term", "failed").unwrap();
+    shared
+        .db
+        .set_task_result("k-term", "boom summary", "", None)
+        .unwrap();
+    memory::note_queued(&cfg, "k-term").unwrap();
+    on_notify_tick(&shared);
+    let day = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    let path = cfg
+        .telegram
+        .agent
+        .memory
+        .dir
+        .join("log")
+        .join(format!("{day}.md"));
+    let log = fs::read_to_string(&path).unwrap();
+    assert!(log.contains("task k-term failed"), "{log}");
+    assert!(log.contains("boom summary"), "{log}");
+    on_notify_tick(&shared);
+    let again = fs::read_to_string(&path).unwrap();
+    assert_eq!(again.matches("task k-term failed").count(), 1, "{again}");
+}
+
+#[test]
+fn hub_swarm_status_cap_and_stale_cache() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(
+        r#"
+[telegram.agent]
+enabled = true
+name = "Termo"
+status_inject_chars = 80
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+"#,
+    );
+    let worker = status::PolledWorker {
+        name: "mini".into(),
+        reachable: true,
+        healthy: true,
+        running: vec![("job1".into(), "grok".into())],
+        runner_lock: "held".into(),
+        capabilities: "ios".into(),
+        why: String::new(),
+    };
+    let at = Timestamp::now()
+        .checked_sub(SignedDuration::from_mins(6))
+        .unwrap();
+    status::with_worker_cache_for_test(at, vec![worker], || {
+        let hub = handle_update(&shared, &msg("/hub")).unwrap();
+        let text = hub
+            .iter()
+            .map(|o| o.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("queue:"), "{text}");
+        assert!(text.contains("providers:"), "{text}");
+        assert!(text.contains("claude"), "{text}");
+        let swarm = handle_update(&shared, &msg("/swarm")).unwrap();
+        let text = swarm
+            .iter()
+            .map(|o| o.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("reachable"), "{text}");
+        assert!(text.contains("healthy"), "{text}");
+        assert!(text.contains("job1 (grok)"), "{text}");
+        assert!(text.contains("runner_lock held"), "{text}");
+        assert!(text.contains("older than 5 min"), "{text}");
+        let live = status::live_block(&shared);
+        assert!(
+            live.chars().count() <= 80,
+            "{} chars: {live}",
+            live.chars().count()
+        );
+        assert!(live.contains("…[truncated]") || live.chars().count() <= 80);
+    });
+
+    let who = handle_update(&shared, &msg("/whoami")).unwrap();
+    assert!(who[0].text.contains("Termo"), "{}", who[0].text);
+    assert!(who[0].text.contains("memory: off"), "{}", who[0].text);
+}
+
+#[test]
+fn status_and_doctor_lines_when_enabled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    memory::remember(&cfg, "one fact").unwrap();
+    let line = status_line(&cfg).unwrap();
+    assert!(
+        line.starts_with("telegram agent: on (Termo, memory "),
+        "{line}"
+    );
+    assert!(line.contains("1 facts, 7 log days"), "{line}");
+    let status = crate::app::format_status_table(&shared, None);
+    assert!(status.contains(&line), "{status}");
+    let check = doctor_check(&cfg).unwrap();
+    assert_eq!(check.name, "telegram agent");
+    assert_eq!(check.status, crate::doctor::Status::Ok);
+    fs::set_permissions(
+        &cfg.telegram.agent.memory.dir,
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let check = doctor_check(&cfg).unwrap();
+    assert_eq!(check.status, crate::doctor::Status::Warn);
+    assert!(check.hint.unwrap().contains("chmod 700"));
+    let dash = crate::dashboard::snapshot(&shared);
+    let field = &dash["telegram_agent"];
+    assert_eq!(field["name"], "Termo");
+    assert_eq!(field["facts"], 1);
+    assert_eq!(field["memory"], true);
+    assert!(!dash.to_string().contains("one fact"), "{dash}");
+}

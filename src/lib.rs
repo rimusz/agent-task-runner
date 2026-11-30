@@ -66,6 +66,7 @@ pub mod task;
 pub mod telegram;
 pub mod telegram_health;
 pub mod telegram_setup;
+pub mod tgagent;
 pub mod tincan;
 pub mod triage;
 pub mod tui;

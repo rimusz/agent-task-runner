@@ -288,6 +288,19 @@ owner's env var, ok/warn/fail and days left without printing values.
 - `/add —provider …` from iPhone: Smart Punctuation em/en dashes are
   treated as `--`. If the prompt still contains a dash, the flags were
   after the first non-flag word.
+- `/remember` replies `not saved: that looks like a secret`: the text
+  contained a token, key, or password shape. It was not written. Rephrase
+  without the secret.
+- Doctor `telegram agent` warns `chmod 700`: the memory directory exists
+  and is not mode 0700. `chmod 700` that directory (files should be 0600).
+  The repo has no remote; do not push it.
+- `/swarm` says the worker cache is older than 5 minutes: the hub has not
+  polled `/status` recently. The bot does not make a new remote call for
+  the chat turn. Wait for the hub poll.
+- `/label` says issue labels are off: `[telegram.agent] allow_issue_labels`
+  is false (the default). A non-hub host, a repo that is not a hub repo, a
+  label that is not an intake label, or an issue that already has another
+  class or intake label is refused before `gh issue edit`.
 - Agent still ran `rm -rf` / force-push: deny rules are best-effort (grok
   `--deny`, claude `--disallowedTools`, codex workspace-write). cursor-agent
   and spark have no deny flag. Optional `[telegram.deny] wrapper = true`

@@ -339,7 +339,7 @@ pub fn snapshot_period(
         "waiting": crate::host::decide(&cfg.host, &host_snap).map(|w| w.reason),
     });
 
-    json!({
+    let mut v = json!({
         "ok": true,
         "version": crate::VERSION,
         "now": tz.format(Timestamp::now()),
@@ -365,7 +365,12 @@ pub fn snapshot_period(
         "today": today,
         "savings": savings,
         "logs": tail_logs(&cfg, &secrets),
-    })
+    });
+    // telegram agent: counts only, omitted entirely while the agent is off.
+    if let Some(extra) = crate::tgagent::dashboard_field(&cfg) {
+        v["telegram_agent"] = extra;
+    }
+    v
 }
 
 fn task_json(shared: &Shared, cfg: &Config, t: &crate::db::Task, state: &str) -> Value {
