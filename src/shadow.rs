@@ -77,55 +77,101 @@ pub fn shadow_labels(cfg: &Config) -> Vec<String> {
     }
 }
 
-/// True when `gh` args would write to GitHub (issues, PRs, labels, mutating api).
-pub fn gh_is_write(args: &[impl AsRef<str>]) -> bool {
-    let args: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
-    for w in args.windows(2) {
-        if w[0] == "-X" || w[0] == "--method" {
-            let m = w[1].to_ascii_uppercase();
-            if matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-                return true;
-            }
+fn strip_gh_global_flags<'a>(mut args: &'a [&'a str]) -> &'a [&'a str] {
+    while let Some(&first) = args.first() {
+        if matches!(first, "-R" | "--repo" | "--hostname") {
+            args = args.get(2..).unwrap_or(&[]);
+        } else if first.starts_with("-R")
+            || first.starts_with("--repo=")
+            || first.starts_with("--hostname=")
+        {
+            args = &args[1..];
+        } else {
+            break;
         }
     }
+    args
+}
+
+fn gh_api_is_read_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a.eq_ignore_ascii_case("graphql") || a.ends_with("/graphql") {
+            return false;
+        }
+        if matches!(a, "-f" | "-F" | "--field" | "--raw-field" | "--input")
+            || a.starts_with("-f")
+            || a.starts_with("-F")
+            || a.starts_with("--field=")
+            || a.starts_with("--raw-field=")
+            || a.starts_with("--input=")
+        {
+            return false;
+        }
+        if a == "-X" || a == "--method" {
+            let Some(&m) = args.get(i + 1) else {
+                return false;
+            };
+            if !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD") {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(m) = a.strip_prefix("-X").or_else(|| a.strip_prefix("--method=")) {
+            if !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD") {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True when `gh` args are on the strict read-only shadow allow-list.
+pub fn gh_is_read_only(args: &[impl AsRef<str>]) -> bool {
+    let raw: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
+    if raw
+        .iter()
+        .any(|a| *a == "--show-token" || a.starts_with("--show-token="))
+    {
+        return false;
+    }
+    let args = strip_gh_global_flags(&raw);
     let cmd = args.first().copied().unwrap_or("");
     let sub = args.get(1).copied().unwrap_or("");
+    if matches!(
+        cmd,
+        "" | "--help" | "-h" | "help" | "--version" | "version" | "status"
+    ) {
+        return true;
+    }
+    if cmd == "api" {
+        return !sub.is_empty() && gh_api_is_read_only(&args[1..]);
+    }
     matches!(
         (cmd, sub),
-        (
-            "issue",
-            "comment"
-                | "edit"
-                | "create"
-                | "delete"
-                | "close"
-                | "reopen"
-                | "develop"
-                | "transfer"
-                | "pin"
-                | "unpin"
-        ) | (
-            "pr",
-            "create" | "comment" | "edit" | "merge" | "close" | "ready" | "review"
-        ) | ("label", "create" | "delete" | "edit" | "clone")
+        ("issue", "list" | "view" | "status")
+            | ("pr", "list" | "view" | "status" | "diff" | "checks")
+            | ("repo", "list" | "view" | "clone")
+            | ("label", "list")
+            | ("release", "list" | "view")
+            | ("run", "list" | "view")
+            | ("workflow", "list" | "view")
+            | ("search", "code" | "commits" | "issues" | "prs" | "repos")
+            | ("auth", "status")
     )
+}
+
+/// True when `gh` args would write to GitHub (or are outside the read-only allow-list).
+pub fn gh_is_write(args: &[impl AsRef<str>]) -> bool {
+    !gh_is_read_only(args)
 }
 
 /// Writes plus token-leaking `gh auth` forms the wrapper must refuse.
 pub fn gh_is_forbidden(args: &[impl AsRef<str>]) -> bool {
-    if gh_is_write(args) {
-        return true;
-    }
-    let args: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
-    let cmd = args.first().copied().unwrap_or("");
-    let sub = args.get(1).copied().unwrap_or("");
-    if cmd == "auth" && sub == "token" {
-        return true;
-    }
-    if cmd == "auth" && sub == "status" {
-        return args.contains(&"--show-token");
-    }
-    false
+    !gh_is_read_only(args)
 }
 
 /// True when `path` is this crate's PATH-shadow `gh` wrapper.
@@ -250,6 +296,12 @@ fn clone_shadow_repo(cfg: &Config, repo: &str, dest: &Path) -> Result<()> {
     }
 }
 
+fn apply_git_bearer_env(cmd: &mut std::process::Command, tok: &str) {
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}"));
+}
+
 fn git_clone_github(cfg: &Config, repo: &str, dest: &Path) -> Result<()> {
     let url = if repo.starts_with("http://")
         || repo.starts_with("https://")
@@ -261,8 +313,7 @@ fn git_clone_github(cfg: &Config, repo: &str, dest: &Path) -> Result<()> {
     };
     let mut cmd = std::process::Command::new("git");
     if let Some(tok) = shadow_token(cfg) {
-        cmd.arg("-c")
-            .arg(format!("http.extraHeader=Authorization: Bearer {tok}"));
+        apply_git_bearer_env(&mut cmd, &tok);
     }
     cmd.args(["clone", "--", &url, &dest.display().to_string()]);
     let st = cmd.status().context("git clone")?;
@@ -276,8 +327,7 @@ fn fetch_shadow_repo(cfg: &Config, dest: &Path) {
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(dest);
     if let Some(tok) = shadow_token(cfg) {
-        cmd.arg("-c")
-            .arg(format!("http.extraHeader=Authorization: Bearer {tok}"));
+        apply_git_bearer_env(&mut cmd, &tok);
     }
     cmd.args(["fetch", "--all", "--prune"]);
     let _ = cmd.status();
@@ -324,29 +374,73 @@ if [ -n "$log" ]; then
   mkdir -p "$(dirname "$log")"
   printf '%s\n' "$*" >> "$log"
 fi
-forbid=0
-prev=""
-for a in "$@"; do
-  ua=$(printf '%s' "$a" | tr '[:lower:]' '[:upper:]')
-  if [ "$prev" = "-X" ] || [ "$prev" = "--method" ]; then
-    case "$ua" in POST|PUT|PATCH|DELETE) forbid=1 ;; esac
-  fi
-  prev="$a"
-done
-cmd="${1:-}"
-sub="${2:-}"
-case "$cmd $sub" in
-  "issue comment"|"issue edit"|"issue create"|"issue delete"|"issue close"|"issue reopen"|"issue develop"|"issue transfer"|"issue pin"|"issue unpin"|"pr create"|"pr comment"|"pr edit"|"pr merge"|"pr close"|"pr ready"|"pr review"|"label create"|"label delete"|"label edit"|"label clone"|"auth token")
-    forbid=1 ;;
-esac
-if [ "$cmd" = "auth" ] && [ "$sub" = "status" ]; then
+check_allow() {
   for a in "$@"; do
-    if [ "$a" = "--show-token" ]; then
-      forbid=1
-    fi
+    case "$a" in
+      --show-token|--show-token=*) return 1 ;;
+    esac
   done
-fi
-if [ "$forbid" -eq 1 ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -R|--repo|--hostname)
+        if [ $# -lt 2 ]; then break; fi
+        shift 2
+        ;;
+      -R*|--repo=*|--hostname=*)
+        shift
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  cmd="${1:-}"
+  sub="${2:-}"
+  case "$cmd" in
+    ""|--help|-h|help|--version|version|status)
+      return 0
+      ;;
+    api)
+      if [ -z "$sub" ]; then return 1; fi
+      shift
+      while [ $# -gt 0 ]; do
+        a="$1"
+        ua=$(printf '%s' "$a" | tr '[:lower:]' '[:upper:]')
+        case "$ua" in
+          GRAPHQL|*/GRAPHQL) return 1 ;;
+        esac
+        case "$a" in
+          -f|-F|--field|--raw-field|--input|-f*|-F*|--field=*|--raw-field=*|--input=*)
+            return 1 ;;
+          -X|--method)
+            shift
+            if [ $# -eq 0 ]; then return 1; fi
+            m=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+            case "$m" in GET|HEAD) ;; *) return 1 ;; esac
+            ;;
+          -X*)
+            m=$(printf '%s' "${a#-X}" | tr '[:lower:]' '[:upper:]')
+            case "$m" in GET|HEAD) ;; *) return 1 ;; esac
+            ;;
+          --method=*)
+            m=$(printf '%s' "${a#--method=}" | tr '[:lower:]' '[:upper:]')
+            case "$m" in GET|HEAD) ;; *) return 1 ;; esac
+            ;;
+        esac
+        shift
+      done
+      return 0
+      ;;
+    *)
+      case "$cmd $sub" in
+        "issue list"|"issue view"|"issue status"|"pr list"|"pr view"|"pr status"|"pr diff"|"pr checks"|"repo list"|"repo view"|"repo clone"|"label list"|"release list"|"release view"|"run list"|"run view"|"workflow list"|"workflow view"|"search code"|"search commits"|"search issues"|"search prs"|"search repos"|"auth status")
+          return 0 ;;
+      esac
+      return 1
+      ;;
+  esac
+}
+if ! check_allow "$@"; then
   echo "atr shadow: refusing GitHub write or token leak: gh $*" >&2
   exit 2
 fi
@@ -937,6 +1031,30 @@ mod tests {
         assert!(gh_is_forbidden(&["auth", "status", "--show-token"]));
         assert!(!gh_is_forbidden(&["auth", "status"]));
         assert!(!gh_is_forbidden(&["issue", "view", "1"]));
+        assert!(!gh_is_forbidden(&["-R", "o/r", "pr", "view", "1"]));
+        assert!(gh_is_forbidden(&["-R", "o/r", "issue", "comment", "1"]));
+        assert!(gh_is_forbidden(&["--repo=o/r", "auth", "token"]));
+        assert!(gh_is_forbidden(&[
+            "api",
+            "repos/o/r/issues/1/comments",
+            "-f",
+            "body=hi"
+        ]));
+        assert!(gh_is_forbidden(&["api", "-XPOST", "repos/o/r/issues"]));
+        assert!(gh_is_forbidden(&[
+            "api",
+            "--method=POST",
+            "repos/o/r/issues"
+        ]));
+        assert!(gh_is_forbidden(&[
+            "api",
+            "graphql",
+            "-f",
+            "query={viewer{login}}"
+        ]));
+        assert!(gh_is_forbidden(&["release", "create", "v1.0.0"]));
+        assert!(gh_is_forbidden(&["workflow", "run", "release.yml"]));
+        assert!(gh_is_forbidden(&["secret", "set", "FOO"]));
     }
 
     #[test]

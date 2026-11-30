@@ -453,7 +453,7 @@ function paint(d) {
     kpi("Tokens today", compact(tokIn + tokOut),
       '<span class="swatch in"></span><span class="in">' + compact(tokIn) + ' in</span> · <span class="swatch out"></span><span class="out">' + compact(tokOut) + " out</span>") +
     kpi("Cost today", hasCost ? "$" + Number(costToday).toFixed(4) : "-", hasCost ? num(fin) + " runs" : "no cost reported") +
-    kpi("Tokens saved", compact(saved), esc(sav0.period || "today") + (sav0.from ? " " + sav0.from + (sav0.to ? ".." + sav0.to : "") : ""));
+    kpi("Tokens saved", compact(saved), esc(sav0.period || "today") + (sav0.from ? " " + esc(sav0.from) + (sav0.to ? ".." + esc(sav0.to) : "") : ""));
   const hl = d.health || {};
   let hb = "";
   const gh = githubLive(hl.github) ? hl.github : null;

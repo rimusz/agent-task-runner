@@ -196,9 +196,60 @@ fn walk_table<'a>(table: &'a Table, path: &[&str]) -> Option<&'a Item> {
 
 fn fmt_item(item: &Item) -> String {
     match item {
-        Item::Value(v) => v.to_string().trim().to_string(),
+        Item::Value(v) => redact_value(v).to_string().trim().to_string(),
         Item::None => "(unset)".into(),
-        other => other.to_string().trim().to_string(),
+        Item::Table(t) => {
+            let mut clean = t.clone();
+            scrub_secret_table(&mut clean);
+            clean.to_string().trim().to_string()
+        }
+        Item::ArrayOfTables(arr) => {
+            let mut clean = arr.clone();
+            for t in clean.iter_mut() {
+                scrub_secret_table(t);
+            }
+            clean.to_string().trim().to_string()
+        }
+    }
+}
+
+fn redact_value(v: &Value) -> Value {
+    match v {
+        Value::InlineTable(it) => {
+            let mut clean = it.clone();
+            let secret_keys: Vec<String> = clean
+                .iter()
+                .filter(|&(k, _)| is_secret_segment(k))
+                .map(|(k, _)| k.to_string())
+                .collect();
+            for k in secret_keys {
+                clean.remove(&k);
+            }
+            Value::InlineTable(clean)
+        }
+        other => other.clone(),
+    }
+}
+
+fn scrub_secret_table(table: &mut Table) {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    for k in keys {
+        if is_secret_segment(&k) {
+            table.remove(&k);
+            continue;
+        }
+        if let Some(item) = table.get_mut(&k) {
+            match item {
+                Item::Table(sub) => scrub_secret_table(sub),
+                Item::ArrayOfTables(arr) => {
+                    for sub in arr.iter_mut() {
+                        scrub_secret_table(sub);
+                    }
+                }
+                Item::Value(v) => *v = redact_value(v),
+                Item::None => {}
+            }
+        }
     }
 }
 
@@ -507,5 +558,22 @@ model = "opus"
         assert!(err.contains("skip_at"), "{err}");
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn table_lookup_scrubs_secret_fields() {
+        let (_dir, path) = seed();
+        let val = get_value(&path, "telegram").unwrap();
+        assert!(val.contains("enabled = false"), "{val}");
+        assert!(
+            !val.contains("bot_token_env") && !val.contains("ATR_TELEGRAM_TOKEN"),
+            "table get_value must scrub secret keys: {val}"
+        );
+        let sh = get_value(&path, "shadow").unwrap();
+        assert!(sh.contains("enabled = false"), "{sh}");
+        assert!(
+            !sh.contains("gh_token_env") && !sh.contains("ATR_SHADOW_GH_TOKEN"),
+            "table get_value must scrub secret keys: {sh}"
+        );
     }
 }

@@ -617,7 +617,10 @@ fn http_post_json(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Str
     if !allow_post(url) {
         return Err("url not on plan_usage POST allow-list".into());
     }
-    let agent = crate::util::ureq_agent(Duration::from_secs(20));
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(20))
+        .build();
     let mut req = agent.post(url);
     for (k, v) in headers {
         req = req.set(k, v);
@@ -899,8 +902,10 @@ fn refresh_cursor_access() -> Result<String, String> {
         headers.push(("DPoP", proof));
     }
     let body = cursor_refresh_body(&refresh);
-    let text = http_post_json(CURSOR_REFRESH_URL, &headers, &body)?;
-    let parsed = parse_cursor_refresh(&text).map_err(|e| scrub(&e))?;
+    let text = http_post_json(CURSOR_REFRESH_URL, &headers, &body)
+        .map_err(|e| scrub(&e.replace(&refresh, "[redacted]")))?;
+    let parsed =
+        parse_cursor_refresh(&text).map_err(|e| scrub(&e.replace(&refresh, "[redacted]")))?;
     cursor_access_mem_put(parsed.access.clone());
     if let Err(e) = keychain_set("cursor-access-token", &parsed.access) {
         tracing::warn!(error = %e, "cursor access token kept in memory; keychain write failed");

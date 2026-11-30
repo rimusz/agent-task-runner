@@ -9,12 +9,47 @@ use std::path::{Path, PathBuf};
 
 /// Where `upgrade`/`rollback` read and write. Tests point this at a mock
 /// release server and temp dirs.
+pub(crate) struct TempUpgradeDir(PathBuf);
+
+impl TempUpgradeDir {
+    fn new() -> Result<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let rng = SystemRandom::new();
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let mut rnd = [0u8; 8];
+            let _ = rng.fill(&mut rnd);
+            let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+            let cand = base.join(format!("atr-upgrade-{}-{hex}", std::process::id()));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&cand) {
+                Ok(()) => return Ok(Self(cand)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("create upgrade temp dir"),
+            }
+        }
+        bail!("could not allocate unique upgrade temp dir")
+    }
+}
+
+impl Drop for TempUpgradeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) struct Env {
     /// `https://github.com` in production.
     pub base: String,
     pub bin: PathBuf,
     pub backup: PathBuf,
     pub tmp: PathBuf,
+    pub _tmp_guard: Option<TempUpgradeDir>,
     /// Version of the running binary (`CARGO_PKG_VERSION` in production).
     pub current: String,
     /// Override for `<bin> skills install`. `None` execs `bin`.
@@ -44,11 +79,14 @@ fn is_up_to_date(current: &str, latest: &str) -> bool {
 
 impl Env {
     fn real() -> Result<Self> {
+        let td = TempUpgradeDir::new()?;
+        let tmp = td.0.clone();
         Ok(Env {
             base: "https://github.com".into(),
             bin: current_bin(),
             backup: backup_dir(),
-            tmp: tempfile_dir()?,
+            tmp,
+            _tmp_guard: Some(td),
             current: env!("CARGO_PKG_VERSION").to_string(),
             skills_install: None,
         })
@@ -155,6 +193,39 @@ fn exec_skills_install(bin: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+const MAX_TARBALL_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_SHA256_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn validate_repo_slug(repo: &str) -> Result<()> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        bail!("invalid github_repo {repo:?}: expected owner/repo");
+    };
+    let ok_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains('/')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !ok_seg(owner) || !ok_seg(name) {
+        bail!("invalid github_repo {repo:?}: expected owner/repo");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_release_version(ver: &str) -> Result<()> {
+    if ver.is_empty()
+        || ver.contains('/')
+        || ver.contains('\\')
+        || ver.contains("..")
+        || semver::Version::parse(ver).is_err()
+    {
+        bail!("invalid release version {ver:?}");
+    }
+    Ok(())
+}
+
 /// Downloads and installs a release. Without an explicit `version` and
 /// without `force`, it does nothing when the latest release is not newer
 /// than the running version. An explicit `version` always installs.
@@ -170,6 +241,7 @@ pub(crate) fn upgrade_with(
         .map(|c| c.update.github_repo.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "rimusz/agent-task-runner".into());
+    validate_repo_slug(&repo)?;
     let asset = host_asset();
     if asset == "unknown" {
         bail!("unsupported platform for atr upgrade");
@@ -187,16 +259,17 @@ pub(crate) fn upgrade_with(
             latest
         }
     };
+    validate_release_version(&ver)?;
     let tag = format!("v{ver}");
     let tmp = &env.tmp;
     fs::create_dir_all(tmp)?;
     let name = format!("atr-{ver}-{asset}.tar.gz");
     let url = format!("{}/{repo}/releases/download/{tag}/{name}", env.base);
     let tgz = tmp.join(&name);
-    download(&url, &tgz)?;
+    download(&url, &tgz, MAX_TARBALL_BYTES)?;
     let sha_url = format!("{url}.sha256");
     let sha_file = tmp.join(format!("{name}.sha256"));
-    download(&sha_url, &sha_file)?;
+    download(&sha_url, &sha_file, MAX_SHA256_BYTES)?;
     let expected = parse_sha256_line(&fs::read_to_string(&sha_file)?)
         .ok_or_else(|| anyhow::anyhow!("could not parse sha256 file"))?;
     let got = sha256_file(&tgz)?;
@@ -246,6 +319,11 @@ pub(crate) fn rollback_with(config_path: &Path, bin: &Path, dir: &Path) -> Resul
     if let Ok(cfg) = load_config(config_path) {
         let db_bak = dir.join("state.db");
         if db_bak.exists() {
+            for suf in ["-wal", "-shm"] {
+                let mut dest = cfg.state_db.as_os_str().to_os_string();
+                dest.push(suf);
+                let _ = fs::remove_file(Path::new(&dest));
+            }
             copy_file(&db_bak, &cfg.state_db)?;
             for suf in ["-wal", "-shm"] {
                 let src = dir.join(format!("state.db{suf}"));
@@ -260,6 +338,26 @@ pub(crate) fn rollback_with(config_path: &Path, bin: &Path, dir: &Path) -> Resul
     Ok(format!("restored backup from {}", dir.display()))
 }
 
+fn is_sqlite_file(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 16];
+    f.read_exact(&mut hdr).is_ok() && &hdr == b"SQLite format 3\0"
+}
+
+fn snapshot_sqlite_db(src: &Path, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    let conn = rusqlite::Connection::open(src)
+        .with_context(|| format!("open sqlite {}", src.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])
+        .with_context(|| format!("vacuum into {}", dest.display()))?;
+    Ok(())
+}
+
 fn backup_current(cfg: Option<&Config>, config_path: &Path, bin: &Path, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     if bin.exists() {
@@ -270,7 +368,15 @@ fn backup_current(cfg: Option<&Config>, config_path: &Path, bin: &Path, dir: &Pa
     }
     if let Some(cfg) = cfg {
         if cfg.state_db.exists() {
-            copy_file(&cfg.state_db, &dir.join("state.db"))?;
+            let dest_db = dir.join("state.db");
+            for suf in ["-wal", "-shm"] {
+                let _ = fs::remove_file(dir.join(format!("state.db{suf}")));
+            }
+            if is_sqlite_file(&cfg.state_db) && snapshot_sqlite_db(&cfg.state_db, &dest_db).is_ok()
+            {
+                return Ok(());
+            }
+            copy_file(&cfg.state_db, &dest_db)?;
             for suf in ["-wal", "-shm"] {
                 let mut src = cfg.state_db.as_os_str().to_os_string();
                 src.push(suf);
@@ -298,22 +404,59 @@ fn latest_version(base: &str, repo: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("could not parse latest tag from {loc}"))
 }
 
-fn download(url: &str, dest: &Path) -> Result<()> {
+fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<()> {
+    let https_origin = url.starts_with("https://");
     let resp = ureq::get(url)
         .timeout(std::time::Duration::from_secs(120))
         .call()
         .with_context(|| format!("GET {url}"))?;
-    let mut reader = resp.into_reader();
+    if https_origin && !resp.get_url().starts_with("https://") {
+        bail!("refusing non-HTTPS redirect from {url}");
+    }
+    let mut reader = resp.into_reader().take(max_bytes.saturating_add(1));
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        bail!("download from {url} exceeded {max_bytes} bytes");
+    }
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir)?;
     }
     fs::write(dest, buf).with_context(|| format!("write {}", dest.display()))
 }
 
+fn validate_tar_entries(tgz: &Path) -> Result<()> {
+    let out = std::process::Command::new("tar")
+        .args(["-tzf", &tgz.display().to_string()])
+        .output()
+        .with_context(|| "tar -tzf")?;
+    if !out.status.success() {
+        bail!("tar list failed");
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p = Path::new(line);
+        if p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("tarball contains unsafe path entry: {line}");
+        }
+    }
+    Ok(())
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn extract_atr(tgz: &Path, dest: &Path) -> Result<()> {
+    validate_tar_entries(tgz)?;
     let tmp = tgz.parent().unwrap_or(Path::new(".")).join("extract");
+    if tmp.exists() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
     fs::create_dir_all(&tmp)?;
     let st = std::process::Command::new("tar")
         .args([
@@ -329,12 +472,18 @@ fn extract_atr(tgz: &Path, dest: &Path) -> Result<()> {
     }
     let cand = tmp.join("atr");
     if cand.exists() {
+        if !is_regular_non_symlink(&cand) {
+            bail!("tarball atr entry is not a regular file");
+        }
         fs::copy(&cand, dest)?;
         return Ok(());
     }
     for entry in fs::read_dir(&tmp)? {
         let p = entry?.path();
         if p.file_name().and_then(|n| n.to_str()) == Some("atr") {
+            if !is_regular_non_symlink(&p) {
+                bail!("tarball atr entry is not a regular file");
+            }
             fs::copy(&p, dest)?;
             return Ok(());
         }
@@ -355,12 +504,6 @@ fn replace_binary(src: &Path, dest: &Path) -> Result<()> {
     }
     fs::rename(&tmp, dest).with_context(|| format!("replace {}", dest.display()))?;
     Ok(())
-}
-
-fn tempfile_dir() -> Result<PathBuf> {
-    let base = std::env::temp_dir().join(format!("atr-upgrade-{}", std::process::id()));
-    fs::create_dir_all(&base)?;
-    Ok(base)
 }
 
 pub fn follow_logs(cfg: &Config, follow: bool, task: Option<&str>) -> Result<()> {
@@ -524,6 +667,7 @@ mod tests {
             bin,
             backup: dir.join("backup"),
             tmp: dir.join("tmp"),
+            _tmp_guard: None,
             current: "0.1.13".into(),
             skills_install: None,
         }
@@ -1056,5 +1200,72 @@ echo "installed atr skill (1 CLI dirs) under $home: claude"
             "NEW-SKILL\n"
         );
         assert!(!home.join(".claude").exists());
+    }
+
+    #[test]
+    fn sqlite_wal_backup_and_rollback_removes_stale_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = write_cfg(dir.path());
+        let db_path = dir.path().join("state.db");
+        fs::remove_file(&db_path).unwrap();
+        let db = crate::db::Db::open(&db_path).unwrap();
+        db.upsert_task("t-v1", "o/r", Some(1)).unwrap();
+        drop(db);
+
+        let cfg = load_config(&cfg_path).unwrap();
+        let bin = dir.path().join("atr");
+        fs::write(&bin, b"V1").unwrap();
+        let backup = dir.path().join("backup");
+        backup_current(Some(&cfg), &cfg_path, &bin, &backup).unwrap();
+        assert!(backup.join("state.db").exists());
+        assert!(!backup.join("state.db-wal").exists());
+
+        // Mutate live DB (creating new WAL frames) then rollback.
+        let db2 = crate::db::Db::open(&db_path).unwrap();
+        db2.upsert_task("t-v2", "o/r", Some(2)).unwrap();
+        drop(db2);
+        fs::write(dir.path().join("state.db-wal"), b"STALE-WAL").unwrap();
+        rollback_with(&cfg_path, &bin, &backup).unwrap();
+        assert!(
+            !dir.path().join("state.db-wal").exists(),
+            "rollback must remove stale live state.db-wal"
+        );
+        let db_restored = crate::db::Db::open(&db_path).unwrap();
+        assert!(db_restored.get_task("t-v1").unwrap().is_some());
+        assert!(db_restored.get_task("t-v2").unwrap().is_none());
+    }
+
+    #[test]
+    fn validate_repo_and_version_reject_traversal() {
+        assert!(validate_repo_slug("rimusz/agent-task-runner").is_ok());
+        assert!(validate_repo_slug("../evil").is_err());
+        assert!(validate_repo_slug("a/b/c").is_err());
+        assert!(validate_release_version("0.1.69").is_ok());
+        assert!(validate_release_version("../../etc/passwd").is_err());
+        assert!(validate_release_version("not-semver").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tarball_with_symlink_atr_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("s");
+        fs::create_dir_all(&stage).unwrap();
+        let target = dir.path().join("secret");
+        fs::write(&target, b"SECRET").unwrap();
+        std::os::unix::fs::symlink(&target, stage.join("atr")).unwrap();
+        let tgz = dir.path().join("t.tar.gz");
+        std::process::Command::new("tar")
+            .args([
+                "-czf",
+                &tgz.display().to_string(),
+                "-C",
+                &stage.display().to_string(),
+                "atr",
+            ])
+            .status()
+            .unwrap();
+        let err = extract_atr(&tgz, &dir.path().join("out")).unwrap_err();
+        assert!(format!("{err:#}").contains("not a regular file"), "{err:#}");
     }
 }

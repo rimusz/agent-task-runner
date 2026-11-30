@@ -8,12 +8,14 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn result_payload(shared: &Shared, task: &Task) -> Value {
-    let text = if task.result_text.trim().is_empty() {
+    let cfg = shared.config.read().unwrap().clone();
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let raw_text = if task.result_text.trim().is_empty() {
         last_text(shared, &task.key)
     } else {
         task.result_text.clone()
     };
-    let diff = if task.result_diff.trim().is_empty() {
+    let raw_diff = if task.result_diff.trim().is_empty() {
         task.worktree
             .as_deref()
             .map(|p| git_diff(Path::new(p)))
@@ -21,11 +23,14 @@ pub fn result_payload(shared: &Shared, task: &Task) -> Value {
     } else {
         task.result_diff.clone()
     };
+    let text = crate::dashboard::redact_secret_values(&raw_text, &secrets);
+    let diff = crate::dashboard::redact_secret_values(&raw_diff, &secrets);
+    let title = crate::dashboard::redact_secret_values(&task.title, &secrets);
     with_task_model(
         json!({
             "key": task.key,
             "status": task.status,
-            "title": task.title,
+            "title": title,
             "text": text,
             "diff": diff,
             "pr_url": task.result_pr_url,

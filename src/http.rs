@@ -20,7 +20,53 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/mcp", post(mcp_post).get(mcp_get))
         .merge(write_routes(shared.clone()))
         .fallback(drain_not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            require_valid_host,
+        ))
         .with_state(shared)
+}
+
+fn is_loopback_host(h: &str) -> bool {
+    let h = h.trim().trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+fn host_only(host_port: &str) -> &str {
+    let s = host_port.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((h, _)) = rest.split_once(']') {
+            return h;
+        }
+    }
+    if s.matches(':').count() == 1 {
+        if let Some((h, _)) = s.rsplit_once(':') {
+            return h;
+        }
+    }
+    s
+}
+
+/// Prevent DNS-rebinding reads on a loopback listener (`127.0.0.1` / `localhost` / `::1`).
+async fn require_valid_host(
+    State(shared): State<Arc<Shared>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let listen = shared.config.read().unwrap().listen.clone();
+    if is_loopback_host(host_only(&listen)) {
+        if let Some(raw_host) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
+            if !is_loopback_host(host_only(raw_host)) {
+                drain_body(req).await;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"ok": false, "error": "host header denied"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// State-changing routes: same bearer token and Origin check as `/mcp`.
@@ -132,7 +178,12 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
 }
 
 async fn status(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    Json(shared.status_json())
+    let raw = shared.status_json();
+    let cfg = shared.config.read().unwrap().clone();
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let redacted = crate::dashboard::redact_secret_values(&raw.to_string(), &secrets);
+    let val: serde_json::Value = serde_json::from_str(&redacted).unwrap_or(raw);
+    Json(val)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1566,5 +1617,35 @@ token_file = "{token}"
             assert!(text.contains(want), "{fields}: {text}");
         }
         assert!(s.db.get_task("ov-bad").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loopback_rejects_foreign_host_header_and_redacts_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s.clone()).await;
+        // DNS rebinding Host header must be denied on loopback listener.
+        let err = ureq::get(&format!("{base}/status"))
+            .set("Host", "evil.example.com:7420")
+            .call()
+            .unwrap_err();
+        let (code, body) = status_body(err);
+        assert_eq!(code, 403, "{body}");
+
+        // Result endpoint redacts token-shaped secrets.
+        s.db.upsert_task("t-sec", "o/r", Some(1)).unwrap();
+        s.db.set_task_result(
+            "t-sec",
+            "leaked ghp_1234567890abcdefghijklmnopqrstuvwx token",
+            "diff with ghp_1234567890abcdefghijklmnopqrstuvwx",
+            None,
+        )
+        .unwrap();
+        let resp = ureq::get(&format!("{base}/tasks/t-sec/result"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(!resp.contains("ghp_1234567890"), "{resp}");
     }
 }
