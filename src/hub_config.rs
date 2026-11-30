@@ -47,11 +47,13 @@ pub struct RawHub {
     #[serde(default)]
     pub coding_labels: Vec<String>,
     /// Added on a proof claim (same `gh issue edit`). Empty = do not add one.
-    /// Must not also be an intake label.
+    /// May also be an intake label; the claim keeps it, and the end of the
+    /// cycle removes it.
     #[serde(default)]
     pub proof_class_label: String,
     /// Added on a coding claim (same `gh issue edit`). Empty = do not add one.
-    /// Must not also be an intake label.
+    /// May also be an intake label; the claim keeps it, and the end of the
+    /// cycle removes it.
     #[serde(default)]
     pub coding_class_label: String,
     /// `[[repo]]` names the hub watches for intake. Empty = every enabled
@@ -137,8 +139,10 @@ pub struct HubConfig {
     pub proof_labels: Vec<String>,
     pub coding_labels: Vec<String>,
     /// Class label added when claiming a proof issue. Empty = off.
+    /// May equal an intake label.
     pub proof_class_label: String,
     /// Class label added when claiming a coding issue. Empty = off.
+    /// May equal an intake label.
     pub coding_class_label: String,
     pub repos: Vec<String>,
     pub poll_interval: Duration,
@@ -349,19 +353,6 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     }
     let proof_class = raw.proof_class_label.trim().to_string();
     let coding_class = raw.coding_class_label.trim().to_string();
-    for (which, label) in [
-        ("proof_class_label", proof_class.as_str()),
-        ("coding_class_label", coding_class.as_str()),
-    ] {
-        if label.is_empty() {
-            continue;
-        }
-        if intake.iter().any(|l| l.eq_ignore_ascii_case(label)) {
-            bail!(
-                "[hub] {which} {label:?} is an intake label; a class label is added on claim and must not be removed"
-            );
-        }
-    }
     let poll = parse_duration(if raw.poll_interval.trim().is_empty() {
         "60s"
     } else {
@@ -653,14 +644,15 @@ daytime_only = true
         );
         assert!(bad("[hub]\nintake_labels = [\"go\"]\n").contains("atr:"));
         assert!(bad("[hub]\ncoding_labels = [\"atr:x\"]\n").contains("intake_labels"));
-        assert!(
-            bad("[hub]\nproof_class_label = \"atr:go\"\n").contains("intake label"),
-            "a class label must not also be an intake label"
-        );
-        assert!(
-            bad("[hub]\ncoding_class_label = \" ATR:GO \"\n").contains("intake label"),
-            "trim and case-insensitive match against intake labels"
-        );
+        // A class label may be an intake label. The claim keeps it, and the
+        // end of the cycle removes it, so the load does not refuse the overlap.
+        let overlap = cfg(&format!("{BASE}\n[hub]\nproof_class_label = \"atr:go\"\n")).unwrap();
+        assert_eq!(overlap.hub.proof_class_label, "atr:go");
+        let trimmed = cfg(&format!(
+            "{BASE}\n[hub]\ncoding_class_label = \" ATR:GO \"\n"
+        ))
+        .unwrap();
+        assert_eq!(trimmed.hub.coding_class_label, "ATR:GO");
         assert!(bad("[hub]\nenabled = true\n").contains("exactly one"));
         assert!(
             bad("[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nlocal = true\n[[worker]]\nname = \"b\"\nlocal = true\nstatus_url = \"https://b/status\"\n")

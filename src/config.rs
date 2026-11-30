@@ -1292,6 +1292,14 @@ impl Default for ProviderHealth {
     }
 }
 
+/// `atr status` / intake error when a task carries two class lists.
+pub fn one_class_label_reason(names: &[String]) -> String {
+    format!(
+        "more than one class label: {} (one allowed)",
+        names.join(", ")
+    )
+}
+
 /// Why a provider was skipped after the run wall-clock cap (not a usage limit).
 pub const WALL_CLOCK_CAP_REASON: &str = "wall_clock_cap";
 
@@ -3648,6 +3656,49 @@ impl Config {
             }
         }
         out
+    }
+
+    /// Class labels on a task: `[labels.<name>]` with a non-empty `providers`
+    /// list. Config keys, in the order they appear in `labels`, deduped.
+    pub fn class_labels_of(&self, labels: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in labels.split(',') {
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let Some((key, p)) = self
+                .labels
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            else {
+                continue;
+            };
+            if !p.providers.as_ref().is_some_and(|v| !v.is_empty()) {
+                continue;
+            }
+            if out.iter().any(|o: &String| o.eq_ignore_ascii_case(key)) {
+                continue;
+            }
+            out.push(key.clone());
+        }
+        out
+    }
+
+    /// Refuse a task that names more than one class list.
+    pub fn ensure_one_class_label(&self, labels: &str) -> Result<()> {
+        let names = self.class_labels_of(labels);
+        if names.len() > 1 {
+            bail!(one_class_label_reason(&names));
+        }
+        Ok(())
+    }
+
+    /// True when `name` is a `[labels.<name>]` with a non-empty provider list.
+    pub fn is_class_list_label(&self, name: &str) -> bool {
+        self.labels.iter().any(|(k, p)| {
+            k.eq_ignore_ascii_case(name) && p.providers.as_ref().is_some_and(|v| !v.is_empty())
+        })
     }
 
     /// Labels that name a provider list, in config-key order.

@@ -131,6 +131,11 @@ async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<(
             continue;
         }
         let cfg = shared.config.read().unwrap().clone();
+        let classes = cfg.class_labels_of(&task.labels);
+        if classes.len() > 1 {
+            park_multi_class(shared, &cfg, &task, &classes);
+            continue;
+        }
         // Dependencies (`after:`). Separate from reaping / max_parallel.
         match crate::deps::decide(&shared.db, &task)? {
             crate::deps::Decision::Ready => {}
@@ -503,6 +508,20 @@ pub fn fail_strict_arm(
         task,
     );
     crate::compare::after_arm(shared, key);
+}
+
+/// Two class lists: never start. `needs_attention` with the intake message,
+/// visible in `atr status` (`why`) and the dashboard.
+fn park_multi_class(shared: &Shared, cfg: &Config, task: &crate::db::Task, names: &[String]) {
+    let reason = crate::config::one_class_label_reason(names);
+    tracing::warn!(task = %task.key, "{reason}");
+    let _ = shared.db.set_task_result(&task.key, &reason, "", None);
+    let _ = shared.db.set_status(&task.key, "needs_attention");
+    notify_run(shared, cfg, notify::Event::NeedsAttention, &reason, task);
+    notify_held_dependents(shared, cfg, &task.key, task.shadow);
+    if task.role == crate::compare::ARM_ROLE {
+        crate::compare::after_arm(shared, &task.key);
+    }
 }
 
 fn task_over_cap(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
@@ -4084,6 +4103,60 @@ capabilities = ["browser"]
                 .name,
             "grok"
         );
+    }
+
+    #[tokio::test]
+    async fn two_class_labels_never_start_and_show_in_status_and_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = class_cfg(
+            dir.path(),
+            r#"
+[labels."atr:test"]
+providers = ["claude", "grok"]
+[labels."atr:code"]
+providers = ["grok"]
+strict = true
+"#,
+        );
+        let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap();
+        shared.db.upsert_task("both", "/repo", None).unwrap();
+        shared
+            .db
+            .set_task_labels("both", "atr:code, atr:test")
+            .unwrap();
+        shared.db.set_status("both", "queued").unwrap();
+        shared.db.enqueue_message("both", "do it", "test").unwrap();
+        dispatch_available(&shared).await.unwrap();
+        let both = shared.db.get_task("both").unwrap().unwrap();
+        assert_eq!(both.status, "needs_attention");
+        assert_eq!(
+            both.result_text,
+            "more than one class label: atr:code, atr:test (one allowed)"
+        );
+        assert!(shared.db.list_runs(Some("both")).unwrap().is_empty());
+        let status = shared.status_json();
+        let why = status["groups"]["failing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "both")
+            .unwrap()["why"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(why.contains("one allowed"), "{why}");
+        let snap = crate::dashboard::snapshot(&shared);
+        let row = snap["finished"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "both")
+            .unwrap();
+        assert_eq!(row["result"], "needs_attention");
+        assert!(row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("atr:code, atr:test"));
     }
 
     #[test]

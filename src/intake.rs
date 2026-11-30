@@ -342,6 +342,9 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             output_kind.as_str()
         )));
     }
+    if let Err(e) = cfg.ensure_one_class_label(&spec.labels) {
+        return Err(CreateError::BadRequest(e.to_string()));
+    }
     if let Err(e) = task::validate_overrides(
         &cfg,
         spec.provider.as_deref(),
@@ -1000,6 +1003,46 @@ cli = "/bin/true"
         let base = request_hash(&with(None), "t");
         assert_eq!(base, request_hash(&with(Some("  ")), "t"));
         assert_ne!(base, request_hash(&with(Some("gpt-5.6-sol")), "t"));
+    }
+
+    #[test]
+    fn create_rejects_two_class_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+        {
+            let mut cfg = s.config.write().unwrap();
+            let policy = |name: &str| {
+                (
+                    name.to_string(),
+                    crate::config::LabelPolicy {
+                        providers: Some(vec!["codex".into()]),
+                        ..crate::config::LabelPolicy::default()
+                    },
+                )
+            };
+            cfg.labels.extend([policy("atr:code"), policy("atr:test")]);
+        }
+        let err = bad_request(create(
+            &s,
+            CreateIn {
+                labels: "atr:test, atr:code".into(),
+                ..spec("x")
+            },
+        ));
+        assert_eq!(
+            err,
+            "more than one class label: atr:test, atr:code (one allowed)"
+        );
+        assert!(s.db.list_tasks().unwrap().is_empty());
+        let out = create(
+            &s,
+            CreateIn {
+                labels: "atr:test".into(),
+                ..spec("only one")
+            },
+        )
+        .unwrap();
+        assert_eq!(s.db.get_task(&out.key).unwrap().unwrap().labels, "atr:test");
     }
 
     #[test]

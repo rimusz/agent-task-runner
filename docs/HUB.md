@@ -18,7 +18,7 @@ sequenceDiagram
   Nixer->>GH: add intake label (atr:go)
   Hub->>GH: poll intake labels
   Hub->>W: GET /status (tailnet, no token)
-  Hub->>GH: one edit: add worker or lane labels, remove intake label
+  Hub->>GH: one edit: add worker or lane labels, remove intake label unless it is the class label
   W->>GH: poll its own labels, start a local task
   Hub->>W: GET /status every status_poll_interval
   alt lane failed
@@ -36,10 +36,10 @@ sequenceDiagram
 
 | Label | Set by | Meaning |
 |---|---|---|
-| `atr:go` (config: `[hub] intake_labels`) | Nixer | "Someone run this." Removed by the hub when it claims. |
+| `atr:go` (config: `[hub] intake_labels`) | Nixer | "Someone run this." Removed by the hub when it claims, unless that label is the class label for the issue's kind. |
 | `atr:<worker>` | hub | Whole issue, one task (coding). |
 | `atr:<worker>:ios`, `atr:<worker>:android` | hub | That proof lane only. |
-| `[hub] proof_class_label` / `coding_class_label` (example `atr:test`, `atr:code`) | hub, on claim | Class label added in the same edit. Empty = off. Must not also be an intake label. |
+| `[hub] proof_class_label` / `coding_class_label` (example `atr:test`, `atr:code`) | hub, on claim | Class label added in the same edit. Empty = off. May also be an intake label; then the claim keeps it and the end of the cycle removes it. |
 
 Intake labels have a kind: **proof** (split into iOS and Android lanes) or **coding** (one worker, whole issue). List coding intake labels in `[hub] coding_labels`; every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only.
 
@@ -62,8 +62,9 @@ Per intake issue, once per `poll_interval`:
 
 1. Read each enabled worker's `/status`; compute free/busy (below).
 2. `decide` (a pure function) picks workers: proof = two free workers → iOS on one, Android on the other, whoever is lighter (no fixed host per platform); only one usable worker → both lanes to it; coding → one free worker, never one running a proof; nobody → wait.
-3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen worker or lane labels, and when `[hub] proof_class_label` (proof intake) or `coding_class_label` (coding intake) is set and not already on the issue, add that class label too. Remove the intake label (and any stale worker/lane label of an earlier cycle). A class label that is already present is left in place and is not removed. Still exactly one edit. A class label must not also be an intake label (config refuses to load), so the claim never strips it.
-4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again; once the intake label is gone the issue is not listed and is left alone (idempotent).
+3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen worker or lane labels, and when `[hub] proof_class_label` (proof intake) or `coding_class_label` (coding intake) is set and not already on the issue, add that class label too. Remove the triggering intake label unless it equals that class label (then it stays). Also remove any stale worker/lane label of an earlier cycle. A class label that is already present is left in place. Still exactly one edit. Examples: intake `atr:go` (proof) removes `atr:go` and adds `atr:test`; intake `atr:test` keeps `atr:test`; intake `atr:code` keeps `atr:code`.
+4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again, unless that label is the class label of a cycle that is still open (lane rows with no verdict yet): that issue is not claimed again. Once the cycle ends, the kept class label is removed and the issue drops out of intake until someone labels it again.
+5. An issue that carries more than one class label is not claimed. On a hub a class label is any `[labels.<name>]` with a non-empty `providers` list, any `intake_labels` entry, and either class-label key. The hub posts at most one comment per issue and label set, `atr hub: more than one class label (atr:code, atr:test); keep exactly one`, and does not change labels or send a Tincan wake.
 
 An optional audit comment `atr-hub: assigned ios -> a, android -> b` is posted when `[hub] audit_comment = true` (default off). Workers skip comments starting `atr-hub:` so the line never becomes agent input.
 
@@ -112,17 +113,18 @@ Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`), th
 
 Never on start, never mid-retry. The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
 
-A new claim of the same issue (Nixer re-applies the intake label) starts a new cycle and may wake again.
+When the cycle ends (every lane passed, or a lane has finally failed) the hub removes the class label in one `gh issue edit` if that label is also an intake label, so a leftover `atr:test` or `atr:code` cannot start another claim. A class label that is not an intake label is left in place. A new claim of the same issue (Nixer re-applies an intake label after that removal) starts a new cycle and may wake again. The removal is recorded in `hub_notes` so a restart does not edit twice; the same table dedupes the multi-class comment. A 0.1.66 database ignores that table.
 
 ## Config
 
 ```toml
 [hub]
 enabled = true
-intake_labels = ["atr:go"]
-# coding_labels = []              # intake labels that mean "one worker, whole issue"
-# proof_class_label = "atr:test" # added on a proof claim; empty = off; not an intake label
-# coding_class_label = "atr:code" # added on a coding claim; empty = off; not an intake label
+intake_labels = ["atr:go", "atr:test", "atr:code"]
+coding_labels = ["atr:code"]      # one worker, whole issue; other intake labels are proof
+proof_labels = ["atr:go", "atr:test"]
+proof_class_label = "atr:test"   # added on a proof claim; kept when it is the intake label
+coding_class_label = "atr:code"  # added on a coding claim; kept when it is the intake label
 # repos = ["nixer-app"]           # [[repo]] names; empty = every enabled [[repo]] with a GitHub slug
 poll_interval = "60s"             # GitHub intake
 status_poll_interval = "2m"       # worker /status
@@ -173,6 +175,6 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
 - **Read-only peers view** (`atr status --all`, dashboard) is not built; `atr worker list` is the view for now.
-- The final test/coding intake label names are not decided; set them in `intake_labels` / `coding_labels` when they are. Class labels (`proof_class_label` / `coding_class_label`, for example `atr:test` and `atr:code`) are separate from intake: the worker's `[labels.<name>]` is what picks the provider list.
+- Class labels may be the intake labels themselves (`proof_class_label = "atr:test"`, `coding_class_label = "atr:code"`). The claim keeps that label until the cycle ends, then removes it. The worker's `[labels.<name>]` is what picks the provider list. An issue with more than one class or intake label is not claimed.
 - **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
 - **Tests write into the checkout they run in.** Test runs leave a "shadow-edit" line in README.md and create ATR_A.md / ATR_B.md. Fix separately.

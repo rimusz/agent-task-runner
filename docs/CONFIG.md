@@ -730,8 +730,8 @@ enabled = false
 intake_labels = ["atr:go"]    # Nixer labels an issue with one of these
 coding_labels = []            # intake labels that go whole to one worker; the rest are proof labels
 proof_labels = []             # optional, same as the default for intake labels not in coding_labels
-proof_class_label = ""        # added on a proof claim (empty = off); must not also be an intake label
-coding_class_label = ""       # added on a coding claim (empty = off); must not also be an intake label
+proof_class_label = ""        # added on a proof claim (empty = off); may also be an intake label
+coding_class_label = ""       # added on a coding claim (empty = off); may also be an intake label
 repos = []                    # [[repo]] names the hub watches; empty = all enabled [[repo]] with a GitHub slug
 poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
@@ -758,8 +758,8 @@ status_url = "https://m1.example.ts.net/status"   # required for a remote worker
 Validation (a bad value is a config error): worker names and labels are unique;
 labels start with `atr:` and do not already carry `:ios`/`:android`; a worker
 label is never an intake label; `proof_class_label` and `coding_class_label`
-must not also be intake labels (the claim edit removes intake labels, so a
-class label that was one of them would be stripped in the same edit);
+may equal an intake label (the claim keeps that label; the end of the cycle
+removes it). A task carries at most one class label;
 `coding_labels`/`proof_labels` are a subset of
 `intake_labels` and disjoint; capabilities are `ios`/`android`; with the hub
 enabled there is exactly one enabled `local = true` worker and every remote
@@ -984,7 +984,7 @@ atr picks a provider for a task in this order:
 1. **Strict model pin** (`--model`, `model:` label, compare arm). That provider only, even when it is outside a class list. Busy or cooling means wait.
 2. **Telegram assistant list** (`[telegram.assistant] providers`) for a `tg<chat>` task with no per-chat pin. Unchanged by class labels.
 3. **Driver role, task provider, or soft hint** (`driver` for a plan/review role, `task.provider`, `provider:` label, `--provider`). A name outside a **strict** class list is skipped. A name inside the list may still win, ahead of the class order. A non-strict list leaves this step as it is today.
-4. **Label class list** (`[labels.<name>] providers` on a label the task already has). First listed provider that is enabled, capable of every `needs:` / `needs` capability, and not busy, cooling, or limited. `Use` runs it. `Wait` (the listed ones are only busy, cooling, or limited) waits and does not use an unlisted provider. `NoneUsable` (every listed name is disabled or missing its CLI): a non-strict list falls through; a strict list returns no provider and the task waits. `atr status` shows `why` as `waiting on class …` or `no provider left in class …`.
+4. **Label class list** (`[labels.<name>] providers` on a label the task already has). First listed provider that is enabled, capable of every `needs:` / `needs` capability, and not busy, cooling, or limited. `Use` runs it. `Wait` (the listed ones are only busy, cooling, or limited) waits and does not use an unlisted provider. `NoneUsable` (every listed name is disabled or missing its CLI): a non-strict list falls through; a strict list returns no provider and the task waits. `atr status` shows `why` as `waiting on class …` or `no provider left in class …`. A task may carry only one class label (a `[labels.<name>]` with a non-empty `providers` list). `atr add --labels`, `POST /tasks` and MCP `add_task` reject a second one up front with `more than one class label: a, b (one allowed)`. A task that already has two never starts: it ends `needs_attention` with that reason, shown in `atr status` and the dashboard.
 5. **TUI list** (`[tui] providers`) for a `cli-*` session.
 6. **Global order** (`[[provider]]` file order).
 

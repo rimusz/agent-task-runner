@@ -547,8 +547,162 @@ impl Hub<'_> {
         Ok(claimed)
     }
 
-    /// Decide and claim one issue. `Ok(false)` = waiting for a free worker.
+    /// Class/intake labels on this issue. A class label is an intake label,
+    /// either `[hub]` class-label key, or a `[labels.<name>]` with a provider
+    /// list. Sorted, case-insensitive, one entry per label.
+    fn class_labels_on(&self, issue: &HubIssue) -> Vec<String> {
+        let mut names: Vec<String> = issue
+            .labels
+            .iter()
+            .filter(|l| self.is_hub_class_label(l))
+            .cloned()
+            .collect();
+        let mut seen: Vec<String> = Vec::new();
+        names.retain(|n| {
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(n)) {
+                false
+            } else {
+                seen.push(n.clone());
+                true
+            }
+        });
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names
+    }
+
+    fn is_hub_class_label(&self, label: &str) -> bool {
+        let hub = &self.cfg.hub;
+        hub.intake_labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(label))
+            || (!hub.proof_class_label.is_empty()
+                && hub.proof_class_label.eq_ignore_ascii_case(label))
+            || (!hub.coding_class_label.is_empty()
+                && hub.coding_class_label.eq_ignore_ascii_case(label))
+            || self.cfg.is_class_list_label(label)
+    }
+
+    fn class_for_kind(&self, kind: &str) -> &str {
+        if kind == "coding" {
+            self.cfg.hub.coding_class_label.as_str()
+        } else {
+            self.cfg.hub.proof_class_label.as_str()
+        }
+    }
+
+    fn class_is_intake(&self, class: &str) -> bool {
+        !class.is_empty()
+            && self
+                .cfg
+                .hub
+                .intake_labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(class))
+    }
+
+    /// Lane rows exist and the cycle has not reached a verdict.
+    fn cycle_open(&self, repo: &str, issue: i64) -> Result<bool> {
+        let lanes = self.db.hub_lanes_for(repo, issue)?;
+        Ok(!lanes.is_empty() && verdict(&lanes).is_none())
+    }
+
+    /// Finished cycle whose class label is still an intake label on the issue,
+    /// and this cycle has not yet removed it.
+    fn release_due(&self, repo: &str, issue: &HubIssue) -> Result<bool> {
+        let lanes = self.db.hub_lanes_for(repo, issue.number)?;
+        if lanes.is_empty() || verdict(&lanes).is_none() {
+            return Ok(false);
+        }
+        let class = self.class_for_kind(&lanes[0].kind);
+        if !self.class_is_intake(class) || !issue.has(class) {
+            return Ok(false);
+        }
+        let Some(cycle) = self.db.hub_cycle_id(repo, issue.number)? else {
+            return Ok(false);
+        };
+        Ok(!self
+            .db
+            .hub_noted(repo, issue.number, "class_release", &cycle)?)
+    }
+
+    /// One comment per issue + label set. No label edit, no Tincan wake.
+    fn note_multi_class(&self, repo: &str, issue: &HubIssue, names: &[String]) -> Result<()> {
+        let sig = names.join(", ");
+        if self.db.hub_noted(repo, issue.number, "multi_class", &sig)? {
+            return Ok(());
+        }
+        let body = format!("atr hub: more than one class label ({sig}); keep exactly one");
+        self.env.gh.comment(repo, issue.number, &body)?;
+        self.db.hub_note(repo, issue.number, "multi_class", &sig)?;
+        tracing::info!(repo, issue = issue.number, labels = %sig, "hub: refused, more than one class label");
+        Ok(())
+    }
+
+    /// At the end of a cycle, remove the class label when it is also an intake
+    /// label (kept or added on claim). One edit per cycle. A class label that
+    /// is not an intake label stays, as it cannot start another claim.
+    fn release_kept_class(&self, repo: &str, issue: i64) -> Result<()> {
+        let lanes = self.db.hub_lanes_for(repo, issue)?;
+        if verdict(&lanes).is_none() {
+            return Ok(());
+        }
+        let Some(cycle) = self.db.hub_cycle_id(repo, issue)? else {
+            return Ok(());
+        };
+        if self.db.hub_noted(repo, issue, "class_release", &cycle)? {
+            return Ok(());
+        }
+        let class = self.class_for_kind(lanes.first().map(|l| l.kind.as_str()).unwrap_or(""));
+        if !self.class_is_intake(class) {
+            return Ok(());
+        }
+        let listed = self.env.gh.list(repo, class)?;
+        let Some(found) = listed.into_iter().find(|i| i.number == issue) else {
+            self.db.hub_note(repo, issue, "class_release", &cycle)?;
+            return Ok(());
+        };
+        let shown = found
+            .labels
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(class))
+            .cloned()
+            .unwrap_or_else(|| class.to_string());
+        self.env.gh.edit(repo, issue, &[], &[shown])?;
+        self.db.hub_note(repo, issue, "class_release", &cycle)?;
+        tracing::info!(
+            repo,
+            issue,
+            class,
+            "hub: removed class label at end of cycle"
+        );
+        Ok(())
+    }
+
+    /// Decide and claim one issue. `Ok(false)` = waiting, or not claimed.
     fn claim(&self, repo: &str, issue: &HubIssue, statuses: &Statuses) -> Result<bool> {
+        let classes = self.class_labels_on(issue);
+        if classes.len() > 1 {
+            self.note_multi_class(repo, issue, &classes)?;
+            return Ok(false);
+        }
+        if self.cycle_open(repo, issue.number)? {
+            tracing::info!(
+                repo,
+                issue = issue.number,
+                "hub: cycle still open; not claiming again"
+            );
+            return Ok(false);
+        }
+        if self.release_due(repo, issue)? {
+            if let Err(e) = self.release_kept_class(repo, issue.number) {
+                tracing::warn!(
+                    repo,
+                    issue = issue.number,
+                    "hub class-label release failed: {e:#}"
+                );
+            }
+            return Ok(false);
+        }
         let hub = &self.cfg.hub;
         let Some(intake) = hub.intake_labels.iter().find(|l| issue.has(l)).cloned() else {
             return Ok(false);
@@ -602,10 +756,16 @@ impl Hub<'_> {
         }
         // Remove every intake label and any stale worker/lane label of an
         // earlier (half-applied or finished) cycle that is not in the new set.
+        // The class label stays even when it is the triggering intake label
+        // (or was already on the issue): the end of the cycle removes it.
         let remove: Vec<String> = self
             .managed_labels()
             .into_iter()
-            .filter(|l| issue.has(l) && !add.iter().any(|a| a.eq_ignore_ascii_case(l)))
+            .filter(|l| {
+                issue.has(l)
+                    && !add.iter().any(|a| a.eq_ignore_ascii_case(l))
+                    && (class.is_empty() || !l.eq_ignore_ascii_case(class))
+            })
             .collect();
         // Rows first: a crash after the edit must still be tracked. If the
         // edit fails the rows are dropped and the intake label drives a retry.
@@ -789,6 +949,9 @@ impl Hub<'_> {
         let Some(v) = verdict(&lanes) else {
             return Ok(());
         };
+        if let Err(e) = self.release_kept_class(repo, issue) {
+            tracing::warn!(%repo, issue, "hub class-label release failed: {e:#}");
+        }
         let attempts = match self.db.hub_wake(repo, issue)? {
             Some((s, _)) if s == "sent" || s == "gave_up" => return Ok(()),
             Some((_, n)) => n,
@@ -1564,20 +1727,20 @@ runner_lock = true
         assert!(r.gh.labels(7).contains(&"atr:test".to_string()));
         assert_eq!(r.hub().intake_tick().unwrap(), 0);
         assert_eq!(r.gh.edits.lock().unwrap().len(), 1);
-        // Free the workers the first claim just took.
+        // Free the workers the first claim just took. atr:test is not an
+        // intake label here, so the finished issue is not listed again.
         r.db.hub_replace_issue(REPO, 7, &[]).unwrap();
 
-        // Already present: the edit does not add it a second time.
+        // The intake label plus a different class label is two class labels:
+        // not claimed, one comment, labels unchanged.
         r.gh.issue(REPO, 8, &["atr:go", "atr:test"]);
-        assert_eq!(r.hub().intake_tick().unwrap(), 1);
-        let edits = r.gh.edits.lock().unwrap().clone();
-        let add = &edits[1].1;
-        assert_eq!(add.iter().filter(|l| l.as_str() == "atr:test").count(), 0);
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert_eq!(r.gh.edits.lock().unwrap().len(), 1);
         assert_eq!(
-            r.gh.labels(8).iter().filter(|l| *l == "atr:test").count(),
-            1
+            r.gh.comments.lock().unwrap().as_slice(),
+            ["atr hub: more than one class label (atr:go, atr:test); keep exactly one"]
         );
-        r.db.hub_replace_issue(REPO, 8, &[]).unwrap();
+        assert_eq!(r.gh.labels(8), vec!["atr:go", "atr:test"]);
 
         // Coding intake adds the coding class label, not the proof one.
         r.gh.issue(REPO, 3, &["atr:code"]);
@@ -1934,6 +2097,180 @@ runner_lock = true
         assert_eq!(r.hub().intake_tick().unwrap(), 1);
         assert_eq!(r.lanes(18)[0].state, "assigned");
         assert!(r.db.hub_wake(REPO, 18).unwrap().is_none());
+    }
+
+    fn with_live_classes(r: &mut Rig) {
+        r.cfg.hub.intake_labels = vec!["atr:go".into(), "atr:test".into(), "atr:code".into()];
+        r.cfg.hub.proof_labels = vec!["atr:go".into(), "atr:test".into()];
+        r.cfg.hub.coding_labels = vec!["atr:code".into()];
+        r.cfg.hub.proof_class_label = "atr:test".into();
+        r.cfg.hub.coding_class_label = "atr:code".into();
+    }
+
+    fn pass_proof(r: &Rig, n: i64) {
+        r.st.set(
+            "mini",
+            Some(status(
+                &[],
+                vec![task(&format!("nixer-app-{n}-ios"), n, "waiting", "success")],
+            )),
+        );
+        r.st.set(
+            "m1",
+            Some(status(
+                &[],
+                vec![task(
+                    &format!("nixer-app-{n}-android"),
+                    n,
+                    "done",
+                    "success",
+                )],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+    }
+
+    #[test]
+    fn class_label_survives_claim_and_is_removed_when_the_cycle_ends() {
+        let mut r = rig("");
+        with_live_classes(&mut r);
+
+        // Intake atr:go (proof): drop atr:go, add atr:test, one edit.
+        r.gh.issue(REPO, 21, &["atr:go"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        let edits = r.gh.edits.lock().unwrap().clone();
+        assert_eq!(edits.len(), 1);
+        assert!(
+            edits[0].1.iter().any(|l| l == "atr:test"),
+            "{:?}",
+            edits[0].1
+        );
+        assert_eq!(edits[0].2, vec!["atr:go".to_string()]);
+        assert!(r.gh.labels(21).contains(&"atr:test".to_string()));
+        assert!(!r.gh.labels(21).contains(&"atr:go".to_string()));
+        // Next tick still sees atr:test, but the cycle is open: no second claim.
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert_eq!(r.gh.edits.lock().unwrap().len(), 1);
+        assert_eq!(r.lanes(21).len(), 2);
+        assert!(r.act.wakes.lock().unwrap().is_empty());
+
+        pass_proof(&r, 21);
+        let edits = r.gh.edits.lock().unwrap().clone();
+        assert_eq!(edits.len(), 2, "end of cycle is one more edit");
+        assert!(edits[1].1.is_empty(), "{:?}", edits[1]);
+        assert_eq!(edits[1].2, vec!["atr:test".to_string()]);
+        assert!(!r.gh.labels(21).contains(&"atr:test".to_string()));
+        assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+        // A second outcome does not edit or wake again.
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(r.gh.edits.lock().unwrap().len(), 2);
+        assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+
+        // Re-label after the end starts a new cycle.
+        r.gh.issues
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|(_, i)| i.number == 21)
+            .for_each(|(_, i)| i.labels.push("atr:test".into()));
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        assert_eq!(r.lanes(21)[0].state, "assigned");
+        assert!(r.db.hub_wake(REPO, 21).unwrap().is_none());
+        // This issue is done. Drop its intake label and lanes so the next
+        // issue is the one that gets claimed (the label would start another
+        // cycle the moment the rows are gone).
+        r.gh.issues.lock().unwrap().iter_mut().for_each(|(_, i)| {
+            if i.number == 21 {
+                i.labels.clear();
+            }
+        });
+        r.db.hub_replace_issue(REPO, 21, &[]).unwrap();
+
+        // Intake that already is the class label stays on the claim edit.
+        r.gh.issue(REPO, 22, &["atr:test", "bug"]);
+        let before = r.gh.edits.lock().unwrap().len();
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        let edits = r.gh.edits.lock().unwrap().clone();
+        assert_eq!(edits.len(), before + 1);
+        assert_eq!(edits[before].0, 22);
+        assert!(
+            !edits[before].2.iter().any(|l| l == "atr:test"),
+            "class label kept: {:?}",
+            edits[before]
+        );
+        assert!(r.gh.labels(22).contains(&"atr:test".to_string()));
+        assert!(r.gh.labels(22).contains(&"bug".to_string()));
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert_eq!(r.gh.edits.lock().unwrap().len(), before + 1);
+        r.gh.issues.lock().unwrap().iter_mut().for_each(|(_, i)| {
+            if i.number == 22 {
+                i.labels.clear();
+            }
+        });
+        r.db.hub_replace_issue(REPO, 22, &[]).unwrap();
+
+        // Coding intake atr:code is kept the same way.
+        r.gh.issue(REPO, 23, &["atr:code"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        assert!(r.gh.labels(23).contains(&"atr:code".to_string()));
+        assert!(r.gh.labels(23).contains(&"atr:mini".to_string()));
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        r.st.set(
+            "mini",
+            Some(status(
+                &[],
+                vec![task("nixer-app-23", 23, "done", "success")],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        assert!(!r.gh.labels(23).contains(&"atr:code".to_string()));
+        r.gh.issues
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|(_, i)| i.number == 23)
+            .for_each(|(_, i)| i.labels.push("atr:code".into()));
+        assert_eq!(r.hub().intake_tick().unwrap(), 1);
+        assert_eq!(r.lanes(23)[0].state, "assigned");
+    }
+
+    #[test]
+    fn more_than_one_class_label_is_not_claimed_and_commented_once() {
+        let mut r = rig("");
+        with_live_classes(&mut r);
+        r.gh.issue(REPO, 30, &["atr:code", "atr:test", "bug"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert!(r.gh.edits.lock().unwrap().is_empty());
+        assert!(r.lanes(30).is_empty());
+        assert!(r.act.wakes.lock().unwrap().is_empty());
+        let comments = r.gh.comments.lock().unwrap().clone();
+        assert_eq!(
+            comments,
+            vec!["atr hub: more than one class label (atr:code, atr:test); keep exactly one"]
+        );
+        assert_eq!(r.gh.labels(30), vec!["atr:code", "atr:test", "bug"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert_eq!(r.gh.comments.lock().unwrap().len(), 1);
+
+        // A provider list on a non-intake label counts too.
+        r.cfg.labels.insert(
+            "extra".into(),
+            crate::config::LabelPolicy {
+                providers: Some(vec!["claude".into()]),
+                ..crate::config::LabelPolicy::default()
+            },
+        );
+        r.gh.issue(REPO, 31, &["atr:go", "extra"]);
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert!(r
+            .gh
+            .comments
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("atr:go, extra")));
+        assert_eq!(r.gh.labels(31), vec!["atr:go", "extra"]);
+        assert!(r.act.wakes.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -933,6 +933,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = shared.config.read().unwrap().clone();
             atr::task::check_prompt_bytes(&text, cfg.max_prompt_bytes)?;
             // Before http_create: any error from it falls back to a local submit.
+            cfg.ensure_one_class_label(&labels.join(","))?;
             atr::task::validate_overrides(&cfg, provider.as_deref(), model.as_deref(), &needs)?;
             if let Some(d) = run_timeout.as_deref() {
                 atr::duration::parse_duration(d)?;

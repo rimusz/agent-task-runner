@@ -970,6 +970,36 @@ token_file = "{token}"
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn create_task_rejects_two_class_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(
+            dir.path(),
+            r#"
+[labels."atr:code"]
+providers = ["claude"]
+[labels."atr:test"]
+providers = ["claude"]
+"#,
+        );
+        let base = listen(s.clone()).await;
+        let (code, text) = status_body(
+            ureq::post(&format!("{base}/tasks"))
+                .set("Authorization", &format!("Bearer {TEST_TOKEN}"))
+                .set("Content-Type", "application/json")
+                .send_string(
+                    r#"{"body":"do both","workspace":"none","output":"text","labels":"atr:code,atr:test"}"#,
+                )
+                .unwrap_err(),
+        );
+        assert_eq!(code, 400, "{text}");
+        assert!(
+            text.contains("more than one class label: atr:code, atr:test (one allowed)"),
+            "{text}"
+        );
+        assert!(s.db.list_tasks().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn create_task_rejects_bad_input() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
