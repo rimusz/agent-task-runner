@@ -403,9 +403,14 @@ pub fn multipart_document(
     if !caption.is_empty() {
         field("caption", caption);
     }
+    let ctype = if filename.ends_with(".md") {
+        "text/markdown"
+    } else {
+        "text/plain; charset=utf-8"
+    };
     b.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: text/markdown\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: {ctype}\r\n\r\n"
         )
         .as_bytes(),
     );

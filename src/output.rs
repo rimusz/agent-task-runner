@@ -475,6 +475,12 @@ fn deliver_reply(shared: &Shared, task: &Task, source: SourceKind, payload: &Val
             }
             let cfg = shared.config.read().unwrap().clone();
             let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            // Straight to the task's own chat: the `[telegram] events` filter
+            // is for background notifications and must not swallow a reply the
+            // user asked for.
+            if !task.shadow && crate::telegram::deliver_task_reply(shared, task, text) {
+                return Ok(());
+            }
             let body = if text.trim().is_empty() {
                 format!("finished {}", task.key)
             } else {

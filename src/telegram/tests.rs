@@ -165,11 +165,15 @@ fn tasks_and_task_are_readable_on_phone() {
 
     let one = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/task acme-1"}});
     let out = handle_update(&shared, &one).unwrap();
-    assert!(out[0].text.starts_with("acme-1 — idle"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("<code>acme-1</code> — idle"),
+        "{}",
+        out[0].text
+    );
     assert!(out[0].text.contains("fix login"), "{}", out[0].text);
     assert!(out[0].text.contains("Children"), "{}", out[0].text);
     assert!(
-        out[0].text.contains("• acme-1-a — queued"),
+        out[0].text.contains("<code>acme-1-a</code> — queued"),
         "{}",
         out[0].text
     );
@@ -2373,4 +2377,232 @@ fn markdown_supports_italic_strike_blockquote_and_language_fence() {
         markdown_to_telegram_html("2 * 3 ** x <tag>"),
         "2 * 3 ** x &lt;tag&gt;"
     );
+}
+
+fn seed_done_task(shared: &Shared, key: &str, diff: &str, text: &str, pr: &str) {
+    shared.db.upsert_task(key, "/repo", None).unwrap();
+    shared.db.set_status(key, "waiting").unwrap();
+    shared
+        .db
+        .set_task_result(key, text, diff, (!pr.is_empty()).then_some(pr))
+        .unwrap();
+}
+
+fn all_callbacks(markup: &Option<Value>) -> Vec<String> {
+    markup
+        .as_ref()
+        .and_then(|m| m["inline_keyboard"].as_array())
+        .into_iter()
+        .flatten()
+        .flat_map(|r| r.as_array().cloned().unwrap_or_default())
+        .filter_map(|b| b["callback_data"].as_str().map(str::to_string))
+        .collect()
+}
+
+const SMALL_DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n-old\n+new\n+more\n";
+
+#[test]
+fn task_card_displays_pr_url_diffstat_result_and_contextual_buttons() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    seed_done_task(
+        &shared,
+        "card-1",
+        SMALL_DIFF,
+        "Summary: fixed it",
+        "https://github.com/o/r/pull/9",
+    );
+    let out = handle_update(&shared, &priv_msg("/task card-1")).unwrap();
+    let t = &out[0].text;
+    assert!(t.starts_with(HTML_MARK), "{t}");
+    assert!(t.contains("1 files, +2 −1"), "{t}");
+    assert!(t.contains("src/a.rs +2 −1"), "{t}");
+    assert!(t.contains("href=\"https://github.com/o/r/pull/9\""), "{t}");
+    assert!(t.contains("Summary: fixed it"), "{t}");
+    let cbs = all_callbacks(&out[0].markup);
+    for want in ["df:card-1", "rt:card-1", "dl:card-1", "tk:card-1"] {
+        assert!(cbs.iter().any(|c| c == want), "{want} in {cbs:?}");
+    }
+    let m = out[0].markup.as_ref().unwrap().to_string();
+    assert!(
+        m.contains("\"url\":\"https://github.com/o/r/pull/9\""),
+        "{m}"
+    );
+
+    shared.db.upsert_task("run-1", "/repo", None).unwrap();
+    shared.db.set_status("run-1", "running").unwrap();
+    let out = handle_update(&shared, &priv_msg("/task run-1")).unwrap();
+    let cbs = all_callbacks(&out[0].markup);
+    assert!(cbs.contains(&"cn:run-1".to_string()), "{cbs:?}");
+    assert!(!cbs.iter().any(|c| c.starts_with("rt:")), "{cbs:?}");
+
+    shared.db.upsert_task("bad-9", "/repo", None).unwrap();
+    shared.db.set_status("bad-9", "failed").unwrap();
+    let out = handle_update(&shared, &priv_msg("/task bad-9")).unwrap();
+    assert!(all_callbacks(&out[0].markup).contains(&"rt:bad-9".to_string()));
+}
+
+#[test]
+fn long_result_goes_in_expandable_quote_and_is_escaped() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let long = format!("<b>x</b> {}", "word ".repeat(120));
+    seed_done_task(&shared, "card-long", "", &long, "");
+    let out = handle_update(&shared, &priv_msg("/task card-long")).unwrap();
+    assert!(
+        out[0].text.contains("<blockquote expandable>&lt;b&gt;x"),
+        "{}",
+        out[0].text
+    );
+}
+
+#[test]
+fn callback_data_never_exceeds_64_bytes_for_long_task_keys() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let key = format!("scratch-{}", "very-long-task-key-".repeat(6));
+    assert!(key.len() > 100);
+    seed_done_task(&shared, &key, SMALL_DIFF, "ok", "");
+    let out = handle_update(&shared, &priv_msg(&format!("/task {key}"))).unwrap();
+    let cbs = all_callbacks(&out[0].markup);
+    assert!(cbs.len() >= 4, "{cbs:?}");
+    for c in &cbs {
+        assert!(c.len() <= 64, "{c} is {} bytes", c.len());
+    }
+    // The hashed token resolves back to the real key.
+    let df = cbs.iter().find(|c| c.starts_with("df:")).unwrap();
+    let o = handle_callback(&shared, 42, df, Some(5));
+    assert!(o.text.contains("Diff"), "{}", o.text);
+    let rt = cbs.iter().find(|c| c.starts_with("rt:")).unwrap();
+    let o = handle_callback(&shared, 42, rt, Some(5));
+    assert!(o.text.starts_with("Retry scratch-"), "{}", o.text);
+    // Unknown or malformed tokens are refused.
+    for bad in ["df:#zzzzzzzzzzzzzzzz", "df:#0123456789abcdef", "df:#short"] {
+        assert_eq!(
+            handle_callback(&shared, 42, bad, Some(5))
+                .callback_toast
+                .as_deref(),
+            Some("Invalid")
+        );
+    }
+}
+
+#[test]
+fn diff_command_inline_expandable_when_small_and_document_when_large() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    seed_done_task(&shared, "df-small", SMALL_DIFF, "", "");
+    match task_card::diff_reply(&shared, 42, "df-small") {
+        task_card::DiffReply::Inline(h) => {
+            assert!(
+                h.contains("<blockquote expandable><pre><code class=\"language-diff\">"),
+                "{h}"
+            );
+            assert!(h.contains("1 files changed, +2 −1"), "{h}");
+        }
+        _ => panic!("small diff should be inline"),
+    }
+    let big = format!("{SMALL_DIFF}{}", "+line of added text\n".repeat(400));
+    seed_done_task(&shared, "df-big", &big, "", "");
+    match task_card::diff_reply(&shared, 42, "df-big") {
+        task_card::DiffReply::Document { name, bytes, .. } => {
+            assert_eq!(name, "df-big.diff");
+            assert!(bytes.len() > 2500);
+        }
+        _ => panic!("large diff should be a document"),
+    }
+    let out = handle_update(&shared, &priv_msg("/diff df-small")).unwrap();
+    assert!(out[0].text.starts_with(HTML_MARK), "{}", out[0].text);
+    let out = handle_update(&shared, &priv_msg("/diff nope")).unwrap();
+    assert_eq!(out[0].text, "unknown task nope");
+    seed_done_task(&shared, "df-none", "", "", "");
+    assert!(matches!(
+        task_card::diff_reply(&shared, 42, "df-none"),
+        task_card::DiffReply::Message(_)
+    ));
+}
+
+#[test]
+fn diff_output_redacts_shadow_env_and_token_patterns() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let leak = format!(
+        "{SMALL_DIFF}+token ghp_{}\n+key sk-{}\n",
+        "a".repeat(36),
+        "b".repeat(30)
+    );
+    seed_done_task(
+        &shared,
+        "df-leak",
+        &leak,
+        &format!("done ghp_{}", "c".repeat(36)),
+        "",
+    );
+    match task_card::diff_reply(&shared, 42, "df-leak") {
+        task_card::DiffReply::Inline(h) => {
+            assert!(!h.contains("ghp_aaaa"), "{h}");
+            assert!(!h.contains("sk-bbbb"), "{h}");
+        }
+        _ => panic!("expected inline"),
+    }
+    let out = handle_update(&shared, &priv_msg("/task df-leak")).unwrap();
+    assert!(!out[0].text.contains("ghp_cccc"), "{}", out[0].text);
+}
+
+#[test]
+fn task_buttons_are_chat_scoped_and_confirm_gated() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    seed_done_task(&shared, "btn-1", SMALL_DIFF, "ok", "");
+    let o = handle_callback(&shared, 42, "cn:btn-1", Some(3));
+    assert!(o.text.starts_with("Cancel btn-1?"), "{}", o.text);
+    assert!(all_callbacks(&o.markup).iter().any(|c| c.starts_with("y:")));
+    // Another chat's assistant session is not reachable.
+    shared.db.upsert_task("tg999", "/repo", None).unwrap();
+    let o = handle_callback(&shared, 42, "tk:tg999", Some(3));
+    assert_eq!(o.callback_toast.as_deref(), Some("Invalid"));
+    // Refresh edits in place.
+    let o = handle_callback(&shared, 42, "tk:btn-1", Some(3));
+    assert_eq!(o.edit_message_id, Some(3));
+}
+
+#[test]
+fn telegram_add_reply_delivers_even_when_events_excludes_finished() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with("events = [\"failed\"]");
+    seed_done_task(&shared, "add-1", SMALL_DIFF, "All done", "");
+    shared
+        .db
+        .upsert_task_spec(
+            "add-1",
+            "/repo",
+            None,
+            Some("git"),
+            Some("reply"),
+            Some("42"),
+            Some("telegram"),
+        )
+        .unwrap();
+    let task = shared.db.get_task("add-1").unwrap().unwrap();
+    let o =
+        task_card::task_reply_outgoing(&shared, &task, "All done").expect("delivered to chat 42");
+    assert_eq!(o.chat_id, 42);
+    assert_eq!(o.task_key.as_deref(), Some("add-1"));
+    assert!(o.text.contains("All done"), "{}", o.text);
+    assert!(all_callbacks(&o.markup).contains(&"df:add-1".to_string()));
+    // A chat outside the allow-list gets nothing.
+    shared
+        .db
+        .upsert_task_spec(
+            "add-2",
+            "/repo",
+            None,
+            Some("git"),
+            Some("reply"),
+            Some("777"),
+            Some("telegram"),
+        )
+        .unwrap();
+    let other = shared.db.get_task("add-2").unwrap().unwrap();
+    assert!(task_card::task_reply_outgoing(&shared, &other, "x").is_none());
 }
