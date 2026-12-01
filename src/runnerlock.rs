@@ -33,10 +33,22 @@ pub struct RunTrack {
     key: String,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// False when no runner lock is configured. Sampling is skipped so a run
+    /// does not `ps` the whole machine on every tick (macOS e2e timeouts).
+    engaged: bool,
 }
 
 impl RunTrack {
     pub fn start(cfg: &Config, task_key: &str, pid: Arc<Mutex<Option<u32>>>) -> Self {
+        if cfg.host.runner_lock_path.as_os_str().is_empty() {
+            return Self {
+                cfg: cfg.clone(),
+                key: task_key.to_string(),
+                stop: Arc::new(AtomicBool::new(true)),
+                handle: None,
+                engaged: false,
+            };
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let cfg_thread = cfg.clone();
         let key = task_key.to_string();
@@ -50,6 +62,7 @@ impl RunTrack {
             key: task_key.to_string(),
             stop,
             handle,
+            engaged: true,
         }
     }
 }
@@ -59,7 +72,7 @@ impl Drop for RunTrack {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
-        } else {
+        } else if self.engaged {
             release_for_task(&self.cfg, &self.key);
         }
     }
