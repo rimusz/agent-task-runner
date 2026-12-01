@@ -304,6 +304,14 @@ on `{bind}:{port}` so submit/cancel stay on loopback.
 
 The recommended way to reach the dashboard and `/mcp` from other devices is Tailscale Serve with `listen` left on loopback. See [REMOTE-ACCESS.md](REMOTE-ACCESS.md). The dashboard has no auth of its own.
 
+When `listen` is loopback, atr rejects a `Host` header that is not `localhost`, `127.0.0.1`, or `::1` (DNS rebinding). Tailscale Serve still connects to loopback and sets `Host` to this machine's MagicDNS name. That exact `*.ts.net` name (from `tailscale status --json`, field `Self.DNSName`) is allowed. Any other proxy name must be listed exactly, with no wildcard:
+
+```toml
+allowed_hosts = ["dashboard.example.ts.net"]
+```
+
+`atr config set allowed_hosts '["dashboard.example.ts.net"]'` works. A `*` entry is dropped. Do not move `listen` off loopback to make Serve work.
+
 ### Telegram
 
 ```toml

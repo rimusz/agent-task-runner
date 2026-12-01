@@ -16,7 +16,10 @@ pub use policy::{
     proof_lane_sha_token, verdict, view_for, wake_message, Avail, Decision, LaneOutcome, Pick,
     ProofLaneKey, WorkerView,
 };
-use policy::{lane_name, repo_names_match, updated_is_fresh, ObservedTask};
+use policy::{
+    issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, updated_is_fresh,
+    ObservedTask,
+};
 
 use crate::config::Config;
 use crate::db::{Db, HubLane};
@@ -475,8 +478,11 @@ impl Hub<'_> {
     ///
     /// `/status` keeps every old task, so only a live status
     /// (`needs_attention`, `running`, `queued`, `held`) or a task whose
-    /// `updated` is within [`OBSERVED_FRESH_HOURS`] starts a record. The
-    /// other lane of that issue is recorded in the same pass. The newest
+    /// `updated` is within [`OBSERVED_FRESH_HOURS`] can start a record.
+    /// A fresh proof issue with only one parked (non-failed) lane is not
+    /// seeded: that row would stay open until the other lane exists and
+    /// block a new claim. A fresh failure, a live lane, or both proof
+    /// lanes still seed. The newest
     /// task for a lane wins (workers list `/status` by `updated` descending).
     /// Nothing is retried, moved, or labelled: `intake` stays empty so
     /// [`Self::on_failure`] treats the lane as already owned by the dispatcher.
@@ -502,8 +508,8 @@ impl Hub<'_> {
         }
         let seeded: HashSet<(String, i64)> = chosen
             .iter()
-            .filter(|o| o.live || o.fresh)
             .map(|o| (o.repo.clone(), o.issue))
+            .filter(|key| issue_should_seed(&chosen, &key.0, key.1))
             .collect();
         for o in &chosen {
             if !seeded.contains(&(o.repo.clone(), o.issue)) {
@@ -569,6 +575,7 @@ impl Hub<'_> {
             label: w.lane_label(parsed.lane),
             live: OBSERVED_LIVE.contains(&status.as_str()),
             fresh: updated_is_fresh(updated),
+            terminal_fail: observed_terminal_fail(&status, t),
         })
     }
 

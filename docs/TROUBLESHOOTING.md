@@ -434,6 +434,8 @@ new key for a new task. Attached files land in the worktree under their
 filename when the run starts; names are a single path component (no
 directories, not `.git` / `.atr`).
 
+A hub worker that is up locally but `hub worker <name>` fails with HTTP 403 and body `host header denied` is the loopback `Host` check. Tailscale Serve forwards to `127.0.0.1` with `Host` set to the MagicDNS name. atr allows this machine's own `*.ts.net` name. For any other name set `allowed_hosts` (exact, no `*`) and restart. Do not bind `listen` off loopback to clear the 403.
+
 `atr pause`, `atr resume` and `atr retry` use these routes. "atr serve not
 reachable … saved for the next start" means the service was down (or `listen`
 points elsewhere): the change is in the state database and applies when it

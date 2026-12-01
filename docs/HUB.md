@@ -28,7 +28,7 @@ sequenceDiagram
   Hub->>Nixer: one Tincan wake (all passed, or a final fail)
 ```
 
-**Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, exactly one).
+**Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, exactly one). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
 **Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller. It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
 
@@ -160,7 +160,7 @@ On the hub the `[[repo]] label` must list only that host's own worker labels (`a
 
 ## Adding a worker
 
-1. On the new host: install atr, give it its own GitHub token (it stays there), set its `[[repo]] label` to `atr:<name>,atr:<name>:ios,atr:<name>:android`, and serve `/status` on the tailnet (Tailscale Serve, see [REMOTE-ACCESS.md](REMOTE-ACCESS.md)). It needs an atr that reports `capabilities` in `/status`.
+1. On the new host: install atr, give it its own GitHub token (it stays there), set its `[[repo]] label` to `atr:<name>,atr:<name>:ios,atr:<name>:android`, and serve `/status` on the tailnet (Tailscale Serve, see [REMOTE-ACCESS.md](REMOTE-ACCESS.md)). Keep `listen` on loopback. Serve's MagicDNS `Host` is allowed; a 403 `host header denied` means the name is not this machine's and is not in `allowed_hosts`. It needs an atr that reports `capabilities` in `/status`.
 2. Make sure the GitHub repo has the three labels.
 3. On the hub: `atr worker add --name <name> --status-url https://<host>.<tailnet>.ts.net/status` (add `--daytime-only --window 09:00-18:00`, `--runner-lock`, `--capabilities ios,android` as needed).
 

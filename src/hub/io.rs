@@ -49,34 +49,67 @@ impl RealGh<'_> {
     }
 }
 
+/// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
+/// not return pull requests (gh 2.103), so intake must ask both and union.
+pub(super) fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
+    [
+        kind,
+        "list",
+        "--repo",
+        repo,
+        "--label",
+        label,
+        "--state",
+        "open",
+        "--limit",
+        "50",
+        "--json",
+        "number,title,labels",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub(super) fn parse_hub_issues(raw: &[u8]) -> Result<Vec<HubIssue>> {
+    let raw: Vec<RawIssue> = serde_json::from_slice(raw)?;
+    Ok(raw
+        .into_iter()
+        .map(|r| HubIssue {
+            number: r.number,
+            title: r.title,
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
+        })
+        .collect())
+}
+
+/// Issues first, then PRs. Same number (shared GitHub number space) keeps
+/// the first title and the union of labels.
+pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec<HubIssue> {
+    let mut out = issues;
+    for pr in prs {
+        if let Some(existing) = out.iter_mut().find(|i| i.number == pr.number) {
+            for label in pr.labels {
+                if !existing.labels.iter().any(|l| l == &label) {
+                    existing.labels.push(label);
+                }
+            }
+        } else {
+            out.push(pr);
+        }
+    }
+    out.sort_by_key(|i| i.number);
+    out
+}
+
 impl GhApi for RealGh<'_> {
     fn list(&self, repo: &str, label: &str) -> Result<Vec<HubIssue>> {
-        let args: Vec<String> = [
-            "issue",
-            "list",
-            "--repo",
-            repo,
-            "--label",
-            label,
-            "--state",
-            "open",
-            "--limit",
-            "50",
-            "--json",
-            "number,title,labels",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let raw: Vec<RawIssue> = serde_json::from_slice(&self.run(repo, &args)?)?;
-        Ok(raw
-            .into_iter()
-            .map(|r| HubIssue {
-                number: r.number,
-                title: r.title,
-                labels: r.labels.into_iter().map(|l| l.name).collect(),
-            })
-            .collect())
+        let issues =
+            parse_hub_issues(&self.run(repo, &gh_labelled_list_args("issue", repo, label))?)
+                .context("parse gh issue list")?;
+        let prs = parse_hub_issues(&self.run(repo, &gh_labelled_list_args("pr", repo, label))?)
+            .context("parse gh pr list")?;
+        Ok(merge_hub_issues(issues, prs))
     }
 
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()> {

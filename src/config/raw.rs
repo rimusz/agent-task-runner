@@ -4,6 +4,13 @@ use super::*;
 pub struct RawConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Extra `Host` names accepted when `listen` is loopback. Exact names
+    /// only (no `*`). Tailscale Serve keeps the TCP peer on loopback but sets
+    /// `Host` to this machine's MagicDNS name; that name is allowed
+    /// automatically when it ends in `.ts.net`. Use this list for any other
+    /// name a reverse proxy puts in `Host`.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
     #[serde(default = "default_state_db")]
     pub state_db: String,
     #[serde(default = "default_worktree_root")]

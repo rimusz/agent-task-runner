@@ -51,15 +51,23 @@ fn host_only(host_port: &str) -> &str {
 }
 
 /// Prevent DNS-rebinding reads on a loopback listener (`127.0.0.1` / `localhost` / `::1`).
+///
+/// A browser that rebinds `evil.example` to 127.0.0.1 still sends `Host: evil.example`,
+/// which is denied. Tailscale Serve also connects to loopback, but sets `Host` to
+/// this machine's MagicDNS name (`*.ts.net`). That one name, plus exact entries in
+/// `allowed_hosts`, is accepted. The listener stays on loopback. `*` is never a pattern.
 async fn require_valid_host(
     State(shared): State<Arc<Shared>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let listen = shared.config.read().unwrap().listen.clone();
+    let (listen, allowed) = {
+        let cfg = crate::util::read_or_recover(&shared.config);
+        (cfg.listen.clone(), cfg.allowed_hosts.clone())
+    };
     if is_loopback_host(host_only(&listen)) {
         if let Some(raw_host) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
-            if !is_loopback_host(host_only(raw_host)) {
+            if !host_header_allowed(raw_host, &allowed, tailscale_magic_dns().as_deref()) {
                 drain_body(req).await;
                 return (
                     StatusCode::FORBIDDEN,
@@ -70,6 +78,83 @@ async fn require_valid_host(
         }
     }
     next.run(req).await
+}
+
+/// `true` when `raw_host` is loopback, an exact `allowed_hosts` entry, or this
+/// machine's Tailscale MagicDNS name.
+fn host_header_allowed(raw_host: &str, allowed: &[String], magic_dns: Option<&str>) -> bool {
+    let got = host_only(raw_host);
+    if is_loopback_host(got) {
+        return true;
+    }
+    if allowed.iter().any(|a| host_names_eq(a, got)) {
+        return true;
+    }
+    magic_dns.is_some_and(|m| host_names_eq(m, got))
+}
+
+fn host_names_eq(configured: &str, got: &str) -> bool {
+    let a = host_only(configured).trim_matches('.');
+    !a.is_empty()
+        && !a.contains('*')
+        && !a.contains('/')
+        && a.eq_ignore_ascii_case(host_only(got).trim_matches('.'))
+}
+
+/// `Self.DNSName` from `tailscale status --json`, only when it is a single
+/// `*.ts.net` hostname. Cached for the process. Missing CLI or a non-ts.net
+/// name yields nothing (fail closed).
+fn tailscale_magic_dns() -> Option<String> {
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            for cli in [
+                "tailscale",
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            ] {
+                let mut cmd = std::process::Command::new(cli);
+                cmd.args(["status", "--json"])
+                    .stdin(std::process::Stdio::null());
+                let Ok(out) =
+                    crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(5))
+                else {
+                    continue;
+                };
+                if !out.status.success() {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(name) =
+                    magic_dns_from_status(crate::util::truncate_utf8(&text, 256 * 1024))
+                {
+                    return Some(name);
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+fn magic_dns_from_status(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let name = v
+        .get("Self")?
+        .get("DNSName")?
+        .as_str()?
+        .trim()
+        .trim_matches('.');
+    if name.is_empty()
+        || name.contains('*')
+        || name.contains('/')
+        || name.contains(' ')
+        || name.contains(':')
+    {
+        return None;
+    }
+    if !name.to_ascii_lowercase().ends_with(".ts.net") {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// State-changing routes: same bearer token and Origin check as `/mcp`.
@@ -1664,6 +1749,28 @@ token_file = "{token}"
         let (code, body) = status_body(err);
         assert_eq!(code, 403, "{body}");
 
+        // An explicit allowlist name is accepted; a wildcard is not a pattern.
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(
+            dir.path(),
+            "allowed_hosts = [\"rs-mbp-m1.tailef96d.ts.net\", \"*.ts.net\"]\n",
+        );
+        assert_eq!(
+            s.config.read().unwrap().allowed_hosts,
+            vec!["rs-mbp-m1.tailef96d.ts.net".to_string()]
+        );
+        let base = listen(s.clone()).await;
+        let ok = ureq::get(&format!("{base}/status"))
+            .set("Host", "rs-mbp-m1.tailef96d.ts.net")
+            .call()
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let err = ureq::get(&format!("{base}/status"))
+            .set("Host", "other.tailef96d.ts.net")
+            .call()
+            .unwrap_err();
+        assert_eq!(status_body(err).0, 403);
+
         // Result endpoint redacts token-shaped secrets.
         s.db.upsert_task("t-sec", "o/r", Some(1)).unwrap();
         s.db.set_task_result(
@@ -1679,5 +1786,35 @@ token_file = "{token}"
             .into_string()
             .unwrap();
         assert!(!resp.contains("ghp_1234567890"), "{resp}");
+    }
+
+    #[test]
+    fn host_allow_is_exact_and_magic_dns_must_be_this_machine() {
+        assert!(host_header_allowed("127.0.0.1:7420", &[], None));
+        assert!(host_header_allowed("[::1]:7420", &[], None));
+        assert!(!host_header_allowed("evil.example:7420", &[], None));
+        let allow = vec!["Worker.Example.ts.net".into()];
+        assert!(host_header_allowed("worker.example.ts.net", &allow, None));
+        assert!(!host_header_allowed("evil.ts.net", &allow, None));
+        assert!(!host_header_allowed(
+            "not-this.tailef96d.ts.net",
+            &[],
+            Some("rs-mbp-m1.tailef96d.ts.net")
+        ));
+        assert!(host_header_allowed(
+            "rs-mbp-m1.tailef96d.ts.net:443",
+            &[],
+            Some("rs-mbp-m1.tailef96d.ts.net.")
+        ));
+        // A wildcard entry never matches.
+        assert!(!host_header_allowed("a.ts.net", &["*.ts.net".into()], None));
+        let ok = r#"{"Self":{"DNSName":"rs-mbp-m1.tailef96d.ts.net."}}"#;
+        assert_eq!(
+            magic_dns_from_status(ok).as_deref(),
+            Some("rs-mbp-m1.tailef96d.ts.net")
+        );
+        assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"evil.example."}}"#).is_none());
+        assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"*.ts.net."}}"#).is_none());
+        assert!(magic_dns_from_status("{}").is_none());
     }
 }

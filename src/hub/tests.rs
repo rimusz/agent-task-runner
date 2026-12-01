@@ -1221,6 +1221,126 @@ fn old_parked_tasks_are_not_adopted_but_a_fresh_fail_is() {
 }
 
 #[test]
+fn a_fresh_single_parked_lane_does_not_block_claim_but_a_fail_wakes() {
+    let r = rig("");
+    r.gh.issue(REPO, 347, &["atr:go"]);
+    let mut parked = cli_task(
+        "mini-347-3ea14be3-ios-r3",
+        "nixer-app",
+        "waiting",
+        "success",
+    );
+    parked["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
+    r.st.set("mini", Some(status(&[], vec![parked])));
+    r.st.set("m1", None);
+    r.hub().outcome_tick().unwrap();
+    assert!(
+        r.lanes(347).is_empty(),
+        "one parked proof lane must not open a cycle"
+    );
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    assert_eq!(r.hub().intake_tick().unwrap(), 1, "claim must proceed");
+    assert_eq!(r.lanes(347).len(), 2);
+    assert!(r.gh.edits.lock().unwrap().iter().any(|(n, _, _)| *n == 347));
+
+    let r = rig("");
+    let mut failed = cli_task("mini-22-aabbccd-ios", "nixer-app", "waiting", "failed");
+    failed["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
+    r.st.set("mini", Some(status(&[], vec![failed])));
+    r.st.set("m1", None);
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    assert!(r.act.wakes.lock().unwrap()[0].2);
+    assert_eq!(r.lanes(22)[0].state, "failed");
+}
+
+#[test]
+fn labelled_list_unions_issues_and_pull_requests() {
+    let issues = vec![HubIssue {
+        number: 10,
+        title: "issue".into(),
+        labels: vec!["atr:test".into()],
+    }];
+    let prs = vec![
+        HubIssue {
+            number: 347,
+            title: "pr".into(),
+            labels: vec!["atr:test".into(), "owner:nixer".into()],
+        },
+        HubIssue {
+            number: 10,
+            title: "same".into(),
+            labels: vec!["extra".into()],
+        },
+    ];
+    let merged = super::io::merge_hub_issues(issues, prs);
+    assert_eq!(
+        merged.iter().map(|i| i.number).collect::<Vec<_>>(),
+        vec![10, 347]
+    );
+    assert!(merged[0].labels.iter().any(|l| l == "extra"));
+    assert_eq!(merged[0].title, "issue");
+    let issue_args = super::io::gh_labelled_list_args("issue", "o/r", "atr:test");
+    let pr_args = super::io::gh_labelled_list_args("pr", "o/r", "atr:test");
+    assert!(issue_args.starts_with(&["issue".into(), "list".into()]));
+    assert!(pr_args.starts_with(&["pr".into(), "list".into()]));
+    assert!(pr_args.iter().any(|a| a == "--label"));
+    assert!(pr_args.iter().any(|a| a == "atr:test"));
+}
+
+#[test]
+fn real_gh_list_reads_prs_when_issue_list_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let gh = dir.path().join("gh");
+    let log_s = log.display().to_string().replace('\'', "");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$1 $2" in
+  "issue list") printf '%s\n' '[]' ;;
+  "pr list") printf '%s\n' '[{{"number":347,"title":"lane","labels":[{{"name":"atr:test"}}]}}]' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log = log_s,
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&gh).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&gh, p).unwrap();
+    }
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+    )
+    .unwrap();
+    let api = RealGh {
+        cfg: &cfg,
+        config_path: &dir.path().join("config.toml"),
+        gh: gh.display().to_string(),
+    };
+    let found = api.list("NixerTechnologies/nixer-app", "atr:test").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].number, 347);
+    assert!(found[0].has("atr:test"));
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("issue list"), "{logged}");
+    assert!(logged.contains("pr list"), "{logged}");
+    assert!(logged.contains("--label atr:test"), "{logged}");
+}
+
+#[test]
 fn a_failed_wake_is_retried_a_bounded_number_of_times() {
     let r = rig("");
     r.gh.issue(REPO, 15, &["atr:code"]);
