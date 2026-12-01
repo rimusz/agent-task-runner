@@ -29,6 +29,8 @@ impl MemoryPressure {
         }
     }
 
+    // Used by the macOS sampler. Linux clippy builds the lib without that call.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn from_kern_level(level: i32) -> Self {
         // XNU: 1 = normal, 2 = warn, 4 = critical.
         match level {
