@@ -152,19 +152,42 @@ fn parse_cputime(s: &str) -> Option<u64> {
         None => (0, s),
     };
     let parts: Vec<&str> = rest.split(':').collect();
-    let secs = match parts.as_slice() {
+    let (whole_secs, centis) = match parts.as_slice() {
         [h, m, sec] => {
-            h.parse::<u64>().ok()? * 3600 + m.parse::<u64>().ok()? * 60 + parse_whole_secs(sec)?
+            let (s, cs) = parse_secs_centis(sec)?;
+            (
+                h.parse::<u64>().ok()? * 3600 + m.parse::<u64>().ok()? * 60 + s,
+                cs,
+            )
         }
-        [m, sec] => m.parse::<u64>().ok()? * 60 + parse_whole_secs(sec)?,
-        [sec] => parse_whole_secs(sec)?,
+        [m, sec] => {
+            let (s, cs) = parse_secs_centis(sec)?;
+            (m.parse::<u64>().ok()? * 60 + s, cs)
+        }
+        [sec] => parse_secs_centis(sec)?,
         _ => return None,
     };
-    Some(days.saturating_mul(86400).saturating_add(secs))
+    Some(
+        days.saturating_mul(86400)
+            .saturating_add(whole_secs)
+            .saturating_mul(100)
+            .saturating_add(centis),
+    )
 }
 
-fn parse_whole_secs(s: &str) -> Option<u64> {
-    s.split('.').next()?.parse().ok()
+fn parse_secs_centis(s: &str) -> Option<(u64, u64)> {
+    match s.split_once('.') {
+        Some((sec, frac)) => {
+            let secs = sec.parse::<u64>().ok()?;
+            let mut digits = frac.bytes().take(2).collect::<Vec<_>>();
+            while digits.len() < 2 {
+                digits.push(b'0');
+            }
+            let cs = std::str::from_utf8(&digits).ok()?.parse::<u64>().ok()?;
+            Some((secs, cs))
+        }
+        None => Some((s.parse::<u64>().ok()?, 0)),
+    }
 }
 
 /// CPU ticks (~10ms on Linux) a process must burn between samples to count
@@ -440,18 +463,29 @@ pub async fn run_cli(
         });
     }
 
+    struct InflightPidClear(Arc<Mutex<Option<u32>>>);
+    impl Drop for InflightPidClear {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     let mut child = crate::util::retry_exec_busy(|| cmd.spawn())
         .with_context(|| format!("spawn {} ({})", spec.program.display(), provider.name))?;
     let pid = child.id().unwrap_or(0);
-    let mut seen_descendants = HashSet::new();
+    let mut seen_descendants: HashMap<u32, String> = HashMap::new();
     let mut last_activity = HashMap::new();
     let mut window_start = SystemTime::now();
-    if pid > 0 {
+    let _pid_guard = if pid > 0 {
         db.set_run_pid(run_id, pid)?;
         *inflight_pid.lock().unwrap() = Some(pid);
+        let guard = InflightPidClear(inflight_pid.clone());
         note_descendants(pid, &mut seen_descendants);
         last_activity = sample_tree_activity(pid);
-    }
+        Some(guard)
+    } else {
+        None
+    };
 
     if let Some(text) = spec.stdin_text {
         if let Some(mut stdin) = child.stdin.take() {
@@ -465,7 +499,7 @@ pub async fn run_cli(
     let stderr = child.stderr.take().context("cli stderr")?;
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_clone = err_buf.clone();
-    tokio::spawn(async move {
+    let stderr_handle = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Ok(mut buf) = err_clone.lock() {
@@ -508,6 +542,8 @@ pub async fn run_cli(
             terminate(pid, cfg.kill_grace).await;
             let _ = child.wait().await;
             reap_leftovers(&seen_descendants, cfg.kill_grace);
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+            let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok(finish(
                 crate::config::RUN_TIMEOUT_OUTCOME,
                 None,
@@ -516,7 +552,7 @@ pub async fn run_cli(
                 usage_raw,
                 snippet,
                 Some(ErrorClass::Other),
-                String::new(),
+                stderr_text,
             ));
         }
         tokio::select! {
@@ -579,7 +615,7 @@ pub async fn run_cli(
                     }
                 }
             }
-            _ = sleep(until_beat) => {
+            _ = sleep(until_beat.min(until_cap)) => {
                 note_descendants(pid, &mut seen_descendants);
                 let now_act = sample_tree_activity(pid);
                 let grew = tree_activity_grew(&last_activity, &now_act);
@@ -615,6 +651,8 @@ pub async fn run_cli(
                 terminate(pid, cfg.kill_grace).await;
                 let _ = child.wait().await;
                 reap_leftovers(&seen_descendants, cfg.kill_grace);
+                let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+                let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 return Ok(finish(
                     outcome,
                     None,
@@ -623,7 +661,7 @@ pub async fn run_cli(
                     usage_raw,
                     snippet,
                     Some(class),
-                    String::new(),
+                    stderr_text,
                 ));
             }
         }
@@ -632,8 +670,9 @@ pub async fn run_cli(
     note_descendants(pid, &mut seen_descendants);
     let status = child.wait().await?;
     reap_leftovers(&seen_descendants, cfg.kill_grace);
+    let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
     let code = status.code();
-    let stderr_text = err_buf.lock().unwrap().clone();
+    let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 {
         for ev in parse_blob(&provider.kind, &stdout_blob) {
             apply_event(
@@ -922,20 +961,28 @@ fn tree_dead(root: u32, tree: &[u32]) -> bool {
         && tree.iter().all(|p| !crate::db::pid_alive(i64::from(*p)))
 }
 
-fn note_descendants(root: u32, into: &mut HashSet<u32>) {
+fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
     if root == 0 {
         return;
     }
     for p in descendant_pids(root) {
-        into.insert(p);
+        into.entry(p)
+            .or_insert_with(|| crate::owner::process_start_token(i64::from(p)).unwrap_or_default());
     }
 }
 
-fn reap_leftovers(pids: &HashSet<u32>, grace: Duration) {
+fn reap_leftovers(pids: &HashMap<u32, String>, grace: Duration) {
     let alive: Vec<u32> = pids
         .iter()
-        .copied()
-        .filter(|&p| p > 0 && crate::db::pid_alive(i64::from(p)))
+        .filter_map(|(&p, token)| {
+            if p == 0 || !crate::db::pid_alive(i64::from(p)) {
+                return None;
+            }
+            if !token.is_empty() && !crate::owner::owner_alive(i64::from(p), token) {
+                return None;
+            }
+            Some(p)
+        })
         .collect();
     if alive.is_empty() {
         return;
@@ -979,7 +1026,7 @@ fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         s.to_string()
     } else {
-        format!("{}…", &s[..n])
+        format!("{}…", crate::util::truncate_utf8(s, n))
     }
 }
 
@@ -996,7 +1043,7 @@ fn display_args(spec: &CommandSpec) -> Vec<String> {
         .iter()
         .map(|a| {
             if a.len() > 80 {
-                format!("{}…", &a[..80])
+                format!("{}…", crate::util::truncate_utf8(a, 80))
             } else {
                 a.clone()
             }
@@ -1236,9 +1283,10 @@ os._exit(0)
 
     #[test]
     fn parse_cputime_linux_and_macos() {
-        assert_eq!(super::parse_cputime("00:00:01"), Some(1));
-        assert_eq!(super::parse_cputime("1-00:00:02"), Some(86402));
-        assert_eq!(super::parse_cputime("1:02.50"), Some(62));
+        assert_eq!(super::parse_cputime("00:00:01"), Some(100));
+        assert_eq!(super::parse_cputime("1-00:00:02"), Some(8_640_200));
+        assert_eq!(super::parse_cputime("1:02.50"), Some(6250));
+        assert_eq!(super::parse_cputime("0:00.05"), Some(5));
         assert_eq!(super::parse_cputime(""), None);
     }
 }

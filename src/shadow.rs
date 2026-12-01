@@ -567,7 +567,7 @@ async fn ingest_comments(
     number: i64,
 ) -> Result<()> {
     let path = format!("repos/{repo}/issues/{number}/comments");
-    let args = ["api", path.as_str(), "--paginate"];
+    let args = ["api", path.as_str(), "--paginate", "--slurp"];
     if gh_is_forbidden(&args) {
         return Ok(());
     }
@@ -575,10 +575,31 @@ async fn ingest_comments(
     cmd.args(args);
     apply_shadow_gh_env(&mut cmd, cfg, repo);
     let out = crate::util::output_retry_busy(&mut cmd).await?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    crate::gh_token::observe_gh(
+        cfg,
+        Some(&shared.config_path),
+        Some(repo),
+        out.status.success(),
+        &stderr,
+        "gh api comments",
+    );
     if !out.status.success() {
+        tracing::warn!(
+            repo,
+            number,
+            "shadow gh api comments failed: {}",
+            stderr.trim()
+        );
         return Ok(());
     }
-    let comments: Vec<Comment> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let comments: Vec<Comment> = if out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        Vec::new()
+    } else if let Ok(pages) = serde_json::from_slice::<Vec<Vec<Comment>>>(&out.stdout) {
+        pages.into_iter().flatten().collect()
+    } else {
+        serde_json::from_slice(&out.stdout)?
+    };
     let cursor = shared
         .db
         .comment_cursor(key)?
@@ -643,7 +664,7 @@ pub fn record_after_run(
     let (_, stat, mut diff) = handoff::git_snapshot(worktree, &cfg.repo_default_branch);
     let diffstat = short_diffstat(&stat);
     if diff.len() > cfg.handoff.max_bytes {
-        diff.truncate(cfg.handoff.max_bytes);
+        crate::util::truncate_utf8_in_place(&mut diff, cfg.handoff.max_bytes);
         diff.push_str("…[truncated]");
     }
     let hit = cache_hit_ratio(
@@ -700,7 +721,7 @@ fn tests_summary(events: &[crate::db::EventRow]) -> String {
     if s.is_empty() {
         "(none recorded)".into()
     } else if s.len() > 2000 {
-        format!("{}…", &s[..2000])
+        format!("{}…", crate::util::truncate_utf8(&s, 2000))
     } else {
         s
     }

@@ -646,6 +646,17 @@ pub async fn reflect(
         return skip(report, "lessons off for this repo");
     }
     let Some(mut provider) = reflect_provider(&cfg, &shared.db) else {
+        if cfg.lessons.provider.is_empty() {
+            if let Some(drv) = cfg.driver_name().and_then(|n| cfg.provider(&n)) {
+                if drv.enabled
+                    && crate::quota::over_quota(&shared.db, drv, &crate::clock::Clock::system())
+                        .unwrap_or(false)
+                {
+                    report.provider = drv.name.clone();
+                    return skip(report, "reflect provider over quota");
+                }
+            }
+        }
         return skip(report, "no reflect provider available");
     };
     report.provider = provider.name.clone();

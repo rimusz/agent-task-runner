@@ -79,9 +79,23 @@ pub fn apply_set(path: &Path, key: &str, value: &str) -> Result<Change> {
     set_in_doc(&mut doc, &change.key, &parse_value(value)?)?;
     let text = doc.to_string();
     check_edit(&before, &text)?;
-    std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    write_atomic(path, &text)?;
     sighup_ok(path);
     Ok(change)
+}
+
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
 }
 
 fn normalize_key(key: &str) -> Result<String> {
@@ -105,6 +119,11 @@ fn parse_value(raw: &str) -> Result<Value> {
     }
     if let Ok(n) = t.parse::<i64>() {
         return Ok(Value::from(n));
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        if f.is_finite() {
+            return Ok(Value::from(f));
+        }
     }
     if t.starts_with('[') && t.ends_with(']') {
         let parsed = format!("v = {t}")
@@ -575,5 +594,17 @@ model = "opus"
             !sh.contains("gh_token_env") && !sh.contains("ATR_SHADOW_GH_TOKEN"),
             "table get_value must scrub secret keys: {sh}"
         );
+    }
+
+    #[test]
+    fn set_and_get_float_config_values() {
+        let (_dir, path) = seed();
+        apply_set(&path, "host.max_load", "2.5").unwrap();
+        assert_eq!(get_value(&path, "host.max_load").unwrap(), "2.5");
+        let cfg = crate::config::load_config(&path).unwrap();
+        assert!((cfg.host.max_load - 2.5).abs() < f64::EPSILON);
+
+        apply_set(&path, "provider.claude.skip_at", "0.85").unwrap();
+        assert_eq!(get_value(&path, "provider.claude.skip_at").unwrap(), "0.85");
     }
 }

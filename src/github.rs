@@ -227,6 +227,16 @@ async fn list_issues(
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Vec::new());
+    }
+    if let Ok(pages) = serde_json::from_slice::<Vec<Vec<Comment>>>(bytes) {
+        return Ok(pages.into_iter().flatten().collect());
+    }
+    Ok(serde_json::from_slice::<Vec<Comment>>(bytes)?)
+}
+
 async fn ingest_comments(
     shared: &Shared,
     cfg: &crate::config::Config,
@@ -238,11 +248,24 @@ async fn ingest_comments(
     let path = format!("repos/{repo}/issues/{number}/comments");
     let mut cmd = Command::new(gh);
     crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(repo));
-    let out = cmd.args(["api", &path, "--paginate"]).output().await?;
+    let out = cmd
+        .args(["api", &path, "--paginate", "--slurp"])
+        .output()
+        .await?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    crate::gh_token::observe_gh(
+        cfg,
+        Some(&shared.config_path),
+        Some(repo),
+        out.status.success(),
+        &stderr,
+        "gh api comments",
+    );
     if !out.status.success() {
+        tracing::warn!(repo, number, "gh api comments failed: {}", stderr.trim());
         return Ok(());
     }
-    let comments: Vec<Comment> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let comments = parse_slurped_comments(&out.stdout)?;
     let cursor = shared
         .db
         .comment_cursor(key)?
@@ -744,5 +767,17 @@ cli = "/bin/true"
         let s = shared(dir.path(), &shadow_block(true, "owner/acme"));
         poll_once(&s).await.unwrap();
         assert_eq!(task_keys(&s), vec!["task-12"]);
+    }
+
+    #[test]
+    fn parse_slurped_comments_flattens_pages_and_single_array() {
+        let multi = br#"[{"id":1,"body":"a"},{"id":2,"body":"b"}]"#;
+        let single = parse_slurped_comments(multi).unwrap();
+        assert_eq!(single.len(), 2);
+
+        let slurped = br#"[[{"id":1,"body":"a"}],[{"id":2,"body":"b"},{"id":3,"body":"c"}]]"#;
+        let flat = parse_slurped_comments(slurped).unwrap();
+        assert_eq!(flat.len(), 3);
+        assert_eq!(flat[2].id, 3);
     }
 }

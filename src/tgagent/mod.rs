@@ -181,8 +181,16 @@ pub fn note_queued(shared: &Shared, key: &str) {
 /// `ATR:` lines that exist only while the agent is on.
 pub fn extra_commands(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut in_fence = false;
     for raw in text.lines() {
         let line = raw.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
         let cmd = if let Some(rest) = line
             .strip_prefix("ATR:")
             .or_else(|| line.strip_prefix("atr:"))
@@ -240,7 +248,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
     if !cfg.telegram.agent.enabled {
         return None;
     }
-    let text = raw.split('@').next().unwrap_or(raw).trim();
+    let text = crate::telegram::strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     match cmd {
@@ -275,7 +283,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
         }
         "/hub" => Some(pages(chat, &status::hub_text(shared))),
         "/swarm" => Some(pages(chat, &status::swarm_text(shared))),
-        "/label" => Some(label_proposal(shared, chat, &cfg, text)),
+        "/label" => Some(label_proposal(shared, chat, &cfg, &text)),
         _ => None,
     }
 }

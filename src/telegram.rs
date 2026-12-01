@@ -1170,9 +1170,9 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
         if let Some(pages) = crate::tgagent::try_pages(shared, chat, text) {
             return Ok(pages);
         }
-        let cmd = text.split('@').next().unwrap_or(text).trim();
+        let cmd = strip_bot_mention(text);
         if cmd == "/status" || cmd.starts_with("/status ") {
-            Ok(status_messages(shared, chat, cmd))
+            Ok(status_messages(shared, chat, &cmd))
         } else {
             Ok(vec![handle_command(shared, chat, text)])
         }
@@ -1185,8 +1185,23 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
     }
 }
 
+/// Strip `@botname` only from the leading `/cmd@botname` token, leaving
+/// arguments containing `@` (emails, handles) intact.
+pub(crate) fn strip_bot_mention(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(first_ws) = trimmed.find(char::is_whitespace) else {
+        return trimmed
+            .split_once('@')
+            .map(|(cmd, _)| cmd.to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+    };
+    let (tok, rest) = trimmed.split_at(first_ws);
+    let head = tok.split_once('@').map(|(cmd, _)| cmd).unwrap_or(tok);
+    format!("{head}{rest}")
+}
+
 fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let text = raw.split('@').next().unwrap_or(raw).trim();
+    let text = strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     match cmd {
@@ -1238,7 +1253,7 @@ fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 markup: None,
             }
         }
-        "/add" => propose_add(shared, chat, text),
+        "/add" => propose_add(shared, chat, &text),
         "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
         "/usage" => {
             let a = parts.next();
@@ -1966,8 +1981,16 @@ fn handle_assistant(
 
 pub fn parse_atr_commands(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut in_fence = false;
     for raw in text.lines() {
         let line = raw.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
         let cmd = if let Some(rest) = line
             .strip_prefix("ATR:")
             .or_else(|| line.strip_prefix("atr:"))
@@ -3283,7 +3306,7 @@ fn maybe_daily(shared: &Shared) {
         return;
     };
     let (ch, cm) = cfg.display_timezone.now_local_hm();
-    if ch != h || cm != m {
+    if (ch, cm) < (h, m) {
         return;
     }
     let today = cfg.display_timezone.today();
@@ -5034,6 +5057,25 @@ cli = "/bin/true"
         #[test]
         fn poll_client_timeout_exceeds_long_poll() {
             assert!(poll_http_timeout() > Duration::from_secs(LONG_POLL_SECS));
+        }
+
+        #[test]
+        fn strip_bot_mention_preserves_at_in_arguments() {
+            assert_eq!(
+                strip_bot_mention("/add@mybot repo fix user@example.com"),
+                "/add repo fix user@example.com"
+            );
+            assert_eq!(
+                strip_bot_mention("/remember email is rimas@example.com"),
+                "/remember email is rimas@example.com"
+            );
+            assert_eq!(strip_bot_mention("/status@mybot"), "/status");
+        }
+
+        #[test]
+        fn parse_atr_commands_ignores_fenced_code_blocks() {
+            let reply = "Done.\n```\n/add repo ignored example\nATR: /status\n```\n/tasks\n";
+            assert_eq!(parse_atr_commands(reply), vec!["/tasks"]);
         }
     }
 }

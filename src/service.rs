@@ -28,8 +28,37 @@ pub fn serve_sh_path() -> PathBuf {
     default_atr_dir().join("atr-serve.sh")
 }
 
+fn escape_sh_dq(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn render_serve_sh(bin: &Path) -> String {
-    SERVE_SH_TEMPLATE.replace("__ATR_BIN__", &bin.display().to_string())
+    SERVE_SH_TEMPLATE.replace("__ATR_BIN__", &escape_sh_dq(&bin.display().to_string()))
 }
 
 pub fn render_plist(home: &Path, bin: &Path) -> String {
@@ -39,10 +68,16 @@ pub fn render_plist(home: &Path, bin: &Path) -> String {
 pub fn render_plist_with(home: &Path, bin: &Path, label: &str, config_path: &Path) -> String {
     let bin_dir = bin.parent().unwrap_or(home);
     PLIST_TEMPLATE
-        .replace("__HOME__", &home.display().to_string())
-        .replace("__ATR_BIN_DIR__", &bin_dir.display().to_string())
-        .replace("__LABEL__", label)
-        .replace("__ATR_CONFIG__", &config_path.display().to_string())
+        .replace("__HOME__", &escape_xml(&home.display().to_string()))
+        .replace(
+            "__ATR_BIN_DIR__",
+            &escape_xml(&bin_dir.display().to_string()),
+        )
+        .replace("__LABEL__", &escape_xml(label))
+        .replace(
+            "__ATR_CONFIG__",
+            &escape_xml(&config_path.display().to_string()),
+        )
 }
 
 fn default_config_file() -> PathBuf {
@@ -128,8 +163,13 @@ pub fn service_loaded(label: &str) -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     } else {
+        let unit = if label.is_empty() || label == LAUNCHD_LABEL {
+            "atr"
+        } else {
+            label
+        };
         Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "atr"])
+            .args(["--user", "is-active", "--quiet", unit])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -273,16 +313,23 @@ fn install_systemd(load: bool) -> Result<String> {
 }
 
 pub fn uninstall() -> Result<String> {
+    uninstall_for(&crate::config::default_config_path())
+}
+
+pub fn uninstall_for(config_path: &Path) -> Result<String> {
     if cfg!(target_os = "macos") {
         let uid = users_uid();
-        let dest = plist_path();
+        let label = launchd_label_for(config_path);
+        let dest = home_dir()
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"));
         let _ = Command::new("launchctl")
-            .args(["bootout", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+            .args(["bootout", &format!("gui/{uid}/{label}")])
             .status();
         if dest.exists() {
             fs::remove_file(&dest)?;
         }
-        Ok(format!("removed {LAUNCHD_LABEL}"))
+        Ok(format!("removed {label}"))
     } else {
         let _ = Command::new("systemctl")
             .args(["--user", "disable", "--now", "atr"])
@@ -299,8 +346,15 @@ pub const RESTART_SKIPPED_NOTE: &str = "atr service not installed; skipping rest
 
 /// Path of the user service definition for this platform.
 pub fn service_file_path() -> PathBuf {
+    service_file_path_for(&crate::config::default_config_path())
+}
+
+pub fn service_file_path_for(config_path: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
-        plist_path()
+        let label = launchd_label_for(config_path);
+        home_dir()
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"))
     } else {
         unit_path()
     }
@@ -319,23 +373,30 @@ where
 }
 
 pub fn restart() -> Result<String> {
+    restart_for(&crate::config::default_config_path())
+}
+
+pub fn restart_for(config_path: &Path) -> Result<String> {
     if skip_load() {
         return Ok("service load skipped (ATR_INIT_SKIP_LOAD)".into());
     }
-    restart_with(&service_file_path(), restart_installed)
+    let label = launchd_label_for(config_path);
+    restart_with(&service_file_path_for(config_path), || {
+        restart_installed(&label)
+    })
 }
 
-fn restart_installed() -> Result<String> {
+fn restart_installed(label: &str) -> Result<String> {
     if cfg!(target_os = "macos") {
         let uid = users_uid();
         let st = Command::new("launchctl")
-            .args(["kickstart", "-k", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+            .args(["kickstart", "-k", &format!("gui/{uid}/{label}")])
             .status()
             .with_context(|| "launchctl kickstart")?;
         if !st.success() {
             bail!("launchctl kickstart failed");
         }
-        Ok(format!("restarted {LAUNCHD_LABEL}"))
+        Ok(format!("restarted {label}"))
     } else {
         let st = Command::new("systemctl")
             .args(["--user", "restart", "atr"])

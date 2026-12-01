@@ -1885,8 +1885,11 @@ fn parse_retry(raw: RawRetry) -> Result<RetryConfig> {
 }
 
 fn parse_host(raw: RawHost) -> Result<HostConfig> {
-    if raw.max_load < 0.0 {
-        bail!("[host] max_load {} must be >= 0", raw.max_load);
+    if !raw.max_load.is_finite() || raw.max_load < 0.0 {
+        bail!(
+            "[host] max_load {} must be a finite number >= 0",
+            raw.max_load
+        );
     }
     let settle = if raw.settle.trim().is_empty() {
         default_host_settle()
@@ -3296,10 +3299,10 @@ impl Config {
                 quota: {
                     let mut q = Vec::new();
                     for w in p.quota {
-                        if w.budget <= 0.0 {
+                        if !w.budget.is_finite() || w.budget <= 0.0 {
                             continue;
                         }
-                        let threshold = if w.threshold <= 0.0 {
+                        let threshold = if !w.threshold.is_finite() || w.threshold <= 0.0 {
                             default_quota_threshold()
                         } else {
                             w.threshold.min(1.0)

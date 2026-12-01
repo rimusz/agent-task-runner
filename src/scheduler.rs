@@ -725,7 +725,8 @@ fn pick_detail(
             continue;
         }
         if let Some(p) = cfg.provider(pref).filter(|p| capable(p)) {
-            if let Some(reason) = unavailable(cfg, p, db, inflight, true, clock)? {
+            let is_existing = task.provider.as_deref() == Some(p.name.as_str());
+            if let Some(reason) = unavailable(cfg, p, db, inflight, is_existing, clock)? {
                 if reason == "full" {
                     // The preferred provider is at max_parallel. A strict class
                     // list still must not fall through to an unlisted provider.
@@ -733,9 +734,6 @@ fn pick_detail(
                         return Ok(class_block(&class, false));
                     }
                     return Ok(Pick::none());
-                }
-                if reason != "disabled" && reason != "missing-cli" {
-                    return Ok(Pick::use_provider(p.clone()));
                 }
             } else {
                 return Ok(Pick::use_provider(p.clone()));
@@ -1432,6 +1430,7 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
                 provider = %provider.name,
                 "provider at limit; waiting"
             );
+            let _ = shared.db.release_pool_slots(&key);
             let _ = shared.db.set_status(&key, "queued");
             return Ok(());
         }
@@ -1742,6 +1741,7 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
     }
 
     if shared.db.run_outcome(run_id)?.as_deref() == Some("cancelled") {
+        let _ = shared.db.finish_turn(turn_id, "cancelled");
         if let Ok(r) = &result {
             if let Some(sid) = &r.session_id {
                 let _ = shared
@@ -1953,7 +1953,7 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
     let git_changed = check_only_ok
         && crate::worktree::is_git_repo(&wt)
         && (crate::output::has_uncommitted(&wt)
-            || crate::output::commits_ahead(&wt, &cfg.repo_default_branch) > 0);
+            || crate::output::commits_ahead(&wt, &base_branch) > 0);
     let noop = escaped.or(no_deliver);
     if noop.is_some() && !check_only_ok {
         shared.db.set_run_outcome(run_id, halt_outcome)?;
@@ -2403,10 +2403,13 @@ async fn handle_failover(
     });
     shared.db.set_handoff(key, Some(&brief))?;
     let _ = shared.db.set_run_handoff(run_id, &brief);
+    let _ = shared.db.release_pool_slots(key);
     shared.db.set_status(key, "queued")?;
 
     let inflight = shared.inflight.lock().unwrap().clone();
-    let task = shared.db.get_task(key)?.unwrap();
+    let Some(task) = shared.db.get_task(key)? else {
+        return Ok(());
+    };
     let picked = pick_detail(cfg, &shared.db, &inflight, &task, &Clock::system())?;
     if picked.provider.is_none() {
         if waiting_for_desktop(cfg, &crate::task::task_needs(&task.needs, &task.labels)) {
@@ -2795,8 +2798,16 @@ async fn maybe_review(
     let prompt = crate::review::review_prompt(key, &diff);
     let run_id = shared.db.start_run(key, &driver.name, &driver.model)?;
     let turn_id = shared.db.start_turn(run_id, key)?;
-    let pid_slot = Arc::new(Mutex::new(None));
-    let files_dir = runner::runtime_files_dir(&cfg.state_db, key, wt, false);
+    let pid_slot = shared
+        .inflight
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(|slot| slot.kill.clone())
+        .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+    let dir_ws = crate::task::WorkspaceKind::parse(&task.workspace_kind).ok()
+        == Some(crate::task::WorkspaceKind::Dir);
+    let files_dir = runner::runtime_files_dir(&cfg.state_db, key, wt, dir_ws);
     let result = runner::run_cli(
         &shared.db, cfg, &driver, wt, &prompt, None, true, run_id, turn_id, key, pid_slot, None,
         None, None, false, &files_dir,
@@ -2807,6 +2818,7 @@ async fn maybe_review(
         Err(e) => {
             tracing::warn!(task = %key, "review: {e:#}");
             let _ = shared.db.finish_run(run_id, "failed", None);
+            let _ = shared.db.finish_turn(turn_id, "failed");
             return Ok(ReviewAfter::Skip);
         }
     };
@@ -2868,7 +2880,7 @@ fn git_diff(wt: &std::path::Path) -> String {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             if s.len() > 80_000 {
-                s.truncate(80_000);
+                crate::util::truncate_utf8_in_place(&mut s, 80_000);
                 s.push_str("\n…truncated…\n");
             }
             if s.trim().is_empty() {

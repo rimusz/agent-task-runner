@@ -39,20 +39,41 @@ enum LoopEnd {
     Native,
 }
 
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = restore();
+    }
+}
+
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = restore();
+            prev(info);
+        }));
+    });
+}
+
 pub(crate) async fn run(
     shared: Arc<Shared>,
     key: String,
     ws: Workspace,
     pin: Option<String>,
 ) -> Result<ExitCode> {
+    install_panic_hook();
     let _quiet = crate::logrotate::TuiConsoleQuiet::enter();
     let mut ws = ws;
     let mut app = App::new(&shared, &key);
     proxy::begin_session_models_refresh(&shared, &key, &ws);
     loop {
+        let _guard = TerminalGuard;
         let mut term = setup()?;
         let end = event_loop(&mut term, &shared, &key, &mut ws, pin.as_deref(), &mut app).await;
-        restore()?;
+        drop(_guard);
         match end? {
             LoopEnd::Quit(code) => return Ok(code),
             LoopEnd::Native => {
@@ -92,6 +113,9 @@ struct App {
     busy: bool,
     /// Esc stopped the live turn; don't report it as "turn failed".
     interrupted: bool,
+    /// Last completed run id before the current turn was enqueued, so stale
+    /// previous-turn text is not shown before the new run row appears.
+    turn_prev_run_id: Option<i64>,
     pending: PendingTurns,
     picker: Option<Picker>,
     slash_menu: Option<SlashMenu>,
@@ -155,6 +179,7 @@ impl App {
             follow: true,
             busy: false,
             interrupted: false,
+            turn_prev_run_id: None,
             pending: PendingTurns::default(),
             picker: None,
             slash_menu: None,
@@ -197,19 +222,41 @@ async fn event_loop(
     app: &mut App,
 ) -> Result<LoopEnd> {
     let mut ticks = 0u32;
+    let mut owner_ticks = 0u32;
     loop {
+        owner_ticks += 1;
+        if owner_ticks >= 50 {
+            owner_ticks = 0;
+            let _ = shared.db.touch_owner();
+        }
         sync_model_picker(app, shared, key, ws);
         term.draw(|f| draw(f, app, shared, key, ws))?;
         if app.busy {
             scheduler::dispatch_key(shared, key).await?;
             ticks += 1;
-            let snap = collect_result(shared, key);
-            *app.last_assistant_mut() = snap.text.clone();
-            if turn_is_idle(shared, key)? {
+            let latest_run_id = shared
+                .db
+                .list_runs(Some(key))
+                .ok()
+                .and_then(|r| r.last().map(|x| x.id));
+            let idle = turn_is_idle(shared, key)?;
+            let run_started = latest_run_id != app.turn_prev_run_id;
+            let snap = if run_started || idle {
+                let s = collect_result(shared, key);
+                if !s.text.is_empty() {
+                    *app.last_assistant_mut() = s.text.clone();
+                }
+                Some(s)
+            } else {
+                None
+            };
+            if idle {
                 app.busy = false;
                 ticks = 0;
-                if !snap.ok && !std::mem::take(&mut app.interrupted) {
-                    app.push(Role::Error, "turn failed");
+                if let Some(s) = snap {
+                    if !s.ok && !std::mem::take(&mut app.interrupted) {
+                        app.push(Role::Error, "turn failed");
+                    }
                 }
                 app.interrupted = false;
                 if let Some(end) = flush_parked(app, shared, key, ws, pin)? {
@@ -259,6 +306,10 @@ fn handle_key(
     }
     if ev.modifiers.contains(KeyModifiers::CONTROL) && matches!(ev.code, KeyCode::Char('d')) {
         if app.input.is_empty() && app.picker.is_none() {
+            if app.busy {
+                let _ = shared.cancel(key, true);
+                app.busy = false;
+            }
             return Ok(Some(LoopEnd::Quit(ExitCode::SUCCESS)));
         }
         return Ok(None);
@@ -643,7 +694,13 @@ fn apply_step(
     step: Step,
 ) -> Result<Option<LoopEnd>> {
     match step {
-        Step::Quit => Ok(Some(LoopEnd::Quit(ExitCode::SUCCESS))),
+        Step::Quit => {
+            if app.busy {
+                let _ = shared.cancel(key, true);
+                app.busy = false;
+            }
+            Ok(Some(LoopEnd::Quit(ExitCode::SUCCESS)))
+        }
         Step::Note(msg) => {
             if !quiet {
                 app.push(Role::System, msg);
@@ -754,10 +811,20 @@ fn apply_step(
             });
             Ok(None)
         }
-        Step::NativeCli => Ok(Some(LoopEnd::Native)),
+        Step::NativeCli => {
+            if app.busy {
+                let _ = shared.cancel(key, true);
+                app.busy = false;
+            }
+            Ok(Some(LoopEnd::Native))
+        }
         Step::Turn(text) => {
+            app.turn_prev_run_id = shared
+                .db
+                .list_runs(Some(key))
+                .ok()
+                .and_then(|r| r.last().map(|x| x.id));
             enqueue_turn(shared, key, ws, &text, pin)?;
-            app.push(Role::Assistant, String::new());
             app.busy = true;
             Ok(None)
         }
@@ -988,9 +1055,12 @@ fn composer_hint(app: &App) -> String {
 }
 
 fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu) {
+    if body.height == 0 || input.width == 0 {
+        return;
+    }
     let h = (menu.items.len() as u16 + 2)
-        .min(body.height.saturating_sub(1))
-        .max(3);
+        .min(body.height.saturating_sub(1).max(1))
+        .max(3.min(body.height));
     let y = input.y.saturating_sub(h);
     let pop = Rect {
         x: input.x,
@@ -1232,7 +1302,7 @@ fn apply_page_down(app: &mut App, page: u16) {
 
 fn scroll_pair(app: &App, height: u16, width: u16, tz: &DisplayTz) -> (u16, u16) {
     let n = wrapped_count(app, width, tz);
-    let max = n.saturating_sub(height as usize) as u16;
+    let max = u16::try_from(n.saturating_sub(height as usize)).unwrap_or(u16::MAX);
     if app.follow {
         (max, 0)
     } else {
@@ -1249,8 +1319,10 @@ fn visible_width(s: &str) -> u16 {
 }
 
 fn centered(area: Rect, height: u16) -> Rect {
-    let h = height.min(area.height.saturating_sub(1)).max(3);
-    let w = area.width.saturating_sub(4).clamp(20, 48);
+    let h = height
+        .min(area.height.saturating_sub(1).max(1))
+        .max(3.min(area.height));
+    let w = area.width.saturating_sub(4).clamp(area.width.min(20), 48);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     Rect {
@@ -1273,6 +1345,7 @@ mod tests {
             follow: true,
             busy: false,
             interrupted: false,
+            turn_prev_run_id: None,
             pending: PendingTurns::default(),
             picker: None,
             slash_menu: None,

@@ -346,12 +346,36 @@ pub fn lane_outcome(
     issue: i64,
     lane: Option<&str>,
 ) -> (Option<String>, LaneOutcome) {
+    lane_outcome_since(status, repo_name, issue, lane, None)
+}
+
+/// Like [`lane_outcome`], ignoring tasks whose `updated` timestamp is strictly
+/// older than `since` (prevents stale prior-cycle runs from closing a fresh cycle).
+pub fn lane_outcome_since(
+    status: &Value,
+    repo_name: &str,
+    issue: i64,
+    lane: Option<&str>,
+    since: Option<&str>,
+) -> (Option<String>, LaneOutcome) {
     let Some(tasks) = status.get("tasks").and_then(|v| v.as_array()) else {
         return (None, LaneOutcome::Pending);
     };
+    let since_ts = since.and_then(crate::rfc3339::parse);
     let found = tasks.iter().rev().find(|t| {
         let key = t.get("key").and_then(|k| k.as_str()).unwrap_or("");
         let role = t.get("role").and_then(|r| r.as_str()).unwrap_or("worker");
+        if let Some(cutoff) = since_ts {
+            if let Some(updated) = t
+                .get("updated")
+                .and_then(|u| u.as_str())
+                .and_then(crate::rfc3339::parse)
+            {
+                if updated < cutoff {
+                    return false;
+                }
+            }
+        }
         t.get("issue").and_then(|i| i.as_i64()) == Some(issue)
             && t.get("repo").and_then(|r| r.as_str()) == Some(repo_name)
             && t.get("parent").is_none_or(|p| p.is_null())
@@ -850,7 +874,8 @@ impl Hub<'_> {
             }
             Some(st) => {
                 lane.misses = 0;
-                let (key, o) = lane_outcome(st, &repo_name, lane.issue, l);
+                let since = (!lane.created.is_empty()).then_some(lane.created.as_str());
+                let (key, o) = lane_outcome_since(st, &repo_name, lane.issue, l, since);
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
@@ -2282,5 +2307,36 @@ runner_lock = true
         r.cfg.workers.clear();
         assert_eq!(r.hub().intake_tick().unwrap(), 0);
         assert!(r.gh.edits.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lane_outcome_since_ignores_stale_prior_cycle_task() {
+        let st = serde_json::json!({
+            "tasks": [{
+                "key": "nixer-app-19-ios",
+                "repo": "nixer-app",
+                "issue": 19,
+                "role": "worker",
+                "status": "done",
+                "last_outcome": "success",
+                "updated": "2026-11-30T10:00:00Z"
+            }]
+        });
+        let (_, old_res) = lane_outcome_since(
+            &st,
+            "nixer-app",
+            19,
+            Some("ios"),
+            Some("2026-11-30T12:00:00Z"),
+        );
+        assert_eq!(old_res, LaneOutcome::Pending);
+        let (_, new_res) = lane_outcome_since(
+            &st,
+            "nixer-app",
+            19,
+            Some("ios"),
+            Some("2026-11-30T09:00:00Z"),
+        );
+        assert!(matches!(new_res, LaneOutcome::Passed(_)));
     }
 }
