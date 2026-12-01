@@ -85,8 +85,8 @@ Watch
 • ui — dashboard link
 
 Work
-• add [repo|host] [flags] <prompt> — queue (Confirm)
-• code <repo> [--pr] <prompt> · cancel / retry / pr <id>
+• add [repo|host] [flags] <prompt> — queue (Confirm) · cancel / retry / pr <id>
+• code <repo> [--pr] <prompt> · test <repo> #<n>|<prompt>
 
 Control
 • pause · resume · providers · repos · assistant · new
@@ -787,6 +787,7 @@ pub const BOT_COMMANDS: &[(&str, &str)] = &[
     ("task", "One task: /task <id>"),
     ("diff", "Task diff: /diff <id>"),
     ("code", "Code on a repo: /code <repo> <prompt>"),
+    ("test", "Proof: /test <repo> #<pr> or <prompt>"),
     ("pr", "Open a PR for a task: /pr <id>"),
     ("cancel", "Cancel a task: /cancel <id>"),
     ("doctor", "Health checks (warn/FAIL only)"),

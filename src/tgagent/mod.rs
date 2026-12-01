@@ -354,6 +354,29 @@ fn label_proposal(_shared: &Shared, chat: i64, cfg: &Config, text: &str) -> Vec<
     }
 }
 
+/// `/test <repo> #N`: Confirm card for the hub proof intake label, or a
+/// plain refusal. Same gates as `/label`.
+pub fn proof_label_confirm(
+    cfg: &Config,
+    chat: i64,
+    repo: &str,
+    issue: i64,
+    label: &str,
+) -> Vec<Outgoing> {
+    match label::proposal(cfg, repo, issue, label) {
+        Ok(summary) => vec![crate::telegram::confirm_agent(
+            chat,
+            AgentAction::Label {
+                repo: repo.to_string(),
+                issue,
+                label: label.to_string(),
+            },
+            &format!("Trigger hub proof?\n{summary}"),
+        )],
+        Err(e) => one(chat, e),
+    }
+}
+
 pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let text = match action {

@@ -299,6 +299,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         }
         "/add" => propose_add(shared, chat, &text),
         "/code" => propose_code(shared, chat, &text),
+        "/test" => propose_test(shared, chat, &text),
         "/pr" => propose_pr(shared, chat, parts.next().unwrap_or("")),
         "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
         "/usage" => {
@@ -1097,4 +1098,257 @@ pub(super) fn propose_pr(shared: &Shared, chat: i64, key: &str) -> Outgoing {
         },
         &format!("Open a PR for {key}?\nrepo: {github} (base {base})\nchanges: {changes}"),
     )
+}
+
+pub(super) fn test_usage() -> String {
+    "usage: /test <repo> #<issue|pr> — trigger the hub proof\n\
+     or: /test <repo> [--provider P] [--model M] <prompt> — local check-only run\n\
+     bare /test lists repos to pick from"
+        .into()
+}
+
+/// Inline repo picker for `/test`: one `tp:<repo>` button per enabled repo.
+pub(super) fn test_picker(cfg: &Config, chat: i64, note: Option<&str>) -> Outgoing {
+    let names: Vec<String> = cfg
+        .effective_repos()
+        .into_iter()
+        .filter(|r| r.enabled && format!("tp:{}", r.name).len() <= 64)
+        .map(|r| r.name)
+        .collect();
+    if names.is_empty() {
+        return plain(chat, "no enabled repos; add one with atr repos add".into());
+    }
+    let rows: Vec<Vec<Value>> = names
+        .chunks(2)
+        .map(|c| {
+            c.iter()
+                .map(|n| json!({"text": n, "callback_data": format!("tp:{n}")}))
+                .collect()
+        })
+        .collect();
+    let mut text = format!(
+        "{HTML_MARK}🧪 <b>Run or trigger a proof</b>\nPick a repo, or send <code>/test &lt;repo&gt; #123</code> / <code>/test &lt;repo&gt; &lt;prompt&gt;</code>"
+    );
+    if let Some(n) = note {
+        text.push_str(&format!("\n{}", html_escape(n)));
+    }
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": rows})),
+        ..plain(chat, text)
+    }
+}
+
+/// `tp:<repo>` tap: say how to continue. Repo must be configured and enabled.
+pub(super) fn test_pick_callback(
+    shared: &Shared,
+    chat: i64,
+    repo: &str,
+    message_id: Option<i64>,
+) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    let ok = cfg.repo_by_name(repo).is_some_and(|r| r.enabled);
+    let (text, toast) = if ok {
+        (
+            format!(
+                "{HTML_MARK}🧪 <b>{r}</b>\nNow send:\n<code>/test {r} #123</code> (hub proof)\n<code>/test {r} &lt;prompt&gt;</code> (check-only run)",
+                r = html_escape(repo)
+            ),
+            "Picked",
+        )
+    } else {
+        ("that repo is not available".to_string(), "Invalid")
+    };
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": []})),
+        edit_message_id: message_id,
+        callback_toast: Some(toast.into()),
+        ..plain(chat, text)
+    }
+}
+
+/// `#123`, `123`-less forms are not accepted: only `#<n>` or a GitHub
+/// `.../pull/<n>` / `.../issues/<n>` URL. Returns (repo slug if a URL, number).
+fn issue_ref(tok: &str) -> Option<(Option<String>, i64)> {
+    if let Some(n) = tok.strip_prefix('#') {
+        return n.parse::<i64>().ok().filter(|n| *n > 0).map(|n| (None, n));
+    }
+    let rest = tok
+        .strip_prefix("https://github.com/")
+        .or_else(|| tok.strip_prefix("http://github.com/"))?;
+    let mut it = rest.trim_end_matches('/').split('/');
+    let (owner, name, kind, num) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() || !matches!(kind, "pull" | "issues") {
+        return None;
+    }
+    let n = num.parse::<i64>().ok().filter(|n| *n > 0)?;
+    Some((Some(format!("{owner}/{name}")), n))
+}
+
+/// Hub intake label that starts a proof: `[hub] proof_class_label` when it is
+/// an intake label, else the first `proof_labels`, else the first intake label
+/// that is neither a coding nor a research label.
+fn proof_intake_label(cfg: &Config) -> Option<String> {
+    let hub = &cfg.hub;
+    let is_intake = |l: &str| hub.intake_labels.iter().any(|i| i.eq_ignore_ascii_case(l));
+    let pc = hub.proof_class_label.trim();
+    if !pc.is_empty() && is_intake(pc) {
+        return Some(pc.to_string());
+    }
+    if let Some(l) = hub.proof_labels.iter().find(|l| is_intake(l)) {
+        return Some(l.clone());
+    }
+    hub.intake_labels
+        .iter()
+        .find(|l| {
+            !hub.coding_labels.iter().any(|c| c.eq_ignore_ascii_case(l))
+                && !hub
+                    .research_labels
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(l))
+        })
+        .cloned()
+}
+
+pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    let rest = raw
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim())
+        .unwrap_or("");
+    if rest.is_empty() {
+        return test_picker(&cfg, chat, None);
+    }
+    let mut toks = rest.split_whitespace();
+    let first = toks.next().unwrap_or("");
+    let after: Vec<&str> = toks.collect();
+    // `/test <issue-url>` alone names its repo; otherwise the first token is one.
+    let url_only = after.is_empty().then(|| issue_ref(first)).flatten();
+    let (repo, args): (String, Vec<&str>) = if let Some((Some(slug), _)) = &url_only {
+        match cfg
+            .effective_repos()
+            .into_iter()
+            .find(|r| r.enabled && r.github.eq_ignore_ascii_case(slug))
+        {
+            Some(r) => (r.name, vec![first]),
+            None => return plain(chat, format!("{slug} is not a configured repo")),
+        }
+    } else {
+        match cfg.repo_by_name(first) {
+            Some(r) if r.enabled => (first.to_string(), after),
+            Some(_) => return plain(chat, format!("repo {first} is disabled")),
+            None => return test_picker(&cfg, chat, Some("Name a repo first.")),
+        }
+    };
+    if args.is_empty() {
+        return plain(chat, test_usage());
+    }
+    // `/test <repo> #N`: hub proof via the intake label (Confirm-gated).
+    if args.len() == 1 {
+        if let Some((slug, n)) = issue_ref(args[0]) {
+            if let Some(slug) = slug {
+                let ok = cfg
+                    .repo_by_name(&repo)
+                    .is_some_and(|r| r.github.eq_ignore_ascii_case(&slug));
+                if !ok {
+                    return plain(chat, format!("{slug} does not match repo {repo}"));
+                }
+            }
+            let hint = "\nFor a local check-only run send /test <repo> <prompt>.";
+            if !cfg.hub.enabled || !cfg.telegram.agent.allow_issue_labels {
+                let why = if !cfg.hub.enabled {
+                    "this host is not a hub"
+                } else {
+                    "issue labels are off (telegram.agent.allow_issue_labels)"
+                };
+                return plain(chat, format!("cannot trigger a hub proof: {why}.{hint}"));
+            }
+            let Some(label) = proof_intake_label(&cfg) else {
+                return plain(
+                    chat,
+                    format!("cannot trigger a hub proof: no proof intake label in [hub].{hint}"),
+                );
+            };
+            let mut outs = crate::tgagent::proof_label_confirm(&cfg, chat, &repo, n, &label);
+            let mut o = outs.remove(0);
+            if o.markup.is_none() {
+                o.text = format!("cannot trigger a hub proof: {}.{hint}", o.text);
+            }
+            return o;
+        }
+    }
+    // Local proof: a check-only task, with the proof class label when valid.
+    let rest = format!("{repo} {}", args.join(" "));
+    let class = {
+        let c = cfg.hub.proof_class_label.trim();
+        if !c.is_empty() {
+            c.to_string()
+        } else if cfg.is_class_list_label("atr:test") {
+            "atr:test".to_string()
+        } else {
+            String::new()
+        }
+    };
+    let inject = !class.is_empty() && cfg.ensure_one_class_label(&class).is_ok();
+    let injected_raw = format!("/add --check-only --labels {class} {rest}");
+    let plain_raw = format!("/add --check-only {rest}");
+    let first_try = if inject {
+        parse_add_command(&cfg, &injected_raw)
+    } else {
+        parse_add_command(&cfg, &plain_raw)
+    };
+    let (spec, add_raw) = match first_try {
+        Ok(s) => (s, if inject { injected_raw } else { plain_raw }),
+        Err(_) if inject => match parse_add_command(&cfg, &plain_raw) {
+            Ok(s) => (s, plain_raw),
+            Err(e) if e.starts_with("usage: /add") => return plain(chat, test_usage()),
+            Err(e) => return plain(chat, e),
+        },
+        Err(e) if e.starts_with("usage: /add") => return plain(chat, test_usage()),
+        Err(e) => return plain(chat, e),
+    };
+    if spec.pr {
+        return plain(chat, "--pr does not apply to /test".into());
+    }
+    if let Some(err) = class_label_refusal(&cfg, &spec) {
+        return plain(chat, err);
+    }
+    let github = cfg
+        .repo_by_name(&repo)
+        .map(|r| r.github)
+        .filter(|g| !g.is_empty());
+    let mut text = format!(
+        "{HTML_MARK}🧪 <b>Queue check-only proof?</b>\n\nRepo: <b>{}</b>",
+        html_escape(&repo)
+    );
+    if let Some(g) = github {
+        text.push_str(&format!(" ({})", html_escape(&g)));
+    }
+    if !spec.labels.is_empty() {
+        let list = cfg
+            .label_policy(&spec.labels)
+            .list_line()
+            .unwrap_or_else(|| "global order".into());
+        text.push_str(&format!("\nClass: {}", html_escape(&list)));
+    }
+    if let Some(p) = spec.provider.as_deref() {
+        text.push_str(&format!("\nProvider: {}", html_escape(p)));
+    }
+    if let Some(m) = spec.model.as_deref() {
+        text.push_str(&format!("\nModel: {}", html_escape(m)));
+    }
+    text.push_str("\nDelivery: PASS/FAIL card here (no files kept)");
+    let preview: String = spec.prompt.chars().take(200).collect();
+    text.push_str(&format!(
+        "\nTask: {}",
+        html_escape(&sanitize(&preview, &[]))
+    ));
+    let id = insert_pending(chat, Action::Add { raw: add_raw });
+    let row = vec![
+        json!({"text": "✅ Start proof", "callback_data": format!("y:{id}")}),
+        json!({"text": "✖️ Cancel", "callback_data": format!("n:{id}")}),
+    ];
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": [row]})),
+        ..plain(chat, text)
+    }
 }
