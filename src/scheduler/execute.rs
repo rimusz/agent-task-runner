@@ -28,6 +28,31 @@ pub(super) async fn run_claimed(
         return Ok(());
     }
     apply_task_model(&mut provider, &task);
+    if task.model_override.is_empty() && crate::model_fallback::has_fallback(&provider) {
+        match crate::model_fallback::select_model(&shared.db, &provider)? {
+            Some(m) => {
+                let previous = shared
+                    .db
+                    .latest_run_model(&key, &provider.name)?
+                    .unwrap_or_default();
+                if previous != m {
+                    shared
+                        .db
+                        .set_provider_session(&key, Some(&provider.name), None)?;
+                }
+                provider.model = m;
+            }
+            None => {
+                shared.db.set_cooldown(
+                    &provider.name,
+                    &cooldown_rfc3339(provider.cooldown_after_limit),
+                )?;
+                shared.db.set_status(&key, "queued")?;
+                shared.kick.notify_waiters();
+                return Ok(());
+            }
+        }
+    }
     if let Ok(agent) = shared.db.task_agent(&key) {
         apply_task_agent(&mut provider, &agent);
     }
@@ -1028,7 +1053,64 @@ pub(super) async fn run_claimed(
             }
         }
         "limit" | "auth" => {
-            if result.outcome == "limit"
+            let quota_text = format!("{}\n{}", result.snippet, result.stderr);
+            let switched = result.outcome == "limit"
+                && task.model_override.is_empty()
+                && crate::model_fallback::has_fallback(&provider)
+                && crate::model_fallback::is_family_quota(
+                    &provider.model,
+                    result.classified,
+                    &result.outcome,
+                    &quota_text,
+                );
+            if switched {
+                let until = cooldown_rfc3339(provider.cooldown_after_limit);
+                let next = crate::model_fallback::note_limit(
+                    &shared.db,
+                    &provider,
+                    &provider.model,
+                    &until,
+                )?;
+                if let Some(next) = next {
+                    shared.db.unconsume_run(run_id)?;
+                    shared
+                        .db
+                        .set_provider_session(&key, Some(&provider.name), None)?;
+                    shared.db.set_status(&key, "queued")?;
+                    tracing::info!(
+                        provider = %provider.name,
+                        from = %provider.model,
+                        next = %next,
+                        task = %key,
+                        "agy model quota; retrying on the next model"
+                    );
+                    notify_run(
+                        &shared,
+                        &cfg,
+                        notify::Event::Fallback,
+                        &format!(
+                            "model fallback {key} {} {} -> {next}",
+                            provider.name, provider.model
+                        ),
+                        &task,
+                    );
+                    shared.kick.notify_waiters();
+                } else {
+                    shared.db.set_cooldown(&provider.name, &until)?;
+                    shared.db.unconsume_run(run_id)?;
+                    notify_run(
+                        &shared,
+                        &cfg,
+                        notify::Event::Fallback,
+                        &format!(
+                            "fallback {key} {} ({}; models exhausted)",
+                            provider.name, result.outcome
+                        ),
+                        &task,
+                    );
+                    handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+                }
+            } else if result.outcome == "limit"
                 && try_transient_retry(&shared, &cfg, &key, &task, &provider, &result, run_id)?
             {
                 shared.db.set_cooldown(

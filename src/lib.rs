@@ -34,6 +34,7 @@ pub mod keepwarm;
 pub mod lessons;
 pub mod logrotate;
 pub mod mcp;
+pub mod model_fallback;
 pub mod notify;
 pub mod opencode_cfg;
 pub mod output;

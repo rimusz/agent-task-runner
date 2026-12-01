@@ -11,6 +11,10 @@ pub struct Provider {
     pub legacy_expected_version: bool,
     pub version_args: Vec<String>,
     pub model: String,
+    /// Extra models tried, in order, after `model` hits a family quota.
+    /// Empty disables the chain. For `kind = "agy"` an omitted config key
+    /// fills [`crate::model_fallback::AGY_DEFAULT_FALLBACK`].
+    pub fallback_models: Vec<String>,
     pub model_flag: String,
     pub max_parallel: u32,
     pub cooldown_after_limit: Duration,

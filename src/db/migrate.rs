@@ -15,6 +15,24 @@ impl Db {
             Self::migrate_v2(&conn)?;
             conn.pragma_update(None, "user_version", 2i64)?;
         }
+        if version < 3 {
+            Self::migrate_v3(&conn)?;
+            conn.pragma_update(None, "user_version", 3i64)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_v3(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS model_cooldown (
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                until TEXT NOT NULL,
+                PRIMARY KEY (provider, model)
+            );
+            "#,
+        )?;
         Ok(())
     }
 

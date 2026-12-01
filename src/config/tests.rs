@@ -9,6 +9,7 @@ impl Provider {
             legacy_expected_version: false,
             version_args: vec!["--version".into()],
             model: "m".into(),
+            fallback_models: Vec::new(),
             model_flag: "--model".into(),
             max_parallel: 1,
             cooldown_after_limit: Duration::from_secs(1),
