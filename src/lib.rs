@@ -63,6 +63,7 @@ pub mod selfheal;
 pub mod service;
 pub mod shadow;
 pub mod skill;
+pub mod slots;
 pub mod status;
 pub mod task;
 pub mod telegram;

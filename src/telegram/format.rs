@@ -373,6 +373,15 @@ pub(super) fn repo_bullet(
     format!("• {name}{detail} — {}\n", on_off(on))
 }
 
+/// `max_parallel = 0` defers the cap to host task-type slots.
+fn provider_load(inflight: u64, max: u64) -> String {
+    if max == 0 {
+        format!("{inflight} (host slots)")
+    } else {
+        format!("{inflight}/{max}")
+    }
+}
+
 pub(super) fn format_status_providers(v: &Value) -> String {
     let mut out = String::new();
     let Some(ps) = v.get("providers").and_then(|p| p.as_array()) else {
@@ -383,7 +392,10 @@ pub(super) fn format_status_providers(v: &Value) -> String {
         let on = p.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
         let inflight = p.get("inflight").and_then(|x| x.as_u64()).unwrap_or(0);
         let max = p.get("max_parallel").and_then(|x| x.as_u64()).unwrap_or(0);
-        let mut bits = vec![on_off(on).to_string(), format!("{inflight}/{max} busy")];
+        let mut bits = vec![
+            on_off(on).to_string(),
+            format!("{} busy", provider_load(inflight, max)),
+        ];
         if let Some(model) = p.get("model").and_then(|x| x.as_str()) {
             if !model.is_empty() && model != "-" {
                 bits.push(format!("model {model}"));
@@ -794,7 +806,7 @@ fn format_status_providers_html(v: &Value) -> String {
         } else {
             "🟢"
         };
-        let mut bits = vec![on_off(on).to_string(), format!("{inflight}/{max}")];
+        let mut bits = vec![on_off(on).to_string(), provider_load(inflight, max)];
         if cooling {
             bits.push("cooling".into());
         }

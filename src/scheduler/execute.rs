@@ -154,7 +154,7 @@ pub(super) async fn run_claimed(
                     &provider.name,
                     &key,
                     existing_wt.map(std::path::Path::new),
-                    provider.max_parallel.max(1),
+                    cfg.provider_pool_width(provider.max_parallel),
                     &inflight_keys,
                 )?
                 else {
@@ -216,7 +216,7 @@ pub(super) async fn run_claimed(
         &key,
         &provider.name,
         &provider.model,
-        provider.max_parallel.max(1),
+        cfg.provider_run_cap(provider.max_parallel),
     )? {
         Some(id) => id,
         None => {

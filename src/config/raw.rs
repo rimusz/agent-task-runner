@@ -864,6 +864,18 @@ pub struct RawHost {
     /// `/status` as `runner_lock`; empty = not reported.
     #[serde(default)]
     pub runner_lock_path: String,
+    /// Testing + coding tasks at once. `0` (default) does not cap. Research is separate.
+    #[serde(default)]
+    pub max_total: u32,
+    /// Testing/proof tasks at once. `0` (default) does not cap.
+    #[serde(default)]
+    pub max_testing: u32,
+    /// Coding tasks at once. `0` (default) does not cap.
+    #[serde(default)]
+    pub max_coding: u32,
+    /// Light research tasks at once. `0` (default) does not cap. Not part of `max_total`.
+    #[serde(default)]
+    pub max_research: u32,
 }
 
 impl Default for RawHost {
@@ -879,6 +891,10 @@ impl Default for RawHost {
             settle: default_host_settle(),
             gate_cooldown: default_host_cooldown(),
             runner_lock_path: String::new(),
+            max_total: 0,
+            max_testing: 0,
+            max_coding: 0,
+            max_research: 0,
         }
     }
 }
@@ -1017,6 +1033,10 @@ pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
         } else {
             expand_path(raw.runner_lock_path.trim())
         },
+        max_total: raw.max_total,
+        max_testing: raw.max_testing,
+        max_coding: raw.max_coding,
+        max_research: raw.max_research,
     })
 }
 

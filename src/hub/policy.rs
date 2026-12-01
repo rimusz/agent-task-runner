@@ -127,7 +127,7 @@ pub(super) fn is_sha_token(seg: &str) -> bool {
     seg.len() >= 7 && seg.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(super) fn is_proof_key(key: &str) -> bool {
+pub(crate) fn is_proof_key(key: &str) -> bool {
     parse_proof_lane_key(key).is_some() || key.ends_with("-ios") || key.ends_with("-android")
 }
 
