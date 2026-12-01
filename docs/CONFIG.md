@@ -809,16 +809,27 @@ failure fails open (does not stall the scheduler). `enabled = false` turns
 the gate off. Separate from per-provider `max_parallel`.
 
 `runner_lock_path` (optional, default empty): a mkdir-style lock directory some
-host tooling uses to keep heavy jobs (emulators, gradle) exclusive. atr never
-creates or removes it. It only reports it in `/status` as `runner_lock`
-(`{configured, held, stale, since, owner}`): `held` is true when the directory
-exists and the pid in its `pid` file is alive; a dead pid is `stale` and counts
-as free; a directory with no readable pid counts as held. `owner` and `started`
-files, when present, fill `owner` and `since`. `/status` also reports
-`capabilities` (`ios`: `xcrun simctl help` works on macOS; `android`: `adb` on
-`PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`; cached for
-ten minutes). Both are read-only and hold no secrets; [hub mode](HUB.md) reads
-them.
+host tooling uses to keep heavy jobs (emulators, gradle) exclusive. atr does
+not create it, and there is no `atr unlock` command. An empty path is not
+configured and is not reported as held. When the path is set, atr releases it
+as a task becomes terminal (done, failed, timeout, cancel, stall-kill) and when
+`atr serve` shuts down, if the lock's `owner` is that task or the lock is
+already stale. Release stops pids named by `pid`, `task_pid`, and `metro_pids`
+and their still-living children, plus a listener on `metro_port` when that file
+is present, then removes the directory (renamed aside first, so a crash cannot
+leave a pid-less directory that still counts as held). atr also remembers dev
+servers it saw during the run, including a `setsid` process later reparented to
+pid 1, and stops those even when the lock directory is already gone. `/status`
+reports `runner_lock` (`{configured, held, stale, since, owner}`). `held` is
+true when the directory exists, its pid is alive, and its owner task is still
+`running` or `queued`. A dead pid, or an owner whose task is terminal or
+missing, is `stale` (free): that pass logs the reason, stops leftover pids from
+the lock, and removes the directory. The same cleanup runs from the self-heal
+and gc ticks. A directory with no readable pid and a live owner counts as held.
+`/status` also reports `capabilities` (`ios`: `xcrun simctl help` works on
+macOS; `android`: `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT`
+`platform-tools`; cached for ten minutes). The JSON holds no secrets; [hub
+mode](HUB.md) reads it. A stale lock is cleared as a side effect of that read.
 
 ### Hub mode (`[hub]` and `[[worker]]`)
 

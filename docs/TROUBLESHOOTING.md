@@ -157,6 +157,18 @@ A live PID is kept. `prune_dirs` older than `artifact_age` are dropped.
 It never touches a running task's worktree or atr's own pidfile. Health
 transitions are appended to `~/.local/state/atr/health.log`.
 
+**Runner lock stuck, or a dev server left on its port after the task ended.**
+`[host] runner_lock_path` is a separate mkdir lock (`owner`, `pid`, `started`,
+`task_pid`, `metro_pids`, `metro_port`), not the `[selfheal] lock_files` pid
+file above. atr does not create it. When a task finishes, fails, times out, is
+cancelled, or is stall-killed, and when `atr serve` stops, atr stops the dev
+server it attributed to that task (including one started outside the worktree
+and later reparented to pid 1) and removes the lock directory if that task owns
+it. `/status` shows `runner_lock` `held=false` and `stale=true` when the pid is
+dead or the owner task is already terminal or gone, and that same pass removes
+a stale directory so the next task is not blocked on the port. An empty
+`runner_lock_path` does nothing.
+
 **Two tasks checked out the same `.atr/wt/<provider>-<n>` folder.** Slots are
 owned by task id. A live task keeps its slot; the next task gets
 `<provider>-<n+1>` or stays queued until a slot is free. atr will not

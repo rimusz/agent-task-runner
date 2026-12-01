@@ -437,6 +437,10 @@ fn walk_files(dir: &Path, depth: u8) -> Vec<PathBuf> {
 
 pub async fn daily_loop(shared: Arc<Shared>) {
     loop {
+        {
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
+            crate::runnerlock::maintain(&cfg, &shared.db);
+        }
         maybe_daily(&shared);
         tokio::time::sleep(Duration::from_secs(60)).await;
     }

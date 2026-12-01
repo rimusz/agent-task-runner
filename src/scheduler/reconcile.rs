@@ -207,6 +207,8 @@ pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile: {e:#}"),
         }
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        crate::runnerlock::maintain(&cfg, &shared.db);
     }
 }
 
@@ -249,6 +251,7 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
         pid = ?r.pid,
         "reclaiming dead or never-started run"
     );
+    crate::runnerlock::release_for_task(&cfg, key);
     shared.db.finish_run(run_id, "failed", Some(-1))?;
     if let Ok(Some(t)) = shared.db.get_task(key) {
         if t.status == "running" {
@@ -341,6 +344,7 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
             continue;
         }
         tracing::warn!(task = %t.key, "reconciling orphaned running task");
+        crate::runnerlock::release_for_task(&cfg, &t.key);
         if let Ok(Some(run_id)) = shared.db.open_run_for_task(&t.key) {
             let _ = shared.db.finish_run(run_id, "failed", Some(-1));
         }
