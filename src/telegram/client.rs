@@ -175,11 +175,20 @@ pub(super) fn edit_message(
     message_id: i64,
     text: &str,
     markup: Option<Value>,
+    parse_mode: Option<&str>,
 ) -> bool {
     let url = format!("{}/bot{}/editMessageText", api_base(cfg), token);
-    let mut payload = json!({"chat_id": chat_id, "message_id": message_id, "text": text});
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "disable_web_page_preview": true,
+    });
     if let Some(m) = markup {
         payload["reply_markup"] = m;
+    }
+    if let Some(pm) = parse_mode {
+        payload["parse_mode"] = json!(pm);
     }
     match crate::util::ureq_agent(SEND_HTTP_TIMEOUT)
         .post(&url)
@@ -264,8 +273,29 @@ pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) 
     if interim && text != INTERIM_QUEUED_TEXT {
         text = interim_working_text(Some(&configured_agent_name(shared)));
     }
+    if let Some(mid) = o.edit_message_id {
+        if let Some(html) = text.strip_prefix(HTML_MARK) {
+            let body = sanitize_full(html, &[&token]);
+            if !edit_message(
+                cfg,
+                &token,
+                o.chat_id,
+                mid,
+                &body,
+                o.markup.clone(),
+                Some("HTML"),
+            ) {
+                let plain = body.replace(['<', '>'], " ");
+                edit_message(cfg, &token, o.chat_id, mid, &plain, o.markup, None);
+            }
+        } else {
+            let body = sanitize(&text, &[&token]);
+            edit_message(cfg, &token, o.chat_id, mid, &body, o.markup, None);
+        }
+        return;
+    }
     if let Some(html) = text.strip_prefix(HTML_MARK) {
-        let body = sanitize(html, &[&token]);
+        let body = sanitize_full(html, &[&token]);
         if let Err(e) = send_message_mode(
             cfg,
             &token,
@@ -320,7 +350,17 @@ pub fn assistant_started(shared: &Shared, key: &str, provider: &str) {
     };
     let _ = provider;
     let text = interim_working_text(Some(&configured_agent_name(shared)));
-    if old != text && edit_message(&cfg, &token, chat, id, &text, Some(cancel_markup(key))) {
+    if old != text
+        && edit_message(
+            &cfg,
+            &token,
+            chat,
+            id,
+            &text,
+            Some(cancel_markup(key)),
+            None,
+        )
+    {
         let _ = shared
             .db
             .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{text}"));
@@ -343,7 +383,7 @@ pub(super) fn finish_interim(
     };
     let secs = (Timestamp::now().as_second() - t).max(0) as u64;
     let text = interim_done_text(provider.unwrap_or("assistant"), secs, ok);
-    edit_message(cfg, &token, chat, id, &text, None);
+    edit_message(cfg, &token, chat, id, &text, None, None);
 }
 
 /// Per-attempt HTTP timeout for sendMessage. Generous because a read timeout is

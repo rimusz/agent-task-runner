@@ -512,8 +512,8 @@ Commands (allowed private chats only; also registered in the `/` menu via setMyC
 
 | Command | What it does |
 |---|---|
-| `/status [done\|failed\|running\|waiting\|idle\|all] [repo]` | grouped queue; a group name lists that section in full (`idle` is the done group) |
-| `/tasks`, `/task <id>` | recent and running tasks; one task's detail |
+| `/status [today\|done\|failed\|running\|waiting\|idle\|all] [repo]` | HTML card. Bare `/status` is **today in UTC** (header says `Today (UTC)`), plus anything still `running`, `queued`, or `held`. Older failures are one history line. `failed` and `all` (and the other group names) are all-time and split under 4096 characters instead of cutting off at 3500. Buttons: Today, Running, Failed (all), All, Refresh. Repos and the 7-day cache stay on `/repos` and `/usage` |
+| `/tasks [today\|7d\|failed\|all\|repo]`, `/task <id>` | HTML list, 8 per page, default today (UTC) plus live/queued/held. `Next` / `Prev` edit the same message. No mid-line `…[truncated]` |
 | `/cancel <id>` | cancel a task (asks Confirm) |
 | `/doctor` | `atr doctor`, warn/FAIL lines only |
 | `/tokens` | GitHub tokens: owner, env var, ok/warn/fail, days left — never values |

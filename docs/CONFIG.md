@@ -73,7 +73,7 @@ inbox files).
 
 ### Display timezone
 
-Times in `atr status`, Telegram `/status` and other Telegram clocks, usage, tasks, and the dashboard use one zone:
+Times in `atr status`, usage, and the dashboard use one zone. Telegram `/status` and `/tasks` use a **UTC** day (`Today (UTC)` in the card) because task timestamps are stored in UTC. Other Telegram clocks still use this zone:
 
 ```toml
 display_timezone = ""          # empty or "local" = host local zone

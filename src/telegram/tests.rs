@@ -128,7 +128,8 @@ fn tasks_and_task_are_readable_on_phone() {
     let empty =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
     let out = handle_update(&shared, &empty).unwrap();
-    assert!(out[0].text.starts_with("Tasks · UTC"), "{}", out[0].text);
+    assert!(out[0].text.contains("Tasks · Today"), "{}", out[0].text);
+    assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("(none)"), "{}", out[0].text);
 
     shared.db.upsert_task("acme-1", "/repo", None).unwrap();
@@ -147,9 +148,13 @@ fn tasks_and_task_are_readable_on_phone() {
     let list =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
     let out = handle_update(&shared, &list).unwrap();
-    assert!(out[0].text.contains("• acme-1 — idle"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("<code>acme-1</code>"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("idle"), "{}", out[0].text);
     assert!(out[0].text.contains("claude"), "{}", out[0].text);
-    assert!(out[0].text.contains("worker"), "{}", out[0].text);
     assert!(!out[0].text.contains('\t'), "{}", out[0].text);
     assert!(!out[0].text.contains("repo="), "{}", out[0].text);
 
@@ -262,26 +267,43 @@ fn status_filters_match_cli_group_flags() {
     let out = handle_update(&shared, &done).unwrap();
     assert_eq!(out.len(), 1);
     assert!(out[0].text.contains("Done ("), "{}", out[0].text);
-    assert!(out[0].text.contains("• idle-1 — idle"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("<code>idle-1</code>"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("idle"), "{}", out[0].text);
     assert!(!out[0].text.contains("Failing ("), "{}", out[0].text);
     assert!(!out[0].text.contains("Waiting ("), "{}", out[0].text);
 
     let failed = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status failed"}});
     let out = handle_update(&shared, &failed).unwrap();
     assert!(out[0].text.contains("Failing ("), "{}", out[0].text);
-    assert!(out[0].text.contains("• bad-1 — failed"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("<code>bad-1</code>"),
+        "{}",
+        out[0].text
+    );
     assert!(!out[0].text.contains("Done ("), "{}", out[0].text);
 
     let waiting = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status waiting"}});
     let out = handle_update(&shared, &waiting).unwrap();
     assert!(out[0].text.contains("Waiting ("), "{}", out[0].text);
-    assert!(out[0].text.contains("• hold-1 — held"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("<code>hold-1</code>"),
+        "{}",
+        out[0].text
+    );
     assert!(!out[0].text.contains("Done ("), "{}", out[0].text);
 
     let idle = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status idle"}});
     let out = handle_update(&shared, &idle).unwrap();
     assert!(out[0].text.contains("Done ("), "{}", out[0].text);
-    assert!(out[0].text.contains("• idle-1 — idle"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("<code>idle-1</code>"),
+        "{}",
+        out[0].text
+    );
     assert!(!out[0].text.contains("Waiting ("), "{}", out[0].text);
 
     let running = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status running"}});
@@ -307,8 +329,12 @@ fn parse_status_args_treats_group_names_not_as_repo() {
     assert_eq!(idle.filter, status::GroupFilter::from_name("idle").unwrap());
     assert_eq!(idle.filter, status::GroupFilter::from_name("done").unwrap());
     let repo = parse_status_args(&["nixer"]);
-    assert!(!repo.full);
+    assert!(repo.full);
     assert_eq!(repo.repo.as_deref(), Some("nixer"));
+    assert!(matches!(
+        repo.scope,
+        crate::telegram::format::TgStatusScope::Today
+    ));
     let both = parse_status_args(&["failed", "nixer"]);
     assert!(both.full);
     assert!(both.filter.failing && !both.filter.done);
@@ -376,46 +402,25 @@ fn format_status_is_readable_on_phone() {
             "short_hit": 0.47
         }
     });
-    let text = format_status_body(
-        &v,
-        "Europe/Vilnius",
-        false,
-        None,
-        status::GroupFilter::all(),
-        false,
+    let q = parse_status_args(&[]);
+    let text = format_status_body(&v, false, &q, true);
+    assert!(text.contains("Today (UTC)"), "{text}");
+    assert!(text.contains("intake on"), "{text}");
+    assert!(!text.contains("Repos"), "{text}");
+    assert!(!text.contains("headline 83%"), "{text}");
+    assert!(text.contains("claude"), "{text}");
+    assert!(text.contains("session 1% · week 3%"), "{text}");
+    assert!(text.contains("resets 15 Oct"), "{text}");
+    let claude_line = text.lines().find(|l| l.contains("claude")).unwrap();
+    assert_eq!(
+        claude_line.matches("resets").count(),
+        1,
+        "reset date once: {claude_line}"
     );
-    assert!(
-        text.starts_with("atr · Europe/Vilnius · intake on"),
-        "{text}"
-    );
-    assert!(text.contains("• scratch — on"), "{text}");
-    assert!(
-        text.contains("• nixer (TaskrApps/nixer-app, for:annie) — on"),
-        "{text}"
-    );
-    assert!(
-        text.contains("• claude — on · 0/2 busy · resets 15 Oct"),
-        "{text}"
-    );
-    assert!(text.contains("  session 1% · week 3%"), "{text}");
-    assert!(
-        text.contains("• grok — on · 0/2 busy · resets 16 Oct"),
-        "{text}"
-    );
-    assert!(text.contains("  week 0% · extra $140.32"), "{text}");
-    assert!(
-        text.contains("• cursor — on · 0/2 busy · usage not reported"),
-        "{text}"
-    );
-    assert!(
-        text.contains("• kimi — off · 1/2 busy · cooling · skipping new · resets 15 Oct"),
-        "{text}"
-    );
-    assert!(text.contains("  week 1% · extra $1.00"), "{text}");
-    assert!(
-        text.contains("headline 83% · first-run 85% · resume 60% · short 47%"),
-        "{text}"
-    );
+    assert!(text.contains("week 0% · extra $140.32"), "{text}");
+    assert!(text.contains("usage not reported"), "{text}");
+    assert!(text.contains("cooling"), "{text}");
+    assert!(text.contains("week 1% · extra $1.00"), "{text}");
     assert!(!text.contains("en="), "{text}");
     assert!(!text.contains("in="), "{text}");
     assert!(!text.contains("cool="), "{text}");
@@ -462,7 +467,8 @@ fn format_status_groups_mixed_tasks_on_phone() {
 
     let v = shared.status_json();
     assert!(v.get("groups").is_some(), "{v}");
-    let text = format_status_body(&v, "UTC", false, None, status::GroupFilter::all(), false);
+    let q = parse_status_args(&["all"]);
+    let text = format_status_body(&v, false, &q, false);
     let fail = text.find("Failing (").expect(&text);
     let run = text.find("Running (").expect(&text);
     let wait = text.find("Waiting (").expect(&text);
@@ -1780,4 +1786,191 @@ mod send_retry {
         assert_eq!(poll_backoff_delay(1, Some(15)), Duration::from_secs(15));
         assert_eq!(poll_backoff_delay(1, Some(300)), Duration::from_secs(120));
     }
+}
+
+#[test]
+fn status_defaults_to_today_and_hides_old_failures() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let old = "2020-01-01T00:00:00.000Z";
+    for i in 0..5 {
+        let key = format!("old-{i}");
+        shared.db.upsert_task(&key, "/repo", None).unwrap();
+        shared.db.set_status(&key, "failed").unwrap();
+    }
+    shared
+        .db
+        .set_task_result("old-0", "<b>boom & co</b>", "", None)
+        .unwrap();
+    for i in 0..5 {
+        let key = format!("old-{i}");
+        shared.db.set_timestamps(&key, old, old).unwrap();
+    }
+    shared.db.upsert_task("live-1", "/repo", None).unwrap();
+    shared.db.set_status("live-1", "running").unwrap();
+    shared.db.set_timestamps("live-1", old, old).unwrap();
+    shared.db.upsert_task("done-today", "/repo", None).unwrap();
+    shared.db.set_status("done-today", "done").unwrap();
+
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    let text = &out[0].text;
+    assert!(text.contains("Today (UTC)"), "{text}");
+    assert!(text.contains("<code>live-1</code>"), "{text}");
+    assert!(text.contains("<code>done-today</code>"), "{text}");
+    assert!(!text.contains("old-0"), "{text}");
+    assert!(text.contains("History: 5 older failed/attn"), "{text}");
+    assert!(!text.contains("<b>boom"), "{text}");
+    assert!(out[0].markup.is_some());
+    assert!(out[0].edit_message_id.is_none());
+
+    let failed = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status failed"}});
+    let out = handle_update(&shared, &failed).unwrap();
+    let text = &out[0].text;
+    assert!(text.contains("All (UTC)"), "{text}");
+    for i in 0..5 {
+        assert!(text.contains(&format!("old-{i}")), "{text}");
+    }
+    assert!(
+        text.contains("&lt;b&gt;boom &amp; co&lt;/b&gt;"),
+        "task text must be escaped: {text}"
+    );
+    assert!(!text.contains("<b>boom"), "{text}");
+}
+
+#[test]
+fn status_all_splits_instead_of_truncating_at_3500() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    for i in 0..80 {
+        let key = format!("long-task-key-{i:03}-padding");
+        shared.db.upsert_task(&key, "/repo", None).unwrap();
+        shared.db.set_status(&key, "failed").unwrap();
+    }
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status all"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out.len() > 1, "expected a split, got {}", out.len());
+    let joined = out
+        .iter()
+        .map(|o| o.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!joined.contains("…[truncated]"), "{joined}");
+    assert!(joined.contains("long-task-key-000-padding"), "{joined}");
+    assert!(joined.contains("long-task-key-079-padding"), "{joined}");
+    for o in &out {
+        let body = o.text.strip_prefix(HTML_MARK).unwrap_or(&o.text);
+        assert!(
+            body.len() <= status::TG_MSG_LIMIT,
+            "chunk {} exceeds 4096",
+            body.len()
+        );
+        assert!(!body.contains("…[truncated]"));
+    }
+}
+
+#[test]
+fn status_tab_callback_edits_in_place() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("old-fail", "/repo", None).unwrap();
+    shared.db.set_status("old-fail", "failed").unwrap();
+    let cb = json!({"callback_query":{
+        "from":{"id":42},
+        "data":"st:fail",
+        "message":{"message_id":77,"chat":{"id":42,"type":"private"}}
+    }});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert_eq!(out[0].edit_message_id, Some(77));
+    assert!(out[0].text.starts_with(HTML_MARK), "{}", out[0].text);
+    assert!(out[0].text.contains("old-fail"), "{}", out[0].text);
+    assert!(out[0].text.contains("All (UTC)"), "{}", out[0].text);
+    let label = out[0].markup.as_ref().unwrap()["inline_keyboard"][0][2]["text"]
+        .as_str()
+        .unwrap();
+    assert!(label.contains("Failed"), "{label}");
+}
+
+#[test]
+fn tasks_paginates_without_midword_truncation() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let now = jiff::Timestamp::now();
+    for i in 0..30 {
+        let key = format!("page-task-{i:02}");
+        shared.db.upsert_task(&key, "/repo", None).unwrap();
+        shared.db.set_status(&key, "done").unwrap();
+        let stamp = crate::rfc3339::millis(now - jiff::SignedDuration::from_secs(i as i64));
+        shared.db.set_timestamps(&key, &stamp, &stamp).unwrap();
+    }
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    let text = &out[0].text;
+    assert!(text.contains("Today (30)"), "{text}");
+    assert!(text.contains("<code>page-task-00</code>"), "{text}");
+    assert!(text.contains("<code>page-task-07</code>"), "{text}");
+    assert!(!text.contains("page-task-08"), "{text}");
+    assert!(text.contains("Showing 1–8 of 30"), "{text}");
+    assert!(!text.contains("…[truncated]"), "{text}");
+    let next = out[0].markup.as_ref().unwrap()["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .find(|b| b["text"] == "Next ▶")
+        .unwrap()["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(next, "ts:today:1");
+    let cb = json!({"callback_query":{
+        "from":{"id":42},
+        "data": next,
+        "message":{"message_id":9,"chat":{"id":42,"type":"private"}}
+    }});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert_eq!(out[0].edit_message_id, Some(9));
+    assert!(
+        out[0].text.contains("Showing 9–16 of 30"),
+        "{}",
+        out[0].text
+    );
+    assert!(
+        out[0].text.contains("<code>page-task-08</code>"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("page-task-07"), "{}", out[0].text);
+    assert!(!out[0].text.contains("…[truncated]"), "{}", out[0].text);
+    let lines: Vec<&str> = out[0].text.lines().collect();
+    for line in &lines {
+        if let Some(rest) = line.trim().strip_prefix(|c: char| c.is_ascii_digit()) {
+            if rest.starts_with(". <code>") {
+                assert!(line.contains("</code>"), "split mid-tag: {line}");
+            }
+        }
+    }
+    let last = json!({"callback_query":{
+        "from":{"id":42},
+        "data":"ts:today:99",
+        "message":{"message_id":9,"chat":{"id":42,"type":"private"}}
+    }});
+    let out = handle_update(&shared, &last).unwrap();
+    assert!(
+        out[0].text.contains("Showing 25–30 of 30"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("page-task-29"), "{}", out[0].text);
+    let buttons = out[0].markup.as_ref().unwrap()["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .map(|b| b["text"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(buttons.iter().any(|t| t == "◀ Prev"), "{buttons:?}");
+    assert!(!buttons.iter().any(|t| t.contains("Next")), "{buttons:?}");
 }

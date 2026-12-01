@@ -333,7 +333,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   DNS, proxy or VPN path to `api.telegram.org`. Single timeouts are normal and
   only logged at debug. State file: `~/.config/atr/telegram-health.json`.
 - From the chat: `/doctor` (warn/FAIL only), `/tokens` (GitHub token state, no
-  values), `/status`, `/tasks`. Alerts have a **Run doctor** button.
+  values), `/status` (today, UTC), `/tasks` (paged). Alerts have a **Run doctor** button.
 - Commands missing from the `/` menu: atr registers them with setMyCommands at
   start; restart atr (`atr service restart`) and reopen the chat.
 - Very long replies arrive as `reply.md` (more than 4 message parts).

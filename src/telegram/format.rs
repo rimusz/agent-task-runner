@@ -1,109 +1,323 @@
 use super::*;
 
+/// `/status` window. Bare `/status` is today in UTC. A group name or `all`
+/// switches to all-time so `/status failed` can still reach older rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TgStatusScope {
+    Today,
+    AllTime,
+}
+
 pub(super) struct TgStatusQuery {
     pub(super) filter: status::GroupFilter,
     pub(super) full: bool,
     pub(super) repo: Option<String>,
+    pub(super) scope: TgStatusScope,
 }
 
 pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
     let Some(first) = rest.first().copied().filter(|s| !s.is_empty()) else {
         return TgStatusQuery {
             filter: status::GroupFilter::all(),
-            full: false,
+            full: true,
             repo: None,
+            scope: TgStatusScope::Today,
         };
     };
-    if let Some(filter) = status::GroupFilter::from_name(first) {
-        let full = true;
+    if first.eq_ignore_ascii_case("today") {
         let repo = rest
             .get(1)
             .copied()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        return TgStatusQuery { filter, full, repo };
+        return TgStatusQuery {
+            filter: status::GroupFilter::all(),
+            full: true,
+            repo,
+            scope: TgStatusScope::Today,
+        };
+    }
+    if let Some(filter) = status::GroupFilter::from_name(first) {
+        let repo = rest
+            .get(1)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return TgStatusQuery {
+            filter,
+            full: true,
+            repo,
+            scope: TgStatusScope::AllTime,
+        };
     }
     TgStatusQuery {
         filter: status::GroupFilter::all(),
-        full: false,
+        full: true,
         repo: Some(first.to_string()),
+        scope: TgStatusScope::Today,
     }
 }
 
 pub(super) fn format_status(shared: &Shared, args: &[&str]) -> String {
     let q = parse_status_args(args);
-    format_status_query(shared, &q)
+    // Assistant snapshot stays plain text. The chat card is HTML.
+    format_status_query(shared, &q, false)
 }
 
 pub(super) fn status_messages(shared: &Shared, chat: i64, cmd: &str) -> Vec<Outgoing> {
     let rest: Vec<&str> = cmd.split_whitespace().skip(1).collect();
-    let q = parse_status_args(&rest);
-    let body = format_status_query(shared, &q);
-    status::split_telegram_text(&body, status::TG_MSG_LIMIT)
-        .into_iter()
-        .map(|text| Outgoing {
+    status_outgoing(shared, chat, &parse_status_args(&rest), None)
+}
+
+pub(super) fn status_outgoing(
+    shared: &Shared,
+    chat: i64,
+    q: &TgStatusQuery,
+    edit_message_id: Option<i64>,
+) -> Vec<Outgoing> {
+    let body = format_status_query(shared, q, true);
+    let markup = Some(status_keyboard(q));
+    chunk_outgoing(chat, &body, markup, edit_message_id)
+}
+
+fn chunk_outgoing(
+    chat: i64,
+    body: &str,
+    markup: Option<Value>,
+    edit_message_id: Option<i64>,
+) -> Vec<Outgoing> {
+    let (mark, rest) = body
+        .strip_prefix(HTML_MARK)
+        .map(|r| (HTML_MARK, r))
+        .unwrap_or(("", body));
+    let clean = sanitize_full(rest, &[]);
+    let parts = status::split_telegram_text(&clean, status::TG_MSG_LIMIT);
+    if parts.is_empty() {
+        return vec![Outgoing {
             chat_id: chat,
-            text,
-            markup: None,
+            text: format!("{mark}(empty)"),
+            markup,
+            edit_message_id,
+        }];
+    }
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Outgoing {
+            chat_id: chat,
+            text: format!("{mark}{text}"),
+            markup: if i == 0 { markup.clone() } else { None },
+            edit_message_id: if i == 0 { edit_message_id } else { None },
         })
         .collect()
 }
 
-pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery) -> String {
-    let v = shared.status_json_filtered(q.repo.as_deref());
-    let tz = shared.config.read().unwrap().display_timezone.label.clone();
+pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool) -> String {
+    let opts = crate::app::StatusJsonOpts {
+        repo: q.repo.as_deref(),
+        since_ts: if q.scope == TgStatusScope::Today {
+            Some(utc_tz().start_of_today())
+        } else {
+            None
+        },
+        ..crate::app::StatusJsonOpts::default()
+    };
+    let v = shared.status_json_opts(&opts);
     let paused = shared.intake_paused.load(Ordering::Relaxed);
-    sanitize(
-        &format_status_body(&v, &tz, paused, q.repo.as_deref(), q.filter, q.full),
-        &[],
-    )
+    format_status_body(&v, paused, q, html)
 }
 
-/// Phone-readable `/status` body. Facts come from `status_json`; this only
-/// changes presentation (no `en=` / `in=` jargon, human dates, usage indented).
-pub(super) fn format_status_body(
-    v: &Value,
-    tz: &str,
-    paused: bool,
-    repo: Option<&str>,
-    filter: status::GroupFilter,
-    full: bool,
-) -> String {
-    let mut out = format!(
-        "atr · {tz} · intake {}\n",
-        if paused { "paused" } else { "on" }
-    );
-    let repos = format_status_repos(v, repo);
-    if !repos.is_empty() {
-        out.push_str("\nRepos\n");
-        out.push_str(&repos);
-    }
-    let providers = format_status_providers(v);
-    if !providers.is_empty() {
-        out.push_str("\nProviders\n");
-        out.push_str(&providers);
-    }
-    if let Some(c) = v.get("cache") {
-        out.push_str("\nCache\n");
-        out.push_str(&format_status_cache(c));
+/// Phone card for `/status`. Today is the UTC day (atr stores UTC).
+/// Repos and the 7-day cache block stay on `/repos` and `/usage`.
+pub(super) fn format_status_body(v: &Value, paused: bool, q: &TgStatusQuery, html: bool) -> String {
+    let now = Timestamp::now();
+    let day_label = utc_tz().format_day_label(now);
+    let scope = if q.scope == TgStatusScope::Today {
+        format!("{day_label} · Today (UTC)")
+    } else {
+        "All (UTC)".to_string()
+    };
+    let intake = if paused { "paused" } else { "on" };
+    let mut out = String::new();
+    if html {
+        out.push_str(HTML_MARK);
+        out.push_str(&format!(
+            "<b>atr · {}</b> · intake {}\n",
+            html_escape(&scope),
+            intake
+        ));
+    } else {
+        out.push_str(&format!("atr · {scope} · intake {intake}\n"));
     }
     if let Some(line) = v
         .get("host")
         .and_then(|h| h.get("line"))
         .and_then(|x| x.as_str())
     {
-        out.push('\n');
-        out.push_str(line);
+        if html {
+            let esc = html_escape(line);
+            out.push_str(&esc);
+        } else {
+            out.push_str(line);
+        }
         out.push('\n');
     }
     let groups = status::groups_view(v);
-    let budget = MAX_TEXT.saturating_sub(out.len().saturating_add(1));
-    let tasks = status::format_telegram_task_sections_opts(&groups, filter, full, budget);
+    let tasks = html_task_sections(&groups, q.filter, q.full, html);
     if !tasks.is_empty() {
         out.push('\n');
         out.push_str(&tasks);
     }
+    let providers = if html {
+        format_status_providers_html(v)
+    } else {
+        format_status_providers(v)
+    };
+    if !providers.is_empty() {
+        out.push_str(if html {
+            "\n<b>Providers</b>\n"
+        } else {
+            "\nProviders\n"
+        });
+        out.push_str(&providers);
+    }
+    if q.scope == TgStatusScope::Today {
+        let failing = v
+            .get("hidden_older_failing")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        let done = v
+            .get("hidden_older_done")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        if failing > 0 {
+            let line = format!("History: {failing} older failed/attn (hidden)");
+            if html {
+                out.push_str(&format!("\n<i>{}</i>\n", html_escape(&line)));
+            } else {
+                out.push_str(&format!("\n{line}\n"));
+            }
+        } else if done > 0 {
+            let line = format!("History: {done} older done (hidden)");
+            if html {
+                out.push_str(&format!("\n<i>{}</i>\n", html_escape(&line)));
+            } else {
+                out.push_str(&format!("\n{line}\n"));
+            }
+        }
+    }
     out
+}
+
+fn html_task_sections(
+    groups: &Value,
+    filter: status::GroupFilter,
+    full: bool,
+    html: bool,
+) -> String {
+    if html {
+        let plain = status::format_telegram_task_sections_opts(
+            groups,
+            filter,
+            full,
+            status::TG_MSG_LIMIT * 8,
+        );
+        htmlize_task_sections(&plain)
+    } else {
+        status::format_telegram_task_sections_opts(groups, filter, full, status::TG_MSG_LIMIT * 8)
+    }
+}
+
+/// Turn the plain section renderer into Telegram HTML without truncating.
+fn htmlize_task_sections(plain: &str) -> String {
+    let mut out = String::new();
+    for line in plain.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("• ") {
+            if let Some((key, tail)) = rest.split_once(" — ") {
+                out.push_str("• <code>");
+                out.push_str(&html_escape(key));
+                out.push_str("</code> — ");
+                out.push_str(&html_escape(tail));
+                out.push('\n');
+            } else {
+                out.push_str("• <code>");
+                out.push_str(&html_escape(rest));
+                out.push_str("</code>\n");
+            }
+        } else if trimmed.ends_with(')') && !trimmed.starts_with('…') && !trimmed.contains(" more")
+        {
+            out.push_str("<b>");
+            out.push_str(&html_escape(trimmed));
+            out.push_str("</b>\n");
+        } else {
+            out.push_str(&html_escape(trimmed));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn status_keyboard(q: &TgStatusQuery) -> Value {
+    let mark = |id: &str, label: &str, on: bool| {
+        json!({
+            "text": if on { format!("{label} ●") } else { label.to_string() },
+            "callback_data": id,
+        })
+    };
+    let today = q.scope == TgStatusScope::Today && q.filter.is_all();
+    let running = q.filter.running && !q.filter.failing && !q.filter.done;
+    let failed = q.filter.failing && !q.filter.running && !q.filter.done;
+    let all = q.scope == TgStatusScope::AllTime && q.filter.is_all();
+    json!({
+        "inline_keyboard": [[
+            mark("st:today", "Today", today),
+            mark("st:run", "Running", running),
+            mark("st:fail", "Failed (all)", failed),
+            mark("st:all", "All", all),
+        ], [
+            {"text": "↻ Refresh", "callback_data": "st:refresh"},
+        ]]
+    })
+}
+
+pub(super) fn nav_outgoing(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    edit: Option<i64>,
+) -> Vec<Outgoing> {
+    if let Some(q) = status_callback(data) {
+        return status_outgoing(shared, chat, &q, edit);
+    }
+    if let Some(o) = tasks_nav_callback(shared, chat, data, edit) {
+        return vec![o];
+    }
+    vec![Outgoing {
+        chat_id: chat,
+        text: "unknown button".into(),
+        markup: None,
+        edit_message_id: None,
+    }]
+}
+
+pub(super) fn status_callback(data: &str) -> Option<TgStatusQuery> {
+    let q = match data {
+        "st:today" | "st:refresh" => parse_status_args(&[]),
+        "st:run" => TgStatusQuery {
+            filter: status::GroupFilter::from_name("running").unwrap(),
+            full: true,
+            repo: None,
+            scope: TgStatusScope::Today,
+        },
+        "st:fail" => parse_status_args(&["failed"]),
+        "st:all" => parse_status_args(&["all"]),
+        _ => return None,
+    };
+    Some(q)
 }
 
 pub(super) fn json_nonempty_str(v: Option<&Value>) -> Option<&str> {
@@ -151,31 +365,6 @@ pub(super) fn repo_bullet(
         (None, None) => String::new(),
     };
     format!("• {name}{detail} — {}\n", on_off(on))
-}
-
-pub(super) fn format_status_repos(v: &Value, repo: Option<&str>) -> String {
-    let mut out = String::new();
-    let Some(repos) = v.get("repos").and_then(|p| p.as_array()) else {
-        return out;
-    };
-    for r in repos {
-        if let Some(f) = repo {
-            if r.get("name").and_then(|x| x.as_str()) != Some(f)
-                && r.get("github").and_then(|x| x.as_str()) != Some(f)
-            {
-                continue;
-            }
-        }
-        let name = r.get("name").and_then(|x| x.as_str()).unwrap_or("-");
-        let on = r.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
-        out.push_str(&repo_bullet(
-            name,
-            json_nonempty_str(r.get("github")),
-            json_nonempty_str(r.get("label")),
-            on,
-        ));
-    }
-    out
 }
 
 pub(super) fn format_status_providers(v: &Value) -> String {
@@ -292,56 +481,337 @@ pub(super) fn drop_whole_percent_decimals(s: &str) -> String {
     out
 }
 
-pub(super) fn format_status_cache(cache: &Value) -> String {
-    let pct = |k: &str| {
-        cache
-            .get(k)
-            .and_then(|v| v.as_f64())
-            .map(|x| format!("{:.0}%", x * 100.0))
-            .unwrap_or_else(|| "-".into())
-    };
-    format!(
-        "headline {} · first-run {} · resume {} · short {}\n",
-        pct("headline_hit"),
-        pct("first_run_hit"),
-        pct("resume_hit"),
-        pct("short_hit"),
-    )
+const TASK_PAGE: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskListScope {
+    Today,
+    Days7,
+    Failed,
+    All,
 }
 
-pub(super) fn format_tasks(shared: &Shared, repo: Option<&str>) -> String {
+fn parse_task_args(repo: Option<&str>) -> (TaskListScope, Option<String>, usize) {
+    let Some(first) = repo.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (TaskListScope::Today, None, 0);
+    };
+    match first.to_ascii_lowercase().as_str() {
+        "today" => (TaskListScope::Today, None, 0),
+        "all" => (TaskListScope::All, None, 0),
+        "failed" | "fail" => (TaskListScope::Failed, None, 0),
+        "7d" | "7" => (TaskListScope::Days7, None, 0),
+        _ => (TaskListScope::Today, Some(first.to_string()), 0),
+    }
+}
+
+pub(super) fn tasks_command_outgoing(shared: &Shared, chat: i64, arg: Option<&str>) -> Outgoing {
+    let (scope, repo, page) = parse_task_args(arg);
+    tasks_outgoing(shared, chat, scope, repo.as_deref(), page, None)
+}
+
+pub(super) fn tasks_outgoing(
+    shared: &Shared,
+    chat: i64,
+    scope: TaskListScope,
+    repo: Option<&str>,
+    page: usize,
+    edit_message_id: Option<i64>,
+) -> Outgoing {
+    let (text, markup) = tasks_card(shared, scope, repo, page);
+    Outgoing {
+        chat_id: chat,
+        text,
+        markup: Some(markup),
+        edit_message_id,
+    }
+}
+
+fn tasks_card(
+    shared: &Shared,
+    scope: TaskListScope,
+    repo: Option<&str>,
+    page: usize,
+) -> (String, Value) {
     let cfg = shared.config.read().unwrap().clone();
-    let tz = &cfg.display_timezone;
-    let mut out = format!("Tasks · {}\n", tz.label);
-    let mut n = 0;
+    let utc = utc_tz();
+    let now = Timestamp::now();
+    let start_today = utc.start_of_today();
+    let start_7d = now - jiff::SignedDuration::from_hours(24 * 7);
+    let mut rows: Vec<crate::db::Task> = Vec::new();
+    let mut older_hidden = 0usize;
+    let mut failed_all = 0usize;
     for t in shared.db.list_tasks().unwrap_or_default() {
         if let Some(f) = repo {
             if !cfg.task_matches_repo(&t, f) {
                 continue;
             }
         }
-        n += 1;
-        out.push('\n');
-        out.push_str(&format!(
-            "• {} — {}\n",
-            t.key,
-            status::display_status(&t.status)
-        ));
-        let repo_name = cfg.task_repo_name(&t);
+        let updated = crate::rfc3339::parse(&t.updated);
+        let sticky = t.status == "running" || t.status == "queued" || t.status == "held";
+        let failing = matches!(
+            t.status.as_str(),
+            "failed" | "needs_attention" | "cancelled"
+        );
+        if failing {
+            failed_all += 1;
+        }
+        let keep = match scope {
+            TaskListScope::All => true,
+            TaskListScope::Failed => failing,
+            TaskListScope::Today => sticky || updated.is_some_and(|u| u >= start_today),
+            TaskListScope::Days7 => sticky || updated.is_some_and(|u| u >= start_7d),
+        };
+        if keep {
+            rows.push(t);
+        } else if scope == TaskListScope::Today {
+            older_hidden += 1;
+        }
+    }
+    let total = rows.len();
+    let pages = total.div_ceil(TASK_PAGE).max(1);
+    let page = page.min(pages - 1);
+    let start = page * TASK_PAGE;
+    let slice = if start < rows.len() {
+        &rows[start..(start + TASK_PAGE).min(rows.len())]
+    } else {
+        &[]
+    };
+    let label = match scope {
+        TaskListScope::Today => "Today",
+        TaskListScope::Days7 => "Last 7d",
+        TaskListScope::Failed => "Failed",
+        TaskListScope::All => "All",
+    };
+    let mut body = format!("<b>Tasks · {label} ({total}) · UTC</b>\n");
+    if slice.is_empty() {
+        body.push_str("\n(none)\n");
+    }
+    for (i, t) in slice.iter().enumerate() {
+        let n = start + i + 1;
+        let updated = crate::rfc3339::parse(&t.updated)
+            .map(|u| utc.format_time_or_date(u, now))
+            .unwrap_or_else(|| "-".into());
+        let repo_name = cfg.task_repo_name(t);
         let bits = join_dot(&[
             nonempty(&repo_name).unwrap_or(""),
-            nonempty(&t.role).unwrap_or(""),
             t.provider.as_deref().and_then(nonempty).unwrap_or(""),
+            status::display_status(&t.status),
+            &updated,
         ]);
+        body.push('\n');
+        body.push_str(&format!("{n}. <code>{}</code>\n", html_escape(&t.key)));
         if !bits.is_empty() {
-            out.push_str(&format!("  {bits}\n"));
+            body.push_str(&format!("   {}\n", html_escape(&bits)));
         }
-        out.push_str(&format!("  {}\n", tz.format_str(&t.updated)));
     }
-    if n == 0 {
-        out.push_str("(none)\n");
+    let from = if total == 0 { 0 } else { start + 1 };
+    let to = start + slice.len();
+    body.push_str(&format!("\nShowing {from}–{to} of {total}"));
+    if scope == TaskListScope::Today && older_hidden > 0 {
+        body.push_str(&format!(" ({older_hidden} older hidden)"));
     }
-    sanitize(&out, &[])
+    body.push('\n');
+    let text = format!("{HTML_MARK}{}", sanitize_full(&body, &[]));
+    let markup = tasks_keyboard(scope, page, pages, slice.len(), failed_all);
+    (text, markup)
+}
+
+fn scope_token(scope: TaskListScope) -> &'static str {
+    match scope {
+        TaskListScope::Today => "today",
+        TaskListScope::Days7 => "7d",
+        TaskListScope::Failed => "fail",
+        TaskListScope::All => "all",
+    }
+}
+
+fn parse_scope_token(s: &str) -> Option<TaskListScope> {
+    match s {
+        "today" => Some(TaskListScope::Today),
+        "7d" => Some(TaskListScope::Days7),
+        "fail" => Some(TaskListScope::Failed),
+        "all" => Some(TaskListScope::All),
+        _ => None,
+    }
+}
+
+fn tasks_keyboard(
+    scope: TaskListScope,
+    page: usize,
+    pages: usize,
+    shown: usize,
+    failed_all: usize,
+) -> Value {
+    let tok = scope_token(scope);
+    let mut inspect = Vec::new();
+    for i in 0..shown.min(4) {
+        inspect.push(json!({
+            "text": format!("Inspect #{}", page * TASK_PAGE + i + 1),
+            "callback_data": format!("ti:{tok}:{page}:{i}"),
+        }));
+    }
+    let tab = |id: &str, label: String, on: bool| {
+        json!({
+            "text": if on { format!("{label} ●") } else { label },
+            "callback_data": id,
+        })
+    };
+    let mut rows = Vec::new();
+    if !inspect.is_empty() {
+        rows.push(Value::Array(inspect));
+    }
+    rows.push(json!([
+        tab("ts:today:0", "Today".into(), scope == TaskListScope::Today),
+        tab("ts:7d:0", "7d".into(), scope == TaskListScope::Days7),
+        tab(
+            "ts:fail:0",
+            format!("Failed ({failed_all})"),
+            scope == TaskListScope::Failed
+        ),
+        tab("ts:all:0", "All".into(), scope == TaskListScope::All),
+    ]));
+    let mut nav = Vec::new();
+    if page > 0 {
+        nav.push(json!({
+            "text": "◀ Prev",
+            "callback_data": format!("ts:{tok}:{}", page - 1),
+        }));
+    }
+    if page + 1 < pages {
+        nav.push(json!({
+            "text": "Next ▶",
+            "callback_data": format!("ts:{tok}:{}", page + 1),
+        }));
+    }
+    if !nav.is_empty() {
+        rows.push(Value::Array(nav));
+    }
+    json!({ "inline_keyboard": rows })
+}
+
+pub(super) fn tasks_nav_callback(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    edit: Option<i64>,
+) -> Option<Outgoing> {
+    let mut parts = data.split(':');
+    let kind = parts.next()?;
+    if kind == "ts" {
+        let scope = parse_scope_token(parts.next()?)?;
+        let page: usize = parts.next()?.parse().unwrap_or(0);
+        return Some(tasks_outgoing(shared, chat, scope, None, page, edit));
+    }
+    if kind == "ti" {
+        let scope = parse_scope_token(parts.next()?)?;
+        let page: usize = parts.next()?.parse().unwrap_or(0);
+        let idx: usize = parts.next()?.parse().unwrap_or(0);
+        let key = task_key_at(shared, scope, page, idx);
+        let text = match key {
+            Some(k) => format_task(shared, &k),
+            None => "that task is not on this page".into(),
+        };
+        return Some(Outgoing {
+            chat_id: chat,
+            text,
+            markup: None,
+            edit_message_id: None,
+        });
+    }
+    None
+}
+
+fn task_key_at(shared: &Shared, scope: TaskListScope, page: usize, idx: usize) -> Option<String> {
+    let rows = listed_tasks(shared, scope, None);
+    let start = page * TASK_PAGE;
+    rows.get(start + idx).map(|t| t.key.clone())
+}
+
+fn listed_tasks(shared: &Shared, scope: TaskListScope, repo: Option<&str>) -> Vec<crate::db::Task> {
+    let cfg = shared.config.read().unwrap().clone();
+    let utc = utc_tz();
+    let now = Timestamp::now();
+    let start_today = utc.start_of_today();
+    let start_7d = now - jiff::SignedDuration::from_hours(24 * 7);
+    let mut rows = Vec::new();
+    for t in shared.db.list_tasks().unwrap_or_default() {
+        if let Some(f) = repo {
+            if !cfg.task_matches_repo(&t, f) {
+                continue;
+            }
+        }
+        let updated = crate::rfc3339::parse(&t.updated);
+        let sticky = t.status == "running" || t.status == "queued" || t.status == "held";
+        let failing = matches!(
+            t.status.as_str(),
+            "failed" | "needs_attention" | "cancelled"
+        );
+        let keep = match scope {
+            TaskListScope::All => true,
+            TaskListScope::Failed => failing,
+            TaskListScope::Today => sticky || updated.is_some_and(|u| u >= start_today),
+            TaskListScope::Days7 => sticky || updated.is_some_and(|u| u >= start_7d),
+        };
+        if keep {
+            rows.push(t);
+        }
+    }
+    rows
+}
+
+fn format_status_providers_html(v: &Value) -> String {
+    let mut out = String::new();
+    let Some(ps) = v.get("providers").and_then(|p| p.as_array()) else {
+        return out;
+    };
+    for p in ps {
+        let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("-");
+        let on = p.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        let inflight = p.get("inflight").and_then(|x| x.as_u64()).unwrap_or(0);
+        let max = p.get("max_parallel").and_then(|x| x.as_u64()).unwrap_or(0);
+        let cooling = p.get("cooling").and_then(|x| x.as_bool()).unwrap_or(false);
+        let skip = p.get("skip_new").and_then(|x| x.as_bool()).unwrap_or(false);
+        let degraded = p.get("degraded").and_then(|x| x.as_bool()).unwrap_or(false);
+        let dot = if !on {
+            "🔴"
+        } else if cooling || skip || degraded {
+            "🟡"
+        } else {
+            "🟢"
+        };
+        let mut bits = vec![on_off(on).to_string(), format!("{inflight}/{max}")];
+        if cooling {
+            bits.push("cooling".into());
+        }
+        if skip {
+            bits.push("skipping new".into());
+        }
+        if degraded {
+            bits.push("degraded".into());
+        }
+        let usage = p.get("usage").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(line) = human_usage_line(usage) {
+            bits.push(line);
+        } else if on {
+            bits.push("usage not reported".into());
+        }
+        let joined = bits.join(" · ");
+        if let Some(reset) = json_nonempty_str(p.get("quota_reset")).and_then(human_reset_date) {
+            if !joined.to_ascii_lowercase().contains("reset") {
+                bits.push(format!("resets {reset}"));
+            }
+        }
+        out.push_str(&format!(
+            "{dot} {} — {}\n",
+            html_escape(name),
+            html_escape(&bits.join(" · "))
+        ));
+    }
+    out
+}
+
+fn utc_tz() -> crate::tz::DisplayTz {
+    crate::tz::DisplayTz::parse("UTC").expect("UTC")
 }
 
 pub(super) fn format_task(shared: &Shared, key: &str) -> String {

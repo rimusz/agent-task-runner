@@ -54,6 +54,7 @@ pub(super) fn handle_providers<'a>(
             chat_id: chat,
             text: format_providers(shared),
             markup: None,
+            edit_message_id: None,
         };
     }
     let path = &shared.config_path;
@@ -199,6 +200,7 @@ pub(super) fn handle_config<'a>(
                     chat_id: chat,
                     text: sanitize(&format!("{key} = {v}"), &[]),
                     markup: None,
+                    edit_message_id: None,
                 },
                 Err(e) => fail(chat, e),
             }
@@ -227,6 +229,7 @@ pub(super) fn usage(chat: i64, text: &str) -> Outgoing {
         chat_id: chat,
         text: format!("usage: {text}"),
         markup: None,
+        edit_message_id: None,
     }
 }
 
@@ -235,6 +238,7 @@ pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
         chat_id: chat,
         text: sanitize(&format!("{e:#}"), &[]),
         markup: None,
+        edit_message_id: None,
     }
 }
 
@@ -257,6 +261,7 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
                 {"text": "Cancel", "callback_data": format!("n:{id}")},
             ]]
         })),
+        edit_message_id: None,
     }
 }
 
@@ -266,6 +271,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
             chat_id: chat,
             text: run_doctor_text(shared),
             markup: None,
+            edit_message_id: None,
         };
     }
     if let Some(key) = data.strip_prefix("cx:") {
@@ -275,6 +281,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
                 chat_id: chat,
                 text: "that button is not for this chat".into(),
                 markup: None,
+                edit_message_id: None,
             };
         }
         let text = match shared.cancel(key, false) {
@@ -285,6 +292,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
             chat_id: chat,
             text: sanitize(&text, &[]),
             markup: None,
+            edit_message_id: None,
         };
     }
     let mut parts = data.split(':');
@@ -295,6 +303,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
             chat_id: chat,
             text: "that confirmation expired".into(),
             markup: None,
+            edit_message_id: None,
         };
     };
     if yn != "y" {
@@ -302,6 +311,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
             chat_id: chat,
             text: "cancelled".into(),
             markup: None,
+            edit_message_id: None,
         };
     }
     let redact = match &p.action {
@@ -383,6 +393,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
         chat_id: chat,
         text: sanitize(&text, &secrets),
         markup: None,
+        edit_message_id: None,
     }
 }
 

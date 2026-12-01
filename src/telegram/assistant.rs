@@ -88,6 +88,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             chat_id: chat,
             text: format!("unknown provider {name}; configured: {}", names.join(", ")),
             markup: None,
+            edit_message_id: None,
         };
     }
     if rest.is_empty() {
@@ -95,6 +96,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             chat_id: chat,
             text: format!("usage: @{name} <message>"),
             markup: None,
+            edit_message_id: None,
         };
     }
     if !cfg.telegram.assistant.enabled {
@@ -118,6 +120,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                 chat_id: chat,
                 text: format!("assistant provider: {current}"),
                 markup: None,
+                edit_message_id: None,
             }
         }
         Some(name) => {
@@ -127,6 +130,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                     chat_id: chat,
                     text: format!("unknown provider {name}; configured: {}", names.join(", ")),
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
@@ -134,12 +138,14 @@ pub(super) fn handle_assistant_cmd<'a>(
                     chat_id: chat,
                     text: format!("{e:#}"),
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             Outgoing {
                 chat_id: chat,
                 text: format!("assistant provider → {name} (this chat)"),
                 markup: None,
+                edit_message_id: None,
             }
         }
     }
@@ -229,6 +235,7 @@ pub(super) fn handle_assistant(
                     SubmitOutcome::Queued => INTERIM_QUEUED_TEXT.to_string(),
                 },
                 markup: None,
+                edit_message_id: None,
             }
         }
         Err(e) => fail(chat, e),
@@ -319,6 +326,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             chat_id: chat,
             text: sanitize(&text, &[]),
             markup: None,
+            edit_message_id: None,
         }];
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
@@ -353,6 +361,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         chat_id: chat,
         text: sanitize_full(&visible, &[]),
         markup: None,
+        edit_message_id: None,
     }];
     for cmd in cmds {
         if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
