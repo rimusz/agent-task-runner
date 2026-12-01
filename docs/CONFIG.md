@@ -65,8 +65,8 @@ reloaded with SIGHUP. `atr config migrate` converts shorthand
 (default `for:atr`), `[dashboard] enabled / bind`, `[telegram]` and
 `[telegram.assistant]`, `[tui] providers`, `[ui] timezone`, `[[provider]]` order and `enabled`, `[mcp]`, `[cache]`,
 `[retry]`, `[restart]`, `[selfheal]`, `[host]`,
-`overflow_on_cap`, `[labels.<name>]` (per-label `run_timeout` /
-`stall_resumes` / `overflow_on_cap` / `notify_agent`),
+`overflow_on_cap`, `liveness_paths`, `[labels.<name>]` (per-label `run_timeout` /
+`stall_resumes` / `overflow_on_cap` / `liveness_paths` / `notify_agent`),
 `[notify.tincan]`,
 `[[source]]`, `max_prompt_bytes` (default `256k`; CLI/HTTP/MCP prompts and
 inbox files).
@@ -635,6 +635,11 @@ clears the schedule and starts again.
 ### Heartbeat and stalls
 
 ```toml
+# Optional extra directories whose recent file writes count as heartbeat
+# liveness (e.g. detached proof/test evidence written outside the worktree).
+# Precedence: task > [labels.<name>] > global. Empty by default.
+# liveness_paths = ["~/nixer-qa"]
+
 [[provider]]
 name = "grok"
 kind = "grok"
@@ -647,13 +652,35 @@ heartbeat_timeout = "10m"     # default; also accepted as [provider.health]
 ```
 
 After the CLI has produced output, atr treats a quiet stdout as a stall only
-when the process tree is also idle (no CPU/IO on the CLI or its descendants)
-and the worktree has no recent file writes. A long-running child the agent
-started (test driver, build) keeps the run alive. There is no per-task
-heartbeat override; set it on the provider. A stall retry of the same session
-reuses the worktree as-is (no checkout/reset) while that task still owns the
-pool slot. A new task never checks out a slot a live task owns; it takes
-another slot or waits. When it does land on a free slot, it prepares the tree.
+when all of the following are idle:
+
+- the CLI process tree (no CPU/IO growth on the CLI or its descendants);
+- the task worktree (no file writes newer than the last event/check, skipping
+  `.git/` and `.atr/`);
+- configured `liveness_paths` (no file writes newer than the last event/check,
+  bounded walk up to depth 8 and 4,000 entries per path, symlinks skipped);
+- any pending Claude Code `ScheduleWakeup` wait window.
+
+A long-running child the agent started (test driver, build) keeps the run
+alive, and detached runners that write evidence outside the worktree keep it
+alive when their output directory is listed in `liveness_paths`. Set
+`liveness_paths` globally, per label in `[labels.<name>]`, or per task via
+`--liveness-path` (repeatable on `atr add` / `atr submit`) or HTTP/MCP
+`liveness_paths` (precedence: **task > label > global**; an explicit empty
+list overrides inherited paths).
+
+For `kind = "claude"` providers, when the CLI's last tool event is
+`ScheduleWakeup` with a positive delay (`delaySeconds`), atr treats silence as
+live until `wake_time + 2m` grace, capped at `run_timeout`. The pending wakeup
+clears as soon as another tool runs, the `ScheduleWakeup` tool call errors,
+`stop = true` is sent, or a new user turn arrives. Startup timeout (silence
+before the first output) is unchanged.
+
+There is no per-task heartbeat override; set it on the provider. A stall retry
+of the same session reuses the worktree as-is (no checkout/reset) while that
+task still owns the pool slot. A new task never checks out a slot a live task
+owns; it takes another slot or waits. When it does land on a free slot, it
+prepares the tree.
 
 ### Run wall-clock cap
 
@@ -680,6 +707,7 @@ global / provider default**.
 [labels.proof]
 run_timeout = "3h"
 stall_resumes = 4
+# liveness_paths = ["~/nixer-qa"]
 # overflow_on_cap = false
 # notify_agent = "nixer"   # [notify.tincan] owner for this label
 

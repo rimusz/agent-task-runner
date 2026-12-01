@@ -91,6 +91,9 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
+        /// Extra directory whose recent file writes count as heartbeat liveness (repeatable).
+        #[arg(long = "liveness-path", value_name = "PATH")]
+        liveness_paths: Vec<String>,
     },
     /// Enqueue a generic task (prompt + optional workspace). No issue number.
     Add {
@@ -161,6 +164,9 @@ enum Cmd {
         /// `--loop-flows` and a brief `loop-flows:` line are both absent.
         #[arg(long, value_name = "N")]
         pr: Option<u64>,
+        /// Extra directory whose recent file writes count as heartbeat liveness (repeatable).
+        #[arg(long = "liveness-path", value_name = "PATH")]
+        liveness_paths: Vec<String>,
     },
     /// One-shot in-process turn for CI and scripts (`atr serve` is not required).
     /// Never opens the interactive TUI.
@@ -861,7 +867,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             run_timeout,
             stall_resumes,
             overflow_on_cap,
+            liveness_paths,
         } => {
+            let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
             let text = read_body(body, body_file)?;
             let cfg = load_config(&path)?;
             let auth = atr::mcp::auth_header(&cfg.mcp);
@@ -881,6 +889,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 run_timeout: run_timeout.as_deref(),
                 stall_resumes,
                 overflow_on_cap,
+                liveness_paths: liveness_paths.as_deref(),
             }) {
                 return Ok(match status {
                     200 => ExitCode::SUCCESS,
@@ -903,6 +912,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     run_timeout: run_timeout.clone().unwrap_or_default(),
                     stall_resumes,
                     overflow_on_cap,
+                    liveness_paths,
                     ..atr::SubmitOpts::default()
                 },
             )? {
@@ -939,7 +949,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             overflow_on_cap,
             loop_flows,
             pr,
+            liveness_paths,
         } => {
+            let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
             let needs = atr::task::parse_needs(&needs)?;
             let text = if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
                 if body.is_some() || body_file.is_some() {
@@ -1046,6 +1058,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 overflow_on_cap,
                 loop_flows: loop_flows.as_deref(),
                 pr,
+                liveness_paths: liveness_paths.as_deref(),
             }) {
                 println!("{key}");
                 return Ok(match status {
@@ -1082,6 +1095,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     loop_flows,
                     pr,
                     changed_files: None,
+                    liveness_paths,
                 },
                 model.as_deref(),
             )?;
@@ -1784,6 +1798,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 overflow_on_cap: None,
                 loop_flows: None,
                 pr: None,
+                liveness_paths: None,
             }) {
                 println!("{key}");
                 return Ok(match status {

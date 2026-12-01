@@ -156,6 +156,8 @@ pub struct SubmitOpts {
     /// Changed files for derivation. `None` lists them with `gh` when needed.
     /// `Some` is used as-is and never fetches.
     pub changed_files: Option<Vec<String>>,
+    /// Per-task extra heartbeat liveness directories. `None` = inherit.
+    pub liveness_paths: Option<Vec<String>>,
 }
 
 impl Shared {
@@ -370,6 +372,9 @@ impl Shared {
             if !d.flows.is_empty() || !d.note.is_empty() {
                 self.db.set_loop_flows(key, &d.flows, &d.note)?;
             }
+        }
+        if let Some(paths) = opts.liveness_paths.as_deref() {
+            self.db.set_liveness_paths(key, Some(paths))?;
         }
         if let Some(h) = opts
             .provider_hint

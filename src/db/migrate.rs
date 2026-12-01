@@ -419,6 +419,7 @@ impl Db {
             "ALTER TABLE tasks ADD COLUMN loop_flows_note TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN liveness_paths TEXT", []);
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS owners (

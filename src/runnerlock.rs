@@ -125,9 +125,13 @@ fn collect(cfg: &Config, key: &str, root: u32) -> Batch {
         if let Some(meta) = read_meta(path) {
             if meta.owner == key {
                 owned = true;
-                pids.extend(meta.pids.iter().copied());
-                for pid in &meta.pids {
-                    pids.extend(crate::runner::descendant_pids(*pid));
+                let protected = protected_pids();
+                for &pid in &meta.pids {
+                    if pid <= 1 || protected.contains(&pid) {
+                        continue;
+                    }
+                    pids.push(pid);
+                    pids.extend(crate::runner::descendant_pids(pid));
                 }
                 port = meta.port;
                 if let Some(port) = port {
@@ -186,6 +190,9 @@ fn release_locked(cfg: &Config, key: &str) {
                 owned = true;
                 let protected = protected_pids();
                 for pid in meta.pids {
+                    if pid <= 1 || protected.contains(&pid) {
+                        continue;
+                    }
                     note(&mut attr, pid, &protected);
                     for child in crate::runner::descendant_pids(pid) {
                         note(&mut attr, child, &protected);
@@ -359,6 +366,9 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
         let protected = protected_pids();
         let mut attr = BTreeMap::new();
         for pid in meta.pids {
+            if pid <= 1 || protected.contains(&pid) {
+                continue;
+            }
             note(&mut attr, pid, &protected);
             for child in crate::runner::descendant_pids(pid) {
                 note(&mut attr, child, &protected);
@@ -1088,6 +1098,7 @@ except Exception:
             None,
             false,
             &files,
+            &[],
         ))
         .unwrap()
     }
@@ -1295,8 +1306,23 @@ except Exception:
         let handle = std::thread::spawn(move || {
             let db = Db::open(&cfg.state_db).unwrap();
             block_on(crate::runner::run_cli(
-                &db, &cfg, &provider, &worktree, "ping", None, true, run_id, 0, &key, kill2, None,
-                None, None, false, &files,
+                &db,
+                &cfg,
+                &provider,
+                &worktree,
+                "ping",
+                None,
+                true,
+                run_id,
+                0,
+                &key,
+                kill2,
+                None,
+                None,
+                None,
+                false,
+                &files,
+                &[],
             ))
         });
         let start = std::time::Instant::now();
@@ -1453,10 +1479,15 @@ except Exception:
     fn does_not_kill_this_process_when_listed_in_the_lock() {
         let w = world("exit0", true, fast());
         let sleeper = spawn_sleeper(&w.kills);
+        let unrelated = spawn_sleeper(&w.kills);
         let self_pid = std::process::id();
         write_lock(&w.lock, &w.key, self_pid, &[self_pid, sleeper]);
         release_for_task(&w.cfg, &w.key);
         assert!(crate::db::pid_alive(i64::from(self_pid)));
+        assert!(
+            crate::db::pid_alive(i64::from(unrelated)),
+            "protected pid must not have its unrelated descendants reaped"
+        );
         wait_dead(sleeper);
         assert!(!w.lock.exists());
     }
