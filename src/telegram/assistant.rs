@@ -221,11 +221,11 @@ pub(super) fn handle_assistant(
                     .db
                     .set_provider_session(&key, Some(&pin), existing_sid.as_deref());
             }
-            let label = (!pin.is_empty()).then(|| provider_label_for(shared, &pin));
+            let name = configured_agent_name(shared);
             Outgoing {
                 chat_id: chat,
                 text: match outcome {
-                    SubmitOutcome::Accepted => interim_working_text(label.as_deref()),
+                    SubmitOutcome::Accepted => interim_working_text(Some(&name)),
                     SubmitOutcome::Queued => INTERIM_QUEUED_TEXT.to_string(),
                 },
                 markup: None,

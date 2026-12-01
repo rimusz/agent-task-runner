@@ -193,8 +193,11 @@ pub(super) fn edit_message(
     }
 }
 
-/// Prefix marking the assistant's interim "on it" message.
+/// Prefix marking the assistant's interim "thinking" message.
 pub const INTERIM_PREFIX: &str = "⏳";
+
+/// Shown when `[telegram.agent] name` is empty.
+const THINKING_NAME_FALLBACK: &str = "Atr";
 
 pub(super) fn interim_meta_key(chat: i64) -> String {
     format!("telegram_interim:{chat}")
@@ -210,10 +213,23 @@ pub fn provider_label(name: &str, model: &str) -> String {
     }
 }
 
-pub fn interim_working_text(label: Option<&str>) -> String {
-    match label {
-        Some(l) => format!("{INTERIM_PREFIX} {l} is on it…"),
-        None => format!("{INTERIM_PREFIX} on it…"),
+/// Interim line while a turn is in flight. `agent_name` is `[telegram.agent] name`.
+/// Provider and model stay off this line. Empty name falls back to "Atr".
+pub fn interim_working_text(agent_name: Option<&str>) -> String {
+    let name = agent_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(THINKING_NAME_FALLBACK);
+    format!("{INTERIM_PREFIX} {name} is thinking…")
+}
+
+pub(super) fn configured_agent_name(shared: &Shared) -> String {
+    let cfg = shared.config.read().unwrap();
+    let name = cfg.telegram.agent.name.trim();
+    if name.is_empty() {
+        THINKING_NAME_FALLBACK.to_string()
+    } else {
+        name.to_string()
     }
 }
 
@@ -225,15 +241,6 @@ pub fn interim_done_text(provider: &str, secs: u64, ok: bool) -> String {
     } else {
         format!("✗ {provider} · {secs}s")
     }
-}
-
-pub(super) fn provider_label_for(shared: &Shared, name: &str) -> String {
-    let cfg = shared.config.read().unwrap();
-    let model = cfg
-        .provider(name)
-        .map(|p| p.model.clone())
-        .unwrap_or_default();
-    provider_label(name, &model)
 }
 
 pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
@@ -255,10 +262,7 @@ pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) 
     let mut text = o.text;
     let interim = text.starts_with(INTERIM_PREFIX);
     if interim && text != INTERIM_QUEUED_TEXT {
-        // Provider may already be picked by the time we send.
-        if let Some(p) = inflight_provider(shared, &assistant_task_key(o.chat_id)) {
-            text = interim_working_text(Some(&provider_label_for(shared, &p)));
-        }
+        text = interim_working_text(Some(&configured_agent_name(shared)));
     }
     if let Some(html) = text.strip_prefix(HTML_MARK) {
         let body = sanitize(html, &[&token]);
@@ -314,7 +318,8 @@ pub fn assistant_started(shared: &Shared, key: &str, provider: &str) {
     let Some((id, t, old)) = interim_get(shared, chat) else {
         return;
     };
-    let text = interim_working_text(Some(&provider_label_for(shared, provider)));
+    let _ = provider;
+    let text = interim_working_text(Some(&configured_agent_name(shared)));
     if old != text && edit_message(&cfg, &token, chat, id, &text, Some(cancel_markup(key))) {
         let _ = shared
             .db

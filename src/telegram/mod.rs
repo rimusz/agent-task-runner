@@ -40,8 +40,8 @@ pub use client::{
 #[cfg(test)]
 pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};
 use client::{
-    finish_interim, inflight_provider, provider_label_for, send_all, send_one, send_one_markdown,
-    send_outgoing,
+    configured_agent_name, finish_interim, inflight_provider, send_all, send_one,
+    send_one_markdown, send_outgoing,
 };
 pub use commands::handle_update;
 pub(crate) use commands::strip_bot_mention;

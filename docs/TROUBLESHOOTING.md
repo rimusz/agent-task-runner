@@ -119,6 +119,8 @@ out `[retry]` backoff. `atr status --json` shows `retry_reason` /
 `retry_next_at`. `atr retry <key>` starts now. Turn the feature off with
 `atr config set retry.enabled false`.
 
+**`git worktree add failed` and git says the path is a missing but already registered worktree.** The checkout directory was removed while git still had it registered (often prunable). atr prunes worktrees in that repo and retries the add once. You do not need to run `git worktree prune` by hand. If it still fails, the path exists and is not a worktree atr can reuse, or another live task owns the slot.
+
 **Task result says `interrupted by atr restart; resuming`.** Serve restarted
 while the turn was in flight. The task is queued again on the same
 worktree/session; the next turn starts with a recovery note. The pool slot
@@ -322,7 +324,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   notifies is redacted (`ghp_`/`github_pat_`, long `sk-` keys, Telegram
   bot tokens, `KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=`, Bearer). Ordinary
   lines such as `listen=127.0.0.1:9` stay intact.
-- Assistant timed out / "⏳ working" never finished: that chat's
+- Assistant timed out / "⏳ <name> is thinking…" never finished: that chat's
   `tg<chat>` run failed only. The provider is **not** marked degraded
   (other grok/claude tasks keep running). Send the message again.
 - `telegram reachability` / `telegram:` status line / dashboard banner:
