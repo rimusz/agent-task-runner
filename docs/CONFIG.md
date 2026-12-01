@@ -132,7 +132,8 @@ Sign in by running `agy` (SSH prints a Google URL). Doctor does not start
 that flow. When a run ends on a Gemini (or later family) quota limit, atr
 cools only that model and retries the same task on the next
 `fallback_models` entry (default `claude-sonnet-5-5-medium`, then
-`gpt-oss-120b`). The provider cools and fails over only after every model
+`claude-opus-5-5-medium`). A signed-in `agy models` listing has no OpenAI
+id, so OpenAI is not in the default chain. The provider cools and fails over only after every model
 in that list is cooling. A cooldown is per model, so a Gemini window does
 not block Claude-on-agy. `fallback_models = []` turns the chain off. Omit
 the key to keep the default. The active model shows in `atr status` (name
@@ -141,7 +142,7 @@ column), `atr providers`, and the dashboard model cell.
 [[provider]]
 name = "agy"
 kind = "agy"
-fallback_models = ["claude-sonnet-5-5-medium", "gpt-oss-120b"]
+fallback_models = ["claude-sonnet-5-5-medium", "claude-opus-5-5-medium"]
 ``` API-key mode is `modelProvider: "gemini"` in
 `~/.gemini/antigravity-cli/settings.json` plus `GEMINI_API_KEY` (set/unset
 only). ADC is `AGY_ADC_AUTH=true`. Docs:

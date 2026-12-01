@@ -1,7 +1,8 @@
 //! Per-model cooldown for one provider that serves several quota families.
-//! Antigravity (`agy`) keeps running on Claude, then an OpenAI model, after
-//! the Gemini quota is exhausted. The provider cools only when every model
-//! in the chain is cooling.
+//! Antigravity (`agy`) keeps running on Claude Sonnet, then Claude Opus,
+//! after the Gemini quota is exhausted. The provider cools only when every
+//! model in the chain is cooling. A signed-in `agy models` listing currently
+//! has no OpenAI id, so the default chain does not include one.
 
 use crate::config::Provider;
 use crate::db::Db;
@@ -9,12 +10,12 @@ use crate::providers::ErrorClass;
 use anyhow::Result;
 use std::time::Duration;
 
-/// Ordered Claude then OpenAI slugs. Confirmed as contiguous ids in the Mini
-/// `agy` binary and in the Antigravity headless model list (Gemini) / Cloud
-/// Code model ids (Claude effort tiers). `gpt-oss-120b` is the OpenAI-family
-/// id prefixed in that binary (`gpt-oss-120b-maas`). Override with
+/// Ordered Claude ids from a signed-in `agy models` listing on the Mini
+/// (2026-12-01): `claude-sonnet-5-5-medium`, then `claude-opus-5-5-medium`.
+/// That listing has Gemini and Claude effort tiers only. There is no OpenAI
+/// model, so an OpenAI fallback is not possible. Override with
 /// `fallback_models` when `agy models` shows different slugs.
-pub const AGY_DEFAULT_FALLBACK: &[&str] = &["claude-sonnet-5-5-medium", "gpt-oss-120b"];
+pub const AGY_DEFAULT_FALLBACK: &[&str] = &["claude-sonnet-5-5-medium", "claude-opus-5-5-medium"];
 
 /// Empty model means the CLI default, which for agy is a Gemini model.
 pub fn family(model: &str) -> &'static str {
@@ -175,7 +176,7 @@ mod tests {
 
     #[test]
     fn all_models_exhausted_cools_the_provider_for_failover() {
-        let p = agy(&["claude-sonnet-5-5-medium", "gpt-oss-120b"]);
+        let p = agy(AGY_DEFAULT_FALLBACK);
         let db = mem();
         let until = cooldown_until(Duration::from_secs(600));
         assert_eq!(
@@ -186,9 +187,9 @@ mod tests {
             note_limit(&db, &p, "claude-sonnet-5-5-medium", &until)
                 .unwrap()
                 .as_deref(),
-            Some("gpt-oss-120b")
+            Some("claude-opus-5-5-medium")
         );
-        assert!(note_limit(&db, &p, "gpt-oss-120b", &until)
+        assert!(note_limit(&db, &p, "claude-opus-5-5-medium", &until)
             .unwrap()
             .is_none());
         assert!(select_model(&db, &p).unwrap().is_none());

@@ -130,7 +130,7 @@ detected and signed in) plus those OpenCode picks.
 | Grok Build | `grok` | `grok` |
 | Cursor CLI | `cursor-agent` | `cursor` |
 | Codex | `codex` | `codex` |
-| Antigravity CLI | `agy` | `agy` (Gemini quota walks `fallback_models`, Claude then OpenAI, before the provider cools) |
+| Antigravity CLI | `agy` | `agy` (Gemini quota walks `fallback_models`, `claude-sonnet-5-5-medium` then `claude-opus-5-5-medium`, before the provider cools) |
 | Gemini CLI (legacy) | `gemini` | `gemini` |
 | OpenCode | `opencode` | `opencode` |
 
