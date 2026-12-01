@@ -64,6 +64,7 @@ Known flaky: none. Root-caused and fixed (do not reintroduce):
 - Read-then-write status races with the scheduler: use atomic conditional updates (`Db::queue_unless_running`, `claim_task`), never `get_task` + `set_status`.
 - HTTP handlers that reject before reading the request body must drain it first, or the client can get RST and lose the response body.
 - Tests use their own temp dir for every path (no shared `/tmp/...` files), `127.0.0.1:0` ports, and wait on conditions (`Harness::wait_until`) rather than fixed sleeps.
+- `runnerlock` test cleanup must not `SIGKILL` a pid it stored earlier unless `owner::owner_alive` still matches the start token captured when that process was spawned. Parallel tests reuse pids quickly; a bare kill made `probe::tests::probe_cases` die with "killed by signal" and `heartbeat_reaps_setsid_orphan_after_lock_dir_is_gone` return `failed` (signal exit) instead of `stalled`.
 
 If a test fails intermittently, find the cause; do not add sleeps, bump timeouts or `#[ignore]` it.
 

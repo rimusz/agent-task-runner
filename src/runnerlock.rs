@@ -755,7 +755,8 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::Mutex as StdMutex;
 
-    struct KillOnDrop(StdMutex<Vec<u32>>);
+    /// `(pid, start token)` captured when we first observed that process.
+    struct KillOnDrop(StdMutex<Vec<(u32, String)>>);
 
     impl KillOnDrop {
         fn new() -> Self {
@@ -763,18 +764,33 @@ mod tests {
         }
 
         fn track(&self, pid: u32) {
-            self.0.lock().unwrap().push(pid);
+            if pid <= 1 {
+                return;
+            }
+            // Record identity now. Drop runs after the stand-in has exited, and
+            // the kernel reuses that pid for another test's child (probe hang
+            // shell, a later CLI). SIGKILL on the bare pid number kills that
+            // unrelated process: probe then sees "killed by signal", and a
+            // heartbeat fixture's CLI dies as "failed" instead of "stalled".
+            let Some(token) = crate::owner::process_start_token(i64::from(pid)) else {
+                return;
+            };
+            if token.is_empty() {
+                return;
+            }
+            self.0.lock().unwrap().push((pid, token));
         }
     }
 
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            for pid in self.0.get_mut().unwrap().drain(..) {
-                if pid > 1 {
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
-                        libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
-                    }
+            for (pid, token) in self.0.get_mut().unwrap().drain(..) {
+                if pid <= 1 || !crate::owner::owner_alive(i64::from(pid), &token) {
+                    continue;
+                }
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                    libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
                 }
             }
         }
@@ -794,14 +810,12 @@ mod tests {
 
     impl Drop for World {
         fn drop(&mut self) {
+            // Hand the pidfile pid to KillOnDrop, which signals only when the
+            // start token still matches. Killing the raw number after the
+            // orphan has been reaped hits whatever process reused that pid.
             if let Ok(text) = fs::read_to_string(&self.pidfile) {
                 if let Ok(pid) = text.trim().parse::<u32>() {
-                    if pid > 1 {
-                        unsafe {
-                            libc::kill(pid as i32, libc::SIGKILL);
-                            libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
-                        }
-                    }
+                    self.kills.track(pid);
                 }
             }
         }
