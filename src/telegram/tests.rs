@@ -1275,7 +1275,8 @@ cli = "/bin/true"
 
     let at = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"@grok how do I add kimi?"}});
     let out = handle_update(&shared, &at).unwrap();
-    assert!(out[0].text.contains("on it"), "{}", out[0].text);
+    assert!(out[0].text.contains("is thinking"), "{}", out[0].text);
+    assert!(!out[0].text.contains("grok"), "{}", out[0].text);
     let t = shared.db.get_task("tg42").unwrap().unwrap();
     assert_eq!(t.provider_hint, "grok");
     let pending = shared.db.pending_messages("tg42").unwrap();
@@ -1356,7 +1357,7 @@ fn free_text_assistant_submits_and_resumes() {
     shared.config.write().unwrap().telegram.assistant.enabled = true;
     let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"how do I add kimi?"}});
     let out = handle_update(&shared, &upd).unwrap();
-    assert_eq!(out[0].text, "⏳ on it…");
+    assert_eq!(out[0].text, "⏳ atr is thinking…");
     let task = shared.db.get_task("tg42").unwrap().unwrap();
     assert_eq!(task.status, "queued");
     let pending = shared.db.pending_messages("tg42").unwrap();
@@ -1711,11 +1712,10 @@ mod send_retry {
     fn interim_texts_are_short() {
         assert_eq!(provider_label("claude", "opus"), "claude (opus)");
         assert_eq!(provider_label("claude", ""), "claude");
-        assert_eq!(
-            interim_working_text(Some("claude (opus)")),
-            "⏳ claude (opus) is on it…"
-        );
-        assert_eq!(interim_working_text(None), "⏳ on it…");
+        assert_eq!(interim_working_text(Some("Atr")), "⏳ Atr is thinking…");
+        assert_eq!(interim_working_text(Some("  ")), "⏳ Atr is thinking…");
+        assert_eq!(interim_working_text(None), "⏳ Atr is thinking…");
+        assert_eq!(interim_working_text(Some("Ops")), "⏳ Ops is thinking…");
         assert_eq!(interim_done_text("claude", 6, true), "✓ claude · 6s");
         assert!(INTERIM_QUEUED_TEXT.starts_with(INTERIM_PREFIX));
     }

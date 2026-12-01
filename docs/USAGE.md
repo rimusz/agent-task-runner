@@ -201,7 +201,7 @@ If you type a normal sentence (not a `/command`), the assistant answers. Prefix 
 
 Telegram-originated CLI runs (and the host workspace) get best-effort deny rules (`rm -rf`, force-push, `sudo`, …) mapped onto grok `--deny`, claude `--disallowedTools`, and codex workspace-write. cursor-agent and spark have no matching flag. Optional `[telegram.deny] wrapper = true` PATH-prepends git/rm/launchctl/sudo shims. This is not a hard guarantee — GitHub branch protection is the backstop.
 
-The assistant uses `[telegram.assistant] provider`, or the first available provider, unless this chat set `/assistant` or the message started with `@provider`. To give it a fallback order, set `providers`: each turn takes the first listed provider that is enabled and not busy, cooling down, rate-limited or at quota, and moves down the list if a run fails. The "⏳ working" message, `atr status` and the dashboard name the provider actually used.
+The assistant uses `[telegram.assistant] provider`, or the first available provider, unless this chat set `/assistant` or the message started with `@provider`. To give it a fallback order, set `providers`: each turn takes the first listed provider that is enabled and not busy, cooling down, rate-limited or at quota, and moves down the list if a run fails. While a turn runs, Telegram shows "⏳ <name> is thinking…" (`[telegram.agent] name`, or "Atr") with no provider or model. `atr status` and the dashboard still name the provider actually used.
 
 ```bash
 atr config set telegram.assistant.providers '["grok", "codex", "claude"]'
@@ -527,7 +527,7 @@ Commands (allowed private chats only; also registered in the `/` menu via setMyC
 When `[telegram.agent]` is enabled the bot also accepts /whoami, /memory, /remember, /forget, /hub, /swarm, and /label (typed with a leading slash). They are absent while the agent is off. /forget and /label wait for Confirm. /remember does not.
 
 Buttons: GitHub auth-failure and token-expiry alerts carry **Run doctor**; the
-assistant's "⏳ working" message carries **Cancel** (only cancels that chat's
+assistant's "⏳ <name> is thinking…" message (`[telegram.agent] name`, or "Atr") carries **Cancel** (only cancels that chat's
 own assistant task). Button presses need a private chat and an allowed
 `from.id`.
 

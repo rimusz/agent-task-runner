@@ -67,6 +67,77 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Option<String> {
     }
 }
 
+/// True when `git worktree list` still names `dest` (often prunable after the
+/// directory was removed out from under git).
+fn worktree_registered(repo: &Path, dest: &Path) -> bool {
+    let Ok(out) = capture_git()
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "worktree",
+            "list",
+            "--porcelain",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().any(|line| {
+        line.strip_prefix("worktree ").is_some_and(|p| {
+            let path = Path::new(p.trim());
+            path == dest || crate::config::paths_eq(path, dest)
+        })
+    })
+}
+
+/// `git worktree prune` in `repo` when `dest` is gone but still registered.
+fn prune_if_registered_missing(repo: &Path, dest: &Path) -> bool {
+    if dest.exists() || dest_is_git(dest) || !worktree_registered(repo, dest) {
+        return false;
+    }
+    quiet_git()
+        .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `git worktree add` for every pool. A missing-but-registered path (directory
+/// deleted, git still lists it) is pruned and retried once. `-f` is used only
+/// on that retry, and only when `dest` still does not exist.
+fn git_worktree_add(
+    repo: &Path,
+    dest: &Path,
+    flags_before_dest: &[&str],
+    rev: &str,
+) -> Result<std::process::ExitStatus> {
+    let once = |force: bool| -> Result<std::process::ExitStatus> {
+        let mut cmd = quiet_git();
+        cmd.arg("-C").arg(repo).args(["worktree", "add"]);
+        if force {
+            cmd.arg("-f");
+        }
+        cmd.args(flags_before_dest).arg(dest).arg(rev);
+        cmd.status().context("git worktree add")
+    };
+    let _ = prune_if_registered_missing(repo, dest);
+    let status = once(false)?;
+    if status.success() || dest_is_git(dest) {
+        return Ok(status);
+    }
+    if !dest.exists() && worktree_registered(repo, dest) {
+        let _ = quiet_git()
+            .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
+            .status();
+        // Path is absent, so -f cannot clobber a checkout that is still there.
+        return once(true);
+    }
+    Ok(status)
+}
+
 pub fn ensure_worktree(
     repo: &Path,
     root: &Path,
@@ -97,19 +168,7 @@ pub fn ensure_worktree(
             .with_context(|| format!("create worktree parent {}", parent.display()))?;
     }
     let branch = format!("{branch_prefix}/{key}");
-    let status = quiet_git()
-        .args([
-            "-C",
-            &repo.to_string_lossy(),
-            "worktree",
-            "add",
-            "-B",
-            &branch,
-            &dest.to_string_lossy(),
-            main,
-        ])
-        .status()
-        .context("git worktree add")?;
+    let status = git_worktree_add(repo, &dest, &["-B", &branch], main)?;
     if !status.success() {
         if dest.join(".git").exists() {
             return Ok(dest);
@@ -292,18 +351,7 @@ pub fn acquire_pool_worktree(
     }
     detach_branch_elsewhere(repo, &dest, &branch);
     // --detach so two providers can share a task key (branch name) across slots.
-    let status = quiet_git()
-        .args([
-            "-C",
-            &repo.to_string_lossy(),
-            "worktree",
-            "add",
-            "--detach",
-            &dest.to_string_lossy(),
-            main,
-        ])
-        .status()
-        .context("git worktree add pool")?;
+    let status = git_worktree_add(repo, &dest, &["--detach"], main)?;
     if !status.success() {
         if dest.join(".git").exists() {
             reset_pool_slot(&dest, &branch, main)?;
@@ -775,6 +823,41 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn add_recovers_when_registered_worktree_directory_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let pool = acquire_pool_worktree(
+            &repo, &root, "grok", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert!(pool.join(".git").exists(), "{}", pool.display());
+        std::fs::remove_dir_all(&pool).unwrap();
+        assert!(
+            worktree_registered(&repo, &pool),
+            "deleted slot must stay registered until prune"
+        );
+        let again = acquire_pool_worktree(
+            &repo, &root, "grok", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(again, pool);
+        assert!(
+            again.join(".git").exists(),
+            "pool add must succeed after prune"
+        );
+        assert_eq!(current_branch(&again).as_deref(), Some("atr/task-b"));
+
+        let plain = ensure_worktree(&repo, &root, "acme-1", "atr", "main").unwrap();
+        std::fs::remove_dir_all(&plain).unwrap();
+        assert!(worktree_registered(&repo, &plain));
+        let plain_again = ensure_worktree(&repo, &root, "acme-1", "atr", "main").unwrap();
+        assert_eq!(plain_again, plain);
+        assert!(plain_again.join(".git").exists());
     }
 
     #[test]

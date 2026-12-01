@@ -56,7 +56,8 @@ fn run_providers(h: &Harness) -> Vec<String> {
 async fn first_listed_available_provider_is_used_and_named() {
     let h = harness("success", true, &["grok", "claude"]).await;
     let text = ask(&h);
-    assert!(text.to_lowercase().contains("grok"), "{text}");
+    assert!(text.contains("is thinking"), "{text}");
+    assert!(!text.to_lowercase().contains("grok"), "{text}");
     h.wait_status("tg42", &["waiting"], 12000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
     let task = h.shared.db.get_task("tg42").unwrap().unwrap();
@@ -68,7 +69,8 @@ async fn cooling_first_choice_falls_back_to_the_next() {
     let h = harness("success", true, &["grok", "claude"]).await;
     cool(&h, "grok");
     let text = ask(&h);
-    assert!(text.to_lowercase().contains("claude"), "{text}");
+    assert!(text.contains("is thinking"), "{text}");
+    assert!(!text.to_lowercase().contains("claude"), "{text}");
     h.wait_status("tg42", &["waiting"], 12000).await;
     assert_eq!(run_providers(&h), vec!["claude"]);
     // The status/dashboard line names the provider actually used.
@@ -121,7 +123,8 @@ async fn empty_list_keeps_the_single_provider_pin() {
     let h = harness("success", true, &[]).await;
     h.shared.config.write().unwrap().telegram.assistant.provider = "grok".into();
     let text = ask(&h);
-    assert!(text.to_lowercase().contains("grok"), "{text}");
+    assert!(text.contains("is thinking"), "{text}");
+    assert!(!text.to_lowercase().contains("grok"), "{text}");
     h.wait_status("tg42", &["waiting"], 12000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
 }
