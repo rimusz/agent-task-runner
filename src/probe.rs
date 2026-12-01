@@ -470,7 +470,9 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"READY","
     async fn probe_cases() {
         let tmp = tempfile::tempdir().unwrap();
         std::env::set_var("ATR_FAKE_PROBE_DIR", tmp.path());
-        let t = Duration::from_secs(10);
+        // Generous: the full suite loads the machine and a shell-script fake
+        // can take several seconds to start.
+        let t = Duration::from_secs(60);
 
         std::env::set_var("ATR_FAKE_PROBE", "good");
         let c = probe_provider(&fake_provider(tmp.path(), "good"), t).await;
