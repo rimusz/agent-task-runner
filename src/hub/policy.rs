@@ -554,6 +554,11 @@ pub(super) struct ObservedTask {
     /// `updated` within [`OBSERVED_FRESH_HOURS`], so a missed finish or fail
     /// is still caught.
     pub(super) fresh: bool,
+    /// Terminal failure (`failed` / fail outcome on `done` or `waiting`).
+    /// A lone fresh failure still opens a cycle so the missed wake is sent.
+    /// A lone fresh success does not: verdict waits for the other lane and
+    /// would block a new claim while one host is down.
+    pub(super) terminal_fail: bool,
 }
 
 pub(super) fn updated_is_fresh(updated: Option<jiff::Timestamp>) -> bool {
@@ -562,4 +567,47 @@ pub(super) fn updated_is_fresh(updated: Option<jiff::Timestamp>) -> bool {
     };
     let age = jiff::Timestamp::now().duration_since(updated);
     age <= jiff::SignedDuration::from_hours(OBSERVED_FRESH_HOURS)
+}
+
+pub(super) fn observed_terminal_fail(status: &str, t: &Value) -> bool {
+    if matches!(status, "failed" | "cancelled") {
+        return true;
+    }
+    if status != "done" && status != "waiting" {
+        return false;
+    }
+    let outcome = t
+        .get("last_outcome")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    FAIL_OUTCOMES.contains(&outcome)
+}
+
+/// Seed an issue when a lane is still in flight, when any fresh lane has
+/// already failed, or when a fresh proof pair (ios and android) is present.
+/// A single parked success inside the freshness window must not open a cycle:
+/// [`verdict`] waits for the missing lane, and claim would then skip the
+/// issue even though one host is down and the work is not running.
+pub(super) fn issue_should_seed(chosen: &[ObservedTask], repo: &str, issue: i64) -> bool {
+    let rows: Vec<&ObservedTask> = chosen
+        .iter()
+        .filter(|o| o.repo == repo && o.issue == issue)
+        .collect();
+    if rows.iter().any(|o| o.live) {
+        return true;
+    }
+    let fresh: Vec<&ObservedTask> = rows.into_iter().filter(|o| o.fresh).collect();
+    if fresh.is_empty() {
+        return false;
+    }
+    if fresh.iter().any(|o| o.terminal_fail) {
+        return true;
+    }
+    let proof = fresh.iter().any(|o| !o.lane.is_empty());
+    if !proof {
+        return true;
+    }
+    let has = |lane: &str| fresh.iter().any(|o| o.lane == lane);
+    has("ios") && has("android")
 }

@@ -259,6 +259,8 @@ impl Default for TelegramConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: String,
+    /// See [`raw::RawConfig::allowed_hosts`].
+    pub allowed_hosts: Vec<String>,
     pub state_db: PathBuf,
     pub worktree_root: PathBuf,
     pub repo_path: PathBuf,
@@ -1016,6 +1018,12 @@ impl Config {
         Ok(Config {
             unknown_keys: Vec::new(),
             listen: raw.listen,
+            allowed_hosts: raw
+                .allowed_hosts
+                .into_iter()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty() && !h.contains('*'))
+                .collect(),
             state_db: resolve_state_db(expand_path(&raw.state_db)),
             worktree_root: worktree_root.clone(),
             repo_path: expand_path(&raw.repo_path),
