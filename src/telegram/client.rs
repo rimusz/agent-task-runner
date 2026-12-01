@@ -367,18 +367,23 @@ pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) 
     }
     if let Some(html) = text.strip_prefix(HTML_MARK) {
         let body = sanitize_full(html, &[&token]);
-        if let Err(e) = send_message_mode(
+        let sent = send_message_mode(
             cfg,
             &token,
             o.chat_id,
             &body,
             o.markup.clone(),
             Some("HTML"),
-        ) {
-            if e.starts_with("HTTP 400") {
+        );
+        let mid = match sent {
+            Err(e) if e.starts_with("HTTP 400") => {
                 let plain = body.replace(['<', '>'], " ");
-                let _ = send_message_mode(cfg, &token, o.chat_id, &plain, o.markup, None);
+                send_message_mode(cfg, &token, o.chat_id, &plain, o.markup, None)
             }
+            other => other,
+        };
+        if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
+            bind_task_message(shared, o.chat_id, *id, key);
         }
         return;
     }

@@ -249,16 +249,37 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         },
         "/task" => {
             let key = parts.next().unwrap_or("");
-            let known = shared.db.get_task(key).ok().flatten().is_some();
-            Outgoing {
-                chat_id: chat,
-                text: format_task(shared, key),
-                markup: None,
-                edit_message_id: None,
-                callback_toast: None,
-                task_key: known.then(|| key.to_string()),
+            if key.is_empty() {
+                return Outgoing {
+                    chat_id: chat,
+                    text: "usage: /task <key>".into(),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                };
+            }
+            let visible = !is_assistant_key(key) || key == assistant_task_key(chat);
+            match super::task_card::task_card(shared, key).filter(|_| visible) {
+                Some((text, markup)) => Outgoing {
+                    chat_id: chat,
+                    text,
+                    markup,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: Some(key.to_string()),
+                },
+                None => Outgoing {
+                    chat_id: chat,
+                    text: format!("unknown task {key}"),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                },
             }
         }
+        "/diff" => super::task_card::handle_diff(shared, chat, parts.next().unwrap_or("")),
         "/new" => handle_new(shared, chat),
         "/steer" => {
             let key = parts.next().unwrap_or("").to_string();

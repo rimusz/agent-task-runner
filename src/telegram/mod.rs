@@ -5,6 +5,7 @@ mod confirm;
 mod format;
 mod markdown;
 mod notify_batch;
+mod task_card;
 
 #[cfg(test)]
 mod tests;
@@ -60,8 +61,8 @@ use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 use confirm::{insert_pending, next_id, pending, take_pending};
 pub use format::daily_summary_text;
 use format::{
-    format_providers, format_repos, format_shadow, format_status, format_task, format_usage,
-    nav_outgoing, parse_status_args, status_messages, status_outgoing, tasks_command_outgoing,
+    format_providers, format_repos, format_shadow, format_status, format_usage, nav_outgoing,
+    parse_status_args, status_messages, status_outgoing, tasks_command_outgoing,
 };
 #[cfg(test)]
 use format::{format_status_body, human_reset_date, nonempty, repo_bullet};
@@ -71,13 +72,14 @@ use notify_batch::maybe_daily;
 #[cfg(test)]
 pub(crate) use notify_batch::pending_notify_lines;
 pub use notify_batch::{clear_notify_batch, enqueue_notify, flush_due};
+pub(crate) use task_card::deliver_task_reply;
 
 pub(super) const MAX_TEXT: usize = 3500;
 pub(super) const COMMANDS: &str = "\
 atr Telegram
 
 Watch
-• status [done|failed|running|waiting|idle|all] · tasks / task <id>
+• status [done|failed|running|waiting|idle|all] · tasks / task <id> / diff <id>
 • doctor · tokens — health, GitHub tokens
 • usage [period] — spend & cache
 • ui — dashboard link
@@ -747,6 +749,7 @@ pub const BOT_COMMANDS: &[(&str, &str)] = &[
     ),
     ("tasks", "Recent and running tasks"),
     ("task", "One task: /task <id>"),
+    ("diff", "Task diff: /diff <id>"),
     ("cancel", "Cancel a task: /cancel <id>"),
     ("doctor", "Health checks (warn/FAIL only)"),
     ("tokens", "GitHub tokens: state, days left"),

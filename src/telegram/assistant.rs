@@ -465,6 +465,7 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
         "/status"
             | "/tasks"
             | "/task"
+            | "/diff"
             | "/add"
             | "/assistant"
             | "/new"
