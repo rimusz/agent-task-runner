@@ -77,6 +77,9 @@ pub(super) async fn run_claimed(
         })
         .unwrap_or_else(|| cfg.worktree_branch_prefix.clone());
     let base_branch = crate::output::base_branch(&cfg, &task);
+    // Proof lanes name the PR head in the task key. Reset to that commit so
+    // the index and worktree are the tree under test, not a newer base branch.
+    let start_rev = worktree::start_rev(&repo, &task.key, &base_branch);
     let wt = match ws_kind {
         crate::task::WorkspaceKind::None => {
             worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
@@ -109,7 +112,7 @@ pub(super) async fn run_claimed(
                     &cfg.worktree_root,
                     &key,
                     &branch_prefix,
-                    &base_branch,
+                    &start_rev,
                 )?
             } else if cfg.cache.worktree_pool {
                 let existing_wt = task.worktree.as_deref().filter(|w| {
@@ -149,7 +152,7 @@ pub(super) async fn run_claimed(
                     slot,
                     &key,
                     &branch_prefix,
-                    &base_branch,
+                    &start_rev,
                     !keep,
                     false,
                 )?
@@ -159,7 +162,7 @@ pub(super) async fn run_claimed(
                     &cfg.worktree_root,
                     &key,
                     &branch_prefix,
-                    &base_branch,
+                    &start_rev,
                 )?
             }
         }

@@ -314,6 +314,15 @@ fn parse_proof_lane_key_skips_a_numeric_sha_and_reads_round_suffixes() {
             round: 1
         })
     );
+    assert_eq!(
+        proof_lane_sha_token("m1pro-347-3ea14be3-android-r3"),
+        Some("3ea14be3")
+    );
+    assert_eq!(
+        proof_lane_sha_token("mini-347-3ea14be3-ios-r3"),
+        Some("3ea14be3")
+    );
+    assert_eq!(proof_lane_sha_token("nixer-app-11-ios"), None);
     assert_eq!(parse_proof_lane_key("mini-13a3e6e5-ios"), None);
     assert_eq!(parse_proof_lane_key("nixer-app-9"), None);
     assert_eq!(parse_proof_lane_key("mini-343-ios-postjob-fix"), None);

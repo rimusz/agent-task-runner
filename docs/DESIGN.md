@@ -406,7 +406,7 @@ a blocking main-checkout guard (other providers: warning only) and a fresh
 session on `atr retry` (other providers resume). Every provider gets `PWD` =
 worktree, atr-owned commit/push/PR, honest no-ops, and sanitized
 `issue_comment` output capped at GitHub's 65,000-character limit.
-`[verify] protect_tests` restores base test files before checks.
+`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo.
 Opt-out: `atr:tests-ok` or `--tests-ok`. `[checklist]` keeps
 `.atr/checklist.md` in the variable prompt (prefix unchanged).
 

@@ -12,8 +12,9 @@ mod tests;
 
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub use policy::{
-    decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other, verdict, view_for,
-    wake_message, Avail, Decision, LaneOutcome, Pick, ProofLaneKey, WorkerView,
+    decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
+    proof_lane_sha_token, verdict, view_for, wake_message, Avail, Decision, LaneOutcome, Pick,
+    ProofLaneKey, WorkerView,
 };
 use policy::{lane_name, repo_names_match, updated_is_fresh, ObservedTask};
 
