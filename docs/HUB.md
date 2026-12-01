@@ -41,7 +41,7 @@ sequenceDiagram
 | `atr:<worker>:ios`, `atr:<worker>:android` | hub | That proof lane only. |
 | `[hub] proof_class_label` / `coding_class_label` (example `atr:test`, `atr:code`) | hub, on claim | Class label added in the same edit. Empty = off. May also be an intake label; then the claim keeps it and the end of the cycle removes it. |
 
-Intake labels have a kind: **proof** (split into iOS and Android lanes) or **coding** (one worker, whole issue). List coding intake labels in `[hub] coding_labels`; every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only.
+Intake labels have a kind: **proof** (split into iOS and Android lanes), **coding** (one worker, whole issue), or **research** (one worker, whole issue, light slot). List coding intake labels in `[hub] coding_labels` and research intake labels in `[hub] research_labels`. Every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only. `research_labels` defaults to empty, so an existing hub config does not gain a research kind.
 
 The hub never puts two plain worker labels on one issue. The labels must exist in the GitHub repo (`gh issue edit --add-label` fails on a missing label; the hub logs that and retries on the next poll).
 
@@ -61,8 +61,8 @@ This applies on every atr, hub or not, because workers do not know whether a hub
 Per intake issue, once per `poll_interval`:
 
 1. Read each enabled worker's `/status`; compute free/busy (below).
-2. `decide` (a pure function) picks workers: proof = two free workers → iOS on one, Android on the other, whoever is lighter (no fixed host per platform); only one usable worker → both lanes to it; coding → one free worker, never one running a proof; nobody → wait.
-3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen worker or lane labels, and when `[hub] proof_class_label` (proof intake) or `coding_class_label` (coding intake) is set and not already on the issue, add that class label too. Remove the triggering intake label unless it equals that class label (then it stays). Also remove any stale worker/lane label of an earlier cycle. A class label that is already present is left in place. Still exactly one edit. Examples: intake `atr:go` (proof) removes `atr:go` and adds `atr:test`; intake `atr:test` keeps `atr:test`; intake `atr:code` keeps `atr:code`.
+2. `decide` (a pure function) picks workers: proof = two free workers → iOS on one, Android on the other, whoever is lighter (no fixed host per platform); only one usable worker → both lanes to it when that host has two free testing slots; coding → one free worker with a free coding slot, never one running a proof; research → one worker with a free research slot (a busy host is fine); nobody, or no free slot of that type → wait.
+3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen worker or lane labels, and when `[hub] proof_class_label` (proof intake), `coding_class_label` (coding intake), or `research_class_label` (research intake) is set and not already on the issue, add that class label too. Remove the triggering intake label unless it equals that class label (then it stays). Also remove any stale worker/lane label of an earlier cycle. A class label that is already present is left in place. Still exactly one edit. Examples: intake `atr:go` (proof) removes `atr:go` and adds `atr:test`; intake `atr:test` keeps `atr:test`; intake `atr:code` keeps `atr:code`.
 4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again, unless that label is the class label of a cycle that is still open (lane rows with no verdict yet): that issue is not claimed again. Once the cycle ends, the kept class label is removed and the issue drops out of intake until someone labels it again.
 5. An issue that carries more than one class label is not claimed. On a hub a class label is any `[labels.<name>]` with a non-empty `providers` list, any `intake_labels` entry, and either class-label key. The hub posts at most one comment per issue and label set, `atr hub: more than one class label (atr:code, atr:test); keep exactly one`, and does not change labels or send a Tincan wake.
 
@@ -78,6 +78,18 @@ From a worker's `/status` (no token) plus the hub's own unfinished lanes on it (
 | coding-busy | running or holding a non-proof task | a proof lane, only when no worker is free |
 | proof-busy | a `-ios`/`-android` task running or a hub proof lane pending | nothing |
 | blocked | unreachable, disabled, outside its `daytime_only` window, GitHub auth failing, intake paused, host gate (load/memory) active, or `runner_lock` held | nothing |
+
+Task-type slots come from that same `/status` (`host.slots`: testing, coding, research, total). The hub only hands a worker a task when that type still has room:
+
+| Intake | Needs |
+|---|---|
+| proof lane | one free testing slot and one free total slot (both lanes on one worker need two) |
+| coding | one free coding slot and one free total slot, and the worker is free |
+| research | one free research slot; total is not used, so a coding-busy or proof-busy host can take it |
+
+Research does not count against `max_total` (testing + coding only). A max of `0`, or a worker that does not report `host.slots`, means that cap is off. A lane already assigned by the hub but not yet running on the worker counts as used, so a second claim in the same poll cannot overfill. `atr worker list` shows `slots testing 0/1, coding 1/3, research 0/3, total 1/3` when any cap is set. The dashboard host line shows the same counts for this process.
+
+On the measured Mini (M4 Pro, 48 GiB) and M1 Pro (32 GiB) a safe worker config is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, `max_research = 3`. See [CONFIG.md](CONFIG.md#host-resource-gate).
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 

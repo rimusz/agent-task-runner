@@ -379,12 +379,20 @@ pub fn snapshot_period(
     let repos = repo_rows(&cfg, &shared.config_path);
     let host_snap = crate::host::sample();
     let host_tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
-    let host = crate::host::status_value(
+    let slot_counts =
+        crate::slots::live_counts(&cfg, &shared.db, inflight.keys().map(String::as_str));
+    let mut host = crate::host::status_value(
         &cfg.host,
         &host_snap,
         host_tripped,
         std::time::Instant::now(),
     );
+    host["slots"] = slot_counts.to_json(&cfg.host);
+    if let Some(suffix) = slot_counts.status_suffix(&cfg.host) {
+        if let Some(line) = host.get("line").and_then(|v| v.as_str()) {
+            host["line"] = serde_json::json!(format!("{line} · {suffix}"));
+        }
+    }
 
     let mut v = json!({
         "ok": true,

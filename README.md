@@ -157,6 +157,12 @@ Any other `/…` line (for example `/compact`) goes to the provider as a turn. P
 
 **serve only.** `atr serve` (usually the user service) runs the scheduler, the HTTP API with the dashboard and MCP, and the GitHub, Telegram, inbox and shadow pollers. Nobody needs to be at the keyboard. On headless Linux, also run `sudo loginctl enable-linger "$USER"`. The TUI cannot reach a serve on another machine; to chat with that machine's setup, SSH in and run `atr` there. See [docs/USE-CASES.md](docs/USE-CASES.md#2-always-on-linux-server-or-cloud-vm) and [Sources](docs/CONFIG.md#sources).
 
+## Host task slots
+
+Each host can cap how many testing, coding, and research tasks run at once. The keys live under `[host]` and default to `0`, which does not limit anything, so an existing config keeps today's behaviour. Classification (first match): exempt (`cli-*`, Telegram `tg<chat>`, roles `reflect` and `plan`), then testing (proof label or proof key, or `check_only` that is not scratch), then coding when the task builds (`pr`, `branch`, `patch`), then research (research label, scratch, or a text-only answer), otherwise coding. Research does not count against `max_total`.
+
+On a Mini (M4 Pro, 48 GiB) or an M1 Pro (32 GiB) a safe set is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, and `max_research = 3`. Hub mode reads each worker's free slots from `/status` and will not hand it a proof, coding, or research issue that does not fit. `atr status`, `atr worker list`, and the dashboard host line show the counts when a cap is set. Full rules: [docs/CONFIG.md](docs/CONFIG.md#host-resource-gate) and [docs/HUB.md](docs/HUB.md).
+
 ## Dashboard
 
 `atr ui` opens this read-only page. `atr serve` (usually `atr service install`) serves it at `http://127.0.0.1:7420/` by default.
@@ -258,5 +264,7 @@ Setup, config and safety details: [docs/USAGE.md](docs/USAGE.md#providers-and-op
 atr is not affiliated with or endorsed by Anthropic, xAI, Anysphere, OpenAI, Google or the OpenCode authors. Claude, Grok, Cursor, Codex, ChatGPT, Gemini and OpenCode are trademarks of their owners. Use atr with **your own** CLI accounts and follow each provider's terms. Do not resell access or share accounts.
 
 Licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Dependency licenses: `THIRD_PARTY_LICENSES`.
+
+shadow-edit
 
 shadow-edit

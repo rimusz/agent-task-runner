@@ -250,6 +250,7 @@ pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value 
         "lock_held": s("/runner_lock/held"),
         "live_capabilities": status.and_then(|v| v.get("capabilities")).cloned(),
         "version": status.and_then(|v| v.get("version")).cloned(),
+        "slots": status.and_then(|v| v.pointer("/host/slots")).cloned(),
     })
 }
 
@@ -333,8 +334,13 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
         } else {
             String::new()
         };
+        let slots = r
+            .get("slots")
+            .and_then(crate::slots::format_status_slots)
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{:<10} {:<12} {} {}{day} [{state}]\n",
+            "{:<10} {:<12} {} {}{day} [{state}]{slots}\n",
             g("name"),
             g("label"),
             if b("local") { "local " } else { "remote" },

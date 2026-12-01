@@ -229,6 +229,115 @@ fn full(name: &str, used: u32, max: u32) -> Option<String> {
     }
 }
 
+/// Which host slot a hub assignment needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotNeed {
+    Testing,
+    Coding,
+    Research,
+}
+
+/// Free slots left on one worker. `u32::MAX` means that cap is unset (no limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotRoom {
+    pub testing: u32,
+    pub coding: u32,
+    pub research: u32,
+    pub total: u32,
+}
+
+impl SlotRoom {
+    pub const fn unlimited() -> Self {
+        Self {
+            testing: u32::MAX,
+            coding: u32::MAX,
+            research: u32::MAX,
+            total: u32::MAX,
+        }
+    }
+
+    /// `n` tasks of `need` still fit. Research does not use `total`.
+    pub fn fits(self, need: SlotNeed, n: u32) -> bool {
+        match need {
+            SlotNeed::Testing => self.testing >= n && self.total >= n,
+            SlotNeed::Coding => self.coding >= n && self.total >= n,
+            SlotNeed::Research => self.research >= n,
+        }
+    }
+}
+
+fn dim_room(slots: &serde_json::Value, key: &str) -> u32 {
+    let Some(o) = slots.get(key) else {
+        return u32::MAX;
+    };
+    let max = o.get("max").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let inflight = o.get("inflight").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if max == 0 {
+        u32::MAX
+    } else {
+        max.saturating_sub(inflight)
+    }
+}
+
+/// Free room from a worker `/status` `host.slots` object.
+/// Missing object, or a max of 0, means that cap is not enforced.
+pub fn room_from_status_slots(slots: Option<&serde_json::Value>) -> SlotRoom {
+    let Some(slots) = slots else {
+        return SlotRoom::unlimited();
+    };
+    SlotRoom {
+        testing: dim_room(slots, "testing"),
+        coding: dim_room(slots, "coding"),
+        research: dim_room(slots, "research"),
+        total: dim_room(slots, "total"),
+    }
+}
+
+/// Count one hub lane the worker has not started yet against its free room.
+pub fn reserve_kind(room: &mut SlotRoom, kind: &str) {
+    let sub = |n: &mut u32| *n = n.saturating_sub(1);
+    match kind {
+        "proof" => {
+            sub(&mut room.testing);
+            sub(&mut room.total);
+        }
+        "research" => sub(&mut room.research),
+        _ => {
+            sub(&mut room.coding);
+            sub(&mut room.total);
+        }
+    }
+}
+
+/// `slots testing 0/1, coding 1/3, …` from a `/status` `host.slots` object.
+/// `None` when the object is missing or every max is still 0.
+pub fn format_status_slots(slots: &serde_json::Value) -> Option<String> {
+    let pair = |key: &str| -> Option<(u32, u32)> {
+        let o = slots.get(key)?;
+        let inflight = o.get("inflight")?.as_u64()? as u32;
+        let max = o.get("max")?.as_u64()? as u32;
+        Some((inflight, max))
+    };
+    let testing = pair("testing")?;
+    let coding = pair("coding")?;
+    let research = pair("research")?;
+    let total = pair("total")?;
+    if testing.1 == 0 && coding.1 == 0 && research.1 == 0 && total.1 == 0 {
+        return None;
+    }
+    Some(format!(
+        "slots testing {}, coding {}, research {}, total {}",
+        pair_fmt(testing),
+        pair_fmt(coding),
+        pair_fmt(research),
+        pair_fmt(total),
+    ))
+}
+
+fn pair_fmt((inflight, max): (u32, u32)) -> String {
+    pair(inflight, max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +561,31 @@ kind = "claude"
         let suffix = counts.status_suffix(&cfg.host).unwrap();
         assert!(suffix.contains("coding 3/3"), "{suffix}");
         assert!(suffix.contains("research 0/3"), "{suffix}");
+    }
+
+    #[test]
+    fn status_room_treats_missing_and_zero_max_as_unlimited() {
+        assert_eq!(room_from_status_slots(None), SlotRoom::unlimited());
+        let open = serde_json::json!({
+            "testing": {"inflight": 4, "max": 0},
+            "coding": {"inflight": 4, "max": 0},
+            "research": {"inflight": 4, "max": 0},
+            "total": {"inflight": 4, "max": 0},
+        });
+        assert_eq!(room_from_status_slots(Some(&open)), SlotRoom::unlimited());
+        assert!(format_status_slots(&open).is_none());
+        let capped = serde_json::json!({
+            "testing": {"inflight": 1, "max": 1},
+            "coding": {"inflight": 2, "max": 3},
+            "research": {"inflight": 0, "max": 3},
+            "total": {"inflight": 3, "max": 3},
+        });
+        let room = room_from_status_slots(Some(&capped));
+        assert!(!room.fits(SlotNeed::Testing, 1));
+        assert!(!room.fits(SlotNeed::Coding, 1), "total is full");
+        assert!(room.fits(SlotNeed::Research, 1));
+        let text = format_status_slots(&capped).unwrap();
+        assert!(text.contains("testing 1/1"), "{text}");
+        assert!(text.contains("total 3/3"), "{text}");
     }
 }
