@@ -5,7 +5,12 @@ use crate::telegram_setup;
 use std::path::Path;
 use std::process::Command;
 
-const TOKEN_KEYS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+const TOKEN_KEYS: &[&str] = &[
+    "ATR_GH_TOKEN",
+    "ATR_SHADOW_GH_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+];
 
 /// Fine-grained PAT permissions atr needs for a write-capable agent.
 pub const FINE_GRAINED_WRITE: &[(&str, &str)] = &[
@@ -105,7 +110,7 @@ pub fn probe(opts: ProbeOpts<'_>) -> Snapshot {
     } else {
         opts.gh_cli
     };
-    let (gh_ok, gh_raw) = gh_auth_status(cli);
+    let (gh_ok, gh_raw) = gh_auth_status(cli, opts.config_path);
     let gh_detail = summarize_gh_status(&gh_raw, gh_ok);
 
     let token_key = first_present_token_key(opts.config_path).unwrap_or("GH_TOKEN");
@@ -292,8 +297,14 @@ fn env_file_mode(path: &Path) -> Option<u32> {
     }
 }
 
-fn gh_auth_status(cli: &str) -> (bool, String) {
-    match Command::new(cli).args(["auth", "status"]).output() {
+fn gh_auth_status(cli: &str, config_path: &Path) -> (bool, String) {
+    let mut cmd = Command::new(cli);
+    cmd.args(["auth", "status"]);
+    if let Some((_, value)) = load_token_value(config_path) {
+        cmd.env("GH_TOKEN", &value);
+        cmd.env("GITHUB_TOKEN", &value);
+    }
+    match cmd.output() {
         Ok(out) => {
             let text = combined_output(&out);
             (out.status.success(), text)

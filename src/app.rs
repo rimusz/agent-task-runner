@@ -604,7 +604,17 @@ impl Shared {
             return Ok(());
         }
         if let Some(task) = self.db.get_task(key)? {
-            if task.status == "running" && !force {
+            if let Some((run_id, _prov, pid)) = self.live_run(key)? {
+                if !force {
+                    bail!(
+                        "task {key} is running; re-run with --force to kill the live process group"
+                    );
+                }
+                if pid > 0 {
+                    terminate_tree_now(pid);
+                }
+                let _ = self.db.finish_run(run_id, "cancelled", Some(-2));
+            } else if task.status == "running" && !force {
                 bail!("task {key} is running; re-run with --force to cancel");
             }
             self.db.set_status(key, "failed")?;
@@ -1252,6 +1262,8 @@ pub fn remove_tasks(shared: &Shared, keys: &[String], dry_run: bool) -> Result<(
             continue;
         }
         shared.db.delete_task(key)?;
+        let state_db = shared.config.read().unwrap().state_db.clone();
+        crate::intake::remove_attachments(&state_db, key);
         println!("removed\t{key}");
     }
     if !errors.is_empty() {

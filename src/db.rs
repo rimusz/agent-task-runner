@@ -289,6 +289,7 @@ pub struct HubLane {
     pub misses: i64,
     pub task_key: String,
     pub detail: String,
+    pub created: String,
 }
 
 pub struct Db {
@@ -3293,11 +3294,12 @@ impl Db {
             misses: r.get(9)?,
             task_key: r.get(10)?,
             detail: r.get(11)?,
+            created: r.get(12)?,
         })
     }
 
     const HUB_LANE_COLS: &'static str =
-        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail";
+        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created";
 
     /// Insert one lane when `(repo, issue, lane)` is absent. Does not touch
     /// other lanes or the wake record. `Ok(true)` when a row was inserted.

@@ -654,9 +654,7 @@ fn refresh_http_error(code: u16, body: &str) -> String {
 
 fn scrub(msg: &str) -> String {
     let mut s = msg.replace('\n', " ");
-    if s.len() > 240 {
-        s.truncate(240);
-    }
+    crate::util::truncate_utf8_in_place(&mut s, 240);
     s
 }
 
@@ -676,7 +674,7 @@ fn read_claude(home: &Path) -> std::result::Result<Vec<Metric>, String> {
         .pointer("/claudeAiOauth/accessToken")
         .and_then(|t| t.as_str())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| "unknown: claude credentials have no accessToken".to_string())?;
+        .ok_or_else(|| "unknown: claude credentials missing OAuth token".to_string())?;
     let auth = format!("Bearer {token}");
     let body = http_get(
         "https://api.anthropic.com/api/oauth/usage",
@@ -759,13 +757,13 @@ fn read_cursor(home: &Path) -> std::result::Result<Vec<Metric>, String> {
     }
     if token.trim().is_empty() {
         if !db.exists() {
-            return Err("unknown: no Cursor state.vscdb (cursorAuth/accessToken)".into());
+            return Err("unknown: no Cursor state.vscdb auth entry".into());
         }
-        return Err("unknown: Cursor state.vscdb has no cursorAuth/accessToken".into());
+        return Err("unknown: Cursor state.vscdb has no auth entry".into());
     }
     if !cursor_session_token_usable(&token) {
         return Err(
-            "unknown: Cursor access token is not a WorkOS session JWT (expected user_…::jwt or a JWT). state.vscdb cursorAuth/accessToken is encrypted when cursor.storage.authTokenEncryptionAtRest is set; macOS keychain item cursor-access-token (account cursor-user) was not readable"
+            "unknown: Cursor access token is not a WorkOS session JWT (expected user_…::jwt or a JWT). state.vscdb auth entry is encrypted when cursor.storage.authTokenEncryptionAtRest is set; macOS keychain item cursor-access-token (account cursor-user) was not readable"
                 .into(),
         );
     }
@@ -1036,7 +1034,7 @@ fn keychain_cursor_access_token() -> Result<String, String> {
 fn keychain_cursor_access_token() -> Result<String, String> {
     keychain_item("cursor-access-token").map_err(|e| {
         if e.contains("not readable") {
-            format!("{e}. state.vscdb cursorAuth/accessToken is not a session JWT")
+            format!("{e}. state.vscdb auth entry is not a session JWT")
         } else {
             e
         }
@@ -1204,8 +1202,10 @@ pub(crate) fn dpop_proof_es256(
         "alg": "ES256",
         "jwk": {"kty": "EC", "crv": "P-256", "x": x, "y": y}
     });
+    let mut jti_bytes = [0u8; 16];
+    let _ = ring::rand::SecureRandom::fill(&rng, &mut jti_bytes);
     let payload = serde_json::json!({
-        "jti": b64url_encode(&iat.to_le_bytes()),
+        "jti": b64url_encode(&jti_bytes),
         "htm": htm.to_ascii_uppercase(),
         "htu": htu,
         "iat": iat
@@ -1558,6 +1558,20 @@ fn run_agy_usage(cli: &Path) -> std::result::Result<Vec<Metric>, String> {
                 scrub(&e.to_string())
             )
         })?;
+    let out_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut s);
+            s
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut s);
+            s
+        })
+    });
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -1565,11 +1579,24 @@ fn run_agy_usage(cli: &Path) -> std::result::Result<Vec<Metric>, String> {
             Ok(None) if started.elapsed() >= AGY_USAGE_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = out_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
                 return Err("unknown: agy /usage timed out".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = out_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
                 return Err(format!(
                     "unknown: agy /usage failed ({})",
                     scrub(&e.to_string())
@@ -1577,14 +1604,8 @@ fn run_agy_usage(cli: &Path) -> std::result::Result<Vec<Metric>, String> {
             }
         }
     };
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-    }
+    let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
     interpret_agy_usage(status.success(), &stdout, &stderr)
 }
 
@@ -1678,13 +1699,19 @@ fn agy_stamp(line: &str) -> Option<String> {
             && b[i + 7] == b'-'
             && b[i + 10] == b' '
             && b[i + 13] == b':'
+            && line.is_char_boundary(i)
+            && line.is_char_boundary(i + 16)
         {
             let date = &line[i..i + 10];
             let hm = &line[i + 11..i + 16];
-            let rest = line[i + 16..].trim();
-            let off = rest.split_whitespace().next().unwrap_or("");
-            let off = agy_offset(off)?;
-            return Some(format!("{date}T{hm}:00{off}"));
+            if date.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+                && hm.bytes().all(|c| c.is_ascii_digit() || c == b':')
+            {
+                let rest = line[i + 16..].trim();
+                let off = rest.split_whitespace().next().unwrap_or("");
+                let off = agy_offset(off)?;
+                return Some(format!("{date}T{hm}:00{off}"));
+            }
         }
         i += 1;
     }
@@ -1700,9 +1727,9 @@ fn agy_offset(off: &str) -> Option<String> {
     let rest: String = chars.collect();
     let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
         (h.to_string(), m.to_string())
-    } else if rest.len() == 4 {
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
         (rest[..2].to_string(), rest[2..].to_string())
-    } else if rest.len() == 2 {
+    } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
         (rest, "00".into())
     } else {
         return None;

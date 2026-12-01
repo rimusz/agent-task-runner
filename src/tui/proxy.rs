@@ -36,6 +36,7 @@ pub(crate) enum CliFetch {
 }
 
 const CLI_MODELS_TTL: Duration = Duration::from_secs(5 * 60);
+const CLI_MODELS_ERROR_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct CacheKey {
@@ -47,6 +48,7 @@ struct CacheKey {
 struct CacheEntry {
     ids: Vec<String>,
     at: Instant,
+    ttl: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -572,7 +574,7 @@ fn fresh_cached_ids(kind: &str, cli: &Path) -> Option<Vec<String>> {
     let c = models_cache().lock().unwrap();
     c.entries
         .get(&key)
-        .and_then(|e| (e.at.elapsed() < CLI_MODELS_TTL).then(|| e.ids.clone()))
+        .and_then(|e| (e.at.elapsed() < e.ttl).then(|| e.ids.clone()))
 }
 
 pub(crate) fn cached_cli_model_ids(kind: &str, cli: &Path) -> Vec<String> {
@@ -584,7 +586,7 @@ pub(crate) fn cached_cli_model_ids(kind: &str, cli: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn store_cli_model_ids(kind: &str, cli: &Path, ids: Vec<String>) {
+fn store_cli_model_ids(kind: &str, cli: &Path, ids: Vec<String>, ttl: Duration) {
     let key = cache_key(kind, cli);
     let mut c = models_cache().lock().unwrap();
     c.entries.insert(
@@ -592,6 +594,7 @@ fn store_cli_model_ids(kind: &str, cli: &Path, ids: Vec<String>) {
         CacheEntry {
             ids,
             at: Instant::now(),
+            ttl,
         },
     );
 }
@@ -604,11 +607,17 @@ pub(crate) fn invalidate_cli_models(kind: &str, cli: &Path) {
 }
 
 fn fetch_and_store(kind: &str, cli: &Path, cwd: &Path) -> Vec<String> {
-    let ids = run_models_list(cli, kind, cwd)
-        .map(|text| parse_cli_model_ids(&text))
-        .unwrap_or_default();
-    store_cli_model_ids(kind, cli, ids.clone());
-    ids
+    match run_models_list(cli, kind, cwd) {
+        Ok(text) => {
+            let ids = parse_cli_model_ids(&text);
+            store_cli_model_ids(kind, cli, ids.clone(), CLI_MODELS_TTL);
+            ids
+        }
+        Err(_) => {
+            store_cli_model_ids(kind, cli, Vec::new(), CLI_MODELS_ERROR_TTL);
+            Vec::new()
+        }
+    }
 }
 
 fn cli_catalog_ids(kind: &str, cli: &Path, cwd: &Path, fetch: CliFetch) -> Vec<String> {
@@ -633,7 +642,7 @@ pub(crate) fn begin_cli_models_refresh(kind: &str, cli: &Path, cwd: &Path) {
     {
         let mut c = models_cache().lock().unwrap();
         if let Some(e) = c.entries.get(&key) {
-            if e.at.elapsed() < CLI_MODELS_TTL {
+            if e.at.elapsed() < e.ttl {
                 return;
             }
         }
@@ -644,14 +653,23 @@ pub(crate) fn begin_cli_models_refresh(kind: &str, cli: &Path, cwd: &Path) {
     let kind = kind.to_string();
     let cli = cli.to_path_buf();
     let cwd = cwd.to_path_buf();
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("atr-models".into())
-        .spawn(move || {
-            let _ = fetch_and_store(&kind, &cli, &cwd);
-            if let Ok(mut c) = models_cache().lock() {
-                c.inflight.remove(&CacheKey { kind, cli });
+        .spawn({
+            let kind = kind.clone();
+            let cli = cli.clone();
+            move || {
+                let _ = fetch_and_store(&kind, &cli, &cwd);
+                if let Ok(mut c) = models_cache().lock() {
+                    c.inflight.remove(&CacheKey { kind, cli });
+                }
             }
         });
+    if spawn_res.is_err() {
+        if let Ok(mut c) = models_cache().lock() {
+            c.inflight.remove(&CacheKey { kind, cli });
+        }
+    }
 }
 
 pub(crate) fn begin_session_models_refresh(shared: &Shared, key: &str, ws: &Workspace) {

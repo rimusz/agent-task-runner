@@ -929,7 +929,11 @@ async fn plan_usage(shared: &Shared) -> Result<Value, String> {
     let cfg = shared.config.read().map_err(|e| e.to_string())?.clone();
     let rows = crate::plan_usage::refresh(&cfg.providers, &shared.db).await;
     let text = serde_json::to_string(&rows).unwrap_or_default();
-    if text.contains("accessToken") || text.to_ascii_lowercase().contains("bearer ") {
+    if text.contains("\"accessToken\":")
+        || text.to_ascii_lowercase().contains("bearer ")
+        || text.contains("session_rt_")
+        || crate::github_auth::redact_secrets(&text) != text
+    {
         return Err("plan_usage output looked like a secret; dropped".into());
     }
     Ok(crate::plan_usage::rows_json(&rows))

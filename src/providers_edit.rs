@@ -310,7 +310,8 @@ pub fn move_to(path: &Path, name: &str, to: usize) -> Result<()> {
     crate::config_edit::backup_config(path)?;
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let next = reorder_provider_blocks(&text, name, to)?;
-    std::fs::write(path, next).with_context(|| format!("write {}", path.display()))?;
+    crate::config::parse_config_toml(&next)?;
+    crate::config_edit::write_atomic(path, &next)?;
     sighup_ok(path);
     Ok(())
 }
@@ -345,13 +346,27 @@ fn split_provider_blocks(text: &str) -> (String, Vec<String>, String) {
     let mut current: Option<String> = None;
     let mut trailing = String::new();
     let mut seen = false;
+    let mut in_other_section = false;
     for line in text.lines() {
-        if line.trim() == "[[provider]]" {
+        let trimmed = line.trim();
+        if trimmed == "[[provider]]" {
+            in_other_section = false;
             if let Some(c) = current.take() {
                 blocks.push(c);
             }
             current = Some(format!("{line}\n"));
             seen = true;
+            continue;
+        }
+        if seen && !in_other_section && current.is_some() && is_non_provider_table_header(trimmed) {
+            if let Some(c) = current.take() {
+                let (block, blanks) = peel_trailing_blank_lines(&c);
+                blocks.push(block);
+                trailing.push_str(&blanks);
+            }
+            in_other_section = true;
+            trailing.push_str(line);
+            trailing.push('\n');
             continue;
         }
         if seen && current.is_some() && is_commented_provider_start(line) {
@@ -383,6 +398,14 @@ fn split_provider_blocks(text: &str) -> (String, Vec<String>, String) {
         }
     }
     (header, blocks, trailing)
+}
+
+fn is_non_provider_table_header(trimmed: &str) -> bool {
+    if trimmed == "[[provider]]" {
+        return false;
+    }
+    (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with("[[") && trimmed.ends_with("]]"))
 }
 
 fn is_commented_provider_start(line: &str) -> bool {
@@ -644,7 +667,9 @@ fn read_doc(path: &Path) -> Result<DocumentMut> {
 }
 
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
-    std::fs::write(path, doc.to_string()).with_context(|| format!("write {}", path.display()))
+    let text = doc.to_string();
+    crate::config::parse_config_toml(&text)?;
+    crate::config_edit::write_atomic(path, &text)
 }
 
 fn value_str(s: &str) -> Item {
@@ -947,5 +972,47 @@ model = "moonshotai/kimi-k2.6"
             usage_at >= "spark/deepseek-v4-flash-0731".len(),
             "model column too narrow:\n{header}"
         );
+    }
+
+    #[test]
+    fn move_preserves_trailing_non_provider_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+listen = "127.0.0.1:0"
+repo_path = "{d}"
+worktree_root = "{d}"
+system_prompt_file = "{d}/p.md"
+
+[[provider]]
+name = "claude"
+kind = "claude"
+enabled = true
+
+[[provider]]
+name = "codex"
+kind = "codex"
+enabled = true
+
+[telegram]
+enabled = false
+"#,
+                d = dir.path().display()
+            ),
+        )
+        .unwrap();
+        move_to(&path, "codex", 1).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.ends_with("[telegram]\nenabled = false\n"),
+            "{updated}"
+        );
+        let cfg = crate::config::load_config(&path).unwrap();
+        assert_eq!(cfg.providers[0].name, "codex");
+        assert_eq!(cfg.providers[1].name, "claude");
     }
 }

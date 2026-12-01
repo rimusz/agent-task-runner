@@ -368,10 +368,13 @@ pub fn git_snapshot(worktree: &Path, base: &str) -> (String, String, String) {
     let mut stat = git(worktree, &["diff", "--stat", base]);
     let mut diff = git(worktree, &["diff", base]);
     // Never `git add -N`: that leaves intent-to-add entries in the index.
-    let leftover = git(worktree, &["ls-files", "--others", "--exclude-standard"]);
-    for path in leftover.lines() {
+    let leftover = git(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    );
+    for path in leftover.split('\0') {
         let p = path.trim();
-        if skip_untracked(p) {
+        if p.is_empty() || skip_untracked(p) {
             continue;
         }
         let extra = git(worktree, &["diff", "--no-index", "--", "/dev/null", p]);
@@ -589,7 +592,8 @@ pub fn build_for_switch(
     }
     let test_output = test_output_from_events(&all_events);
     let notes = provider_written_notes(worktree);
-    let (git_status, git_stat, git_diff) = git_snapshot(worktree, &cfg.repo_default_branch);
+    let base = crate::output::base_branch(cfg, task);
+    let (git_status, git_stat, git_diff) = git_snapshot(worktree, &base);
     // Verify output can be far larger than the whole block; uncapped, it would
     // push this section and everything after it out in `pack_sections`.
     let verify = outgoing_run_id

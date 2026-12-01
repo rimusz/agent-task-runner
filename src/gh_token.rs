@@ -99,7 +99,8 @@ pub fn resolve_for(
     config_path: Option<&Path>,
     repo: Option<&str>,
 ) -> Option<(String, String)> {
-    resolve_with(&keys_for_repo(cfg, repo), config_path, |k| {
+    let def = default_cfg_path(config_path);
+    resolve_with(&keys_for_repo(cfg, repo), Some(&def), |k| {
         std::env::var(k).ok()
     })
 }
@@ -204,8 +205,7 @@ pub fn parse_expiration(v: &str) -> Option<Timestamp> {
         return Some(t);
     }
     // A trailing zone name (UTC, PST, …) or a bare datetime is UTC.
-    if v.len() >= 19 {
-        let (head, rest) = v.split_at(19);
+    if let (Some(head), Some(rest)) = (v.get(..19), v.get(19..)) {
         let rest = rest.trim();
         if rest.is_empty() || !rest.contains(char::is_whitespace) {
             if let Ok(dt) = DateTime::strptime("%Y-%m-%d %H:%M:%S", head) {
@@ -450,9 +450,13 @@ fn read_state_file(config_path: &Path) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
+static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+static PERSIST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Update this token's entry in `github-auth.json` (`{"tokens": {ENV: {...}}}`).
 fn persist(config_path: Option<&Path>, key: &str, owner: Option<&str>, last_error: Option<&str>) {
     let Some(cp) = config_path else { return };
+    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let st = with_state(key, |s| s.clone());
     let mut root = read_state_file(cp);
     if root.get("tokens").and_then(|t| t.as_object()).is_none() {
@@ -469,7 +473,8 @@ fn persist(config_path: Option<&Path>, key: &str, owner: Option<&str>, last_erro
     });
     root["tokens"][key] = entry;
     let path = state_path(cp);
-    let tmp = path.with_extension("json.tmp");
+    let seq = PERSIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     if std::fs::write(&tmp, root.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
@@ -770,12 +775,25 @@ pub async fn maybe_probe(cfg: &Config, config_path: &Path) {
         let mut alerts = Vec::new();
         match p.status {
             0 => continue,
-            401 | 403 => {
+            401 => {
                 tracing::error!(status = p.status, token = %key, "GitHub token probe rejected");
                 if let Some(a) = with_state(key, |s| {
                     s.record(false, &format!("GET /user -> {}", p.status), now)
                 }) {
                     alerts.push(a);
+                }
+            }
+            403 => {
+                let msg = p.error.as_deref().unwrap_or("");
+                if !msg.to_ascii_lowercase().contains("rate limit") {
+                    tracing::error!(status = p.status, token = %key, "GitHub token probe rejected");
+                    if let Some(a) = with_state(key, |s| {
+                        s.record(false, &format!("GET /user -> {}", p.status), now)
+                    }) {
+                        alerts.push(a);
+                    }
+                } else {
+                    tracing::warn!(status = p.status, token = %key, "GitHub token probe hit rate limit; ignoring");
                 }
             }
             200..=299 => {

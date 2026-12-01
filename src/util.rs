@@ -211,6 +211,30 @@ pub fn parse_sha256_line(text: &str) -> Option<String> {
     }
 }
 
+/// Slice `s` to at most `max_bytes` bytes on a valid UTF-8 char boundary.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Truncate `s` in place to at most `max_bytes` bytes on a valid UTF-8 char boundary.
+pub fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -331,5 +355,21 @@ cli = "{cli}"
             assert!(!pidfile_owner_alive(&cfg));
             assert!(sighup_daemon(&cfg).is_err());
         }
+    }
+
+    #[test]
+    fn truncate_utf8_handles_multibyte_boundaries() {
+        let s = "abc🦀def";
+        // '🦀' occupies bytes 3..7
+        assert_eq!(truncate_utf8(s, 3), "abc");
+        assert_eq!(truncate_utf8(s, 4), "abc");
+        assert_eq!(truncate_utf8(s, 5), "abc");
+        assert_eq!(truncate_utf8(s, 6), "abc");
+        assert_eq!(truncate_utf8(s, 7), "abc🦀");
+        assert_eq!(truncate_utf8(s, 100), s);
+
+        let mut owned = s.to_string();
+        truncate_utf8_in_place(&mut owned, 5);
+        assert_eq!(owned, "abc");
     }
 }

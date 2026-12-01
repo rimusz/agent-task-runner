@@ -312,10 +312,16 @@ fn log_skip_outside(dest: &Path) {
 
 fn under_root(path: &Path, root: &Path) -> bool {
     let Ok(p) = path.canonicalize() else {
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
         return path.starts_with(root);
     };
     let Ok(r) = root.canonicalize() else {
-        return p.starts_with(root);
+        return false;
     };
     p.starts_with(r)
 }
@@ -367,7 +373,7 @@ fn prune_session_files(cfg: &Config, db: &Db, home: &Path, dry_run: bool) -> Res
             if r.ended.as_deref().unwrap_or("") > run_cut.as_str() {
                 continue;
             }
-            let Some(sid) = r.session_id.as_deref().filter(|s| !s.is_empty()) else {
+            let Some(sid) = r.session_id.as_deref().filter(|s| s.len() >= 8) else {
                 continue;
             };
             let kind = cfg
@@ -410,10 +416,16 @@ fn walk_files(dir: &Path, depth: u8) -> Vec<PathBuf> {
         return out;
     };
     for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = e.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             out.extend(walk_files(&p, depth - 1));
-        } else if p.is_file() {
+        } else if ft.is_file() {
             out.push(p);
         }
     }
@@ -437,7 +449,7 @@ fn maybe_daily(shared: &Shared) {
         return;
     };
     let (ch, cm) = cfg.display_timezone.now_local_hm();
-    if ch != h || cm != m {
+    if (ch, cm) < (h, m) {
         return;
     }
     let today = cfg.display_timezone.today();

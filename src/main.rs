@@ -1887,24 +1887,26 @@ fn http_cancel(listen: &str, auth: Option<&str>, key: &str, force: bool) -> Resu
     if let Some(a) = auth {
         req = req.set("Authorization", a);
     }
-    let resp = req.send_json(serde_json::json!({ "force": force }))?;
-    if resp.status() >= 400 {
-        let msg = resp
-            .into_string()
-            .ok()
-            .and_then(|s| {
-                serde_json::from_str::<serde_json::Value>(&s)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("error")
-                            .and_then(|e| e.as_str())
-                            .map(|s| s.to_string())
-                    })
-            })
-            .unwrap_or_else(|| "cancel failed".to_string());
-        bail!("{msg}");
+    match req.send_json(serde_json::json!({ "force": force })) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(_, resp)) => {
+            let msg = resp
+                .into_string()
+                .ok()
+                .and_then(|s| {
+                    serde_json::from_str::<serde_json::Value>(&s)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("error")
+                                .and_then(|e| e.as_str())
+                                .map(|s| s.to_string())
+                        })
+                })
+                .unwrap_or_else(|| "cancel failed".to_string());
+            bail!("{msg}");
+        }
+        Err(e) => Err(anyhow::anyhow!("{e}")),
     }
-    Ok(())
 }
 
 async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCode> {

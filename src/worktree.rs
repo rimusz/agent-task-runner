@@ -97,12 +97,8 @@ pub fn ensure_worktree(
     Ok(dest)
 }
 
-pub fn pool_slot_path(root: &Path, repo: &Path, provider: &str, slot: u32) -> PathBuf {
-    let repo_name = repo
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
-    let safe: String = provider
+pub fn sanitize_provider_name(provider: &str) -> String {
+    provider
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -111,7 +107,15 @@ pub fn pool_slot_path(root: &Path, repo: &Path, provider: &str, slot: u32) -> Pa
                 '-'
             }
         })
-        .collect();
+        .collect()
+}
+
+pub fn pool_slot_path(root: &Path, repo: &Path, provider: &str, slot: u32) -> PathBuf {
+    let repo_name = repo
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".into());
+    let safe = sanitize_provider_name(provider);
     root.join(repo_name)
         .join(".atr")
         .join("wt")
@@ -208,7 +212,8 @@ fn warn_if_worktree_busy(dest: &Path) {
 
 pub fn slot_from_pool_path(path: &Path, provider: &str) -> Option<u32> {
     let name = path.file_name()?.to_str()?;
-    let prefix = format!("{provider}-");
+    let safe = sanitize_provider_name(provider);
+    let prefix = format!("{safe}-");
     name.strip_prefix(&prefix)?.parse().ok()
 }
 
@@ -310,7 +315,7 @@ fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
         let Some(path) = path else {
             return;
         };
-        if path == keep {
+        if crate::config::paths_eq(&path, keep) {
             return;
         }
         let short = br.strip_prefix("refs/heads/").unwrap_or(br);
@@ -520,7 +525,8 @@ pub fn remove_worktree(repo: &Path, dest: &Path, force: bool) -> Result<()> {
             return Ok(());
         }
         if force && dest.exists() {
-            let _ = std::fs::remove_dir_all(dest);
+            std::fs::remove_dir_all(dest)
+                .with_context(|| format!("remove worktree {}", dest.display()))?;
             let _ = quiet_git()
                 .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
                 .status();

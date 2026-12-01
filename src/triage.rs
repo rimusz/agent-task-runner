@@ -445,7 +445,42 @@ fn gh_cli(cfg: &Config) -> PathBuf {
 
 /// Run `gh` with argv and optional stdin. No shell is involved.
 pub fn run_gh(gh: &Path, args: &[String], stdin: Option<&str>) -> Result<String> {
+    run_gh_with_env(gh, None, None, None, args, stdin)
+}
+
+pub fn run_gh_for(
+    gh: &Path,
+    cfg: &Config,
+    config_path: Option<&Path>,
+    repo: Option<&str>,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<String> {
+    run_gh_with_env(gh, Some(cfg), config_path, repo, args, stdin)
+}
+
+fn run_gh_with_env(
+    gh: &Path,
+    cfg: Option<&Config>,
+    config_path: Option<&Path>,
+    repo: Option<&str>,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<String> {
     let mut cmd = Command::new(gh);
+    if let Some(c) = cfg {
+        crate::gh_token::apply_std(&mut cmd, c, config_path, repo);
+    } else if let Some((_, tok)) = crate::gh_token::resolve_with(
+        &crate::gh_token::keys_for("ATR_SHADOW_GH_TOKEN"),
+        config_path,
+        |k| std::env::var(k).ok(),
+    ) {
+        cmd.env("GH_TOKEN", &tok)
+            .env("GITHUB_TOKEN", &tok)
+            .env("GH_PROMPT_DISABLED", "1");
+    } else {
+        cmd.env("GH_PROMPT_DISABLED", "1");
+    }
     cmd.args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -495,6 +530,43 @@ pub fn post_comment_max(
     body: &str,
     max_chars: usize,
 ) -> Result<String> {
+    post_comment_max_with(gh, None, None, repo, number, kind, body, max_chars)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_comment_max_for(
+    gh: &Path,
+    cfg: &Config,
+    config_path: Option<&Path>,
+    repo: Option<&str>,
+    number: i64,
+    kind: &str,
+    body: &str,
+    max_chars: usize,
+) -> Result<String> {
+    post_comment_max_with(
+        gh,
+        Some(cfg),
+        config_path,
+        repo,
+        number,
+        kind,
+        body,
+        max_chars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_comment_max_with(
+    gh: &Path,
+    cfg: Option<&Config>,
+    config_path: Option<&Path>,
+    repo: Option<&str>,
+    number: i64,
+    kind: &str,
+    body: &str,
+    max_chars: usize,
+) -> Result<String> {
     let body = sanitize_comment_max(body, max_chars);
     if body.is_empty() {
         bail!("refusing to post an empty comment");
@@ -506,7 +578,7 @@ pub fn post_comment_max(
     }
     args.push("--body-file".into());
     args.push("-".into());
-    let out = run_gh(gh, &args, Some(&body))?;
+    let out = run_gh_with_env(gh, cfg, config_path, repo, &args, Some(&body))?;
     Ok(out
         .lines()
         .find(|l| l.contains("http"))
@@ -547,8 +619,11 @@ pub fn approve(cfg: &Config, id: &str, opts: &ApproveOpts) -> Result<Suggestion>
         s.comment = sanitize_comment(c);
     }
     let gh = gh_cli(cfg);
-    run_gh(
+    run_gh_for(
         &gh,
+        cfg,
+        None,
+        Some(&s.repo),
         &[
             "issue".into(),
             "edit".into(),
@@ -562,7 +637,16 @@ pub fn approve(cfg: &Config, id: &str, opts: &ApproveOpts) -> Result<Suggestion>
     )?;
     s.posted.push(format!("label:{}", s.label));
     if !opts.no_comment {
-        let url = post_comment(&gh, Some(&s.repo), s.issue, "issue", &s.comment)?;
+        let url = post_comment_max_for(
+            &gh,
+            cfg,
+            None,
+            Some(&s.repo),
+            s.issue,
+            "issue",
+            &s.comment,
+            MAX_COMMENT_CHARS,
+        )?;
         s.posted.push(if url.is_empty() {
             "comment".into()
         } else {
@@ -603,8 +687,11 @@ pub fn build_prompt(
         bail!("repo {} has no github owner/name", entry.name);
     }
     let gh = gh_cli(cfg);
-    let view = run_gh(
+    let view = run_gh_for(
         &gh,
+        cfg,
+        None,
+        Some(&entry.github),
         &[
             "issue".into(),
             "view".into(),
@@ -619,8 +706,11 @@ pub fn build_prompt(
     let v: Value = serde_json::from_str(&view).context("parse gh issue view")?;
     let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
     let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
-    let listed = run_gh(
+    let listed = run_gh_for(
         &gh,
+        cfg,
+        None,
+        Some(&entry.github),
         &[
             "issue".into(),
             "list".into(),

@@ -78,7 +78,7 @@ pub fn git_diff(wt: &Path) -> String {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             if s.len() > 80_000 {
-                s.truncate(80_000);
+                crate::util::truncate_utf8_in_place(&mut s, 80_000);
                 s.push_str("\n…truncated…\n");
             }
             s
@@ -634,13 +634,22 @@ fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
         args.push("--head".into());
         args.push(branch);
     }
-    if let Some(entry) = cfg.repo_for_task(task) {
-        if !entry.github.is_empty() {
-            args.push("--repo".into());
-            args.push(entry.github);
-        }
+    let gh_repo = cfg
+        .repo_for_task(task)
+        .map(|e| e.github)
+        .filter(|g| !g.is_empty());
+    if let Some(ref g) = gh_repo {
+        args.push("--repo".into());
+        args.push(g.clone());
     }
-    let out = std::process::Command::new(&gh)
+    let mut cmd = std::process::Command::new(&gh);
+    crate::gh_token::apply_std(
+        &mut cmd,
+        &cfg,
+        Some(&shared.config_path),
+        gh_repo.as_deref(),
+    );
+    let out = cmd
         .args(&args)
         .current_dir(wt)
         .stdin(std::process::Stdio::piped())
@@ -715,8 +724,10 @@ fn issue_comment(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     // Sanitized text on stdin (`--body-file -`); never a shell string.
     // GitHub's limit, not the 4,000-char triage cap: an answer comment is
     // posted whole, as in v0.1.34.
-    if let Err(e) = crate::triage::post_comment_max(
+    if let Err(e) = crate::triage::post_comment_max_for(
         &gh,
+        &cfg,
+        Some(&shared.config_path),
         repo.as_deref(),
         issue,
         "issue",

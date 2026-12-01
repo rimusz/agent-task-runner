@@ -90,6 +90,12 @@ pub fn create(db: &Db, spec: &CompareSpec) -> Result<Vec<String>> {
     if db.get_task(&spec.key)?.is_some() {
         bail!("task {} already exists", spec.key);
     }
+    for suffix in ARM_SUFFIXES {
+        let k = arm_key(&spec.key, suffix);
+        if db.get_task(&k)?.is_some() {
+            bail!("arm task {k} already exists");
+        }
+    }
     let output = if spec.output_kind.trim().is_empty() {
         "reply"
     } else {
@@ -137,8 +143,10 @@ pub fn create(db: &Db, spec: &CompareSpec) -> Result<Vec<String>> {
         db.set_provider_session(&key, Some(provider), None)?;
         db.set_pin_strict(&key, true)?;
         db.enqueue_message(&key, &spec.message, "compare")?;
-        db.set_status(&key, "queued")?;
         keys.push(key);
+    }
+    for key in &keys {
+        db.set_status(key, "queued")?;
     }
     Ok(keys)
 }
@@ -447,12 +455,29 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
         return Ok(());
     }
     let arms = arms_of(&shared.db, &parent_key)?;
-    if arms.is_empty() || !arms.iter().all(|a| is_terminal(&a.status)) {
+    if arms.len() < 2 || !arms.iter().all(|a| is_terminal(&a.status)) {
         return Ok(());
     }
     if !shared.db.claim_compare_decision(&parent_key)? {
         return Ok(());
     }
+    struct ClaimGuard<'a> {
+        db: &'a Db,
+        key: &'a str,
+        disarmed: bool,
+    }
+    impl Drop for ClaimGuard<'_> {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let _ = self.db.set_compare_decision(self.key, "");
+            }
+        }
+    }
+    let mut guard = ClaimGuard {
+        db: &shared.db,
+        key: &parent_key,
+        disarmed: false,
+    };
     let cfg = shared.config.read().unwrap().clone();
     let reports: Vec<ArmReport> = arms
         .iter()
@@ -465,6 +490,7 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
             if let Err(e) = promote(shared, &cfg, &parent, &winner, &mut d) {
                 d.error = format!("{e:#}");
                 save(&shared.db, &parent_key, &d)?;
+                guard.disarmed = true;
                 shared.db.set_status(&parent_key, "needs_attention")?;
                 let snap = shared
                     .db
@@ -480,6 +506,7 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
                 );
                 return Ok(());
             }
+            guard.disarmed = true;
             for loser in arms.iter().filter(|a| a.key != w) {
                 cleanup_loser(shared, &cfg, loser);
             }
@@ -501,6 +528,7 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
         }
         None => {
             save(&shared.db, &parent_key, &d)?;
+            guard.disarmed = true;
             shared.db.set_status(&parent_key, "needs_attention")?;
             let mut msg = format!("needs_attention {parent_key} (compare: no arm passed verify)");
             for a in &d.arms {
@@ -912,5 +940,29 @@ mod tests {
         assert!(f.contains("`k-b` (k-b) won"), "{f}");
         assert!(f.contains("| k-b 🏆 |"), "{f}");
         assert!(f.contains("+40 -0"), "{f}");
+    }
+
+    #[test]
+    fn create_rejects_existing_arm_key_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("cmp-a", "r", None).unwrap();
+        let err = create(
+            &db,
+            &CompareSpec {
+                key: "cmp".into(),
+                repo: "/tmp/r".into(),
+                issue: None,
+                title: "t".into(),
+                message: "m".into(),
+                labels: String::new(),
+                output_kind: "reply".into(),
+                output_spec: String::new(),
+                providers: vec!["claude".into(), "codex".into()],
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cmp-a"), "{err:#}");
+        assert!(db.get_task("cmp").unwrap().is_none());
     }
 }
