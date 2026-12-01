@@ -463,7 +463,7 @@ save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
 
-`/hub` and `/swarm` print the live block with no LLM turn. `/whoami` prints
+`/hosts` (aliases `/hub`, `/swarm`) prints workers, queue and host load with no LLM turn, with the agent on or off. `/whoami` prints
 the name, the chat provider list, and whether memory is on. `/label <repo>
 <issue> <label>` (Confirm) is refused unless this host is a hub, the repo
 is a hub repo, the label is a hub intake label, and the issue does not

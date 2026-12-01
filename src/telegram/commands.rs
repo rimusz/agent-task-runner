@@ -14,7 +14,10 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
             .unwrap_or(0);
         let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let message_id = cb.pointer("/message/message_id").and_then(|v| v.as_i64());
-        if data.starts_with("st:") || data.starts_with("ts:") || data.starts_with("ti:") {
+        if ["st:", "ts:", "ti:", "us:", "ho:", "hp:"]
+            .iter()
+            .any(|p| data.starts_with(p))
+        {
             return Ok(nav_outgoing(shared, chat, data, message_id));
         }
         return Ok(vec![handle_callback(shared, chat, data, message_id)]);
@@ -200,7 +203,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             Outgoing {
                 chat_id: chat,
                 text: ui_reply(&cfg.dashboard.public_url, &cfg.listen),
-                markup: None,
+                markup: ui_markup(&cfg.dashboard.public_url, &cfg.listen),
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
@@ -306,24 +309,17 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             let a = parts.next();
             let b = parts.next();
             let (spec, repo) = match (a, b) {
-                (None, _) => ("7d", None),
+                (None, _) => ("today", None),
                 (Some(x), None) => {
                     if crate::usage::parse_period(x).is_ok() {
                         (x, None)
                     } else {
-                        ("7d", Some(x))
+                        ("today", Some(x))
                     }
                 }
                 (Some(x), Some(y)) => (x, Some(y)),
             };
-            Outgoing {
-                chat_id: chat,
-                text: format_usage(shared, spec, repo),
-                markup: None,
-                edit_message_id: None,
-                callback_toast: None,
-                task_key: None,
-            }
+            usage_outgoing(shared, chat, spec, repo, None)
         }
         "/shadow" => Outgoing {
             chat_id: chat,
@@ -417,7 +413,47 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 &format!("Disable {name}?"),
             )
         }
-        _ => help_outgoing(shared, chat),
+        "/hosts" | "/hub" | "/swarm" => hosts_outgoing(shared, chat, None),
+        other => {
+            let name: String = other.chars().take(32).collect();
+            plain(chat, format!("Unknown command {name} — try /help"))
+        }
+    }
+}
+
+pub(super) fn hosts_outgoing(shared: &Shared, chat: i64, edit: Option<i64>) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text: format!(
+            "{HTML_MARK}{}",
+            sanitize_full(&crate::tgagent::hosts_html(shared), &[])
+        ),
+        markup: Some(json!({"inline_keyboard": [[
+            {"text": "↻ Refresh", "callback_data": "ho:refresh"},
+            {"text": "📊 Status", "callback_data": "st:today"},
+            {"text": "🩺 Doctor", "callback_data": "doctor"},
+        ]]})),
+        edit_message_id: edit,
+        callback_toast: None,
+        task_key: None,
+    }
+}
+
+pub(super) fn usage_outgoing(
+    shared: &Shared,
+    chat: i64,
+    spec: &str,
+    repo: Option<&str>,
+    edit: Option<i64>,
+) -> Outgoing {
+    let (text, markup) = format_usage_card(shared, spec, repo);
+    Outgoing {
+        chat_id: chat,
+        text,
+        markup,
+        edit_message_id: edit,
+        callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -846,19 +882,75 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
-pub(super) fn help_outgoing(shared: &Shared, chat: i64) -> Outgoing {
-    let mut text = COMMANDS.to_string();
+const HELP_CARD: &str = "\
+🤖 <b>atr Telegram</b>
+
+💬 <b>Chat</b>
+• Send any text to talk to Atr (or @claude &lt;msg&gt;)
+• /new — fresh chat · /assistant — switch provider
+
+💻 <b>Code &amp; Test</b>
+• /code [repo] &lt;prompt&gt; — code in a worktree (diff → PR)
+• /test [repo] &lt;#pr|prompt&gt; — run or trigger a proof
+• /task &lt;id&gt; · /diff &lt;id&gt; · /pr &lt;id&gt;
+• Reply to any task card to steer or follow up
+
+📊 <b>Ops</b>
+• /status — today's overview · /tasks — task list
+• /usage — quotas &amp; spend · /hosts — hub &amp; workers
+• /doctor — health checks";
+
+fn help_keyboard(public_url: &str, admin: bool) -> Value {
+    let first = if admin {
+        json!({"text": "◀ Back", "callback_data": "hp:main"})
+    } else {
+        json!({"text": "⚙️ Admin Commands", "callback_data": "hp:admin"})
+    };
+    let mut rows = vec![json!([first, {"text": "📊 Status", "callback_data": "st:today"}])];
+    let url = public_url.trim();
+    if url.starts_with("https://") {
+        rows.push(json!([{"text": "🔗 Dashboard ↗", "url": url}]));
+    }
+    json!({"inline_keyboard": rows})
+}
+
+/// `/help` card (`admin = false`) or the full admin reference (`hp:admin`).
+pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i64>) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    let mut body = if admin {
+        html_escape(COMMANDS)
+    } else {
+        HELP_CARD.to_string()
+    };
     // telegram agent: extra help lines only while the agent is on.
-    if shared.config.read().unwrap().telegram.agent.enabled {
-        text.push_str(crate::tgagent::help_extra());
+    if cfg.telegram.agent.enabled {
+        body.push_str(&html_escape(crate::tgagent::help_extra()));
     }
     Outgoing {
         chat_id: chat,
-        text,
-        markup: None,
-        edit_message_id: None,
+        text: format!("{HTML_MARK}{body}"),
+        markup: Some(help_keyboard(&cfg.dashboard.public_url, admin)),
+        edit_message_id: edit,
         callback_toast: None,
         task_key: None,
+    }
+}
+
+pub(super) fn help_outgoing(shared: &Shared, chat: i64) -> Outgoing {
+    help_card(shared, chat, false, None)
+}
+
+/// `hp:main` / `hp:admin` taps edit the help card in place.
+pub(super) fn help_callback(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    edit: Option<i64>,
+) -> Option<Outgoing> {
+    match data {
+        "hp:main" => Some(help_card(shared, chat, false, edit)),
+        "hp:admin" => Some(help_card(shared, chat, true, edit)),
+        _ => None,
     }
 }
 

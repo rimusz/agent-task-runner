@@ -61,7 +61,7 @@ use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 use confirm::{insert_pending, next_id, pending, take_pending};
 pub use format::daily_summary_text;
 use format::{
-    format_providers, format_repos, format_shadow, format_status, format_usage, nav_outgoing,
+    format_providers, format_repos, format_shadow, format_status, format_usage_card, nav_outgoing,
     parse_status_args, status_messages, status_outgoing, tasks_command_outgoing,
 };
 #[cfg(test)]
@@ -76,13 +76,14 @@ pub(crate) use task_card::deliver_task_reply;
 
 pub(super) const MAX_TEXT: usize = 3500;
 pub(super) const COMMANDS: &str = "\
-atr Telegram
+atr Telegram · all commands
 
 Watch
 • status [done|failed|running|waiting|idle|all] · tasks / task <id> / diff <id>
 • doctor · tokens — health, GitHub tokens
 • usage [period] — spend & cache
 • ui — dashboard link
+• hosts (hub, swarm) — workers, hub queue, host load
 
 Work
 • add [repo|host] [flags] <prompt> — queue (Confirm) · cancel / retry / pr <id>
@@ -91,7 +92,8 @@ Work
 Control
 • pause · resume · providers · repos · assistant · new
 • enable / disable · config · shadow
-• providers: add · enable · disable · move · model
+• providers: enable · disable · move · model (config edits, Confirm)
+• enable / disable are temporary overrides; providers enable/disable persist
 • config: get · set
 
 Prefix with / (e.g. /status).
@@ -111,6 +113,16 @@ pub(super) fn ui_reply(public_url: &str, listen: &str) -> String {
         s.push_str("\nLocal only. Set [dashboard] public_url or use Tailscale Serve.");
     }
     s
+}
+
+/// `[Open Dashboard ↗]` URL button; only for a shareable (non-local) URL,
+/// since Telegram rejects localhost button URLs.
+pub(super) fn ui_markup(public_url: &str, listen: &str) -> Option<Value> {
+    let (url, local) = crate::ui::shareable_url(public_url, listen);
+    if local || !url.starts_with("https://") {
+        return None;
+    }
+    Some(json!({"inline_keyboard": [[{"text": "Open Dashboard ↗", "url": url}]]}))
 }
 
 /// Shown for free-text when `[telegram.assistant] enabled = false`.
@@ -778,57 +790,30 @@ pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str, toast
 }
 
 /// Commands registered with BotFather via setMyCommands (shown in the `/` menu).
+/// Daily commands only; everything else stays typeable and is listed in /help.
 pub const BOT_COMMANDS: &[(&str, &str)] = &[
-    (
-        "status",
-        "What's running; /status done|failed|running|waiting|idle|all",
-    ),
-    ("tasks", "Recent and running tasks"),
-    ("task", "One task: /task <id>"),
-    ("diff", "Task diff: /diff <id>"),
-    ("code", "Code on a repo: /code <repo> <prompt>"),
-    ("test", "Proof: /test <repo> #<pr> or <prompt>"),
-    ("pr", "Open a PR for a task: /pr <id>"),
-    ("cancel", "Cancel a task: /cancel <id>"),
-    ("doctor", "Health checks (warn/FAIL only)"),
-    ("tokens", "GitHub tokens: state, days left"),
-    ("usage", "Spend and cache"),
-    (
-        "add",
-        "Queue a task: /add [repo|host] [--provider] [--model] [--agent] [--check-only] <prompt>",
-    ),
-    ("assistant", "Chat assistant provider: /assistant [name]"),
+    ("status", "Today's summary & live tasks"),
+    ("code", "Code on a repo (diff & PR)"),
+    ("test", "Run or trigger a proof"),
+    ("tasks", "Today's & recent tasks"),
+    ("task", "Inspect a task: /task <id>"),
+    ("diff", "View diff for a task"),
     ("new", "Start a fresh chat session"),
-    ("ui", "Dashboard link"),
-    ("help", "All commands"),
+    ("assistant", "Switch chat provider"),
+    ("usage", "Spend & plan quotas"),
+    ("hosts", "Workers, hub queue & host load"),
+    ("doctor", "Health checks (problems only)"),
+    ("help", "Full command guide"),
 ];
 
 pub fn bot_commands_payload() -> Value {
     json!({"commands": BOT_COMMANDS.iter().map(|(c, d)| json!({"command": c, "description": d})).collect::<Vec<_>>()})
 }
 
-/// Same payload as [`bot_commands_payload`] unless the agent is on, in which
-/// case the extra `/` menu commands are appended. The base list is unchanged.
-pub(super) fn agent_commands_payload(cfg: &TelegramConfig) -> Value {
-    let mut v = bot_commands_payload();
-    if !cfg.agent.enabled {
-        return v;
-    }
-    let Some(arr) = v.get_mut("commands").and_then(|c| c.as_array_mut()) else {
-        return v;
-    };
-    for (c, d) in [
-        ("whoami", "Name, chat providers, memory"),
-        ("memory", "Show durable memory"),
-        ("remember", "Save a fact: /remember <text>"),
-        ("forget", "Forget fact n (Confirm)"),
-        ("hub", "Hub queue and providers"),
-        ("swarm", "Worker health and jobs"),
-        ("label", "Hub intake label (Confirm)"),
-    ] {
-        arr.push(json!({"command": c, "description": d}));
-    }
-    v
+/// The `/` menu is the same tight list with the agent on or off; the agent
+/// commands (`/memory`, `/hub`, ...) stay typeable and are listed in /help.
+pub(super) fn agent_commands_payload(_cfg: &TelegramConfig) -> Value {
+    bot_commands_payload()
 }
 
 pub(super) static COMMANDS_SET: OnceLock<()> = OnceLock::new();

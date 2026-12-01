@@ -293,8 +293,6 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
                 Err(e) => Some(one(chat, e)),
             }
         }
-        "/hub" => Some(pages(chat, &status::hub_text(shared))),
-        "/swarm" => Some(pages(chat, &status::swarm_text(shared))),
         "/label" => Some(label_proposal(shared, chat, &cfg, &text)),
         _ => None,
     }
@@ -395,11 +393,16 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
     }
 }
 
+/// Human `/hosts` card (Telegram HTML body, no mark). Works with the agent off.
+pub fn hosts_html(shared: &Shared) -> String {
+    status::hosts_html(shared)
+}
+
 pub fn help_extra() -> &'static str {
     "\n\nAgent\n\
 • /whoami — name, chat providers, memory\n\
 • /memory · /remember <text> · /forget <n> (Confirm)\n\
-• /hub · /swarm — queue and workers, no LLM turn\n\
+• /hosts (/hub, /swarm) — workers and queue, no LLM turn\n\
 • /label <repo> <issue> <label> — hub intake label (Confirm)"
 }
 

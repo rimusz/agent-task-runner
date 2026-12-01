@@ -300,6 +300,17 @@ pub(super) fn nav_outgoing(
     if let Some(o) = tasks_nav_callback(shared, chat, data, edit) {
         return vec![o];
     }
+    if let Some(tok) = usage_callback(data) {
+        return vec![super::commands::usage_outgoing(
+            shared, chat, tok, None, edit,
+        )];
+    }
+    if data == "ho:refresh" {
+        return vec![super::commands::hosts_outgoing(shared, chat, edit)];
+    }
+    if let Some(o) = super::commands::help_callback(shared, chat, data, edit) {
+        return vec![o];
+    }
     vec![Outgoing {
         chat_id: chat,
         text: "unknown button".into(),
@@ -839,34 +850,143 @@ fn utc_tz() -> crate::tz::DisplayTz {
     crate::tz::DisplayTz::parse("UTC").expect("UTC")
 }
 
-pub(super) fn format_usage(shared: &Shared, spec: &str, repo: Option<&str>) -> String {
+/// `134k`, `2.2k`, `168.9M`, `1.2B`; plain digits under 1000.
+pub(super) fn fmt_tokens(n: i64) -> String {
+    let n = n.max(0) as f64;
+    let (v, suffix) = if n >= 1e9 {
+        (n / 1e9, "B")
+    } else if n >= 1e6 {
+        (n / 1e6, "M")
+    } else if n >= 1e3 {
+        (n / 1e3, "k")
+    } else {
+        return format!("{}", n as i64);
+    };
+    if v >= 100.0 {
+        format!("{v:.0}{suffix}")
+    } else {
+        let s = format!("{v:.1}");
+        format!("{}{suffix}", s.strip_suffix(".0").unwrap_or(&s))
+    }
+}
+
+fn usage_period_token(spec: &str) -> Option<&'static str> {
+    match crate::usage::parse_period(spec).ok()? {
+        crate::usage::Period::Today => Some("today"),
+        crate::usage::Period::Days(7) => Some("7d"),
+        crate::usage::Period::Days(30) => Some("30d"),
+        _ => None,
+    }
+}
+
+fn usage_keyboard(spec: &str) -> Value {
+    let cur = usage_period_token(spec);
+    let tab = |tok: &str, label: &str| {
+        json!({
+            "text": if cur == Some(tok) { format!("{label} ●") } else { label.to_string() },
+            "callback_data": format!("us:{tok}"),
+        })
+    };
+    let refresh = format!("us:r:{}", cur.unwrap_or("today"));
+    json!({"inline_keyboard": [[
+        tab("today", "Today"), tab("7d", "7d"), tab("30d", "30d"),
+        {"text": "↻ Refresh", "callback_data": refresh},
+    ]]})
+}
+
+/// `us:<period>` / `us:r:<period>` taps.
+pub(super) fn usage_callback(data: &str) -> Option<&str> {
+    let tok = data.strip_prefix("us:")?;
+    let tok = tok.strip_prefix("r:").unwrap_or(tok);
+    matches!(tok, "today" | "7d" | "30d").then_some(tok)
+}
+
+/// `/usage [period] [repo]` card: plan quotas first, then tokens and cache.
+pub(super) fn format_usage_card(
+    shared: &Shared,
+    spec: &str,
+    repo: Option<&str>,
+) -> (String, Option<Value>) {
     let period = match crate::usage::parse_period(spec) {
         Ok(p) => p,
-        Err(e) => return format!("usage: {e:#}"),
+        Err(e) => return (format!("usage: {e:#}"), None),
     };
     match crate::usage::report_filtered(shared, &period, repo) {
-        Ok(r) => sanitize(&format_usage_body(&r), &[]),
-        Err(e) => format!("usage: {e:#}"),
+        Ok(r) => {
+            let mut body = format_usage_body(&r);
+            // Plan quotas are per provider, not per repo; keep them on every card.
+            let quotas = plan_quotas_html(shared);
+            let at = body
+                .match_indices('\n')
+                .nth(1)
+                .map(|(i, _)| i + 1)
+                .unwrap_or(body.len());
+            body.insert_str(at, &format!("\n{quotas}"));
+            (
+                format!("{HTML_MARK}{}", sanitize_full(&body, &[])),
+                Some(usage_keyboard(spec)),
+            )
+        }
+        Err(e) => (format!("usage: {e:#}"), None),
     }
+}
+
+fn plan_quotas_html(shared: &Shared) -> String {
+    let cfg = shared.config.read().unwrap().clone();
+    let tz = &cfg.display_timezone;
+    let now = crate::clock::Clock::system().now();
+    let mut out = String::from("<b>Plan quotas</b>\n");
+    let mut none = Vec::new();
+    for p in cfg.providers.iter().filter(|p| p.enabled) {
+        let raw = crate::reported::format_provider_usage(
+            &crate::reported::provider_usage_view(&shared.db, &p.name),
+            tz,
+            now,
+        );
+        match human_usage_line(&raw) {
+            Some(line) => out.push_str(&format!(
+                "• {}: {}\n",
+                html_escape(&p.name),
+                html_escape(&line)
+            )),
+            None => none.push(p.name.clone()),
+        }
+    }
+    if !none.is_empty() {
+        out.push_str(&format!(
+            "• {}: not reported\n",
+            html_escape(&none.join(" / "))
+        ));
+    }
+    out
 }
 
 pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String {
     let mut out = format!(
-        "Usage · {}\n{} → {} · {}\n",
-        report.period, report.from, report.to, report.timezone
+        "<b>📈 Usage · {}</b>\n{} → {} · {}\n",
+        html_escape(&report.period),
+        html_escape(&report.from),
+        html_escape(&report.to),
+        html_escape(&report.timezone)
     );
+    out.push_str("\n<b>Tokens &amp; cache</b>\n");
+    if report.by_provider.is_empty() {
+        out.push_str("(no runs)\n");
+    }
     for r in &report.by_provider {
-        out.push_str(&format!("\n• {}\n  {}\n", r.provider, usage_row_lines(r)));
-        out.push_str(&format!("  {}\n", usage_saved_line(r)));
+        out.push_str(&format!(
+            "• {} — {}\n",
+            html_escape(&r.provider),
+            usage_row_line(r)
+        ));
     }
     out.push_str(&format!(
-        "\nTotal\n{}\n{}\n",
-        usage_row_lines(&report.total),
-        usage_saved_line(&report.total)
+        "\n<b>Total</b>: {}\n",
+        usage_row_line(&report.total)
     ));
-    let min = report.headline_min_input;
+    let min = fmt_tokens(report.headline_min_input);
     out.push_str(&format!(
-        "\nCache\nheadline {} (≥ {min} tokens) · first-run {} · resume {}\nshort {} ({} runs)\n",
+        "\nCache: headline {} (≥ {min} tokens) · first-run {} · resume {} · short {} ({} runs)\n",
         fmt_pct(report.headline.hit),
         fmt_pct(report.first_run.hit),
         fmt_pct(report.resume.hit),
@@ -876,18 +996,13 @@ pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String 
     out
 }
 
-pub(super) fn usage_row_lines(r: &crate::usage::SavingsRow) -> String {
-    let input = format!("in {}", r.input);
-    let cached = format!("cached {}", r.cache_read);
-    let write = format!("write {}", r.cache_write);
-    let output = format!("out {}", r.output);
-    join_dot(&[&input, &cached, &write, &output])
-}
-
-pub(super) fn usage_saved_line(r: &crate::usage::SavingsRow) -> String {
-    let hit = format!("hit {}", fmt_pct(r.hit));
+/// `134k in · 85k cached (39%) · 2.2k out · saved $0.06`, human units.
+pub(super) fn usage_row_line(r: &crate::usage::SavingsRow) -> String {
+    let input = format!("{} in", fmt_tokens(r.input));
+    let cached = format!("{} cached ({})", fmt_tokens(r.cache_read), fmt_pct(r.hit));
+    let output = format!("{} out", fmt_tokens(r.output));
     let saved = fmt_saved(r.saved_usd);
-    join_dot(&[&hit, &saved])
+    join_dot(&[&input, &cached, &output, &saved])
 }
 
 pub(super) fn fmt_pct(h: Option<f64>) -> String {
@@ -896,7 +1011,7 @@ pub(super) fn fmt_pct(h: Option<f64>) -> String {
 }
 
 pub(super) fn fmt_saved(v: Option<f64>) -> String {
-    v.map(|x| format!("saved ${x:.4}"))
+    v.map(|x| format!("saved ${x:.2}"))
         .unwrap_or_else(|| "saved -".into())
 }
 
@@ -1041,16 +1156,29 @@ pub fn daily_summary_text(shared: &Shared) -> String {
     let tz = &cfg.display_timezone;
     let day = tz.today();
     let tasks = shared.db.list_tasks().unwrap_or_default();
-    let idle = tasks.iter().filter(|t| t.status == "waiting").count();
-    let attn = tasks
-        .iter()
-        .filter(|t| t.status == "needs_attention")
+    let is_today = |t: &crate::db::Task| {
+        crate::rfc3339::parse(&t.updated)
+            .map(|u| tz.day(u) == day)
+            .unwrap_or(false)
+    };
+    let visible = || {
+        tasks
+            .iter()
+            .filter(|t| !is_assistant_key(&t.key) && !crate::tui::is_tui_key(&t.key))
+    };
+    let done = visible()
+        .filter(|t| matches!(t.status.as_str(), "done" | "waiting") && is_today(t))
         .count();
-    let running = tasks.iter().filter(|t| t.status == "running").count();
-    let held = tasks.iter().filter(|t| t.status == "held").count();
+    let failed = visible()
+        .filter(|t| matches!(t.status.as_str(), "failed" | "needs_attention") && is_today(t))
+        .count();
+    let running = visible().filter(|t| t.status == "running").count();
+    let held = visible()
+        .filter(|t| matches!(t.status.as_str(), "held" | "queued"))
+        .count();
     let mut out = format!("daily {day} ({})\n", tz.label);
     out.push_str(&format!(
-        "tasks idle={idle} needs_attention={attn} held={held} running={running}\n"
+        "tasks today: done={done} failed={failed} · now: running={running} queued={held}\n"
     ));
     let usage = shared.db.usage_by_day_tz(1, tz).unwrap_or_default();
     let runs = shared.db.runs_on_day(tz, &day).unwrap_or_default();

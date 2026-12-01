@@ -246,18 +246,143 @@ pub fn live_block(shared: &crate::app::Shared) -> String {
     memory::truncate_end(&text, cfg.telegram.agent.status_inject_chars.max(1))
 }
 
-pub fn hub_text(shared: &crate::app::Shared) -> String {
-    let cfg = shared.config.read().unwrap().clone();
-    redact_secrets(&format!(
-        "{}\n{}",
-        header(&cfg),
-        queue_and_providers(shared)
-    ))
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
-pub fn swarm_text(shared: &crate::app::Shared) -> String {
+/// Human `/hosts` card as Telegram HTML: hub, today's queue, host load,
+/// workers and providers. The robotic `enabled=true inflight 1/2 ok` text
+/// stays in [`live_block`] for the LLM only.
+pub fn hosts_html(shared: &crate::app::Shared) -> String {
     let cfg = shared.config.read().unwrap().clone();
-    redact_secrets(&format!("{}\n{}", header(&cfg), swarm_section(&cfg)))
+    let tz = &cfg.display_timezone;
+    let now = Timestamp::now();
+    let today = tz.day(now);
+    let mut out = format!("<b>🖥 Hosts &amp; Hub · {}</b>\n", esc(&fmt_utc_dubai(now)));
+    let hub = if cfg.hub.enabled {
+        "enabled"
+    } else {
+        "off (this host is not a hub)"
+    };
+    out.push_str(&format!("Hub: {hub}\n"));
+    let (mut queued, mut running, mut done, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut run_lines = Vec::new();
+    let opens = shared.db.open_runs().unwrap_or_default();
+    for t in shared.db.list_tasks().unwrap_or_default() {
+        if skip_key(&t.key) {
+            continue;
+        }
+        let is_today = crate::rfc3339::parse(&t.updated)
+            .map(|u| tz.day(u) == today)
+            .unwrap_or(false);
+        match t.status.as_str() {
+            "queued" | "held" => queued += 1,
+            "running" => {
+                running += 1;
+                let started = opens
+                    .iter()
+                    .find(|r| r.task_key == t.key)
+                    .map(|r| r.started.as_str())
+                    .unwrap_or("");
+                run_lines.push(format!(
+                    "• <code>{}</code> — {} · {}",
+                    esc(&t.key),
+                    esc(t.provider.as_deref().unwrap_or("-")),
+                    elapsed(started, now)
+                ));
+            }
+            "done" | "waiting" if is_today => done += 1,
+            "failed" | "needs_attention" if is_today => failed += 1,
+            _ => {}
+        }
+    }
+    out.push_str(&format!(
+        "Queue: {queued} queued · {running} running · {done} done · {failed} failed today\n"
+    ));
+    let v = shared.status_json();
+    if let Some(line) = v
+        .pointer("/host/line")
+        .and_then(|x| x.as_str())
+        .filter(|l| !l.trim().is_empty())
+    {
+        out.push_str(&format!("{}\n", esc(line)));
+    }
+    if !run_lines.is_empty() {
+        out.push_str("\n<b>Running</b>\n");
+        out.push_str(&run_lines.join("\n"));
+        out.push('\n');
+    }
+    let s = swarm(&cfg);
+    if s.hub {
+        out.push_str("\n<b>Workers</b>\n");
+        if !s.note.is_empty() {
+            out.push_str(&format!("<i>{}</i>\n", esc(&s.note)));
+        }
+        for w in &s.workers {
+            let dot = if !w.reachable || !w.healthy {
+                "🔴"
+            } else if w.running.is_empty() {
+                "🟢"
+            } else {
+                "🟡"
+            };
+            let reach = if !w.reachable {
+                " · unreachable".to_string()
+            } else if !w.healthy && !w.why.is_empty() {
+                format!(" · {}", esc(&w.why))
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "{dot} {} · {} · lock {}{reach}\n",
+                esc(&w.name),
+                esc(&w.capabilities),
+                esc(&w.runner_lock)
+            ));
+            if w.running.is_empty() {
+                out.push_str("   idle\n");
+            } else {
+                let jobs: Vec<String> = w
+                    .running
+                    .iter()
+                    .map(|(k, p)| format!("<code>{}</code> ({})", esc(k), esc(p)))
+                    .collect();
+                out.push_str(&format!("   running: {}\n", jobs.join(", ")));
+            }
+        }
+    }
+    out.push_str("\n<b>Providers</b>\n");
+    let mut any = false;
+    if let Some(arr) = v.get("providers").and_then(|p| p.as_array()) {
+        for p in arr {
+            any = true;
+            let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("-");
+            let enabled = p.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            let inflight = p.get("inflight").and_then(|x| x.as_u64()).unwrap_or(0);
+            let max = p.get("max_parallel").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cooling = p.get("cooling").and_then(|x| x.as_bool()).unwrap_or(false);
+            let limited = p.get("skip_new").and_then(|x| x.as_bool()).unwrap_or(false);
+            let (dot, note) = if !enabled {
+                ("🔴", " · off")
+            } else if cooling {
+                ("🟡", " · cooling")
+            } else if limited {
+                ("🟡", " · limited")
+            } else {
+                ("🟢", "")
+            };
+            out.push_str(&format!(
+                "{dot} {} · {inflight}/{max} busy{note}\n",
+                esc(name)
+            ));
+        }
+    }
+    if !any {
+        out.push_str("(no providers)\n");
+    }
+    redact_secrets(&out)
 }
 
 fn header(cfg: &Config) -> String {
