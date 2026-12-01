@@ -392,6 +392,9 @@ pub(super) fn handle_callback(
     if data.starts_with("as:") {
         return super::assistant::handle_assistant_callback(shared, chat, data, message_id);
     }
+    if let Some(o) = super::task_card::task_callback(shared, chat, data, message_id) {
+        return o;
+    }
     if let Some(n) = data.strip_prefix("mf:") {
         return memory_forget_button(shared, chat, n, message_id);
     }

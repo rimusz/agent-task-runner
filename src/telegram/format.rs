@@ -720,14 +720,12 @@ pub(super) fn tasks_nav_callback(
         let page: usize = parts.next()?.parse().unwrap_or(0);
         let idx: usize = parts.next()?.parse().unwrap_or(0);
         let key = task_key_at(shared, scope, page, idx);
-        let text = match key {
-            Some(k) => format_task(shared, &k),
-            None => "that task is not on this page".into(),
-        };
+        let card = key.and_then(|k| super::task_card::task_card(shared, &k));
+        let (text, markup) = card.unwrap_or_else(|| ("that task is not on this page".into(), None));
         return Some(Outgoing {
             chat_id: chat,
             text,
-            markup: None,
+            markup,
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
@@ -827,65 +825,6 @@ fn format_status_providers_html(v: &Value) -> String {
 
 fn utc_tz() -> crate::tz::DisplayTz {
     crate::tz::DisplayTz::parse("UTC").expect("UTC")
-}
-
-pub(super) fn format_task(shared: &Shared, key: &str) -> String {
-    if key.is_empty() {
-        return "usage: /task <key>".into();
-    }
-    let cfg = shared.config.read().unwrap().clone();
-    let tz = &cfg.display_timezone;
-    let Some(t) = shared.db.get_task(key).ok().flatten() else {
-        return format!("unknown task {key}");
-    };
-    let last = shared
-        .db
-        .list_runs(Some(key))
-        .ok()
-        .and_then(|r| r.into_iter().last());
-    let mut out = format!("{key} — {}\n", status::display_status(&t.status));
-    let repo = cfg.task_repo_name(&t);
-    let bits = join_dot(&[
-        nonempty(&repo).unwrap_or(""),
-        nonempty(&t.role).unwrap_or(""),
-        t.provider.as_deref().and_then(nonempty).unwrap_or(""),
-    ]);
-    if !bits.is_empty() {
-        out.push_str(&format!("{bits}\n"));
-    }
-    if let Some(title) = nonempty(&t.title) {
-        out.push_str(&format!("{title}\n"));
-    }
-    if let Some(parent) = t.parent_key.as_deref().and_then(nonempty) {
-        out.push_str(&format!("parent {parent}\n"));
-    }
-    if t.shadow {
-        out.push_str("shadow\n");
-    }
-    out.push_str(&format!("updated {}\n", tz.format_str(&t.updated)));
-    if let Ok(kids) = shared.db.children_of(key) {
-        if !kids.is_empty() {
-            out.push_str("\nChildren\n");
-            for c in kids {
-                out.push_str(&format!(
-                    "• {} — {}\n",
-                    c.key,
-                    status::display_status(&c.status)
-                ));
-            }
-        }
-    }
-    if let Some(r) = last {
-        let ended = tz.format_opt(r.ended.as_deref());
-        out.push_str(&format!(
-            "\nLast run {}\n",
-            join_dot(&[
-                r.outcome.as_deref().and_then(nonempty).unwrap_or("-"),
-                &ended,
-            ])
-        ));
-    }
-    sanitize(&out, &[])
 }
 
 pub(super) fn format_usage(shared: &Shared, spec: &str, repo: Option<&str>) -> String {
