@@ -177,7 +177,11 @@ pub async fn run(
     }
     let globs = test_globs_for(cfg, repo, worktree);
     let skip = skip_protect(&cfg.verify, task);
-    let base = crate::output::base_branch(cfg, task);
+    // A proof lane's PR head is often behind the base branch. Diff and restore
+    // against that commit (named in the task key), not the base tip, or every
+    // test file the branch has not caught up with is a false tests_modified.
+    let base =
+        crate::worktree::start_rev(worktree, &task.key, &crate::output::base_branch(cfg, task));
     let changed = if skip {
         Vec::new()
     } else {
@@ -1212,6 +1216,73 @@ cli = "/bin/true"
         assert_eq!(
             std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
             "DEVELOP\n"
+        );
+    }
+
+    /// Proof head behind the base branch: worktree matches the proof commit,
+    /// index still holds the base blob (the r3 `MM` shape). That is not an
+    /// agent test edit. An edit on top of the proof commit still is.
+    #[tokio::test]
+    async fn protect_tests_proof_lane_behind_base_is_not_tests_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        let proof = {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["rev-parse", "develop^"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let short = &proof[..8];
+        let key = format!("m1pro-347-{short}-android-r3");
+        git(&repo, &["checkout", "--detach", &proof]);
+        std::fs::write(repo.join("tests/check.sh"), "DEVELOP\n").unwrap();
+        git(&repo, &["add", "tests/check.sh"]);
+        std::fs::write(repo.join("tests/check.sh"), "MAIN\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
+            "MAIN\n",
+            "worktree stays on the proof blob"
+        );
+        let staged = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["show", ":tests/check.sh"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(staged.stdout).unwrap(), "DEVELOP\n");
+
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q '^MAIN$' tests/check.sh"]);
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task(&key, &repo.to_string_lossy(), None).unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.clone();
+        let run_id = db.start_run(&key, "claude", "").unwrap();
+        let v = run(&cfg, &db, &key, &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert!(v.passed, "{v:?}");
+        assert!(v.tests_modified.is_empty(), "{v:?}");
+        assert!(v.reason.is_none(), "{v:?}");
+
+        std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q '^AGENT$' tests/check.sh"]);
+        let run_id = db.start_run(&key, "claude", "").unwrap();
+        let v = run(&cfg, &db, &key, &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert!(!v.passed, "{v:?}");
+        assert_eq!(
+            v.tests_modified,
+            vec!["tests/check.sh".to_string()],
+            "{v:?}"
+        );
+        assert_eq!(v.reason.as_deref(), Some("tests_modified"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
+            "AGENT\n",
+            "protect_tests restores the proof blob only for the check"
         );
     }
 }

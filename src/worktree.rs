@@ -40,6 +40,33 @@ pub fn ensure_none_workspace(root: &Path, key: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Commit a proof-lane worktree should match. Dispatcher keys carry the PR
+/// head (`…-347-3ea14be3-android-r3`). When that object is in `repo`, the lane
+/// starts there instead of the base branch, which may have moved on.
+pub fn start_rev(repo: &Path, key: &str, base: &str) -> String {
+    crate::hub::proof_lane_sha_token(key)
+        .and_then(|token| resolve_commit(repo, token))
+        .unwrap_or_else(|| base.to_string())
+}
+
+pub fn resolve_commit(repo: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = capture_git()
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
 pub fn ensure_worktree(
     repo: &Path,
     root: &Path,
@@ -846,6 +873,59 @@ mod tests {
         assert!(
             !wt.join("leftover.txt").exists(),
             "a new attempt still resets leftovers"
+        );
+    }
+
+    #[test]
+    fn proof_lane_reset_is_clean_at_the_embedded_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/check.sh"), "PROOF\n").unwrap();
+        let commit = |msg: &str| {
+            let add = quiet_git()
+                .args(["add", "tests/check.sh"])
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(add.success());
+            let c = quiet_git()
+                .args(["commit", "-m", msg])
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(c.success(), "{msg}");
+        };
+        commit("proof tests");
+        let proof = head_sha(&repo);
+        std::fs::write(repo.join("tests/check.sh"), "DEVELOP\n").unwrap();
+        commit("develop tests");
+        let _ = quiet_git()
+            .args(["branch", "-M", "develop"])
+            .current_dir(&repo)
+            .status();
+        let key = format!("m1pro-347-{}-android-r3", &proof[..8]);
+        let rev = start_rev(&repo, &key, "develop");
+        assert_eq!(rev, proof);
+        let root = dir.path().join("work");
+        let wt = acquire_pool_worktree(&repo, &root, "claude", 0, &key, "annie", &rev, true, false)
+            .unwrap();
+        assert_eq!(head_sha(&wt), proof);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tests/check.sh")).unwrap(),
+            "PROOF\n"
+        );
+        let dirty = capture_git()
+            .args(["status", "--porcelain"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        assert!(dirty.status.success());
+        assert!(
+            String::from_utf8_lossy(&dirty.stdout).trim().is_empty(),
+            "index and worktree must match the proof commit, not develop: {}",
+            String::from_utf8_lossy(&dirty.stdout)
         );
     }
 

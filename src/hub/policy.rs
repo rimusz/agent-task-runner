@@ -98,6 +98,31 @@ pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
     Some(ProofLaneKey { issue, lane, round })
 }
 
+/// Short sha embedded in a dispatcher proof key (`m1pro-347-3ea14be3-android-r3`).
+/// Absent for `nixer-app-11-ios` style keys.
+pub fn proof_lane_sha_token(key: &str) -> Option<&str> {
+    let stem = match key.rsplit_once("-r") {
+        Some((head, tail))
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail.chars().all(|c| c.is_ascii_digit())
+                && (head.ends_with("-ios") || head.ends_with("-android")) =>
+        {
+            head
+        }
+        _ => key,
+    };
+    let issue_stem = stem
+        .strip_suffix("-ios")
+        .or_else(|| stem.strip_suffix("-android"))?;
+    let last = issue_stem.split('-').next_back()?;
+    if is_sha_token(last) {
+        Some(last)
+    } else {
+        None
+    }
+}
+
 pub(super) fn is_sha_token(seg: &str) -> bool {
     seg.len() >= 7 && seg.chars().all(|c| c.is_ascii_hexdigit())
 }
