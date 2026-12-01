@@ -478,7 +478,7 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
         key: &parent_key,
         disarmed: false,
     };
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let reports: Vec<ArmReport> = arms
         .iter()
         .map(|a| arm_report(&cfg, &shared.db, a))

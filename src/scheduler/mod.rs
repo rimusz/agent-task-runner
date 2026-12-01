@@ -1,0 +1,477 @@
+mod dispatch;
+mod execute;
+mod failover;
+mod pick;
+mod reconcile;
+mod review;
+
+#[cfg(test)]
+mod tests;
+
+use crate::app::{InFlight, Shared};
+use crate::clock::Clock;
+use crate::config::{Config, Provider, ShadowVerifyMode};
+use crate::db::{cooldown_rfc3339, pid_alive, Db};
+use crate::notify;
+use crate::prompt;
+use crate::providers::{
+    cache_hit_ratio, extract_usage, new_session_uuid, usage_cost_kind, ErrorClass,
+};
+use crate::runner;
+use crate::worktree;
+use anyhow::Result;
+use jiff::SignedDuration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub use dispatch::{
+    dispatch_available, dispatch_key, fail_strict_arm, record_task_timeout, scheduler_loop,
+    serve_dispatches, strict_pin_unusable, strict_provider, strictly_pinned, MODEL_PIN_EVENT,
+};
+pub(crate) use pick::pick_driver_fallback;
+pub use pick::{
+    apply_task_model, assistant_provider_now, listed_provider_now, pick_provider, provider_has,
+    provider_skip_reason, strict_wait_reason,
+};
+pub use reconcile::{
+    reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,
+    recover_restart_orphans, requeue_if_pending,
+};
+
+use dispatch::{fail_strict, live_ollama_same_model, live_provider_count};
+use execute::{git_diff, run_claimed};
+use failover::{handle_failover, try_transient_retry};
+use pick::{apply_task_agent, log_skips, pick_detail, waiting_for_desktop};
+use review::{maybe_review, ReviewAfter};
+
+#[cfg(test)]
+use dispatch::{order_runnable, repo_inflight_count};
+#[cfg(test)]
+use execute::{
+    ensure_session, interrupted_session_resumable, prepare_pool_slot, record_run_usage,
+    should_warn_low_cache,
+};
+#[cfg(test)]
+use failover::{settle_no_provider, waiting_on_cooldown};
+#[cfg(test)]
+use pick::unavailable;
+
+pub(super) fn notify_run(
+    shared: &Shared,
+    cfg: &Config,
+    event: notify::Event,
+    body: &str,
+    task: &crate::db::Task,
+) {
+    if body
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|k| crate::telegram::is_assistant_key(k) || crate::tui::is_tui_key(k))
+    {
+        return;
+    }
+    // Reload so status/pr_url are post-transition. Callers often still hold
+    // the pre-`set_status` row (usually `running`).
+    let mut snap = shared
+        .db
+        .get_task(&task.key)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.clone());
+    if snap.key.is_empty() {
+        snap.key = task.key.clone();
+    }
+    snap.shadow = task.shadow;
+    notify::emit(cfg, event, body, snap.shadow, Some(&snap));
+}
+
+pub(super) fn notify_run_key(
+    shared: &Shared,
+    cfg: &Config,
+    event: notify::Event,
+    body: &str,
+    key: &str,
+    shadow: bool,
+) {
+    let mut task = shared.db.get_task(key).ok().flatten().unwrap_or_default();
+    if task.key.is_empty() {
+        task.key = key.to_string();
+    }
+    task.shadow = shadow;
+    notify_run(shared, cfg, event, body, &task);
+}
+
+/// Held for the whole `run_claimed` (including verify). Dropped on every
+/// exit so a follow-up cannot start a second CLI while this one is live.
+pub(super) struct InflightSlot {
+    shared: Arc<Shared>,
+    key: String,
+}
+
+impl Drop for InflightSlot {
+    fn drop(&mut self) {
+        self.shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.shared.kick.notify_waiters();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StallFollowup {
+    Done,
+    Failover,
+}
+
+pub(crate) fn stall_hang_text(key: &str, provider: &str) -> String {
+    format!("stalled {key} provider={provider} (CLI hang / heartbeat)")
+}
+
+pub(crate) fn cap_resume_text(
+    key: &str,
+    provider: &str,
+    after: Duration,
+    n: u32,
+    max: u32,
+) -> String {
+    format!(
+        "cap reached {key} provider={provider} after {}, resuming same session ({n}/{max})",
+        crate::duration::format_duration(after)
+    )
+}
+
+pub(crate) fn cap_exhausted_text(key: &str, n: u32, max: u32, next: &str) -> String {
+    format!("cap reached {key}, same-session retries exhausted ({n}/{max}), {next}")
+}
+
+pub(crate) fn cap_exhausted_next_action(overflow: bool, pinned: bool, provider: &str) -> String {
+    if overflow {
+        "overflowing to next provider".into()
+    } else if pinned {
+        format!("not overflowing pinned provider={provider}; marking needs_attention")
+    } else {
+        "not overflowing; marking needs_attention".into()
+    }
+}
+
+/// Assistant stalls fail only that chat's run. They must not mark the
+/// provider degraded or retry/failover (that would stall every other task).
+pub(super) fn record_stall(
+    shared: &Shared,
+    cfg: &Config,
+    key: &str,
+    provider: &Provider,
+    run_id: i64,
+    assistant: bool,
+    shadow: bool,
+) -> Result<StallFollowup> {
+    if assistant {
+        shared.db.set_status(key, "failed")?;
+        tracing::warn!(
+            task = %key,
+            provider = %provider.name,
+            "assistant task stalled; not degrading provider"
+        );
+        return Ok(StallFollowup::Done);
+    }
+    shared.db.unconsume_run(run_id)?;
+    notify_run_key(
+        shared,
+        cfg,
+        notify::Event::Stalled,
+        &stall_hang_text(key, &provider.name),
+        key,
+        shadow,
+    );
+    let retries = shared
+        .db
+        .get_task(key)?
+        .map(|t| t.stall_retries)
+        .unwrap_or(0);
+    shared.db.set_degraded_until(
+        &provider.name,
+        Some(&cooldown_rfc3339(provider.degraded_after_stall)),
+    )?;
+    if retries < i64::from(provider.health.stall_resumes) {
+        shared.db.set_stall_retries(key, retries + 1)?;
+        shared.db.set_status(key, "queued")?;
+        tracing::info!(
+            task = %key,
+            retries = retries + 1,
+            max = provider.health.stall_resumes,
+            "retrying same session after stall"
+        );
+        Ok(StallFollowup::Done)
+    } else {
+        shared.db.set_cooldown(
+            &provider.name,
+            &cooldown_rfc3339(provider.health.unhealthy_cooldown),
+        )?;
+        Ok(StallFollowup::Failover)
+    }
+}
+
+/// Run wall-clock cap (`run_timeout`): resume the same session, never a stall
+/// alert, never a usage `limit` cooldown. Overflow is optional.
+pub(super) fn record_cap_hit(
+    shared: &Shared,
+    cfg: &Config,
+    key: &str,
+    provider: &Provider,
+    run_id: i64,
+    assistant: bool,
+    shadow: bool,
+) -> Result<StallFollowup> {
+    if assistant {
+        shared.db.set_status(key, "failed")?;
+        tracing::warn!(
+            task = %key,
+            provider = %provider.name,
+            "assistant task hit run wall-clock cap; not degrading provider"
+        );
+        return Ok(StallFollowup::Done);
+    }
+    shared.db.unconsume_run(run_id)?;
+    let mut task = shared.db.get_task(key)?.unwrap_or_default();
+    if task.key.is_empty() {
+        task.key = key.to_string();
+    }
+    task.shadow = shadow;
+    let policy = cfg.cap_policy(&task, provider);
+    let retries = task.stall_retries;
+    let max = policy.stall_resumes;
+    if retries < i64::from(max) {
+        let n = u32::try_from(retries + 1).unwrap_or(u32::MAX);
+        shared.db.set_stall_retries(key, retries + 1)?;
+        shared.db.set_status(key, "queued")?;
+        notify_run(
+            shared,
+            cfg,
+            notify::Event::CapReached,
+            &cap_resume_text(key, &provider.name, policy.run_timeout, n, max),
+            &task,
+        );
+        tracing::info!(
+            task = %key,
+            provider = %provider.name,
+            retries = n,
+            max,
+            reason = crate::config::WALL_CLOCK_CAP_REASON,
+            "retrying same session after run wall-clock cap"
+        );
+        return Ok(StallFollowup::Done);
+    }
+    let pinned = crate::task::pinned_provider(&task);
+    let overflow = policy.overflow_on_cap && !strictly_pinned(&task);
+    let n = u32::try_from(retries).unwrap_or(u32::MAX);
+    let next = if strictly_pinned(&task) {
+        format!("strict pin on {}; marking failed", provider.name)
+    } else {
+        cap_exhausted_next_action(overflow, pinned, &provider.name)
+    };
+    notify_run(
+        shared,
+        cfg,
+        notify::Event::CapReached,
+        &cap_exhausted_text(key, n, max, &next),
+        &task,
+    );
+    tracing::info!(
+        task = %key,
+        provider = %provider.name,
+        retries = n,
+        max,
+        reason = crate::config::WALL_CLOCK_CAP_REASON,
+        overflow,
+        "run wall-clock cap retries exhausted"
+    );
+    if overflow || strictly_pinned(&task) {
+        Ok(StallFollowup::Failover)
+    } else {
+        let msg = format!(
+            "run wall-clock cap exceeded after {} (retries {n}/{max}); {next}",
+            crate::duration::format_duration(policy.run_timeout)
+        );
+        let _ = shared.db.set_task_result(key, &msg, "", None);
+        shared.db.set_status(key, "needs_attention")?;
+        Ok(StallFollowup::Done)
+    }
+}
+
+pub(super) fn hold_blocked(shared: &Shared, cfg: &Config, task: &crate::db::Task, reason: &str) {
+    if let Err(e) = shared.db.set_status(&task.key, "held") {
+        tracing::warn!(task = %task.key, "hold status: {e:#}");
+        return;
+    }
+    if let Err(e) = shared.db.set_hold(&task.key, reason, task.hold_notified) {
+        tracing::warn!(task = %task.key, "hold reason: {e:#}");
+    }
+    if task.hold_notified {
+        return;
+    }
+    notify_run(
+        shared,
+        cfg,
+        notify::Event::Held,
+        &format!("held {} ({reason})", task.key),
+        task,
+    );
+    let _ = shared.db.set_hold(&task.key, reason, true);
+}
+
+pub(super) fn notify_held_dependents(shared: &Shared, cfg: &Config, key: &str, shadow: bool) {
+    let held = match crate::deps::hold_dependents(&shared.db, key) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(task = %key, "hold dependents: {e:#}");
+            return;
+        }
+    };
+    for (child, reason) in held {
+        let already = shared
+            .db
+            .get_task(&child)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.hold_notified);
+        if already {
+            continue;
+        }
+        notify_run_key(
+            shared,
+            cfg,
+            notify::Event::Held,
+            &format!("held {child} ({reason})"),
+            &child,
+            shadow,
+        );
+        let _ = shared.db.set_hold(&child, &reason, true);
+    }
+}
+
+pub(super) fn finish_waiting(
+    shared: &Shared,
+    cfg: &Config,
+    key: &str,
+    provider: &str,
+    shadow: bool,
+) -> Result<()> {
+    let more = !shared.db.pending_messages(key)?.is_empty();
+    shared
+        .db
+        .set_status(key, if more { "queued" } else { "waiting" })?;
+    if more {
+        shared.kick.notify_waiters();
+    } else if let Err(e) = crate::output::finalize(shared, key) {
+        tracing::warn!(task = %key, "output delivery: {e:#}");
+    }
+    // After finalize so `pr=` is set when atr opened a pull request.
+    notify_run_key(
+        shared,
+        cfg,
+        notify::Event::Finished,
+        &format!("finished {key} provider={provider}"),
+        key,
+        shadow,
+    );
+    maybe_finish_parent(shared, key)?;
+    Ok(())
+}
+
+pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()> {
+    let Some(task) = shared.db.get_task(child_key)? else {
+        return Ok(());
+    };
+    let Some(parent) = task.parent_key else {
+        return Ok(());
+    };
+    // Compare parents are settled by the judge (`compare::after_arm`).
+    if task.role == crate::compare::ARM_ROLE {
+        return Ok(());
+    }
+    let kids = shared.db.children_of(&parent)?;
+    if kids.is_empty() {
+        return Ok(());
+    }
+    if kids
+        .iter()
+        .all(|k| matches!(k.status.as_str(), "waiting" | "done"))
+    {
+        shared.db.set_status(&parent, "waiting")?;
+    }
+    Ok(())
+}
+
+pub(super) fn finish_plan(
+    shared: &Shared,
+    cfg: &Config,
+    key: &str,
+    task: &crate::db::Task,
+    result: &runner::RunResult,
+    run_id: i64,
+) -> Result<()> {
+    // The planner's session is read-only (Grok stays in plan mode and refuses
+    // every edit), so nothing resumes it. The next run gets the original task
+    // and the planner's summary through the handoff block.
+    shared.db.clear_task_sessions(key)?;
+    match crate::plan::parse_plan(&result.snippet).or_else(|_| {
+        let events = shared.db.events_for_run(
+            shared
+                .db
+                .list_runs(Some(key))?
+                .into_iter()
+                .rev()
+                .find(|r| r.outcome.as_deref() == Some("success"))
+                .map(|r| r.id)
+                .unwrap_or(0),
+        )?;
+        let blob = events
+            .iter()
+            .map(|e| e.raw.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        crate::plan::parse_plan(&blob)
+    }) {
+        Ok(plan) => {
+            let kids = crate::plan::apply_plan(&shared.db, task, &plan, cfg.planner.max_subtasks)?;
+            if kids.len() <= 1 && kids.first().map(|k| k.as_str()) == Some(key) {
+                shared.db.set_status(key, "queued")?;
+            } else if kids.is_empty() {
+                // No subtask prompt: the worker runs the planner's own message.
+                shared.db.unconsume_run(run_id)?;
+                shared.db.set_task_role(key, "worker")?;
+                shared.db.set_status(key, "queued")?;
+            } else {
+                notify_run(
+                    shared,
+                    cfg,
+                    notify::Event::Planned,
+                    &format!("planned {key} → {} subtasks", kids.len()),
+                    task,
+                );
+            }
+            shared.kick.notify_waiters();
+        }
+        Err(e) => {
+            tracing::warn!(task = %key, "planner parse failed: {e:#}; running as one task");
+            shared.db.unconsume_run(run_id)?;
+            shared.db.set_task_role(key, "worker")?;
+            shared.db.set_status(key, "queued")?;
+            shared.kick.notify_waiters();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
+    let reason = format!("{err:#}");
+    tracing::error!(task = %key, "run failed: {reason}");
+    let _ = shared.db.release_pool_slots(key);
+    if let Ok(Some(run_id)) = shared.db.open_run_for_task(key) {
+        let _ = shared.db.finish_run(run_id, "failed", Some(-1));
+    }
+    let _ = shared.db.set_task_result(key, &reason, "", None);
+    let _ = shared.db.set_status(key, "failed");
+}

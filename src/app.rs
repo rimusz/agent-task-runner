@@ -176,7 +176,7 @@ impl Shared {
 
     pub fn reload(&self) -> Result<Config> {
         let cfg = load_config(&self.config_path)?;
-        *self.config.write().unwrap() = cfg.clone();
+        *crate::util::write_or_recover(&self.config) = cfg.clone();
         self.kick.notify_waiters();
         tracing::info!("config reloaded from {}", self.config_path.display());
         Ok(cfg)
@@ -236,7 +236,7 @@ impl Shared {
         model: Option<&str>,
     ) -> Result<SubmitOutcome> {
         let model = model.map(str::trim).filter(|s| !s.is_empty());
-        let cfg = self.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&self.config).clone();
         let existing = self.db.get_task(key)?;
         let source_kind = opts
             .source_kind
@@ -397,7 +397,7 @@ impl Shared {
             crate::deps::set_after(&self.db, key, &opts.after)?;
         }
         let _ = crate::scheduler::reclaim_dead_open_run(self, key);
-        let running = self.inflight.lock().unwrap().contains_key(key)
+        let running = crate::util::lock_or_recover(&self.inflight).contains_key(key)
             || self.db.task_is_running(key)?
             || self.db.open_run_for_task(key)?.is_some();
         // A new turn on a finished task restarts its wall clock (internal
@@ -442,7 +442,7 @@ impl Shared {
         let Some(t) = self.db.get_task(key)? else {
             bail!("unknown task {key}");
         };
-        if t.status == "running" || self.inflight.lock().unwrap().contains_key(key) {
+        if t.status == "running" || crate::util::lock_or_recover(&self.inflight).contains_key(key) {
             bail!("task {key} is running");
         }
         // A retry is a fresh attempt: restart the wall clock, and (unless the
@@ -526,7 +526,7 @@ impl Shared {
             return Ok(InterruptOutcome::NotRunning);
         };
         let resumable = {
-            let cfg = self.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&self.config);
             cfg.providers
                 .iter()
                 .find(|p| p.name == provider)
@@ -551,7 +551,10 @@ impl Shared {
     /// in-flight slot, else an open run with a live pid in the DB (the run
     /// belongs to `atr serve` while the caller is e.g. stdio `atr mcp`).
     fn live_run(&self, key: &str) -> Result<Option<(i64, String, u32)>> {
-        if let Some(info) = self.inflight.lock().unwrap().get(key).cloned() {
+        if let Some(info) = crate::util::lock_or_recover(&self.inflight)
+            .get(key)
+            .cloned()
+        {
             if info.run_id <= 0 {
                 return Ok(None);
             }
@@ -580,7 +583,9 @@ impl Shared {
     }
 
     pub fn cancel(&self, key: &str, force: bool) -> Result<()> {
-        let running = self.inflight.lock().unwrap().get(key).cloned();
+        let running = crate::util::lock_or_recover(&self.inflight)
+            .get(key)
+            .cloned();
         if let Some(info) = running {
             if !force {
                 bail!("task {key} is running; re-run with --force to kill the live process group");
@@ -599,7 +604,7 @@ impl Shared {
             self.db.finish_run(info.run_id, "cancelled", Some(-2))?;
             self.db.set_status(key, "failed")?;
             let _ = self.db.release_pool_slots(key);
-            self.inflight.lock().unwrap().remove(key);
+            crate::util::lock_or_recover(&self.inflight).remove(key);
             let _ = crate::deps::hold_dependents(&self.db, key);
             return Ok(());
         }
@@ -638,8 +643,8 @@ impl Shared {
     }
 
     pub fn status_json_opts(&self, opts: &StatusJsonOpts<'_>) -> Value {
-        let cfg = self.config.read().unwrap().clone();
-        let inflight = self.inflight.lock().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&self.config).clone();
+        let inflight = crate::util::lock_or_recover(&self.inflight).clone();
         let tasks = if opts.include_reflect {
             self.db.list_all_tasks().unwrap_or_default()
         } else {
@@ -949,28 +954,25 @@ impl Shared {
     }
 }
 
-pub async fn serve(shared: Arc<Shared>) -> Result<()> {
-    let k = scheduler::reap_orphans_at_start(&shared)?;
-    if k > 0 {
-        tracing::warn!(k, "killed orphaned CLI runs from a previous serve");
-    }
-    let resumed = scheduler::recover_restart_orphans(&shared)?;
-    if resumed > 0 {
-        tracing::info!(resumed, "resumed tasks interrupted by atr restart");
-    }
-    let n = reconcile(&shared)?;
+async fn prepare_serve(
+    shared: &Arc<Shared>,
+    foreground: bool,
+) -> Result<(Config, TcpListener, SocketAddr)> {
+    let n = reconcile(shared)?;
     if n > 0 {
         tracing::warn!(n, "reconciled orphan runs");
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     cfg.validate_for_serve()?;
-    match crate::mcp::ensure_token(&cfg.mcp) {
-        Ok(true) => tracing::info!(
-            file = %cfg.mcp.token_file.display(),
-            "created HTTP token file (0600) for write routes and /mcp"
-        ),
-        Ok(false) => {}
-        Err(e) => tracing::warn!("could not create HTTP token file: {e:#}"),
+    if foreground {
+        match crate::mcp::ensure_token(&cfg.mcp) {
+            Ok(true) => tracing::info!(
+                file = %cfg.mcp.token_file.display(),
+                "created HTTP token file (0600) for write routes and /mcp"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("could not create HTTP token file: {e:#}"),
+        }
     }
     crate::opencode_cfg::apply_ollama_keep_alive(&cfg);
     crate::util::write_pid(&cfg)?;
@@ -978,7 +980,7 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
     if cfg.shadow.enabled {
         crate::shadow::validate_github_cli(&cfg.github.cli)?;
     }
-    if !cfg.listen_is_loopback() {
+    if foreground && !cfg.listen_is_loopback() {
         tracing::warn!(listen = %cfg.listen, "HTTP listen is not loopback");
     }
     crate::providers::warn_versions_recorded(&cfg.providers, Some(&shared.config_path)).await;
@@ -988,10 +990,22 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
         &crate::clock::Clock::system(),
     )
     .await;
-
     let listener = TcpListener::bind(&cfg.listen).await?;
     let addr = listener.local_addr()?;
     shared.http_bound.store(true, Ordering::Relaxed);
+    Ok((cfg, listener, addr))
+}
+
+pub async fn serve(shared: Arc<Shared>) -> Result<()> {
+    let k = scheduler::reap_orphans_at_start(&shared)?;
+    if k > 0 {
+        tracing::warn!(k, "killed orphaned CLI runs from a previous serve");
+    }
+    let resumed = scheduler::recover_restart_orphans(&shared)?;
+    if resumed > 0 {
+        tracing::info!(resumed, "resumed tasks interrupted by atr restart");
+    }
+    let (cfg, listener, addr) = prepare_serve(&shared, true).await?;
     tracing::info!(%addr, "atr listening");
     if cfg.dashboard.enabled {
         let port = addr.port();
@@ -1075,28 +1089,7 @@ async fn shutdown_signal() {
 }
 
 pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
-    let n = reconcile(&shared)?;
-    if n > 0 {
-        tracing::warn!(n, "reconciled orphan runs");
-    }
-    let cfg = shared.config.read().unwrap().clone();
-    cfg.validate_for_serve()?;
-    crate::opencode_cfg::apply_ollama_keep_alive(&cfg);
-    crate::util::write_pid(&cfg)?;
-    let _ = shared.db.register_owner(crate::owner::KIND_SERVE);
-    if cfg.shadow.enabled {
-        crate::shadow::validate_github_cli(&cfg.github.cli)?;
-    }
-    crate::providers::warn_versions_recorded(&cfg.providers, Some(&shared.config_path)).await;
-    crate::reported::refresh_grok_billing_at_start(
-        &shared.db,
-        &cfg.providers,
-        &crate::clock::Clock::system(),
-    )
-    .await;
-    let listener = TcpListener::bind(&cfg.listen).await?;
-    let addr = listener.local_addr()?;
-    shared.http_bound.store(true, Ordering::Relaxed);
+    let (_cfg, listener, addr) = prepare_serve(&shared, false).await?;
     let http = shared.clone();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, http::router(http)).await {
@@ -1272,8 +1265,10 @@ pub fn expand_task_keys(keys: &[String]) -> Result<Vec<String>> {
 pub fn remove_tasks(shared: &Shared, keys: &[String], dry_run: bool) -> Result<()> {
     let keys = expand_task_keys(keys)?;
     let mut errors = Vec::new();
-    let live: std::collections::HashSet<String> =
-        shared.inflight.lock().unwrap().keys().cloned().collect();
+    let live: std::collections::HashSet<String> = crate::util::lock_or_recover(&shared.inflight)
+        .keys()
+        .cloned()
+        .collect();
     for key in &keys {
         if live.contains(key) {
             errors.push(format!("task {key} is running"));
@@ -1288,7 +1283,9 @@ pub fn remove_tasks(shared: &Shared, keys: &[String], dry_run: bool) -> Result<(
             continue;
         }
         shared.db.delete_task(key)?;
-        let state_db = shared.config.read().unwrap().state_db.clone();
+        let state_db = crate::util::read_or_recover(&shared.config)
+            .state_db
+            .clone();
         crate::intake::remove_attachments(&state_db, key);
         println!("removed\t{key}");
     }
@@ -1308,7 +1305,7 @@ pub fn print_tasks(
         print_task_detail(shared, key, verbose)?;
         return Ok(());
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
     for t in shared.db.list_tasks()? {
         if let Some(f) = repo {
@@ -1341,7 +1338,7 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     let Some(t) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
     };
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
     buf.push_str(&format!(
         "key\t{}\nrepo\t{}\nstatus\t{}\nprovider\t{}\nsession\t{}\nworktree\t{}\nshadow\t{}\ncreated\t{}\nupdated\t{}\ntimezone\t{}\n",
@@ -1367,7 +1364,9 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
         }
     }
     if let Some(wt) = t.worktree.as_deref() {
-        let max = shared.config.read().unwrap().checklist.max_bytes;
+        let max = crate::util::read_or_recover(&shared.config)
+            .checklist
+            .max_bytes;
         if let Some(c) = crate::checklist::load(std::path::Path::new(wt), max) {
             buf.push_str("\n--- checklist ---\n");
             buf.push_str(&c);
@@ -1434,7 +1433,7 @@ fn print_task_detail(shared: &Shared, key: &str, verbose: bool) -> Result<()> {
     let Some(t) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
     };
-    let tz = &shared.config.read().unwrap().display_timezone;
+    let tz = &crate::util::read_or_recover(&shared.config).display_timezone;
     println!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
         t.key,
@@ -1485,7 +1484,7 @@ pub fn format_status_table_opts(shared: &Shared, cli: &StatusCli) -> String {
 }
 
 fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = cfg.display_timezone.label.clone();
     let listen = v.get("listen").and_then(|x| x.as_str()).unwrap_or("-");
     let paused = shared.intake_paused.load(Ordering::Relaxed);
@@ -1829,7 +1828,7 @@ pub fn print_usage(
     by: crate::usage::GroupBy,
     repo: Option<&str>,
 ) -> Result<()> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
     let report = crate::usage::report_filtered(shared, period, repo)?;
     print!("{}", crate::usage::format_table(&report, by));
@@ -1911,7 +1910,7 @@ cli = "/bin/true"
         let mut buf = Vec::new();
         {
             use std::io::Write;
-            let tz = &shared.config.read().unwrap().display_timezone;
+            let tz = &crate::util::read_or_recover(&shared.config).display_timezone;
             let t = shared.db.get_task("acme-1").unwrap().unwrap();
             writeln!(
                 &mut buf,
@@ -2421,7 +2420,7 @@ cli = "/bin/true"
             "status-running path: {err}"
         );
 
-        shared.inflight.lock().unwrap().insert(
+        crate::util::lock_or_recover(&shared.inflight).insert(
             "acme-live".into(),
             InFlight {
                 provider: "claude".into(),
@@ -2712,7 +2711,8 @@ cli = "/bin/true"
     fn model_override_skips_the_planner() {
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        shared.config.write().unwrap().planner.mode = crate::config::PlannerMode::Always;
+        crate::util::write_or_recover(&shared.config).planner.mode =
+            crate::config::PlannerMode::Always;
         let submit = |key: &str, model: Option<&str>| {
             shared
                 .submit_with_model(

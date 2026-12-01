@@ -1,0 +1,528 @@
+mod hub;
+mod lessons;
+mod migrate;
+mod owners;
+mod pool;
+mod runs;
+mod tasks;
+mod usage;
+
+#[cfg(test)]
+mod tests;
+
+use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
+
+use anyhow::{Context, Result};
+use jiff::{SignedDuration, Timestamp};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Strip Grok's `USAGE_PERIOD_TYPE_` prefix so `usage_period_type_weekly`
+/// and `weekly` share one `provider_usage` primary key.
+pub fn canonical_usage_window(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("usage_period_type_")
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+pub fn now_rfc3339() -> String {
+    crate::rfc3339::millis(Timestamp::now())
+}
+
+/// Keep-warm pings for one session since its last real run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeepWarmSince {
+    pub count: u32,
+    pub last_at: Option<String>,
+    /// The latest ping failed or found the cache cold.
+    pub last_cold: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Task {
+    pub key: String,
+    pub repo: Option<String>,
+    pub issue: Option<i64>,
+    pub status: String,
+    pub provider: Option<String>,
+    pub session_id: Option<String>,
+    pub worktree: Option<String>,
+    pub stall_retries: i64,
+    pub handoff: Option<String>,
+    pub tried: Option<String>,
+    pub created: String,
+    pub updated: String,
+    pub shadow: bool,
+    pub verify_retries: i64,
+    pub protect_tests_skip: bool,
+    pub labels: String,
+    pub parent_key: Option<String>,
+    pub role: String,
+    pub deps: String,
+    pub review_rounds: i64,
+    pub provider_hint: String,
+    /// Model to use when the task runs on `provider_hint`; other providers
+    /// keep their own. Empty = none.
+    pub model_override: String,
+    pub title: String,
+    /// git | dir | none
+    pub workspace_kind: String,
+    /// reply | pr | issue_comment | branch | patch | text | webhook
+    pub output_kind: String,
+    /// webhook URL, patch path, telegram chat id, inbox results dir
+    pub output_spec: String,
+    /// github | mcp | cli | http | telegram | inbox
+    pub source_kind: String,
+    pub result_text: String,
+    pub result_diff: String,
+    pub result_pr_url: String,
+    /// Comma list of required provider capabilities (browser, desktop).
+    pub needs: String,
+    /// Compare arm: run only on `provider`, never fail over to another one.
+    pub pin_strict: bool,
+    /// Compare parent: the judge's decision as JSON (empty until judged).
+    pub compare_decision: String,
+    /// When the per-task wall clock (`task_timeout`) was last restarted
+    /// (retry or a new turn on a finished task); empty = first run.
+    pub clock_started: String,
+    /// Transient provider-error retries already scheduled (0 = none yet).
+    pub retry_attempt: i64,
+    /// RFC 3339; empty = not waiting on a retry.
+    pub retry_next_at: String,
+    pub retry_reason: String,
+    /// Human-needed `after` hold (`held` status).
+    pub hold_reason: String,
+    pub hold_notified: bool,
+    /// Proof/verification: success with no file changes is `checked`, not no-op.
+    pub check_only: bool,
+    /// Per-task `run_timeout` override (`90m`, `3h`). Empty = inherit.
+    pub run_timeout: String,
+    /// Per-task same-session resume budget. `None` = inherit.
+    pub stall_resumes: Option<u32>,
+    /// Per-task overflow-on-cap. `None` = inherit.
+    pub overflow_on_cap: Option<bool>,
+    /// Comma-separated Dev Client flow ids for a Nixer proof lane. Empty = none.
+    pub loop_flows: String,
+    /// Why `loop_flows` was chosen (explicit, derived, fallback, or ignored).
+    pub loop_flows_note: String,
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            repo: None,
+            issue: None,
+            status: "queued".into(),
+            provider: None,
+            session_id: None,
+            worktree: None,
+            stall_retries: 0,
+            handoff: None,
+            tried: None,
+            created: String::new(),
+            updated: String::new(),
+            shadow: false,
+            verify_retries: 0,
+            protect_tests_skip: false,
+            labels: String::new(),
+            parent_key: None,
+            role: "worker".into(),
+            deps: String::new(),
+            review_rounds: 0,
+            provider_hint: String::new(),
+            model_override: String::new(),
+            title: String::new(),
+            workspace_kind: "git".into(),
+            output_kind: "reply".into(),
+            output_spec: String::new(),
+            source_kind: String::new(),
+            result_text: String::new(),
+            result_diff: String::new(),
+            result_pr_url: String::new(),
+            needs: String::new(),
+            pin_strict: false,
+            compare_decision: String::new(),
+            clock_started: String::new(),
+            retry_attempt: 0,
+            retry_next_at: String::new(),
+            retry_reason: String::new(),
+            hold_reason: String::new(),
+            hold_notified: false,
+            check_only: false,
+            run_timeout: String::new(),
+            stall_resumes: None,
+            overflow_on_cap: None,
+            loop_flows: String::new(),
+            loop_flows_note: String::new(),
+        }
+    }
+}
+
+pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, session_id, worktree,
+                          stall_retries, handoff, tried, created, updated, shadow,
+                          verify_retries, protect_tests_skip, labels, parent_key, role,
+                          deps, review_rounds, provider_hint, title,
+                          workspace_kind, output_kind, output_spec, source_kind,
+                          result_text, result_diff, result_pr_url, needs,
+                          pin_strict, compare_decision, clock_started,
+                          retry_attempt, retry_next_at, retry_reason,
+                          hold_reason, hold_notified, model_override, check_only,
+                          run_timeout, stall_resumes, overflow_on_cap,
+                          loop_flows, loop_flows_note";
+
+pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
+                          last_event_at, exit_code, session_id, handoff, prefix_hash,
+                          owner_pid, owner_started";
+
+#[derive(Debug, Clone)]
+pub struct RunRow {
+    pub id: i64,
+    pub task_key: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub pid: Option<i64>,
+    pub started: String,
+    pub ended: Option<String>,
+    pub outcome: Option<String>,
+    pub last_event_at: Option<String>,
+    pub exit_code: Option<i64>,
+    pub session_id: Option<String>,
+    pub handoff: Option<String>,
+    pub prefix_hash: Option<String>,
+    pub owner_pid: Option<i64>,
+    pub owner_started: Option<String>,
+}
+
+impl RunRow {
+    pub fn owner_alive(&self) -> bool {
+        crate::owner::owner_alive(
+            self.owner_pid.unwrap_or(0),
+            self.owner_started.as_deref().unwrap_or(""),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderUsageRow {
+    pub provider: String,
+    pub window: String,
+    pub utilization: Option<f64>,
+    pub balance: Option<f64>,
+    pub credit_usage_percent: Option<f64>,
+    pub resets_at: Option<String>,
+    pub status: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProviderRunStats {
+    pub provider: String,
+    pub runs: i64,
+    pub successes: i64,
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventRow {
+    pub run_id: i64,
+    pub kind: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub id: i64,
+    pub body: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdempotencyRow {
+    pub id_key: String,
+    pub request_hash: String,
+    pub task_key: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageDay {
+    pub provider: String,
+    pub day: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub cost_usd: f64,
+    pub runs: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageRow {
+    pub run_id: i64,
+    pub provider: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub cost_usd: Option<f64>,
+    pub cost_kind: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageDetail {
+    pub provider: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub cost_usd: f64,
+    pub is_resume: bool,
+}
+
+/// One lane of a hub-assigned issue (`lane` is `""` for a whole-issue task).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HubLane {
+    pub repo: String,
+    pub issue: i64,
+    pub lane: String,
+    pub intake: String,
+    pub kind: String,
+    pub worker: String,
+    pub label: String,
+    /// `assigned`, `passed`, or `failed`.
+    pub state: String,
+    /// Retries/moves used (0 or 1).
+    pub tries: i64,
+    /// Consecutive status polls that could not reach the worker.
+    pub misses: i64,
+    pub task_key: String,
+    pub detail: String,
+    pub created: String,
+}
+
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
+
+impl<'a> ForeignKeysOff<'a> {
+    pub(super) fn new(conn: std::sync::MutexGuard<'a, Connection>) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ForeignKeysOff<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(None, "foreign_keys", "ON");
+    }
+}
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("create db dir {}", dir.display()))?;
+        }
+        let conn =
+            Connection::open(path).with_context(|| format!("open sqlite {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let db = Db {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(super) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        key: r.get(0)?,
+        repo: r.get(1)?,
+        issue: r.get(2)?,
+        status: r.get(3)?,
+        provider: r.get(4)?,
+        session_id: r.get(5)?,
+        worktree: r.get(6)?,
+        stall_retries: r.get(7)?,
+        handoff: r.get(8)?,
+        tried: r.get(9)?,
+        created: r.get(10)?,
+        updated: r.get(11)?,
+        shadow: r.get::<_, i64>(12).unwrap_or(0) != 0,
+        verify_retries: r.get::<_, i64>(13).unwrap_or(0),
+        protect_tests_skip: r.get::<_, i64>(14).unwrap_or(0) != 0,
+        labels: r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+        parent_key: r.get::<_, Option<String>>(16).ok().flatten(),
+        role: r
+            .get::<_, Option<String>>(17)?
+            .unwrap_or_else(|| "worker".into()),
+        deps: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+        review_rounds: r.get::<_, i64>(19).unwrap_or(0),
+        provider_hint: r.get::<_, Option<String>>(20)?.unwrap_or_default(),
+        title: r.get::<_, Option<String>>(21)?.unwrap_or_default(),
+        workspace_kind: r.get::<_, Option<String>>(22)?.unwrap_or_default(),
+        output_kind: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
+        output_spec: r.get::<_, Option<String>>(24)?.unwrap_or_default(),
+        source_kind: r.get::<_, Option<String>>(25)?.unwrap_or_default(),
+        result_text: r.get::<_, Option<String>>(26)?.unwrap_or_default(),
+        result_diff: r.get::<_, Option<String>>(27)?.unwrap_or_default(),
+        result_pr_url: r.get::<_, Option<String>>(28)?.unwrap_or_default(),
+        needs: r.get::<_, Option<String>>(29)?.unwrap_or_default(),
+        pin_strict: r.get::<_, Option<i64>>(30)?.unwrap_or(0) != 0,
+        compare_decision: r.get::<_, Option<String>>(31)?.unwrap_or_default(),
+        clock_started: r.get::<_, Option<String>>(32)?.unwrap_or_default(),
+        retry_attempt: r.get::<_, Option<i64>>(33)?.unwrap_or(0),
+        retry_next_at: r.get::<_, Option<String>>(34)?.unwrap_or_default(),
+        retry_reason: r.get::<_, Option<String>>(35)?.unwrap_or_default(),
+        hold_reason: r.get::<_, Option<String>>(36)?.unwrap_or_default(),
+        hold_notified: r.get::<_, Option<i64>>(37)?.unwrap_or(0) != 0,
+        model_override: r.get::<_, Option<String>>(38)?.unwrap_or_default(),
+        check_only: r.get::<_, Option<i64>>(39)?.unwrap_or(0) != 0,
+        run_timeout: r.get::<_, Option<String>>(40)?.unwrap_or_default(),
+        stall_resumes: r
+            .get::<_, Option<i64>>(41)?
+            .and_then(|n| u32::try_from(n).ok()),
+        overflow_on_cap: r.get::<_, Option<i64>>(42)?.map(|n| n != 0),
+        loop_flows: r.get::<_, Option<String>>(43)?.unwrap_or_default(),
+        loop_flows_note: r.get::<_, Option<String>>(44)?.unwrap_or_default(),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ShadowResult {
+    pub task_key: String,
+    pub run_id: Option<i64>,
+    pub provider: String,
+    pub outcome: String,
+    pub duration_ms: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub cost_usd: f64,
+    pub cache_hit: Option<f64>,
+    pub tests: String,
+    pub diff: String,
+    pub diffstat: String,
+    pub verify: String,
+    pub recorded: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyCheck {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: i64,
+    pub output: String,
+    pub recorded: String,
+}
+
+pub(super) fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
+    Ok(RunRow {
+        id: r.get(0)?,
+        task_key: r.get(1)?,
+        provider: r.get(2)?,
+        model: r.get(3)?,
+        pid: r.get(4)?,
+        started: r.get(5)?,
+        ended: r.get(6)?,
+        outcome: r.get(7)?,
+        last_event_at: r.get(8)?,
+        exit_code: r.get(9)?,
+        session_id: r.get(10)?,
+        handoff: r.get(11)?,
+        prefix_hash: r.get::<_, Option<String>>(12)?,
+        owner_pid: r.get(13).ok().flatten(),
+        owner_started: r.get(14).ok().flatten(),
+    })
+}
+
+pub(super) fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok(EventRow {
+        run_id: r.get(0)?,
+        kind: r.get(1)?,
+        raw: r.get(2)?,
+    })
+}
+
+pub(super) fn row_to_idempotency(r: &rusqlite::Row<'_>) -> rusqlite::Result<IdempotencyRow> {
+    Ok(IdempotencyRow {
+        id_key: r.get(0)?,
+        request_hash: r.get(1)?,
+        task_key: r.get(2)?,
+        outcome: r.get(3)?,
+    })
+}
+
+pub fn pid_alive(pid: i64) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+pub fn cooldown_rfc3339(d: std::time::Duration) -> String {
+    let until =
+        Timestamp::now() + SignedDuration::try_from(d).unwrap_or(SignedDuration::from_mins(30));
+    crate::rfc3339::millis(until)
+}
+
+pub(super) fn future_ts(s: Option<&str>) -> bool {
+    ts_in_future(s, Timestamp::now())
+}
+
+pub fn ts_in_future(s: Option<&str>, now: Timestamp) -> bool {
+    s.and_then(crate::rfc3339::parse)
+        .map(|t| t > now)
+        .unwrap_or(false)
+}
+
+/// One stored lesson: a short, evidence-backed note for a repo. `task_key`,
+/// `run_id` and `signal` come from atr's own records (or `manual`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Lesson {
+    pub id: i64,
+    pub repo: String,
+    pub text: String,
+    pub task_key: String,
+    pub run_id: Option<i64>,
+    pub signal: String,
+    pub created: String,
+    pub last_hit: Option<String>,
+    pub hits: i64,
+    pub pinned: bool,
+    pub shadow: bool,
+}
+
+/// Fields for a new lesson.
+#[derive(Debug, Clone, Default)]
+pub struct NewLesson<'a> {
+    pub repo: &'a str,
+    pub text: &'a str,
+    pub task_key: &'a str,
+    pub run_id: Option<i64>,
+    pub signal: &'a str,
+    pub shadow: bool,
+}

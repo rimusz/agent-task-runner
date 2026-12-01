@@ -1,6 +1,11 @@
+mod cli_http;
+
 use anyhow::{bail, Context, Result};
 use atr::{app, config::default_config_path, load_config, Shared, SubmitOutcome, EX_TEMPFAIL};
 use clap::{Args, Parser, Subcommand};
+use cli_http::{
+    http_cancel, http_create, http_post_json, http_submit, HttpCreateReq, HttpSubmitReq, PostErr,
+};
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -860,23 +865,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let text = read_body(body, body_file)?;
             let cfg = load_config(&path)?;
             let auth = atr::mcp::auth_header(&cfg.mcp);
-            if let Ok(status) = http_submit(
-                &cfg.listen,
-                auth.as_deref(),
-                &key,
-                &text,
-                &source,
-                repo.as_deref(),
+            if let Ok(status) = http_submit(HttpSubmitReq {
+                listen: &cfg.listen,
+                auth: auth.as_deref(),
+                key: &key,
+                body: &text,
+                source: &source,
+                repo: repo.as_deref(),
                 issue,
                 shadow,
                 tests_ok,
                 interrupt,
                 check_only,
-                &labels,
-                run_timeout.as_deref(),
+                labels: &labels,
+                run_timeout: run_timeout.as_deref(),
                 stall_resumes,
                 overflow_on_cap,
-            ) {
+            }) {
                 return Ok(match status {
                     200 => ExitCode::SUCCESS,
                     202 => ExitCode::from(EX_TEMPFAIL as u8),
@@ -1019,29 +1024,29 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let auth = atr::mcp::auth_header(&cfg.mcp);
-            if let Ok(status) = http_create(
-                &cfg.listen,
-                auth.as_deref(),
-                &key,
-                &text,
-                repo_path.as_deref(),
-                workspace_kind.as_str(),
-                output_kind.as_str(),
-                output_spec.as_deref(),
-                title.as_str(),
-                provider.as_deref(),
-                model.as_deref(),
-                matches!(workspace_kind, atr::task::WorkspaceKind::Dir),
-                &needs,
-                &after,
+            if let Ok(status) = http_create(HttpCreateReq {
+                listen: &cfg.listen,
+                auth: auth.as_deref(),
+                key: &key,
+                body: &text,
+                repo: repo_path.as_deref(),
+                workspace: workspace_kind.as_str(),
+                output: output_kind.as_str(),
+                output_spec: output_spec.as_deref(),
+                title: title.as_str(),
+                provider: provider.as_deref(),
+                model: model.as_deref(),
+                as_dir: matches!(workspace_kind, atr::task::WorkspaceKind::Dir),
+                needs: &needs,
+                after: &after,
                 check_only,
-                &labels,
-                run_timeout.as_deref(),
+                labels: &labels,
+                run_timeout: run_timeout.as_deref(),
                 stall_resumes,
                 overflow_on_cap,
-                loop_flows.as_deref(),
+                loop_flows: loop_flows.as_deref(),
                 pr,
-            ) {
+            }) {
                 println!("{key}");
                 return Ok(match status {
                     200 => ExitCode::SUCCESS,
@@ -1722,210 +1727,6 @@ fn read_body(body: Option<String>, file: Option<PathBuf>) -> Result<String> {
     bail!("provide --body, --body-file, or pipe stdin")
 }
 
-fn encode_path_seg(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn http_submit(
-    listen: &str,
-    auth: Option<&str>,
-    key: &str,
-    body: &str,
-    source: &str,
-    repo: Option<&str>,
-    issue: Option<i64>,
-    shadow: bool,
-    tests_ok: bool,
-    interrupt: bool,
-    check_only: bool,
-    labels: &[String],
-    run_timeout: Option<&str>,
-    stall_resumes: Option<u32>,
-    overflow_on_cap: Option<bool>,
-) -> Result<u16> {
-    let url = format!("http://{listen}/tasks/{}/messages", encode_path_seg(key));
-    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
-    let mut req = agent.post(&url);
-    if let Some(a) = auth {
-        req = req.set("Authorization", a);
-    }
-    let resp = req.send_json(serde_json::json!({
-        "body": body,
-        "source": source,
-        "repo": repo,
-        "issue": issue,
-        "shadow": shadow,
-        "tests_ok": tests_ok,
-        "interrupt": interrupt,
-        "check_only": check_only,
-        "labels": labels.join(","),
-        "run_timeout": run_timeout,
-        "stall_resumes": stall_resumes,
-        "overflow_on_cap": overflow_on_cap,
-    }))?;
-    Ok(resp.status())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn http_create(
-    listen: &str,
-    auth: Option<&str>,
-    key: &str,
-    body: &str,
-    repo: Option<&str>,
-    workspace: &str,
-    output: &str,
-    output_spec: Option<&str>,
-    title: &str,
-    provider: Option<&str>,
-    model: Option<&str>,
-    as_dir: bool,
-    needs: &[String],
-    after: &[String],
-    check_only: bool,
-    labels: &[String],
-    run_timeout: Option<&str>,
-    stall_resumes: Option<u32>,
-    overflow_on_cap: Option<bool>,
-    loop_flows: Option<&str>,
-    pr: Option<u64>,
-) -> Result<u16> {
-    let url = format!("http://{listen}/tasks");
-    let mut payload = serde_json::json!({
-        "key": key,
-        "body": body,
-        "title": title,
-        "source": "cli",
-        "workspace": workspace,
-        "output": output,
-    });
-    if as_dir {
-        if let Some(d) = repo {
-            payload["dir"] = serde_json::Value::String(d.into());
-        }
-    } else if let Some(r) = repo {
-        payload["repo"] = serde_json::Value::String(r.into());
-    }
-    if let Some(p) = provider {
-        payload["provider"] = serde_json::Value::String(p.into());
-    }
-    if let Some(m) = model {
-        payload["model"] = serde_json::Value::String(m.into());
-    }
-    if !needs.is_empty() {
-        payload["needs"] = serde_json::json!(needs);
-    }
-    if !after.is_empty() {
-        payload["after"] = serde_json::json!(after);
-    }
-    if check_only {
-        payload["check_only"] = serde_json::Value::Bool(true);
-    }
-    if !labels.is_empty() {
-        payload["labels"] = serde_json::json!(labels.join(","));
-    }
-    if let Some(d) = run_timeout.map(str::trim).filter(|s| !s.is_empty()) {
-        payload["run_timeout"] = serde_json::Value::String(d.into());
-    }
-    if let Some(n) = stall_resumes {
-        payload["stall_resumes"] = serde_json::json!(n);
-    }
-    if let Some(v) = overflow_on_cap {
-        payload["overflow_on_cap"] = serde_json::Value::Bool(v);
-    }
-    if let Some(flows) = loop_flows {
-        payload["loop_flows"] = serde_json::Value::String(flows.into());
-    }
-    if let Some(n) = pr {
-        payload["pr"] = serde_json::json!(n);
-    }
-    if let Some(spec) = output_spec {
-        if output == "webhook" {
-            payload["webhook"] = serde_json::Value::String(spec.into());
-        } else if output == "patch" {
-            payload["patch"] = serde_json::Value::String(spec.into());
-        } else if output == "triage" {
-            payload["triage"] = serde_json::Value::String(spec.into());
-        }
-    }
-    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
-    let mut req = agent.post(&url);
-    if let Some(a) = auth {
-        req = req.set("Authorization", a);
-    }
-    let resp = req.send_json(payload)?;
-    Ok(resp.status())
-}
-
-enum PostErr {
-    /// Could not connect (service not running / wrong listen).
-    Unreachable(anyhow::Error),
-    /// The service answered with an error (auth, unknown task, running task…).
-    Refused(anyhow::Error),
-}
-
-/// POST `{}` to a write route on the running `atr serve`, with the MCP bearer token.
-fn http_post_json(cfg: &atr::config::Config, route: &str) -> Result<serde_json::Value, PostErr> {
-    let url = format!("http://{}/{route}", cfg.listen);
-    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
-    let mut req = agent.post(&url);
-    if let Some(a) = atr::mcp::auth_header(&cfg.mcp) {
-        req = req.set("Authorization", &a);
-    }
-    match req.send_json(serde_json::json!({})) {
-        Ok(resp) => Ok(resp.into_json().unwrap_or(serde_json::Value::Null)),
-        Err(ureq::Error::Status(code, resp)) => {
-            let msg = resp
-                .into_string()
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                .unwrap_or_else(|| format!("HTTP {code}"));
-            Err(PostErr::Refused(anyhow::anyhow!("{msg}")))
-        }
-        Err(e) => Err(PostErr::Unreachable(anyhow::anyhow!("{e}"))),
-    }
-}
-
-fn http_cancel(listen: &str, auth: Option<&str>, key: &str, force: bool) -> Result<()> {
-    let url = format!("http://{listen}/tasks/{}/cancel", encode_path_seg(key));
-    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
-    let mut req = agent.post(&url);
-    if let Some(a) = auth {
-        req = req.set("Authorization", a);
-    }
-    match req.send_json(serde_json::json!({ "force": force })) {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(_, resp)) => {
-            let msg = resp
-                .into_string()
-                .ok()
-                .and_then(|s| {
-                    serde_json::from_str::<serde_json::Value>(&s)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("error")
-                                .and_then(|e| e.as_str())
-                                .map(|s| s.to_string())
-                        })
-                })
-                .unwrap_or_else(|| "cancel failed".to_string());
-            bail!("{msg}");
-        }
-        Err(e) => Err(anyhow::anyhow!("{e}")),
-    }
-}
-
 async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCode> {
     use atr::triage;
     match cmd {
@@ -1961,29 +1762,29 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
             };
             let repo_path = entry.path.display().to_string();
             let auth = atr::mcp::auth_header(&cfg.mcp);
-            if let Ok(status) = http_create(
-                &cfg.listen,
-                auth.as_deref(),
-                &key,
-                &text,
-                Some(&repo_path),
-                atr::task::WorkspaceKind::Git.as_str(),
-                atr::task::OutputKind::Triage.as_str(),
-                Some(&spec),
-                title.as_str(),
-                provider.as_deref(),
-                None,
-                false,
-                &[],
-                &[],
-                false,
-                &[],
-                None,
-                None,
-                None,
-                None,
-                None,
-            ) {
+            if let Ok(status) = http_create(HttpCreateReq {
+                listen: &cfg.listen,
+                auth: auth.as_deref(),
+                key: &key,
+                body: &text,
+                repo: Some(&repo_path),
+                workspace: atr::task::WorkspaceKind::Git.as_str(),
+                output: atr::task::OutputKind::Triage.as_str(),
+                output_spec: Some(&spec),
+                title: title.as_str(),
+                provider: provider.as_deref(),
+                model: None,
+                as_dir: false,
+                needs: &[],
+                after: &[],
+                check_only: false,
+                labels: &[],
+                run_timeout: None,
+                stall_resumes: None,
+                overflow_on_cap: None,
+                loop_flows: None,
+                pr: None,
+            }) {
                 println!("{key}");
                 return Ok(match status {
                     200 => ExitCode::SUCCESS,

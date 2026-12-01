@@ -1,0 +1,1340 @@
+use super::*;
+
+pub(super) async fn run_claimed(
+    shared: Arc<Shared>,
+    key: String,
+    mut provider: Provider,
+) -> Result<()> {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let assistant = crate::telegram::is_assistant_key(&key);
+    if assistant {
+        provider =
+            crate::telegram::apply_assistant_timeout(&provider, cfg.telegram.assistant.timeout);
+    }
+    if crate::tui::is_tui_key(&key) {
+        crate::tui::apply_session_model(&mut provider, &shared.db, &key);
+    }
+    crate::tui::sanitize_spawn_model(&mut provider);
+    if crate::tui::is_tui_key(&key) {
+        crate::tui::apply_session_knobs(&mut provider, &shared.db, &key);
+    }
+    let task = shared
+        .db
+        .get_task(&key)?
+        .ok_or_else(|| anyhow::anyhow!("task {key} vanished"))?;
+    let pending = shared.db.pending_messages(&key)?;
+    if pending.is_empty() {
+        shared.db.set_status(&key, "waiting")?;
+        return Ok(());
+    }
+    apply_task_model(&mut provider, &task);
+    if let Ok(agent) = shared.db.task_agent(&key) {
+        apply_task_agent(&mut provider, &agent);
+    }
+    if !assistant {
+        let policy = cfg.cap_policy(&task, &provider);
+        provider.run_timeout = policy.run_timeout;
+    }
+
+    crate::reported::refresh_grok_billing(&shared.db, &provider, &Clock::system())
+        .await
+        .ok();
+    let already_on = shared.db.task_session(&key, &provider.name)?.is_some();
+    if !already_on && crate::quota::over_quota(&shared.db, &provider, &Clock::system())? {
+        shared.db.set_status(&key, "queued")?;
+        shared.kick.notify_waiters();
+        return Ok(());
+    }
+    if assistant {
+        let (s2, k2, p2) = (shared.clone(), key.clone(), provider.name.clone());
+        let _ =
+            tokio::task::spawn_blocking(move || crate::telegram::assistant_started(&s2, &k2, &p2))
+                .await;
+    }
+
+    let entry = cfg.repo_for_task(&task);
+    let ws_kind = crate::task::WorkspaceKind::parse(&task.workspace_kind)
+        .unwrap_or_else(|_| crate::task::infer_workspace_kind(task.repo.as_deref().unwrap_or("")));
+    let output_kind =
+        crate::task::OutputKind::parse(&task.output_kind).unwrap_or(crate::task::OutputKind::Reply);
+    let repo = if task.shadow {
+        shadow_source_repo(&cfg, &task).await?
+    } else {
+        task.repo
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| entry.as_ref().map(|e| e.path.clone()))
+            .unwrap_or_else(|| cfg.repo_path.clone())
+    };
+    let branch_prefix = entry
+        .as_ref()
+        .map(|e| {
+            if e.branch_prefix.is_empty() {
+                cfg.worktree_branch_prefix.clone()
+            } else {
+                e.branch_prefix.clone()
+            }
+        })
+        .unwrap_or_else(|| cfg.worktree_branch_prefix.clone());
+    let base_branch = crate::output::base_branch(&cfg, &task);
+    let wt = match ws_kind {
+        crate::task::WorkspaceKind::None => {
+            worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
+        }
+        crate::task::WorkspaceKind::Dir => {
+            let path = if repo.as_os_str().is_empty() {
+                anyhow::bail!("dir workspace for {key} has no path");
+            } else {
+                repo.clone()
+            };
+            worktree::ensure_dir_workspace(&path)?
+        }
+        crate::task::WorkspaceKind::Git => {
+            if !worktree::is_git_repo(&repo) && repo.as_os_str().is_empty() {
+                anyhow::bail!("git workspace for {key} has no repo path");
+            }
+            // Compare arms get their own worktree (never a pool slot), and a
+            // promoted compare parent keeps the winner's tree.
+            // Never reuse an answer-only `_none` scratch path as a git tree.
+            let own_tree = task.worktree.as_deref().filter(|w| {
+                !task.compare_decision.is_empty()
+                    && std::path::Path::new(w).exists()
+                    && !worktree::is_none_workspace(std::path::Path::new(w))
+            });
+            if let Some(w) = own_tree {
+                std::path::PathBuf::from(w)
+            } else if task.role == crate::compare::ARM_ROLE {
+                worktree::ensure_worktree(
+                    &repo,
+                    &cfg.worktree_root,
+                    &key,
+                    &branch_prefix,
+                    &base_branch,
+                )?
+            } else if cfg.cache.worktree_pool {
+                let existing_wt = task.worktree.as_deref().filter(|w| {
+                    !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
+                });
+                let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
+                    .keys()
+                    .cloned()
+                    .collect();
+                let Some((slot, dest)) = prepare_pool_slot(
+                    &shared.db,
+                    &cfg.worktree_root,
+                    &repo,
+                    &provider.name,
+                    &key,
+                    existing_wt.map(std::path::Path::new),
+                    provider.max_parallel.max(1),
+                    &inflight_keys,
+                )?
+                else {
+                    tracing::info!(
+                        task = %key,
+                        provider = %provider.name,
+                        "worktree slots full; waiting"
+                    );
+                    let _ = shared.db.set_status(&key, "queued");
+                    return Ok(());
+                };
+                // Same task/session (stall retry, resume, fork, follow-up):
+                // reuse the tree as-is, including detached HEAD. Reset only
+                // when this slot is going to a different task.
+                let keep = worktree::keep_pool_worktree(&dest, &key, &branch_prefix, existing_wt);
+                worktree::acquire_pool_worktree(
+                    &repo,
+                    &cfg.worktree_root,
+                    &provider.name,
+                    slot,
+                    &key,
+                    &branch_prefix,
+                    &base_branch,
+                    !keep,
+                    false,
+                )?
+            } else {
+                worktree::ensure_worktree(
+                    &repo,
+                    &cfg.worktree_root,
+                    &key,
+                    &branch_prefix,
+                    &base_branch,
+                )?
+            }
+        }
+    };
+    // Compare arms are hardened like shadow runs (no push, gh wrapper), but
+    // in their own worktree config: they share the user's repo.
+    let hardened = task.shadow || task.role == crate::compare::ARM_ROLE;
+    if task.shadow {
+        worktree::ensure_shadow_no_push(&wt)?;
+    } else if hardened {
+        worktree::ensure_worktree_no_push(&wt)?;
+    }
+    shared.db.set_worktree(&key, &wt.display().to_string())?;
+    if spawn_workspace_changed(task.worktree.as_deref(), &wt) {
+        let _ = shared
+            .db
+            .set_provider_session(&key, Some(&provider.name), None);
+    }
+    crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
+
+    if task.role == "plan" {
+        crate::plan::apply_plan_args(&mut provider, cfg.planner.max_turns);
+    }
+
+    let run_id = match shared.db.try_start_run(
+        &key,
+        &provider.name,
+        &provider.model,
+        provider.max_parallel.max(1),
+    )? {
+        Some(id) => id,
+        None => {
+            tracing::info!(
+                task = %key,
+                provider = %provider.name,
+                "provider at limit; waiting"
+            );
+            let _ = shared.db.release_pool_slots(&key);
+            let _ = shared.db.set_status(&key, "queued");
+            return Ok(());
+        }
+    };
+    let turn_id = shared.db.start_turn(run_id, &key)?;
+    let (mut session, new_session) = ensure_session(&shared.db, &key, &provider)?;
+    let fork_from = grok_fork_from(
+        &shared.db,
+        &key,
+        &provider,
+        new_session,
+        &pending,
+        session.as_deref(),
+    )?;
+    if let Some(old) = &fork_from {
+        let new_id = new_session_uuid();
+        session = Some(new_id.clone());
+        shared
+            .db
+            .set_provider_session(&key, Some(&provider.name), Some(&new_id))?;
+        tracing::info!(task = %key, from = %old, to = %new_id, "forked grok session");
+    }
+    if let Some(sid) = &session {
+        shared.db.set_run_session(run_id, sid)?;
+        shared
+            .db
+            .set_provider_session(&key, Some(&provider.name), Some(sid))?;
+    } else {
+        shared
+            .db
+            .set_provider_session(&key, Some(&provider.name), None)?;
+    }
+    let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
+    shared.db.mark_consumed(&ids, run_id)?;
+
+    let prompt_override = entry.as_ref().and_then(|e| {
+        if e.system_prompt_file.as_os_str().is_empty() {
+            None
+        } else {
+            Some(e.system_prompt_file.as_path())
+        }
+    });
+    let mut prefix = prompt::assemble_stable_with(&cfg, &provider, &repo, prompt_override);
+    if assistant {
+        // telegram agent: name and persona stay in the stable prefix (no-op when off).
+        crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
+    }
+    let prefix_hash = prompt::hash_prefix(&prefix);
+    if let Some(sid) = session.as_deref() {
+        if let Ok(Some(prev)) = shared.db.last_prefix_hash(sid, &provider.name, run_id) {
+            if prev != prefix_hash {
+                tracing::warn!(
+                    task = %key,
+                    provider = %provider.name,
+                    session = %sid,
+                    old = %prev,
+                    new = %prefix_hash,
+                    "cache prefix hash changed for this session; prompt cache will miss"
+                );
+            }
+        }
+    }
+    let _ = shared.db.set_run_prefix_hash(run_id, &prefix_hash);
+    let mut bodies: Vec<String> = pending.into_iter().map(|m| m.body).collect();
+    let prior: Vec<_> = shared
+        .db
+        .list_runs(Some(&key))?
+        .into_iter()
+        .filter(|r| r.id != run_id)
+        .collect();
+    if let Some(preamble) = prompt::turn_preamble(prior.last().and_then(|r| r.outcome.as_deref())) {
+        bodies.insert(0, preamble.to_string());
+    }
+    let switching = prior
+        .last()
+        .map(|r| r.provider != provider.name)
+        .unwrap_or(false);
+    let cannot_resume = !prior.is_empty() && (new_session || session.is_none());
+    let pending_h = task.handoff.as_deref().filter(|s| !s.is_empty());
+    let handoff_text = if crate::handoff::needs_handoff(pending_h, switching, cannot_resume) {
+        if let Some(existing) = pending_h {
+            Some(existing.to_string())
+        } else {
+            let last = prior.last();
+            crate::handoff::build_for_switch(
+                &cfg,
+                &shared.db,
+                &key,
+                &task,
+                &wt,
+                last.map(|r| r.provider.as_str()).unwrap_or("unknown"),
+                last.and_then(|r| r.outcome.as_deref()).unwrap_or("unknown"),
+                None,
+                last.map(|r| r.id),
+            )
+            .ok()
+        }
+    } else {
+        None
+    };
+    if let Some(h) = &handoff_text {
+        let _ = shared.db.set_run_handoff(run_id, h);
+    }
+    let dir_workspace = ws_kind == crate::task::WorkspaceKind::Dir;
+    let files_dir = runner::runtime_files_dir(&cfg.state_db, &key, &wt, dir_workspace);
+    let checklist = if cfg.checklist.enabled && !dir_workspace {
+        crate::checklist::load(&wt, cfg.checklist.max_bytes)
+    } else {
+        None
+    };
+    let resume_delta = !new_session && session.is_some() && !switching && !cannot_resume;
+    let repo_label = prompt::repo_label(entry.as_ref().map(|e| e.github.as_str()), &repo, &wt);
+    let has_slot = provider.kind == "codex" || !provider.system_prompt_flag.is_empty();
+    let mut rendered = if resume_delta {
+        prompt::render_resume(&bodies, handoff_text.as_deref())
+    } else if has_slot {
+        prompt::render_variable(
+            &key,
+            &wt,
+            &repo_label,
+            task.issue,
+            &cfg.shell_command_timeout_raw,
+            handoff_text.as_deref(),
+            &bodies,
+            task.shadow,
+            cfg.checklist.enabled && !assistant,
+            checklist.as_deref(),
+        )
+    } else {
+        prompt::render(
+            &prefix,
+            &key,
+            &wt,
+            &repo_label,
+            task.issue,
+            &cfg.shell_command_timeout_raw,
+            handoff_text.as_deref(),
+            &bodies,
+            task.shadow,
+            cfg.checklist.enabled && !assistant,
+            checklist.as_deref(),
+        )
+    };
+    if !resume_delta {
+        if let Some(note) =
+            crate::task::workspace_note(ws_kind, &wt.display().to_string(), output_kind)
+        {
+            rendered = crate::task::insert_before_messages(&rendered, &note);
+        }
+        if task.check_only && task.role != "plan" {
+            rendered =
+                crate::task::insert_before_messages(&rendered, crate::task::check_only_note());
+        }
+        if let Some(block) = crate::proof_scope::injection_for_task(&task) {
+            rendered = crate::task::insert_before_messages(&rendered, &block);
+        }
+        // Repo lessons go in the per-task tail (never the cached prefix), on
+        // first runs only, and never for plan/review/reflect or the assistant.
+        if let Some((block, ids)) = crate::lessons::block_for_task(
+            &cfg,
+            &shared.db,
+            &task,
+            assistant,
+            ws_kind == crate::task::WorkspaceKind::Git,
+        ) {
+            rendered = crate::task::insert_before_messages(&rendered, &block);
+            let _ = shared.db.record_lessons_injected(run_id, &ids);
+        }
+    }
+    // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
+    if assistant && cfg.telegram.agent.enabled {
+        let tail = crate::tgagent::variable_tail(&shared);
+        if !tail.is_empty() {
+            if resume_delta {
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                rendered.push_str(&tail);
+                rendered.push('\n');
+            } else {
+                rendered = crate::task::insert_before_messages(&rendered, &tail);
+            }
+        }
+    }
+    if assistant {
+        rendered.push('\n');
+        rendered.push_str(&crate::telegram::assistant_snapshot(&shared).await);
+    }
+    if task.role == "plan" {
+        rendered = crate::plan::plan_prompt(&rendered);
+    }
+    let _ = shared.db.set_handoff(&key, None);
+
+    let pid_slot = Arc::new(Mutex::new(None));
+    {
+        let mut map = crate::util::lock_or_recover(&shared.inflight);
+        if let Some(slot) = map.get_mut(&key) {
+            slot.run_id = run_id;
+            slot.kill = pid_slot.clone();
+            slot.provider = provider.name.clone();
+            slot.shadow = task.shadow;
+        } else {
+            map.insert(
+                key.clone(),
+                InFlight {
+                    provider: provider.name.clone(),
+                    pid: 0,
+                    run_id,
+                    kill: pid_slot.clone(),
+                    shadow: task.shadow,
+                },
+            );
+        }
+    }
+
+    notify_run(
+        &shared,
+        &cfg,
+        notify::Event::Start,
+        &format!("start {key} provider={}", provider.name),
+        &task,
+    );
+
+    let path_prepend = {
+        let wrapper = cfg.telegram.deny.wrapper && crate::deny::applies(&cfg, &task);
+        if hardened || wrapper {
+            let bin = if hardened {
+                let bin = wt.join(".atr").join("bin");
+                crate::shadow::write_gh_wrapper(&bin).ok();
+                bin
+            } else {
+                crate::deny::wrapper_dir(&cfg.state_db)
+            };
+            if wrapper {
+                let _ = crate::deny::write_wrappers(&bin);
+            }
+            Some(bin)
+        } else {
+            None
+        }
+    };
+    let sys_path = files_dir.join("system.md");
+    let attach_system = !resume_delta && has_slot;
+    if attach_system {
+        std::fs::create_dir_all(sys_path.parent().unwrap())?;
+        std::fs::write(&sys_path, &prefix)?;
+    }
+    // Snapshot the main checkout so a run that escapes its worktree is
+    // caught, whatever the agent's own sandboxing did. A no-shell provider's
+    // result is then withheld; a provider with a shell only gets a warning.
+    let main_guard =
+        if ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow && repo != wt {
+            crate::output::main_checkout_snapshot(&repo)
+        } else {
+            None
+        };
+    let result = runner::run_cli(
+        &shared.db,
+        &cfg,
+        &provider,
+        &wt,
+        &rendered,
+        session.as_deref(),
+        new_session,
+        run_id,
+        turn_id,
+        &key,
+        pid_slot.clone(),
+        path_prepend.as_deref(),
+        fork_from.as_deref(),
+        if attach_system {
+            Some(sys_path.as_path())
+        } else {
+            None
+        },
+        dir_workspace,
+        &files_dir,
+    )
+    .await;
+
+    if shared.db.run_outcome(run_id)?.as_deref() == Some("interrupted") {
+        let reported = result.as_ref().ok().and_then(|r| r.session_id.clone());
+        if let Some(sid) = &reported {
+            let _ = shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), Some(sid));
+        }
+        let resumable =
+            interrupted_session_resumable(reported.as_deref(), session.as_deref(), new_session);
+        if !resumable {
+            // Nothing to resume: forget the session and hand this run's
+            // messages to the next (fresh) run together with the new ones.
+            let _ = shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), None);
+            shared.db.unconsume_run(run_id)?;
+        }
+        let _ = shared.db.finish_turn(turn_id, "interrupted");
+        let next = if shared.db.pending_messages(&key)?.is_empty() {
+            "waiting"
+        } else {
+            "queued"
+        };
+        shared.db.set_status(&key, next)?;
+        tracing::info!(task = %key, resumable, next, "run interrupted; no provider cooldown");
+        shared.kick.notify_waiters();
+        return Ok(());
+    }
+
+    if shared.db.run_outcome(run_id)?.as_deref() == Some("cancelled") {
+        let _ = shared.db.finish_turn(turn_id, "cancelled");
+        if let Ok(r) = &result {
+            if let Some(sid) = &r.session_id {
+                let _ = shared
+                    .db
+                    .set_provider_session(&key, Some(&provider.name), Some(sid));
+            }
+        }
+        tracing::info!(task = %key, "run was force-cancelled; no provider cooldown");
+        if assistant {
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            shared.kick.notify_waiters();
+            let sh = Arc::clone(&shared);
+            let k = key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::telegram::deliver_assistant_result(&sh, &k, run_id, "cancelled");
+            })
+            .await;
+        }
+        return Ok(());
+    }
+
+    let result = match result {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(task = %key, "cli: {e:#}");
+            shared.db.finish_run(run_id, "unavailable", None)?;
+            shared.db.finish_turn(turn_id, "unavailable")?;
+            shared.db.unconsume_run(run_id)?;
+            shared.db.set_cooldown(
+                &provider.name,
+                &cooldown_rfc3339(provider.health.unhealthy_cooldown),
+            )?;
+            notify_run(
+                &shared,
+                &cfg,
+                notify::Event::Fallback,
+                &format!("fallback {key} {} (spawn)", provider.name),
+                &task,
+            );
+            if hardened {
+                let _ = crate::shadow::record_after_run(
+                    &cfg,
+                    &shared.db,
+                    &key,
+                    &wt,
+                    &provider.name,
+                    run_id,
+                    "unavailable",
+                    &crate::providers::UsageNumbers::default(),
+                );
+            }
+            let result = runner::RunResult {
+                outcome: "unavailable".into(),
+                exit_code: None,
+                session_id: None,
+                usage: crate::providers::UsageNumbers::default(),
+                usage_raw: Vec::new(),
+                snippet: format!("{e:#}"),
+                classified: Some(ErrorClass::Unavailable),
+                stderr: String::new(),
+            };
+            handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            if assistant {
+                shared
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                shared.kick.notify_waiters();
+                let sh = Arc::clone(&shared);
+                let k = key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::telegram::deliver_assistant_result(&sh, &k, run_id, "unavailable");
+                })
+                .await;
+            }
+            shared.kick.notify_waiters();
+            return Ok(());
+        }
+    };
+
+    if let Some(sid) = &result.session_id {
+        shared
+            .db
+            .set_provider_session(&key, Some(&provider.name), Some(sid))?;
+    } else {
+        let own = shared.db.task_session(&key, &provider.name)?;
+        shared
+            .db
+            .set_provider_session(&key, Some(&provider.name), own.as_deref())?;
+    }
+
+    record_run_usage(
+        &shared.db,
+        run_id,
+        Some(turn_id),
+        &provider,
+        &result,
+        resume_delta,
+    )?;
+
+    if should_warn_low_cache(&shared.db, &key, result.session_id.as_deref())? {
+        if let Some(ratio) = cache_hit_ratio(&provider.kind, &result.usage) {
+            if ratio < cfg.cache_hit_warn_threshold {
+                tracing::warn!(
+                    provider = %provider.name,
+                    task = %key,
+                    hit = format!("{:.1}%", ratio * 100.0),
+                    threshold = format!("{:.0}%", cfg.cache_hit_warn_threshold * 100.0),
+                    "cache-hit ratio below threshold"
+                );
+            }
+        }
+    }
+
+    shared
+        .db
+        .finish_run(run_id, &result.outcome, result.exit_code)?;
+    shared.db.finish_turn(turn_id, &result.outcome)?;
+
+    // Drop scratch files the agent left (test_*.py, run_tests.py, verify_*.md
+    // at the root, …) and restore tracked docs it rewrote unasked (README.md
+    // in sandbox PR #32) before the no-op check, verify, and commit, so they
+    // never reach the PR or get collected by the verify command.
+    // Only after a successful run: a stalled or failed run's files are what
+    // the next provider's handoff describes. Shadow runs only measure.
+    // Scoped by `[scratch] scope` (default: no-shell providers only).
+    if cfg.scratch.applies_to(Some(&provider))
+        && result.outcome == "success"
+        && ws_kind == crate::task::WorkspaceKind::Git
+        && !assistant
+        && !task.shadow
+        && !task.check_only
+        && repo != wt
+        && crate::worktree::is_git_repo(&wt)
+    {
+        let title = shared
+            .db
+            .get_task(&key)
+            .ok()
+            .flatten()
+            .map(|t| t.title)
+            .unwrap_or_else(|| task.title.clone());
+        let c = crate::scratch::clean_for_task(&cfg, &shared.db, &key, &title, &wt);
+        if !c.dropped.is_empty() {
+            tracing::info!(
+                task = %key,
+                run = run_id,
+                "dropped {} scratch file(s) the task did not ask for: {}",
+                c.dropped.len(),
+                c.dropped.join(", ")
+            );
+        }
+        if !c.reverted.is_empty() {
+            tracing::info!(
+                task = %key,
+                run = run_id,
+                "reverted {} tracked docs file(s) the task did not ask for: {}",
+                c.reverted.len(),
+                c.reverted.join(", ")
+            );
+        }
+    }
+
+    // A worker run that "succeeded" but changed nothing (empty diff, no
+    // usable suggestion, no answer) is a no-op, never reported as success.
+    // check_only is the exception: no changes is `checked` (done). That
+    // classification is for the worker only; a plan-role run must still
+    // spawn the worker (which inherits check_only).
+    let no_deliver: Option<String> = if result.outcome == "success"
+        && !assistant
+        && !task.shadow
+        && task.role != "plan"
+        && task.role != crate::compare::ARM_ROLE
+    {
+        let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
+        let text = crate::output::last_text(&shared, &key);
+        crate::output::noop_reason(&cfg, &task_now, &text)
+            .map(|why| crate::output::noop_report(&task_now, &why, &text))
+    } else {
+        None
+    };
+    let escaped: Option<String> = main_guard.as_deref().and_then(|before| {
+        let after = crate::output::main_checkout_snapshot(&repo)?;
+        let changed = crate::output::main_checkout_changes(before, &after);
+        if changed.is_empty() {
+            None
+        } else if provider.has_shell() {
+            // Agents with a shell (claude, codex, cursor, grok, OpenCode with
+            // allow_shell) are trusted as in v0.1.34: a human or another
+            // tool may be editing the main checkout at the same time, so
+            // only warn instead of withholding the result.
+            tracing::warn!(
+                task = %key,
+                run = run_id,
+                "main checkout {} changed during the run (not blocking: provider {} has a shell): {}",
+                repo.display(),
+                provider.name,
+                changed.join(", ")
+            );
+            None
+        } else {
+            let task_now = shared
+                .db
+                .get_task(&key)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task.clone());
+            Some(crate::output::main_checkout_report(
+                &task_now, &repo, &changed,
+            ))
+        }
+    });
+    // Both are "stop here, deliver nothing, needs attention"; an escape from
+    // the worktree wins over a plain no-op. check_only + no file changes is
+    // success (`checked`), not a no-op.
+    let halt_outcome = if escaped.is_some() {
+        "main_checkout_edit"
+    } else {
+        "no_op"
+    };
+    let check_only_ok = task.check_only
+        && task.role != "plan"
+        && result.outcome == "success"
+        && escaped.is_none()
+        && !assistant;
+    let git_changed = check_only_ok
+        && crate::worktree::is_git_repo(&wt)
+        && (crate::output::has_uncommitted(&wt)
+            || crate::output::commits_ahead(&wt, &base_branch) > 0);
+    let noop = escaped.or(no_deliver);
+    if noop.is_some() && !check_only_ok {
+        shared.db.set_run_outcome(run_id, halt_outcome)?;
+        shared.db.finish_turn(turn_id, halt_outcome)?;
+    }
+
+    let verify = if result.outcome == "success" && !assistant && noop.is_none() && !task.check_only
+    {
+        let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
+        Some(
+            crate::verify::run(&cfg, &shared.db, &key, &repo, &wt, run_id, &task_now)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(task = %key, "verify: {e:#}");
+                    crate::verify::VerifyRun {
+                        skipped: false,
+                        passed: false,
+                        checks: vec![crate::db::VerifyCheck {
+                            command: "(verify)".into(),
+                            passed: false,
+                            exit_code: -1,
+                            duration_ms: 0,
+                            output: format!("{e:#}"),
+                            recorded: crate::db::now_rfc3339(),
+                        }],
+                        tests_modified: Vec::new(),
+                        reason: None,
+                    }
+                }),
+        )
+    } else {
+        None
+    };
+
+    let mut final_outcome = result.outcome.clone();
+    if check_only_ok && git_changed {
+        final_outcome = "check_only_modified".into();
+    } else if check_only_ok {
+        final_outcome = "checked".into();
+    } else if noop.is_some() {
+        final_outcome = halt_outcome.into();
+    } else if result.outcome == "success" {
+        let v = verify.as_ref().cloned().unwrap_or_default();
+        if v.reason.as_deref() == Some("tests_modified") {
+            final_outcome = "tests_modified".into();
+            shared.db.set_run_outcome(run_id, "tests_modified")?;
+            shared.db.finish_turn(turn_id, "tests_modified")?;
+        } else if !v.skipped && !v.passed {
+            final_outcome = "verify_failed".into();
+            shared.db.set_run_outcome(run_id, "verify_failed")?;
+            shared.db.finish_turn(turn_id, "verify_failed")?;
+        }
+    }
+    if cfg.checklist.enabled {
+        if let Some(text) = crate::checklist::load(&wt, cfg.checklist.max_bytes) {
+            let _ = shared.db.set_run_checklist(run_id, &text);
+        }
+    }
+
+    if result.outcome == "limit" {
+        let _ = crate::quota::record_limit_for_run(
+            &shared.db,
+            &provider.name,
+            &result,
+            &Clock::system(),
+        );
+    }
+
+    if hardened {
+        let _ = crate::shadow::record_after_run(
+            &cfg,
+            &shared.db,
+            &key,
+            &wt,
+            &provider.name,
+            run_id,
+            &final_outcome,
+            &result.usage,
+        );
+    }
+
+    let match_on = if check_only_ok && git_changed {
+        "check_only_modified"
+    } else if check_only_ok {
+        "checked"
+    } else if noop.is_some() {
+        "no_op"
+    } else {
+        result.outcome.as_str()
+    };
+    match match_on {
+        "checked" => {
+            shared.db.set_run_outcome(run_id, "checked")?;
+            shared.db.finish_turn(turn_id, "checked")?;
+            shared.db.set_stall_retries(&key, 0)?;
+            shared.db.clear_retry(&key)?;
+            shared.db.set_tried(&key, None)?;
+            let _ = shared.db.set_degraded_until(&provider.name, None);
+            let text = crate::output::last_text(&shared, &key);
+            let diff = shared
+                .db
+                .get_task(&key)?
+                .map(|t| t.result_diff)
+                .unwrap_or_default();
+            shared.db.set_task_result(&key, &text, &diff, None)?;
+            finish_waiting(&shared, &cfg, &key, &provider.name, task.shadow)?;
+        }
+        "check_only_modified" => {
+            shared.db.set_run_outcome(run_id, "check_only_modified")?;
+            shared.db.finish_turn(turn_id, "check_only_modified")?;
+            shared.db.set_stall_retries(&key, 0)?;
+            shared.db.clear_retry(&key)?;
+            shared.db.set_tried(&key, None)?;
+            let text = crate::output::last_text(&shared, &key);
+            let report = crate::output::check_only_modified_report(&text);
+            let diff = shared
+                .db
+                .get_task(&key)?
+                .map(|t| t.result_diff)
+                .unwrap_or_default();
+            shared.db.set_task_result(&key, &report, &diff, None)?;
+            shared.db.set_status(&key, "needs_attention")?;
+            tracing::warn!(task = %key, "{report}");
+            notify_run(&shared, &cfg, notify::Event::NeedsAttention, &report, &task);
+        }
+        "no_op" => {
+            let report = noop.clone().unwrap_or_default();
+            shared.db.set_stall_retries(&key, 0)?;
+            shared.db.clear_retry(&key)?;
+            shared.db.set_tried(&key, None)?;
+            let diff = shared
+                .db
+                .get_task(&key)?
+                .map(|t| t.result_diff)
+                .unwrap_or_default();
+            shared.db.set_task_result(&key, &report, &diff, None)?;
+            shared.db.set_status(&key, "needs_attention")?;
+            tracing::warn!(task = %key, "{report}");
+            notify_run(&shared, &cfg, notify::Event::NeedsAttention, &report, &task);
+        }
+        "success" => {
+            shared.db.set_stall_retries(&key, 0)?;
+            shared.db.clear_retry(&key)?;
+            shared.db.set_tried(&key, None)?;
+            let _ = shared.db.set_degraded_until(&provider.name, None);
+            let v = verify.unwrap_or_default();
+            if v.reason.as_deref() == Some("tests_modified") {
+                shared.db.set_status(&key, "needs_attention")?;
+                notify_run(
+                    &shared,
+                    &cfg,
+                    notify::Event::NeedsAttention,
+                    &format!("needs_attention {key} (tests_modified)"),
+                    &task,
+                );
+            } else if !v.skipped && !v.passed {
+                let retry = !task.shadow || cfg.shadow.verify_mode == ShadowVerifyMode::Retry;
+                let used = shared
+                    .db
+                    .get_task(&key)?
+                    .map(|t| t.verify_retries)
+                    .unwrap_or(0);
+                if retry && used < i64::from(cfg.verify.retries_for(&provider)) {
+                    shared.db.set_verify_retries(&key, used + 1)?;
+                    let body = v.failure_followup(cfg.verify.max_output_bytes);
+                    shared.db.enqueue_message(&key, &body, "verify")?;
+                    shared.db.set_status(&key, "queued")?;
+                    notify_run(
+                        &shared,
+                        &cfg,
+                        notify::Event::VerifyRetry,
+                        &format!("verify retry {key} provider={}", provider.name),
+                        &task,
+                    );
+                    shared.kick.notify_waiters();
+                } else if retry {
+                    shared.db.set_status(&key, "needs_attention")?;
+                    notify_run(
+                        &shared,
+                        &cfg,
+                        notify::Event::NeedsAttention,
+                        &format!("needs_attention {key} (verify failed)"),
+                        &task,
+                    );
+                } else {
+                    shared.db.set_verify_retries(&key, 0)?;
+                    let more = !shared.db.pending_messages(&key)?.is_empty();
+                    shared
+                        .db
+                        .set_status(&key, if more { "queued" } else { "waiting" })?;
+                    notify_run(
+                        &shared,
+                        &cfg,
+                        notify::Event::Finished,
+                        &format!(
+                            "finished {key} provider={} (verify recorded)",
+                            provider.name
+                        ),
+                        &task,
+                    );
+                    if more {
+                        shared.kick.notify_waiters();
+                    }
+                }
+            } else if task.role == "plan" {
+                shared.db.set_verify_retries(&key, 0)?;
+                finish_plan(&shared, &cfg, &key, &task, &result, run_id)?;
+            } else {
+                shared.db.set_verify_retries(&key, 0)?;
+                match maybe_review(&shared, &cfg, &key, &task, &wt, assistant).await? {
+                    ReviewAfter::Requeue => {
+                        shared.db.set_status(&key, "queued")?;
+                        shared.kick.notify_waiters();
+                    }
+                    ReviewAfter::Attention => {
+                        shared.db.set_status(&key, "needs_attention")?;
+                        notify_run(
+                            &shared,
+                            &cfg,
+                            notify::Event::NeedsAttention,
+                            &format!("needs_attention {key} (review)"),
+                            &task,
+                        );
+                    }
+                    ReviewAfter::Skip | ReviewAfter::Done => {
+                        finish_waiting(&shared, &cfg, &key, &provider.name, task.shadow)?;
+                    }
+                }
+            }
+        }
+        "stalled" => {
+            if record_stall(
+                &shared,
+                &cfg,
+                &key,
+                &provider,
+                run_id,
+                assistant,
+                task.shadow,
+            )? == StallFollowup::Failover
+            {
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            }
+        }
+        "run_timeout" => {
+            if record_cap_hit(
+                &shared,
+                &cfg,
+                &key,
+                &provider,
+                run_id,
+                assistant,
+                task.shadow,
+            )? == StallFollowup::Failover
+            {
+                tracing::info!(
+                    provider = %provider.name,
+                    reason = crate::config::WALL_CLOCK_CAP_REASON,
+                    task = %key,
+                    "skipping provider"
+                );
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            }
+        }
+        "unavailable" => {
+            shared.db.set_cooldown(
+                &provider.name,
+                &cooldown_rfc3339(provider.health.unhealthy_cooldown),
+            )?;
+            if !try_transient_retry(&shared, &cfg, &key, &task, &provider, &result, run_id)? {
+                shared.db.unconsume_run(run_id)?;
+                notify_run(
+                    &shared,
+                    &cfg,
+                    notify::Event::Fallback,
+                    &format!("fallback {key} {} (unavailable)", provider.name),
+                    &task,
+                );
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            }
+        }
+        "limit" | "auth" => {
+            if result.outcome == "limit"
+                && try_transient_retry(&shared, &cfg, &key, &task, &provider, &result, run_id)?
+            {
+                shared.db.set_cooldown(
+                    &provider.name,
+                    &cooldown_rfc3339(provider.cooldown_after_limit),
+                )?;
+            } else {
+                shared.db.set_cooldown(
+                    &provider.name,
+                    &cooldown_rfc3339(provider.cooldown_after_limit),
+                )?;
+                shared.db.unconsume_run(run_id)?;
+                notify_run(
+                    &shared,
+                    &cfg,
+                    notify::Event::Fallback,
+                    &format!("fallback {key} {} ({})", provider.name, result.outcome),
+                    &task,
+                );
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            }
+        }
+        "cancelled" => {
+            shared.db.set_status(&key, "failed")?;
+            notify_run(
+                &shared,
+                &cfg,
+                notify::Event::Cancelled,
+                &format!("cancelled {key}"),
+                &task,
+            );
+            notify_held_dependents(&shared, &cfg, &key, task.shadow);
+        }
+        "needs_attention" => {
+            shared.db.unconsume_run(run_id)?;
+            notify_run(
+                &shared,
+                &cfg,
+                notify::Event::Fallback,
+                &format!("fallback {key} {} (blocked or unfinished)", provider.name),
+                &task,
+            );
+            handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+        }
+        _ => {
+            if try_transient_retry(&shared, &cfg, &key, &task, &provider, &result, run_id)? {
+                if result.classified == Some(ErrorClass::Server)
+                    || result.classified == Some(ErrorClass::Unavailable)
+                {
+                    shared.db.set_cooldown(
+                        &provider.name,
+                        &cooldown_rfc3339(provider.health.unhealthy_cooldown),
+                    )?;
+                }
+            } else if result.classified == Some(ErrorClass::Server)
+                || result.classified == Some(ErrorClass::Unavailable)
+            {
+                shared.db.set_cooldown(
+                    &provider.name,
+                    &cooldown_rfc3339(provider.health.unhealthy_cooldown),
+                )?;
+                shared.db.unconsume_run(run_id)?;
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            } else {
+                shared.db.set_status(&key, "failed")?;
+                notify_run(
+                    &shared,
+                    &cfg,
+                    notify::Event::Failed,
+                    &format!("failed {key} provider={}", provider.name),
+                    &task,
+                );
+                notify_held_dependents(&shared, &cfg, &key, task.shadow);
+            }
+        }
+    }
+    if final_outcome != "success" && noop.is_none() && !task.check_only {
+        let _ = crate::output::capture(&shared, &key);
+    }
+    if assistant {
+        shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        shared.kick.notify_waiters();
+        let sh = Arc::clone(&shared);
+        let k = key.clone();
+        let out = final_outcome.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::telegram::deliver_assistant_result(&sh, &k, run_id, &out);
+        })
+        .await;
+    }
+    if !assistant && cfg.lessons_enabled_for(&task) {
+        let status_now = shared
+            .db
+            .get_task(&key)
+            .ok()
+            .flatten()
+            .map(|t| t.status)
+            .unwrap_or_default();
+        if let Some(signal) = crate::lessons::signal_after_run(
+            &status_now,
+            &final_outcome,
+            task.verify_retries,
+            task.review_rounds,
+        ) {
+            crate::lessons::spawn_reflect(shared.clone(), key.clone(), signal, Some(run_id));
+        }
+    }
+    if task.role == crate::compare::ARM_ROLE {
+        crate::compare::after_arm(&shared, &key);
+    }
+    shared.kick.notify_waiters();
+    Ok(())
+}
+
+pub(super) async fn shadow_source_repo(
+    cfg: &Config,
+    task: &crate::db::Task,
+) -> Result<std::path::PathBuf> {
+    if let Some(r) = task.repo.as_deref().filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(r);
+        if p.join(".git").exists() || p.join(".git").is_file() {
+            return Ok(p);
+        }
+    }
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || crate::shadow::ensure_shadow_repo(&cfg))
+        .await
+        .map_err(|e| anyhow::anyhow!("ensure shadow repo task: {e}"))?
+}
+
+pub(super) fn git_diff(wt: &std::path::Path) -> String {
+    let out = crate::util::git_capture()
+        .args(["diff", "HEAD"])
+        .current_dir(wt)
+        .output();
+    match out {
+        Ok(o) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            if s.len() > 80_000 {
+                crate::util::truncate_utf8_in_place(&mut s, 80_000);
+                s.push_str("\n…truncated…\n");
+            }
+            if s.trim().is_empty() {
+                "(no unstaged diff; review the branch)".into()
+            } else {
+                s
+            }
+        }
+        Err(_) => "(git diff unavailable)".into(),
+    }
+}
+
+pub(super) fn grok_fork_from(
+    db: &Db,
+    key: &str,
+    provider: &Provider,
+    new_session: bool,
+    pending: &[crate::db::Message],
+    session: Option<&str>,
+) -> Result<Option<String>> {
+    if provider.kind != "grok" || new_session {
+        return Ok(None);
+    }
+    let retry = pending
+        .iter()
+        .any(|m| m.source == "verify" || m.source == "review")
+        || matches!(
+            db.last_run_outcome(key)?.as_deref(),
+            Some("stalled" | "verify_failed")
+        );
+    if retry {
+        Ok(session.filter(|s| !s.is_empty()).map(|s| s.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn spawn_workspace_changed(previous: Option<&str>, next: &std::path::Path) -> bool {
+    match previous.map(str::trim).filter(|s| !s.is_empty()) {
+        None => false,
+        Some(prev) => !crate::config::paths_eq(std::path::Path::new(prev), next),
+    }
+}
+
+/// After an interrupt: can the next run resume this run's session? Yes if
+/// the CLI reported one, or if it was an existing session atr resumed. A
+/// brand-new atr-chosen id (Grok `--session-id`) the CLI never confirmed
+/// may not exist on disk yet, so start fresh instead of a failing resume.
+pub(super) fn interrupted_session_resumable(
+    reported: Option<&str>,
+    session: Option<&str>,
+    new_session: bool,
+) -> bool {
+    reported.is_some_and(|s| !s.is_empty())
+        || (!new_session && session.is_some_and(|s| !s.is_empty()))
+}
+
+pub(super) fn ensure_session(
+    db: &Db,
+    key: &str,
+    provider: &Provider,
+) -> Result<(Option<String>, bool)> {
+    // Never resume another provider's session. Sessions are stored per
+    // (task, provider); the task-level session_id is only the current one.
+    if let Some(s) = db.task_session(key, &provider.name)? {
+        if !s.is_empty() {
+            return Ok((Some(s), false));
+        }
+    }
+    if provider.session_id_flag.is_empty() {
+        return Ok((None, false));
+    }
+    let sid = new_session_uuid();
+    db.set_provider_session(key, Some(&provider.name), Some(&sid))?;
+    Ok((Some(sid), true))
+}
+
+/// Claim a pool slot, or `None` when the task must wait.
+///
+/// Ownership is a `pool_slots` row keyed by task id, taken in one transaction
+/// (`Db::allocate_pool_slot`). A stored worktree path is only a preference:
+/// it is never used while another live task owns that directory. `None` also
+/// means the directory we would have checked out belongs to someone else; the
+/// claim is dropped so the next pass can take a different slot.
+pub(super) fn prepare_pool_slot(
+    db: &Db,
+    root: &std::path::Path,
+    repo: &std::path::Path,
+    provider: &str,
+    key: &str,
+    existing: Option<&std::path::Path>,
+    max_slots: u32,
+    inflight: &[String],
+) -> Result<Option<(u32, std::path::PathBuf)>> {
+    let max_slots = max_slots.max(1);
+    let paths: Vec<std::path::PathBuf> = (0..max_slots)
+        .map(|slot| worktree::pool_slot_path(root, repo, provider, slot))
+        .collect();
+    let candidates: Vec<(u32, &std::path::Path)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (i as u32, path.as_path()))
+        .collect();
+    let Some(slot) = db.allocate_pool_slot(key, &candidates, existing, inflight)? else {
+        return Ok(None);
+    };
+    let dest = paths
+        .get(slot as usize)
+        .cloned()
+        .unwrap_or_else(|| worktree::pool_slot_path(root, repo, provider, slot));
+    if let Some(other) = db.worktree_blocked_by(&dest, key, inflight)? {
+        tracing::error!(
+            task = %key,
+            other = %other,
+            slot,
+            worktree = %dest.display(),
+            "refusing to check out a worktree another live task owns"
+        );
+        db.release_pool_slots(key)?;
+        return Ok(None);
+    }
+    Ok(Some((slot, dest)))
+}
+
+pub(super) fn record_run_usage(
+    db: &Db,
+    run_id: i64,
+    turn_id: Option<i64>,
+    provider: &Provider,
+    result: &runner::RunResult,
+    is_resume: bool,
+) -> Result<()> {
+    let (u, raw) = if let Some(raw) = result.usage_raw.last() {
+        (extract_usage(&provider.kind, raw), raw.to_string())
+    } else if result.usage.input
+        + result.usage.output
+        + result.usage.cache_read
+        + result.usage.cache_write
+        > 0
+        || result.usage.cost_usd.is_some()
+    {
+        (result.usage.clone(), "{}".into())
+    } else {
+        return Ok(());
+    };
+    db.insert_usage(
+        run_id,
+        turn_id,
+        &provider.name,
+        u.input,
+        u.output,
+        u.cache_read,
+        u.cache_write,
+        u.cost_usd,
+        Some(usage_cost_kind(u.cost_usd)),
+        &raw,
+    )?;
+    db.set_usage_resume(run_id, is_resume)
+}
+
+/// Low-cache warning is only meaningful after a session has had a successful
+/// run. A stall (or a brand-new session) is a cold first run.
+pub(super) fn should_warn_low_cache(db: &Db, key: &str, session: Option<&str>) -> Result<bool> {
+    let Some(sid) = session.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(db.successful_session_runs(key, sid)? > 0)
+}

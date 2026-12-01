@@ -1,0 +1,599 @@
+mod assistant;
+mod client;
+mod commands;
+mod confirm;
+mod format;
+mod markdown;
+mod notify_batch;
+
+#[cfg(test)]
+mod tests;
+
+use crate::app::{Shared, SubmitOutcome};
+use crate::config::{Config, TelegramConfig};
+use crate::providers::hit_ratio_from_sums;
+use crate::status;
+use anyhow::Result;
+use jiff::civil::Date;
+use jiff::Timestamp;
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use assistant::is_driveable_command;
+pub use assistant::{
+    apply_assistant_timeout, assistant_reply, assistant_snapshot, assistant_stable_suffix,
+    assistant_task_key, chat_from_assistant_key, deliver_assistant_result, ensure_assistant_repo,
+    ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
+};
+use assistant::{handle_assistant, handle_assistant_cmd, handle_at_provider, parse_at_provider};
+pub use client::{
+    assistant_started, cancel_markup, doctor_markup, interim_done_text, interim_working_text,
+    provider_label, send_alert, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
+};
+#[cfg(test)]
+pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};
+use client::{
+    finish_interim, inflight_provider, provider_label_for, send_all, send_one, send_one_markdown,
+    send_outgoing,
+};
+pub use commands::handle_update;
+pub(crate) use commands::strip_bot_mention;
+use commands::{assistant_off_outgoing, handle_add, handle_command, help_outgoing, propose_add};
+#[cfg(test)]
+use commands::{parse_add_command, AddWorkspace};
+pub(crate) use confirm::confirm_agent;
+use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
+#[cfg(test)]
+use confirm::{insert_pending, next_id, pending, take_pending};
+pub use format::daily_summary_text;
+use format::{
+    format_providers, format_repos, format_shadow, format_status, format_task, format_tasks,
+    format_usage, status_messages,
+};
+#[cfg(test)]
+use format::{format_status_body, human_reset_date, nonempty, parse_status_args, repo_bullet};
+use markdown::html_escape;
+pub(crate) use markdown::markdown_to_telegram_html;
+use notify_batch::maybe_daily;
+#[cfg(test)]
+pub(crate) use notify_batch::pending_notify_lines;
+pub use notify_batch::{clear_notify_batch, enqueue_notify, flush_due};
+
+pub(super) const MAX_TEXT: usize = 3500;
+pub(super) const COMMANDS: &str = "\
+atr Telegram
+
+Watch
+• status [done|failed|running|waiting|idle|all] · tasks / task <id>
+• doctor · tokens — health, GitHub tokens
+• usage [period] — spend & cache
+• ui — dashboard link
+
+Work
+• add [repo|host] [flags] <prompt> — queue (Confirm)
+• cancel / retry <id>
+
+Control
+• pause · resume · providers · repos · assistant
+• enable / disable · config · shadow
+• providers: add · enable · disable · move · model
+• config: get · set
+
+Prefix with / (e.g. /status).
+Plain text or @provider talks to the assistant; queued tasks need Confirm.";
+
+/// Marks an `Outgoing` text as Telegram HTML; stripped before sending.
+pub(super) const HTML_MARK: &str = "\u{2063}html\u{2063}";
+
+pub(super) fn ui_reply(public_url: &str, listen: &str) -> String {
+    let (url, local) = crate::ui::shareable_url(public_url, listen);
+    let href = html_escape(&url).replace('"', "&quot;");
+    let mut s = format!(
+        "{HTML_MARK}📊 <a href=\"{href}\">atr dashboard</a>\n{}",
+        html_escape(&url)
+    );
+    if local {
+        s.push_str("\nLocal only. Set [dashboard] public_url or use Tailscale Serve.");
+    }
+    s
+}
+
+/// Shown for free-text when `[telegram.assistant] enabled = false`.
+pub(super) const ASSISTANT_OFF_TIP: &str = "\
+Assistant is off.
+
+Enable:
+/config set telegram.assistant.enabled true
+
+Or /help for commands.";
+pub(super) const ASSISTANT_PREFIX: &str = "tg";
+
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    pub chat_id: i64,
+    pub text: String,
+    pub markup: Option<Value>,
+}
+
+#[derive(Clone)]
+pub(super) enum Action {
+    Cancel {
+        key: String,
+        force: bool,
+    },
+    Retry {
+        key: String,
+    },
+    Pause,
+    Resume,
+    Enable(String),
+    Disable(String),
+    ConfigSet {
+        key: String,
+        value: String,
+    },
+    ProviderAdd {
+        name: String,
+        kind: Option<String>,
+        model: Option<String>,
+        key: Option<String>,
+        url: Option<String>,
+    },
+    ProviderEnable(String),
+    ProviderDisable(String),
+    ProviderMove {
+        name: String,
+        to: usize,
+    },
+    ProviderModel {
+        name: String,
+        model: String,
+    },
+    Add {
+        raw: String,
+    },
+    /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
+    Agent(crate::tgagent::AgentAction),
+}
+
+pub(super) struct Pending {
+    pub(super) chat_id: i64,
+    pub(super) action: Action,
+    pub(super) expires: Instant,
+}
+
+pub fn bot_token(cfg: &TelegramConfig) -> Option<String> {
+    std::env::var(&cfg.bot_token_env)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_secret_file(&cfg.token_file))
+}
+
+pub(super) fn read_secret_file(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let expanded = crate::config::expand_path(path);
+    std::fs::read_to_string(expanded)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn allowed_chats(cfg: &TelegramConfig) -> Vec<i64> {
+    let mut ids = cfg.allowed_chat_ids.clone();
+    if let Some(s) = read_secret_file(&cfg.chat_id_file) {
+        if let Ok(n) = s.parse::<i64>() {
+            if !ids.contains(&n) {
+                ids.push(n);
+            }
+        }
+    }
+    ids
+}
+
+/// `from.id` allow-list. Empty `allowed_user_ids` reuses `allowed_chats`.
+pub fn allowed_users(cfg: &TelegramConfig) -> Vec<i64> {
+    if cfg.allowed_user_ids.is_empty() {
+        allowed_chats(cfg)
+    } else {
+        cfg.allowed_user_ids.clone()
+    }
+}
+
+pub(super) fn update_origin(update: &Value) -> Option<(i64, String, i64)> {
+    if let Some(cb) = update.get("callback_query") {
+        let chat_id = cb.pointer("/message/chat/id")?.as_i64()?;
+        let chat_type = cb
+            .pointer("/message/chat/type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let from_id = cb.pointer("/from/id")?.as_i64()?;
+        return Some((chat_id, chat_type, from_id));
+    }
+    if let Some(msg) = update.get("message") {
+        let chat_id = msg.pointer("/chat/id")?.as_i64()?;
+        let chat_type = msg
+            .pointer("/chat/type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let from_id = msg.pointer("/from/id")?.as_i64()?;
+        return Some((chat_id, chat_type, from_id));
+    }
+    None
+}
+
+/// Private chat, chat.id in `allowed_chats`, from.id in `allowed_users`.
+pub fn update_allowed(cfg: &TelegramConfig, update: &Value) -> bool {
+    let Some((chat_id, chat_type, from_id)) = update_origin(update) else {
+        tracing::debug!("telegram: drop update missing chat/from");
+        return false;
+    };
+    if chat_type != "private" {
+        tracing::debug!(
+            chat_id,
+            chat_type,
+            from_id,
+            "telegram: drop non-private update"
+        );
+        return false;
+    }
+    if !allowed_chats(cfg).contains(&chat_id) {
+        tracing::debug!(
+            chat_id,
+            from_id,
+            "telegram: drop chat not in allowed_chat_ids"
+        );
+        return false;
+    }
+    if !allowed_users(cfg).contains(&from_id) {
+        tracing::debug!(chat_id, from_id, "telegram: drop user not in allowed users");
+        return false;
+    }
+    true
+}
+
+pub fn api_base(cfg: &TelegramConfig) -> String {
+    let b = cfg.api_base.trim();
+    if b.is_empty() {
+        "https://api.telegram.org".into()
+    } else {
+        b.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn sanitize(text: &str, secrets: &[&str]) -> String {
+    let mut s = sanitize_full(text, secrets);
+    if s.len() > MAX_TEXT {
+        let keep = MAX_TEXT.saturating_sub(14);
+        let mut end = keep;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str("…[truncated]");
+    }
+    s
+}
+
+/// Like [`sanitize`] but without truncation (long replies are split instead).
+pub fn sanitize_full(text: &str, secrets: &[&str]) -> String {
+    let mut s = text.replace('\u{0000}', "");
+    for sec in secrets {
+        if !sec.is_empty() {
+            s = s.replace(*sec, "***");
+        }
+    }
+    for needle in [
+        "ATR_TELEGRAM_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "ATR_SHADOW_GH_TOKEN",
+        "ATR_GH_TOKEN",
+    ] {
+        s = s.replace(needle, "***");
+    }
+    if s.contains("----- atr variable -----") || s.contains("## Messages") {
+        s = "(prompt omitted)".into();
+    }
+    crate::github_auth::redact_secrets(&s)
+}
+
+pub(super) fn redact(s: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        s.to_string()
+    } else {
+        s.replace(secret, "***")
+    }
+}
+
+pub async fn bot_loop(shared: Arc<Shared>) {
+    let mut err_streak = 0u32;
+    loop {
+        let cfg = shared.config.read().unwrap().telegram.clone();
+        if !cfg.enabled {
+            err_streak = 0;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let shared2 = shared.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                maybe_daily(&shared2);
+                flush_due(&shared2);
+            })
+            .await;
+            continue;
+        }
+        if bot_token(&cfg).is_none() || allowed_chats(&cfg).is_empty() {
+            tracing::warn!("telegram enabled but bot_token_env or allowed_chat_ids is missing");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+        let shared2 = shared.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            register_commands_once(&shared2.config.read().unwrap().telegram.clone());
+            let out = poll_once(&shared2);
+            maybe_daily(&shared2);
+            flush_due(&shared2);
+            out
+        })
+        .await
+        .unwrap_or(PollOutcome::Backoff(None));
+        match outcome {
+            PollOutcome::Ok => {
+                err_streak = 0;
+                // Yield so a fast getUpdates (tests / empty inbox) cannot busy-loop the runtime.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            PollOutcome::Backoff(retry_after) => {
+                err_streak = err_streak.saturating_add(1);
+                tokio::time::sleep(poll_backoff_delay(err_streak, retry_after)).await;
+            }
+        }
+    }
+}
+
+pub(super) enum PollOutcome {
+    Ok,
+    Backoff(Option<u64>),
+}
+
+pub(super) fn poll_backoff_delay(err_streak: u32, retry_after: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after {
+        return Duration::from_secs(secs.clamp(1, 120));
+    }
+    let shift = err_streak.saturating_sub(1).min(5);
+    let secs = (2u64 << shift).min(60);
+    Duration::from_secs(secs)
+}
+
+/// Telegram long-poll timeout (seconds) passed to getUpdates.
+pub(super) const LONG_POLL_SECS: u64 = 25;
+
+/// Client timeout for getUpdates: must exceed the long poll so an idle poll is not a "timeout".
+pub(crate) fn poll_http_timeout() -> Duration {
+    Duration::from_secs(LONG_POLL_SECS + 15)
+}
+
+pub(super) fn poll_once(shared: &Shared) -> PollOutcome {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let Some(token) = bot_token(&cfg) else {
+        return PollOutcome::Ok;
+    };
+    let mut offset = shared
+        .db
+        .meta_get("telegram_offset")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let url = format!(
+        "{}/bot{}/getUpdates?timeout={}&offset={}",
+        api_base(&cfg),
+        token,
+        LONG_POLL_SECS,
+        offset
+    );
+    let agent = crate::util::ureq_agent(poll_http_timeout());
+    let full_cfg = shared.config.read().unwrap().clone();
+    let resp = match agent.get(&url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let body_val = r.into_json::<Value>().ok();
+            let retry_after = (code == 429)
+                .then(|| {
+                    body_val.as_ref().and_then(|v| {
+                        v.pointer("/parameters/retry_after")
+                            .and_then(|n| n.as_u64())
+                    })
+                })
+                .flatten();
+            let desc = body_val
+                .as_ref()
+                .and_then(|v| v.get("description").and_then(|d| d.as_str()))
+                .unwrap_or("http error");
+            let msg = redact(&format!("getUpdates status {code}: {desc}"), &token);
+            crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
+            return PollOutcome::Backoff(retry_after);
+        }
+        Err(e) => {
+            let msg = redact(&e.to_string(), &token);
+            crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
+            return PollOutcome::Backoff(None);
+        }
+    };
+    crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, None);
+    let v: Value = match resp.into_json() {
+        Ok(v) => v,
+        Err(_) => return PollOutcome::Backoff(None),
+    };
+    if v.get("ok") != Some(&Value::Bool(true)) {
+        let retry_after = v
+            .pointer("/parameters/retry_after")
+            .and_then(|n| n.as_u64());
+        return PollOutcome::Backoff(retry_after);
+    }
+    let Some(arr) = v.get("result").and_then(|r| r.as_array()) else {
+        return PollOutcome::Backoff(None);
+    };
+    for upd in arr {
+        if let Some(id) = upd.pointer("/callback_query/id").and_then(|v| v.as_str()) {
+            if update_allowed(&cfg, upd) {
+                answer_callback(&cfg, &token, id);
+            }
+        }
+        if let Ok(outs) = handle_update(shared, upd) {
+            for o in outs {
+                send_outgoing(shared, &cfg, o);
+            }
+        }
+        if let Some(id) = upd.get("update_id").and_then(|n| n.as_i64()) {
+            let next = id + 1;
+            if next > offset {
+                offset = next;
+                let _ = shared.db.meta_set("telegram_offset", &offset.to_string());
+            }
+        }
+    }
+    PollOutcome::Ok
+}
+
+pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str) {
+    let url = format!("{}/bot{}/answerCallbackQuery", api_base(cfg), token);
+    let _ = crate::util::ureq_agent(Duration::from_secs(10))
+        .post(&url)
+        .send_json(json!({"callback_query_id": id}));
+}
+
+/// Commands registered with BotFather via setMyCommands (shown in the `/` menu).
+pub const BOT_COMMANDS: &[(&str, &str)] = &[
+    (
+        "status",
+        "What's running; /status done|failed|running|waiting|idle|all",
+    ),
+    ("tasks", "Recent and running tasks"),
+    ("task", "One task: /task <id>"),
+    ("cancel", "Cancel a task: /cancel <id>"),
+    ("doctor", "Health checks (warn/FAIL only)"),
+    ("tokens", "GitHub tokens: state, days left"),
+    ("usage", "Spend and cache"),
+    (
+        "add",
+        "Queue a task: /add [repo|host] [--provider] [--model] [--agent] [--check-only] <prompt>",
+    ),
+    ("assistant", "Chat assistant provider: /assistant [name]"),
+    ("ui", "Dashboard link"),
+    ("help", "All commands"),
+];
+
+pub fn bot_commands_payload() -> Value {
+    json!({"commands": BOT_COMMANDS.iter().map(|(c, d)| json!({"command": c, "description": d})).collect::<Vec<_>>()})
+}
+
+/// Same payload as [`bot_commands_payload`] unless the agent is on, in which
+/// case the extra `/` menu commands are appended. The base list is unchanged.
+pub(super) fn agent_commands_payload(cfg: &TelegramConfig) -> Value {
+    let mut v = bot_commands_payload();
+    if !cfg.agent.enabled {
+        return v;
+    }
+    let Some(arr) = v.get_mut("commands").and_then(|c| c.as_array_mut()) else {
+        return v;
+    };
+    for (c, d) in [
+        ("whoami", "Name, chat providers, memory"),
+        ("memory", "Show durable memory"),
+        ("remember", "Save a fact: /remember <text>"),
+        ("forget", "Forget fact n (Confirm)"),
+        ("hub", "Hub queue and providers"),
+        ("swarm", "Worker health and jobs"),
+        ("label", "Hub intake label (Confirm)"),
+    ] {
+        arr.push(json!({"command": c, "description": d}));
+    }
+    v
+}
+
+pub(super) static COMMANDS_SET: OnceLock<()> = OnceLock::new();
+
+pub(super) fn register_commands_once(cfg: &TelegramConfig) {
+    if COMMANDS_SET.get().is_some() {
+        return;
+    }
+    let Some(token) = bot_token(cfg) else {
+        return;
+    };
+    let url = format!("{}/bot{}/setMyCommands", api_base(cfg), token);
+    let payload = agent_commands_payload(cfg);
+    match crate::util::ureq_agent(Duration::from_secs(10))
+        .post(&url)
+        .send_json(payload)
+    {
+        Ok(_) => {
+            let _ = COMMANDS_SET.set(());
+            tracing::info!("telegram: registered bot commands");
+        }
+        Err(e) => tracing::debug!("telegram setMyCommands: {}", redact(&e.to_string(), &token)),
+    }
+}
+
+/// `atr doctor` warn/FAIL lines only (for /doctor and the "Run doctor" button).
+pub fn doctor_problems_text(report: &crate::doctor::Report) -> String {
+    let bad: Vec<&crate::doctor::Check> = report
+        .checks
+        .iter()
+        .filter(|c| c.status != crate::doctor::Status::Ok)
+        .collect();
+    if bad.is_empty() {
+        return format!("doctor: all {} checks ok", report.checks.len());
+    }
+    let mut out = format!("doctor: {} problem(s)\n", bad.len());
+    for c in bad {
+        let tag = if c.status == crate::doctor::Status::Fail {
+            "FAIL"
+        } else {
+            "warn"
+        };
+        out.push_str(&format!("\n{tag} {} — {}", c.name, c.detail));
+        if let Some(h) = &c.hint {
+            out.push_str(&format!("\n  fix: {h}"));
+        }
+    }
+    out
+}
+
+pub(super) fn run_doctor_text(shared: &Shared) -> String {
+    let cfg = shared.config.read().unwrap().clone();
+    let path = shared.config_path.clone();
+    let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
+    let fut = async move { crate::doctor::run_with_listen(&cfg, &path, false, None, listen).await };
+    let report = match tokio::runtime::Handle::try_current() {
+        Ok(h) => std::thread::scope(|s| s.spawn(|| h.block_on(fut)).join()),
+        Err(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => Ok(rt.block_on(fut)),
+            Err(e) => return format!("doctor failed: {e}"),
+        },
+    };
+    match report {
+        Ok(r) => doctor_problems_text(&r),
+        Err(_) => "doctor failed".into(),
+    }
+}
+
+pub(super) fn tokens_text(shared: &Shared) -> String {
+    match crate::gh_token_cli::list(&shared.config_path) {
+        Ok(t) => format!("GitHub tokens (values never shown)\n\n{t}"),
+        Err(e) => format!("tokens: {e:#}"),
+    }
+}

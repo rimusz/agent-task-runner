@@ -1,5 +1,4 @@
 use crate::config::{Config, Provider};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const VARIABLE_MARKER: &str = "----- atr variable -----";
@@ -108,8 +107,7 @@ pub fn assemble_stable_with(
 }
 
 pub fn hash_prefix(stable: &str) -> String {
-    let digest = Sha256::digest(stable.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::util::sha256_hex(stable.as_bytes())
 }
 
 /// Split a rendered prompt into (stable prefix, variable tail).

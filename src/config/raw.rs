@@ -1,0 +1,1239 @@
+use super::*;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawConfig {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_state_db")]
+    pub state_db: String,
+    #[serde(default = "default_worktree_root")]
+    pub worktree_root: String,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default = "default_branch")]
+    pub repo_default_branch: String,
+    #[serde(default = "default_branch_prefix")]
+    pub worktree_branch_prefix: String,
+    #[serde(default = "default_system_prompt")]
+    pub system_prompt_file: String,
+    #[serde(default = "default_cache_warn")]
+    pub cache_hit_warn_threshold: f64,
+    #[serde(default = "default_shell_timeout")]
+    pub shell_command_timeout: String,
+    #[serde(default = "default_task_timeout")]
+    pub task_timeout: String,
+    #[serde(default = "default_kill_grace")]
+    pub kill_grace: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_task_prefix")]
+    pub task_key_prefix: String,
+    /// IANA zone or empty/`local` for the system local zone.
+    #[serde(default)]
+    pub display_timezone: String,
+    #[serde(default)]
+    pub github: GithubConfig,
+    #[serde(default)]
+    pub telegram: RawTelegram,
+    #[serde(default)]
+    pub dashboard: RawDashboard,
+    #[serde(default)]
+    pub handoff: RawHandoff,
+    #[serde(default)]
+    pub shadow: RawShadow,
+    #[serde(default)]
+    pub verify: RawVerify,
+    #[serde(default)]
+    pub checklist: RawChecklist,
+    #[serde(default)]
+    pub scratch: RawScratch,
+    #[serde(default)]
+    pub lessons: RawLessons,
+    #[serde(default)]
+    pub log: RawLog,
+    #[serde(default)]
+    pub gc: RawGc,
+    #[serde(default)]
+    pub update: RawUpdate,
+    #[serde(default)]
+    pub notify: RawNotify,
+    /// Optional custom name → kind + model. Built-ins live in `presets.rs`.
+    /// Never holds API keys.
+    #[serde(rename = "preset", default)]
+    pub presets: Vec<RawPreset>,
+    #[serde(rename = "provider", default)]
+    pub providers: Vec<RawProvider>,
+    /// Repeatable watch targets. Empty = use top-level `repo_path` + `[github].repo`.
+    #[serde(rename = "repo", default)]
+    pub repos: Vec<RawRepo>,
+    /// Planning/review provider. Empty = grok if enabled, else first enabled.
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub planner: RawPlannerIn,
+    #[serde(default)]
+    pub review: RawReview,
+    #[serde(default)]
+    pub plugin: RawPlugin,
+    #[serde(default)]
+    pub mcp: RawMcp,
+    #[serde(default)]
+    pub cache: RawCache,
+    /// Optional TUI / ask provider order (bare `atr` / `atr tui` / `atr ask`). Empty = global `[[provider]]`.
+    #[serde(default)]
+    pub tui: RawTui,
+    /// Display timezone for status / Telegram (`[ui] timezone`). Empty = `display_timezone` / local.
+    #[serde(default)]
+    pub ui: RawUi,
+    /// Repeatable intake sources. Empty = current defaults (GitHub if `[github]
+    /// enabled`, MCP/CLI/HTTP always, Telegram if enabled, inbox off).
+    #[serde(rename = "source", default)]
+    pub sources: Vec<RawSource>,
+    /// Cap for CLI/HTTP/MCP prompts and the default inbox file size.
+    #[serde(default = "default_max_prompt_bytes")]
+    pub max_prompt_bytes: String,
+    /// Command whose exit 0 means a logged-in, unlocked graphical session is
+    /// available for `needs = ["desktop"]` tasks. Empty = built-in detection.
+    #[serde(default)]
+    pub desktop_check: String,
+    /// Transient provider-error retries (overloaded, 429 without reset, 5xx).
+    #[serde(default)]
+    pub retry: RawRetry,
+    /// Re-queue a turn cut off only because `atr serve` restarted.
+    #[serde(default)]
+    pub restart: RawRestart,
+    /// Host CPU/memory gate before starting a new task.
+    #[serde(default)]
+    pub host: RawHost,
+    /// Automatic reaper, sealed-summary settle, cleanup, and health file.
+    #[serde(default)]
+    pub selfheal: RawSelfheal,
+    /// Opt-in hub mode (`docs/HUB.md`). Off unless `enabled = true`.
+    #[serde(default)]
+    pub hub: crate::hub_config::RawHub,
+    /// Hub worker list (`[[worker]]`).
+    #[serde(rename = "worker", default)]
+    pub workers: Vec<crate::hub_config::RawWorker>,
+    /// When a run hits the wall-clock cap and same-session resumes are
+    /// exhausted: `true` always overflow, `false` never overflow. Omit =
+    /// overflow only if the task did not pin a provider.
+    #[serde(default)]
+    pub overflow_on_cap: Option<bool>,
+    /// Per-label overrides (`[labels.proof]`) for the run wall-clock cap.
+    #[serde(default)]
+    pub labels: BTreeMap<String, RawLabelPolicy>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawCache {
+    /// Reuse `.atr/wt/<provider>-<n>` folders so cwd stays cacheable.
+    #[serde(default = "default_true")]
+    pub worktree_pool: bool,
+    /// Headline hit% ignores runs below this prompt-token count.
+    #[serde(default = "default_headline_min_input")]
+    pub headline_min_input: i64,
+}
+
+impl Default for RawCache {
+    fn default() -> Self {
+        Self {
+            worktree_pool: true,
+            headline_min_input: default_headline_min_input(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawUi {
+    /// IANA zone, or empty/`local` for the host local zone.
+    #[serde(default)]
+    pub timezone: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawTui {
+    /// Ordered preference for bare `atr` / `atr tui` / `atr ask`. First usable
+    /// name wins; empty = global `[[provider]]` order (after a session pin or
+    /// `--provider`).
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawMcp {
+    /// HTTP `/mcp` on the existing listener. `atr mcp` stdio is always available.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_token_env")]
+    pub token_env: String,
+    #[serde(default = "default_mcp_token_file")]
+    pub token_file: String,
+}
+
+impl Default for RawMcp {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            token_env: default_mcp_token_env(),
+            token_file: default_mcp_token_file(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RawPlannerIn {
+    Mode(String),
+    Table(RawPlanner),
+}
+
+impl Default for RawPlannerIn {
+    fn default() -> Self {
+        Self::Mode(default_planner_mode())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawPlanner {
+    #[serde(default = "default_planner_mode")]
+    pub mode: String,
+    #[serde(default = "default_planner_chars")]
+    pub auto_chars: usize,
+    #[serde(default = "default_planner_turns")]
+    pub max_turns: u32,
+    #[serde(default = "default_planner_subtasks")]
+    pub max_subtasks: u32,
+}
+
+impl Default for RawPlanner {
+    fn default() -> Self {
+        Self {
+            mode: default_planner_mode(),
+            auto_chars: default_planner_chars(),
+            max_turns: default_planner_turns(),
+            max_subtasks: default_planner_subtasks(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawReview {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_review_rounds")]
+    pub max_rounds: u32,
+    #[serde(default = "default_review_turns")]
+    pub max_turns: u32,
+}
+
+impl Default for RawReview {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_rounds: default_review_rounds(),
+            max_turns: default_review_turns(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawPlugin {
+    /// Stop hook runs this command and blocks until it passes. Empty = off.
+    #[serde(default)]
+    pub test_command: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawSource {
+    pub kind: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Inbox directory (`kind = "inbox"`).
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub poll_interval: String,
+    /// Inbox file size cap. Empty = `max_prompt_bytes` (default 256k).
+    #[serde(default)]
+    pub max_bytes: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawRepo {
+    pub name: String,
+    pub path: String,
+    pub github: String,
+    /// Empty or absent inherits `[github] label`.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub branch_prefix: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub system_prompt_file: String,
+    /// 0 / omitted = no per-repo cap (global + provider limits still apply).
+    #[serde(default)]
+    pub max_parallel: u32,
+    /// Per-repo lessons opt-in/out; omitted = `[lessons] enabled`.
+    #[serde(default)]
+    pub lessons: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawPreset {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub cli: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawUpdate {
+    #[serde(default = "default_update_repo")]
+    pub github_repo: String,
+}
+
+/// `[notify]`: optional shell hook run for operator alerts (GitHub auth
+/// failing / recovered / token expiring). Telegram stays built in.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawNotify {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub timeout: String,
+    #[serde(default)]
+    pub tincan: RawTincan,
+}
+
+/// `[notify.tincan]`: push task events to an Agent Tincan teammate.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawTincan {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bin: String,
+    #[serde(default)]
+    pub default_agent: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub timeout: String,
+    /// `--urgent` on failed / needs_attention / cap_reached.
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+impl Default for RawUpdate {
+    fn default() -> Self {
+        Self {
+            github_repo: default_update_repo(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawHandoff {
+    #[serde(default = "default_handoff_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "default_true")]
+    pub include_diff: bool,
+}
+
+impl Default for RawHandoff {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_handoff_bytes(),
+            include_diff: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawShadow {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default = "default_poll")]
+    pub poll_interval: String,
+    #[serde(default = "default_shadow_parallel")]
+    pub max_parallel: u32,
+    #[serde(default)]
+    pub key_prefix: String,
+    /// Local clone for shadow worktrees. Empty = `{worktree_root}/_src/<repo>`.
+    #[serde(default)]
+    pub repo_path: String,
+    /// Env var with a read-only token used only by the poller/clone, never the agent.
+    #[serde(default = "default_shadow_token_env")]
+    pub gh_token_env: String,
+    /// `record` stores verify results without a follow-up; `retry` sends one.
+    #[serde(default = "default_shadow_verify_mode")]
+    pub verify_mode: String,
+}
+
+impl Default for RawShadow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repo: String::new(),
+            labels: Vec::new(),
+            poll_interval: default_poll(),
+            max_parallel: default_shadow_parallel(),
+            key_prefix: String::new(),
+            repo_path: String::new(),
+            gh_token_env: default_shadow_token_env(),
+            verify_mode: default_shadow_verify_mode(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawTelegram {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_tg_token_env")]
+    pub bot_token_env: String,
+    #[serde(default)]
+    pub allowed_chat_ids: Vec<i64>,
+    /// When empty, `from.id` is checked against `allowed_chat_ids`.
+    #[serde(default)]
+    pub allowed_user_ids: Vec<i64>,
+    /// When empty, every task event is sent. Unknown names fail at load.
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub token_file: String,
+    #[serde(default)]
+    pub chat_id_file: String,
+    #[serde(default = "default_tg_prefix")]
+    pub prefix: String,
+    #[serde(default = "default_tg_notify")]
+    pub notify_interval: String,
+    /// Local `HH:MM` for the daily summary. Empty disables it.
+    #[serde(default)]
+    pub daily_summary: String,
+    /// Override API host (tests). Empty = `https://api.telegram.org`.
+    #[serde(default)]
+    pub api_base: String,
+    #[serde(default)]
+    pub assistant: RawTelegramAssistant,
+    /// Plain-dir ops workspace for `/add host` (created if missing).
+    #[serde(default)]
+    pub host_dir: String,
+    /// Deprecated alias for `host_dir`. Used only when `host_dir` is empty.
+    #[serde(default)]
+    pub mini_dir: String,
+    #[serde(default)]
+    pub deny: RawTelegramDeny,
+    /// Optional conversational agent. Absent = off (today's bot).
+    #[serde(default)]
+    pub agent: RawTelegramAgent,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawTelegramAssistant {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Empty = first available provider in order.
+    #[serde(default)]
+    pub provider: String,
+    /// Ordered preference: the first enabled provider that is not busy,
+    /// cooling down, rate-limited or at quota. Wins over `provider`.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default = "default_assistant_timeout")]
+    pub timeout: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawTelegramDeny {
+    /// Empty = built-in defaults (`rm -rf`, force-push, …).
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// PATH-prepended git/rm/launchctl/sudo shims. Off by default.
+    #[serde(default)]
+    pub wrapper: bool,
+}
+
+/// `[telegram.agent.memory]`. All defaults keep memory off.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTelegramAgentMemory {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Empty = `<worktree_root>/_src/assistant/memory`.
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default = "default_memory_inject_chars")]
+    pub max_inject_chars: usize,
+    #[serde(default = "default_memory_log_days")]
+    pub log_days: u32,
+    /// Extra read-only files injected after the log. Never written.
+    #[serde(default)]
+    pub context_files: Vec<String>,
+}
+
+impl Default for RawTelegramAgentMemory {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: String::new(),
+            max_inject_chars: default_memory_inject_chars(),
+            log_days: default_memory_log_days(),
+            context_files: Vec::new(),
+        }
+    }
+}
+
+/// `[telegram.agent]`. `enabled = false` is the full off-switch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTelegramAgent {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_agent_name")]
+    pub name: String,
+    /// Short inline persona. Empty = the built-in operator text.
+    #[serde(default)]
+    pub personality: String,
+    /// File wins over `personality` when set and readable.
+    #[serde(default)]
+    pub persona_file: String,
+    /// `ATR: /label` and typed `/label`. Off unless this host is a hub.
+    #[serde(default)]
+    pub allow_issue_labels: bool,
+    #[serde(default = "default_status_inject_chars")]
+    pub status_inject_chars: usize,
+    #[serde(default)]
+    pub memory: RawTelegramAgentMemory,
+}
+
+impl Default for RawTelegramAgent {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: default_agent_name(),
+            personality: String::new(),
+            persona_file: String::new(),
+            allow_issue_labels: false,
+            status_inject_chars: default_status_inject_chars(),
+            memory: RawTelegramAgentMemory::default(),
+        }
+    }
+}
+
+pub(super) fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) -> TelegramAgent {
+    let name = raw.name.trim();
+    TelegramAgent {
+        enabled: raw.enabled,
+        name: if name.is_empty() {
+            default_agent_name()
+        } else {
+            name.to_string()
+        },
+        personality: raw.personality,
+        persona_file: if raw.persona_file.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_path(raw.persona_file.trim())
+        },
+        allow_issue_labels: raw.allow_issue_labels,
+        status_inject_chars: raw.status_inject_chars,
+        memory: TelegramAgentMemory {
+            enabled: raw.memory.enabled,
+            dir: if raw.memory.dir.trim().is_empty() {
+                worktree_root.join("_src").join("assistant").join("memory")
+            } else {
+                expand_path(raw.memory.dir.trim())
+            },
+            max_inject_chars: raw.memory.max_inject_chars,
+            log_days: raw.memory.log_days,
+            context_files: raw
+                .memory
+                .context_files
+                .into_iter()
+                .map(|p| expand_path(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawProvider {
+    pub name: String,
+    pub kind: String,
+    /// Built-in or config `[[preset]]` name. Fills default model when omitted.
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cli: String,
+    /// Removed feature (CLI version pins). Still accepted so old configs
+    /// load; ignored. Doctor prints a one-line note when present.
+    #[serde(default)]
+    pub expected_version: Option<String>,
+    #[serde(default = "default_version_args")]
+    pub version_args: Vec<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub model_flag: String,
+    #[serde(default = "default_parallel")]
+    pub max_parallel: u32,
+    #[serde(default = "default_cooldown")]
+    pub cooldown_after_limit: String,
+    #[serde(default = "default_degraded_stall")]
+    pub degraded_after_stall: String,
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_timeout: String,
+    #[serde(default = "default_run_timeout")]
+    pub run_timeout: String,
+    #[serde(default)]
+    pub resume_flag: String,
+    /// When set (Grok: `--session-id`), a new session is started with a
+    /// generated UUID so a stall can resume even if the CLI never emitted an id.
+    #[serde(default)]
+    pub session_id_flag: String,
+    #[serde(default)]
+    pub cwd_flag: String,
+    /// Headless trust, e.g. Claude `bypassPermissions`. Empty omits the flag.
+    #[serde(default)]
+    pub permission_mode: String,
+    #[serde(default = "default_permission_mode_flag")]
+    pub permission_mode_flag: String,
+    #[serde(default = "default_prompt_mode")]
+    pub prompt_mode: String,
+    #[serde(default = "default_at")]
+    pub prompt_file_prefix: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub sandbox: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// `None` = fill from kind. `Some([])` = no overrides.
+    #[serde(default, alias = "extra_config")]
+    pub config_overrides: Option<Vec<String>>,
+    #[serde(default)]
+    pub quota: Vec<RawQuota>,
+    /// `claude_stream`, `grok_billing`, or empty/`none`.
+    #[serde(default)]
+    pub reported_usage: String,
+    /// Grok only: use `grok agent --plugin-dir … stdio` instead of `-p`.
+    #[serde(default)]
+    pub plugin: bool,
+    /// `--max-turns` for this provider. 0 = role default (worker 30).
+    #[serde(default)]
+    pub max_turns: u32,
+    #[serde(default = "default_skip_at")]
+    pub skip_at: f64,
+    #[serde(default = "default_reported_interval")]
+    pub reported_usage_interval: String,
+    #[serde(default = "default_reported_timeout")]
+    pub reported_usage_timeout: String,
+    #[serde(default)]
+    pub health: RawHealth,
+    /// How long this provider's prompt cache stays warm (Claude ~5m).
+    #[serde(default)]
+    pub cache_window: String,
+    /// Claude only: ping a throwaway fork of an idle, resumable session after
+    /// this much idle time so its prompt cache stays warm. `off` (default).
+    #[serde(default)]
+    pub keepwarm: String,
+    /// Prompt-cache lifetime keep-warm assumes. Empty = 1h (Claude Code subscription).
+    #[serde(default)]
+    pub keepwarm_ttl: String,
+    /// Pings per idle stretch (reset by the next real run). Default 3.
+    #[serde(default)]
+    pub keepwarm_max_pings: Option<u32>,
+    /// Skip sessions whose last run had fewer prompt tokens. Default 50000.
+    #[serde(default)]
+    pub keepwarm_min_tokens: Option<u64>,
+    /// CLI flag that takes a *file path* for the stable prefix. Empty = none.
+    #[serde(default)]
+    pub system_prompt_flag: String,
+    /// OpenCode/Ollama `keep_alive`. Empty = kind default (`24h` for Ollama).
+    #[serde(default)]
+    pub keep_alive: String,
+    /// What this provider can do beyond text/code: `browser`, `desktop`.
+    /// Tasks with `needs` only run on providers listing every need.
+    #[serde(default, deserialize_with = "crate::task::de_needs")]
+    pub capabilities: Vec<String>,
+    /// OpenCode only: let the model use its shell tool. Default false: atr
+    /// denies `shell`/`execute` and does git, gh, and comments itself.
+    #[serde(default)]
+    pub allow_shell: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawHealth {
+    #[serde(default)]
+    pub startup_timeout: String,
+    #[serde(default)]
+    pub heartbeat_timeout: String,
+    #[serde(default)]
+    pub stall_resumes: Option<u32>,
+    #[serde(default)]
+    pub unhealthy_cooldown: String,
+}
+
+/// `[labels.<name>]` overrides for the per-run wall-clock cap, and an
+/// optional ordered provider list for tasks that carry the label.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawLabelPolicy {
+    #[serde(default)]
+    pub run_timeout: String,
+    #[serde(default)]
+    pub stall_resumes: Option<u32>,
+    #[serde(default)]
+    pub overflow_on_cap: Option<bool>,
+    /// Agent Tincan teammate for tasks with this label (`[notify.tincan]`).
+    #[serde(default)]
+    pub notify_agent: String,
+    /// Ordered provider names. Empty or missing = no class list.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// When true, a task with this label never leaves `providers`.
+    /// Missing stays unset so a later label can fill it.
+    #[serde(default)]
+    pub strict: Option<bool>,
+    /// Lower runs first. Missing stays unset (a task with none counts as 0).
+    #[serde(default)]
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawQuota {
+    pub window: String,
+    pub budget: f64,
+    #[serde(default = "default_quota_unit")]
+    pub unit: String,
+    #[serde(default = "default_quota_threshold")]
+    pub threshold: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawRetry {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Retries after the first failure (4 → waits of 1, 2, 4, 8 minutes).
+    #[serde(default = "default_retry_attempts")]
+    pub max_attempts: u32,
+    #[serde(default = "default_retry_backoff")]
+    pub backoff: Vec<String>,
+}
+
+impl Default for RawRetry {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_attempts: default_retry_attempts(),
+            backoff: default_retry_backoff(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawRestart {
+    /// Re-queue a genuine in-flight turn after `atr serve` restarts.
+    #[serde(default = "default_true")]
+    pub resume: bool,
+}
+
+impl Default for RawRestart {
+    fn default() -> Self {
+        Self { resume: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawSelfheal {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Re-queue a serve-owned running task whose CLI is gone, once.
+    #[serde(default = "default_true")]
+    pub reap: bool,
+    /// Settle stored `waiting` tasks (shown as `idle`) that have a sealed `summary.md` to `done`.
+    #[serde(default = "default_true")]
+    pub settle: bool,
+    /// Drop stale worktrees/slots, dead lock files, and old prune_dirs.
+    #[serde(default = "default_true")]
+    pub cleanup: bool,
+    /// Periodic doctor + queue health file.
+    #[serde(default = "default_true")]
+    pub check: bool,
+    #[serde(default = "default_selfheal_interval")]
+    pub interval: String,
+    #[serde(default = "default_selfheal_check_interval")]
+    pub check_interval: String,
+    /// Quiet/dead-pid running task older than this is stuck.
+    #[serde(default = "default_selfheal_stuck")]
+    pub stuck_timeout: String,
+    /// Age after which terminal worktrees and prune_dirs are removed.
+    #[serde(default = "default_selfheal_artifact")]
+    pub artifact_age: String,
+    /// Do not reclaim a pool slot whose owner changed status more recently
+    /// than this (queued / just-retried / still starting).
+    #[serde(default = "default_selfheal_slot_grace")]
+    pub slot_grace: String,
+    #[serde(default = "default_selfheal_disk")]
+    pub disk_min_mb: u64,
+    #[serde(default = "default_selfheal_health_dir")]
+    pub health_dir: String,
+    /// Explicit lock files to drop when the holding PID is dead and the
+    /// file is older than `stuck_timeout` (default `m1-runner.lock`).
+    #[serde(default = "default_selfheal_locks")]
+    pub lock_files: Vec<String>,
+    /// Extra evidence/log directories whose old subdirs are pruned.
+    #[serde(default)]
+    pub prune_dirs: Vec<String>,
+    /// Filenames looked for in a task worktree (and `.atr/`).
+    #[serde(default = "default_selfheal_summaries")]
+    pub summary_names: Vec<String>,
+}
+
+impl Default for RawSelfheal {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reap: true,
+            settle: true,
+            cleanup: true,
+            check: true,
+            interval: default_selfheal_interval(),
+            check_interval: default_selfheal_check_interval(),
+            stuck_timeout: default_selfheal_stuck(),
+            artifact_age: default_selfheal_artifact(),
+            slot_grace: default_selfheal_slot_grace(),
+            disk_min_mb: default_selfheal_disk(),
+            health_dir: default_selfheal_health_dir(),
+            lock_files: default_selfheal_locks(),
+            prune_dirs: Vec::new(),
+            summary_names: default_selfheal_summaries(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawHost {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 1-minute load / cores. `0` ignores CPU.
+    #[serde(default = "default_host_load")]
+    pub max_load: f64,
+    /// Available RAM in MiB. `0` ignores memory.
+    #[serde(default = "default_host_mem")]
+    pub min_memory_mb: u64,
+    #[serde(default = "default_host_settle")]
+    pub settle: String,
+    /// mkdir-style runner lock dir (`owner`/`pid`/`started` inside). Shown in
+    /// `/status` as `runner_lock`; empty = not reported.
+    #[serde(default)]
+    pub runner_lock_path: String,
+}
+
+impl Default for RawHost {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_load: default_host_load(),
+            min_memory_mb: default_host_mem(),
+            settle: default_host_settle(),
+            runner_lock_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawDashboard {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dashboard_bind")]
+    pub bind: String,
+    /// Link Telegram `/ui` sends, e.g. a Tailscale Serve `https://…ts.net/`.
+    #[serde(default)]
+    pub public_url: String,
+}
+
+impl Default for RawDashboard {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_dashboard_bind(),
+            public_url: String::new(),
+        }
+    }
+}
+
+pub(super) fn parse_selfheal(raw: RawSelfheal) -> Result<SelfhealConfig> {
+    let dur = |s: &str, fallback: &str, what: &str| -> Result<Duration> {
+        let t = s.trim();
+        parse_duration(if t.is_empty() { fallback } else { t })
+            .with_context(|| format!("[selfheal] {what}"))
+    };
+    let names: Vec<String> = raw
+        .summary_names
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(SelfhealConfig {
+        enabled: raw.enabled,
+        reap: raw.reap,
+        settle: raw.settle,
+        cleanup: raw.cleanup,
+        check: raw.check,
+        interval: dur(&raw.interval, "30s", "interval")?,
+        check_interval: dur(&raw.check_interval, "5m", "check_interval")?,
+        stuck_timeout: dur(&raw.stuck_timeout, "10m", "stuck_timeout")?,
+        artifact_age: dur(&raw.artifact_age, "14d", "artifact_age")?,
+        slot_grace: dur(&raw.slot_grace, "2m", "slot_grace")?,
+        disk_min_mb: raw.disk_min_mb,
+        health_dir: expand_path(if raw.health_dir.trim().is_empty() {
+            "~/.local/state/atr"
+        } else {
+            raw.health_dir.trim()
+        }),
+        lock_files: raw
+            .lock_files
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        prune_dirs: raw
+            .prune_dirs
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        summary_names: if names.is_empty() {
+            default_selfheal_summaries()
+        } else {
+            names
+        },
+    })
+}
+
+pub(super) fn parse_retry(raw: RawRetry) -> Result<RetryConfig> {
+    let backoff_raw = if raw.backoff.is_empty() {
+        default_retry_backoff()
+    } else {
+        raw.backoff
+    };
+    let mut backoff = Vec::with_capacity(backoff_raw.len());
+    for s in &backoff_raw {
+        backoff.push(parse_duration(s).with_context(|| format!("[retry] backoff {s}"))?);
+    }
+    Ok(RetryConfig {
+        enabled: raw.enabled,
+        max_attempts: raw.max_attempts,
+        backoff,
+        backoff_raw,
+    })
+}
+
+pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
+    if !raw.max_load.is_finite() || raw.max_load < 0.0 {
+        bail!(
+            "[host] max_load {} must be a finite number >= 0",
+            raw.max_load
+        );
+    }
+    let settle = if raw.settle.trim().is_empty() {
+        default_host_settle()
+    } else {
+        raw.settle
+    };
+    Ok(HostConfig {
+        enabled: raw.enabled,
+        max_load: raw.max_load,
+        min_memory_mb: raw.min_memory_mb,
+        settle: parse_duration(&settle).context("[host] settle")?,
+        runner_lock_path: if raw.runner_lock_path.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_path(raw.runner_lock_path.trim())
+        },
+    })
+}
+
+pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<LabelPolicy> {
+    let run_timeout = if raw.run_timeout.trim().is_empty() {
+        None
+    } else {
+        Some(
+            parse_duration(&raw.run_timeout)
+                .with_context(|| format!("[labels] run_timeout {:?}", raw.run_timeout))?,
+        )
+    };
+    let notify_agent = {
+        let a = raw.notify_agent.trim();
+        if a.is_empty() {
+            None
+        } else {
+            Some(crate::tincan::validate_agent(
+                &format!("labels.{name}.notify_agent"),
+                a,
+            )?)
+        }
+    };
+    let mut providers: Vec<String> = Vec::new();
+    for n in &raw.providers {
+        let n = n.trim();
+        if !n.is_empty() && !providers.iter().any(|x| x == n) {
+            providers.push(n.to_string());
+        }
+    }
+    if raw.strict == Some(true) && providers.is_empty() {
+        bail!("[labels.{name}] strict = true needs a non-empty providers list");
+    }
+    Ok(LabelPolicy {
+        run_timeout,
+        stall_resumes: raw.stall_resumes,
+        overflow_on_cap: raw.overflow_on_cap,
+        notify_agent,
+        providers: if providers.is_empty() {
+            None
+        } else {
+            Some(providers)
+        },
+        strict: raw.strict,
+        priority: raw.priority,
+        providers_from: None,
+    })
+}
+
+pub(super) fn parse_tincan(raw: RawTincan) -> Result<TincanConfig> {
+    let events = if raw.events.iter().all(|e| e.trim().is_empty()) {
+        crate::notify::default_tincan_event_names()
+    } else {
+        crate::notify::parse_event_names_in(&raw.events, "notify.tincan.events")?
+    };
+    let timeout = if raw.timeout.trim().is_empty() {
+        Duration::from_secs(10)
+    } else {
+        parse_duration(&raw.timeout).context("[notify.tincan] timeout")?
+    };
+    if timeout < Duration::from_millis(100) {
+        bail!("[notify.tincan] timeout must be at least 100ms");
+    }
+    let bin = {
+        let b = raw.bin.trim();
+        if b.is_empty() {
+            default_tincan_bin()
+        } else {
+            b.to_string()
+        }
+    };
+    Ok(TincanConfig {
+        enabled: raw.enabled,
+        bin,
+        default_agent: crate::tincan::validate_agent(
+            "notify.tincan.default_agent",
+            &raw.default_agent,
+        )?,
+        events,
+        timeout,
+        urgent: raw.urgent,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawLog {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default = "default_log_bytes")]
+    pub max_bytes: String,
+    #[serde(default = "default_log_keep")]
+    pub keep: u32,
+}
+
+impl Default for RawLog {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            max_bytes: default_log_bytes(),
+            keep: default_log_keep(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawGc {
+    /// Local `HH:MM` in display_timezone. Empty disables automatic gc.
+    #[serde(default)]
+    pub daily: String,
+    #[serde(default = "default_gc_worktree")]
+    pub worktree_retention: String,
+    #[serde(default = "default_gc_shadow")]
+    pub shadow_min_age: String,
+    #[serde(default = "default_gc_events")]
+    pub event_retention: String,
+    #[serde(default = "default_gc_runs")]
+    pub run_retention: String,
+    /// Delete finished CLI session files from known paths only.
+    #[serde(default)]
+    pub session_files: bool,
+}
+
+impl Default for RawGc {
+    fn default() -> Self {
+        Self {
+            daily: String::new(),
+            worktree_retention: default_gc_worktree(),
+            shadow_min_age: default_gc_shadow(),
+            event_retention: default_gc_events(),
+            run_retention: default_gc_runs(),
+            session_files: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawVerify {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_verify_timeout")]
+    pub timeout: String,
+    #[serde(default = "default_verify_retries")]
+    pub max_retries: u32,
+    /// Extra verify follow-ups for a provider with no shell (OpenCode with
+    /// `allow_shell = false`): it cannot run the tests itself, so the verify
+    /// follow-up is its only test loop.
+    #[serde(default = "default_no_shell_extra_retries")]
+    pub no_shell_extra_retries: u32,
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default = "default_verify_output")]
+    pub max_output_bytes: usize,
+    /// When true (default), auto-detection runs only for listed `[[verify.repo]]` entries.
+    #[serde(default = "default_true")]
+    pub only_listed_repos: bool,
+    /// Restore base versions of matching tests before verify.
+    #[serde(default = "default_true")]
+    pub protect_tests: bool,
+    #[serde(default = "default_protect_skip_label")]
+    pub protect_tests_skip_label: String,
+    #[serde(default)]
+    pub test_globs: Vec<String>,
+    /// Env names verify commands keep despite the ATR_* and GitHub token scrub.
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+    #[serde(default, rename = "repo")]
+    pub repos: Vec<RawVerifyRepo>,
+}
+
+impl Default for RawVerify {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout: default_verify_timeout(),
+            max_retries: default_verify_retries(),
+            no_shell_extra_retries: default_no_shell_extra_retries(),
+            commands: Vec::new(),
+            max_output_bytes: default_verify_output(),
+            only_listed_repos: true,
+            protect_tests: true,
+            protect_tests_skip_label: default_protect_skip_label(),
+            test_globs: Vec::new(),
+            pass_env: Vec::new(),
+            repos: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawVerifyRepo {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub test_globs: Vec<String>,
+}
+
+/// `[scratch]`: drop new untracked scratch files (root-level files and
+/// `debug*`/`run_test*`/`verify_*`-style names the task never named) from a
+/// worktree before atr verifies or commits it, and restore tracked docs
+/// files (README, CHANGELOG, `*.md`, `docs/`) the task never asked about.
+/// Both on by default, but only for providers without a shell (OpenCode
+/// without `allow_shell`) unless `scope = "all"`: frontier agents that run
+/// their own tests keep the files they create (e.g. a new `pyproject.toml`)
+/// and the docs they update, as in v0.1.34.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawScratch {
+    #[serde(default = "default_true")]
+    pub drop: bool,
+    #[serde(default = "default_true")]
+    pub revert_docs: bool,
+    #[serde(default)]
+    pub scope: ScratchScope,
+}
+
+impl Default for RawScratch {
+    fn default() -> Self {
+        Self {
+            drop: true,
+            revert_docs: true,
+            scope: ScratchScope::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawChecklist {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_checklist_bytes")]
+    pub max_bytes: usize,
+}
+
+impl Default for RawChecklist {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: default_checklist_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawLessons {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_lessons_entries")]
+    pub max_entries: usize,
+    #[serde(default = "default_lessons_bytes")]
+    pub max_bytes: String,
+    /// Reflect provider; empty = the driver.
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default = "default_lessons_ttl")]
+    pub ttl: String,
+    #[serde(default = "default_lessons_on")]
+    pub on: Vec<String>,
+}
+
+impl Default for RawLessons {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entries: default_lessons_entries(),
+            max_bytes: default_lessons_bytes(),
+            provider: String::new(),
+            ttl: default_lessons_ttl(),
+            on: default_lessons_on(),
+        }
+    }
+}

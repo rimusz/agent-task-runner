@@ -1,0 +1,231 @@
+use super::*;
+
+impl Db {
+    /// Replace every lane row (and the wake record) of one issue: a fresh
+    /// claim starts a new cycle.
+    pub fn hub_replace_issue(&self, repo: &str, issue: i64, lanes: &[HubLane]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM hub_lanes WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue],
+        )?;
+        tx.execute(
+            "DELETE FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue],
+        )?;
+        let now = now_rfc3339();
+        for l in lanes {
+            tx.execute(
+                "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
+                    tries, misses, task_key, detail, created, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                params![
+                    repo, issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
+                    l.misses, l.task_key, l.detail, now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn hub_lane_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubLane> {
+        Ok(HubLane {
+            repo: r.get(0)?,
+            issue: r.get(1)?,
+            lane: r.get(2)?,
+            intake: r.get(3)?,
+            kind: r.get(4)?,
+            worker: r.get(5)?,
+            label: r.get(6)?,
+            state: r.get(7)?,
+            tries: r.get(8)?,
+            misses: r.get(9)?,
+            task_key: r.get(10)?,
+            detail: r.get(11)?,
+            created: r.get(12)?,
+        })
+    }
+
+    const HUB_LANE_COLS: &'static str =
+        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created";
+
+    /// Insert one lane when `(repo, issue, lane)` is absent. Does not touch
+    /// other lanes or the wake record. `Ok(true)` when a row was inserted.
+    pub fn hub_insert_lane_if_absent(&self, l: &HubLane) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM hub_lanes WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
+            params![l.repo, l.issue, l.lane],
+            |r| r.get(0),
+        )?;
+        if n > 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let now = now_rfc3339();
+        tx.execute(
+            "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
+                tries, misses, task_key, detail, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            params![
+                l.repo, l.issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
+                l.misses, l.task_key, l.detail, now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Lanes of one issue, `ios` before `android`, the whole-issue lane first.
+    pub fn hub_lanes_for(&self, repo: &str, issue: i64) -> Result<Vec<HubLane>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(&format!(
+            "SELECT {} FROM hub_lanes WHERE repo = ?1 AND issue = ?2 ORDER BY lane",
+            Self::HUB_LANE_COLS
+        ))?;
+        let rows = st
+            .query_map(params![repo, issue], Self::hub_lane_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every lane row (any state), oldest first.
+    pub fn hub_all_lanes(&self) -> Result<Vec<HubLane>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(&format!(
+            "SELECT {} FROM hub_lanes ORDER BY created, repo, issue, lane",
+            Self::HUB_LANE_COLS
+        ))?;
+        let rows = st
+            .query_map([], Self::hub_lane_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Lanes still waiting on their worker.
+    pub fn hub_active_lanes(&self) -> Result<Vec<HubLane>> {
+        Ok(self
+            .hub_all_lanes()?
+            .into_iter()
+            .filter(|l| l.state == "assigned")
+            .collect())
+    }
+
+    /// Issues that have lane rows but no finished wake record.
+    pub fn hub_unwoken_issues(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT DISTINCT l.repo, l.issue FROM hub_lanes l
+             WHERE NOT EXISTS (SELECT 1 FROM hub_wakes w
+                 WHERE w.repo = l.repo AND w.issue = l.issue AND w.state IN ('sent', 'gave_up'))
+             ORDER BY l.repo, l.issue",
+        )?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Update one lane after a status poll, retry, or move.
+    pub fn hub_update_lane(&self, l: &HubLane) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
+                 task_key = ?9, detail = ?10, updated = ?11
+             WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
+            params![
+                l.repo,
+                l.issue,
+                l.lane,
+                l.worker,
+                l.label,
+                l.state,
+                l.tries,
+                l.misses,
+                l.task_key,
+                l.detail,
+                now_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(verdict, state, attempts)` of the wake for one issue, if any.
+    pub fn hub_wake_record(&self, repo: &str, issue: i64) -> Result<Option<(String, String, i64)>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT verdict, state, attempts FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+                params![repo, issue],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// `(state, attempts)` of the wake for one issue, if any.
+    pub fn hub_wake(&self, repo: &str, issue: i64) -> Result<Option<(String, i64)>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT state, attempts FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+                params![repo, issue],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// `created` of the current lane rows: one claim writes one timestamp.
+    pub fn hub_cycle_id(&self, repo: &str, issue: i64) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT created FROM hub_lanes WHERE repo = ?1 AND issue = ?2 ORDER BY created LIMIT 1",
+                params![repo, issue],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// True when this issue+kind+signature was already recorded.
+    pub fn hub_noted(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Record a hub note. A repeat of the same signature is a no-op.
+    pub fn hub_note(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![repo, issue, kind, sig, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn hub_set_wake(
+        &self,
+        repo: &str,
+        issue: i64,
+        verdict: &str,
+        state: &str,
+        attempts: i64,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_wakes (repo, issue, verdict, state, attempts, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo, issue) DO UPDATE SET verdict = excluded.verdict,
+                 state = excluded.state, attempts = excluded.attempts, at = excluded.at",
+            params![repo, issue, verdict, state, attempts, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+}

@@ -78,15 +78,15 @@ pub(crate) static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
 /// Poison-tolerant. A panicked holder must not wedge the rest of the suite.
 #[cfg(test)]
 pub(crate) fn test_cache_lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    crate::util::lock_or_recover(&TEST_CACHE_LOCK)
 }
 
 pub fn cache_clear() {
-    *CACHE.lock().expect("plan cache") = None;
+    *crate::util::lock_or_recover(&CACHE) = None;
 }
 
 fn cache_get() -> Option<Vec<PlanRow>> {
-    let guard = CACHE.lock().expect("plan cache");
+    let guard = crate::util::lock_or_recover(&CACHE);
     let c = guard.as_ref()?;
     if c.at.elapsed() > CACHE_TTL {
         return None;
@@ -95,7 +95,7 @@ fn cache_get() -> Option<Vec<PlanRow>> {
 }
 
 pub(crate) fn cache_put(rows: Vec<PlanRow>) {
-    *CACHE.lock().expect("plan cache") = Some(Cache {
+    *crate::util::lock_or_recover(&CACHE) = Some(Cache {
         at: Instant::now(),
         rows,
     });

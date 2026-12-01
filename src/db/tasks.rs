@@ -1,0 +1,863 @@
+use super::*;
+
+impl Db {
+    pub fn upsert_task(&self, key: &str, repo: &str, issue: Option<i64>) -> Result<Task> {
+        self.upsert_task_spec(key, repo, issue, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_task_spec(
+        &self,
+        key: &str,
+        repo: &str,
+        issue: Option<i64>,
+        workspace_kind: Option<&str>,
+        output_kind: Option<&str>,
+        output_spec: Option<&str>,
+        source_kind: Option<&str>,
+    ) -> Result<Task> {
+        let now = now_rfc3339();
+        let ws = workspace_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if repo.trim().is_empty() {
+                    "none"
+                } else {
+                    "git"
+                }
+            });
+        let out = output_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("reply");
+        let spec = output_spec.unwrap_or("").trim();
+        let src = source_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if issue.is_some() { "github" } else { "" });
+        let conn = self.lock();
+        conn.execute(
+            r#"
+            INSERT INTO tasks (
+                key, repo, issue, status, created, updated,
+                workspace_kind, output_kind, output_spec, source_kind
+            )
+            VALUES (?1, ?2, ?3, 'queued', ?4, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(key) DO UPDATE SET
+                repo = CASE
+                    WHEN excluded.repo IS NULL OR excluded.repo = '' THEN tasks.repo
+                    ELSE excluded.repo
+                END,
+                issue = COALESCE(excluded.issue, tasks.issue),
+                workspace_kind = CASE
+                    WHEN excluded.workspace_kind = '' THEN tasks.workspace_kind
+                    ELSE excluded.workspace_kind
+                END,
+                output_kind = CASE
+                    WHEN excluded.output_kind = '' THEN tasks.output_kind
+                    ELSE excluded.output_kind
+                END,
+                output_spec = CASE
+                    WHEN excluded.output_spec = '' THEN tasks.output_spec
+                    ELSE excluded.output_spec
+                END,
+                source_kind = CASE
+                    WHEN excluded.source_kind = '' THEN tasks.source_kind
+                    ELSE excluded.source_kind
+                END,
+                updated = excluded.updated
+            "#,
+            params![key, repo, issue, now, ws, out, spec, src],
+        )?;
+        drop(conn);
+        self.get_task(key)?
+            .ok_or_else(|| anyhow::anyhow!("task {key} missing after upsert"))
+    }
+
+    pub fn get_task(&self, key: &str) -> Result<Option<Task>> {
+        let conn = self.lock();
+        let t = conn
+            .query_row(
+                &format!("SELECT {TASK_SELECT} FROM tasks WHERE key = ?1"),
+                params![key],
+                row_to_task,
+            )
+            .optional()?;
+        Ok(t)
+    }
+
+    /// Tasks for display and scheduling. Internal reflect tasks
+    /// (`role = 'reflect'`, `<key>-reflect`) are hidden; see [`Db::list_all_tasks`].
+    pub fn list_tasks(&self) -> Result<Vec<Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE role != 'reflect' ORDER BY updated DESC"
+        ))?;
+        let rows = stmt.query_map([], row_to_task)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Every task row, including internal reflect tasks (for gc).
+    pub fn list_all_tasks(&self) -> Result<Vec<Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_SELECT} FROM tasks ORDER BY updated DESC"
+        ))?;
+        let rows = stmt.query_map([], row_to_task)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn set_status(&self, key: &str, status: &str) -> Result<()> {
+        let conn = self.lock();
+        if status == "running" {
+            let owner = crate::owner::current();
+            conn.execute(
+                r#"UPDATE tasks SET status = ?1, updated = ?2,
+                       owner_pid = ?3, owner_started = ?4 WHERE key = ?5"#,
+                params![status, now_rfc3339(), owner.pid, owner.started, key],
+            )?;
+        } else {
+            conn.execute(
+                r#"UPDATE tasks SET status = ?1, updated = ?2,
+                       owner_pid = NULL, owner_started = NULL WHERE key = ?3"#,
+                params![status, now_rfc3339(), key],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Queue a task unless it is running, in one statement. A separate read
+    /// then `set_status` races the scheduler's `claim_task` and can flip a
+    /// task it just claimed back to `queued` while its run is live.
+    pub fn queue_unless_running(&self, key: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE tasks SET status = 'queued', updated = ?1 WHERE key = ?2 AND status != 'running'",
+            params![now_rfc3339(), key],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn set_parent_key(&self, key: &str, parent: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET parent_key = ?1, updated = ?2 WHERE key = ?3",
+            params![parent, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// Proof/verification: success with no file changes is terminal `checked`.
+    pub fn set_check_only(&self, key: &str, check_only: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET check_only = ?1, updated = ?2 WHERE key = ?3",
+            params![check_only as i64, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_timeout(&self, key: &str, timeout: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET run_timeout = ?1, updated = ?2 WHERE key = ?3",
+            params![timeout, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_stall_resumes(&self, key: &str, n: Option<u32>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET stall_resumes = ?1, updated = ?2 WHERE key = ?3",
+            params![n.map(i64::from), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// Touched-flow list for a Nixer proof lane, plus the reason it was chosen.
+    pub fn set_loop_flows(&self, key: &str, flows: &str, note: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET loop_flows = ?1, loop_flows_note = ?2, updated = ?3 WHERE key = ?4",
+            params![flows, note, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_overflow_on_cap(&self, key: &str, v: Option<bool>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET overflow_on_cap = ?1, updated = ?2 WHERE key = ?3",
+            params![v.map(|b| if b { 1 } else { 0 }), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// Pin a task strictly to its provider (compare arms): no failover.
+    pub fn set_pin_strict(&self, key: &str, strict: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET pin_strict = ?1, updated = ?2 WHERE key = ?3",
+            params![strict as i64, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// Claim the right to judge compare parent `key`: true for exactly one
+    /// caller while its decision is still empty.
+    pub fn claim_compare_decision(&self, key: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            r#"UPDATE tasks SET compare_decision = '{"judging":true}', updated = ?1
+               WHERE key = ?2 AND compare_decision = ''"#,
+            params![now_rfc3339(), key],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn set_compare_decision(&self, key: &str, json: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET compare_decision = ?1, updated = ?2 WHERE key = ?3",
+            params![json, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_role(&self, key: &str, role: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET role = ?1, updated = ?2 WHERE key = ?3",
+            params![role, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_deps(&self, key: &str, deps: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET deps = ?1, updated = ?2 WHERE key = ?3",
+            params![deps, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_review_rounds(&self, key: &str, n: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET review_rounds = ?1, updated = ?2 WHERE key = ?3",
+            params![n, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// A model override belongs to the provider it was validated against, so
+    /// naming a different provider drops it.
+    pub fn set_provider_hint(&self, key: &str, hint: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            r#"UPDATE tasks SET provider_hint = ?1, updated = ?2,
+                   model_override = CASE WHEN provider_hint = ?1 THEN model_override ELSE '' END
+               WHERE key = ?3"#,
+            params![hint, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_model_override(&self, key: &str, model: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET model_override = ?1, updated = ?2 WHERE key = ?3",
+            params![model, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    fn agent_meta_key(key: &str) -> String {
+        format!("task.agent.{key}")
+    }
+
+    pub fn set_task_agent(&self, key: &str, agent: &str) -> Result<()> {
+        self.meta_set(&Self::agent_meta_key(key), agent.trim())
+    }
+
+    pub fn task_agent(&self, key: &str) -> Result<String> {
+        Ok(self
+            .meta_get(&Self::agent_meta_key(key))?
+            .unwrap_or_default())
+    }
+
+    pub fn set_task_needs(&self, key: &str, needs: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET needs = ?1, updated = ?2 WHERE key = ?3",
+            params![needs, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_title(&self, key: &str, title: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET title = ?1, updated = ?2 WHERE key = ?3",
+            params![title, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_result(
+        &self,
+        key: &str,
+        text: &str,
+        diff: &str,
+        pr_url: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            r#"UPDATE tasks SET result_text = ?1, result_diff = ?2,
+                   result_pr_url = CASE WHEN ?3 IS NULL OR ?3 = '' THEN result_pr_url ELSE ?3 END,
+                   updated = ?4
+               WHERE key = ?5"#,
+            params![text, diff, pr_url.unwrap_or(""), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn children_of(&self, parent: &str) -> Result<Vec<Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE parent_key = ?1 AND role != 'reflect' ORDER BY updated DESC"
+        ))?;
+        let rows = stmt.query_map(params![parent], row_to_task)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn last_run_outcome(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT outcome FROM runs WHERE task_key = ?1 AND ended IS NOT NULL ORDER BY id DESC LIMIT 1",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn last_finished_run(&self, key: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT provider, ended FROM runs WHERE task_key = ?1 AND ended IS NOT NULL ORDER BY id DESC LIMIT 1",
+                params![key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(p, e)| e.map(|ended| (p, ended))))
+    }
+
+    /// Latest finished run id for `key`, if any. Used by user-facing retry
+    /// to unconsume that run's messages so `runnable_keys` can dispatch.
+    pub fn last_finished_run_id(&self, key: &str) -> Result<Option<i64>> {
+        let conn = self.lock();
+        let id = conn
+            .query_row(
+                "SELECT id FROM runs WHERE task_key = ?1 AND ended IS NOT NULL ORDER BY id DESC LIMIT 1",
+                params![key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn latest_finished_provider(&self) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT provider FROM runs WHERE ended IS NOT NULL ORDER BY ended DESC, id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(v)
+    }
+
+    /// Finished (`waiting`/`done`), failed, or cancelled. Running and queued stay.
+    pub fn removable_status(status: &str) -> bool {
+        matches!(
+            status,
+            "waiting" | "failed" | "done" | "cancelled" | "held" | "needs_attention"
+        )
+    }
+
+    pub fn has_open_run(&self, key: &str) -> Result<bool> {
+        let conn = self.lock();
+        has_open_run_conn(&conn, key)
+    }
+
+    /// `None` if this key can be deleted. Running and unfinished rows are refused.
+    pub fn delete_refuse_reason(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        delete_refuse_reason_conn(&conn, key)
+    }
+
+    /// Delete a finished/failed/cancelled/needs_attention task and its sessions, runs, turns, events, usage, messages.
+    pub fn delete_task(&self, key: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(reason) = delete_refuse_reason_conn(&tx, key)? {
+            anyhow::bail!("{reason}");
+        }
+        delete_task_rows_conn(&tx, key)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_idempotency(&self, id_key: &str) -> Result<Option<IdempotencyRow>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id_key, request_hash, task_key, outcome FROM idempotency WHERE id_key = ?1",
+            params![id_key],
+            row_to_idempotency,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Insert a reservation. `Ok(None)` means this caller owns the key.
+    /// `Ok(Some(row))` is the existing row (compare `request_hash`).
+    pub fn insert_idempotency(
+        &self,
+        id_key: &str,
+        request_hash: &str,
+        task_key: &str,
+    ) -> Result<Option<IdempotencyRow>> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "INSERT OR IGNORE INTO idempotency (id_key, request_hash, task_key, outcome, created) VALUES (?1, ?2, ?3, '', ?4)",
+            params![id_key, request_hash, task_key, now_rfc3339()],
+        )?;
+        if n == 1 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id_key, request_hash, task_key, outcome FROM idempotency WHERE id_key = ?1",
+            params![id_key],
+            row_to_idempotency,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn complete_idempotency(&self, id_key: &str, outcome: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE idempotency SET outcome = ?1 WHERE id_key = ?2",
+            params![outcome, id_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_idempotency(&self, id_key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM idempotency WHERE id_key = ?1", params![id_key])?;
+        Ok(())
+    }
+
+    pub fn claim_task(&self, key: &str) -> Result<bool> {
+        let owner = crate::owner::current();
+        let conn = self.lock();
+        let n = conn.execute(
+            r#"UPDATE tasks SET status = 'running', updated = ?1,
+                   owner_pid = ?2, owner_started = ?3
+               WHERE key = ?4 AND status IN ('queued', 'waiting')"#,
+            params![now_rfc3339(), owner.pid, owner.started, key],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn mark_shadow(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET shadow = 1, updated = ?1 WHERE key = ?2",
+            params![now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_shadow(&self, key: &str) -> Result<bool> {
+        Ok(self.get_task(key)?.map(|t| t.shadow).unwrap_or(false))
+    }
+
+    pub fn set_worktree(&self, key: &str, path: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET worktree = ?1, updated = ?2 WHERE key = ?3",
+            params![path, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_worktree(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET worktree = NULL, updated = ?1 WHERE key = ?2",
+            params![now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_timestamps(&self, key: &str, created: &str, updated: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET created = ?1, updated = ?2 WHERE key = ?3",
+            params![created, updated, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_provider_session(
+        &self,
+        key: &str,
+        provider: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET provider = ?1, session_id = ?2, updated = ?3 WHERE key = ?4",
+            params![provider, session, now, key],
+        )?;
+        if let (Some(p), Some(s)) = (provider, session) {
+            if !p.is_empty() && !s.is_empty() {
+                conn.execute(
+                    r#"INSERT INTO task_sessions (task_key, provider, session_id, updated)
+                       VALUES (?1, ?2, ?3, ?4)
+                       ON CONFLICT(task_key, provider) DO UPDATE SET
+                         session_id = excluded.session_id,
+                         updated = excluded.updated"#,
+                    params![key, p, s, now],
+                )?;
+            }
+        } else if let (Some(p), None) = (provider, session) {
+            // Forget this provider's session only. Failover passes (None, None)
+            // so other providers' ids stay available if we return later.
+            if !p.is_empty() {
+                conn.execute(
+                    "DELETE FROM task_sessions WHERE task_key = ?1 AND provider = ?2",
+                    params![key, p],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Session previously recorded for this task on this provider only.
+    /// Forget every provider session for `key` so the next run starts fresh
+    /// (`atr retry`: resuming made models answer "already done" and stop).
+    pub fn clear_task_sessions(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM task_sessions WHERE task_key = ?1",
+            params![key],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET session_id = NULL, updated = ?1 WHERE key = ?2",
+            params![now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_session(&self, key: &str, provider: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT session_id FROM task_sessions WHERE task_key = ?1 AND provider = ?2",
+                params![key, provider],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(v)
+    }
+
+    pub fn set_handoff(&self, key: &str, handoff: Option<&str>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET handoff = ?1, updated = ?2 WHERE key = ?3",
+            params![handoff, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_tried(&self, key: &str, tried: Option<&str>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET tried = ?1, updated = ?2 WHERE key = ?3",
+            params![tried, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_stall_retries(&self, key: &str, n: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET stall_retries = ?1, updated = ?2 WHERE key = ?3",
+            params![n, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_retry(
+        &self,
+        key: &str,
+        attempt: i64,
+        next_at: Option<&str>,
+        reason: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET retry_attempt = ?1, retry_next_at = ?2, retry_reason = ?3, updated = ?4 WHERE key = ?5",
+            params![
+                attempt,
+                next_at.unwrap_or(""),
+                reason,
+                now_rfc3339(),
+                key
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_retry(&self, key: &str) -> Result<()> {
+        self.set_retry(key, 0, None, "")
+    }
+
+    pub fn set_hold(&self, key: &str, reason: &str, notified: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET hold_reason = ?1, hold_notified = ?2, updated = ?3 WHERE key = ?4",
+            params![reason, if notified { 1 } else { 0 }, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_hold(&self, key: &str) -> Result<()> {
+        self.set_hold(key, "", false)
+    }
+
+    pub fn set_verify_retries(&self, key: &str, n: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET verify_retries = ?1, updated = ?2 WHERE key = ?3",
+            params![n, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_protect_tests_skip(&self, key: &str, skip: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET protect_tests_skip = ?1, updated = ?2 WHERE key = ?3",
+            params![if skip { 1 } else { 0 }, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_labels(&self, key: &str, labels: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET labels = ?1, updated = ?2 WHERE key = ?3",
+            params![labels, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_checklist(&self, run_id: i64, text: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET checklist = ?1 WHERE id = ?2",
+            params![text, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_checklist(&self, run_id: i64) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT checklist FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn set_comment_cursor(&self, key: &str, cursor: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET comment_cursor = ?1, updated = ?2 WHERE key = ?3",
+            params![cursor, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn comment_cursor(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT comment_cursor FROM tasks WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn enqueue_message(&self, key: &str, body: &str, source: &str) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO messages (task_key, body, source, received) VALUES (?1, ?2, ?3, ?4)",
+            params![key, body, source, now_rfc3339()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn pending_messages(&self, key: &str) -> Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT id, body, source FROM messages
+               WHERE task_key = ?1 AND consumed_by_run IS NULL
+               ORDER BY id ASC"#,
+        )?;
+        let rows = stmt.query_map(params![key], |r| {
+            Ok(Message {
+                id: r.get(0)?,
+                body: r.get(1)?,
+                source: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn mark_consumed(&self, ids: &[i64], run_id: i64) -> Result<()> {
+        let conn = self.lock();
+        for id in ids {
+            conn.execute(
+                "UPDATE messages SET consumed_by_run = ?1 WHERE id = ?2",
+                params![run_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn unconsume_run(&self, run_id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE messages SET consumed_by_run = NULL WHERE consumed_by_run = ?1",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(v)
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            r#"INSERT INTO meta (key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn enabled_override(&self, name: &str) -> Result<Option<bool>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT enabled_override FROM provider_state WHERE name = ?1",
+                params![name],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v.map(|n| n != 0))
+    }
+
+    pub fn set_enabled_override(&self, name: &str, enabled: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            r#"INSERT INTO provider_state (name, cooldown_until, degraded, enabled_override)
+               VALUES (?1, NULL, 0, ?2)
+               ON CONFLICT(name) DO UPDATE SET enabled_override = excluded.enabled_override"#,
+            params![name, if enabled { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+}
+
+pub(super) fn delete_refuse_reason_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM tasks WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status {
+        None => Ok(Some(format!("unknown task {key}"))),
+        Some(ref s) if s == "running" => Ok(Some(format!("task {key} is running"))),
+        Some(ref s) if !Db::removable_status(s) => Ok(Some(format!(
+            "task {key} is {s} (only finished, failed, cancelled, or needs_attention may be removed)"
+        ))),
+        Some(_) if has_open_run_conn(conn, key)? => Ok(Some(format!("task {key} has an open run"))),
+        Some(_) => Ok(None),
+    }
+}
+
+pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM verify_results WHERE task_key = ?1 OR run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM usage WHERE run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM turns WHERE task_key = ?1 OR run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM shadow_results WHERE task_key = ?1",
+        params![key],
+    )?;
+    conn.execute("DELETE FROM messages WHERE task_key = ?1", params![key])?;
+    conn.execute(
+        "DELETE FROM task_sessions WHERE task_key = ?1",
+        params![key],
+    )?;
+    conn.execute("DELETE FROM runs WHERE task_key = ?1", params![key])?;
+    conn.execute("DELETE FROM idempotency WHERE task_key = ?1", params![key])?;
+    conn.execute("DELETE FROM pool_slots WHERE task_key = ?1", params![key])?;
+    conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
+    Ok(())
+}

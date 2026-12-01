@@ -1,0 +1,1415 @@
+mod defaults;
+mod provider;
+mod raw;
+mod repo;
+mod validate;
+
+#[cfg(test)]
+mod tests;
+
+use crate::duration::parse_duration;
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use defaults::{
+    default_agent_name, default_assistant_timeout, default_at, default_branch,
+    default_branch_prefix, default_cache_warn, default_checklist_bytes, default_cooldown,
+    default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
+    default_gc_shadow, default_gc_worktree, default_gh, default_gh_label, default_handoff_bytes,
+    default_headline_min_input, default_heartbeat, default_host_dir, default_host_load,
+    default_host_mem, default_host_settle, default_kill_grace, default_lessons_bytes,
+    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
+    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
+    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
+    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
+    default_protect_skip_label, default_quota_threshold, default_quota_unit,
+    default_reported_interval, default_reported_timeout, default_retry_attempts,
+    default_retry_backoff, default_review_rounds, default_review_turns, default_run_timeout,
+    default_selfheal_artifact, default_selfheal_check_interval, default_selfheal_disk,
+    default_selfheal_health_dir, default_selfheal_interval, default_selfheal_locks,
+    default_selfheal_slot_grace, default_selfheal_stuck, default_selfheal_summaries,
+    default_shadow_parallel, default_shadow_token_env, default_shadow_verify_mode,
+    default_shell_timeout, default_skip_at, default_state_db, default_status_inject_chars,
+    default_system_prompt, default_task_prefix, default_task_timeout, default_tg_notify,
+    default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true, default_update_repo,
+    default_verify_output, default_verify_retries, default_verify_timeout, default_version_args,
+    default_worktree_root, resolve_host_dir,
+};
+pub use defaults::{
+    default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
+    default_lessons_on, default_state_db_path, default_system_prompt_flag, default_test_globs,
+    is_ollama_model,
+};
+use provider::{fill_model_from_preset, fill_string};
+pub use provider::{
+    find_in_path, is_known_kind, kind_defaults, known_kinds_hint, resolve_cli, CapPolicy,
+    KindDefaults, Provider, ProviderHealth, QuotaUnit, QuotaWindow,
+};
+use raw::{
+    parse_host, parse_label_policy, parse_retry, parse_selfheal, parse_telegram_agent, parse_tincan,
+};
+pub use raw::{
+    RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
+    RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
+    RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
+    RawSelfheal, RawShadow, RawSource, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory,
+    RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawVerify,
+    RawVerifyRepo,
+};
+pub use repo::{
+    one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
+    valid_repo_name, ClassList, LabelPolicy, Preset, RepoEntry, SourceEntry,
+};
+#[cfg(test)]
+use validate::known_field_names;
+pub use validate::{load_config, parse_config_toml, unknown_keys};
+
+#[derive(Debug, Clone, Default)]
+pub struct TuiConfig {
+    pub providers: Vec<String>,
+}
+
+impl TuiConfig {
+    /// Human form: `grok > claude`, or `first available`.
+    pub fn display(&self) -> String {
+        if self.providers.is_empty() {
+            "first available".into()
+        } else {
+            self.providers.join(" > ")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffConfig {
+    pub max_bytes: usize,
+    pub include_diff: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShadowConfig {
+    pub enabled: bool,
+    pub repo: String,
+    pub labels: Vec<String>,
+    pub poll_interval: Duration,
+    pub max_parallel: u32,
+    pub key_prefix: String,
+    pub repo_path: PathBuf,
+    pub gh_token_env: String,
+    pub verify_mode: ShadowVerifyMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowVerifyMode {
+    Record,
+    Retry,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GithubConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_gh")]
+    pub cli: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default = "default_gh_label")]
+    pub label: String,
+    #[serde(default = "default_poll")]
+    pub poll_interval: String,
+    /// `[github.tokens]`: owner -> env var NAME holding that owner's token
+    /// (fine-grained PATs are single-owner). Case-insensitive owner match;
+    /// unmapped owners use the default token chain.
+    #[serde(default)]
+    pub tokens: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cli: default_gh(),
+            repo: String::new(),
+            label: default_gh_label(),
+            poll_interval: default_poll(),
+            tokens: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramAssistant {
+    pub enabled: bool,
+    pub provider: String,
+    /// Ordered provider list (deduplicated, validated against `[[provider]]`).
+    pub providers: Vec<String>,
+    pub timeout: Duration,
+}
+
+impl Default for TelegramAssistant {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: String::new(),
+            providers: Vec::new(),
+            timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TelegramDeny {
+    pub rules: Vec<String>,
+    pub wrapper: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramAgentMemory {
+    pub enabled: bool,
+    pub dir: PathBuf,
+    pub max_inject_chars: usize,
+    pub log_days: u32,
+    pub context_files: Vec<PathBuf>,
+}
+
+impl Default for TelegramAgentMemory {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: PathBuf::from("_src/assistant/memory"),
+            max_inject_chars: default_memory_inject_chars(),
+            log_days: default_memory_log_days(),
+            context_files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramAgent {
+    pub enabled: bool,
+    pub name: String,
+    pub personality: String,
+    pub persona_file: PathBuf,
+    pub allow_issue_labels: bool,
+    pub status_inject_chars: usize,
+    pub memory: TelegramAgentMemory,
+}
+
+impl Default for TelegramAgent {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: default_agent_name(),
+            personality: String::new(),
+            persona_file: PathBuf::new(),
+            allow_issue_labels: false,
+            status_inject_chars: default_status_inject_chars(),
+            memory: TelegramAgentMemory::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramConfig {
+    pub enabled: bool,
+    pub bot_token_env: String,
+    pub allowed_chat_ids: Vec<i64>,
+    pub allowed_user_ids: Vec<i64>,
+    /// Canonical event names. Empty = send every task event.
+    pub events: Vec<String>,
+    pub token_file: String,
+    pub chat_id_file: String,
+    pub prefix: String,
+    pub notify_interval: Duration,
+    pub daily_summary: String,
+    pub api_base: String,
+    pub assistant: TelegramAssistant,
+    pub host_dir: String,
+    pub deny: TelegramDeny,
+    /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
+    pub agent: TelegramAgent,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token_env: default_tg_token_env(),
+            allowed_chat_ids: Vec::new(),
+            allowed_user_ids: Vec::new(),
+            events: Vec::new(),
+            token_file: String::new(),
+            chat_id_file: String::new(),
+            prefix: default_tg_prefix(),
+            notify_interval: Duration::from_secs(20),
+            daily_summary: String::new(),
+            api_base: String::new(),
+            assistant: TelegramAssistant::default(),
+            host_dir: default_host_dir(),
+            deny: TelegramDeny::default(),
+            agent: TelegramAgent::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: String,
+    pub state_db: PathBuf,
+    pub worktree_root: PathBuf,
+    pub repo_path: PathBuf,
+    pub repo_default_branch: String,
+    pub worktree_branch_prefix: String,
+    pub system_prompt_file: PathBuf,
+    pub cache_hit_warn_threshold: f64,
+    pub shell_command_timeout: Duration,
+    pub shell_command_timeout_raw: String,
+    pub task_timeout: Duration,
+    pub kill_grace: Duration,
+    pub dry_run: bool,
+    pub task_key_prefix: String,
+    pub display_timezone: crate::tz::DisplayTz,
+    /// Set when `display_timezone` or `[ui] timezone` is not a valid IANA name.
+    /// Config still loads (falls back to local); `atr doctor` warns.
+    pub timezone_error: Option<String>,
+    pub github: GithubConfig,
+    pub github_poll_interval: Duration,
+    pub telegram: TelegramConfig,
+    pub dashboard: DashboardConfig,
+    pub handoff: HandoffConfig,
+    pub shadow: ShadowConfig,
+    pub verify: VerifyConfig,
+    pub checklist: ChecklistConfig,
+    pub scratch: ScratchConfig,
+    pub lessons: LessonsConfig,
+    pub log: LogConfig,
+    pub gc: GcConfig,
+    pub update: UpdateConfig,
+    pub notify: NotifyConfig,
+    pub presets: Vec<Preset>,
+    pub providers: Vec<Provider>,
+    /// Explicit `[[repo]]` entries only. Use [`Config::effective_repos`] for the
+    /// watch list (falls back to `repo_path` + `[github].repo`).
+    pub repos: Vec<RepoEntry>,
+    pub driver: String,
+    pub planner: PlannerConfig,
+    pub review: ReviewConfig,
+    pub plugin: PluginConfig,
+    pub mcp: McpConfig,
+    pub cache: CacheConfig,
+    pub tui: TuiConfig,
+    /// Explicit `[[source]]` entries. Empty means built-in defaults.
+    pub sources: Vec<SourceEntry>,
+    pub max_prompt_bytes: u64,
+    pub desktop_check: String,
+    pub retry: RetryConfig,
+    /// Re-queue in-flight turns cut off only because `atr serve` restarted.
+    pub restart: RestartConfig,
+    pub host: HostConfig,
+    /// `[hub]`: off by default.
+    pub hub: crate::hub_config::HubConfig,
+    /// `[[worker]]` entries (used only when the hub is enabled).
+    pub workers: Vec<crate::hub_config::WorkerEntry>,
+    /// Automatic reaper, sealed-summary settle, cleanup, and health file.
+    pub selfheal: SelfhealConfig,
+    /// Omit = overflow on cap only when the task did not pin a provider.
+    pub overflow_on_cap: Option<bool>,
+    /// `[labels.<name>]` overrides. Lookup is case-insensitive on the name.
+    pub labels: BTreeMap<String, LabelPolicy>,
+    /// Keys in the file this binary does not know (ignored; `atr doctor` warns).
+    /// Dotted paths such as `compare.enabled` or `provider.0.foo`.
+    pub unknown_keys: Vec<UnknownKey>,
+}
+
+/// A config key this binary does not recognise. Ignored on load so a config
+/// written for a newer atr still works after a rollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownKey {
+    pub path: String,
+    pub nearest: Option<String>,
+}
+
+impl std::fmt::Display for UnknownKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.nearest {
+            Some(n) => write!(f, "`{}` (did you mean `{n}`?)", self.path),
+            None => write!(f, "`{}`", self.path),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheConfig {
+    pub worktree_pool: bool,
+    pub headline_min_input: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpConfig {
+    pub enabled: bool,
+    pub token_env: String,
+    pub token_file: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannerConfig {
+    pub mode: PlannerMode,
+    pub auto_chars: usize,
+    pub max_turns: u32,
+    pub max_subtasks: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannerMode {
+    Auto,
+    Always,
+    Off,
+}
+
+impl PlannerMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "always" | "on" | "true" => Ok(Self::Always),
+            "off" | "false" | "disabled" => Ok(Self::Off),
+            other => bail!("planner mode {other:?} must be auto, always, or off"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewConfig {
+    pub enabled: bool,
+    pub max_rounds: u32,
+    pub max_turns: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginConfig {
+    pub test_command: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NotifyConfig {
+    /// `sh -c` command; empty = off.
+    pub command: String,
+    pub timeout: Duration,
+    pub tincan: TincanConfig,
+}
+
+/// `[notify.tincan]`. Empty `events` after parse is the built-in default set.
+#[derive(Debug, Clone)]
+pub struct TincanConfig {
+    pub enabled: bool,
+    pub bin: String,
+    pub default_agent: String,
+    /// Canonical event names. Empty input at load becomes
+    /// [`crate::notify::TINCAN_DEFAULT_EVENTS`].
+    pub events: Vec<String>,
+    pub timeout: Duration,
+    pub urgent: bool,
+}
+
+impl Default for TincanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bin: default_tincan_bin(),
+            default_agent: String::new(),
+            events: crate::notify::default_tincan_event_names(),
+            timeout: Duration::from_secs(10),
+            urgent: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RetryConfig {
+    pub enabled: bool,
+    pub max_attempts: u32,
+    pub backoff: Vec<Duration>,
+    pub backoff_raw: Vec<String>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_attempts: default_retry_attempts(),
+            backoff: vec![
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(240),
+                Duration::from_secs(480),
+            ],
+            backoff_raw: default_retry_backoff(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RestartConfig {
+    pub resume: bool,
+}
+
+impl Default for RestartConfig {
+    fn default() -> Self {
+        Self { resume: true }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfhealConfig {
+    pub enabled: bool,
+    pub reap: bool,
+    pub settle: bool,
+    pub cleanup: bool,
+    pub check: bool,
+    pub interval: Duration,
+    pub check_interval: Duration,
+    pub stuck_timeout: Duration,
+    pub artifact_age: Duration,
+    pub slot_grace: Duration,
+    pub disk_min_mb: u64,
+    pub health_dir: PathBuf,
+    pub lock_files: Vec<String>,
+    pub prune_dirs: Vec<String>,
+    pub summary_names: Vec<String>,
+}
+
+impl Default for SelfhealConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reap: true,
+            settle: true,
+            cleanup: true,
+            check: true,
+            interval: Duration::from_secs(30),
+            check_interval: Duration::from_secs(5 * 60),
+            stuck_timeout: Duration::from_secs(10 * 60),
+            artifact_age: Duration::from_secs(14 * 86400),
+            slot_grace: Duration::from_secs(2 * 60),
+            disk_min_mb: default_selfheal_disk(),
+            health_dir: expand_path(&default_selfheal_health_dir()),
+            lock_files: default_selfheal_locks(),
+            prune_dirs: Vec::new(),
+            summary_names: default_selfheal_summaries(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub enabled: bool,
+    pub max_load: f64,
+    pub min_memory_mb: u64,
+    pub settle: Duration,
+    pub runner_lock_path: PathBuf,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_load: default_host_load(),
+            min_memory_mb: default_host_mem(),
+            settle: Duration::from_secs(30),
+            runner_lock_path: PathBuf::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateConfig {
+    pub github_repo: String,
+}
+
+/// Why a provider was skipped after the run wall-clock cap (not a usage limit).
+pub const WALL_CLOCK_CAP_REASON: &str = "wall_clock_cap";
+
+/// Run outcome when `run_timeout` fires. Distinct from heartbeat `stalled`.
+pub const RUN_TIMEOUT_OUTCOME: &str = "run_timeout";
+/// Default `[github] label`. Existing configs keep whatever they already set.
+pub const DEFAULT_GITHUB_LABEL: &str = "for:atr";
+
+/// A `label` setting as its label set: comma-separated, any of them matches.
+/// Trims, drops empties, and dedupes (GitHub label names ignore case).
+pub fn parse_labels(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for label in raw.split(',').map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(label)) {
+            out.push(label.to_string());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct DashboardConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub public_url: String,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_dashboard_bind(),
+            public_url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LogConfig {
+    pub path: PathBuf,
+    pub max_bytes: u64,
+    pub keep: u32,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            max_bytes: 5 * 1024 * 1024,
+            keep: default_log_keep(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GcConfig {
+    pub daily: String,
+    pub worktree_retention: Duration,
+    pub shadow_min_age: Duration,
+    pub event_retention: Duration,
+    pub run_retention: Duration,
+    pub session_files: bool,
+}
+
+impl Default for GcConfig {
+    fn default() -> Self {
+        Self {
+            daily: String::new(),
+            worktree_retention: Duration::from_secs(14 * 86400),
+            shadow_min_age: Duration::from_secs(7 * 86400),
+            event_retention: Duration::from_secs(30 * 86400),
+            run_retention: Duration::from_secs(30 * 86400),
+            session_files: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyConfig {
+    pub enabled: bool,
+    pub timeout: Duration,
+    pub max_retries: u32,
+    pub no_shell_extra_retries: u32,
+    pub commands: Vec<String>,
+    pub max_output_bytes: usize,
+    pub only_listed_repos: bool,
+    pub protect_tests: bool,
+    pub protect_tests_skip_label: String,
+    pub test_globs: Vec<String>,
+    pub pass_env: Vec<String>,
+    pub repos: Vec<VerifyRepo>,
+}
+
+impl VerifyConfig {
+    /// Verify follow-ups allowed for a task on `p`: `max_retries`, plus
+    /// `no_shell_extra_retries` when the provider has no shell.
+    pub fn retries_for(&self, p: &Provider) -> u32 {
+        if p.has_shell() {
+            self.max_retries
+        } else {
+            self.max_retries.saturating_add(self.no_shell_extra_retries)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyRepo {
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub commands: Vec<String>,
+    pub test_globs: Vec<String>,
+}
+
+/// Which providers `[scratch]` cleanup applies to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScratchScope {
+    /// Only providers without a shell (`Provider::has_shell() == false`).
+    #[default]
+    NoShell,
+    /// Every provider.
+    All,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScratchConfig {
+    pub drop: bool,
+    pub revert_docs: bool,
+    pub scope: ScratchScope,
+}
+
+impl ScratchConfig {
+    /// Whether cleanup runs for this provider (`None`: unknown provider,
+    /// treated as having a shell).
+    pub fn applies_to(&self, provider: Option<&Provider>) -> bool {
+        if !(self.drop || self.revert_docs) {
+            return false;
+        }
+        match self.scope {
+            ScratchScope::All => true,
+            ScratchScope::NoShell => provider.is_some_and(|p| !p.has_shell()),
+        }
+    }
+}
+
+/// `[lessons]`: short per-repo notes from earlier runs, injected into the
+/// per-task prompt tail on first runs. Off by default.
+#[derive(Debug, Clone)]
+pub struct LessonsConfig {
+    pub enabled: bool,
+    /// Max stored lessons per repo (oldest unpinned pruned first).
+    pub max_entries: usize,
+    /// Max bytes of the injected `## Repo lessons (atr)` block.
+    pub max_bytes: usize,
+    /// Provider for the automatic reflect step; empty = the driver.
+    pub provider: String,
+    /// Unpinned lessons not created or injected within this long are dropped.
+    pub ttl: Duration,
+    /// Signals that trigger a reflection after a task ends.
+    pub on: Vec<String>,
+}
+
+impl Default for LessonsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entries: default_lessons_entries(),
+            max_bytes: 4096,
+            provider: String::new(),
+            ttl: Duration::from_secs(30 * 86_400),
+            on: default_lessons_on(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChecklistConfig {
+    pub enabled: bool,
+    pub max_bytes: usize,
+}
+
+pub fn expand_path(p: &str) -> PathBuf {
+    PathBuf::from(shellexpand::tilde(p.trim()).into_owned())
+}
+
+/// If the configured path is the default and does not exist yet, reuse an
+/// existing `~/.config/atr/state.db` instead of starting a silent empty DB.
+pub fn resolve_state_db(configured: PathBuf) -> PathBuf {
+    resolve_state_db_paths(
+        configured,
+        expand_path("~/.config/atr/state.db"),
+        default_state_db_path(),
+    )
+}
+
+pub fn resolve_state_db_paths(
+    configured: PathBuf,
+    legacy: PathBuf,
+    default_new: PathBuf,
+) -> PathBuf {
+    if configured.exists() {
+        return configured;
+    }
+    if configured == default_new && legacy.exists() {
+        tracing::warn!(
+            configured = %configured.display(),
+            existing = %legacy.display(),
+            "configured state_db does not exist; using existing ~/.config/atr/state.db so an upgrade does not start a fresh database"
+        );
+        return legacy;
+    }
+    configured
+}
+
+impl TelegramAssistant {
+    /// `providers` and a non-empty `provider` are both set (`providers` wins).
+    pub fn both_set(&self) -> bool {
+        !self.providers.is_empty() && !self.provider.trim().is_empty()
+    }
+
+    /// Human form of the configured choice: `grok > codex > claude`, the
+    /// single pin, or `first available`.
+    pub fn display(&self) -> String {
+        if !self.providers.is_empty() {
+            self.providers.join(" > ")
+        } else if !self.provider.trim().is_empty() {
+            self.provider.trim().to_string()
+        } else {
+            "first available".into()
+        }
+    }
+}
+impl Config {
+    pub fn from_raw(raw: RawConfig) -> Result<Self> {
+        if raw.providers.is_empty() {
+            bail!("config has no [[provider]] entries; order must be set in TOML");
+        }
+        let mut presets = Vec::with_capacity(raw.presets.len());
+        let mut preset_names = std::collections::HashSet::new();
+        for pr in raw.presets {
+            if !preset_names.insert(pr.name.clone()) {
+                bail!("duplicate preset name {:?}", pr.name);
+            }
+            if !is_known_kind(&pr.kind) {
+                bail!(
+                    "preset {:?} has unknown kind {}; use {}",
+                    pr.name,
+                    pr.kind,
+                    known_kinds_hint()
+                );
+            }
+            presets.push(Preset {
+                name: pr.name,
+                kind: pr.kind,
+                model: pr.model,
+                cli: pr.cli,
+            });
+        }
+        let mut providers = Vec::with_capacity(raw.providers.len());
+        let mut seen = std::collections::HashSet::new();
+        for p in raw.providers {
+            if !seen.insert(p.name.clone()) {
+                bail!("duplicate provider name {:?}", p.name);
+            }
+            if !is_known_kind(&p.kind) {
+                bail!(
+                    "provider {:?} has unknown kind {}; use {}",
+                    p.name,
+                    p.kind,
+                    known_kinds_hint()
+                );
+            }
+            let kd = kind_defaults(&p.kind);
+            let kd_ref = kd.as_ref();
+            let reported_raw = if p.reported_usage.trim().is_empty() {
+                kd_ref
+                    .map(|k| k.reported_usage.to_string())
+                    .unwrap_or_else(|| "none".into())
+            } else {
+                p.reported_usage.trim().to_ascii_lowercase()
+            };
+            let reported_usage = match reported_raw.as_str() {
+                "" | "none" => "none".into(),
+                "claude_stream" | "grok_billing" => reported_raw,
+                other => bail!(
+                    "provider {:?} reported_usage {other:?} must be claude_stream, grok_billing, or none",
+                    p.name
+                ),
+            };
+            if !(0.0..=1.0).contains(&p.skip_at) {
+                bail!(
+                    "provider {:?} skip_at {} must be between 0 and 1",
+                    p.name,
+                    p.skip_at
+                );
+            }
+            let args = if p.args.is_empty() {
+                kd_ref
+                    .map(|k| k.args.iter().map(|s| (*s).to_string()).collect())
+                    .unwrap_or_default()
+            } else {
+                p.args
+            };
+            let config_overrides = match p.config_overrides {
+                Some(v) => v,
+                None => kd_ref
+                    .map(|k| {
+                        k.config_overrides
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            let heartbeat_raw = if !p.health.heartbeat_timeout.trim().is_empty() {
+                p.health.heartbeat_timeout.clone()
+            } else if !p.heartbeat_timeout.trim().is_empty() {
+                p.heartbeat_timeout.clone()
+            } else {
+                default_heartbeat()
+            };
+            let model = fill_model_from_preset(p.model, &p.preset, &presets);
+            let keep_alive = if p.keep_alive.trim().is_empty() {
+                default_keep_alive(&p.preset, &model)
+            } else {
+                p.keep_alive.trim().to_string()
+            };
+            let keepwarm = crate::keepwarm::KeepWarm::from_raw(
+                &p.kind,
+                &p.keepwarm,
+                &p.keepwarm_ttl,
+                p.keepwarm_max_pings,
+                p.keepwarm_min_tokens,
+            )
+            .with_context(|| format!("[[provider]] {}", p.name))?;
+            providers.push(Provider {
+                keepwarm,
+                capabilities: p.capabilities.clone(),
+                allow_shell: p.allow_shell,
+                name: p.name,
+                kind: p.kind.clone(),
+                preset: p.preset.clone(),
+                enabled: p.enabled,
+                cli: resolve_cli(&p.kind, &p.cli),
+                legacy_expected_version: p
+                    .expected_version
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+                version_args: p.version_args,
+                model,
+                model_flag: fill_string(
+                    p.model_flag,
+                    kd_ref.map(|k| k.model_flag).unwrap_or("--model"),
+                ),
+                max_parallel: p.max_parallel.max(1),
+                cooldown_after_limit: parse_duration(&p.cooldown_after_limit)?,
+                degraded_after_stall: parse_duration(&p.degraded_after_stall)?,
+                heartbeat_timeout: parse_duration(&heartbeat_raw)?,
+                run_timeout: parse_duration(&p.run_timeout)?,
+                resume_flag: fill_string(
+                    p.resume_flag,
+                    kd_ref.map(|k| k.resume_flag).unwrap_or(""),
+                ),
+                session_id_flag: fill_string(
+                    p.session_id_flag,
+                    kd_ref.map(|k| k.session_id_flag).unwrap_or(""),
+                ),
+                cwd_flag: fill_string(p.cwd_flag, kd_ref.map(|k| k.cwd_flag).unwrap_or("")),
+                permission_mode: fill_string(
+                    p.permission_mode,
+                    kd_ref.map(|k| k.permission_mode).unwrap_or(""),
+                ),
+                permission_mode_flag: fill_string(
+                    p.permission_mode_flag,
+                    kd_ref
+                        .map(|k| k.permission_mode_flag)
+                        .unwrap_or("--permission-mode"),
+                ),
+                prompt_mode: fill_string(
+                    p.prompt_mode,
+                    kd_ref.map(|k| k.prompt_mode).unwrap_or("file"),
+                ),
+                prompt_file_prefix: fill_string(
+                    p.prompt_file_prefix,
+                    kd_ref.map(|k| k.prompt_file_prefix).unwrap_or("@"),
+                ),
+                profile: p.profile,
+                sandbox: fill_string(p.sandbox, kd_ref.map(|k| k.sandbox).unwrap_or("")),
+                args,
+                extra_args: p.extra_args,
+                config_overrides,
+                quota: {
+                    let mut q = Vec::new();
+                    for w in p.quota {
+                        if !w.budget.is_finite() || w.budget <= 0.0 {
+                            continue;
+                        }
+                        let threshold = if !w.threshold.is_finite() || w.threshold <= 0.0 {
+                            default_quota_threshold()
+                        } else {
+                            w.threshold.min(1.0)
+                        };
+                        q.push(QuotaWindow {
+                            window: parse_duration(&w.window)?,
+                            window_raw: w.window,
+                            budget: w.budget,
+                            unit: QuotaUnit::parse(&w.unit)?,
+                            threshold,
+                        });
+                    }
+                    q
+                },
+                reported_usage,
+                skip_at: p.skip_at,
+                reported_usage_interval: parse_duration(
+                    if p.reported_usage_interval.trim().is_empty() {
+                        "10m"
+                    } else {
+                        &p.reported_usage_interval
+                    },
+                )?,
+                reported_usage_timeout: parse_duration(
+                    if p.reported_usage_timeout.trim().is_empty() {
+                        "20s"
+                    } else {
+                        &p.reported_usage_timeout
+                    },
+                )?,
+                health: ProviderHealth {
+                    startup_timeout: parse_duration(
+                        if p.health.startup_timeout.trim().is_empty() {
+                            "90s"
+                        } else {
+                            &p.health.startup_timeout
+                        },
+                    )?,
+                    heartbeat_timeout: parse_duration(&heartbeat_raw)?,
+                    stall_resumes: p.health.stall_resumes.unwrap_or(1),
+                    unhealthy_cooldown: parse_duration(
+                        if p.health.unhealthy_cooldown.trim().is_empty() {
+                            "10m"
+                        } else {
+                            &p.health.unhealthy_cooldown
+                        },
+                    )?,
+                },
+                plugin: p.plugin,
+                max_turns: p.max_turns,
+                cache_window: if p.cache_window.trim().is_empty() {
+                    default_cache_window(&p.kind)
+                } else {
+                    parse_duration(&p.cache_window)?
+                },
+                system_prompt_flag: if p.system_prompt_flag.trim().is_empty() {
+                    default_system_prompt_flag(&p.kind).to_string()
+                } else {
+                    p.system_prompt_flag.trim().to_string()
+                },
+                keep_alive,
+            });
+        }
+        let github_label = raw.github.label.clone();
+        let tz_raw = {
+            let ui = raw.ui.timezone.trim();
+            if !ui.is_empty() {
+                ui.to_string()
+            } else {
+                raw.display_timezone.trim().to_string()
+            }
+        };
+        let (display_timezone, timezone_error) = match crate::tz::DisplayTz::parse(&tz_raw) {
+            Ok(tz) => (tz, None),
+            Err(e) => (crate::tz::DisplayTz::system(), Some(e.to_string())),
+        };
+        let hub = crate::hub_config::parse_hub(raw.hub)?;
+        let worktree_root = expand_path(&raw.worktree_root);
+        Ok(Config {
+            unknown_keys: Vec::new(),
+            listen: raw.listen,
+            state_db: resolve_state_db(expand_path(&raw.state_db)),
+            worktree_root: worktree_root.clone(),
+            repo_path: expand_path(&raw.repo_path),
+            repo_default_branch: raw.repo_default_branch,
+            worktree_branch_prefix: raw.worktree_branch_prefix,
+            system_prompt_file: expand_path(&raw.system_prompt_file),
+            cache_hit_warn_threshold: raw.cache_hit_warn_threshold,
+            shell_command_timeout: parse_duration(&raw.shell_command_timeout)?,
+            shell_command_timeout_raw: raw.shell_command_timeout,
+            task_timeout: parse_duration(&raw.task_timeout)?,
+            kill_grace: parse_duration(&raw.kill_grace)?,
+            dry_run: raw.dry_run,
+            task_key_prefix: raw.task_key_prefix,
+            max_prompt_bytes: crate::duration::parse_bytes(
+                if raw.max_prompt_bytes.trim().is_empty() {
+                    "256k"
+                } else {
+                    &raw.max_prompt_bytes
+                },
+            )?,
+            desktop_check: raw.desktop_check.trim().to_string(),
+            display_timezone,
+            timezone_error,
+            github_poll_interval: parse_duration(if raw.github.poll_interval.trim().is_empty() {
+                "60s"
+            } else {
+                &raw.github.poll_interval
+            })?,
+            github: raw.github,
+            dashboard: DashboardConfig {
+                enabled: raw.dashboard.enabled,
+                bind: if raw.dashboard.bind.trim().is_empty() {
+                    default_dashboard_bind()
+                } else {
+                    raw.dashboard.bind.trim().to_string()
+                },
+                public_url: raw.dashboard.public_url.trim().to_string(),
+            },
+            telegram: {
+                let t = raw.telegram;
+                TelegramConfig {
+                    enabled: t.enabled,
+                    bot_token_env: if t.bot_token_env.trim().is_empty() {
+                        default_tg_token_env()
+                    } else {
+                        t.bot_token_env
+                    },
+                    allowed_chat_ids: t.allowed_chat_ids,
+                    allowed_user_ids: t.allowed_user_ids,
+                    events: crate::notify::parse_event_names(&t.events)?,
+                    token_file: t.token_file,
+                    chat_id_file: t.chat_id_file,
+                    prefix: if t.prefix.is_empty() {
+                        default_tg_prefix()
+                    } else {
+                        t.prefix
+                    },
+                    notify_interval: parse_duration(&t.notify_interval)
+                        .unwrap_or(Duration::from_secs(20)),
+                    daily_summary: t.daily_summary,
+                    api_base: t.api_base,
+                    assistant: TelegramAssistant {
+                        enabled: t.assistant.enabled,
+                        provider: t.assistant.provider,
+                        providers: {
+                            let mut v: Vec<String> = Vec::new();
+                            for n in &t.assistant.providers {
+                                let n = n.trim();
+                                if !n.is_empty() && !v.iter().any(|x| x == n) {
+                                    v.push(n.to_string());
+                                }
+                            }
+                            v
+                        },
+                        timeout: parse_duration(&t.assistant.timeout)
+                            .unwrap_or(Duration::from_secs(600)),
+                    },
+                    host_dir: resolve_host_dir(&t.host_dir, &t.mini_dir),
+                    deny: TelegramDeny {
+                        rules: t
+                            .deny
+                            .rules
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        wrapper: t.deny.wrapper,
+                    },
+                    agent: parse_telegram_agent(t.agent, &worktree_root),
+                }
+            },
+            handoff: HandoffConfig {
+                max_bytes: raw.handoff.max_bytes.max(256),
+                include_diff: raw.handoff.include_diff,
+            },
+            shadow: ShadowConfig {
+                enabled: raw.shadow.enabled,
+                repo: raw.shadow.repo,
+                labels: raw.shadow.labels,
+                poll_interval: parse_duration(&raw.shadow.poll_interval)?,
+                max_parallel: raw.shadow.max_parallel.max(1),
+                key_prefix: raw.shadow.key_prefix,
+                repo_path: if raw.shadow.repo_path.trim().is_empty() {
+                    PathBuf::new()
+                } else {
+                    expand_path(&raw.shadow.repo_path)
+                },
+                gh_token_env: if raw.shadow.gh_token_env.trim().is_empty() {
+                    default_shadow_token_env()
+                } else {
+                    raw.shadow.gh_token_env
+                },
+                verify_mode: match raw.shadow.verify_mode.trim().to_ascii_lowercase().as_str() {
+                    "" | "record" => ShadowVerifyMode::Record,
+                    "retry" => ShadowVerifyMode::Retry,
+                    other => bail!("shadow.verify_mode {other:?} must be record or retry"),
+                },
+            },
+            verify: VerifyConfig {
+                enabled: raw.verify.enabled,
+                timeout: parse_duration(&raw.verify.timeout)?,
+                max_retries: raw.verify.max_retries,
+                no_shell_extra_retries: raw.verify.no_shell_extra_retries,
+                commands: raw.verify.commands,
+                max_output_bytes: raw.verify.max_output_bytes.max(256),
+                only_listed_repos: raw.verify.only_listed_repos,
+                protect_tests: raw.verify.protect_tests,
+                protect_tests_skip_label: if raw.verify.protect_tests_skip_label.trim().is_empty() {
+                    default_protect_skip_label()
+                } else {
+                    raw.verify.protect_tests_skip_label
+                },
+                test_globs: if raw.verify.test_globs.is_empty() {
+                    default_test_globs()
+                } else {
+                    raw.verify.test_globs
+                },
+                pass_env: raw.verify.pass_env,
+                repos: raw
+                    .verify
+                    .repos
+                    .into_iter()
+                    .map(|r| VerifyRepo {
+                        path: expand_path(&r.path),
+                        enabled: r.enabled,
+                        commands: r.commands,
+                        test_globs: r.test_globs,
+                    })
+                    .collect(),
+            },
+            checklist: ChecklistConfig {
+                enabled: raw.checklist.enabled,
+                max_bytes: raw.checklist.max_bytes.max(256),
+            },
+            scratch: ScratchConfig {
+                drop: raw.scratch.drop,
+                revert_docs: raw.scratch.revert_docs,
+                scope: raw.scratch.scope,
+            },
+            lessons: LessonsConfig {
+                enabled: raw.lessons.enabled,
+                max_entries: raw.lessons.max_entries.clamp(1, 200),
+                max_bytes: crate::duration::parse_bytes(
+                    if raw.lessons.max_bytes.trim().is_empty() {
+                        "4k"
+                    } else {
+                        &raw.lessons.max_bytes
+                    },
+                )
+                .context("[lessons] max_bytes")?
+                .clamp(256, 64 * 1024) as usize,
+                provider: raw.lessons.provider.trim().to_string(),
+                ttl: parse_duration(if raw.lessons.ttl.trim().is_empty() {
+                    "30d"
+                } else {
+                    &raw.lessons.ttl
+                })
+                .context("[lessons] ttl")?,
+                on: {
+                    let mut on = Vec::new();
+                    for s in &raw.lessons.on {
+                        let s = s.trim();
+                        if crate::lessons::SIGNALS.contains(&s) && s != "manual" {
+                            on.push(s.to_string());
+                        } else {
+                            tracing::info!(signal = %s, "ignoring unknown [lessons] on signal");
+                        }
+                    }
+                    on
+                },
+            },
+            log: LogConfig {
+                path: if raw.log.path.trim().is_empty() {
+                    PathBuf::new()
+                } else {
+                    expand_path(&raw.log.path)
+                },
+                max_bytes: crate::duration::parse_bytes(if raw.log.max_bytes.trim().is_empty() {
+                    "5m"
+                } else {
+                    &raw.log.max_bytes
+                })
+                .unwrap_or(5 * 1024 * 1024),
+                keep: raw.log.keep.max(1),
+            },
+            update: UpdateConfig {
+                github_repo: if raw.update.github_repo.trim().is_empty() {
+                    default_update_repo()
+                } else {
+                    raw.update.github_repo
+                },
+            },
+            notify: NotifyConfig {
+                command: raw.notify.command.trim().to_string(),
+                timeout: if raw.notify.timeout.trim().is_empty() {
+                    Duration::from_secs(10)
+                } else {
+                    parse_duration(&raw.notify.timeout)?
+                },
+                tincan: parse_tincan(raw.notify.tincan)?,
+            },
+            retry: parse_retry(raw.retry)?,
+            restart: RestartConfig {
+                resume: raw.restart.resume,
+            },
+            host: parse_host(raw.host)?,
+            workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
+            hub,
+            selfheal: parse_selfheal(raw.selfheal)?,
+            repos: {
+                let mut seen = std::collections::BTreeSet::new();
+                raw.repos
+                    .into_iter()
+                    .map(|r| {
+                        let name = r.name.trim().to_string();
+                        if !valid_repo_name(&name) {
+                            bail!("[[repo]] name {name:?} must be letters, digits, '-' or '_'");
+                        }
+                        if !seen.insert(name.clone()) {
+                            bail!("duplicate [[repo]] name {name}");
+                        }
+                        Ok(RepoEntry {
+                            name,
+                            path: expand_path(&r.path),
+                            github: r.github.trim().to_string(),
+                            label: [&r.label, &github_label]
+                                .into_iter()
+                                .map(|l| parse_labels(l))
+                                .find(|l| !l.is_empty())
+                                .map_or_else(default_gh_label, |l| l.join(",")),
+                            enabled: r.enabled,
+                            branch_prefix: r.branch_prefix.trim().to_string(),
+                            base: r.base.trim().to_string(),
+                            system_prompt_file: if r.system_prompt_file.trim().is_empty() {
+                                PathBuf::new()
+                            } else {
+                                expand_path(&r.system_prompt_file)
+                            },
+                            max_parallel: r.max_parallel,
+                            lessons: r.lessons,
+                            shorthand: false,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            },
+            gc: GcConfig {
+                daily: raw.gc.daily,
+                worktree_retention: parse_duration(
+                    if raw.gc.worktree_retention.trim().is_empty() {
+                        "14d"
+                    } else {
+                        &raw.gc.worktree_retention
+                    },
+                )?,
+                shadow_min_age: parse_duration(if raw.gc.shadow_min_age.trim().is_empty() {
+                    "7d"
+                } else {
+                    &raw.gc.shadow_min_age
+                })?,
+                event_retention: parse_duration(if raw.gc.event_retention.trim().is_empty() {
+                    "30d"
+                } else {
+                    &raw.gc.event_retention
+                })?,
+                run_retention: parse_duration(if raw.gc.run_retention.trim().is_empty() {
+                    "30d"
+                } else {
+                    &raw.gc.run_retention
+                })?,
+                session_files: raw.gc.session_files,
+            },
+            presets,
+            providers,
+            driver: raw.driver.trim().to_string(),
+            planner: {
+                let p = match raw.planner {
+                    RawPlannerIn::Mode(mode) => RawPlanner {
+                        mode,
+                        ..RawPlanner::default()
+                    },
+                    RawPlannerIn::Table(t) => t,
+                };
+                PlannerConfig {
+                    mode: PlannerMode::parse(&p.mode)?,
+                    auto_chars: p.auto_chars.max(1),
+                    max_turns: p.max_turns.max(1),
+                    max_subtasks: p.max_subtasks.max(1),
+                }
+            },
+            review: ReviewConfig {
+                enabled: raw.review.enabled,
+                max_rounds: raw.review.max_rounds.max(1),
+                max_turns: raw.review.max_turns.max(1),
+            },
+            plugin: PluginConfig {
+                test_command: raw.plugin.test_command.trim().to_string(),
+            },
+            mcp: {
+                let token_file = if raw.mcp.token_file.trim().is_empty() {
+                    default_mcp_token_file()
+                } else {
+                    raw.mcp.token_file.trim().to_string()
+                };
+                McpConfig {
+                    enabled: raw.mcp.enabled,
+                    token_env: if raw.mcp.token_env.trim().is_empty() {
+                        default_mcp_token_env()
+                    } else {
+                        raw.mcp.token_env.trim().to_string()
+                    },
+                    token_file: expand_path(&token_file),
+                }
+            },
+            cache: CacheConfig {
+                worktree_pool: raw.cache.worktree_pool,
+                headline_min_input: raw.cache.headline_min_input.max(0),
+            },
+            tui: TuiConfig {
+                providers: {
+                    let mut v: Vec<String> = Vec::new();
+                    for n in &raw.tui.providers {
+                        let n = n.trim();
+                        if !n.is_empty() && !v.iter().any(|x| x == n) {
+                            v.push(n.to_string());
+                        }
+                    }
+                    v
+                },
+            },
+            sources: {
+                let mut out = Vec::new();
+                for s in raw.sources {
+                    let kind = crate::task::SourceKind::parse(&s.kind)?;
+                    if kind == crate::task::SourceKind::Inbox
+                        && s.dir.trim().is_empty()
+                        && s.enabled
+                    {
+                        bail!("[[source]] kind = \"inbox\" needs dir");
+                    }
+                    let src_max = if s.max_bytes.trim().is_empty() {
+                        0
+                    } else {
+                        crate::duration::parse_bytes(&s.max_bytes)?
+                    };
+                    out.push(SourceEntry {
+                        kind,
+                        enabled: s.enabled,
+                        dir: if s.dir.trim().is_empty() {
+                            PathBuf::new()
+                        } else {
+                            expand_path(&s.dir)
+                        },
+                        poll_interval: parse_duration(if s.poll_interval.trim().is_empty() {
+                            "5s"
+                        } else {
+                            &s.poll_interval
+                        })?,
+                        max_bytes: src_max,
+                    });
+                }
+                out
+            },
+            overflow_on_cap: raw.overflow_on_cap,
+            labels: {
+                let mut out = BTreeMap::new();
+                for (name, raw_p) in raw.labels {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    out.insert(name.to_string(), parse_label_policy(name, &raw_p)?);
+                }
+                out
+            },
+        })
+    }
+}

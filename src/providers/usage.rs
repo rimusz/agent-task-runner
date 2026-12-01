@@ -1,0 +1,237 @@
+use super::*;
+
+/// Gemini CLI `--output-format json` / `stream-json` `result` stats.
+/// JSON: `stats.models[name].tokens.{prompt,candidates,cached}`.
+/// stream-json: `stats.{input_tokens,output_tokens,cached}` plus optional models.
+/// `prompt` includes cached tokens; store uncached input like Codex.
+/// https://google-gemini.github.io/gemini-cli/docs/cli/headless.html
+pub(super) fn extract_gemini_stats(value: &Value) -> Option<UsageNumbers> {
+    let stats = value.get("stats")?;
+    if let Some(models) = stats.get("models").and_then(|m| m.as_object()) {
+        if !models.is_empty() {
+            let mut input = 0u64;
+            let mut output = 0u64;
+            let mut cache_read = 0u64;
+            for m in models.values() {
+                let tokens = m.get("tokens").unwrap_or(m);
+                input += grab_u64(tokens, &["prompt", "input_tokens", "input"]);
+                output += grab_u64(tokens, &["candidates", "output_tokens", "output"]);
+                cache_read += grab_u64(tokens, &["cached", "cache_read", "cached_tokens"]);
+            }
+            return Some(UsageNumbers {
+                input: input.saturating_sub(cache_read),
+                output,
+                cache_read,
+                cache_write: 0,
+                cost_usd: None,
+            });
+        }
+    }
+    if stats.get("input_tokens").is_none()
+        && stats.get("output_tokens").is_none()
+        && stats.get("cached").is_none()
+        && stats.get("total_tokens").is_none()
+    {
+        return None;
+    }
+    let input = grab_u64(stats, &["input_tokens", "input"]);
+    let output = grab_u64(stats, &["output_tokens"]);
+    let cache_read = grab_u64(stats, &["cached"]);
+    Some(UsageNumbers {
+        input: input.saturating_sub(cache_read),
+        output,
+        cache_read,
+        cache_write: 0,
+        cost_usd: None,
+    })
+}
+
+/// xAI billing ticks per US dollar.
+pub const GROK_TICKS_PER_USD: f64 = 10_000_000_000.0;
+
+/// `grok usage <sid>` session object. `inputTokens` includes cache reads.
+pub fn parse_grok_usage_cli(value: &Value) -> Option<UsageNumbers> {
+    let session = value.get("session").unwrap_or(value);
+    if session.get("inputTokens").is_none()
+        && session.get("outputTokens").is_none()
+        && session.get("cachedReadTokens").is_none()
+    {
+        return None;
+    }
+    let input_incl = grab_u64(session, &["inputTokens", "input_tokens"]);
+    let cache_read = grab_u64(
+        session,
+        &[
+            "cachedReadTokens",
+            "cache_read_input_tokens",
+            "cacheReadTokens",
+        ],
+    );
+    let cache_write = grab_u64(
+        session,
+        &[
+            "cacheCreationTokens",
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+        ],
+    );
+    let output = grab_u64(session, &["outputTokens", "output_tokens"]);
+    // Grok Build reports cost in xAI "USD ticks": 1 USD = 10^10 ticks
+    // (https://docs.x.ai/developers/cost-tracking). A plain dollar field is
+    // taken as-is.
+    let cost_usd = grab_f64(session, &["costUsdTicks", "cost_usd_ticks"])
+        .map(|t| t / GROK_TICKS_PER_USD)
+        .or_else(|| grab_f64(session, &["total_cost_usd", "cost_usd"]));
+    Some(UsageNumbers {
+        input: input_incl.saturating_sub(cache_read),
+        output,
+        cache_read,
+        cache_write,
+        cost_usd,
+    })
+}
+
+/// The usage record atr writes after a grok run from `grok usage <sid>`.
+pub fn is_grok_usage_record(value: &Value) -> bool {
+    value.get("source").and_then(|v| v.as_str()) == Some("grok usage")
+}
+
+pub(super) fn grab_u64(obj: &Value, keys: &[&str]) -> u64 {
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(n) = v.as_u64() {
+                return n;
+            }
+            if let Some(n) = v.as_i64() {
+                return n.max(0) as u64;
+            }
+            if let Some(n) = v.as_f64() {
+                return n.max(0.0) as u64;
+            }
+        }
+    }
+    0
+}
+
+pub(super) fn grab_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(n) = v.as_f64() {
+                return Some(n);
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(n as f64);
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_usage(kind: &str, value: &Value) -> UsageNumbers {
+    // atr's own `grok usage` record (runner.rs) carries the CLI's camelCase
+    // fields with `inputTokens` *including* cache reads. Parse it the same way
+    // as the CLI output, or cache reads are dropped and input stays inclusive.
+    if is_grok_usage_record(value) {
+        if let Some(u) = value.get("usage").and_then(parse_grok_usage_cli) {
+            return u;
+        }
+    }
+    if let Some(u) = extract_gemini_stats(value) {
+        return u;
+    }
+    let part_tokens = value.pointer("/part/tokens").cloned();
+    let usage = value
+        .get("usage")
+        .cloned()
+        .or(part_tokens)
+        .unwrap_or_else(|| value.clone());
+    let mut input = grab_u64(&usage, &["input_tokens", "inputTokens", "input"]);
+    let output = grab_u64(&usage, &["output_tokens", "outputTokens", "output"]);
+    let cache_obj = usage.get("cache");
+    let cache_read = cache_obj
+        .map(|c| grab_u64(c, &["read"]))
+        .unwrap_or(0)
+        .max(grab_u64(
+            &usage,
+            &[
+                "cache_read_input_tokens",
+                "cacheReadTokens",
+                "cached_input_tokens",
+                "cache_read_tokens",
+                "cache_read",
+            ],
+        ));
+    let cache_write = cache_obj
+        .map(|c| grab_u64(c, &["write"]))
+        .unwrap_or(0)
+        .max(grab_u64(
+            &usage,
+            &[
+                "cache_creation_input_tokens",
+                "cacheWriteTokens",
+                "cache_write_input_tokens",
+                "cache_write",
+            ],
+        ));
+    let cost = grab_f64(value, &["total_cost_usd", "cost_usd"])
+        .or_else(|| {
+            value
+                .pointer("/part/cost")
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    value
+                        .pointer("/part/cost")
+                        .and_then(|v| v.as_u64().map(|n| n as f64))
+                })
+        })
+        .or_else(|| grab_f64(&usage, &["total_cost_usd", "cost_usd", "costUSD"]));
+    // Codex (and spark via the Codex CLI) report OpenAI-style input that
+    // already includes cached tokens (and cache_write). Store uncached so
+    // totals match Claude/Grok/Cursor. Codex hit = cache_read / original
+    // input (= input + cache_read after this subtract); do not add write.
+    // Codex and Antigravity report input that already includes cache reads.
+    // https://antigravity.google/docs/cli/headless (usage.input_tokens / cache_read_tokens)
+    if kind == "codex" || kind == "agy" {
+        input = input.saturating_sub(cache_read);
+    }
+    UsageNumbers {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cost_usd: cost,
+    }
+}
+
+/// Cache-hit ratio. `input` is uncached for every kind (Codex is normalized
+/// at extract). Claude-style: cache_read / (input + cache_read + cache_write).
+/// Codex-kind: cache_write is already inside the original input, so
+/// hit = cache_read / (input + cache_read).
+pub fn cache_hit_ratio(kind: &str, u: &UsageNumbers) -> Option<f64> {
+    let mut den = u.input.saturating_add(u.cache_read);
+    if kind != "codex" {
+        den = den.saturating_add(u.cache_write);
+    }
+    if den == 0 {
+        return None;
+    }
+    Some(u.cache_read as f64 / den as f64)
+}
+
+pub fn hit_ratio_from_sums(
+    kind: &str,
+    input: i64,
+    cache_read: i64,
+    cache_write: i64,
+) -> Option<f64> {
+    cache_hit_ratio(
+        kind,
+        &UsageNumbers {
+            input: input.max(0) as u64,
+            output: 0,
+            cache_read: cache_read.max(0) as u64,
+            cache_write: cache_write.max(0) as u64,
+            cost_usd: None,
+        },
+    )
+}

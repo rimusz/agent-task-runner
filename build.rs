@@ -1,9 +1,19 @@
 fn main() {
     let sha = git_sha().unwrap_or_else(|| "unknown".into());
     let ver = release_version();
+    println!("cargo:rustc-env=ATR_VERSION={ver}");
     println!("cargo:rustc-env=ATR_GIT_SHA={sha}");
     println!("cargo:rustc-env=ATR_VERSION_LONG={ver} ({sha})");
     println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/packed-refs");
+    if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
+        if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+            let candidate = std::path::Path::new(".git").join(ref_path.trim());
+            if candidate.exists() {
+                println!("cargo:rerun-if-changed={}", candidate.display());
+            }
+        }
+    }
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rerun-if-env-changed=ATR_RELEASE_VERSION");
 }

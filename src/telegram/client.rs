@@ -1,0 +1,470 @@
+use super::*;
+
+pub(super) fn send_all(shared: &Shared, text: &str, markup: Option<Value>) {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let Some(token) = bot_token(&cfg) else {
+        return;
+    };
+    let chats = allowed_chats(&cfg);
+    if chats.is_empty() {
+        return;
+    }
+    let body = sanitize(text, &[&token]);
+    for chat in chats {
+        let _ = send_message(&cfg, &token, chat, &body, markup.clone());
+    }
+}
+
+pub(super) fn send_one(cfg: &TelegramConfig, chat_id: i64, text: &str, markup: Option<Value>) {
+    let Some(token) = bot_token(cfg) else {
+        return;
+    };
+    let body = sanitize(text, &[&token]);
+    let _ = send_message(cfg, &token, chat_id, &body, markup);
+}
+
+/// Send assistant Markdown as Telegram HTML; fall back to plain text if Telegram rejects it.
+/// Long replies are split at paragraph / code-fence boundaries (each chunk is
+/// valid HTML on its own); more than `MAX_CHUNKS` chunks go out as a `.md` file.
+pub(super) fn send_one_markdown(
+    cfg: &TelegramConfig,
+    chat_id: i64,
+    text: &str,
+    markup: Option<Value>,
+) {
+    let Some(token) = bot_token(cfg) else {
+        return;
+    };
+    let body = sanitize_full(text, &[&token]);
+    let chunks = crate::telegram_health::split_markdown(&body, crate::telegram_health::CHUNK_LIMIT);
+    if crate::telegram_health::should_send_document(chunks.len()) {
+        let first = chunks.first().cloned().unwrap_or_default();
+        let caption: String = first.chars().take(200).collect();
+        match send_document(
+            cfg,
+            &token,
+            chat_id,
+            "reply.md",
+            body.as_bytes(),
+            &format!("{caption}… (full reply attached)"),
+        ) {
+            Ok(()) => return,
+            Err(e) => tracing::warn!("telegram sendDocument failed ({e}); sending chunks"),
+        }
+    }
+    let n = chunks.len();
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let m = if i + 1 == n { markup.clone() } else { None };
+        let html = markdown_to_telegram_html(&chunk);
+        match send_message_mode(cfg, &token, chat_id, &html, m.clone(), Some("HTML")) {
+            Err(e) if e.starts_with("HTTP 400") => {
+                tracing::warn!("telegram rejected HTML formatting; resending as plain text");
+                let _ = send_message_mode(cfg, &token, chat_id, &chunk, m, None);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn send_document(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    filename: &str,
+    content: &[u8],
+    caption: &str,
+) -> std::result::Result<(), String> {
+    let url = format!("{}/bot{}/sendDocument", api_base(cfg), token);
+    let (ct, body) =
+        crate::telegram_health::multipart_document(chat_id, filename, content, caption);
+    crate::util::ureq_agent(SEND_HTTP_TIMEOUT)
+        .post(&url)
+        .set("Content-Type", &ct)
+        .send_bytes(&body)
+        .map(|_| ())
+        .map_err(|e| redact(&e.to_string(), token))
+}
+
+/// Send `text` to every allowed chat right away (not batched), optionally
+/// with an inline "Run doctor" button. Used for GitHub auth/expiry alerts.
+pub fn send_alert(cfg: &TelegramConfig, text: &str, doctor_button: bool) -> bool {
+    let Some(token) = bot_token(cfg) else {
+        return false;
+    };
+    let chats = allowed_chats(cfg);
+    if chats.is_empty() {
+        return false;
+    }
+    let prefix = if cfg.prefix.is_empty() {
+        "atr:"
+    } else {
+        cfg.prefix.as_str()
+    };
+    let body = sanitize(&format!("{prefix} {text}"), &[&token]);
+    let markup = doctor_button.then(doctor_markup);
+    for chat in chats {
+        let _ = send_message_mode(cfg, &token, chat, &body, markup.clone(), None);
+    }
+    true
+}
+
+pub fn doctor_markup() -> Value {
+    json!({"inline_keyboard": [[{"text": "Run doctor", "callback_data": "doctor"}]]})
+}
+
+pub fn cancel_markup(key: &str) -> Value {
+    json!({"inline_keyboard": [[{"text": "Cancel", "callback_data": format!("cx:{key}")}]]})
+}
+
+pub(super) fn send_message(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    text: &str,
+    markup: Option<Value>,
+) -> Result<()> {
+    let _ = send_message_mode(cfg, token, chat_id, text, markup, None);
+    Ok(())
+}
+
+pub(super) fn send_message_mode(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    text: &str,
+    markup: Option<Value>,
+    parse_mode: Option<&str>,
+) -> std::result::Result<Option<i64>, String> {
+    let url = format!("{}/bot{}/sendMessage", api_base(cfg), token);
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": true,
+    });
+    if let Some(m) = markup {
+        payload["reply_markup"] = m;
+    }
+    if let Some(pm) = parse_mode {
+        payload["parse_mode"] = json!(pm);
+    }
+    let agent = crate::util::ureq_agent(SEND_HTTP_TIMEOUT);
+    let mut message_id = None;
+    retry_send(
+        &SendPolicy::default(),
+        token,
+        || match agent.post(&url).send_json(payload.clone()) {
+            Ok(resp) => {
+                message_id = resp
+                    .into_json::<Value>()
+                    .ok()
+                    .and_then(|v| v.pointer("/result/message_id").and_then(|n| n.as_i64()));
+                SendOutcome::Sent
+            }
+            Err(e) => classify_send(Err(e)),
+        },
+        std::thread::sleep,
+    )?;
+    Ok(message_id)
+}
+
+/// Edit a previously sent message's text (single attempt; best effort).
+pub(super) fn edit_message(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+    text: &str,
+    markup: Option<Value>,
+) -> bool {
+    let url = format!("{}/bot{}/editMessageText", api_base(cfg), token);
+    let mut payload = json!({"chat_id": chat_id, "message_id": message_id, "text": text});
+    if let Some(m) = markup {
+        payload["reply_markup"] = m;
+    }
+    match crate::util::ureq_agent(SEND_HTTP_TIMEOUT)
+        .post(&url)
+        .send_json(payload)
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("telegram edit failed: {}", redact(&e.to_string(), token));
+            false
+        }
+    }
+}
+
+/// Prefix marking the assistant's interim "on it" message.
+pub const INTERIM_PREFIX: &str = "⏳";
+
+pub(super) fn interim_meta_key(chat: i64) -> String {
+    format!("telegram_interim:{chat}")
+}
+
+/// Short label for a provider: `claude (opus)` or just `claude`.
+pub fn provider_label(name: &str, model: &str) -> String {
+    let m = model.trim();
+    if m.is_empty() || m == name {
+        name.to_string()
+    } else {
+        format!("{name} ({m})")
+    }
+}
+
+pub fn interim_working_text(label: Option<&str>) -> String {
+    match label {
+        Some(l) => format!("{INTERIM_PREFIX} {l} is on it…"),
+        None => format!("{INTERIM_PREFIX} on it…"),
+    }
+}
+
+pub const INTERIM_QUEUED_TEXT: &str = "⏳ queued behind the current reply…";
+
+pub fn interim_done_text(provider: &str, secs: u64, ok: bool) -> String {
+    if ok {
+        format!("✓ {provider} · {secs}s")
+    } else {
+        format!("✗ {provider} · {secs}s")
+    }
+}
+
+pub(super) fn provider_label_for(shared: &Shared, name: &str) -> String {
+    let cfg = shared.config.read().unwrap();
+    let model = cfg
+        .provider(name)
+        .map(|p| p.model.clone())
+        .unwrap_or_default();
+    provider_label(name, &model)
+}
+
+pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
+    shared
+        .inflight
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(|f| f.provider.clone())
+        .filter(|p| !p.is_empty())
+}
+
+/// Send an outgoing message; interim assistant messages are tracked so they
+/// can be edited when a provider is chosen and when the reply arrives.
+pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
+    let Some(token) = bot_token(cfg) else {
+        return;
+    };
+    let mut text = o.text;
+    let interim = text.starts_with(INTERIM_PREFIX);
+    if interim && text != INTERIM_QUEUED_TEXT {
+        // Provider may already be picked by the time we send.
+        if let Some(p) = inflight_provider(shared, &assistant_task_key(o.chat_id)) {
+            text = interim_working_text(Some(&provider_label_for(shared, &p)));
+        }
+    }
+    if let Some(html) = text.strip_prefix(HTML_MARK) {
+        let body = sanitize(html, &[&token]);
+        if let Err(e) = send_message_mode(
+            cfg,
+            &token,
+            o.chat_id,
+            &body,
+            o.markup.clone(),
+            Some("HTML"),
+        ) {
+            if e.starts_with("HTTP 400") {
+                let plain = body.replace(['<', '>'], " ");
+                let _ = send_message_mode(cfg, &token, o.chat_id, &plain, o.markup, None);
+            }
+        }
+        return;
+    }
+    let body = sanitize(&text, &[&token]);
+    let markup = if interim && o.markup.is_none() {
+        Some(cancel_markup(&assistant_task_key(o.chat_id)))
+    } else {
+        o.markup
+    };
+    let mid = send_message_mode(cfg, &token, o.chat_id, &body, markup, None);
+    if interim {
+        if let Ok(Some(id)) = mid {
+            let now = Timestamp::now().as_second();
+            let _ = shared
+                .db
+                .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
+        }
+    }
+}
+
+pub(super) fn interim_get(shared: &Shared, chat: i64) -> Option<(i64, i64, String)> {
+    let v = shared.db.meta_get(&interim_meta_key(chat)).ok().flatten()?;
+    let mut it = v.splitn(3, ':');
+    let id = it.next()?.parse().ok()?;
+    let t = it.next()?.parse().ok()?;
+    Some((id, t, it.next().unwrap_or("").to_string()))
+}
+
+/// Called by the scheduler once a provider is picked for an assistant turn.
+pub fn assistant_started(shared: &Shared, key: &str, provider: &str) {
+    let Some(chat) = chat_from_assistant_key(key) else {
+        return;
+    };
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let Some(token) = bot_token(&cfg) else {
+        return;
+    };
+    let Some((id, t, old)) = interim_get(shared, chat) else {
+        return;
+    };
+    let text = interim_working_text(Some(&provider_label_for(shared, provider)));
+    if old != text && edit_message(&cfg, &token, chat, id, &text, Some(cancel_markup(key))) {
+        let _ = shared
+            .db
+            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{text}"));
+    }
+}
+
+pub(super) fn finish_interim(
+    shared: &Shared,
+    cfg: &TelegramConfig,
+    chat: i64,
+    provider: Option<&str>,
+    ok: bool,
+) {
+    let Some((id, t, _)) = interim_get(shared, chat) else {
+        return;
+    };
+    let _ = shared.db.meta_set(&interim_meta_key(chat), "");
+    let Some(token) = bot_token(cfg) else {
+        return;
+    };
+    let secs = (Timestamp::now().as_second() - t).max(0) as u64;
+    let text = interim_done_text(provider.unwrap_or("assistant"), secs, ok);
+    edit_message(cfg, &token, chat, id, &text, None);
+}
+
+/// Per-attempt HTTP timeout for sendMessage. Generous because a read timeout is
+/// ambiguous (the message may already be posted) and is never retried.
+pub(super) const SEND_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Retry policy for Telegram sends: a few attempts, exponential backoff, bounded total time.
+#[derive(Debug, Clone)]
+pub(crate) struct SendPolicy {
+    pub max_attempts: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+    /// Upper bound on time spent sleeping between attempts.
+    pub max_total_sleep: Duration,
+}
+
+impl Default for SendPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(8),
+            max_total_sleep: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SendOutcome {
+    Sent,
+    /// Not delivered: DNS/connect error, 5xx, 429 (optional retry_after).
+    Retry {
+        msg: String,
+        after: Option<Duration>,
+    },
+    /// Permanent or ambiguous (4xx, read timeout after send): do not retry.
+    Fatal(String),
+}
+
+pub(crate) fn classify_send(r: std::result::Result<ureq::Response, ureq::Error>) -> SendOutcome {
+    match r {
+        Ok(_) => SendOutcome::Sent,
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            classify_status(code, &body)
+        }
+        Err(ureq::Error::Transport(t)) => classify_transport(t.kind(), t.to_string()),
+    }
+}
+
+/// Retry only when the request clearly never reached Telegram (DNS / connect).
+/// I/O errors such as "timed out reading response" may follow a delivered
+/// message, so retrying them would double-post.
+pub(crate) fn classify_transport(kind: ureq::ErrorKind, msg: String) -> SendOutcome {
+    match kind {
+        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+            SendOutcome::Retry { msg, after: None }
+        }
+        _ => SendOutcome::Fatal(format!("{msg} (delivery unknown; not retried)")),
+    }
+}
+
+pub(crate) fn classify_status(code: u16, body: &str) -> SendOutcome {
+    let msg = format!(
+        "HTTP {code}: {}",
+        body.chars().take(300).collect::<String>()
+    );
+    if code == 429 {
+        let after = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/parameters/retry_after")
+                    .and_then(|n| n.as_u64())
+            })
+            .map(Duration::from_secs);
+        SendOutcome::Retry { msg, after }
+    } else if (500..600).contains(&code) {
+        SendOutcome::Retry { msg, after: None }
+    } else {
+        SendOutcome::Fatal(msg)
+    }
+}
+
+/// Run `attempt` until it succeeds, fails permanently, or the policy is exhausted.
+/// Returns the number of attempts on success, or the last error (redacted).
+pub(crate) fn retry_send(
+    policy: &SendPolicy,
+    token: &str,
+    mut attempt: impl FnMut() -> SendOutcome,
+    mut sleep: impl FnMut(Duration),
+) -> std::result::Result<u32, String> {
+    let mut slept = Duration::ZERO;
+    let mut n = 0u32;
+    loop {
+        n += 1;
+        match attempt() {
+            SendOutcome::Sent => {
+                if n > 1 {
+                    tracing::info!("telegram send succeeded on attempt {n}");
+                }
+                return Ok(n);
+            }
+            SendOutcome::Fatal(m) => {
+                let m = redact(&m, token);
+                tracing::warn!("telegram send failed (not retryable): {m}");
+                return Err(m);
+            }
+            SendOutcome::Retry { msg, after } => {
+                let m = redact(&msg, token);
+                let backoff = policy
+                    .base_delay
+                    .saturating_mul(1u32 << (n - 1).min(16))
+                    .min(policy.max_delay);
+                let delay = after.unwrap_or(backoff);
+                if n >= policy.max_attempts || slept + delay > policy.max_total_sleep {
+                    tracing::warn!("telegram send failed after {n} attempt(s): {m}");
+                    return Err(m);
+                }
+                tracing::warn!(
+                    "telegram send attempt {n}/{} failed: {m}; retrying in {:?}",
+                    policy.max_attempts,
+                    delay
+                );
+                sleep(delay);
+                slept += delay;
+            }
+        }
+    }
+}

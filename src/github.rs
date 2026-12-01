@@ -7,31 +7,31 @@ use std::time::Duration;
 use tokio::process::Command;
 
 #[derive(Debug, Deserialize)]
-struct Label {
-    name: String,
+pub(crate) struct Label {
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct Issue {
-    number: i64,
-    title: String,
-    body: Option<String>,
+pub(crate) struct Issue {
+    pub(crate) number: i64,
+    pub(crate) title: String,
+    pub(crate) body: Option<String>,
     #[serde(default)]
-    labels: Vec<Label>,
+    pub(crate) labels: Vec<Label>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Comment {
-    id: i64,
-    body: Option<String>,
-    user: Option<User>,
+pub(crate) struct Comment {
+    pub(crate) id: i64,
+    pub(crate) body: Option<String>,
+    pub(crate) user: Option<User>,
 }
 
 #[derive(Debug, Deserialize)]
-struct User {
-    login: Option<String>,
+pub(crate) struct User {
+    pub(crate) login: Option<String>,
     #[serde(rename = "type")]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
 }
 
 pub async fn poll_loop(shared: Arc<Shared>) {
@@ -226,7 +226,7 @@ async fn list_issues(
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
+pub(crate) fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Vec::new());
     }
@@ -234,6 +234,64 @@ fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
         return Ok(pages.into_iter().flatten().collect());
     }
     Ok(serde_json::from_slice::<Vec<Comment>>(bytes)?)
+}
+
+pub(crate) fn ingest_parsed_comments(
+    shared: &Shared,
+    key: &str,
+    number: i64,
+    comments: Vec<Comment>,
+    source: &str,
+    repo_path: Option<&str>,
+    is_shadow: bool,
+    skip_atr_hub: bool,
+) -> Result<()> {
+    let cursor = shared
+        .db
+        .comment_cursor(key)?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut max_id = cursor;
+    for c in comments {
+        if c.id <= cursor {
+            continue;
+        }
+        max_id = max_id.max(c.id);
+        if c.user
+            .as_ref()
+            .and_then(|u| u.kind.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("bot"))
+        {
+            continue;
+        }
+        let login = c
+            .user
+            .as_ref()
+            .and_then(|u| u.login.clone())
+            .unwrap_or_else(|| "unknown".into());
+        let body = c.body.unwrap_or_default();
+        if body.trim().is_empty() {
+            continue;
+        }
+        // The hub's audit line is for people, not a follow-up for the agent.
+        if skip_atr_hub && body.trim_start().starts_with("atr-hub:") {
+            continue;
+        }
+        let text = format!("GitHub comment by {login}:\n{body}");
+        shared.submit(
+            key,
+            &text,
+            source,
+            repo_path,
+            Some(number),
+            is_shadow,
+            false,
+        )?;
+    }
+    if max_id > cursor {
+        shared.db.set_comment_cursor(key, &max_id.to_string())?;
+    }
+    Ok(())
 }
 
 async fn ingest_comments(
@@ -264,52 +322,16 @@ async fn ingest_comments(
         return Ok(());
     }
     let comments = parse_slurped_comments(&out.stdout)?;
-    let cursor = shared
-        .db
-        .comment_cursor(key)?
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let mut max_id = cursor;
-    for c in comments {
-        if c.id <= cursor {
-            continue;
-        }
-        max_id = max_id.max(c.id);
-        if c.user
-            .as_ref()
-            .and_then(|u| u.kind.as_deref())
-            .is_some_and(|t| t.eq_ignore_ascii_case("bot"))
-        {
-            continue;
-        }
-        let login = c
-            .user
-            .as_ref()
-            .and_then(|u| u.login.clone())
-            .unwrap_or_else(|| "unknown".into());
-        let body = c.body.unwrap_or_default();
-        if body.trim().is_empty() {
-            continue;
-        }
-        // The hub's audit line is for people, not a follow-up for the agent.
-        if body.trim_start().starts_with("atr-hub:") {
-            continue;
-        }
-        let text = format!("GitHub comment by {login}:\n{body}");
-        shared.submit(
-            key,
-            &text,
-            "github-comment",
-            None,
-            Some(number),
-            false,
-            false,
-        )?;
-    }
-    if max_id > cursor {
-        shared.db.set_comment_cursor(key, &max_id.to_string())?;
-    }
-    Ok(())
+    ingest_parsed_comments(
+        shared,
+        key,
+        number,
+        comments,
+        "github-comment",
+        None,
+        false,
+        true,
+    )
 }
 
 #[cfg(test)]

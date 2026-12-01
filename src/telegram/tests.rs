@@ -1,0 +1,1783 @@
+use super::*;
+use crate::app::Shared;
+use std::sync::Arc;
+
+#[test]
+fn human_reset_date_uses_the_offset_local_date() {
+    assert_eq!(
+        human_reset_date("2026-10-05T23:30:00-04:00").as_deref(),
+        Some("5 Oct")
+    );
+}
+
+fn harness_shared() -> Arc<Shared> {
+    harness_shared_with("")
+}
+
+fn harness_shared_with(extra: &str) -> Arc<Shared> {
+    let dir = tempfile::tempdir().unwrap();
+    let dbp = dir.path().join("s.db");
+    let cfg = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[github]
+poll_interval = "60s"
+[telegram]
+enabled = true
+bot_token_env = "ATR_TEST_TG_TOKEN"
+allowed_chat_ids = [42]
+prefix = "atr:"
+notify_interval = "1s"
+daily_summary = ""
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+        db = dbp.display(),
+        root = dir.path().display(),
+        extra = extra.replace("{root}", &dir.path().display().to_string()),
+    );
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let path = dir.path().join("c.toml");
+    std::fs::write(&path, &cfg).unwrap();
+    let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
+    let parsed = crate::config::Config::from_raw(raw).unwrap();
+    let shared = Shared::from_config(path, parsed).unwrap();
+    // leak tempdir
+    std::mem::forget(dir);
+    shared
+}
+
+#[test]
+fn ignores_unknown_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":99,"type":"private"},"from":{"id":99},"text":"/status"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out.is_empty());
+}
+
+#[test]
+fn repos_lists_watch_targets() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let repo = shared.config.read().unwrap().effective_repos()[0].clone();
+    let expected = repo_bullet(
+        &repo.name,
+        nonempty(&repo.github),
+        nonempty(&repo.label),
+        repo.enabled,
+    );
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/repos"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].text.starts_with("Repos\n"), "{}", out[0].text);
+    assert!(out[0].text.contains(&expected), "{}", out[0].text);
+    assert!(
+        out[0].text.contains(" — on") || out[0].text.contains(" — off"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("enabled"), "{}", out[0].text);
+    assert!(!out[0].text.contains('\t'), "{}", out[0].text);
+    assert!(
+        is_driveable_command("/repos"),
+        "/repos must be assistant-driveable"
+    );
+}
+
+#[test]
+fn providers_list_is_readable_on_phone() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/providers"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.starts_with("Providers\n"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("• claude · claude · on"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("kind="), "{}", out[0].text);
+    assert!(!out[0].text.contains("enabled="), "{}", out[0].text);
+    assert!(!out[0].text.contains("en="), "{}", out[0].text);
+
+    shared.db.set_enabled_override("claude", false).unwrap();
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(
+        out[0].text.contains("• claude · claude · off (config on)"),
+        "{}",
+        out[0].text
+    );
+}
+
+#[test]
+fn tasks_and_task_are_readable_on_phone() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let empty =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
+    let out = handle_update(&shared, &empty).unwrap();
+    assert!(out[0].text.starts_with("Tasks · UTC"), "{}", out[0].text);
+    assert!(out[0].text.contains("(none)"), "{}", out[0].text);
+
+    shared.db.upsert_task("acme-1", "/repo", None).unwrap();
+    shared.db.set_status("acme-1", "waiting").unwrap();
+    shared
+        .db
+        .set_provider_session("acme-1", Some("claude"), None)
+        .unwrap();
+    shared.db.set_task_title("acme-1", "fix login").unwrap();
+    shared.db.upsert_task("acme-1-a", "/repo", None).unwrap();
+    shared.db.set_parent_key("acme-1-a", "acme-1").unwrap();
+    shared.db.set_status("acme-1-a", "queued").unwrap();
+    let run = shared.db.start_run("acme-1", "claude", "m").unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+
+    let list =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
+    let out = handle_update(&shared, &list).unwrap();
+    assert!(out[0].text.contains("• acme-1 — idle"), "{}", out[0].text);
+    assert!(out[0].text.contains("claude"), "{}", out[0].text);
+    assert!(out[0].text.contains("worker"), "{}", out[0].text);
+    assert!(!out[0].text.contains('\t'), "{}", out[0].text);
+    assert!(!out[0].text.contains("repo="), "{}", out[0].text);
+
+    let missing =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/task"}});
+    let out = handle_update(&shared, &missing).unwrap();
+    assert_eq!(out[0].text, "usage: /task <key>");
+
+    let one = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/task acme-1"}});
+    let out = handle_update(&shared, &one).unwrap();
+    assert!(out[0].text.starts_with("acme-1 — idle"), "{}", out[0].text);
+    assert!(out[0].text.contains("fix login"), "{}", out[0].text);
+    assert!(out[0].text.contains("Children"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("• acme-1-a — queued"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("Last run success"), "{}", out[0].text);
+    assert!(!out[0].text.contains("status="), "{}", out[0].text);
+    assert!(!out[0].text.contains("parent="), "{}", out[0].text);
+    assert!(!out[0].text.contains("shadow="), "{}", out[0].text);
+}
+
+#[test]
+fn shadow_report_is_readable_on_phone() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let empty =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/shadow"}});
+    let out = handle_update(&shared, &empty).unwrap();
+    assert!(out[0].text.starts_with("Shadow · UTC"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("• claude — not reported"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("(no runs)"), "{}", out[0].text);
+    assert!(!out[0].text.contains("timezone "), "{}", out[0].text);
+
+    shared
+        .db
+        .insert_shadow_result(&crate::db::ShadowResult {
+            task_key: "acme-s".into(),
+            run_id: None,
+            provider: "claude".into(),
+            outcome: "success".into(),
+            duration_ms: 1200,
+            input: 100,
+            output: 50,
+            cache_read: 800,
+            cache_write: 20,
+            cost_usd: 0.0123,
+            cache_hit: Some(0.89),
+            tests: "ok\nextra".into(),
+            diff: String::new(),
+            diffstat: "2 files".into(),
+            verify: "pass".into(),
+            recorded: crate::db::now_rfc3339(),
+        })
+        .unwrap();
+    let out = handle_update(&shared, &empty).unwrap();
+    assert!(
+        out[0].text.contains("• acme-s · claude — success"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("in 100"), "{}", out[0].text);
+    assert!(out[0].text.contains("cache 800"), "{}", out[0].text);
+    assert!(out[0].text.contains("hit 89%"), "{}", out[0].text);
+    assert!(out[0].text.contains("$0.0123"), "{}", out[0].text);
+    assert!(out[0].text.contains("2 files"), "{}", out[0].text);
+    assert!(out[0].text.contains("verify pass"), "{}", out[0].text);
+    assert!(out[0].text.contains("tests ok"), "{}", out[0].text);
+    assert!(out[0].text.contains("Totals · 1 runs"), "{}", out[0].text);
+    assert!(!out[0].text.contains('\t'), "{}", out[0].text);
+}
+
+#[test]
+fn status_from_allowed_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].text.contains("atr ·"), "{}", out[0].text);
+    assert!(out[0].text.contains("intake on"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("usage not reported"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("en="), "{}", out[0].text);
+    assert!(!out[0].text.contains("tok-secret"));
+}
+
+#[test]
+fn status_filters_match_cli_group_flags() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("bad-1", "/repo", None).unwrap();
+    shared.db.set_status("bad-1", "failed").unwrap();
+    shared.db.upsert_task("idle-1", "/repo", None).unwrap();
+    shared.db.set_status("idle-1", "waiting").unwrap();
+    shared.db.upsert_task("hold-1", "/repo", None).unwrap();
+    shared.db.set_status("hold-1", "held").unwrap();
+
+    let done = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status done"}});
+    let out = handle_update(&shared, &done).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].text.contains("Done ("), "{}", out[0].text);
+    assert!(out[0].text.contains("• idle-1 — idle"), "{}", out[0].text);
+    assert!(!out[0].text.contains("Failing ("), "{}", out[0].text);
+    assert!(!out[0].text.contains("Waiting ("), "{}", out[0].text);
+
+    let failed = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status failed"}});
+    let out = handle_update(&shared, &failed).unwrap();
+    assert!(out[0].text.contains("Failing ("), "{}", out[0].text);
+    assert!(out[0].text.contains("• bad-1 — failed"), "{}", out[0].text);
+    assert!(!out[0].text.contains("Done ("), "{}", out[0].text);
+
+    let waiting = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status waiting"}});
+    let out = handle_update(&shared, &waiting).unwrap();
+    assert!(out[0].text.contains("Waiting ("), "{}", out[0].text);
+    assert!(out[0].text.contains("• hold-1 — held"), "{}", out[0].text);
+    assert!(!out[0].text.contains("Done ("), "{}", out[0].text);
+
+    let idle = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status idle"}});
+    let out = handle_update(&shared, &idle).unwrap();
+    assert!(out[0].text.contains("Done ("), "{}", out[0].text);
+    assert!(out[0].text.contains("• idle-1 — idle"), "{}", out[0].text);
+    assert!(!out[0].text.contains("Waiting ("), "{}", out[0].text);
+
+    let running = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status running"}});
+    let out = handle_update(&shared, &running).unwrap();
+    assert!(out[0].text.contains("Running ("), "{}", out[0].text);
+    assert!(!out[0].text.contains("Done ("), "{}", out[0].text);
+
+    let all = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status all"}});
+    let out = handle_update(&shared, &all).unwrap();
+    assert!(out[0].text.contains("Failing ("), "{}", out[0].text);
+    assert!(out[0].text.contains("Waiting ("), "{}", out[0].text);
+    assert!(out[0].text.contains("Done ("), "{}", out[0].text);
+}
+
+#[test]
+fn parse_status_args_treats_group_names_not_as_repo() {
+    let done = parse_status_args(&["done"]);
+    assert!(done.full);
+    assert_eq!(done.filter, status::GroupFilter::from_name("done").unwrap());
+    assert!(done.repo.is_none());
+    let idle = parse_status_args(&["idle"]);
+    assert!(idle.full);
+    assert_eq!(idle.filter, status::GroupFilter::from_name("idle").unwrap());
+    assert_eq!(idle.filter, status::GroupFilter::from_name("done").unwrap());
+    let repo = parse_status_args(&["nixer"]);
+    assert!(!repo.full);
+    assert_eq!(repo.repo.as_deref(), Some("nixer"));
+    let both = parse_status_args(&["failed", "nixer"]);
+    assert!(both.full);
+    assert!(both.filter.failing && !both.filter.done);
+    assert_eq!(both.repo.as_deref(), Some("nixer"));
+}
+
+#[test]
+fn format_status_is_readable_on_phone() {
+    let v = json!({
+        "repos": [
+            {"name": "scratch", "enabled": true, "github": "", "label": ""},
+            {
+                "name": "nixer",
+                "enabled": true,
+                "github": "TaskrApps/nixer-app",
+                "label": "for:annie"
+            },
+        ],
+        "providers": [
+            {
+                "name": "claude",
+                "enabled": true,
+                "inflight": 0,
+                "max_parallel": 2,
+                "cooling": false,
+                "skip_new": false,
+                "quota_reset": "2026-10-15 07:00 Europe/Vilnius",
+                "usage": "session 1.0% used; weekly 3.0% used"
+            },
+            {
+                "name": "grok",
+                "enabled": true,
+                "inflight": 0,
+                "max_parallel": 2,
+                "cooling": false,
+                "skip_new": false,
+                "quota_reset": "2026-10-16 00:00 Europe/Vilnius",
+                "usage": "weekly 0.0% used; extra credits $140.32"
+            },
+            {
+                "name": "cursor",
+                "enabled": true,
+                "inflight": 0,
+                "max_parallel": 2,
+                "cooling": false,
+                "skip_new": false,
+                "quota_reset": "-",
+                "usage": "usage: not reported"
+            },
+            {
+                "name": "kimi",
+                "enabled": false,
+                "inflight": 1,
+                "max_parallel": 2,
+                "cooling": true,
+                "skip_new": true,
+                "quota_reset": "2026-10-15T12:34:56Z",
+                "usage": "weekly 1.0% used, resets Oct 16 07:36 UTC; extra credits $1.00"
+            }
+        ],
+        "cache": {
+            "headline_hit": 0.83,
+            "first_run_hit": 0.85,
+            "resume_hit": 0.60,
+            "short_hit": 0.47
+        }
+    });
+    let text = format_status_body(
+        &v,
+        "Europe/Vilnius",
+        false,
+        None,
+        status::GroupFilter::all(),
+        false,
+    );
+    assert!(
+        text.starts_with("atr · Europe/Vilnius · intake on"),
+        "{text}"
+    );
+    assert!(text.contains("• scratch — on"), "{text}");
+    assert!(
+        text.contains("• nixer (TaskrApps/nixer-app, for:annie) — on"),
+        "{text}"
+    );
+    assert!(
+        text.contains("• claude — on · 0/2 busy · resets 15 Oct"),
+        "{text}"
+    );
+    assert!(text.contains("  session 1% · week 3%"), "{text}");
+    assert!(
+        text.contains("• grok — on · 0/2 busy · resets 16 Oct"),
+        "{text}"
+    );
+    assert!(text.contains("  week 0% · extra $140.32"), "{text}");
+    assert!(
+        text.contains("• cursor — on · 0/2 busy · usage not reported"),
+        "{text}"
+    );
+    assert!(
+        text.contains("• kimi — off · 1/2 busy · cooling · skipping new · resets 15 Oct"),
+        "{text}"
+    );
+    assert!(text.contains("  week 1% · extra $1.00"), "{text}");
+    assert!(
+        text.contains("headline 83% · first-run 85% · resume 60% · short 47%"),
+        "{text}"
+    );
+    assert!(!text.contains("en="), "{text}");
+    assert!(!text.contains("in="), "{text}");
+    assert!(!text.contains("cool="), "{text}");
+    assert!(!text.contains("skip="), "{text}");
+    assert!(!text.contains("usage:"), "{text}");
+    assert!(!text.contains("2026-10-15T"), "{text}");
+    assert!(text.len() < MAX_TEXT, "{}", text.len());
+    let claude = text.lines().find(|l| l.contains("claude")).unwrap();
+    assert!(!claude.contains("cooling"), "{claude}");
+    assert!(!claude.contains("skipping"), "{claude}");
+}
+
+#[test]
+fn format_status_groups_mixed_tasks_on_phone() {
+    let shared = harness_shared();
+    shared.db.upsert_task("bad-1", "/repo", None).unwrap();
+    shared.db.set_status("bad-1", "failed").unwrap();
+    shared
+        .db
+        .set_task_result("bad-1", "compile error\nstack", "", None)
+        .unwrap();
+    shared.db.upsert_task("live-1", "/repo", None).unwrap();
+    shared.db.set_status("live-1", "running").unwrap();
+    let run = shared.db.start_run("live-1", "claude", "opus").unwrap();
+    shared
+        .db
+        .insert_event(run, "tool", r#"{"tool":"Read","text":"src/lib.rs"}"#)
+        .unwrap();
+    shared.db.upsert_task("hold-1", "/repo", None).unwrap();
+    shared.db.set_status("hold-1", "held").unwrap();
+    shared
+        .db
+        .set_hold("hold-1", "after x failed", false)
+        .unwrap();
+    shared.db.upsert_task("queue-1", "/repo", None).unwrap();
+    shared
+        .db
+        .set_retry("queue-1", 1, Some("2026-11-09T16:02:00Z"), "rate limit")
+        .unwrap();
+    shared.db.upsert_task("idle-1", "/repo", None).unwrap();
+    shared.db.set_status("idle-1", "waiting").unwrap();
+    shared.db.upsert_task("done-1", "/repo", None).unwrap();
+    shared.db.set_status("done-1", "done").unwrap();
+
+    let v = shared.status_json();
+    assert!(v.get("groups").is_some(), "{v}");
+    let text = format_status_body(&v, "UTC", false, None, status::GroupFilter::all(), false);
+    let fail = text.find("Failing (").expect(&text);
+    let run = text.find("Running (").expect(&text);
+    let wait = text.find("Waiting (").expect(&text);
+    let done = text.find("Done (").expect(&text);
+    assert!(fail < run && run < wait && wait < done, "{text}");
+    assert!(text.contains("• bad-1 — failed"), "{text}");
+    assert!(text.contains("• live-1 —"), "{text}");
+    assert!(text.contains("• hold-1 — held"), "{text}");
+    assert!(text.contains("• idle-1 — idle"), "{text}");
+    let idle = text.find("• idle-1").unwrap();
+    assert!(
+        idle > done,
+        "stored waiting must be under Done, not Waiting:\n{text}"
+    );
+    assert!(!text.contains("Tasks held="), "{text}");
+    assert!(text.len() < MAX_TEXT, "{}", text.len());
+}
+
+#[test]
+fn cancel_needs_confirm_then_runs() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("acme-1", "/repo", None).unwrap();
+    shared.db.set_status("acme-1", "waiting").unwrap();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/cancel acme-1"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Cancel"));
+    let data = out[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert!(out[0].text.contains("cancelled"));
+    assert_eq!(
+        shared.db.get_task("acme-1").unwrap().unwrap().status,
+        "failed"
+    );
+}
+
+#[test]
+fn cancel_button_only_for_own_assistant_task() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let key = assistant_task_key(42);
+    shared.db.upsert_task(&key, "/repo", None).unwrap();
+    shared.db.set_status(&key, "waiting").unwrap();
+    let other = json!({"callback_query":{"from":{"id":42},"data":"cx:tg7","message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &other).unwrap()[0]
+        .text
+        .contains("not for this chat"));
+    let stranger = json!({"callback_query":{"from":{"id":99},"data":format!("cx:{key}"),"message":{"chat":{"id":99,"type":"private"}}}});
+    assert!(handle_update(&shared, &stranger).unwrap().is_empty());
+    let mine = json!({"callback_query":{"from":{"id":42},"data":format!("cx:{key}"),"message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &mine).unwrap()[0]
+        .text
+        .contains("cancelled"));
+    let m = cancel_markup(&key);
+    assert_eq!(
+        m["inline_keyboard"][0][0]["callback_data"],
+        format!("cx:{key}")
+    );
+    assert!(format!("cx:{key}").len() <= 64);
+}
+
+#[test]
+fn doctor_and_tokens_commands_never_leak_values() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let out = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tokens"}}),
+    )
+    .unwrap();
+    assert!(out[0].text.contains("GitHub tokens"), "{}", out[0].text);
+    assert!(!out[0].text.contains("tok-secret"));
+    let out = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/doctor"}}),
+    )
+    .unwrap();
+    assert!(out[0].text.starts_with("doctor:"), "{}", out[0].text);
+    assert!(!out[0].text.contains("tok-secret"));
+    let cb = json!({"callback_query":{"from":{"id":42},"data":"doctor","message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &cb).unwrap()[0]
+        .text
+        .starts_with("doctor:"));
+}
+
+#[test]
+fn doctor_problems_text_only_bad_lines() {
+    use crate::doctor::{Check, Report, Status};
+    let mk = |n: &str, s: Status| Check {
+        name: n.into(),
+        status: s,
+        detail: "d".into(),
+        hint: Some("h".into()),
+    };
+    let r = Report {
+        checks: vec![
+            mk("a", Status::Ok),
+            mk("b", Status::Warn),
+            mk("c", Status::Fail),
+        ],
+        problems: 2,
+    };
+    let t = doctor_problems_text(&r);
+    assert!(
+        t.contains("warn b") && t.contains("FAIL c") && !t.contains(" a "),
+        "{t}"
+    );
+    let ok = Report {
+        checks: vec![mk("a", Status::Ok)],
+        problems: 0,
+    };
+    assert!(doctor_problems_text(&ok).contains("all 1 checks ok"));
+}
+
+#[test]
+fn bot_commands_include_new_ones() {
+    let p = bot_commands_payload();
+    let names: Vec<&str> = p["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["command"].as_str().unwrap())
+        .collect();
+    for c in [
+        "status",
+        "doctor",
+        "tokens",
+        "tasks",
+        "cancel",
+        "help",
+        "add",
+        "assistant",
+    ] {
+        assert!(names.contains(&c), "{c}");
+    }
+    assert!(!names.iter().any(|c| *c == "sh" || *c == "shell"));
+    assert!(!is_driveable_command("/sh"));
+    assert!(!COMMANDS.contains("/sh"));
+    assert!(COMMANDS.contains("doctor") && COMMANDS.contains("tokens"));
+    assert!(COMMANDS.contains("status [done|failed|running|waiting|idle|all]"));
+    let status_desc = BOT_COMMANDS.iter().find(|(c, _)| *c == "status").unwrap().1;
+    assert!(
+        status_desc.contains("done|failed|running|waiting|idle|all"),
+        "{status_desc}"
+    );
+    assert_eq!(
+        doctor_markup()["inline_keyboard"][0][0]["callback_data"],
+        "doctor"
+    );
+}
+
+#[test]
+fn sanitize_full_does_not_truncate() {
+    let long = "x".repeat(MAX_TEXT * 3);
+    assert_eq!(sanitize_full(&long, &[]).len(), long.len());
+    assert!(sanitize(&long, &[]).len() <= MAX_TEXT + 20);
+}
+
+#[test]
+fn sanitize_strips_token_and_prompts() {
+    let s = sanitize(
+        "token tok-secret ----- atr variable ----- hello",
+        &["tok-secret"],
+    );
+    assert!(!s.contains("tok-secret"));
+    assert!(!s.contains("atr variable"));
+}
+
+#[test]
+fn sanitize_full_redacts_common_token_shapes() {
+    let s = sanitize_full(
+        "bot 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawA \
+         sk-abcdefghijklmnopqrstuvwxyz012345 \
+         TOKEN=supersecretvalue Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        &[],
+    );
+    assert!(!s.contains("AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawA"), "{s}");
+    assert!(!s.contains("sk-abcdefgh"), "{s}");
+    assert!(!s.contains("supersecretvalue"), "{s}");
+    assert!(!s.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"), "{s}");
+    assert_eq!(
+        sanitize_full("listen=127.0.0.1:9 task_key=acme-1", &[]),
+        "listen=127.0.0.1:9 task_key=acme-1"
+    );
+}
+
+#[test]
+fn sanitize_truncates() {
+    let s = sanitize(&"x".repeat(5000), &[]);
+    assert!(s.len() <= MAX_TEXT + 5);
+    assert!(s.contains("truncated"));
+}
+
+#[test]
+fn enable_needs_confirm() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/enable claude"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Enable claude"));
+    assert!(out[0].markup.is_some());
+    let data = out[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert!(out[0].text.contains("enabled claude"));
+    assert_eq!(shared.db.enabled_override("claude").unwrap(), Some(true));
+}
+
+#[test]
+fn daily_summary_has_no_secrets() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let text = daily_summary_text(&shared);
+    assert!(text.contains("daily"));
+    assert!(!text.contains("tok-secret"));
+    assert!(!text.contains("ATR_TEST_TG_TOKEN"));
+}
+
+#[test]
+fn usage_today_uses_timezone() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/usage today"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Usage"), "{}", out[0].text);
+    assert!(out[0].text.contains("UTC"));
+    assert!(out[0].text.contains("today"), "{}", out[0].text);
+    assert!(!out[0].text.contains("in="), "{}", out[0].text);
+}
+
+#[test]
+fn usage_month_includes_savings() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("acme-u", "/repo", None).unwrap();
+    let run = shared.db.start_run("acme-u", "claude", "m").unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    shared
+        .db
+        .insert_usage(
+            run,
+            None,
+            "claude",
+            100,
+            50,
+            800,
+            20,
+            Some(2.05),
+            Some("est"),
+            "{}",
+        )
+        .unwrap();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/usage month"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Usage · month"), "{}", out[0].text);
+    assert!(out[0].text.contains("UTC"), "{}", out[0].text);
+    assert!(out[0].text.contains("• claude"), "{}", out[0].text);
+    assert!(out[0].text.contains("cached 800"), "{}", out[0].text);
+    assert!(!out[0].text.contains("cached="), "{}", out[0].text);
+    assert!(!out[0].text.contains("saved=800"), "{}", out[0].text);
+    assert!(out[0].text.contains("Total"), "{}", out[0].text);
+    assert!(out[0].text.contains("Cache"), "{}", out[0].text);
+    assert!(out[0].text.contains("saved $"), "{}", out[0].text);
+}
+
+fn confirm_and_apply(shared: &Shared, text: &str) -> String {
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":text}});
+    let out = handle_update(shared, &upd).unwrap();
+    assert_eq!(out.len(), 1, "{text}: {out:?}");
+    let data = out[0].markup.as_ref().expect(text)["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let prompt = out[0].text.clone();
+    let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(shared, &cb).unwrap();
+    format!("{prompt}\n---\n{}", out[0].text)
+}
+
+#[test]
+fn config_get_set_and_secrets() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/config get listen"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("127.0.0.1:0"), "{}", out[0].text);
+
+    let unknown = json!({"message":{"chat":{"id":99,"type":"private"},"from":{"id":99},"text":"/config get listen"}});
+    assert!(handle_update(&shared, &unknown).unwrap().is_empty());
+
+    let secret = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/config get telegram.bot_token_env"}});
+    let out = handle_update(&shared, &secret).unwrap();
+    assert!(out[0].text.contains("refused"), "{}", out[0].text);
+    assert!(
+        !out[0].text.contains("ATR_TEST_TG_TOKEN"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("tok-secret"), "{}", out[0].text);
+
+    let set_secret = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/config set telegram.bot_token_env LEAK"}});
+    let out = handle_update(&shared, &set_secret).unwrap();
+    assert!(out[0].text.contains("refused"), "{}", out[0].text);
+    assert!(out[0].markup.is_none());
+
+    let body = confirm_and_apply(&shared, "/config set listen 127.0.0.1:9");
+    assert!(body.contains("127.0.0.1:0"), "{body}");
+    assert!(body.contains("127.0.0.1:9"), "{body}");
+    assert!(body.contains("set listen"), "{body}");
+    assert_eq!(shared.config.read().unwrap().listen, "127.0.0.1:9");
+    assert!(shared.config_path.with_file_name("c.toml.bak").exists());
+
+    let body = confirm_and_apply(&shared, "/config set github.label for:atr");
+    assert!(body.contains("github.label"), "{body}");
+    assert!(body.contains("for:atr"), "{body}");
+    assert_eq!(shared.config.read().unwrap().github.label, "for:atr");
+}
+
+#[test]
+fn providers_add_enable_model_via_config() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    crate::opencode_cfg::set_test_path(Some(
+        shared.config_path.parent().unwrap().join("opencode.json"),
+    ));
+
+    let missing = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/providers add kimi"}});
+    let out = handle_update(&shared, &missing).unwrap();
+    assert!(out[0].text.contains("<key>"), "{}", out[0].text);
+    assert!(out[0].markup.is_none());
+
+    let body = confirm_and_apply(&shared, "/providers add kimi sk-moon-test");
+    assert!(body.contains("(none) →"), "{body}");
+    assert!(body.contains("kind=opencode"), "{body}");
+    assert!(body.contains("preset=kimi"), "{body}");
+    assert!(body.contains("added kimi"), "{body}");
+    assert!(
+        !body.contains("sk-moon-test"),
+        "confirm must not echo the key: {body}"
+    );
+    assert!(shared.config.read().unwrap().provider("kimi").is_some());
+    let cfg_text = std::fs::read_to_string(&shared.config_path).unwrap();
+    assert!(!cfg_text.contains("sk-moon-test"), "{cfg_text}");
+    let shadow =
+        std::fs::read_to_string(shared.config_path.parent().unwrap().join("shadow.env")).unwrap();
+    assert!(shadow.contains("MOONSHOT_API_KEY=sk-moon-test"), "{shadow}");
+    crate::opencode_cfg::set_test_path(None);
+
+    let body = confirm_and_apply(&shared, "/providers model claude sonnet");
+    assert!(
+        body.contains("opus") || body.contains("(unset)") || body.contains("→"),
+        "{body}"
+    );
+    assert!(body.contains("sonnet"), "{body}");
+    assert_eq!(
+        shared
+            .config
+            .read()
+            .unwrap()
+            .provider("claude")
+            .unwrap()
+            .model,
+        "sonnet"
+    );
+
+    let body = confirm_and_apply(&shared, "/providers disable claude");
+    assert!(body.contains("true") || body.contains("false"), "{body}");
+    assert!(body.contains("disabled claude"), "{body}");
+    assert!(
+        !shared
+            .config
+            .read()
+            .unwrap()
+            .provider("claude")
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn ui_sends_public_url_as_html_link() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/ui"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    let t = &out[0].text;
+    assert!(t.starts_with(HTML_MARK), "{t}");
+    assert!(t.contains(r#"<a href="https://ai.t.ts.net/">"#), "{t}");
+    assert!(!t.contains("Local only"), "{t}");
+    assert!(COMMANDS.contains("• ui — dashboard link"));
+    assert!(is_driveable_command("/ui"));
+}
+
+#[test]
+fn ui_reply_escapes_and_flags_local() {
+    let t = ui_reply("https://x/?a=1&b=\"2\"", "127.0.0.1:7420");
+    assert!(t.contains("a=1&amp;b=&quot;2&quot;"), "{t}");
+}
+
+#[test]
+fn help_lists_commands() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/help"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert_eq!(out[0].text, COMMANDS);
+    assert!(out[0].text.contains("Watch\n"), "{}", out[0].text);
+    assert!(out[0].text.contains("Work\n"), "{}", out[0].text);
+    assert!(out[0].text.contains("Control\n"), "{}", out[0].text);
+    assert!(
+        out[0]
+            .text
+            .contains("providers: add · enable · disable · move · model"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("config: get · set"), "{}", out[0].text);
+    assert!(!out[0].text.contains("add|enable"), "{}", out[0].text);
+    assert!(out[0].text.contains("Plain text"), "{}", out[0].text);
+    assert!(!out[0].text.contains("commands:"), "{}", out[0].text);
+    let slashed: Vec<&str> = out[0]
+        .text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '/'))
+        .filter(|t| t.starts_with('/') && t.len() > 1)
+        .collect();
+    assert_eq!(slashed, ["/status"], "{}", out[0].text);
+    assert!(
+        out[0].text.lines().filter(|l| !l.trim().is_empty()).count() <= 16,
+        "help should stay short: {}",
+        out[0].text.lines().count()
+    );
+}
+
+fn add_and_confirm(shared: &Shared, text: &str) -> String {
+    confirm_and_apply(shared, text)
+}
+
+#[test]
+fn add_command_queues_answer_only_task() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add what is 2+2?"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Queue this task?"), "{}", out[0].text);
+    assert!(out[0].text.contains("answer-only"), "{}", out[0].text);
+    assert!(out[0].markup.is_some());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(body.contains("queued"), "{body}");
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].issue, None);
+    assert_eq!(tasks[0].workspace_kind, "none");
+    assert_eq!(tasks[0].source_kind, "telegram");
+    assert!(body.contains("answer-only"), "{body}");
+}
+
+#[test]
+fn add_repo_name_queues_git_task() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[[repo]]
+name = "demo"
+path = "{root}"
+github = "o/demo"
+enabled = true
+[[repo]]
+name = "off"
+path = "{root}"
+github = "o/off"
+enabled = false
+"#,
+    );
+    let root = shared
+        .config
+        .read()
+        .unwrap()
+        .repo_by_name("demo")
+        .unwrap()
+        .path;
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add demo fix the login"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("Queue this task?"), "{}", out[0].text);
+    assert!(out[0].text.contains("repo demo"), "{}", out[0].text);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let body = add_and_confirm(&shared, "/add demo fix the login");
+    assert!(body.contains("queued"), "{body}");
+    assert!(body.contains("repo demo"), "{body}");
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workspace_kind, "git");
+    assert_eq!(tasks[0].source_kind, "telegram");
+    assert_eq!(tasks[0].repo.as_deref(), Some(root.to_str().unwrap()));
+    assert!(tasks[0].provider_hint.is_empty());
+    assert!(tasks[0].model_override.is_empty());
+    assert!(!body.contains("answer-only"), "{body}");
+}
+
+#[test]
+fn add_unknown_first_word_stays_answer_only() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[[repo]]
+name = "demo"
+path = "{root}"
+github = "o/demo"
+"#,
+    );
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add what is 2+2?"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("answer-only"), "{}", out[0].text);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let _ = add_and_confirm(&shared, "/add what is 2+2?");
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workspace_kind, "none");
+    assert!(tasks[0].repo.as_deref().unwrap_or("").is_empty());
+}
+
+#[test]
+fn add_disabled_repo_is_rejected() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[[repo]]
+name = "off"
+path = "{root}"
+github = "o/off"
+enabled = false
+"#,
+    );
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add off do something"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("disabled"), "{}", out[0].text);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn parse_add_flags_host_and_rejects_bad_values() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+host_dir = "{root}/ops"
+[[repo]]
+name = "demo"
+path = "{root}"
+github = "o/demo"
+enabled = true
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    let spec = parse_add_command(
+        &cfg,
+        "/add host --provider claude --model claude-sonnet-5-5 --agent ops fix login",
+    )
+    .unwrap();
+    assert_eq!(spec.workspace, AddWorkspace::Host);
+    assert_eq!(spec.provider.as_deref(), Some("claude"));
+    assert_eq!(spec.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(spec.agent.as_deref(), Some("ops"));
+    assert_eq!(spec.prompt, "fix login");
+    assert!(!spec.check_only);
+    let proof = parse_add_command(&cfg, "/add demo --check-only verify the pr").unwrap();
+    assert!(proof.check_only);
+    assert_eq!(proof.prompt, "verify the pr");
+    assert_eq!(proof.workspace, AddWorkspace::Repo("demo".into()));
+    let repo = parse_add_command(&cfg, "/add demo --provider grok ship it").unwrap();
+    assert_eq!(repo.workspace, AddWorkspace::Repo("demo".into()));
+    assert_eq!(repo.provider.as_deref(), Some("grok"));
+    let mini_prompt = parse_add_command(&cfg, "/add mini say hello").unwrap();
+    assert_eq!(mini_prompt.workspace, AddWorkspace::None);
+    assert_eq!(mini_prompt.prompt, "mini say hello");
+    assert!(parse_add_command(&cfg, "/add --provider nope hi")
+        .unwrap_err()
+        .contains("unknown provider"));
+    assert!(parse_add_command(&cfg, "/add --model claude-sonnet-5-5 hi")
+        .unwrap_err()
+        .contains("provider"));
+    assert!(parse_add_command(&cfg, "/add --provider claude --agent ops hi").is_ok());
+    assert!(parse_add_command(&cfg, "/add --provider grok --agent ops hi").is_ok());
+    let err = parse_add_command(&cfg, "/add --provider claude --banana x hi").unwrap_err();
+    assert!(err.contains("unknown flag"), "{err}");
+    let err = parse_add_command(&cfg, "/add --agent ops hi").unwrap_err();
+    assert!(err.contains("--agent requires --provider"), "{err}");
+    let err = parse_add_command(&cfg, "/add --provider claude --model nope hi").unwrap_err();
+    assert!(
+        err.to_lowercase().contains("model") || err.contains("nope"),
+        "{err}"
+    );
+}
+
+#[test]
+fn parse_add_accepts_unicode_dashes_as_flag_prefix() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+host_dir = "{root}/ops"
+[[provider]]
+name = "spark"
+kind = "opencode"
+cli = "/bin/true"
+"#,
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    for raw in [
+        "/add host --provider spark say ok",
+        "/add host \u{2014}provider spark say ok",
+        "/add host \u{2013}provider spark say ok",
+        "/add host \u{2014}-provider spark say ok",
+        "/add host \u{2013}-provider spark say ok",
+    ] {
+        let spec = parse_add_command(&cfg, raw).unwrap();
+        assert_eq!(spec.workspace, AddWorkspace::Host, "{raw}");
+        assert_eq!(spec.provider.as_deref(), Some("spark"), "{raw}");
+        assert_eq!(spec.prompt, "say ok", "{raw}");
+    }
+    let body = parse_add_command(&cfg, "/add host keep \u{2014}provider in prompt").unwrap();
+    assert_eq!(body.workspace, AddWorkspace::Host);
+    assert!(body.provider.is_none());
+    assert_eq!(body.prompt, "keep \u{2014}provider in prompt");
+}
+
+#[test]
+fn parse_add_mini_selects_repo_when_configured() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[[repo]]
+name = "mini"
+path = "{root}"
+github = "o/mini"
+enabled = true
+"#,
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    let spec = parse_add_command(&cfg, "/add mini ship it").unwrap();
+    assert_eq!(spec.workspace, AddWorkspace::Repo("mini".into()));
+    assert_eq!(spec.prompt, "ship it");
+}
+
+#[test]
+fn add_host_and_provider_pin_queue_after_confirm() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+host_dir = "{root}/ops"
+"#,
+    );
+    shared.config.write().unwrap().task_key_prefix = "scratch".into();
+    let body = add_and_confirm(
+        &shared,
+        "/add host --provider claude --model claude-sonnet-5-5 --agent ops do the thing",
+    );
+    assert!(body.contains("queued"), "{body}");
+    assert!(body.contains("host"), "{body}");
+    assert!(!body.contains("mini"), "{body}");
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workspace_kind, "dir");
+    assert!(tasks[0].repo.as_deref().unwrap().ends_with("/ops"));
+    assert_eq!(tasks[0].provider_hint, "claude");
+    assert_eq!(tasks[0].model_override, "claude-sonnet-5-5");
+    assert_eq!(shared.db.task_agent(&tasks[0].key).unwrap(), "ops");
+    assert!(
+        tasks[0].key.starts_with("host-"),
+        "host tasks must not use scratch-: {}",
+        tasks[0].key
+    );
+    assert!(!tasks[0].key.starts_with("scratch-"), "{}", tasks[0].key);
+    assert!(shared
+        .config
+        .read()
+        .unwrap()
+        .telegram
+        .host_dir
+        .contains("ops"));
+    assert!(std::path::Path::new(tasks[0].repo.as_deref().unwrap()).is_dir());
+}
+
+#[test]
+fn add_host_unicode_dash_uses_host_prefix() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+host_dir = "{root}/ops"
+[[provider]]
+name = "spark"
+kind = "opencode"
+cli = "/bin/true"
+"#,
+    );
+    shared.config.write().unwrap().task_key_prefix = "scratch".into();
+    let confirm = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add host \u{2014}provider spark say ok"}}),
+    )
+    .unwrap();
+    assert!(
+        confirm[0].text.contains("workspace: host"),
+        "{}",
+        confirm[0].text
+    );
+    assert!(
+        confirm[0].text.contains("provider: spark"),
+        "{}",
+        confirm[0].text
+    );
+    assert!(confirm[0].text.contains("say ok"), "{}", confirm[0].text);
+    let body = add_and_confirm(&shared, "/add host \u{2014}provider spark say ok");
+    assert!(body.contains("queued"), "{body}");
+    assert!(body.contains("host"), "{body}");
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].key.starts_with("host-"), "{}", tasks[0].key);
+    assert!(
+        !tasks[0].key.contains("provider-spark"),
+        "flags must not leak into the key: {}",
+        tasks[0].key
+    );
+    assert_eq!(tasks[0].provider_hint, "spark");
+    assert_eq!(tasks[0].workspace_kind, "dir");
+}
+
+#[test]
+fn add_agent_rejected_on_cursor() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[[provider]]
+name = "cursor"
+kind = "cursor"
+cli = "/bin/true"
+"#,
+    );
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add --provider cursor --agent ops hi"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert!(out[0].text.contains("not supported"), "{}", out[0].text);
+    assert!(out[0].markup.is_none());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn typed_add_confirm_rejected_from_wrong_user_or_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add what is 2+2?"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    let yes = out[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stranger = json!({"callback_query":{"from":{"id":99},"data":yes,"message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &stranger).unwrap().is_empty());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let other = json!({"callback_query":{"from":{"id":42},"data":yes,"message":{"chat":{"id":99,"type":"private"}}}});
+    assert!(handle_update(&shared, &other).unwrap().is_empty());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let ok = json!({"callback_query":{"from":{"id":42},"data":yes,"message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &ok).unwrap()[0]
+        .text
+        .contains("queued"));
+    assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn at_provider_routes_one_message_and_assistant_persists() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[telegram.assistant]
+enabled = true
+provider = "grok"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+    );
+    let show =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/assistant"}});
+    let out = handle_update(&shared, &show).unwrap();
+    assert!(out[0].text.contains("config default"), "{}", out[0].text);
+    let set = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/assistant claude"}});
+    let out = handle_update(&shared, &set).unwrap();
+    assert!(out[0].text.contains("claude"), "{}", out[0].text);
+    let show =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/assistant"}});
+    assert!(handle_update(&shared, &show).unwrap()[0]
+        .text
+        .contains("claude"));
+    let bad = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/assistant nope"}});
+    assert!(handle_update(&shared, &bad).unwrap()[0]
+        .text
+        .contains("unknown provider"));
+
+    let at = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"@grok how do I add kimi?"}});
+    let out = handle_update(&shared, &at).unwrap();
+    assert!(out[0].text.contains("on it"), "{}", out[0].text);
+    let t = shared.db.get_task("tg42").unwrap().unwrap();
+    assert_eq!(t.provider_hint, "grok");
+    let pending = shared.db.pending_messages("tg42").unwrap();
+    assert!(pending[0].body.contains("kimi"), "{}", pending[0].body);
+    assert!(!pending[0].body.contains("@grok"), "{}", pending[0].body);
+
+    let unknown =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"@nope hi"}});
+    assert!(handle_update(&shared, &unknown).unwrap()[0]
+        .text
+        .contains("unknown provider"));
+    assert!(is_driveable_command("/assistant"));
+}
+
+#[test]
+fn lockdown_drops_group_chat_even_when_id_allowed() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"group"},"from":{"id":42},"text":"/status"}});
+    assert!(handle_update(&shared, &upd).unwrap().is_empty());
+    let super_g =
+        json!({"message":{"chat":{"id":42,"type":"supergroup"},"from":{"id":42},"text":"/status"}});
+    assert!(handle_update(&shared, &super_g).unwrap().is_empty());
+}
+
+#[test]
+fn lockdown_drops_private_chat_with_wrong_from() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":99},"text":"/status"}});
+    assert!(handle_update(&shared, &upd).unwrap().is_empty());
+}
+
+#[test]
+fn lockdown_drops_callback_from_non_allowed_user() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let cb = json!({"callback_query":{"from":{"id":99},"data":"doctor","message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &cb).unwrap().is_empty());
+}
+
+#[test]
+fn lockdown_handles_allowed_private_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/help"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].text, COMMANDS);
+}
+
+#[test]
+fn free_text_without_assistant_tips_enable() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"how do I add kimi?"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert_eq!(out[0].text, ASSISTANT_OFF_TIP);
+    assert!(out[0].text.contains("Assistant is off"), "{}", out[0].text);
+    assert!(
+        out[0]
+            .text
+            .contains("/config set telegram.assistant.enabled true"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("atr Telegram"), "{}", out[0].text);
+    assert!(shared.db.get_task("tg42").unwrap().is_none());
+}
+
+#[test]
+fn free_text_assistant_submits_and_resumes() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"how do I add kimi?"}});
+    let out = handle_update(&shared, &upd).unwrap();
+    assert_eq!(out[0].text, "⏳ on it…");
+    let task = shared.db.get_task("tg42").unwrap().unwrap();
+    assert_eq!(task.status, "queued");
+    let pending = shared.db.pending_messages("tg42").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].body.contains("kimi"), "{}", pending[0].body);
+
+    shared.db.set_status("tg42", "running").unwrap();
+    let again = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"why did smoke fail?"}});
+    let out = handle_update(&shared, &again).unwrap();
+    assert!(out[0].text.contains("queued"), "{}", out[0].text);
+    assert_eq!(shared.db.pending_messages("tg42").unwrap().len(), 2);
+}
+
+#[test]
+fn unknown_chat_free_text_ignored() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    let upd = json!({"message":{"chat":{"id":99,"type":"private"},"from":{"id":99},"text":"how do I add kimi?"}});
+    assert!(handle_update(&shared, &upd).unwrap().is_empty());
+}
+
+#[test]
+fn parse_atr_commands_only_driveable() {
+    let text = "Add Kimi with the preset.\nATR: /providers add kimi\natr: /config set listen 127.0.0.1:9\n/status\nrm -rf /\nATR: /shell echo hi\n";
+    let cmds = parse_atr_commands(text);
+    assert_eq!(
+        cmds,
+        vec![
+            "/providers add kimi".to_string(),
+            "/config set listen 127.0.0.1:9".to_string(),
+            "/status".to_string()
+        ]
+    );
+}
+
+#[test]
+fn assistant_reply_confirm_old_to_new() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("tg42", "/repo", None).unwrap();
+    let run = shared.db.start_run("tg42", "claude", "opus").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "assistant",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Set listen.\nATR: /config set listen 127.0.0.1:9"}]}}"#,
+        )
+        .unwrap();
+    let outs = assistant_reply(&shared, "tg42", run, "success");
+    assert!(outs[0].text.contains("Set listen"), "{outs:?}");
+    assert!(!outs[0].text.contains("ATR:"), "{outs:?}");
+    let confirm = outs
+        .iter()
+        .find(|o| o.markup.is_some())
+        .expect("confirm button");
+    assert!(confirm.text.contains("127.0.0.1:0"), "{}", confirm.text);
+    assert!(confirm.text.contains("127.0.0.1:9"), "{}", confirm.text);
+    assert!(
+        confirm.text.contains('→') || confirm.text.contains("->"),
+        "{}",
+        confirm.text
+    );
+}
+
+fn queued_non_assistant(shared: &Shared) -> Vec<String> {
+    shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .filter(|t| !is_assistant_key(&t.key))
+        .map(|t| t.key)
+        .collect()
+}
+
+fn assistant_add_proposal(shared: &Shared) -> (Vec<Outgoing>, String, String) {
+    shared.db.upsert_task("tg42", "/repo", None).unwrap();
+    let run = shared.db.start_run("tg42", "claude", "opus").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "assistant",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Sure.\nATR: /add what is 2+2?"}]}}"#,
+        )
+        .unwrap();
+    let outs = assistant_reply(shared, "tg42", run, "success");
+    let confirm = outs
+        .iter()
+        .find(|o| o.markup.is_some())
+        .expect("confirm button");
+    let kb = &confirm.markup.as_ref().unwrap()["inline_keyboard"][0];
+    let yes = kb[0]["callback_data"].as_str().unwrap().to_string();
+    let no = kb[1]["callback_data"].as_str().unwrap().to_string();
+    (outs, yes, no)
+}
+
+#[test]
+fn assistant_add_queues_only_after_confirm() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let (outs, yes, no) = assistant_add_proposal(&shared);
+    let confirm = outs
+        .iter()
+        .find(|o| o.markup.is_some())
+        .expect("confirm button");
+    assert!(
+        confirm.text.contains("Queue this task?"),
+        "{}",
+        confirm.text
+    );
+    assert!(confirm.text.contains("what is 2+2?"), "{}", confirm.text);
+    assert!(confirm.text.contains("workspace:"), "{}", confirm.text);
+    assert!(yes.starts_with("y:"), "{yes}");
+    assert!(no.starts_with("n:"), "{no}");
+    assert!(
+        queued_non_assistant(&shared).is_empty(),
+        "proposed /add must not queue until Confirm"
+    );
+
+    let cancel = json!({"callback_query":{"from":{"id":42},"data":no,"message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &cancel).unwrap();
+    assert!(out[0].text.contains("cancelled"), "{}", out[0].text);
+    assert!(queued_non_assistant(&shared).is_empty());
+
+    let stale = json!({"callback_query":{"from":{"id":42},"data":"y:999999","message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &stale).unwrap();
+    assert!(out[0].text.contains("expired"), "{}", out[0].text);
+    assert!(queued_non_assistant(&shared).is_empty());
+
+    let (_, yes, _) = assistant_add_proposal(&shared);
+    let ok = json!({"callback_query":{"from":{"id":42},"data":yes,"message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &ok).unwrap();
+    assert!(out[0].text.contains("queued"), "{}", out[0].text);
+    assert_eq!(queued_non_assistant(&shared).len(), 1);
+}
+
+#[test]
+fn assistant_add_confirm_rejected_from_wrong_user_or_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let (_, yes, _) = assistant_add_proposal(&shared);
+    let stranger = json!({"callback_query":{"from":{"id":99},"data":yes,"message":{"chat":{"id":42,"type":"private"}}}});
+    assert!(handle_update(&shared, &stranger).unwrap().is_empty());
+    assert!(queued_non_assistant(&shared).is_empty());
+    let other_chat = json!({"callback_query":{"from":{"id":42},"data":yes,"message":{"chat":{"id":99,"type":"private"}}}});
+    assert!(handle_update(&shared, &other_chat).unwrap().is_empty());
+    assert!(queued_non_assistant(&shared).is_empty());
+
+    let ok = json!({"callback_query":{"from":{"id":42},"data":yes,"message":{"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &ok).unwrap();
+    assert!(out[0].text.contains("queued"), "{}", out[0].text);
+    assert_eq!(queued_non_assistant(&shared).len(), 1);
+}
+
+#[test]
+fn assistant_reply_stalled_says_timed_out() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("tg42", "/repo", None).unwrap();
+    let run = shared.db.start_run("tg42", "claude", "opus").unwrap();
+    let outs = assistant_reply(&shared, "tg42", run, "stalled");
+    assert!(outs[0].text.contains("timed out"), "{outs:?}");
+    assert!(!outs[0].text.contains("stalled"), "{outs:?}");
+}
+
+#[test]
+fn assistant_keys_parse_negative_chat() {
+    assert_eq!(assistant_task_key(-100), "tg-100");
+    assert_eq!(chat_from_assistant_key("tg-100"), Some(-100));
+    assert!(is_assistant_key("tg42"));
+    assert!(!is_assistant_key("acme-1"));
+}
+
+mod send_retry {
+    use super::super::*;
+    use std::time::Duration;
+
+    fn fast() -> SendPolicy {
+        SendPolicy::default()
+    }
+
+    #[test]
+    fn success_first_try_sends_once() {
+        let mut calls = 0;
+        let mut sleeps = vec![];
+        let r = retry_send(
+            &fast(),
+            "tok",
+            || {
+                calls += 1;
+                SendOutcome::Sent
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(r, Ok(1));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn transient_then_success_with_backoff() {
+        let mut calls = 0;
+        let mut sleeps = vec![];
+        let r = retry_send(
+            &fast(),
+            "tok",
+            || {
+                calls += 1;
+                if calls < 3 {
+                    SendOutcome::Retry {
+                        msg: "timed out".into(),
+                        after: None,
+                    }
+                } else {
+                    SendOutcome::Sent
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(r, Ok(3));
+        assert_eq!(sleeps, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    fn gives_up_after_max_attempts_and_redacts_token() {
+        let mut calls = 0;
+        let r = retry_send(
+            &fast(),
+            "SECRET",
+            || {
+                calls += 1;
+                SendOutcome::Retry {
+                    msg: "https://x/botSECRET/sendMessage timed out".into(),
+                    after: None,
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 4);
+        let e = r.unwrap_err();
+        assert!(!e.contains("SECRET"), "{e}");
+    }
+
+    #[test]
+    fn fatal_not_retried() {
+        let mut calls = 0;
+        let r = retry_send(
+            &fast(),
+            "t",
+            || {
+                calls += 1;
+                classify_status(400, r#"{"ok":false}"#)
+            },
+            |_| {},
+        );
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn honors_retry_after_and_total_bound() {
+        let o = classify_status(429, r#"{"ok":false,"parameters":{"retry_after":7}}"#);
+        assert!(
+            matches!(o, SendOutcome::Retry { after: Some(d), .. } if d == Duration::from_secs(7))
+        );
+        let mut sleeps = vec![];
+        let mut calls = 0;
+        let r = retry_send(
+            &fast(),
+            "t",
+            || {
+                calls += 1;
+                if calls == 1 {
+                    classify_status(429, r#"{"parameters":{"retry_after":7}}"#)
+                } else {
+                    SendOutcome::Sent
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(r, Ok(2));
+        assert_eq!(sleeps, vec![Duration::from_secs(7)]);
+        // retry_after beyond the total budget: give up without sleeping
+        let mut slept = false;
+        let r = retry_send(
+            &fast(),
+            "t",
+            || classify_status(429, r#"{"parameters":{"retry_after":120}}"#),
+            |_| slept = true,
+        );
+        assert!(r.is_err());
+        assert!(!slept);
+    }
+
+    #[test]
+    fn five_xx_is_retryable() {
+        assert!(matches!(
+            classify_status(502, "bad gateway"),
+            SendOutcome::Retry { .. }
+        ));
+        assert!(matches!(
+            classify_status(403, "forbidden"),
+            SendOutcome::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn read_timeout_is_not_retried_connect_is() {
+        let o = classify_transport(ureq::ErrorKind::Io, "timed out reading response".into());
+        assert!(matches!(o, SendOutcome::Fatal(_)));
+        let mut calls = 0;
+        let _ = retry_send(
+            &fast(),
+            "t",
+            || {
+                calls += 1;
+                classify_transport(ureq::ErrorKind::Io, "timed out reading response".into())
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 1, "ambiguous read timeout must not double-send");
+        assert!(matches!(
+            classify_transport(ureq::ErrorKind::ConnectionFailed, "refused".into()),
+            SendOutcome::Retry { .. }
+        ));
+        assert!(matches!(
+            classify_transport(ureq::ErrorKind::Dns, "dns".into()),
+            SendOutcome::Retry { .. }
+        ));
+    }
+
+    #[test]
+    fn markdown_renders_to_telegram_html() {
+        let h = markdown_to_telegram_html(
+            "# Title\n**bold** and `a<b>` & [x](https://e.com)\n```\nfn x() -> i32 {}\n```",
+        );
+        assert_eq!(h, "<b>Title</b>\n<b>bold</b> and <code>a&lt;b&gt;</code> &amp; <a href=\"https://e.com\">x</a>\n<pre>\nfn x() -&gt; i32 {}\n</pre>");
+        assert_eq!(
+            markdown_to_telegram_html("2 * 3 ** x <tag>"),
+            "2 * 3 ** x &lt;tag&gt;"
+        );
+        assert_eq!(
+            markdown_to_telegram_html("```\nopen"),
+            "<pre>\nopen\n</pre>"
+        );
+    }
+
+    #[test]
+    fn interim_texts_are_short() {
+        assert_eq!(provider_label("claude", "opus"), "claude (opus)");
+        assert_eq!(provider_label("claude", ""), "claude");
+        assert_eq!(
+            interim_working_text(Some("claude (opus)")),
+            "⏳ claude (opus) is on it…"
+        );
+        assert_eq!(interim_working_text(None), "⏳ on it…");
+        assert_eq!(interim_done_text("claude", 6, true), "✓ claude · 6s");
+        assert!(INTERIM_QUEUED_TEXT.starts_with(INTERIM_PREFIX));
+    }
+
+    #[test]
+    fn poll_client_timeout_exceeds_long_poll() {
+        assert!(poll_http_timeout() > Duration::from_secs(LONG_POLL_SECS));
+    }
+
+    #[test]
+    fn strip_bot_mention_preserves_at_in_arguments() {
+        assert_eq!(
+            strip_bot_mention("/add@mybot repo fix user@example.com"),
+            "/add repo fix user@example.com"
+        );
+        assert_eq!(
+            strip_bot_mention("/remember email is rimas@example.com"),
+            "/remember email is rimas@example.com"
+        );
+        assert_eq!(strip_bot_mention("/status@mybot"), "/status");
+    }
+
+    #[test]
+    fn parse_atr_commands_ignores_fenced_code_blocks() {
+        let reply = "Done.\n```\n/add repo ignored example\nATR: /status\n```\n/tasks\n";
+        assert_eq!(parse_atr_commands(reply), vec!["/tasks"]);
+    }
+
+    #[test]
+    fn pending_sweeps_expired_and_drops_lock() {
+        let stale_id = next_id();
+        {
+            let mut map = pending().lock().unwrap();
+            map.insert(
+                stale_id,
+                Pending {
+                    chat_id: 77,
+                    action: Action::Pause,
+                    expires: Instant::now() - Duration::from_secs(5),
+                },
+            );
+        }
+        let fresh_id = insert_pending(77, Action::Resume);
+        {
+            let map = pending().lock().unwrap();
+            assert!(!map.contains_key(&stale_id));
+            assert!(map.contains_key(&fresh_id));
+        }
+        assert!(take_pending(fresh_id, 999).is_none());
+        // Re-insert for matching chat and verify take removes it cleanly.
+        let fresh_id2 = insert_pending(77, Action::Resume);
+        assert!(take_pending(fresh_id2, 77).is_some());
+        assert!(take_pending(fresh_id2, 77).is_none());
+    }
+
+    #[test]
+    fn poll_backoff_respects_exponential_and_retry_after() {
+        assert_eq!(poll_backoff_delay(1, None), Duration::from_secs(2));
+        assert_eq!(poll_backoff_delay(2, None), Duration::from_secs(4));
+        assert_eq!(poll_backoff_delay(3, None), Duration::from_secs(8));
+        assert_eq!(poll_backoff_delay(10, None), Duration::from_secs(60));
+        assert_eq!(poll_backoff_delay(1, Some(15)), Duration::from_secs(15));
+        assert_eq!(poll_backoff_delay(1, Some(300)), Duration::from_secs(120));
+    }
+}

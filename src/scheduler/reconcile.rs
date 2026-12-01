@@ -1,0 +1,363 @@
+use super::*;
+
+/// Visible on the task while it waits to resume after an atr restart.
+pub(super) const RESTART_RESULT: &str = "interrupted by atr restart; resuming";
+
+/// Startup only: re-queue a task whose in-flight turn died only because the
+/// previous `atr serve` exited. One resume per task; a second restart, a
+/// missing worktree, or a prepare/setup failure (no open run) still fails.
+pub fn recover_restart_orphans(shared: &Shared) -> Result<usize> {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    if !cfg.restart.resume {
+        return Ok(0);
+    }
+    let mut n = 0;
+    for r in shared.db.open_runs()? {
+        if try_resume_restart_orphan(shared, &r)? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow) -> Result<bool> {
+    if crate::util::lock_or_recover(&shared.inflight).contains_key(&run.task_key) {
+        return Ok(false);
+    }
+    if !serve_dispatches(&run.task_key) {
+        return Ok(false);
+    }
+    if run.owner_alive() {
+        return Ok(false);
+    }
+    if run.pid.filter(|p| *p > 0).is_some_and(pid_alive) {
+        return Ok(false);
+    }
+    let Some(task) = shared.db.get_task(&run.task_key)? else {
+        return Ok(false);
+    };
+    if task.status == "held" || !task.hold_reason.is_empty() {
+        return Ok(false);
+    }
+    if last_finished_was_restarted(&shared.db, &run.task_key, run.id)? {
+        tracing::warn!(
+            task = %run.task_key,
+            run = run.id,
+            "restart resume already used; leaving orphan to fail"
+        );
+        // Drop the previous "resuming" note so reconcile's fail reason is visible.
+        if task.result_text == RESTART_RESULT {
+            let _ = shared.db.set_task_result(&run.task_key, "", "", None);
+        }
+        // A continue queued by the first resume must not requeue the task
+        // after this fail (window between start_run and mark_consumed).
+        drop_restart_continue(shared, &run.task_key)?;
+        return Ok(false);
+    }
+    if !worktree_present(&task) {
+        tracing::warn!(
+            task = %run.task_key,
+            run = run.id,
+            "restart resume skipped; worktree missing"
+        );
+        return Ok(false);
+    }
+    shared.db.finish_run(run.id, "restarted", Some(-2))?;
+    if shared.db.pending_messages(&run.task_key)?.is_empty() {
+        shared
+            .db
+            .enqueue_message(&run.task_key, prompt::RESTART_CONTINUE, "restart")?;
+    }
+    let _ = shared
+        .db
+        .set_task_result(&run.task_key, RESTART_RESULT, "", None);
+    shared.db.set_status(&run.task_key, "queued")?;
+    reserve_restart_pool_slot(shared, &task, &run.provider);
+    tracing::info!(
+        task = %run.task_key,
+        run = run.id,
+        worktree = %task.worktree.as_deref().unwrap_or(""),
+        "resuming task interrupted by atr restart"
+    );
+    Ok(true)
+}
+
+/// Keep the pool directory this task was using so a task dispatched after
+/// restart cannot check it out before the resume runs.
+pub(super) fn reserve_restart_pool_slot(shared: &Shared, task: &crate::db::Task, provider: &str) {
+    let Some(wt) = task.worktree.as_deref().filter(|w| !w.is_empty()) else {
+        return;
+    };
+    let path = std::path::Path::new(wt);
+    if !worktree::is_pool_worktree(path) {
+        return;
+    }
+    let Some(slot) = worktree::slot_from_pool_path(path, provider) else {
+        return;
+    };
+    match shared.db.hold_pool_slot(&task.key, slot, path, &[]) {
+        Ok(true) => tracing::info!(task = %task.key, slot, "kept pool slot across restart"),
+        Ok(false) => tracing::warn!(
+            task = %task.key,
+            slot,
+            "pool slot held by another live task; resume will take a free slot"
+        ),
+        Err(e) => tracing::warn!(task = %task.key, "pool slot hold: {e:#}"),
+    }
+}
+
+pub(super) fn last_finished_was_restarted(db: &Db, key: &str, except_run_id: i64) -> Result<bool> {
+    let last = db
+        .list_runs(Some(key))?
+        .into_iter()
+        .rev()
+        .find(|r| r.id != except_run_id && r.outcome.is_some());
+    Ok(last.and_then(|r| r.outcome).as_deref() == Some("restarted"))
+}
+
+pub(super) fn worktree_present(task: &crate::db::Task) -> bool {
+    match task.worktree.as_deref() {
+        Some(p) if !p.is_empty() => std::path::Path::new(p).exists(),
+        _ => false,
+    }
+}
+
+pub(super) fn drop_restart_continue(shared: &Shared, key: &str) -> Result<()> {
+    for m in shared.db.pending_messages(key)? {
+        if m.source == "restart" {
+            shared.db.mark_consumed(&[m.id], 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Startup only: a run left open by a previous `atr serve` whose CLI is still
+/// alive (serve was SIGKILLed; the CLI runs in its own process group) would
+/// keep the task `running` forever with nobody reading its output. Kill it
+/// when the PID still looks like that provider's CLI, so `reconcile` fails it.
+pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut n = 0;
+    for r in shared.db.open_runs()? {
+        if crate::util::lock_or_recover(&shared.inflight).contains_key(&r.task_key) {
+            continue;
+        }
+        if r.owner_alive() {
+            tracing::info!(
+                run = r.id,
+                task = %r.task_key,
+                owner_pid = r.owner_pid,
+                "leaving open run; owner process is still alive"
+            );
+            continue;
+        }
+        let Some(pid) = r.pid.filter(|p| *p > 0) else {
+            continue;
+        };
+        if !pid_alive(pid) {
+            continue;
+        }
+        let Some(p) = cfg.provider(&r.provider) else {
+            continue;
+        };
+        if !pid_looks_like(pid, &p.cli) {
+            tracing::warn!(
+                run = r.id,
+                pid,
+                "open run PID alive but not the provider CLI; leaving it"
+            );
+            continue;
+        }
+        tracing::warn!(run = r.id, task = %r.task_key, pid, "killing orphaned CLI from a previous serve");
+        crate::runner::terminate_tree_now(pid as u32);
+        n += 1;
+    }
+    if n > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    Ok(n)
+}
+
+pub(super) fn pid_looks_like(pid: i64, cli: &std::path::Path) -> bool {
+    let want = cli
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if want.is_empty() {
+        return false;
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).contains(&want),
+        _ => false,
+    }
+}
+
+/// Runs `reconcile` every minute so a task whose CLI died outside the
+/// scheduler's view does not stay `running` until the next restart.
+pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = shared.db.touch_owner();
+        match reconcile(&shared) {
+            Ok(n) if n > 0 => tracing::warn!(n, "reconciled orphan runs"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reconcile: {e:#}"),
+        }
+    }
+}
+
+/// Fail an open run (`outcome` NULL) whose CLI is dead or never started.
+/// In-flight runs owned by this process are left alone. Does not overwrite
+/// a non-empty `tasks.result_text` (that may be an older success).
+pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
+    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+        return Ok(false);
+    }
+    let me = crate::owner::current();
+    if shared
+        .db
+        .task_owner(key)?
+        .is_some_and(|o| o.is_alive() && o != me)
+    {
+        return Ok(false);
+    }
+    let Some(run_id) = shared.db.open_run_for_task(key)? else {
+        return Ok(false);
+    };
+    let runs = shared.db.list_runs(Some(key))?;
+    let Some(r) = runs.into_iter().rev().find(|row| row.id == run_id) else {
+        return Ok(false);
+    };
+    if r.owner_alive() && r.owner_pid != Some(me.pid) {
+        return Ok(false);
+    }
+    let alive = r.pid.filter(|p| *p > 0).is_some_and(pid_alive);
+    if alive {
+        return Ok(false);
+    }
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) {
+        return crate::selfheal::reap_dead_run(shared, key, &r);
+    }
+    tracing::warn!(
+        run = r.id,
+        task = %key,
+        pid = ?r.pid,
+        "reclaiming dead or never-started run"
+    );
+    shared.db.finish_run(run_id, "failed", Some(-1))?;
+    if let Ok(Some(t)) = shared.db.get_task(key) {
+        if t.status == "running" {
+            shared.db.set_status(key, "failed")?;
+        }
+        if t.result_text.is_empty() {
+            let _ = shared
+                .db
+                .set_task_result(key, "orphaned run (process gone)", "", None);
+        }
+    }
+    Ok(true)
+}
+
+/// After a zombie is closed, pending messages must become `queued` or
+/// `runnable_keys` (status IN queued/waiting) will never see them.
+pub fn requeue_if_pending(shared: &Shared, key: &str) -> Result<bool> {
+    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+        return Ok(false);
+    }
+    if shared.db.open_run_for_task(key)?.is_some() {
+        return Ok(false);
+    }
+    if shared.db.pending_messages(key)?.is_empty() {
+        return Ok(false);
+    }
+    // Human-needed `held` / `needs_attention` must survive serve restart
+    // and self-heal. `queue_unless_running` would otherwise flip them queued.
+    if shared
+        .db
+        .get_task(key)?
+        .is_some_and(|t| t.status == "held" || t.status == "needs_attention")
+    {
+        return Ok(false);
+    }
+    shared.db.queue_unless_running(key)
+}
+
+pub fn reconcile(shared: &Shared) -> Result<usize> {
+    let runs = shared.db.open_runs()?;
+    let mut n = 0;
+    let mut touched: Vec<String> = Vec::new();
+    for r in runs {
+        if reclaim_dead_open_run(shared, &r.task_key)? {
+            n += 1;
+            touched.push(r.task_key);
+        }
+    }
+    for t in shared.db.list_tasks()? {
+        if t.status != "running" {
+            continue;
+        }
+        if crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key) {
+            continue;
+        }
+        let me = crate::owner::current();
+        if shared
+            .db
+            .task_owner(&t.key)?
+            .is_some_and(|o| o.is_alive() && o != me)
+        {
+            continue;
+        }
+        let alive = match shared.db.open_run_for_task(&t.key)? {
+            Some(_) => shared
+                .db
+                .list_runs(Some(&t.key))?
+                .into_iter()
+                .rev()
+                .find(|r| r.ended.is_none())
+                .map(|r| {
+                    let other_owner = r.owner_alive() && r.owner_pid != Some(me.pid);
+                    other_owner || r.pid.filter(|p| *p > 0).is_some_and(pid_alive)
+                })
+                .unwrap_or(false),
+            None => false,
+        };
+        if alive {
+            continue;
+        }
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        if cfg.selfheal.enabled
+            && cfg.selfheal.reap
+            && serve_dispatches(&t.key)
+            && shared.db.open_run_for_task(&t.key)?.is_none()
+            && crate::selfheal::reap_running_without_run(shared, &t)?
+        {
+            n += 1;
+            touched.push(t.key);
+            continue;
+        }
+        tracing::warn!(task = %t.key, "reconciling orphaned running task");
+        if let Ok(Some(run_id)) = shared.db.open_run_for_task(&t.key) {
+            let _ = shared.db.finish_run(run_id, "failed", Some(-1));
+        }
+        if t.result_text.is_empty() {
+            let _ = shared.db.set_task_result(
+                &t.key,
+                "orphaned running task (process gone or workspace setup failed)",
+                "",
+                None,
+            );
+        }
+        shared.db.set_status(&t.key, "failed")?;
+        n += 1;
+        touched.push(t.key);
+    }
+    for key in touched {
+        let _ = requeue_if_pending(shared, &key);
+    }
+    Ok(n)
+}

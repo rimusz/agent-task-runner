@@ -1,45 +1,17 @@
 use crate::app::Shared;
 use crate::config::{expand_path, Config};
 use crate::db::{now_rfc3339, Db, ShadowResult};
+use crate::github::{ingest_parsed_comments, parse_slurped_comments, Issue};
 use crate::handoff;
 use crate::providers::cache_hit_ratio;
 use anyhow::{bail, Context, Result};
 use jiff::{SignedDuration, Timestamp};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
-
-#[derive(Debug, Deserialize)]
-struct Label {
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Issue {
-    number: i64,
-    title: String,
-    body: Option<String>,
-    #[serde(default)]
-    labels: Vec<Label>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Comment {
-    id: i64,
-    body: Option<String>,
-    user: Option<User>,
-}
-
-#[derive(Debug, Deserialize)]
-struct User {
-    login: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-}
 
 pub fn shadow_key(cfg: &Config, issue: i64) -> String {
     let prefix = if cfg.shadow.key_prefix.is_empty() {
@@ -607,55 +579,17 @@ async fn ingest_comments(
         );
         return Ok(());
     }
-    let comments: Vec<Comment> = if out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-        Vec::new()
-    } else if let Ok(pages) = serde_json::from_slice::<Vec<Vec<Comment>>>(&out.stdout) {
-        pages.into_iter().flatten().collect()
-    } else {
-        serde_json::from_slice(&out.stdout)?
-    };
-    let cursor = shared
-        .db
-        .comment_cursor(key)?
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let mut max_id = cursor;
-    for c in comments {
-        if c.id <= cursor {
-            continue;
-        }
-        max_id = max_id.max(c.id);
-        if c.user
-            .as_ref()
-            .and_then(|u| u.kind.as_deref())
-            .is_some_and(|t| t.eq_ignore_ascii_case("bot"))
-        {
-            continue;
-        }
-        let login = c
-            .user
-            .as_ref()
-            .and_then(|u| u.login.clone())
-            .unwrap_or_else(|| "unknown".into());
-        let body = c.body.unwrap_or_default();
-        if body.trim().is_empty() {
-            continue;
-        }
-        let text = format!("GitHub comment by {login}:\n{body}");
-        shared.submit(
-            key,
-            &text,
-            "shadow-comment",
-            Some(repo_path),
-            Some(number),
-            true,
-            false,
-        )?;
-    }
-    if max_id > cursor {
-        shared.db.set_comment_cursor(key, &max_id.to_string())?;
-    }
-    Ok(())
+    let comments = parse_slurped_comments(&out.stdout)?;
+    ingest_parsed_comments(
+        shared,
+        key,
+        number,
+        comments,
+        "shadow-comment",
+        Some(repo_path),
+        true,
+        false,
+    )
 }
 
 pub fn record_after_run(

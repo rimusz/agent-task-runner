@@ -1,0 +1,540 @@
+use super::*;
+
+// ------------------------------------------------------------- pure logic
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Avail {
+    Free,
+    /// Running or holding a coding (non-proof) task: usable for a proof lane
+    /// only when no worker is free.
+    CodingBusy,
+    /// Running or holding a proof lane: takes nothing new.
+    ProofBusy,
+    /// Down, unreachable, locked, outside its window, host gated, auth failing.
+    Blocked(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerView {
+    pub avail: Avail,
+    /// Running tasks plus hub lanes not yet finished. Lower is preferred.
+    pub load: usize,
+    pub ios: bool,
+    pub android: bool,
+}
+
+impl WorkerView {
+    fn can(&self, lane: Option<&str>) -> bool {
+        match lane {
+            Some("ios") => self.ios,
+            Some("android") => self.android,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick {
+    /// `None` = the whole issue (coding).
+    pub lane: Option<&'static str>,
+    /// Index into the worker views.
+    pub worker: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Nothing can take it right now; the intake label stays.
+    Wait,
+    Assign(Vec<Pick>),
+}
+
+/// One proof-lane task key: issue, `ios`/`android`, and retry round (1 = no `-rN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofLaneKey {
+    pub issue: i64,
+    pub lane: &'static str,
+    pub round: u32,
+}
+
+/// `mini-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
+/// `nixer-app-11-ios` → issue 11, lane ios, round 1.
+///
+/// A trailing `-rN` is the round. The token before the lane is a git sha when
+/// it is 7 or more hex characters, and that token is not the issue number even
+/// when it is all digits (`mini-345-47835836-ios` is issue 345, not 47835836).
+/// The issue is the rightmost all-digit segment of at most 6 digits before that.
+pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
+    let (stem, round) = match key.rsplit_once("-r") {
+        Some((head, tail))
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail.chars().all(|c| c.is_ascii_digit())
+                && (head.ends_with("-ios") || head.ends_with("-android")) =>
+        {
+            (head, tail.parse::<u32>().ok()?)
+        }
+        _ => (key, 1),
+    };
+    let (lane, issue_stem) = if let Some(s) = stem.strip_suffix("-ios") {
+        ("ios", s)
+    } else {
+        let s = stem.strip_suffix("-android")?;
+        ("android", s)
+    };
+    if issue_stem.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = issue_stem.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 && is_sha_token(parts[parts.len() - 1]) {
+        parts.pop();
+    }
+    let issue = parts.iter().rev().find_map(|seg| {
+        if (1..=6).contains(&seg.len()) && seg.chars().all(|c| c.is_ascii_digit()) {
+            seg.parse::<i64>().ok()
+        } else {
+            None
+        }
+    })?;
+    Some(ProofLaneKey { issue, lane, round })
+}
+
+pub(super) fn is_sha_token(seg: &str) -> bool {
+    seg.len() >= 7 && seg.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(super) fn is_proof_key(key: &str) -> bool {
+    parse_proof_lane_key(key).is_some() || key.ends_with("-ios") || key.ends_with("-android")
+}
+
+/// `status_repo` is the name workers put on `/status`: a `[[repo]]` name,
+/// an `owner/name` slug, or a checkout path. `{name}-atr` is the same repo.
+pub(super) fn repo_names_match(status_repo: &str, repo_name: &str) -> bool {
+    let status_repo = status_repo.trim();
+    let repo_name = repo_name.trim();
+    if status_repo.is_empty() || repo_name.is_empty() {
+        return false;
+    }
+    if status_repo.eq_ignore_ascii_case(repo_name) {
+        return true;
+    }
+    let base = status_repo
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(status_repo);
+    if base.eq_ignore_ascii_case(repo_name) {
+        return true;
+    }
+    base.strip_suffix("-atr")
+        .is_some_and(|s| s.eq_ignore_ascii_case(repo_name))
+}
+
+/// Order candidates: free before coding-busy, then lighter load, then config order.
+pub(super) fn ranked(views: &[WorkerView], ok: impl Fn(&WorkerView) -> bool) -> Vec<usize> {
+    let tier = |v: &WorkerView| match v.avail {
+        Avail::Free => 0,
+        Avail::CodingBusy => 1,
+        _ => 9,
+    };
+    let mut idx: Vec<usize> = (0..views.len())
+        .filter(|i| tier(&views[*i]) < 9 && ok(&views[*i]))
+        .collect();
+    idx.sort_by_key(|i| (tier(&views[*i]), views[*i].load, *i));
+    idx
+}
+
+pub(super) fn free_only(views: &[WorkerView], lane: Option<&str>) -> Vec<usize> {
+    ranked(views, |v| v.avail == Avail::Free && v.can(lane))
+}
+
+/// Who gets what. Pure.
+///
+/// * Coding: one worker, only a free one. Never a worker running a proof.
+/// * Proof, two free workers: iOS and Android split across them.
+/// * Proof, one usable worker: both lanes to it.
+/// * Nobody: wait (the intake label stays).
+pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
+    match kind {
+        IntakeKind::Coding => match free_only(views, None).first() {
+            Some(w) => Decision::Assign(vec![Pick {
+                lane: None,
+                worker: *w,
+            }]),
+            None => Decision::Wait,
+        },
+        IntakeKind::Proof => {
+            let ios_free = free_only(views, Some("ios"));
+            let and_free = free_only(views, Some("android"));
+            for a in &ios_free {
+                if let Some(b) = and_free.iter().find(|b| *b != a) {
+                    return Decision::Assign(vec![
+                        Pick {
+                            lane: Some("ios"),
+                            worker: *a,
+                        },
+                        Pick {
+                            lane: Some("android"),
+                            worker: *b,
+                        },
+                    ]);
+                }
+            }
+            // Not two free workers: one worker takes both lanes if it can.
+            let both = ranked(views, |v| v.ios && v.android);
+            if let Some(w) = both.first() {
+                return Decision::Assign(vec![
+                    Pick {
+                        lane: Some("ios"),
+                        worker: *w,
+                    },
+                    Pick {
+                        lane: Some("android"),
+                        worker: *w,
+                    },
+                ]);
+            }
+            // No single worker covers both (capabilities differ): per lane.
+            let ios = ranked(views, |v| v.ios);
+            let and = ranked(views, |v| v.android);
+            match (ios.first(), and.first()) {
+                (Some(a), Some(b)) => Decision::Assign(vec![
+                    Pick {
+                        lane: Some("ios"),
+                        worker: *a,
+                    },
+                    Pick {
+                        lane: Some("android"),
+                        worker: *b,
+                    },
+                ]),
+                _ => Decision::Wait,
+            }
+        }
+    }
+}
+
+/// A healthy worker for one lane that is not `exclude` (used to move a lane).
+/// Free workers only: moving onto a busy host just relocates the problem.
+pub fn pick_other(views: &[WorkerView], lane: Option<&str>, exclude: usize) -> Option<usize> {
+    free_only(views, lane).into_iter().find(|i| *i != exclude)
+}
+
+/// Availability of one worker from its `/status` (None = unreachable), the
+/// hub's own unfinished lanes on it, and the clock. Pure.
+pub fn view_for(
+    w: &WorkerEntry,
+    status: Option<&Value>,
+    hub_lanes: &[HubLane],
+    hm: (u32, u32),
+) -> WorkerView {
+    let blocked = |why: &str| WorkerView {
+        avail: Avail::Blocked(why.into()),
+        load: 0,
+        ios: false,
+        android: false,
+    };
+    if !w.enabled {
+        return blocked("disabled");
+    }
+    if !w.in_window(hm) {
+        return blocked("outside its daytime window");
+    }
+    let Some(st) = status else {
+        return blocked("unreachable");
+    };
+    if st.pointer("/github_auth/level").and_then(|v| v.as_str()) == Some("fail") {
+        return blocked("GitHub auth failing");
+    }
+    if st.get("intake_paused").and_then(|v| v.as_bool()) == Some(true) {
+        return blocked("intake paused");
+    }
+    if w.runner_lock && st.pointer("/runner_lock/held").and_then(|v| v.as_bool()) == Some(true) {
+        return blocked("runner lock held");
+    }
+    if st
+        .pointer("/host/waiting")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return blocked("host gate (load or memory)");
+    }
+    // Live capabilities veto the config; an older worker without the field
+    // is trusted as configured.
+    let cap = |lane: &str| {
+        w.can(lane)
+            && st
+                .pointer(&format!("/capabilities/{lane}"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+    };
+    let mut running: Vec<String> = st
+        .get("running")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(tasks) = st.get("tasks").and_then(|v| v.as_array()) {
+        for t in tasks {
+            if t.get("status").and_then(|s| s.as_str()) == Some("running") {
+                if let Some(k) = t.get("key").and_then(|k| k.as_str()) {
+                    if !running.iter().any(|r| r == k) {
+                        running.push(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let inflight: i64 = st
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.get("inflight").and_then(|n| n.as_i64()))
+                .sum()
+        })
+        .unwrap_or(0);
+    let mine: Vec<&HubLane> = hub_lanes
+        .iter()
+        .filter(|l| l.worker == w.name && l.state == "assigned")
+        .collect();
+    let proof = running.iter().any(|k| is_proof_key(k)) || mine.iter().any(|l| l.kind == "proof");
+    let coding = mine.iter().any(|l| l.kind == "coding")
+        || running.iter().any(|k| !is_proof_key(k))
+        || inflight > 0;
+    let avail = if proof {
+        Avail::ProofBusy
+    } else if coding {
+        Avail::CodingBusy
+    } else {
+        Avail::Free
+    };
+    WorkerView {
+        avail,
+        load: running.len().max(inflight.max(0) as usize) + mine.len(),
+        ios: cap("ios"),
+        android: cap("android"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneOutcome {
+    /// Not started, queued, running, or an automatic retry is pending.
+    Pending,
+    Passed(String),
+    Failed(String),
+}
+
+pub(super) const FAIL_OUTCOMES: [&str; 8] = [
+    "failed",
+    "stalled",
+    "error",
+    "task_timeout",
+    "unavailable",
+    "interrupted",
+    "reaped",
+    "cancelled",
+];
+
+/// The lane's task on a worker, read from its `/status`: `(task key, outcome)`.
+///
+/// `/status` lists tasks newest first. The first match is the current head,
+/// so an older round later in the list does not win.
+///
+/// A proof lane matches when the key parses to this issue and lane
+/// (`mini-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
+/// is that number and the key ends with `-{lane}`. The repo may be the watch
+/// name, `owner/name`, or a checkout path ending in the name or `{name}-atr`.
+/// An empty repo is accepted only when the key itself parses to this lane.
+/// The whole-issue lane ignores proof keys. Plan/reflect tasks never match.
+pub fn lane_outcome(
+    status: &Value,
+    repo_name: &str,
+    issue: i64,
+    lane: Option<&str>,
+) -> (Option<String>, LaneOutcome) {
+    lane_outcome_since(status, repo_name, issue, lane, None)
+}
+
+/// Like [`lane_outcome`], ignoring tasks whose `updated` timestamp is strictly
+/// older than `since` (prevents stale prior-cycle runs from closing a fresh cycle).
+pub fn lane_outcome_since(
+    status: &Value,
+    repo_name: &str,
+    issue: i64,
+    lane: Option<&str>,
+    since: Option<&str>,
+) -> (Option<String>, LaneOutcome) {
+    let Some(tasks) = status.get("tasks").and_then(|v| v.as_array()) else {
+        return (None, LaneOutcome::Pending);
+    };
+    let since_ts = since.and_then(crate::rfc3339::parse);
+    let found = tasks.iter().find(|t| {
+        if !task_matches_lane(t, repo_name, issue, lane) {
+            return false;
+        }
+        if let Some(cutoff) = since_ts {
+            if let Some(updated) = t
+                .get("updated")
+                .and_then(|u| u.as_str())
+                .and_then(crate::rfc3339::parse)
+            {
+                if updated < cutoff {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    let Some(t) = found else {
+        return (None, LaneOutcome::Pending);
+    };
+    let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let key = s("key").to_string();
+    let status_s = s("status");
+    let outcome = s("last_outcome");
+    let why = s("why");
+    let retrying = !s("retry_next_at").is_empty();
+    let line = |fallback: &str| {
+        let t = if !why.is_empty() {
+            why
+        } else if !outcome.is_empty() {
+            outcome
+        } else {
+            fallback
+        };
+        t.chars().take(200).collect::<String>()
+    };
+    let res = match status_s {
+        _ if retrying => LaneOutcome::Pending,
+        "failed" | "needs_attention" | "cancelled" => LaneOutcome::Failed(line(status_s)),
+        "done" | "waiting" => {
+            if FAIL_OUTCOMES.contains(&outcome) {
+                LaneOutcome::Failed(line(outcome))
+            } else {
+                LaneOutcome::Passed(line(status_s))
+            }
+        }
+        _ => LaneOutcome::Pending,
+    };
+    (Some(key), res)
+}
+
+pub(super) fn task_matches_lane(
+    t: &Value,
+    repo_name: &str,
+    issue: i64,
+    lane: Option<&str>,
+) -> bool {
+    let key = t.get("key").and_then(|k| k.as_str()).unwrap_or("");
+    let role = t.get("role").and_then(|r| r.as_str()).unwrap_or("worker");
+    if !(role == "worker" || role.is_empty()) || t.get("parent").is_some_and(|p| !p.is_null()) {
+        return false;
+    }
+    let parsed = parse_proof_lane_key(key);
+    let status_repo = t.get("repo").and_then(|r| r.as_str()).unwrap_or("");
+    let repo_ok = repo_names_match(status_repo, repo_name)
+        || (status_repo.is_empty()
+            && parsed
+                .as_ref()
+                .is_some_and(|p| p.issue == issue && lane == Some(p.lane)));
+    if !repo_ok {
+        return false;
+    }
+    match lane {
+        Some(l) => {
+            let by_key = parsed
+                .as_ref()
+                .is_some_and(|p| p.issue == issue && p.lane == l);
+            let by_field = t.get("issue").and_then(|i| i.as_i64()) == Some(issue)
+                && key.ends_with(&format!("-{l}"));
+            by_key || by_field
+        }
+        None => !is_proof_key(key) && t.get("issue").and_then(|i| i.as_i64()) == Some(issue),
+    }
+}
+
+pub(super) fn lane_name(l: &HubLane) -> &str {
+    if l.lane.is_empty() {
+        "task"
+    } else {
+        &l.lane
+    }
+}
+
+/// The single end-wake text. Pure.
+pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) -> String {
+    let mut out = format!(
+        "atr-hub: {repo}#{issue} {verdict}\nissue: https://github.com/{repo}/issues/{issue}"
+    );
+    for l in lanes {
+        let key = if l.task_key.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", l.task_key)
+        };
+        let detail = if l.detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", l.detail.chars().take(200).collect::<String>())
+        };
+        out.push_str(&format!(
+            "\n{}: {} {}{key}{detail}",
+            lane_name(l),
+            l.worker,
+            l.state
+        ));
+    }
+    out
+}
+
+/// `failed` when any lane has finally failed. `passed` when every lane passed.
+/// A proof issue (any non-empty lane, or `kind = proof`) passes only once both
+/// `ios` and `android` rows exist, so one observed success cannot wake before
+/// the other lane has been seen. A fail does not wait for the sibling.
+pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
+    if lanes.is_empty() {
+        return None;
+    }
+    if lanes.iter().any(|l| l.state == "failed") {
+        return Some("failed");
+    }
+    let proof = lanes
+        .iter()
+        .any(|l| l.kind == "proof" || !l.lane.is_empty());
+    if proof {
+        let has_ios = lanes.iter().any(|l| l.lane == "ios");
+        let has_android = lanes.iter().any(|l| l.lane == "android");
+        if !has_ios || !has_android {
+            return None;
+        }
+    }
+    if lanes.iter().all(|l| l.state == "passed") {
+        return Some("passed");
+    }
+    None
+}
+
+pub(super) struct ObservedTask {
+    pub(super) repo: String,
+    pub(super) issue: i64,
+    pub(super) lane: String,
+    pub(super) round: u32,
+    pub(super) key: String,
+    pub(super) worker: String,
+    pub(super) label: String,
+    /// `needs_attention` / in flight: owed a wake even with no `updated`.
+    pub(super) live: bool,
+    /// `updated` within [`OBSERVED_FRESH_HOURS`], so a missed finish or fail
+    /// is still caught.
+    pub(super) fresh: bool,
+}
+
+pub(super) fn updated_is_fresh(updated: Option<jiff::Timestamp>) -> bool {
+    let Some(updated) = updated else {
+        return false;
+    };
+    let age = jiff::Timestamp::now().duration_since(updated);
+    age <= jiff::SignedDuration::from_hours(OBSERVED_FRESH_HOURS)
+}

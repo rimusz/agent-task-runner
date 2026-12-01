@@ -1,7 +1,6 @@
 use crate::config::{default_atr_dir, expand_path, paths_eq, Config};
 use crate::util::current_bin;
 use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -107,7 +106,7 @@ pub fn launchd_label_for(config_path: &Path) -> String {
     let canon = config_path
         .canonicalize()
         .unwrap_or_else(|_| config_path.to_path_buf());
-    let hex = format!("{:x}", Sha256::digest(canon.to_string_lossy().as_bytes()));
+    let hex = crate::util::sha256_hex(canon.to_string_lossy().as_bytes());
     format!("{LAUNCHD_LABEL}.{}", &hex[..8])
 }
 

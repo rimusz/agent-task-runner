@@ -87,7 +87,7 @@ impl Env {
             backup: backup_dir(),
             tmp,
             _tmp_guard: Some(td),
-            current: env!("CARGO_PKG_VERSION").to_string(),
+            current: env!("ATR_VERSION").to_string(),
             skills_install: None,
         })
     }
@@ -623,8 +623,7 @@ mod tests {
     }
 
     fn sha_hex(data: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(data))
+        crate::util::sha256_hex(data)
     }
 
     fn release(dir: &Path, ver: &str, content: &[u8], sha_override: Option<&str>) -> Routes {
