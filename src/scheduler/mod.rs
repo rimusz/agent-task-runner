@@ -468,6 +468,10 @@ pub(super) fn finish_plan(
 pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
     let reason = format!("{err:#}");
     tracing::error!(task = %key, "run failed: {reason}");
+    {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        crate::runnerlock::release_for_task(&cfg, key);
+    }
     let _ = shared.db.release_pool_slots(key);
     if let Ok(Some(run_id)) = shared.db.open_run_for_task(key) {
         let _ = shared.db.finish_run(run_id, "failed", Some(-1));

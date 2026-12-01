@@ -170,7 +170,7 @@ On the hub the `[[repo]] label` must list only that host's own worker labels (`a
 
 Read-only, no secrets (also shown to anyone who can already read `/status`):
 
-- `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started` files). `held` = the dir exists and its pid is alive; a dead pid is `stale` (free). A lock dir with no readable pid counts as held.
+- `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
 
 ## Security

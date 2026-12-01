@@ -47,6 +47,11 @@ covers orphans after a serve death. `[restart] resume = false` turns restart
 recovery off; self-heal still re-queues a dead serve-owned process once unless
 `selfheal.reap = false`. `atr selfheal status` and
 `~/.local/state/atr/health.json` show the last checks.
+When `[host] runner_lock_path` is set, the end of a task and serve shutdown
+stop the dev server attributed to that task and remove the lock directory if
+this task owns it. A stale lock (dead pid, or an owner task that is terminal or
+gone) is cleared on the status, self-heal, and gc passes. An empty path is left
+unset.
 New starts — after `[retry]` backoff, `after:` deps, and the
 `[host]` gate — go through `try_start_run` so `max_parallel` counts live
 owned open runs across processes in a `BEGIN IMMEDIATE` transaction

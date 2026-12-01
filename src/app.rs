@@ -606,6 +606,10 @@ impl Shared {
             let _ = self.db.release_pool_slots(key);
             crate::util::lock_or_recover(&self.inflight).remove(key);
             let _ = crate::deps::hold_dependents(&self.db, key);
+            {
+                let cfg = crate::util::read_or_recover(&self.config).clone();
+                crate::runnerlock::release_for_task(&cfg, key);
+            }
             return Ok(());
         }
         if let Some(task) = self.db.get_task(key)? {
@@ -625,6 +629,10 @@ impl Shared {
             self.db.set_status(key, "failed")?;
             let _ = self.db.release_pool_slots(key);
             let _ = crate::deps::hold_dependents(&self.db, key);
+            {
+                let cfg = crate::util::read_or_recover(&self.config).clone();
+                crate::runnerlock::release_for_task(&cfg, key);
+            }
             Ok(())
         } else {
             bail!("unknown task {key}")
@@ -929,7 +937,7 @@ impl Shared {
             "tasks": task_vals,
             "groups": groups,
             "host": host,
-            "runner_lock": crate::hostcaps::runner_lock(&cfg.host.runner_lock_path).to_json(),
+            "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "retry": {
                 "enabled": cfg.retry.enabled,
@@ -1007,6 +1015,8 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
     }
     let (cfg, listener, addr) = prepare_serve(&shared, true).await?;
     tracing::info!(%addr, "atr listening");
+    // A previous serve may have been SIGKILLed after the lock dir was removed.
+    crate::runnerlock::maintain(&cfg, &shared.db);
     if cfg.dashboard.enabled {
         let port = addr.port();
         tracing::info!(
@@ -1046,6 +1056,10 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
     let heal = shared.clone();
     let hub = shared.clone();
 
+    // Dropped on every exit, including an HTTP error. Main already selects on
+    // SIGTERM and Ctrl-C (`shutdown_signal`); this guard reaps in-flight
+    // dev servers when that arm (or any other) ends `serve`.
+    let _stop = ServeShutdown(shared.clone());
     tokio::select! {
         r = axum::serve(listener, http::router(http)) => r?,
         _ = scheduler::reconcile_loop(rec) => {}
@@ -1065,6 +1079,14 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct ServeShutdown(Arc<Shared>);
+
+impl Drop for ServeShutdown {
+    fn drop(&mut self) {
+        crate::runnerlock::shutdown_serve(&self.0);
+    }
 }
 
 async fn shutdown_signal() {

@@ -60,6 +60,7 @@ pub fn tick(shared: &Shared) -> Result<TickReport> {
         return Ok(TickReport::default());
     }
     let mut report = TickReport::default();
+    crate::runnerlock::maintain(&cfg, &shared.db);
     if cfg.selfheal.reap {
         let n = scheduler::reconcile(shared)?;
         if n > 0 {
@@ -141,6 +142,7 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
     if auto_requeue_used(&shared.db, key, run.id)? {
         return exhaust(shared, key, run, REAP_EXHAUSTED);
     }
+    crate::runnerlock::release_for_task(&cfg, key);
     shared.db.finish_run(run.id, "reaped", Some(-2))?;
     if shared.db.pending_messages(key)?.is_empty() {
         shared
@@ -211,6 +213,10 @@ fn exhaust(shared: &Shared, key: &str, run: &RunRow, reason: &str) -> Result<boo
 }
 
 fn exhaust_task(shared: &Shared, key: &str, reason: &str) -> Result<bool> {
+    {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        crate::runnerlock::release_for_task(&cfg, key);
+    }
     let _ = shared.db.set_task_result(key, reason, "", None);
     shared.db.set_status(key, "needs_attention")?;
     record(shared, "needs_attention", key, reason);

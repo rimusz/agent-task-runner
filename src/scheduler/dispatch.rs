@@ -270,6 +270,10 @@ pub(super) fn repo_inflight_count(
 /// result/diff, so the failure survives log rotation and can be learned from.
 pub fn record_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db::Task) {
     let key = task.key.as_str();
+    // The per-task cap runs after the CLI has already exited. The lock
+    // directory may already be gone; release still stops pids recorded
+    // while the run was alive.
+    crate::runnerlock::release_for_task(cfg, key);
     let provider = task
         .provider
         .clone()

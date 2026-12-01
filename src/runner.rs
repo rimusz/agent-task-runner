@@ -354,6 +354,9 @@ pub async fn run_cli(
         && fork_from.is_none()
         && !cfg.dry_run
     {
+        // Drop reaps setsid leftovers and releases the runner lock, including
+        // when this grok stdio run is cancelled or times out.
+        let _track = crate::runnerlock::RunTrack::start(cfg, task_key, inflight_pid.clone());
         let dir = crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command)?;
         let hook = format!("http://{}/hooks", cfg.listen.trim());
         return crate::grok_stdio::run(
@@ -471,6 +474,12 @@ pub async fn run_cli(
             *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
+
+    // Lives until this function returns, so heartbeat kill, run wall-clock,
+    // startup timeout, cancel, and a normal exit all reap. `seen_descendants`
+    // alone misses a setsid process that was reparented to pid 1 after the
+    // lock directory was removed.
+    let _track = crate::runnerlock::RunTrack::start(cfg, task_key, inflight_pid.clone());
 
     let mut child = crate::util::retry_exec_busy(|| cmd.spawn())
         .with_context(|| format!("spawn {} ({})", spec.program.display(), provider.name))?;
@@ -675,6 +684,12 @@ pub async fn run_cli(
                 seen_descendants = next_desc;
                 let grew = tree_activity_grew(&last_activity, &now_act);
                 last_activity = now_act;
+                // The select wakes on the earlier of heartbeat and run cap.
+                // A cap that elapsed during the activity sample must stay
+                // `run_timeout`, not a stall.
+                if started.elapsed() >= run_cap {
+                    continue;
+                }
                 if silence_is_live(saw_output, grew, files) {
                     tracing::debug!(
                         provider = %provider.name,

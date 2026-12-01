@@ -1,0 +1,1506 @@
+//! Release `[host] runner_lock_path` and stop the dev server a task started.
+//!
+//! atr does not create this mkdir lock (host tooling does). It records the
+//! lock's pids and the CLI's descendants while the run is alive, including a
+//! `setsid` process that has been reparented to pid 1. Every terminal path
+//! reaps that set. A lock directory that is already gone does not drop the
+//! recorded pids. A configured lock is stale when its pid is dead or its
+//! `owner` task is terminal or missing; `/status`, self-heal, and the gc tick
+//! then stop those pids and remove the directory.
+
+use crate::config::Config;
+use crate::db::Db;
+use crate::hostcaps::RunnerLock;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const MAX_TRACKED: usize = 2000;
+
+static OPS: Mutex<()> = Mutex::new(());
+
+fn lock_ops() -> std::sync::MutexGuard<'static, ()> {
+    crate::util::lock_or_recover(&OPS)
+}
+
+/// Samples the lock and the CLI tree until the run ends, then releases once.
+pub struct RunTrack {
+    cfg: Config,
+    key: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunTrack {
+    pub fn start(cfg: &Config, task_key: &str, pid: Arc<Mutex<Option<u32>>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg_thread = cfg.clone();
+        let key = task_key.to_string();
+        let stop_thread = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("atr-runner-lock".into())
+            .spawn(move || sample_loop(cfg_thread, key, pid, stop_thread))
+            .ok();
+        Self {
+            cfg: cfg.clone(),
+            key: task_key.to_string(),
+            stop,
+            handle,
+        }
+    }
+}
+
+impl Drop for RunTrack {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        } else {
+            release_for_task(&self.cfg, &self.key);
+        }
+    }
+}
+
+fn sample_loop(cfg: Config, key: String, pid: Arc<Mutex<Option<u32>>>, stop: Arc<AtomicBool>) {
+    let mut seen: BTreeMap<u32, Option<String>> = BTreeMap::new();
+    let mut port = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let batch = collect(&cfg, &key, inflight_pid(&pid));
+        {
+            let _g = lock_ops();
+            merge_persist(&cfg, &key, &mut seen, &mut port, &batch);
+        }
+        for _ in 0..5 {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let batch = collect(&cfg, &key, inflight_pid(&pid));
+    let _g = lock_ops();
+    merge_persist(&cfg, &key, &mut seen, &mut port, &batch);
+    release_locked(&cfg, &key);
+}
+
+fn inflight_pid(pid: &Mutex<Option<u32>>) -> u32 {
+    pid.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(0)
+}
+
+struct Batch {
+    pids: Vec<u32>,
+    port: Option<u16>,
+    owned: bool,
+}
+
+fn collect(cfg: &Config, key: &str, root: u32) -> Batch {
+    let mut pids = Vec::new();
+    if root > 1 {
+        pids.extend(crate::runner::descendant_pids(root));
+    }
+    let mut port = None;
+    let mut owned = false;
+    let path = &cfg.host.runner_lock_path;
+    if !path.as_os_str().is_empty() {
+        if let Some(meta) = read_meta(path) {
+            if meta.owner == key {
+                owned = true;
+                pids.extend(meta.pids.iter().copied());
+                for pid in &meta.pids {
+                    pids.extend(crate::runner::descendant_pids(*pid));
+                }
+                port = meta.port;
+                if let Some(port) = port {
+                    pids.extend(listener_pids(port));
+                }
+            }
+        }
+    }
+    Batch { pids, port, owned }
+}
+
+fn merge_persist(
+    cfg: &Config,
+    key: &str,
+    seen: &mut BTreeMap<u32, Option<String>>,
+    port: &mut Option<u16>,
+    batch: &Batch,
+) {
+    let protected = protected_pids();
+    for pid in &batch.pids {
+        note(seen, *pid, &protected);
+    }
+    if batch.owned {
+        if let Some(p) = batch.port {
+            *port = Some(p);
+        }
+    }
+    if !seen.is_empty() || port.is_some() {
+        write_persist(cfg, key, seen, *port);
+    }
+}
+
+fn note(seen: &mut BTreeMap<u32, Option<String>>, pid: u32, protected: &HashSet<u32>) {
+    if pid <= 1 || protected.contains(&pid) {
+        return;
+    }
+    if seen.len() >= MAX_TRACKED && !seen.contains_key(&pid) {
+        return;
+    }
+    seen.entry(pid).or_insert_with(|| pid_identity(pid));
+}
+
+/// Stop attributed dev-server processes and remove the lock dir when this task owns it.
+pub fn release_for_task(cfg: &Config, key: &str) {
+    let _g = lock_ops();
+    release_locked(cfg, key);
+}
+
+fn release_locked(cfg: &Config, key: &str) {
+    let mut attr = load_attr(cfg, key);
+    let path = &cfg.host.runner_lock_path;
+    let mut owned = false;
+    if !path.as_os_str().is_empty() {
+        if let Some(meta) = read_meta(path) {
+            if meta.owner == key {
+                owned = true;
+                let protected = protected_pids();
+                for pid in meta.pids {
+                    note(&mut attr, pid, &protected);
+                    for child in crate::runner::descendant_pids(pid) {
+                        note(&mut attr, child, &protected);
+                    }
+                }
+                if let Some(port) = meta.port {
+                    for pid in listener_pids(port) {
+                        note(&mut attr, pid, &protected);
+                    }
+                }
+            }
+        }
+    }
+    stop_pids(key, &attr, cfg.kill_grace);
+    if owned {
+        remove_if_owner(path, key);
+    }
+    clear_persist(cfg, key);
+}
+
+/// `/status` view. A stale lock is logged and removed after the snapshot is taken,
+/// so this answer still reports `stale=true` for the directory that was just cleared.
+pub fn status_snapshot(db: &Db, cfg: &Config) -> RunnerLock {
+    let _g = lock_ops();
+    let snap = classify(db, &cfg.host.runner_lock_path);
+    if snap.stale {
+        clean_stale_locked(cfg, db);
+    }
+    snap
+}
+
+/// Reap persisted pids whose task is no longer in flight, then clear a stale lock.
+pub fn maintain(cfg: &Config, db: &Db) {
+    let _g = lock_ops();
+    reap_abandoned_locked(cfg, db);
+    sweep_releasing_for(cfg);
+    let snap = classify(db, &cfg.host.runner_lock_path);
+    if snap.stale {
+        clean_stale_locked(cfg, db);
+    }
+}
+
+/// Serve shutdown: stop in-flight CLI trees, then the same release as a task end.
+pub fn shutdown_serve(shared: &crate::app::Shared) {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let inflight: Vec<(String, u32)> = crate::util::lock_or_recover(&shared.inflight)
+        .iter()
+        .map(|(key, info)| {
+            let pid = info
+                .kill
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .filter(|p| *p > 0)
+                .unwrap_or(info.pid);
+            (key.clone(), pid)
+        })
+        .collect();
+    let self_pid = std::process::id();
+    for (key, pid) in &inflight {
+        if *pid > 1 && *pid != self_pid {
+            crate::runner::terminate_tree_now(*pid);
+        }
+        release_for_task(&cfg, key);
+    }
+    maintain(&cfg, &shared.db);
+}
+
+fn reap_abandoned_locked(cfg: &Config, db: &Db) {
+    let dir = reap_dir(cfg);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut keys = Vec::new();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            continue;
+        }
+        if let Some(key) = read_task_key(&path) {
+            keys.push(key);
+        }
+    }
+    for key in keys {
+        if task_run_live(db, &key) {
+            continue;
+        }
+        release_locked(cfg, &key);
+    }
+}
+
+fn task_run_live(db: &Db, key: &str) -> bool {
+    let Ok(Some(task)) = db.get_task(key) else {
+        return false;
+    };
+    if task.status != "running" && task.status != "queued" {
+        return false;
+    }
+    match db.open_run_for_task(key) {
+        Ok(Some(id)) => match db.list_runs(Some(key)) {
+            Ok(rows) => rows
+                .iter()
+                .find(|r| r.id == id)
+                .is_none_or(|r| r.owner_alive()),
+            Err(_) => true,
+        },
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Live,
+    Terminal,
+    Missing,
+    Unknown,
+    None,
+}
+
+fn fate(db: &Db, owner: Option<&str>) -> Fate {
+    let Some(key) = owner.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Fate::None;
+    };
+    match db.get_task(key) {
+        Ok(Some(task)) => match task.status.as_str() {
+            "running" | "queued" => Fate::Live,
+            _ => Fate::Terminal,
+        },
+        Ok(None) => Fate::Missing,
+        Err(_) => Fate::Unknown,
+    }
+}
+
+fn classify(db: &Db, path: &Path) -> RunnerLock {
+    let mut lock = crate::hostcaps::runner_lock(path);
+    if !lock.configured {
+        return lock;
+    }
+    match fate(db, lock.owner.as_deref()) {
+        Fate::Terminal | Fate::Missing => {
+            lock.held = false;
+            lock.stale = true;
+        }
+        Fate::Live | Fate::Unknown | Fate::None => {}
+    }
+    lock
+}
+
+fn clean_stale_locked(cfg: &Config, db: &Db) {
+    let path = &cfg.host.runner_lock_path;
+    let snap = classify(db, path);
+    if !snap.stale || path.as_os_str().is_empty() || !path.is_dir() {
+        return;
+    }
+    let owner = snap.owner.clone().unwrap_or_default();
+    let reason = match fate(db, snap.owner.as_deref()) {
+        Fate::Terminal | Fate::Missing => "terminal-owner",
+        _ => "dead-pid",
+    };
+    tracing::info!(
+        reason,
+        owner = %owner,
+        path = %path.display(),
+        "runner lock stale"
+    );
+    if let Some(meta) = read_meta(path) {
+        let protected = protected_pids();
+        let mut attr = BTreeMap::new();
+        for pid in meta.pids {
+            note(&mut attr, pid, &protected);
+            for child in crate::runner::descendant_pids(pid) {
+                note(&mut attr, child, &protected);
+            }
+        }
+        if let Some(port) = meta.port {
+            for pid in listener_pids(port) {
+                note(&mut attr, pid, &protected);
+            }
+        }
+        stop_pids(&owner, &attr, cfg.kill_grace);
+    }
+    let again = classify(db, path);
+    if again.stale && again.owner.clone().unwrap_or_default() == owner {
+        remove_if_owner_raw(path, &owner);
+    }
+}
+
+fn stop_pids(key: &str, attr: &BTreeMap<u32, Option<String>>, grace: Duration) {
+    let protected = protected_pids();
+    let mut kill = Vec::new();
+    for (pid, ident) in attr {
+        if *pid <= 1 || protected.contains(pid) || !still_same(*pid, ident) {
+            continue;
+        }
+        kill.push(*pid);
+        for child in crate::runner::descendant_pids(*pid) {
+            if child <= 1 || protected.contains(&child) {
+                continue;
+            }
+            if attr.get(&child).is_some_and(|id| !still_same(child, id)) {
+                continue;
+            }
+            if crate::db::pid_alive(i64::from(child)) {
+                kill.push(child);
+            }
+        }
+    }
+    kill.sort_unstable();
+    kill.dedup();
+    if kill.is_empty() {
+        return;
+    }
+    let list = kill
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(task = %key, pids = %list, "stopped task dev server");
+    crate::runner::reap_leftovers_now(&kill, grace);
+}
+
+fn still_same(pid: u32, stored: &Option<String>) -> bool {
+    if pid <= 1 || !crate::db::pid_alive(i64::from(pid)) {
+        return false;
+    }
+    match stored {
+        None => true,
+        Some(expected) => pid_identity(pid).as_deref() == Some(expected.as_str()),
+    }
+}
+
+struct LockMeta {
+    owner: String,
+    pids: Vec<u32>,
+    port: Option<u16>,
+}
+
+fn read_meta(path: &Path) -> Option<LockMeta> {
+    if !path.is_dir() {
+        return None;
+    }
+    let owner = read_field(path, "owner").unwrap_or_default();
+    let mut pids = Vec::new();
+    for name in ["pid", "task_pid", "metro_pids"] {
+        if let Some(text) = read_field(path, name) {
+            pids.extend(parse_pids(&text));
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    let port =
+        read_field(path, "metro_port").and_then(|s| s.parse::<u16>().ok().filter(|p| *p > 0));
+    Some(LockMeta { owner, pids, port })
+}
+
+fn read_field(dir: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(dir.join(name)).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(120).collect())
+}
+
+fn parse_pids(text: &str) -> Vec<u32> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|pid| *pid > 1)
+        .collect()
+}
+
+fn remove_if_owner(path: &Path, key: &str) -> bool {
+    let owner = read_meta(path).map(|m| m.owner).unwrap_or_default();
+    if owner != key {
+        return false;
+    }
+    remove_if_owner_raw(path, key)
+}
+
+fn remove_if_owner_raw(path: &Path, owner: &str) -> bool {
+    let Some(meta) = read_meta(path) else {
+        return false;
+    };
+    if meta.owner != owner {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dest = parent.join(format!("{name}.releasing-{}-{nanos}", std::process::id()));
+    if fs::rename(path, &dest).is_err() {
+        return false;
+    }
+    let _ = fs::remove_dir_all(&dest);
+    sweep_releasing(parent, &name);
+    tracing::info!(path = %path.display(), task = %owner, "released runner lock");
+    true
+}
+
+fn sweep_releasing_for(cfg: &Config) {
+    let path = &cfg.host.runner_lock_path;
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    sweep_releasing(parent, &name.to_string_lossy());
+}
+
+fn sweep_releasing(parent: &Path, lock_name: &str) {
+    let prefix = format!("{lock_name}.releasing-");
+    let Ok(rd) = fs::read_dir(parent) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_dir_all(ent.path());
+        }
+    }
+}
+
+fn protected_pids() -> HashSet<u32> {
+    let mut set = HashSet::new();
+    let mut cur = std::process::id();
+    set.insert(cur);
+    for _ in 0..32 {
+        match parent_pid(cur) {
+            Some(pp) if pp > 1 && set.insert(pp) => cur = pp,
+            _ => break,
+        }
+    }
+    set
+}
+
+fn pid_identity(pid: u32) -> Option<String> {
+    crate::owner::process_start_token(i64::from(pid))
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // After `comm`: state, ppid, ...
+        let after = text.rsplit_once(')')?.1;
+        return after.split_whitespace().nth(1)?.parse().ok();
+    }
+    let mut cmd = std::process::Command::new("ps");
+    cmd.args(["-o", "ppid=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null());
+    let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(5)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    crate::util::truncate_utf8(&text, 64)
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn reap_dir(cfg: &Config) -> PathBuf {
+    cfg.state_db
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("runner-reap")
+}
+
+fn reap_path(cfg: &Config, key: &str) -> PathBuf {
+    reap_dir(cfg).join(sanitize(key))
+}
+
+fn sanitize(key: &str) -> String {
+    let s: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "_".into()
+    } else {
+        s
+    }
+}
+
+fn write_persist(cfg: &Config, key: &str, seen: &BTreeMap<u32, Option<String>>, port: Option<u16>) {
+    let path = reap_path(cfg, key);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut body = format!("task={key}\n");
+    if let Some(port) = port {
+        body.push_str(&format!("port={port}\n"));
+    }
+    for (pid, ident) in seen {
+        match ident {
+            Some(ident) if !ident.is_empty() => body.push_str(&format!("{pid} {ident}\n")),
+            _ => body.push_str(&format!("{pid}\n")),
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+fn clear_persist(cfg: &Config, key: &str) {
+    let path = reap_path(cfg, key);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("tmp"));
+}
+
+fn load_attr(cfg: &Config, key: &str) -> BTreeMap<u32, Option<String>> {
+    let mut map = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(reap_path(cfg, key)) else {
+        return map;
+    };
+    for line in text.lines() {
+        if line.starts_with("task=") || line.starts_with("port=") || line.is_empty() {
+            continue;
+        }
+        let (pid_s, ident) = match line.split_once(|c: char| c.is_whitespace()) {
+            Some((pid_s, rest)) => (pid_s, rest.trim().to_string()),
+            None => (line, String::new()),
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        map.insert(pid, if ident.is_empty() { None } else { Some(ident) });
+    }
+    map
+}
+
+fn read_task_key(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("task=") {
+            let key = rest.trim();
+            if !key.is_empty() {
+                return Some(key.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Inodes of TCP listeners on `port` from a `/proc/net/tcp` table.
+fn listen_inodes(text: &str, port: u16) -> Vec<u64> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 || !cols[3].eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some(hex_port) = cols[1].rsplit_once(':').map(|(_, p)| p) else {
+            continue;
+        };
+        let Ok(found) = u16::from_str_radix(hex_port, 16) else {
+            continue;
+        };
+        if found != port {
+            continue;
+        }
+        if let Ok(inode) = cols[9].parse::<u64>() {
+            if inode > 0 {
+                out.push(inode);
+            }
+        }
+    }
+    out
+}
+
+fn listener_pids(port: u16) -> Vec<u32> {
+    if Path::new("/proc/net/tcp").is_file() || Path::new("/proc/net/tcp6").is_file() {
+        let mut inodes = Vec::new();
+        if let Ok(text) = fs::read_to_string("/proc/net/tcp") {
+            inodes.extend(listen_inodes(&text, port));
+        }
+        if let Ok(text) = fs::read_to_string("/proc/net/tcp6") {
+            inodes.extend(listen_inodes(&text, port));
+        }
+        return pids_for_inodes(&inodes);
+    }
+    lsof_listeners(port)
+}
+
+fn pids_for_inodes(inodes: &[u64]) -> Vec<u32> {
+    if inodes.is_empty() {
+        return Vec::new();
+    }
+    let want: HashSet<String> = inodes.iter().map(|i| format!("socket:[{i}]")).collect();
+    let mut found = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for ent in rd.flatten() {
+        let Some(pid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(ent.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            if target.to_str().is_some_and(|s| want.contains(s)) {
+                found.push(pid);
+                break;
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+fn lsof_listeners(port: u16) -> Vec<u32> {
+    let mut cmd = std::process::Command::new("lsof");
+    cmd.args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .stdin(std::process::Stdio::null());
+    let Ok(out) = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(5)) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid > 1)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{InFlight, Shared};
+    use crate::runner::RunResult;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex as StdMutex;
+
+    struct KillOnDrop(StdMutex<Vec<u32>>);
+
+    impl KillOnDrop {
+        fn new() -> Self {
+            Self(StdMutex::new(Vec::new()))
+        }
+
+        fn track(&self, pid: u32) {
+            self.0.lock().unwrap().push(pid);
+        }
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            for pid in self.0.get_mut().unwrap().drain(..) {
+                if pid > 1 {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                        libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+                    }
+                }
+            }
+        }
+    }
+
+    struct World {
+        kills: KillOnDrop,
+        cfg: Config,
+        shared: Arc<Shared>,
+        worktree: PathBuf,
+        lock: PathBuf,
+        pidfile: PathBuf,
+        errfile: PathBuf,
+        key: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            if let Ok(text) = fs::read_to_string(&self.pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGKILL);
+                            libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct Limits {
+        startup: &'static str,
+        heartbeat: &'static str,
+        run: &'static str,
+    }
+
+    fn world(mode: &str, lock_on: bool, limits: Limits) -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let worktree = root.join("wt");
+        let orphan = root.join("orphan-cwd");
+        let lock = root.join("runner.lock");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(root.join("p.md"), "p\n").unwrap();
+        let state_db = root.join("state.db");
+        let key = "mini-345-2de198ed-ios".to_string();
+        let pidfile = root.join("orphan.pid");
+        let errfile = root.join("agent-error.txt");
+        let cfg_path = root.join("cfg.toml");
+        let reap = state_db
+            .parent()
+            .unwrap()
+            .join("runner-reap")
+            .join(sanitize(&key));
+        let cli = write_agent(
+            &root, &lock, &reap, &pidfile, &errfile, &orphan, &worktree, &key, mode,
+        );
+        let host = if lock_on {
+            format!("runner_lock_path = \"{}\"\n", lock.display())
+        } else {
+            String::new()
+        };
+        let toml = format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+system_prompt_file = "{root}/p.md"
+kill_grace = "200ms"
+[host]
+{host}
+[github]
+poll_interval = "60s"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+model = "test-model"
+max_parallel = 1
+heartbeat_timeout = "{heartbeat}"
+run_timeout = "{run}"
+[provider.health]
+startup_timeout = "{startup}"
+heartbeat_timeout = "{heartbeat}"
+stall_resumes = 0
+unhealthy_cooldown = "20s"
+"#,
+            db = state_db.display(),
+            root = root.display(),
+            host = host,
+            cli = cli.display(),
+            heartbeat = limits.heartbeat,
+            run = limits.run,
+            startup = limits.startup,
+        );
+        fs::write(&cfg_path, toml).unwrap();
+        let cfg = crate::config::load_config(&cfg_path).unwrap();
+        let shared = Shared::from_config(cfg_path, cfg.clone()).unwrap();
+        shared
+            .db
+            .upsert_task(&key, "not-a-configured-repo", None)
+            .unwrap();
+        World {
+            kills: KillOnDrop::new(),
+            cfg,
+            shared,
+            worktree,
+            lock,
+            pidfile,
+            errfile,
+            key,
+            _dir: dir,
+        }
+    }
+
+    /// These tests fork and call `ps`. Running them together on a loaded
+    /// macOS runner made `setsid` return EPERM often enough to fail CI.
+    fn heavy_tests() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: StdMutex<()> = StdMutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_agent(
+        root: &Path,
+        lock: &Path,
+        reap: &Path,
+        pidfile: &Path,
+        errfile: &Path,
+        orphan: &Path,
+        worktree: &Path,
+        task: &str,
+        mode: &str,
+    ) -> PathBuf {
+        let py = root.join("agent.py");
+        let body = format!(
+            r#"
+import os, signal, sys, time, shutil, pathlib, traceback
+lock = pathlib.Path({lock:?})
+reap = pathlib.Path({reap:?})
+pidfile = pathlib.Path({pidfile:?})
+errfile = pathlib.Path({errfile:?})
+orphan_dir = pathlib.Path({orphan:?})
+worktree = pathlib.Path({worktree:?})
+task = {task:?}
+mode = {mode:?}
+
+def fail(msg):
+    try:
+        errfile.write_text(msg)
+    except OSError:
+        pass
+    sys.stderr.write(msg)
+    sys.exit(1)
+
+try:
+    # Double-fork so the stand-in is reparented to pid 1 while this CLI is
+    # still alive. Ignore SIGHUP when the intermediate session leader exits.
+    # Retry setsid: macOS returns EPERM if that pid is already a group id.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan = ""
+    for _ in range(10):
+        try:
+            pid = os.fork()
+        except OSError:
+            time.sleep(0.05)
+            continue
+        if pid == 0:
+            try:
+                os.setsid()
+                if os.fork() > 0:
+                    os._exit(0)
+                os.chdir(orphan_dir)
+                devnull = os.open("/dev/null", os.O_RDWR)
+                os.dup2(devnull, 0)
+                os.dup2(devnull, 1)
+                os.dup2(devnull, 2)
+                if devnull > 2:
+                    os.close(devnull)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                pidfile.write_text(str(os.getpid()) + "\n")
+                time.sleep(600)
+            finally:
+                os._exit(0)
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        for _ in range(50):
+            if pidfile.exists():
+                orphan = pidfile.read_text().strip()
+                if orphan:
+                    break
+            time.sleep(0.02)
+        if orphan:
+            break
+    if not orphan:
+        fail("no orphan\n")
+    lock.mkdir(parents=True, exist_ok=True)
+    (lock / "owner").write_text(task + "\n")
+    (lock / "pid").write_text(orphan + "\n")
+    (lock / "task_pid").write_text(orphan + "\n")
+    (lock / "metro_pids").write_text(orphan + "\n")
+    (lock / "started").write_text("2026-11-30T11:31:10Z\n")
+    def persisted():
+        try:
+            text = reap.read_text(errors="replace")
+        except OSError:
+            return False
+        for line in text.splitlines():
+            tok = line.split()
+            if tok and tok[0] == orphan:
+                return True
+        return False
+    if mode in ("delete", "wall"):
+        for _ in range(160):
+            if persisted():
+                break
+            time.sleep(0.05)
+        shutil.rmtree(lock, ignore_errors=True)
+    print("ready", flush=True)
+    if mode == "exit0":
+        sys.exit(0)
+    if mode == "exit1":
+        sys.exit(1)
+    if mode == "wall":
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            (worktree / "activity").write_text("x")
+            time.sleep(0.05)
+        sys.exit(0)
+    time.sleep(600)
+except SystemExit:
+    raise
+except Exception:
+    fail(traceback.format_exc())
+"#,
+            lock = lock,
+            reap = reap,
+            pidfile = pidfile,
+            errfile = errfile,
+            orphan = orphan,
+            worktree = worktree,
+            task = task,
+            mode = mode,
+        );
+        fs::write(&py, body).unwrap();
+        let sh = root.join("agent.sh");
+        let quoted = py.display().to_string().replace('\'', "'\\''");
+        fs::write(&sh, format!("#!/bin/sh\nexec python3 '{quoted}'\n")).unwrap();
+        let mut perms = fs::metadata(&sh).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(&sh, perms).unwrap();
+        sh
+    }
+
+    fn fast() -> Limits {
+        Limits {
+            startup: "8s",
+            heartbeat: "30s",
+            run: "30s",
+        }
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
+    fn run(w: &World) -> RunResult {
+        let db = Db::open(&w.cfg.state_db).unwrap();
+        let provider = w.cfg.providers[0].clone();
+        let run_id = db.start_run(&w.key, &provider.name, "").unwrap();
+        let files = w.worktree.join(".atr");
+        let kill = Arc::new(StdMutex::new(None));
+        block_on(crate::runner::run_cli(
+            &db,
+            &w.cfg,
+            &provider,
+            &w.worktree,
+            "ping",
+            None,
+            true,
+            run_id,
+            0,
+            &w.key,
+            kill,
+            None,
+            None,
+            None,
+            false,
+            &files,
+        ))
+        .unwrap()
+    }
+
+    fn agent_note(w: &World, res: &RunResult) -> String {
+        let err = fs::read_to_string(&w.errfile).unwrap_or_default();
+        format!(
+            "exit={:?} stderr={} agent={}",
+            res.exit_code, res.stderr, err
+        )
+    }
+
+    fn orphan_pid(w: &World) -> u32 {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(text) = fs::read_to_string(&w.pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    w.kills.track(pid);
+                    return pid;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                panic!("orphan pid was not written");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_dead(pid: u32) {
+        let start = std::time::Instant::now();
+        loop {
+            // A child we spawned becomes a zombie until we reap it. A
+            // reparented stand-in is reaped by init; waitpid then returns ECHILD.
+            unsafe {
+                libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+            }
+            if !crate::db::pid_alive(i64::from(pid)) {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                panic!("pid {pid} still alive");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn spawn_sleeper(kills: &KillOnDrop) -> u32 {
+        let child = Command::new("sleep")
+            .arg("120")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::mem::forget(child);
+        kills.track(pid);
+        pid
+    }
+
+    fn write_lock(path: &Path, owner: &str, pid: u32, metro: &[u32]) {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("owner"), format!("{owner}\n")).unwrap();
+        fs::write(path.join("pid"), format!("{pid}\n")).unwrap();
+        fs::write(path.join("task_pid"), format!("{pid}\n")).unwrap();
+        fs::write(path.join("started"), "2026-11-30T11:31:10Z\n").unwrap();
+        let line = metro
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        fs::write(path.join("metro_pids"), format!("{line}\n")).unwrap();
+    }
+
+    fn capture_logs(f: impl FnOnce()) -> String {
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone)]
+        struct Buf(Arc<StdMutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let buf = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Buf(buf.clone()))
+            .with_max_level(tracing::Level::INFO)
+            .with_target(false)
+            .compact()
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn heartbeat_reaps_setsid_orphan_after_lock_dir_is_gone() {
+        let _heavy = heavy_tests();
+        let w = world(
+            "delete",
+            true,
+            Limits {
+                startup: "12s",
+                heartbeat: "1s",
+                run: "20s",
+            },
+        );
+        let extra = spawn_sleeper(&w.kills);
+        let res = run(&w);
+        assert_eq!(res.outcome, "stalled", "{}", agent_note(&w, &res));
+        let orphan = orphan_pid(&w);
+        wait_dead(orphan);
+        assert!(!w.lock.exists(), "lock dir must be gone");
+        assert!(
+            crate::db::pid_alive(i64::from(extra)),
+            "unrelated process must stay up"
+        );
+    }
+
+    #[test]
+    fn heartbeat_releases_owned_runner_lock() {
+        let _heavy = heavy_tests();
+        let w = world(
+            "keep",
+            true,
+            Limits {
+                startup: "8s",
+                heartbeat: "1s",
+                run: "20s",
+            },
+        );
+        let res = run(&w);
+        assert_eq!(res.outcome, "stalled", "{}", agent_note(&w, &res));
+        let orphan = orphan_pid(&w);
+        wait_dead(orphan);
+        assert!(!w.lock.exists(), "owned lock dir must be removed");
+    }
+
+    #[test]
+    fn wall_clock_reaps_orphan_after_lock_dir_is_gone() {
+        let _heavy = heavy_tests();
+        let w = world(
+            "wall",
+            true,
+            Limits {
+                startup: "10s",
+                heartbeat: "300ms",
+                run: "3s",
+            },
+        );
+        let res = run(&w);
+        assert_eq!(res.outcome, "run_timeout", "{}", agent_note(&w, &res));
+        let orphan = orphan_pid(&w);
+        wait_dead(orphan);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn success_and_failure_release_lock_and_orphan() {
+        let _heavy = heavy_tests();
+        for mode in ["exit0", "exit1"] {
+            let w = world(mode, true, fast());
+            let res = run(&w);
+            let expect = if mode == "exit0" { "success" } else { "failed" };
+            assert_eq!(res.outcome, expect, "{mode} {}", agent_note(&w, &res));
+            let orphan = orphan_pid(&w);
+            wait_dead(orphan);
+            assert!(!w.lock.exists(), "{mode} lock");
+        }
+    }
+
+    #[test]
+    fn cancel_releases_lock_and_reaps_setsid_orphan() {
+        let _heavy = heavy_tests();
+        let w = world(
+            "keep",
+            true,
+            Limits {
+                startup: "15s",
+                heartbeat: "30s",
+                run: "30s",
+            },
+        );
+        let extra = spawn_sleeper(&w.kills);
+        let db = Db::open(&w.cfg.state_db).unwrap();
+        let provider = w.cfg.providers[0].clone();
+        let run_id = db.start_run(&w.key, &provider.name, "").unwrap();
+        let files = w.worktree.join(".atr");
+        let kill = Arc::new(StdMutex::new(None));
+        let kill2 = kill.clone();
+        let cfg = w.cfg.clone();
+        let worktree = w.worktree.clone();
+        let key = w.key.clone();
+        let handle = std::thread::spawn(move || {
+            let db = Db::open(&cfg.state_db).unwrap();
+            block_on(crate::runner::run_cli(
+                &db, &cfg, &provider, &worktree, "ping", None, true, run_id, 0, &key, kill2, None,
+                None, None, false, &files,
+            ))
+        });
+        let start = std::time::Instant::now();
+        loop {
+            let pid_ready = kill.lock().unwrap().is_some();
+            if w.lock.is_dir() && pid_ready && w.pidfile.exists() {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(12) {
+                let finished = handle.is_finished();
+                let err = fs::read_to_string(&w.errfile).unwrap_or_default();
+                panic!(
+                    "cancel fixture did not arm (lock={} pidfile={} kill={} thread_finished={finished} agent={err})",
+                    w.lock.is_dir(),
+                    w.pidfile.exists(),
+                    kill.lock().unwrap().is_some(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let orphan = orphan_pid(&w);
+        w.shared.inflight.lock().unwrap().insert(
+            w.key.clone(),
+            InFlight {
+                provider: "claude".into(),
+                pid: 0,
+                run_id,
+                kill,
+                shadow: false,
+            },
+        );
+        w.shared.cancel(&w.key, true).unwrap();
+        let res = handle.join().unwrap().unwrap();
+        assert!(res.outcome == "failed" || res.outcome == "stalled" || res.outcome == "success");
+        wait_dead(orphan);
+        assert!(!w.lock.exists());
+        assert!(crate::db::pid_alive(i64::from(extra)));
+    }
+
+    #[test]
+    fn record_task_timeout_reaps_when_lock_dir_is_already_gone() {
+        let w = world("exit0", true, fast());
+        let pid = spawn_sleeper(&w.kills);
+        let ident = pid_identity(pid);
+        let mut seen = BTreeMap::new();
+        seen.insert(pid, ident);
+        write_persist(&w.cfg, &w.key, &seen, None);
+        assert!(!w.lock.exists());
+        let task = w.shared.db.get_task(&w.key).unwrap().unwrap();
+        crate::scheduler::record_task_timeout(&w.shared, &w.cfg, &task);
+        wait_dead(pid);
+        assert!(!reap_path(&w.cfg, &w.key).exists());
+    }
+
+    #[test]
+    fn shutdown_serve_releases_owned_lock() {
+        let w = world("exit0", true, fast());
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, &w.key, pid, &[pid]);
+        w.shared.inflight.lock().unwrap().insert(
+            w.key.clone(),
+            InFlight {
+                provider: "claude".into(),
+                pid: 0,
+                run_id: 0,
+                kill: Arc::new(StdMutex::new(None)),
+                shadow: false,
+            },
+        );
+        shutdown_serve(&w.shared);
+        wait_dead(pid);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn dead_pid_lock_is_free_logged_and_removed() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "running").unwrap();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!crate::db::pid_alive(i64::from(dead)));
+        write_lock(&w.lock, &w.key, dead, &[]);
+        let logs = capture_logs(|| {
+            let json = w.shared.status_json();
+            assert_eq!(json["runner_lock"]["held"], false);
+            assert_eq!(json["runner_lock"]["stale"], true);
+        });
+        assert!(logs.contains("runner lock stale"), "{logs}");
+        assert!(logs.contains("dead-pid"), "{logs}");
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn terminal_owner_lock_is_free_logged_and_stopped() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "failed").unwrap();
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, &w.key, pid, &[pid]);
+        let logs = capture_logs(|| {
+            let snap = status_snapshot(&w.shared.db, &w.cfg);
+            assert!(!snap.held && snap.stale, "{snap:?}");
+            assert_eq!(snap.owner.as_deref(), Some(w.key.as_str()));
+        });
+        assert!(logs.contains("runner lock stale"), "{logs}");
+        assert!(logs.contains("terminal-owner"), "{logs}");
+        assert!(logs.contains("stopped task dev server"), "{logs}");
+        wait_dead(pid);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn missing_owner_task_is_terminal() {
+        let w = world("exit0", true, fast());
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "gone-task", pid, &[pid]);
+        let logs = capture_logs(|| {
+            let snap = status_snapshot(&w.shared.db, &w.cfg);
+            assert!(!snap.held && snap.stale);
+        });
+        assert!(logs.contains("terminal-owner"), "{logs}");
+        wait_dead(pid);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn live_pid_of_running_task_stays_held() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "running").unwrap();
+        let _run = w.shared.db.start_run(&w.key, "claude", "").unwrap();
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, &w.key, pid, &[pid]);
+        let logs = capture_logs(|| {
+            maintain(&w.cfg, &w.shared.db);
+            let snap = status_snapshot(&w.shared.db, &w.cfg);
+            assert!(snap.held && !snap.stale, "{snap:?}");
+            let json = w.shared.status_json();
+            assert_eq!(json["runner_lock"]["held"], true);
+            assert_eq!(json["runner_lock"]["stale"], false);
+        });
+        assert!(!logs.contains("runner lock stale"), "{logs}");
+        assert!(w.lock.is_dir());
+        assert!(crate::db::pid_alive(i64::from(pid)));
+    }
+
+    #[test]
+    fn does_not_kill_this_process_when_listed_in_the_lock() {
+        let w = world("exit0", true, fast());
+        let sleeper = spawn_sleeper(&w.kills);
+        let self_pid = std::process::id();
+        write_lock(&w.lock, &w.key, self_pid, &[self_pid, sleeper]);
+        release_for_task(&w.cfg, &w.key);
+        assert!(crate::db::pid_alive(i64::from(self_pid)));
+        wait_dead(sleeper);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn empty_runner_lock_path_stays_unconfigured() {
+        let w = world("exit0", false, fast());
+        let snap = status_snapshot(&w.shared.db, &w.cfg);
+        assert!(!snap.configured && !snap.held && !snap.stale);
+        release_for_task(&w.cfg, &w.key);
+        let json = w.shared.status_json();
+        assert_eq!(json["runner_lock"]["configured"], false);
+        assert_eq!(json["runner_lock"]["held"], false);
+    }
+
+    #[test]
+    fn maintain_reaps_abandoned_persist_file() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "done").unwrap();
+        let pid = spawn_sleeper(&w.kills);
+        let mut seen = BTreeMap::new();
+        seen.insert(pid, pid_identity(pid));
+        write_persist(&w.cfg, &w.key, &seen, None);
+        maintain(&w.cfg, &w.shared.db);
+        wait_dead(pid);
+        assert!(!reap_path(&w.cfg, &w.key).exists());
+    }
+
+    #[test]
+    fn maintain_leaves_a_live_runs_persisted_pid() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "running").unwrap();
+        w.shared.db.start_run(&w.key, "claude", "").unwrap();
+        let pid = spawn_sleeper(&w.kills);
+        let mut seen = BTreeMap::new();
+        seen.insert(pid, pid_identity(pid));
+        write_persist(&w.cfg, &w.key, &seen, None);
+        maintain(&w.cfg, &w.shared.db);
+        assert!(crate::db::pid_alive(i64::from(pid)));
+        assert!(reap_path(&w.cfg, &w.key).exists());
+    }
+
+    #[test]
+    fn proc_net_listen_inode_matches_port_only() {
+        let text = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F9D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 00000000 100 0 0 10 0
+   1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 99 1 00000000 100 0 0 10 0
+   2: 00000000:0050 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 50 1 00000000 100 0 0 10 0
+";
+        assert_eq!(listen_inodes(text, 8093), vec![12345]);
+        assert_eq!(listen_inodes(text, 80), vec![99]);
+        assert!(listen_inodes(text, 1).is_empty());
+    }
+
+    #[test]
+    fn self_pid_identity_is_stable() {
+        let pid = std::process::id();
+        let a = pid_identity(pid).expect("identity");
+        let b = pid_identity(pid).expect("identity");
+        assert_eq!(a, b);
+        assert!(!a.is_empty());
+        let protected = protected_pids();
+        assert!(protected.contains(&pid));
+        if let Some(pp) = parent_pid(pid) {
+            if pp > 1 {
+                assert!(
+                    protected.contains(&pp),
+                    "parent {pp} must stay out of the kill set"
+                );
+            }
+        }
+    }
+}

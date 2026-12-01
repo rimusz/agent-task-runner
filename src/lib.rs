@@ -55,6 +55,7 @@ pub mod retry;
 pub mod review;
 pub mod rfc3339;
 pub mod runner;
+pub mod runnerlock;
 pub mod scheduler;
 pub mod scratch;
 pub mod selfheal;
