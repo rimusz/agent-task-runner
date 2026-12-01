@@ -220,6 +220,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             markup: None,
             edit_message_id: None,
             callback_toast: None,
+            task_key: None,
         }];
     }
     parts
@@ -230,6 +231,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             markup: None,
             edit_message_id: None,
             callback_toast: None,
+            task_key: None,
         })
         .collect()
 }
@@ -241,6 +243,7 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
         markup: None,
         edit_message_id: None,
         callback_toast: None,
+        task_key: None,
     }]
 }
 
@@ -256,7 +259,13 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/whoami" => Some(one(chat, whoami(&cfg))),
-        "/memory" => Some(pages(chat, &memory::show(&cfg))),
+        "/memory" => {
+            let mut out = pages(chat, &memory::show(&cfg));
+            if let Some(first) = out.first_mut() {
+                first.markup = memory::forget_keyboard(memory::fact_count(&cfg));
+            }
+            Some(out)
+        }
         "/remember" => {
             let rest = text
                 .split_once(char::is_whitespace)
@@ -359,6 +368,7 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         markup: None,
         edit_message_id: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 

@@ -56,6 +56,7 @@ pub(super) fn handle_providers<'a>(
             markup: None,
             edit_message_id: None,
             callback_toast: None,
+            task_key: None,
         };
     }
     let path = &shared.config_path;
@@ -203,6 +204,7 @@ pub(super) fn handle_config<'a>(
                     markup: None,
                     edit_message_id: None,
                     callback_toast: None,
+                    task_key: None,
                 },
                 Err(e) => fail(chat, e),
             }
@@ -233,6 +235,7 @@ pub(super) fn usage(chat: i64, text: &str) -> Outgoing {
         markup: None,
         edit_message_id: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -243,6 +246,7 @@ pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
         markup: None,
         edit_message_id: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -267,6 +271,7 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
         })),
         edit_message_id: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -279,6 +284,92 @@ fn settled(chat: i64, message_id: Option<i64>, text: String, toast: &str) -> Out
         markup: Some(json!({"inline_keyboard": []})),
         edit_message_id: message_id,
         callback_toast: Some(toast.to_string()),
+        task_key: None,
+    }
+}
+
+fn memory_forget_button(shared: &Shared, chat: i64, n: &str, message_id: Option<i64>) -> Outgoing {
+    let Ok(n) = n.parse::<usize>() else {
+        return Outgoing {
+            chat_id: chat,
+            text: "usage: /forget <n>".into(),
+            markup: None,
+            edit_message_id: message_id,
+            callback_toast: Some("Invalid".into()),
+            task_key: None,
+        };
+    };
+    if n == 0 {
+        return Outgoing {
+            chat_id: chat,
+            text: "usage: /forget <n>".into(),
+            markup: None,
+            edit_message_id: message_id,
+            callback_toast: Some("Invalid".into()),
+            task_key: None,
+        };
+    }
+    let pages = crate::tgagent::try_pages(shared, chat, &format!("/forget {n}"));
+    let Some(mut page) = pages.and_then(|v| v.into_iter().next()) else {
+        return Outgoing {
+            chat_id: chat,
+            text: "memory is off".into(),
+            markup: None,
+            edit_message_id: message_id,
+            callback_toast: Some("Off".into()),
+            task_key: None,
+        };
+    };
+    page.callback_toast = Some("Confirm to forget".into());
+    page
+}
+
+fn interrupt_task_button(
+    shared: &Shared,
+    chat: i64,
+    key: &str,
+    message_id: Option<i64>,
+) -> Outgoing {
+    let bad = || Outgoing {
+        chat_id: chat,
+        text: "that button is not for this chat".into(),
+        markup: None,
+        edit_message_id: message_id,
+        callback_toast: Some("Invalid".into()),
+        task_key: None,
+    };
+    if key.is_empty()
+        || key.len() > 60
+        || key.chars().any(|c| c.is_whitespace() || c == ':')
+        || crate::telegram::is_assistant_key(key) && key != assistant_task_key(chat)
+    {
+        return bad();
+    }
+    if shared.db.get_task(key).ok().flatten().is_none() {
+        return Outgoing {
+            chat_id: chat,
+            text: format!("unknown task {key}"),
+            markup: None,
+            edit_message_id: message_id,
+            callback_toast: Some("Unknown".into()),
+            task_key: None,
+        };
+    }
+    let text = match shared.interrupt_live(key) {
+        Ok(crate::app::InterruptOutcome::Interrupted) => format!("interrupted {key}"),
+        Ok(crate::app::InterruptOutcome::NotRunning) => format!("{key} is not running"),
+        Ok(crate::app::InterruptOutcome::NotResumable) => {
+            format!("{key} cannot be interrupted; use /cancel {key} force")
+        }
+        Err(e) => format!("interrupt failed: {e:#}"),
+    };
+    Outgoing {
+        chat_id: chat,
+        text: sanitize(&text, &[]),
+        markup: None,
+        edit_message_id: message_id,
+        callback_toast: Some("Interrupt".into()),
+        task_key: None,
     }
 }
 
@@ -288,6 +379,25 @@ pub(super) fn handle_callback(
     data: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
+    if data.len() > 64 {
+        return Outgoing {
+            chat_id: chat,
+            text: "that button is not valid".into(),
+            markup: None,
+            edit_message_id: message_id,
+            callback_toast: Some("Invalid".into()),
+            task_key: None,
+        };
+    }
+    if data.starts_with("as:") {
+        return super::assistant::handle_assistant_callback(shared, chat, data, message_id);
+    }
+    if let Some(n) = data.strip_prefix("mf:") {
+        return memory_forget_button(shared, chat, n, message_id);
+    }
+    if let Some(key) = data.strip_prefix("ix:") {
+        return interrupt_task_button(shared, chat, key, message_id);
+    }
     if data == "doctor" {
         return Outgoing {
             chat_id: chat,
@@ -295,6 +405,7 @@ pub(super) fn handle_callback(
             markup: None,
             edit_message_id: None,
             callback_toast: Some("Running doctor".into()),
+            task_key: None,
         };
     }
     if let Some(key) = data.strip_prefix("cx:") {
@@ -306,6 +417,7 @@ pub(super) fn handle_callback(
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
+                task_key: None,
             };
         }
         let text = match shared.cancel(key, false) {
@@ -318,6 +430,7 @@ pub(super) fn handle_callback(
             markup: None,
             edit_message_id: None,
             callback_toast: None,
+            task_key: None,
         };
     }
     let mut parts = data.split(':');
@@ -406,6 +519,12 @@ pub(super) fn handle_callback(
                 .map(|()| format!("set provider.{name}.model → {model}"))
         }),
         Action::Add { raw } => handle_add(shared, chat, &raw).text,
+        Action::ResetAssistant => {
+            match super::assistant::reset_assistant_session(shared, chat, true) {
+                Ok(text) => text,
+                Err(e) => format!("reset failed: {e:#}"),
+            }
+        }
         Action::Agent(action) => crate::tgagent::apply_confirmed(shared, chat, action).text,
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();

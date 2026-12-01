@@ -205,12 +205,48 @@ pub fn forget(cfg: &Config, n: usize) -> Result<String, String> {
     Ok(format!("forgot {n}: {removed}"))
 }
 
+fn fact_date_and_text(bullet: &str, cfg: &Config) -> (String, String) {
+    let body = bullet.trim().trim_start_matches("- ").trim();
+    let (stamp, rest) = body.split_once(' ').unwrap_or((body, ""));
+    if let Ok(ts) = stamp.parse::<Timestamp>() {
+        let date = cfg.display_timezone.format_day_label(ts);
+        let text = if rest.is_empty() { body } else { rest };
+        return (date, text.to_string());
+    }
+    ("—".into(), body.to_string())
+}
+
 pub fn show(cfg: &Config) -> String {
-    let body = read_memory(cfg);
-    if bullets(&body).is_empty() {
+    let items = bullets(&read_memory(cfg));
+    if items.is_empty() {
         return "memory is empty".into();
     }
-    redact_secrets(&body)
+    let mut out = format!("Memory · {} facts\n\n", items.len());
+    for (i, bullet) in items.iter().enumerate() {
+        let (date, text) = fact_date_and_text(bullet, cfg);
+        out.push_str(&format!("{}. {date} — {text}\n", i + 1));
+    }
+    out.push_str("\nAdd with /remember <fact>\n");
+    redact_secrets(&out)
+}
+
+/// Confirm-gated forget buttons. `callback_data` stays well under 64 bytes.
+pub fn forget_keyboard(n: usize) -> Option<serde_json::Value> {
+    if n == 0 {
+        return None;
+    }
+    let mut row = Vec::new();
+    for i in 1..=n.min(8) {
+        let data = format!("mf:{i}");
+        if data.len() > 64 {
+            break;
+        }
+        row.push(serde_json::json!({"text": format!("Forget #{i}"), "callback_data": data}));
+    }
+    if row.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({"inline_keyboard": [row]}))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

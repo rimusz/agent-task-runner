@@ -99,6 +99,7 @@ fn chunk_outgoing(
             markup,
             edit_message_id,
             callback_toast: None,
+            task_key: None,
         }];
     }
     parts
@@ -110,6 +111,7 @@ fn chunk_outgoing(
             markup: if i == 0 { markup.clone() } else { None },
             edit_message_id: if i == 0 { edit_message_id } else { None },
             callback_toast: None,
+            task_key: None,
         })
         .collect()
 }
@@ -304,6 +306,7 @@ pub(super) fn nav_outgoing(
         markup: None,
         edit_message_id: None,
         callback_toast: None,
+        task_key: None,
     }]
 }
 
@@ -532,6 +535,7 @@ pub(super) fn tasks_outgoing(
         markup: Some(markup),
         edit_message_id,
         callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -726,6 +730,7 @@ pub(super) fn tasks_nav_callback(
             markup: None,
             edit_message_id: None,
             callback_toast: None,
+            task_key: None,
         });
     }
     None
