@@ -524,7 +524,7 @@ Commands (allowed private chats only; also registered in the `/` menu via setMyC
 | hub, swarm | only when the agent is on. Queue and workers, no LLM turn |
 | label REPO ISSUE LABEL | only when the agent is on and allow_issue_labels is true. Confirm, then one hub intake label |
 
-When `[telegram.agent]` is enabled the bot also accepts /whoami, /memory, /remember, /forget, /hub, /swarm, and /label (typed with a leading slash). They are absent while the agent is off. /forget and /label wait for Confirm. /remember does not.
+When `[telegram.agent]` is enabled the bot also accepts /whoami, /memory, /remember, /forget, and /label (/hosts, with /hub and /swarm as aliases, works with the agent off) (typed with a leading slash). They are absent while the agent is off. /forget and /label wait for Confirm. /remember does not.
 
 Buttons: GitHub auth-failure and token-expiry alerts carry **Run doctor**; the
 assistant's "⏳ <name> is thinking…" message (`[telegram.agent] name`, or "Atr") carries **Cancel** (only cancels that chat's

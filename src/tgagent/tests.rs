@@ -483,19 +483,18 @@ local = true
             .map(|o| o.text.clone())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("queue:"), "{text}");
-        assert!(text.contains("providers:"), "{text}");
-        assert!(text.contains("claude"), "{text}");
+        assert!(text.contains("Queue:"), "{text}");
+        assert!(text.contains("Providers"), "{text}");
+        assert!(!text.contains("enabled=true"), "{text}");
         let swarm = handle_update(&shared, &msg("/swarm")).unwrap();
         let text = swarm
             .iter()
             .map(|o| o.text.clone())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("reachable"), "{text}");
-        assert!(text.contains("healthy"), "{text}");
-        assert!(text.contains("job1 (grok)"), "{text}");
-        assert!(text.contains("runner_lock held"), "{text}");
+        assert!(text.contains("🟡 mini"), "{text}");
+        assert!(text.contains("job1</code> (grok)"), "{text}");
+        assert!(text.contains("lock held"), "{text}");
         assert!(text.contains("older than 5 min"), "{text}");
         let live = status::live_block(&shared);
         assert!(

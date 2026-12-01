@@ -592,36 +592,43 @@ fn doctor_problems_text_only_bad_lines() {
 }
 
 #[test]
-fn bot_commands_include_new_ones() {
+fn bot_commands_menu_has_12_concise_entries() {
     let p = bot_commands_payload();
-    let names: Vec<&str> = p["commands"]
-        .as_array()
-        .unwrap()
+    let cmds = p["commands"].as_array().unwrap();
+    assert_eq!(cmds.len(), 12);
+    let names: Vec<&str> = cmds
         .iter()
         .map(|c| c["command"].as_str().unwrap())
         .collect();
     for c in [
         "status",
-        "doctor",
-        "tokens",
+        "code",
+        "test",
         "tasks",
-        "cancel",
-        "help",
-        "add",
+        "task",
+        "diff",
+        "new",
         "assistant",
+        "usage",
+        "hosts",
+        "doctor",
+        "help",
     ] {
         assert!(names.contains(&c), "{c}");
+    }
+    for c in cmds {
+        let d = c["description"].as_str().unwrap();
+        assert!(d.chars().count() <= 38, "{d}");
     }
     assert!(!names.iter().any(|c| *c == "sh" || *c == "shell"));
     assert!(!is_driveable_command("/sh"));
     assert!(!COMMANDS.contains("/sh"));
     assert!(COMMANDS.contains("doctor") && COMMANDS.contains("tokens"));
     assert!(COMMANDS.contains("status [done|failed|running|waiting|idle|all]"));
-    let status_desc = BOT_COMMANDS.iter().find(|(c, _)| *c == "status").unwrap().1;
-    assert!(
-        status_desc.contains("done|failed|running|waiting|idle|all"),
-        "{status_desc}"
-    );
+    // Same list with the agent on.
+    let mut cfg = TelegramConfig::default();
+    cfg.agent.enabled = true;
+    assert_eq!(agent_commands_payload(&cfg), p);
     assert_eq!(
         doctor_markup()["inline_keyboard"][0][0]["callback_data"],
         "doctor"
@@ -737,7 +744,7 @@ fn usage_month_includes_savings() {
     assert!(out[0].text.contains("Usage · month"), "{}", out[0].text);
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("• claude"), "{}", out[0].text);
-    assert!(out[0].text.contains("cached 800"), "{}", out[0].text);
+    assert!(out[0].text.contains("800 cached"), "{}", out[0].text);
     assert!(!out[0].text.contains("cached="), "{}", out[0].text);
     assert!(!out[0].text.contains("saved=800"), "{}", out[0].text);
     assert!(out[0].text.contains("Total"), "{}", out[0].text);
@@ -887,21 +894,31 @@ fn help_lists_commands() {
     let upd =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/help"}});
     let out = handle_update(&shared, &upd).unwrap();
-    assert_eq!(out[0].text, COMMANDS);
-    assert!(out[0].text.contains("Watch\n"), "{}", out[0].text);
-    assert!(out[0].text.contains("Work\n"), "{}", out[0].text);
-    assert!(out[0].text.contains("Control\n"), "{}", out[0].text);
+    let t = &out[0].text;
+    assert!(t.starts_with(HTML_MARK), "{t}");
+    for pillar in ["Chat", "Code &amp; Test", "Ops"] {
+        assert!(t.contains(pillar), "{t}");
+    }
+    assert!(t.contains("/hosts"), "{t}");
+    let kb = out[0].markup.as_ref().unwrap().to_string();
+    assert!(kb.contains("hp:admin"), "{kb}");
+    // Admin button edits in place into the full reference.
+    let cb = json!({"callback_query":{"from":{"id":42},"data":"hp:admin","message":{"message_id":7,"chat":{"id":42,"type":"private"}}}});
+    let admin = handle_update(&shared, &cb).unwrap();
+    assert_eq!(admin[0].edit_message_id, Some(7));
+    assert!(admin[0].text.contains("Watch\n"), "{}", admin[0].text);
+    assert!(admin[0].text.contains("Control\n"), "{}", admin[0].text);
     assert!(
-        out[0]
-            .text
-            .contains("providers: add · enable · disable · move · model"),
+        admin[0].text.contains("config: get · set"),
         "{}",
-        out[0].text
+        admin[0].text
     );
-    assert!(out[0].text.contains("config: get · set"), "{}", out[0].text);
-    assert!(!out[0].text.contains("add|enable"), "{}", out[0].text);
-    assert!(out[0].text.contains("Plain text"), "{}", out[0].text);
-    assert!(!out[0].text.contains("commands:"), "{}", out[0].text);
+    assert!(
+        !admin[0].text.contains("providers: add"),
+        "{}",
+        admin[0].text
+    );
+    let out = admin;
     let slashed: Vec<&str> = out[0]
         .text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '/'))
@@ -909,7 +926,7 @@ fn help_lists_commands() {
         .collect();
     assert_eq!(slashed, ["/status"], "{}", out[0].text);
     assert!(
-        out[0].text.lines().filter(|l| !l.trim().is_empty()).count() <= 16,
+        out[0].text.lines().filter(|l| !l.trim().is_empty()).count() <= 20,
         "help should stay short: {}",
         out[0].text.lines().count()
     );
@@ -1343,7 +1360,7 @@ fn lockdown_handles_allowed_private_chat() {
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/help"}});
     let out = handle_update(&shared, &upd).unwrap();
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].text, COMMANDS);
+    assert!(out[0].text.contains("atr Telegram"), "{}", out[0].text);
 }
 
 #[test]
@@ -3083,4 +3100,199 @@ fn test_refuses_issue_trigger_cleanly_when_hub_or_allow_issue_labels_off() {
     );
     assert!(out[0].markup.is_none());
     assert!(shared.db.list_tasks().unwrap().is_empty());
+}
+
+fn tg_msg(text: &str) -> Value {
+    json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":text}})
+}
+
+#[test]
+fn fmt_tokens_uses_human_suffixes() {
+    use super::format::fmt_tokens;
+    assert_eq!(fmt_tokens(0), "0");
+    assert_eq!(fmt_tokens(999), "999");
+    assert_eq!(fmt_tokens(2_200), "2.2k");
+    assert_eq!(fmt_tokens(134_000), "134k");
+    assert_eq!(fmt_tokens(168_911_076), "169M");
+    assert_eq!(fmt_tokens(12_300_000), "12.3M");
+    assert_eq!(fmt_tokens(1_500_000_000), "1.5B");
+}
+
+#[test]
+fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("acme-hu", "/repo", None).unwrap();
+    let run = shared.db.start_run("acme-hu", "claude", "m").unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    shared
+        .db
+        .insert_usage(
+            run,
+            None,
+            "claude",
+            134_000,
+            2_200,
+            85_000_000,
+            20,
+            Some(428.0873),
+            Some("est"),
+            "{}",
+        )
+        .unwrap();
+    let out = handle_update(&shared, &tg_msg("/usage")).unwrap();
+    let t = &out[0].text;
+    assert!(t.starts_with(HTML_MARK), "{t}");
+    assert!(t.contains("Usage · today"), "{t}");
+    assert!(t.contains("<b>Plan quotas</b>"), "{t}");
+    assert!(t.contains("134k in"), "{t}");
+    assert!(t.contains("85M cached"), "{t}");
+    assert!(t.contains("2.2k out"), "{t}");
+    assert!(!t.contains("85000000"), "{t}");
+    assert!(!t.contains(".0873"), "{t}");
+    // Plan quotas come before the token block.
+    assert!(t.find("Plan quotas").unwrap() < t.find("Tokens &amp; cache").unwrap());
+    let kb = out[0].markup.as_ref().unwrap()["inline_keyboard"][0].to_string();
+    assert!(
+        kb.contains("Today ●") && kb.contains("us:7d") && kb.contains("us:30d"),
+        "{kb}"
+    );
+    // Tapping 7d edits the same message in place.
+    let cb = json!({"callback_query":{"from":{"id":42},"data":"us:7d","message":{"message_id":9,"chat":{"id":42,"type":"private"}}}});
+    let o = handle_update(&shared, &cb).unwrap();
+    assert_eq!(o[0].edit_message_id, Some(9));
+    assert!(o[0].text.contains("Usage · 7d"), "{}", o[0].text);
+    assert!(o[0].markup.as_ref().unwrap().to_string().contains("7d ●"));
+}
+
+#[test]
+fn usage_callbacks_stay_under_64_bytes_and_reject_junk() {
+    use super::format::usage_callback;
+    assert_eq!(usage_callback("us:r:30d"), Some("30d"));
+    assert_eq!(usage_callback("us:today"), Some("today"));
+    assert_eq!(usage_callback("us:evil"), None);
+    let shared = harness_shared();
+    let out = handle_update(&shared, &tg_msg("/usage 30d")).unwrap();
+    for row in out[0].markup.as_ref().unwrap()["inline_keyboard"]
+        .as_array()
+        .unwrap()
+    {
+        for b in row.as_array().unwrap() {
+            assert!(b["callback_data"].as_str().unwrap().len() <= 64);
+        }
+    }
+}
+
+#[test]
+fn hosts_command_works_with_agent_off_and_hub_aliases_match() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    assert!(!shared.config.read().unwrap().telegram.agent.enabled);
+    let hosts = handle_update(&shared, &tg_msg("/hosts")).unwrap();
+    let t = &hosts[0].text;
+    assert!(t.starts_with(HTML_MARK), "{t}");
+    assert!(t.contains("Hosts &amp; Hub"), "{t}");
+    assert!(t.contains("failed today"), "{t}");
+    assert!(t.contains("<b>Providers</b>"), "{t}");
+    assert!(!t.contains("enabled=true"), "{t}");
+    assert!(!t.contains("inflight"), "{t}");
+    assert!(hosts[0]
+        .markup
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("ho:refresh"));
+    let strip = |s: &str| {
+        // Header carries a clock; compare the rest.
+        s.lines()
+            .skip(1)
+            .filter(|l| !l.starts_with("host:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for alias in ["/hub", "/swarm"] {
+        let o = handle_update(&shared, &tg_msg(alias)).unwrap();
+        assert_eq!(strip(&o[0].text), strip(t), "{alias}");
+    }
+    let cb = json!({"callback_query":{"from":{"id":42},"data":"ho:refresh","message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
+    let o = handle_update(&shared, &cb).unwrap();
+    assert_eq!(o[0].edit_message_id, Some(3));
+    assert!(o[0].text.contains("Hosts &amp; Hub"));
+}
+
+#[test]
+fn daily_summary_counts_today_tasks_not_all_time() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    for (k, st) in [
+        ("old-a", "done"),
+        ("old-b", "failed"),
+        ("new-a", "done"),
+        ("new-b", "failed"),
+        ("new-c", "needs_attention"),
+    ] {
+        shared.db.upsert_task(k, "/repo", None).unwrap();
+        shared.db.set_status(k, st).unwrap();
+    }
+    let old = "2020-01-01T00:00:00Z";
+    {
+        let conn = shared.db.lock();
+        conn.execute(
+            "UPDATE tasks SET updated = ?1 WHERE key IN ('old-a','old-b')",
+            [old],
+        )
+        .unwrap();
+    }
+    let text = daily_summary_text(&shared);
+    assert!(text.contains("done=1 failed=2"), "{text}");
+    assert!(!text.contains("idle="), "{text}");
+}
+
+#[test]
+fn unknown_command_returns_short_hint_not_full_help() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let out = handle_update(&shared, &tg_msg("/typo now")).unwrap();
+    assert_eq!(out[0].text, "Unknown command /typo — try /help");
+    assert!(out[0].markup.is_none());
+    let long = format!("/{}", "x".repeat(200));
+    let out = handle_update(&shared, &tg_msg(&long)).unwrap();
+    assert!(out[0].text.chars().count() < 80, "{}", out[0].text);
+}
+
+#[test]
+fn ui_gets_url_button_only_for_shareable_url() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let local = handle_update(&shared, &tg_msg("/ui")).unwrap();
+    assert!(local[0].markup.is_none());
+    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    let out = handle_update(&shared, &tg_msg("/ui")).unwrap();
+    let kb = out[0].markup.as_ref().unwrap().to_string();
+    assert!(
+        kb.contains("Open Dashboard") && kb.contains("https://ai.t.ts.net/"),
+        "{kb}"
+    );
+}
+
+#[test]
+fn help_card_adds_dashboard_button_and_admin_back() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    let out = handle_update(&shared, &tg_msg("/help")).unwrap();
+    assert!(out[0]
+        .markup
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("Dashboard"));
+    let cb = json!({"callback_query":{"from":{"id":42},"data":"hp:admin","message":{"message_id":5,"chat":{"id":42,"type":"private"}}}});
+    let admin = handle_update(&shared, &cb).unwrap();
+    assert!(admin[0]
+        .markup
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("hp:main"));
 }
