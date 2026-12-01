@@ -507,6 +507,11 @@ fn known_field_names_cover_nested_tables() {
         "label",
         "backoff",
         "min_memory_mb",
+        "min_testing_memory_mb",
+        "max_memory_pressure",
+        "min_memory_free_pct",
+        "max_swap_used_mb",
+        "gate_cooldown",
         "resume",
         "timezone",
         "default_agent",
@@ -574,6 +579,11 @@ kind = "claude"
     assert!(cfg.host.enabled);
     assert!((cfg.host.max_load - 0.85).abs() < f64::EPSILON);
     assert_eq!(cfg.host.min_memory_mb, 512);
+    assert_eq!(cfg.host.min_testing_memory_mb, 0);
+    assert_eq!(cfg.host.max_memory_pressure, MemoryPressureCap::Off);
+    assert_eq!(cfg.host.min_memory_free_pct, 0);
+    assert_eq!(cfg.host.max_swap_used_mb, 0);
+    assert_eq!(cfg.host.gate_cooldown, Duration::ZERO);
     assert_eq!(cfg.host.settle, Duration::from_secs(30));
     assert!(cfg.selfheal.enabled);
     assert!(cfg.selfheal.reap);
@@ -588,6 +598,76 @@ kind = "claude"
     assert_eq!(cfg.selfheal.disk_min_mb, 512);
     assert_eq!(cfg.selfheal.lock_files, ["~/.local/state/m1-runner.lock"]);
     assert_eq!(cfg.selfheal.summary_names, ["summary.md"]);
+}
+
+#[test]
+fn host_pressure_keys_parse_and_reject_bad_values() {
+    let cfg = parse_config_toml(
+        r#"
+repo_path = "/tmp"
+[host]
+max_memory_pressure = "normal"
+min_memory_free_pct = 20
+min_testing_memory_mb = 14336
+max_swap_used_mb = 4096
+gate_cooldown = "15s"
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.host.max_memory_pressure, MemoryPressureCap::Normal);
+    assert_eq!(cfg.host.min_memory_free_pct, 20);
+    assert_eq!(cfg.host.min_testing_memory_mb, 14336);
+    assert_eq!(cfg.host.max_swap_used_mb, 4096);
+    assert_eq!(cfg.host.gate_cooldown, Duration::from_secs(15));
+
+    let bad_pressure = parse_config_toml(
+        r#"
+repo_path = "/tmp"
+[host]
+max_memory_pressure = "critical"
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        bad_pressure.contains("max_memory_pressure"),
+        "{bad_pressure}"
+    );
+
+    let bad_pct = parse_config_toml(
+        r#"
+repo_path = "/tmp"
+[host]
+min_memory_free_pct = 101
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bad_pct.contains("min_memory_free_pct"), "{bad_pct}");
+
+    let known = unknown_keys(
+        r#"
+repo_path = "/tmp"
+[host]
+max_memory_pressure = "warn"
+min_memory_free_pct = 20
+"#,
+    );
+    assert!(
+        known
+            .iter()
+            .all(|k| k.path != "host.max_memory_pressure" && k.path != "host.min_memory_free_pct"),
+        "{known:?}"
+    );
 }
 
 #[test]

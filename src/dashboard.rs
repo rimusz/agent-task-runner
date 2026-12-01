@@ -378,11 +378,13 @@ pub fn snapshot_period(
         .unwrap_or_else(|_| json!({"period": period.label(), "by_provider": [], "by_day": []}));
     let repos = repo_rows(&cfg, &shared.config_path);
     let host_snap = crate::host::sample();
-    let host = json!({
-        "enabled": cfg.host.enabled,
-        "line": crate::host::format_line(&cfg.host, &host_snap),
-        "waiting": crate::host::decide(&cfg.host, &host_snap).map(|w| w.reason),
-    });
+    let host_tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+    let host = crate::host::status_value(
+        &cfg.host,
+        &host_snap,
+        host_tripped,
+        std::time::Instant::now(),
+    );
 
     let mut v = json!({
         "ok": true,
