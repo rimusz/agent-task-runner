@@ -98,6 +98,7 @@ fn chunk_outgoing(
             text: format!("{mark}(empty)"),
             markup,
             edit_message_id,
+            callback_toast: None,
         }];
     }
     parts
@@ -108,6 +109,7 @@ fn chunk_outgoing(
             text: format!("{mark}{text}"),
             markup: if i == 0 { markup.clone() } else { None },
             edit_message_id: if i == 0 { edit_message_id } else { None },
+            callback_toast: None,
         })
         .collect()
 }
@@ -301,6 +303,7 @@ pub(super) fn nav_outgoing(
         text: "unknown button".into(),
         markup: None,
         edit_message_id: None,
+        callback_toast: None,
     }]
 }
 
@@ -523,6 +526,7 @@ pub(super) fn tasks_outgoing(
         text,
         markup: Some(markup),
         edit_message_id,
+        callback_toast: None,
     }
 }
 
@@ -716,6 +720,7 @@ pub(super) fn tasks_nav_callback(
             text,
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         });
     }
     None

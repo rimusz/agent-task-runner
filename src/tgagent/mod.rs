@@ -191,16 +191,13 @@ pub fn extra_commands(text: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        let cmd = if let Some(rest) = line
+        let Some(rest) = line
             .strip_prefix("ATR:")
             .or_else(|| line.strip_prefix("atr:"))
-        {
-            rest.trim()
-        } else if line.starts_with('/') {
-            line
-        } else {
+        else {
             continue;
         };
+        let cmd = rest.trim();
         let name = cmd.split_whitespace().next().unwrap_or("");
         if matches!(
             name,
@@ -222,6 +219,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             text: "(empty)".into(),
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         }];
     }
     parts
@@ -231,6 +229,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             text,
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         })
         .collect()
 }
@@ -241,6 +240,7 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
         text: redact_secrets(&text),
         markup: None,
         edit_message_id: None,
+        callback_toast: None,
     }]
 }
 
@@ -358,6 +358,7 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         text: redact_secrets(&text),
         markup: None,
         edit_message_id: None,
+        callback_toast: None,
     }
 }
 

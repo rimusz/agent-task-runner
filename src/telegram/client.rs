@@ -26,11 +26,12 @@ pub(super) fn send_one(cfg: &TelegramConfig, chat_id: i64, text: &str, markup: O
 /// Send assistant Markdown as Telegram HTML; fall back to plain text if Telegram rejects it.
 /// Long replies are split at paragraph / code-fence boundaries (each chunk is
 /// valid HTML on its own); more than `MAX_CHUNKS` chunks go out as a `.md` file.
-pub(super) fn send_one_markdown(
+pub(super) fn send_one_markdown_footer(
     cfg: &TelegramConfig,
     chat_id: i64,
     text: &str,
     markup: Option<Value>,
+    footer_html: Option<&str>,
 ) {
     let Some(token) = bot_token(cfg) else {
         return;
@@ -48,14 +49,25 @@ pub(super) fn send_one_markdown(
             body.as_bytes(),
             &format!("{caption}… (full reply attached)"),
         ) {
-            Ok(()) => return,
+            Ok(()) => {
+                if let Some(footer) = footer_html {
+                    let _ = send_message_mode(cfg, &token, chat_id, footer, None, Some("HTML"));
+                }
+                return;
+            }
             Err(e) => tracing::warn!("telegram sendDocument failed ({e}); sending chunks"),
         }
     }
     let n = chunks.len();
     for (i, chunk) in chunks.into_iter().enumerate() {
-        let m = if i + 1 == n { markup.clone() } else { None };
-        let html = markdown_to_telegram_html(&chunk);
+        let last = i + 1 == n;
+        let m = if last { markup.clone() } else { None };
+        let mut html = markdown_to_telegram_html(&chunk);
+        if last {
+            if let Some(footer) = footer_html {
+                html = format!("{html}\n{footer}");
+            }
+        }
         match send_message_mode(cfg, &token, chat_id, &html, m.clone(), Some("HTML")) {
             Err(e) if e.starts_with("HTTP 400") => {
                 tracing::warn!("telegram rejected HTML formatting; resending as plain text");
@@ -167,6 +179,60 @@ pub(super) fn send_message_mode(
     Ok(message_id)
 }
 
+pub(super) fn chat_action_payload(chat_id: i64, action: &str) -> Option<Value> {
+    let action = match action {
+        "typing" | "upload_document" => action,
+        _ => return None,
+    };
+    Some(json!({ "chat_id": chat_id, "action": action }))
+}
+
+/// `sendChatAction`. `typing` lasts about 5 seconds; callers pulse it.
+pub(super) fn send_chat_action(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    action: &str,
+) -> bool {
+    let Some(payload) = chat_action_payload(chat_id, action) else {
+        return false;
+    };
+    let url = format!("{}/bot{}/sendChatAction", api_base(cfg), token);
+    match crate::util::ureq_agent(Duration::from_secs(10))
+        .post(&url)
+        .send_json(payload)
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!(
+                "telegram chat action failed: {}",
+                redact(&e.to_string(), token)
+            );
+            false
+        }
+    }
+}
+
+pub(super) fn delete_message(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+) -> bool {
+    let url = format!("{}/bot{}/deleteMessage", api_base(cfg), token);
+    let payload = json!({ "chat_id": chat_id, "message_id": message_id });
+    match crate::util::ureq_agent(Duration::from_secs(10))
+        .post(&url)
+        .send_json(payload)
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!("telegram delete failed: {}", redact(&e.to_string(), token));
+            false
+        }
+    }
+}
+
 /// Edit a previously sent message's text (single attempt; best effort).
 pub(super) fn edit_message(
     cfg: &TelegramConfig,
@@ -252,6 +318,11 @@ pub fn interim_done_text(provider: &str, secs: u64, ok: bool) -> String {
     }
 }
 
+/// Italic footer on the reply itself: `<i>grok · 6s</i>`.
+pub fn assistant_footer_html(provider: &str, secs: u64) -> String {
+    format!("<i>{} · {secs}s</i>", html_escape(provider))
+}
+
 pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
     shared
         .inflight
@@ -317,6 +388,11 @@ pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) 
     } else {
         o.markup
     };
+    if interim {
+        arm_typing(o.chat_id);
+        let _ = send_chat_action(cfg, &token, o.chat_id, "typing");
+        mark_typing_sent(o.chat_id, Instant::now());
+    }
     let mid = send_message_mode(cfg, &token, o.chat_id, &body, markup, None);
     if interim {
         if let Ok(Some(id)) = mid {
@@ -367,23 +443,32 @@ pub fn assistant_started(shared: &Shared, key: &str, provider: &str) {
     }
 }
 
+/// Remove the thinking bubble. Returns provider label and elapsed seconds so the
+/// reply can carry `<i>provider · Ns</i>`. If delete fails, edit the bubble to
+/// the short done line so it does not stay on "thinking".
 pub(super) fn finish_interim(
     shared: &Shared,
     cfg: &TelegramConfig,
     chat: i64,
     provider: Option<&str>,
     ok: bool,
-) {
+) -> Option<(String, u64)> {
     let Some((id, t, _)) = interim_get(shared, chat) else {
-        return;
+        disarm_typing(chat);
+        return None;
     };
     let _ = shared.db.meta_set(&interim_meta_key(chat), "");
-    let Some(token) = bot_token(cfg) else {
-        return;
-    };
+    disarm_typing(chat);
     let secs = (Timestamp::now().as_second() - t).max(0) as u64;
-    let text = interim_done_text(provider.unwrap_or("assistant"), secs, ok);
-    edit_message(cfg, &token, chat, id, &text, None, None);
+    let provider = provider.unwrap_or("assistant").to_string();
+    let Some(token) = bot_token(cfg) else {
+        return Some((provider, secs));
+    };
+    if !delete_message(cfg, &token, chat, id) {
+        let text = interim_done_text(&provider, secs, ok);
+        edit_message(cfg, &token, chat, id, &text, None, None);
+    }
+    Some((provider, secs))
 }
 
 /// Per-attempt HTTP timeout for sendMessage. Generous because a read timeout is

@@ -33,6 +33,7 @@ pub use assistant::{
     ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
 };
 use assistant::{handle_assistant, handle_assistant_cmd, handle_at_provider, parse_at_provider};
+pub use client::assistant_footer_html;
 pub use client::{
     assistant_started, cancel_markup, doctor_markup, interim_done_text, interim_working_text,
     provider_label, send_alert, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
@@ -40,8 +41,8 @@ pub use client::{
 #[cfg(test)]
 pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};
 use client::{
-    configured_agent_name, finish_interim, inflight_provider, send_all, send_one,
-    send_one_markdown, send_outgoing,
+    configured_agent_name, finish_interim, inflight_provider, send_all, send_chat_action, send_one,
+    send_one_markdown_footer, send_outgoing,
 };
 pub use commands::handle_update;
 pub(crate) use commands::strip_bot_mention;
@@ -122,6 +123,8 @@ pub struct Outgoing {
     pub markup: Option<Value>,
     /// When set, `send_outgoing` edits this message instead of posting a new one.
     pub edit_message_id: Option<i64>,
+    /// Toast for `answerCallbackQuery`. Empty means acknowledge with no text.
+    pub callback_toast: Option<String>,
 }
 
 #[derive(Clone)]
@@ -170,6 +173,12 @@ pub(super) struct Pending {
     pub(super) action: Action,
     pub(super) expires: Instant,
 }
+
+/// Confirm buttons stay valid long enough to tap on a phone. Lost on restart.
+pub(super) const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// `sendChatAction` lasts about 5s. Pulse again before it expires.
+pub(super) const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 
 pub fn bot_token(cfg: &TelegramConfig) -> Option<String> {
     std::env::var(&cfg.bot_token_env)
@@ -320,6 +329,7 @@ pub(super) fn redact(s: &str, secret: &str) -> String {
 }
 
 pub async fn bot_loop(shared: Arc<Shared>) {
+    ensure_typing_ticker(shared.clone());
     let mut err_streak = 0u32;
     loop {
         let cfg = shared.config.read().unwrap().telegram.clone();
@@ -385,7 +395,256 @@ pub(crate) fn poll_http_timeout() -> Duration {
     Duration::from_secs(LONG_POLL_SECS + 15)
 }
 
-pub(super) fn poll_once(shared: &Shared) -> PollOutcome {
+struct TypingSlot {
+    armed: bool,
+    last_sent: Option<Instant>,
+}
+
+fn typing_slots() -> &'static Mutex<HashMap<i64, TypingSlot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<i64, TypingSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn arm_typing(chat: i64) {
+    let mut map = typing_slots().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        chat,
+        TypingSlot {
+            armed: true,
+            last_sent: None,
+        },
+    );
+}
+
+pub(super) fn disarm_typing(chat: i64) {
+    if let Some(slot) = typing_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&chat)
+    {
+        slot.armed = false;
+    }
+}
+
+pub(super) fn mark_typing_sent(chat: i64, now: Instant) {
+    if let Some(slot) = typing_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&chat)
+    {
+        slot.last_sent = Some(now);
+    }
+}
+
+/// Chats that should receive `typing` now: armed, and never pulsed or last pulse
+/// is at least [`TYPING_INTERVAL`] ago.
+pub(super) fn typing_due(now: Instant) -> Vec<i64> {
+    let map = typing_slots().lock().unwrap_or_else(|e| e.into_inner());
+    let mut chats: Vec<i64> = map
+        .iter()
+        .filter(|(_, slot)| {
+            slot.armed
+                && slot
+                    .last_sent
+                    .map(|t| now.saturating_duration_since(t) >= TYPING_INTERVAL)
+                    .unwrap_or(true)
+        })
+        .map(|(chat, _)| *chat)
+        .collect();
+    chats.sort_unstable();
+    chats
+}
+
+pub(super) fn pulse_typing(shared: &Shared) {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let Some(token) = bot_token(&cfg) else {
+        return;
+    };
+    let allowed = allowed_chats(&cfg);
+    let now = Instant::now();
+    for chat in typing_due(now) {
+        if !allowed.contains(&chat) {
+            disarm_typing(chat);
+            continue;
+        }
+        let _ = send_chat_action(&cfg, &token, chat, "typing");
+        mark_typing_sent(chat, now);
+    }
+}
+
+fn ensure_typing_ticker(shared: Arc<Shared>) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(TYPING_INTERVAL).await;
+            let shared2 = shared.clone();
+            let _ = tokio::task::spawn_blocking(move || pulse_typing(&shared2)).await;
+        }
+    });
+}
+
+/// `/doctor` and `/label` shell out (`atr doctor`, `gh`). `/pr` and `/diff` join
+/// this list when those commands exist. Callback `doctor` is the alert button.
+pub(super) fn update_is_slow(update: &Value) -> bool {
+    if update
+        .pointer("/callback_query/data")
+        .and_then(|v| v.as_str())
+        == Some("doctor")
+    {
+        return true;
+    }
+    let Some(text) = update
+        .pointer("/message/text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if !text.starts_with('/') {
+        return false;
+    }
+    let cmd = strip_bot_mention(text);
+    matches!(
+        cmd.split_whitespace().next().unwrap_or(""),
+        "/doctor" | "/label"
+    )
+}
+
+pub(super) fn update_chat_id(update: &Value) -> Option<i64> {
+    update
+        .pointer("/callback_query/message/chat/id")
+        .and_then(|v| v.as_i64())
+        .or_else(|| update.pointer("/message/chat/id").and_then(|v| v.as_i64()))
+}
+
+fn spawn_off_poll(work: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(work);
+        }
+        Err(_) => {
+            std::thread::spawn(work);
+        }
+    }
+}
+
+#[cfg(test)]
+fn slow_gates() -> &'static Mutex<HashMap<i64, Arc<std::sync::Barrier>>> {
+    static GATES: OnceLock<Mutex<HashMap<i64, Arc<std::sync::Barrier>>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn slow_capture() -> &'static Mutex<HashMap<i64, std::sync::mpsc::Sender<Vec<Outgoing>>>> {
+    static CAP: OnceLock<Mutex<HashMap<i64, std::sync::mpsc::Sender<Vec<Outgoing>>>>> =
+        OnceLock::new();
+    CAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn hold_slow_update(update_id: i64, barrier: Arc<std::sync::Barrier>) {
+    slow_gates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(update_id, barrier);
+}
+
+#[cfg(test)]
+pub(super) fn capture_slow_update(update_id: i64, tx: std::sync::mpsc::Sender<Vec<Outgoing>>) {
+    slow_capture()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(update_id, tx);
+}
+
+fn run_slow_update(shared: Arc<Shared>, update: Value) {
+    #[cfg(test)]
+    let update_id = update.get("update_id").and_then(|n| n.as_i64());
+    #[cfg(test)]
+    if let Some(id) = update_id {
+        if let Some(barrier) = slow_gates()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+        {
+            barrier.wait();
+        }
+    }
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let outs = handle_update(&shared, &update).unwrap_or_default();
+    #[cfg(test)]
+    if let Some(id) = update_id {
+        if let Some(tx) = slow_capture()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+        {
+            let _ = tx.send(outs);
+            if let Some(chat) = update_chat_id(&update) {
+                disarm_typing(chat);
+            }
+            return;
+        }
+    }
+    for o in outs {
+        send_outgoing(&shared, &cfg, o);
+    }
+    if let Some(chat) = update_chat_id(&update) {
+        disarm_typing(chat);
+    }
+}
+
+/// Handle one polled update. Slow commands return immediately after arming
+/// typing; the result is sent from a blocking task.
+pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bool {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let allowed = update_allowed(&cfg, update);
+    if allowed && update_is_slow(update) {
+        if let Some(token) = bot_token(&cfg) {
+            if let Some(chat) = update_chat_id(update) {
+                if allowed_chats(&cfg).contains(&chat) {
+                    arm_typing(chat);
+                    let _ = send_chat_action(&cfg, &token, chat, "typing");
+                    mark_typing_sent(chat, Instant::now());
+                }
+            }
+            if let Some(id) = update
+                .pointer("/callback_query/id")
+                .and_then(|v| v.as_str())
+            {
+                answer_callback(&cfg, &token, id, Some("Running doctor"));
+            }
+        } else if let Some(chat) = update_chat_id(update) {
+            arm_typing(chat);
+        }
+        let shared2 = Arc::clone(shared);
+        let update = update.clone();
+        spawn_off_poll(move || run_slow_update(shared2, update));
+        return true;
+    }
+    if let Ok(outs) = handle_update(shared, update) {
+        if allowed {
+            if let Some(token) = bot_token(&cfg) {
+                if let Some(id) = update
+                    .pointer("/callback_query/id")
+                    .and_then(|v| v.as_str())
+                {
+                    let toast = outs.iter().find_map(|o| o.callback_toast.as_deref());
+                    answer_callback(&cfg, &token, id, toast);
+                }
+            }
+        }
+        for o in outs {
+            send_outgoing(shared, &cfg, o);
+        }
+    }
+    false
+}
+
+pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return PollOutcome::Ok;
@@ -447,16 +706,7 @@ pub(super) fn poll_once(shared: &Shared) -> PollOutcome {
         return PollOutcome::Backoff(None);
     };
     for upd in arr {
-        if let Some(id) = upd.pointer("/callback_query/id").and_then(|v| v.as_str()) {
-            if update_allowed(&cfg, upd) {
-                answer_callback(&cfg, &token, id);
-            }
-        }
-        if let Ok(outs) = handle_update(shared, upd) {
-            for o in outs {
-                send_outgoing(shared, &cfg, o);
-            }
-        }
+        dispatch_polled_update(shared, upd);
         if let Some(id) = upd.get("update_id").and_then(|n| n.as_i64()) {
             let next = id + 1;
             if next > offset {
@@ -468,11 +718,16 @@ pub(super) fn poll_once(shared: &Shared) -> PollOutcome {
     PollOutcome::Ok
 }
 
-pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str) {
+pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str, toast: Option<&str>) {
     let url = format!("{}/bot{}/answerCallbackQuery", api_base(cfg), token);
+    let mut body = json!({"callback_query_id": id});
+    if let Some(t) = toast.map(str::trim).filter(|t| !t.is_empty()) {
+        let short: String = t.chars().take(180).collect();
+        body["text"] = json!(redact(&short, token));
+    }
     let _ = crate::util::ureq_agent(Duration::from_secs(10))
         .post(&url)
-        .send_json(json!({"callback_query_id": id}));
+        .send_json(body);
 }
 
 /// Commands registered with BotFather via setMyCommands (shown in the `/` menu).
