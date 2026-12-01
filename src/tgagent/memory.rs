@@ -91,12 +91,13 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
@@ -109,13 +110,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 
 fn commit(dir: &Path) -> Result<()> {
     git(dir, &["add", "-A"])?;
-    let quiet = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(["diff", "--cached", "--quiet"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .status()?;
-    if quiet.success() {
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let quiet = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(30))?;
+    if quiet.status.success() {
         return Ok(());
     }
     git(
@@ -215,6 +217,8 @@ pub fn show(cfg: &Config) -> String {
 struct Queued {
     key: String,
     logged: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    logged_at: String,
 }
 
 fn read_queued(cfg: &Config) -> Vec<Queued> {
@@ -232,7 +236,7 @@ pub fn note_queued(cfg: &Config, key: &str) -> Result<()> {
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return Ok(());
     }
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_locked(cfg)?;
     let mut rows = read_queued(cfg);
     if rows.iter().any(|r| r.key == key && !r.logged) {
@@ -241,6 +245,7 @@ pub fn note_queued(cfg: &Config, key: &str) -> Result<()> {
     rows.push(Queued {
         key: key.to_string(),
         logged: false,
+        logged_at: String::new(),
     });
     write_queued(cfg, &rows)?;
     append_log_locked(cfg, &format!("queued {key}"))?;
@@ -386,14 +391,21 @@ pub fn settle(cfg: &Config, db: &crate::db::Db) -> Result<()> {
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return Ok(());
     }
-    let _g = LOCK.lock().unwrap();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !dir_of(cfg).join("queued.json").exists() {
         return Ok(());
     }
     let mut rows = read_queued(cfg);
     let mut changed = false;
+    let now = Timestamp::now();
+    let now_s = crate::rfc3339::secs(now);
+    let cutoff = now - jiff::SignedDuration::from_hours(7 * 24);
     for row in &mut rows {
         if row.logged {
+            if row.logged_at.is_empty() {
+                row.logged_at = now_s.clone();
+                changed = true;
+            }
             continue;
         }
         let Some(task) = db.get_task(&row.key).ok().flatten() else {
@@ -410,6 +422,17 @@ pub fn settle(cfg: &Config, db: &crate::db::Db) -> Result<()> {
         };
         append_log_locked(cfg, &format!("task {} {}: {summary}", row.key, task.status))?;
         row.logged = true;
+        row.logged_at = now_s.clone();
+        changed = true;
+    }
+    let before = rows.len();
+    rows.retain(|row| {
+        if !row.logged {
+            return true;
+        }
+        crate::rfc3339::parse(&row.logged_at).is_none_or(|ts| ts >= cutoff)
+    });
+    if rows.len() != before {
         changed = true;
     }
     if changed {

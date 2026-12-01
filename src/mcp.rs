@@ -171,9 +171,10 @@ pub fn tokens_equal(a: &str, b: &str) -> bool {
 
 pub fn bearer_token(header: &str) -> Option<String> {
     let h = header.trim();
-    let rest = h
-        .strip_prefix("Bearer ")
-        .or_else(|| h.strip_prefix("bearer "))?;
+    let (scheme, rest) = h.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
     let t = rest.trim();
     if t.is_empty() {
         None
@@ -195,15 +196,15 @@ pub fn origin_allowed(origin: Option<&str>, listen: &str) -> bool {
 }
 
 fn origin_host(origin: &str) -> String {
-    let rest = origin
-        .split("://")
-        .nth(1)
-        .unwrap_or(origin)
-        .trim_end_matches('/');
-    if let Some(h) = rest.strip_prefix('[') {
+    let rest = origin.split("://").nth(1).unwrap_or(origin);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return String::new();
+    }
+    if let Some(h) = authority.strip_prefix('[') {
         return format!("[{}]", h.split(']').next().unwrap_or(h));
     }
-    rest.split(':').next().unwrap_or(rest).to_string()
+    authority.split(':').next().unwrap_or(authority).to_string()
 }
 
 fn listen_host(listen: &str) -> Option<String> {
@@ -215,28 +216,47 @@ fn listen_host(listen: &str) -> Option<String> {
     Some(listen.rsplit_once(':')?.0.to_string())
 }
 
+const MAX_MCP_STDIO_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdioFraming {
+    ContentLength,
+    Newline,
+}
+
 pub async fn serve_stdio(shared: Arc<Shared>) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
     let mut stdout = tokio::io::stdout();
     loop {
-        let Some(raw) = read_stdio_message(&mut reader).await? else {
+        let Some((framing, raw)) = read_stdio_message(&mut reader).await? else {
             break;
         };
         if raw.trim().is_empty() {
             continue;
         }
         if let Some(resp) = handle_message(&shared, &raw).await {
-            let mut line = serde_json::to_string(&resp)?;
-            line.push('\n');
-            stdout.write_all(line.as_bytes()).await?;
+            let line = serde_json::to_string(&resp)?;
+            match framing {
+                StdioFraming::ContentLength => {
+                    let frame = format!("Content-Length: {}\r\n\r\n{}", line.len(), line);
+                    stdout.write_all(frame.as_bytes()).await?;
+                }
+                StdioFraming::Newline => {
+                    let mut out = line;
+                    out.push('\n');
+                    stdout.write_all(out.as_bytes()).await?;
+                }
+            }
             stdout.flush().await?;
         }
     }
     Ok(())
 }
 
-async fn read_stdio_message(reader: &mut BufReader<tokio::io::Stdin>) -> Result<Option<String>> {
+async fn read_stdio_message<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(StdioFraming, String)>> {
     let mut first = String::new();
     let n = reader.read_line(&mut first).await?;
     if n == 0 {
@@ -247,7 +267,10 @@ async fn read_stdio_message(reader: &mut BufReader<tokio::io::Stdin>) -> Result<
             .split(':')
             .nth(1)
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
+            .ok_or_else(|| anyhow::anyhow!("invalid Content-Length header"))?;
+        if len > MAX_MCP_STDIO_BYTES {
+            anyhow::bail!("Content-Length {len} exceeds {MAX_MCP_STDIO_BYTES} byte limit");
+        }
         loop {
             let mut hdr = String::new();
             let n = reader.read_line(&mut hdr).await?;
@@ -259,9 +282,12 @@ async fn read_stdio_message(reader: &mut BufReader<tokio::io::Stdin>) -> Result<
         if len > 0 {
             reader.read_exact(&mut buf).await?;
         }
-        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+        Ok(Some((
+            StdioFraming::ContentLength,
+            String::from_utf8_lossy(&buf).into_owned(),
+        )))
     } else {
-        Ok(Some(first))
+        Ok(Some((StdioFraming::Newline, first)))
     }
 }
 
@@ -303,9 +329,16 @@ async fn dispatch(shared: &Shared, msg: &Value) -> Option<Value> {
         return Some(rpc_error(Value::Null, -32600, "invalid request"));
     }
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    // A client's JSON-RPC response (to a server request) needs no reply.
-    if method.is_empty() && (msg.get("result").is_some() || msg.get("error").is_some()) {
-        return None;
+    if method.is_empty() {
+        // A client's JSON-RPC response (to a server request) needs no reply.
+        if msg.get("result").is_some() || msg.get("error").is_some() {
+            return None;
+        }
+        return Some(rpc_error(
+            msg.get("id").cloned().unwrap_or(Value::Null),
+            -32600,
+            "invalid request",
+        ));
     }
     let id = msg.get("id").cloned();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -509,7 +542,7 @@ async fn call_tool(shared: &Shared, params: &Value) -> Result<Value, (i64, Strin
     let out = match name {
         "add_task" => add_task(shared, &args),
         "wait_task" => wait_task(shared, &args).await,
-        "get_result" => get_result(shared, &args),
+        "get_result" => get_result(shared, &args).await,
         "list_tasks" => list_tasks(shared, &args),
         "task_status" => task_status(shared, &args),
         "steer_task" => steer_task(shared, &args),
@@ -700,7 +733,7 @@ async fn wait_task(shared: &Shared, args: &Value) -> Result<Value, String> {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("unknown task {key}"))?;
         if terminal_status(&t.status) {
-            return get_result(shared, args);
+            return get_result(shared, args).await;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -718,14 +751,14 @@ async fn wait_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
+async fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
     let t = shared
         .db
         .get_task(&key)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("unknown task {key}"))?;
-    let mut payload = crate::output::result_payload(shared, &t);
+    let mut payload = crate::output::result_payload_async(shared, &t).await;
     payload["ok"] = json!(true);
     payload["timed_out"] = json!(false);
     Ok(payload)
@@ -1640,5 +1673,37 @@ cli = "/bin/true"
         .await;
         assert_eq!(bad[0]["result"]["isError"], true, "{}", bad[0]);
         assert!(s.db.get_task("task-bad").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_hardening_bearer_origin_empty_object_and_stdio_limit() {
+        assert_eq!(bearer_token("Bearer abc").as_deref(), Some("abc"));
+        assert_eq!(bearer_token("bearer abc").as_deref(), Some("abc"));
+        assert_eq!(bearer_token("BEARER  xyz ").as_deref(), Some("xyz"));
+        assert_eq!(bearer_token("Basic abc"), None);
+
+        assert!(!origin_allowed(
+            Some("http://127.0.0.1@evil.com:3000"),
+            "127.0.0.1:4100"
+        ));
+        assert!(!origin_allowed(
+            Some("http://user@localhost"),
+            "127.0.0.1:4100"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path());
+        let empty = handle_message(&s, "{}").await.unwrap();
+        assert_eq!(empty["error"]["code"], -32600, "{empty}");
+
+        let framed = b"Content-Length: 2\r\n\r\n{}";
+        let mut rd = tokio::io::BufReader::new(&framed[..]);
+        let (f, body) = read_stdio_message(&mut rd).await.unwrap().unwrap();
+        assert_eq!(f, StdioFraming::ContentLength);
+        assert_eq!(body, "{}");
+
+        let huge = b"Content-Length: 99999999\r\n\r\n{}";
+        let mut rd_huge = tokio::io::BufReader::new(&huge[..]);
+        assert!(read_stdio_message(&mut rd_huge).await.is_err());
     }
 }

@@ -32,19 +32,20 @@ pub fn kill_group(pid: u32, sig: i32) {
     }
 }
 
-/// Snapshot of `root` plus every descendant, walking `ps` parent links.
-/// cursor-agent (and similar) put shell tools in their own process groups,
-/// so `killpg` on the CLI session leaves those children behind.
+/// Snapshot of `root` plus every descendant, walking `ps` parent links and
+/// session process group. cursor-agent (and similar) put shell tools in
+/// their own process groups, so parent-link walking catches those while live,
+/// and `pgid == root` catches fast-exiting non-`setsid` children after exit.
 pub fn descendant_pids(root: u32) -> Vec<u32> {
     let output = match std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid="])
+        .args(["-axo", "pid=,ppid=,pgid="])
         .output()
     {
         Ok(o) if o.status.success() => o.stdout,
         _ => return Vec::new(),
     };
     let text = String::from_utf8_lossy(&output);
-    let mut pairs = Vec::new();
+    let mut rows = Vec::new();
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let Some(pid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
@@ -53,17 +54,18 @@ pub fn descendant_pids(root: u32) -> Vec<u32> {
         let Some(ppid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
-        pairs.push((pid, ppid));
+        let pgid = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        rows.push((pid, ppid, pgid));
     }
     let mut kids = Vec::new();
     let mut stack = vec![root];
     let mut seen = HashSet::new();
     seen.insert(root);
     while let Some(cur) = stack.pop() {
-        for (pid, ppid) in &pairs {
-            if *ppid == cur && seen.insert(*pid) {
-                kids.push(*pid);
-                stack.push(*pid);
+        for &(pid, ppid, pgid) in &rows {
+            if (ppid == cur || (cur == root && pgid == root)) && seen.insert(pid) {
+                kids.push(pid);
+                stack.push(pid);
             }
         }
     }
@@ -478,10 +480,18 @@ pub async fn run_cli(
     let mut window_start = SystemTime::now();
     let _pid_guard = if pid > 0 {
         db.set_run_pid(run_id, pid)?;
-        *inflight_pid.lock().unwrap() = Some(pid);
+        *inflight_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
         let guard = InflightPidClear(inflight_pid.clone());
-        note_descendants(pid, &mut seen_descendants);
-        last_activity = sample_tree_activity(pid);
+        let mut init_seen = HashMap::new();
+        let act = tokio::task::spawn_blocking(move || {
+            note_descendants(pid, &mut init_seen);
+            let act = sample_tree_activity(pid);
+            (init_seen, act)
+        })
+        .await
+        .unwrap_or_default();
+        seen_descendants = act.0;
+        last_activity = act.1;
         Some(guard)
     } else {
         None
@@ -503,8 +513,7 @@ pub async fn run_cli(
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Ok(mut buf) = err_clone.lock() {
-                buf.push_str(&line);
-                buf.push('\n');
+                push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
             }
         }
     });
@@ -532,16 +541,41 @@ pub async fn run_cli(
     let started = Instant::now();
     let mut saw_output = false;
     let mut next_beat = Instant::now() + startup;
+    let mut desc_tick = tokio::time::interval(Duration::from_millis(400));
+    desc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut desc_scan: Option<tokio::task::JoinHandle<Vec<(u32, String)>>> = None;
 
     loop {
+        if desc_scan.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(h) = desc_scan.take() {
+                if let Ok(found) = h.await {
+                    for (p, tok) in found {
+                        seen_descendants.entry(p).or_insert(tok);
+                    }
+                }
+            }
+        }
         let until_beat = next_beat.saturating_duration_since(Instant::now());
         let until_cap = run_cap.saturating_sub(started.elapsed());
         if until_cap.is_zero() {
             tracing::warn!(provider = %provider.name, run_id, "run wall-clock cap exceeded");
-            note_descendants(pid, &mut seen_descendants);
+            if let Some(h) = desc_scan.take() {
+                if let Ok(found) = h.await {
+                    for (p, tok) in found {
+                        seen_descendants.entry(p).or_insert(tok);
+                    }
+                }
+            }
+            let mut desc = std::mem::take(&mut seen_descendants);
+            seen_descendants = tokio::task::spawn_blocking(move || {
+                note_descendants(pid, &mut desc);
+                desc
+            })
+            .await
+            .unwrap_or_default();
             terminate(pid, cfg.kill_grace).await;
             let _ = child.wait().await;
-            reap_leftovers(&seen_descendants, cfg.kill_grace);
+            reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
             let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok(finish(
@@ -556,17 +590,28 @@ pub async fn run_cli(
             ));
         }
         tokio::select! {
+            _ = desc_tick.tick() => {
+                if desc_scan.is_none() && pid > 0 {
+                    desc_scan = Some(tokio::task::spawn_blocking(move || {
+                        descendant_pids(pid)
+                            .into_iter()
+                            .map(|p| {
+                                let tok = crate::owner::process_start_token(i64::from(p))
+                                    .unwrap_or_default();
+                                (p, tok)
+                            })
+                            .collect()
+                    }));
+                }
+            }
             line = lines.next_line() => {
                 match line {
                     Ok(Some(line)) => {
                         saw_output = true;
                         next_beat = Instant::now() + heartbeat;
                         window_start = SystemTime::now();
-                        last_activity = sample_tree_activity(pid);
                         let _ = db.touch_run(run_id);
-                        note_descendants(pid, &mut seen_descendants);
-                        stdout_blob.push_str(&line);
-                        stdout_blob.push('\n');
+                        push_capped_tail(&mut stdout_blob, &line, MAX_STDOUT_BLOB_BYTES);
                         let _ = crate::reported::store_claude_line(
                             db,
                             provider,
@@ -616,10 +661,19 @@ pub async fn run_cli(
                 }
             }
             _ = sleep(until_beat.min(until_cap)) => {
-                note_descendants(pid, &mut seen_descendants);
-                let now_act = sample_tree_activity(pid);
+                let mut desc = std::mem::take(&mut seen_descendants);
+                let wt = worktree.to_path_buf();
+                let ws = window_start;
+                let (next_desc, now_act, files) = tokio::task::spawn_blocking(move || {
+                    note_descendants(pid, &mut desc);
+                    let now_act = sample_tree_activity(pid);
+                    let files = worktree_touched_since(&wt, ws);
+                    (desc, now_act, files)
+                })
+                .await
+                .unwrap_or_default();
+                seen_descendants = next_desc;
                 let grew = tree_activity_grew(&last_activity, &now_act);
-                let files = worktree_touched_since(worktree, window_start);
                 last_activity = now_act;
                 if silence_is_live(saw_output, grew, files) {
                     tracing::debug!(
@@ -647,10 +701,16 @@ pub async fn run_cli(
                     );
                     ("stalled", ErrorClass::Other)
                 };
-                note_descendants(pid, &mut seen_descendants);
                 terminate(pid, cfg.kill_grace).await;
                 let _ = child.wait().await;
-                reap_leftovers(&seen_descendants, cfg.kill_grace);
+                if let Some(h) = desc_scan.take() {
+                    if let Ok(found) = h.await {
+                        for (p, tok) in found {
+                            seen_descendants.entry(p).or_insert(tok);
+                        }
+                    }
+                }
+                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 return Ok(finish(
@@ -667,9 +727,22 @@ pub async fn run_cli(
         }
     }
 
-    note_descendants(pid, &mut seen_descendants);
+    if let Some(h) = desc_scan.take() {
+        if let Ok(found) = h.await {
+            for (p, tok) in found {
+                seen_descendants.entry(p).or_insert(tok);
+            }
+        }
+    }
+    let mut desc = std::mem::take(&mut seen_descendants);
+    seen_descendants = tokio::task::spawn_blocking(move || {
+        note_descendants(pid, &mut desc);
+        desc
+    })
+    .await
+    .unwrap_or_default();
     let status = child.wait().await?;
-    reap_leftovers(&seen_descendants, cfg.kill_grace);
+    reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
     let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
     let code = status.code();
     let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -971,24 +1044,80 @@ fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
     }
 }
 
-fn reap_leftovers(pids: &HashMap<u32, String>, grace: Duration) {
-    let alive: Vec<u32> = pids
-        .iter()
-        .filter_map(|(&p, token)| {
-            if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-                return None;
-            }
-            if !token.is_empty() && !crate::owner::owner_alive(i64::from(p), token) {
-                return None;
-            }
-            Some(p)
-        })
-        .collect();
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+const MAX_STDOUT_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
+    buf.push_str(line);
+    buf.push('\n');
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let excess = buf.len() - max_bytes;
+    let mut cut = excess;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    if let Some(nl) = buf[cut..].find('\n') {
+        cut += nl + 1;
+    }
+    buf.drain(..cut);
+}
+
+async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
+    let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
+    let alive: Vec<u32> = tokio::task::spawn_blocking(move || {
+        snapshot
+            .into_iter()
+            .filter_map(|(p, token)| {
+                if p == 0 || !crate::db::pid_alive(i64::from(p)) {
+                    return None;
+                }
+                if !token.is_empty() && !crate::owner::owner_alive(i64::from(p), &token) {
+                    return None;
+                }
+                Some(p)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     if alive.is_empty() {
         return;
     }
     tracing::info!(n = alive.len(), "reaping leftover descendant processes");
-    reap_leftovers_now(&alive, grace);
+    for &p in &alive {
+        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
+            continue;
+        }
+        unsafe {
+            libc::kill(-(p as i32), libc::SIGTERM);
+            libc::kill(p as i32, libc::SIGTERM);
+        }
+    }
+    let start = Instant::now();
+    while start.elapsed() < grace {
+        let check = alive.clone();
+        let all_dead = tokio::task::spawn_blocking(move || {
+            check
+                .iter()
+                .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
+        })
+        .await
+        .unwrap_or(true);
+        if all_dead {
+            return;
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    for &p in &alive {
+        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+            unsafe {
+                libc::kill(-(p as i32), libc::SIGKILL);
+                libc::kill(p as i32, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// TERM then KILL leftover pids (and their groups) after the CLI has exited.

@@ -218,7 +218,17 @@ fn local_reason(t: &Target) -> Option<&'static str> {
     None
 }
 
+static REFRESH_SINGLEFLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 pub async fn refresh(providers: &[Provider], db: &Db) -> Vec<PlanRow> {
+    if let Some(rows) = cache_get() {
+        return rows;
+    }
+    let _singleflight = REFRESH_SINGLEFLIGHT
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     if let Some(rows) = cache_get() {
         return rows;
     }
@@ -1053,19 +1063,17 @@ fn keychain_item(service: &str) -> Result<String, String> {
             "macOS keychain item {service} (account cursor-user) is not readable from this session (security exit 36)"
         ));
     }
-    let out = std::process::Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            service,
-            "-a",
-            "cursor-user",
-            "-w",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args([
+        "find-generic-password",
+        "-s",
+        service,
+        "-a",
+        "cursor-user",
+        "-w",
+    ])
+    .stdin(std::process::Stdio::null());
+    let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(10))
         .map_err(|e| format!("could not run security for {service}: {e}"))?;
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
@@ -1119,7 +1127,23 @@ fn keychain_set(service: &str, value: &str) -> Result<(), String> {
         .write_all(line.as_bytes())
         .map_err(|e| format!("security stdin: {e}"))?;
     drop(child.stdin.take());
-    let status = child.wait().map_err(|e| format!("security wait: {e}"))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if started.elapsed() >= Duration::from_secs(10) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("security add-generic-password timed out".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("security wait: {e}"));
+            }
+        }
+    };
     if status.success() {
         Ok(())
     } else {
@@ -1546,67 +1570,21 @@ const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// One `agy -p /usage` run. `Err` always starts with `unknown:` so
 /// [`map_kind`] keeps `status: unknown` and never starts a login.
 fn run_agy_usage(cli: &Path) -> std::result::Result<Vec<Metric>, String> {
-    let mut child = std::process::Command::new(cli)
-        .args(AGY_USAGE_ARGS)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "unknown: agy /usage failed to start ({})",
-                scrub(&e.to_string())
-            )
-        })?;
-    let out_reader = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut s);
-            s
-        })
-    });
-    let err_reader = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut s);
-            s
-        })
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= AGY_USAGE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = out_reader {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_reader {
-                    let _ = h.join();
-                }
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(AGY_USAGE_ARGS).stdin(std::process::Stdio::null());
+    let out = match crate::util::output_with_timeout(&mut cmd, AGY_USAGE_TIMEOUT) {
+        Ok(o) => o,
+        Err(e) => {
+            let msg = scrub(&e.to_string());
+            if msg.contains("timed out") {
                 return Err("unknown: agy /usage timed out".into());
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = out_reader {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_reader {
-                    let _ = h.join();
-                }
-                return Err(format!(
-                    "unknown: agy /usage failed ({})",
-                    scrub(&e.to_string())
-                ));
-            }
+            return Err(format!("unknown: agy /usage failed ({msg})"));
         }
     };
-    let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-    interpret_agy_usage(status.success(), &stdout, &stderr)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    interpret_agy_usage(out.status.success(), &stdout, &stderr)
 }
 
 fn interpret_agy_usage(
@@ -2310,5 +2288,16 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
             agy_probe_cli(&[agy]).as_deref(),
             Some(std::path::Path::new("/opt/atr-test/agy-not-on-path"))
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn refresh_singleflight_serializes_concurrent_callers() {
+        let _guard = test_cache_lock();
+        cache_clear();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let (a, b) = tokio::join!(refresh(&[], &db), refresh(&[], &db));
+        assert_eq!(a.len(), b.len());
     }
 }

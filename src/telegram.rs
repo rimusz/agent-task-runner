@@ -117,8 +117,11 @@ struct Pending {
     expires: Instant,
 }
 
+const MAX_BATCH_LINES: usize = 500;
+
 struct Batch {
     lines: Vec<String>,
+    dropped: usize,
     last: Instant,
 }
 
@@ -130,6 +133,7 @@ fn batch() -> &'static Mutex<Batch> {
     BATCH.get_or_init(|| {
         Mutex::new(Batch {
             lines: Vec::new(),
+            dropped: 0,
             last: Instant::now(),
         })
     })
@@ -137,6 +141,34 @@ fn batch() -> &'static Mutex<Batch> {
 
 fn pending() -> &'static Mutex<HashMap<u64, Pending>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sweep_expired_pending(map: &mut HashMap<u64, Pending>, now: Instant) {
+    map.retain(|_, p| p.expires >= now);
+}
+
+fn insert_pending(chat_id: i64, action: Action) -> u64 {
+    let id = next_id();
+    let now = Instant::now();
+    let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
+    sweep_expired_pending(&mut map, now);
+    map.insert(
+        id,
+        Pending {
+            chat_id,
+            action,
+            expires: now + Duration::from_secs(120),
+        },
+    );
+    id
+}
+
+fn take_pending(id: u64, chat_id: i64) -> Option<Pending> {
+    let now = Instant::now();
+    let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
+    sweep_expired_pending(&mut map, now);
+    let p = map.remove(&id)?;
+    (p.chat_id == chat_id && p.expires >= now).then_some(p)
 }
 
 fn next_id() -> u64 {
@@ -294,8 +326,12 @@ pub fn enqueue_notify(cfg: &TelegramConfig, body: &str) {
         cfg.prefix.as_str()
     };
     let line = sanitize(&format!("{prefix} {body}"), &[]);
-    let mut b = batch().lock().unwrap();
-    b.lines.push(line);
+    let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
+    if b.lines.len() < MAX_BATCH_LINES {
+        b.lines.push(line);
+    } else {
+        b.dropped += 1;
+    }
 }
 
 #[cfg(test)]
@@ -308,12 +344,13 @@ pub fn flush_due(shared: &Shared) {
     crate::tgagent::on_notify_tick(shared);
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
-        let mut b = batch().lock().unwrap();
+        let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         b.lines.clear();
+        b.dropped = 0;
         return;
     }
     let due = {
-        let b = batch().lock().unwrap();
+        let b = batch().lock().unwrap_or_else(|e| e.into_inner());
         !b.lines.is_empty() && (b.lines.len() >= 8 || b.last.elapsed() >= cfg.notify_interval)
     };
     if due {
@@ -323,17 +360,21 @@ pub fn flush_due(shared: &Shared) {
 
 fn flush_now(shared: &Shared) {
     let cfg = shared.config.read().unwrap().telegram.clone();
-    let lines = {
-        let mut b = batch().lock().unwrap();
+    let mut lines = {
+        let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         if b.lines.is_empty() {
             return;
         }
-        let lines = b.lines.split_off(0);
+        let mut lines = b.lines.split_off(0);
+        let dropped = std::mem::take(&mut b.dropped);
         b.last = Instant::now();
+        if dropped > 0 {
+            lines.push(format!("(+{dropped} more omitted)"));
+        }
         lines
     };
     let text = sanitize(
-        &lines.join("\n"),
+        &std::mem::take(&mut lines).join("\n"),
         &[bot_token(&cfg).as_deref().unwrap_or("")],
     );
     send_all(shared, &text, None);
@@ -903,9 +944,11 @@ fn redact(s: &str, secret: &str) -> String {
 }
 
 pub async fn bot_loop(shared: Arc<Shared>) {
+    let mut err_streak = 0u32;
     loop {
         let cfg = shared.config.read().unwrap().telegram.clone();
         if !cfg.enabled {
+            err_streak = 0;
             tokio::time::sleep(Duration::from_secs(2)).await;
             let shared2 = shared.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -921,16 +964,41 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             continue;
         }
         let shared2 = shared.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             register_commands_once(&shared2.config.read().unwrap().telegram.clone());
-            poll_once(&shared2);
+            let out = poll_once(&shared2);
             maybe_daily(&shared2);
             flush_due(&shared2);
+            out
         })
-        .await;
-        // Yield so a fast getUpdates (tests / empty inbox) cannot busy-loop the runtime.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        .await
+        .unwrap_or(PollOutcome::Backoff(None));
+        match outcome {
+            PollOutcome::Ok => {
+                err_streak = 0;
+                // Yield so a fast getUpdates (tests / empty inbox) cannot busy-loop the runtime.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            PollOutcome::Backoff(retry_after) => {
+                err_streak = err_streak.saturating_add(1);
+                tokio::time::sleep(poll_backoff_delay(err_streak, retry_after)).await;
+            }
+        }
     }
+}
+
+enum PollOutcome {
+    Ok,
+    Backoff(Option<u64>),
+}
+
+fn poll_backoff_delay(err_streak: u32, retry_after: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after {
+        return Duration::from_secs(secs.clamp(1, 120));
+    }
+    let shift = err_streak.saturating_sub(1).min(5);
+    let secs = (2u64 << shift).min(60);
+    Duration::from_secs(secs)
 }
 
 /// Telegram long-poll timeout (seconds) passed to getUpdates.
@@ -941,12 +1009,12 @@ pub(crate) fn poll_http_timeout() -> Duration {
     Duration::from_secs(LONG_POLL_SECS + 15)
 }
 
-fn poll_once(shared: &Shared) {
+fn poll_once(shared: &Shared) -> PollOutcome {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
-        return;
+        return PollOutcome::Ok;
     };
-    let offset = shared
+    let mut offset = shared
         .db
         .meta_get("telegram_offset")
         .ok()
@@ -964,29 +1032,45 @@ fn poll_once(shared: &Shared) {
     let full_cfg = shared.config.read().unwrap().clone();
     let resp = match agent.get(&url).call() {
         Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let body_val = r.into_json::<Value>().ok();
+            let retry_after = (code == 429)
+                .then(|| {
+                    body_val.as_ref().and_then(|v| {
+                        v.pointer("/parameters/retry_after")
+                            .and_then(|n| n.as_u64())
+                    })
+                })
+                .flatten();
+            let desc = body_val
+                .as_ref()
+                .and_then(|v| v.get("description").and_then(|d| d.as_str()))
+                .unwrap_or("http error");
+            let msg = redact(&format!("getUpdates status {code}: {desc}"), &token);
+            crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
+            return PollOutcome::Backoff(retry_after);
+        }
         Err(e) => {
             let msg = redact(&e.to_string(), &token);
             crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
-            std::thread::sleep(Duration::from_secs(2));
-            return;
+            return PollOutcome::Backoff(None);
         }
     };
     crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, None);
     let v: Value = match resp.into_json() {
         Ok(v) => v,
-        Err(_) => return,
+        Err(_) => return PollOutcome::Backoff(None),
     };
     if v.get("ok") != Some(&Value::Bool(true)) {
-        return;
+        let retry_after = v
+            .pointer("/parameters/retry_after")
+            .and_then(|n| n.as_u64());
+        return PollOutcome::Backoff(retry_after);
     }
     let Some(arr) = v.get("result").and_then(|r| r.as_array()) else {
-        return;
+        return PollOutcome::Backoff(None);
     };
-    let mut max_id = offset;
     for upd in arr {
-        if let Some(id) = upd.get("update_id").and_then(|n| n.as_i64()) {
-            max_id = max_id.max(id + 1);
-        }
         if let Some(id) = upd.pointer("/callback_query/id").and_then(|v| v.as_str()) {
             if update_allowed(&cfg, upd) {
                 answer_callback(&cfg, &token, id);
@@ -997,10 +1081,15 @@ fn poll_once(shared: &Shared) {
                 send_outgoing(shared, &cfg, o);
             }
         }
+        if let Some(id) = upd.get("update_id").and_then(|n| n.as_i64()) {
+            let next = id + 1;
+            if next > offset {
+                offset = next;
+                let _ = shared.db.meta_set("telegram_offset", &offset.to_string());
+            }
+        }
     }
-    if max_id != offset {
-        let _ = shared.db.meta_set("telegram_offset", &max_id.to_string());
-    }
+    PollOutcome::Ok
 }
 
 fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str) {
@@ -2428,15 +2517,7 @@ pub(crate) fn confirm_agent(
 }
 
 fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
-    let id = next_id();
-    pending().lock().unwrap().insert(
-        id,
-        Pending {
-            chat_id: chat,
-            action,
-            expires: Instant::now() + Duration::from_secs(120),
-        },
-    );
+    let id = insert_pending(chat, action);
     Outgoing {
         chat_id: chat,
         text: sanitize(prompt, &[]),
@@ -2479,21 +2560,13 @@ fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoing {
     let mut parts = data.split(':');
     let yn = parts.next().unwrap_or("");
     let id: u64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-    let mut map = pending().lock().unwrap();
-    let Some(p) = map.remove(&id) else {
+    let Some(p) = take_pending(id, chat) else {
         return Outgoing {
             chat_id: chat,
             text: "that confirmation expired".into(),
             markup: None,
         };
     };
-    if p.chat_id != chat || p.expires < Instant::now() {
-        return Outgoing {
-            chat_id: chat,
-            text: "that confirmation expired".into(),
-            markup: None,
-        };
-    }
     if yn != "y" {
         return Outgoing {
             chat_id: chat,
@@ -5076,6 +5149,43 @@ cli = "/bin/true"
         fn parse_atr_commands_ignores_fenced_code_blocks() {
             let reply = "Done.\n```\n/add repo ignored example\nATR: /status\n```\n/tasks\n";
             assert_eq!(parse_atr_commands(reply), vec!["/tasks"]);
+        }
+
+        #[test]
+        fn pending_sweeps_expired_and_drops_lock() {
+            let stale_id = next_id();
+            {
+                let mut map = pending().lock().unwrap();
+                map.insert(
+                    stale_id,
+                    Pending {
+                        chat_id: 77,
+                        action: Action::Pause,
+                        expires: Instant::now() - Duration::from_secs(5),
+                    },
+                );
+            }
+            let fresh_id = insert_pending(77, Action::Resume);
+            {
+                let map = pending().lock().unwrap();
+                assert!(!map.contains_key(&stale_id));
+                assert!(map.contains_key(&fresh_id));
+            }
+            assert!(take_pending(fresh_id, 999).is_none());
+            // Re-insert for matching chat and verify take removes it cleanly.
+            let fresh_id2 = insert_pending(77, Action::Resume);
+            assert!(take_pending(fresh_id2, 77).is_some());
+            assert!(take_pending(fresh_id2, 77).is_none());
+        }
+
+        #[test]
+        fn poll_backoff_respects_exponential_and_retry_after() {
+            assert_eq!(poll_backoff_delay(1, None), Duration::from_secs(2));
+            assert_eq!(poll_backoff_delay(2, None), Duration::from_secs(4));
+            assert_eq!(poll_backoff_delay(3, None), Duration::from_secs(8));
+            assert_eq!(poll_backoff_delay(10, None), Duration::from_secs(60));
+            assert_eq!(poll_backoff_delay(1, Some(15)), Duration::from_secs(15));
+            assert_eq!(poll_backoff_delay(1, Some(300)), Duration::from_secs(120));
         }
     }
 }

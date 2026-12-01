@@ -454,8 +454,14 @@ async fn line_interactive(
             }
             Step::NativeCli => {
                 if interactive_tty() {
-                    match proxy::run_native_cli(&shared, &key, &ws) {
-                        Ok(msg) => println!("{msg}"),
+                    let sh = Arc::clone(&shared);
+                    let k = key.clone();
+                    let w = ws.clone();
+                    match tokio::task::spawn_blocking(move || proxy::run_native_cli(&sh, &k, &w))
+                        .await
+                    {
+                        Ok(Ok(msg)) => println!("{msg}"),
+                        Ok(Err(e)) => eprintln!("{e:#}"),
                         Err(e) => eprintln!("{e:#}"),
                     }
                 } else {

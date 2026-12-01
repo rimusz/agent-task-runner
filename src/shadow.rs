@@ -253,8 +253,11 @@ pub fn shadow_repo_path(cfg: &Config) -> PathBuf {
     cfg.worktree_root.join("_src").join(name)
 }
 
+static SHADOW_REPO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Create or fetch the per-shadow local clone using the read-only poller token.
 pub fn ensure_shadow_repo(cfg: &Config) -> Result<PathBuf> {
+    let _guard = SHADOW_REPO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dest = shadow_repo_path(cfg);
     if dest.join(".git").exists() || dest.join(".git").is_file() {
         fetch_shadow_repo(cfg, &dest);
@@ -275,10 +278,11 @@ fn clone_shadow_repo(cfg: &Config, repo: &str, dest: &Path) -> Result<()> {
     if let Ok(gh) = resolve_github_cli(&cfg.github.cli) {
         let dest_s = dest.display().to_string();
         let mut cmd = std::process::Command::new(&gh);
-        cmd.args(["repo", "clone", repo, &dest_s]);
+        cmd.args(["repo", "clone", repo, &dest_s])
+            .stdin(std::process::Stdio::null());
         apply_shadow_gh_env_std(&mut cmd, cfg, repo);
-        if crate::util::retry_exec_busy(|| cmd.status())
-            .map(|s| s.success())
+        if crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+            .map(|o| o.status.success())
             .unwrap_or(false)
             && (dest.join(".git").exists() || dest.join(".git").is_file())
         {
@@ -312,25 +316,27 @@ fn git_clone_github(cfg: &Config, repo: &str, dest: &Path) -> Result<()> {
         format!("https://github.com/{repo}.git")
     };
     let mut cmd = std::process::Command::new("git");
+    cmd.stdin(std::process::Stdio::null());
     if let Some(tok) = shadow_token(cfg) {
         apply_git_bearer_env(&mut cmd, &tok);
     }
     cmd.args(["clone", "--", &url, &dest.display().to_string()]);
-    let st = cmd.status().context("git clone")?;
-    if !st.success() {
-        bail!("git clone {url} failed ({st})");
+    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+        .context("git clone")?;
+    if !out.status.success() {
+        bail!("git clone {url} failed ({})", out.status);
     }
     Ok(())
 }
 
 fn fetch_shadow_repo(cfg: &Config, dest: &Path) {
     let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(dest);
+    cmd.current_dir(dest).stdin(std::process::Stdio::null());
     if let Some(tok) = shadow_token(cfg) {
         apply_git_bearer_env(&mut cmd, &tok);
     }
     cmd.args(["fetch", "--all", "--prune"]);
-    let _ = cmd.status();
+    let _ = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(60));
 }
 
 pub fn write_gh_wrapper(dir: &Path) -> Result<PathBuf> {
@@ -479,7 +485,12 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
     let gh = resolve_github_cli(&cfg.github.cli)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| cfg.github.cli.clone());
-    let repo_path = ensure_shadow_repo(&cfg)?.display().to_string();
+    let cfg_shadow = cfg.clone();
+    let repo_path = tokio::task::spawn_blocking(move || ensure_shadow_repo(&cfg_shadow))
+        .await
+        .map_err(|e| anyhow::anyhow!("ensure shadow repo task: {e}"))??
+        .display()
+        .to_string();
     let mut seen = std::collections::HashSet::new();
     for label in &labels {
         let list_args = [
@@ -502,7 +513,9 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
         let mut cmd = Command::new(&gh);
         cmd.args(list_args);
         apply_shadow_gh_env(&mut cmd, &cfg, &repo);
-        let out = crate::util::output_retry_busy(&mut cmd).await?;
+        let out =
+            crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
+                .await?;
         crate::gh_token::observe_gh(
             &cfg,
             Some(&shared.config_path),
@@ -574,7 +587,8 @@ async fn ingest_comments(
     let mut cmd = Command::new(gh);
     cmd.args(args);
     apply_shadow_gh_env(&mut cmd, cfg, repo);
-    let out = crate::util::output_retry_busy(&mut cmd).await?;
+    let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
+        .await?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     crate::gh_token::observe_gh(
         cfg,

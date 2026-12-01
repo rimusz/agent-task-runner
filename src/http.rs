@@ -9,6 +9,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
+const MAX_HTTP_BODY: usize = 12 * 1024 * 1024;
+
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))
@@ -20,6 +22,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/mcp", post(mcp_post).get(mcp_get))
         .merge(write_routes(shared.clone()))
         .fallback(drain_not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_HTTP_BODY))
         .layer(axum::middleware::from_fn_with_state(
             shared.clone(),
             require_valid_host,
@@ -92,7 +95,11 @@ const DENY_DRAIN_LIMIT: usize = 64 * 1024;
 /// and the client can lose the response (macOS: `Invalid argument` on body
 /// read; Linux often still delivers the status). Same as auth deny below.
 async fn drain_body(req: axum::extract::Request) {
-    let _ = axum::body::to_bytes(req.into_body(), DENY_DRAIN_LIMIT).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(req.into_body(), DENY_DRAIN_LIMIT),
+    )
+    .await;
 }
 
 async fn drain_not_found(req: axum::extract::Request) -> Response {
@@ -422,7 +429,11 @@ async fn get_result(
 ) -> impl IntoResponse {
     match shared.db.get_task(&key) {
         Ok(Some(t)) => {
-            let mut payload = crate::output::result_payload(&shared, &t);
+            let sh = Arc::clone(&shared);
+            let mut payload =
+                tokio::task::spawn_blocking(move || crate::output::result_payload(&sh, &t))
+                    .await
+                    .unwrap_or_else(|_| json!({}));
             payload["ok"] = json!(true);
             (StatusCode::OK, Json(payload))
         }
@@ -495,9 +506,21 @@ struct CancelIn {
 async fn cancel(
     State(shared): State<Arc<Shared>>,
     Path(key): Path<String>,
-    payload: Option<Json<CancelIn>>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let force = payload.map(|j| j.force).unwrap_or(false);
+    let force = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        match serde_json::from_slice::<CancelIn>(&body) {
+            Ok(c) => c.force,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": format!("invalid json: {e}")})),
+                );
+            }
+        }
+    };
     match shared.cancel(&key, force) {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true, "key": key}))),
         Err(e) => (
@@ -575,13 +598,11 @@ async fn plugin_hook(
         let cfg = shared.config.read().unwrap().clone();
         let row = shared.db.get_task(&task).ok().flatten();
         let shadow = row.as_ref().is_some_and(|t| t.shadow);
-        crate::notify::emit(
-            &cfg,
-            crate::notify::Event::Hook,
-            &format!("hook {kind} {task}"),
-            shadow,
-            row.as_ref(),
-        );
+        let msg = format!("hook {kind} {task}");
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::notify::emit(&cfg, crate::notify::Event::Hook, &msg, shadow, row.as_ref());
+        })
+        .await;
     }
     (StatusCode::OK, Json(json!({"ok": true})))
 }
@@ -594,26 +615,37 @@ async fn mcp_get() -> impl IntoResponse {
     )
 }
 
-async fn mcp_post(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn mcp_post(State(shared): State<Arc<Shared>>, req: axum::extract::Request) -> Response {
     let cfg = shared.config.read().unwrap().clone();
     if !cfg.mcp.enabled {
+        drain_body(req).await;
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"ok": false, "error": "mcp disabled"})),
         )
             .into_response();
     }
-    if let Some(deny) = auth_failure(&cfg, &headers) {
+    if let Some(deny) = auth_failure(&cfg, req.headers()) {
+        drain_body(req).await;
         return deny;
     }
+    let accept = req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_HTTP_BODY).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"ok": false, "error": "request body too large"})),
+        )
+            .into_response();
+    };
     let raw = String::from_utf8_lossy(&body);
     let Some(payload) = crate::mcp::handle_message(&shared, &raw).await else {
         return StatusCode::ACCEPTED.into_response();
     };
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
     if accept.contains("text/event-stream") && !accept.contains("application/json") {
         let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         return (

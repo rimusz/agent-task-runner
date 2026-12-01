@@ -68,7 +68,12 @@ struct InflightSlot {
 
 impl Drop for InflightSlot {
     fn drop(&mut self) {
-        self.shared.inflight.lock().unwrap().remove(&self.key);
+        self.shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        self.shared.kick.notify_waiters();
     }
 }
 
@@ -1293,7 +1298,7 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
     let output_kind =
         crate::task::OutputKind::parse(&task.output_kind).unwrap_or(crate::task::OutputKind::Reply);
     let repo = if task.shadow {
-        shadow_source_repo(&cfg, &task)?
+        shadow_source_repo(&cfg, &task).await?
     } else {
         task.repo
             .as_deref()
@@ -1751,7 +1756,18 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
         }
         tracing::info!(task = %key, "run was force-cancelled; no provider cooldown");
         if assistant {
-            crate::telegram::deliver_assistant_result(&shared, &key, run_id, "cancelled");
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            shared.kick.notify_waiters();
+            let sh = Arc::clone(&shared);
+            let k = key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::telegram::deliver_assistant_result(&sh, &k, run_id, "cancelled");
+            })
+            .await;
         }
         return Ok(());
     }
@@ -1798,7 +1814,18 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
             };
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
             if assistant {
-                crate::telegram::deliver_assistant_result(&shared, &key, run_id, "unavailable");
+                shared
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                shared.kick.notify_waiters();
+                let sh = Arc::clone(&shared);
+                let k = key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::telegram::deliver_assistant_result(&sh, &k, run_id, "unavailable");
+                })
+                .await;
             }
             shared.kick.notify_waiters();
             return Ok(());
@@ -2313,11 +2340,23 @@ async fn run_claimed(shared: Arc<Shared>, key: String, mut provider: Provider) -
             }
         }
     }
-    if assistant {
-        crate::telegram::deliver_assistant_result(&shared, &key, run_id, &final_outcome);
-    }
     if final_outcome != "success" && noop.is_none() && !task.check_only {
         let _ = crate::output::capture(&shared, &key);
+    }
+    if assistant {
+        shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        shared.kick.notify_waiters();
+        let sh = Arc::clone(&shared);
+        let k = key.clone();
+        let out = final_outcome.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::telegram::deliver_assistant_result(&sh, &k, run_id, &out);
+        })
+        .await;
     }
     if !assistant && cfg.lessons_enabled_for(&task) {
         let status_now = shared
@@ -2490,14 +2529,17 @@ fn waiting_on_cooldown(
     Ok(false)
 }
 
-fn shadow_source_repo(cfg: &Config, task: &crate::db::Task) -> Result<std::path::PathBuf> {
+async fn shadow_source_repo(cfg: &Config, task: &crate::db::Task) -> Result<std::path::PathBuf> {
     if let Some(r) = task.repo.as_deref().filter(|s| !s.is_empty()) {
         let p = std::path::PathBuf::from(r);
         if p.join(".git").exists() || p.join(".git").is_file() {
             return Ok(p);
         }
     }
-    crate::shadow::ensure_shadow_repo(cfg)
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || crate::shadow::ensure_shadow_repo(&cfg))
+        .await
+        .map_err(|e| anyhow::anyhow!("ensure shadow repo task: {e}"))?
 }
 
 enum ReviewAfter {

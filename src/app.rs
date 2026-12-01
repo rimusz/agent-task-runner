@@ -1046,8 +1046,32 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
         _ = crate::keepwarm::keepwarm_loop(kw) => {}
         _ = crate::auth_probe::daily_loop(shared.clone()) => {}
         _ = crate::hub::run_loop(hub) => {}
+        _ = shutdown_signal() => {
+            tracing::info!("shutdown signal received; stopping atr serve");
+        }
     }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
@@ -1124,6 +1148,8 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
 
 async fn sighup_loop(shared: Arc<Shared>) {
     let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
+        tracing::warn!("SIGHUP handler unavailable; continuing without SIGHUP reload");
+        std::future::pending::<()>().await;
         return;
     };
     while hup.recv().await.is_some() {
@@ -1455,6 +1481,10 @@ pub fn format_status_table(shared: &Shared, repo: Option<&str>) -> String {
 
 pub fn format_status_table_opts(shared: &Shared, cli: &StatusCli) -> String {
     let v = snapshot_for_cli(shared, cli);
+    format_status_table_from(shared, cli, &v)
+}
+
+fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> String {
     let cfg = shared.config.read().unwrap().clone();
     let tz = cfg.display_timezone.label.clone();
     let listen = v.get("listen").and_then(|x| x.as_str()).unwrap_or("-");
@@ -1722,23 +1752,23 @@ fn print_status_once(shared: &Shared, cli: &StatusCli) -> Value {
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
-        print!("{}", format_status_table_opts(shared, cli));
+        print!("{}", format_status_table_from(shared, cli, &v));
         let _ = io::stdout().flush();
     }
     v
 }
 
 fn sleep_or_stdin_eof(dur: Duration, eof: &std::sync::mpsc::Receiver<()>, tty: bool) -> bool {
+    let wait = if dur.is_zero() {
+        Duration::from_secs(1)
+    } else {
+        dur
+    };
     if tty {
-        let wait = if dur.is_zero() {
-            Duration::from_secs(1)
-        } else {
-            dur
-        };
         std::thread::sleep(wait);
         false
     } else {
-        match eof.recv_timeout(dur) {
+        match eof.recv_timeout(wait) {
             Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
         }

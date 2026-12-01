@@ -292,6 +292,23 @@ pub struct HubLane {
     pub created: String,
 }
 
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
+
+impl<'a> ForeignKeysOff<'a> {
+    fn new(conn: std::sync::MutexGuard<'a, Connection>) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ForeignKeysOff<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.pragma_update(None, "foreign_keys", "ON");
+    }
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -306,6 +323,7 @@ impl Db {
             Connection::open(path).with_context(|| format!("open sqlite {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Db {
             conn: Mutex::new(conn),
@@ -320,6 +338,40 @@ impl Db {
 
     fn migrate(&self) -> Result<()> {
         let conn = self.lock();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version >= CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version < 1 {
+            Self::migrate_v1(&conn)?;
+            conn.pragma_update(None, "user_version", 1i64)?;
+        }
+        if version < 2 {
+            Self::migrate_v2(&conn)?;
+            conn.pragma_update(None, "user_version", 2i64)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_v2(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
+            CREATE INDEX IF NOT EXISTS idx_events_recorded ON events(recorded);
+            CREATE INDEX IF NOT EXISTS idx_runs_task_key ON runs(task_key);
+            CREATE INDEX IF NOT EXISTS idx_runs_open ON runs(ended) WHERE ended IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_runs_provider_open ON runs(provider, ended) WHERE ended IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_messages_pending ON messages(task_key, consumed_by_run) WHERE consumed_by_run IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_verify_results_run_id ON verify_results(run_id);
+            CREATE INDEX IF NOT EXISTS idx_usage_provider_recorded ON usage(provider, recorded);
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_parent_key ON tasks(parent_key) WHERE parent_key IS NOT NULL;
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_v1(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS tasks (
@@ -767,8 +819,7 @@ impl Db {
             CREATE INDEX IF NOT EXISTS pool_slots_task ON pool_slots(task_key);
             "#,
         )?;
-        drop(conn);
-        self.normalize_legacy_usage()?;
+        Self::normalize_legacy_usage(conn)?;
         Ok(())
     }
 
@@ -777,8 +828,7 @@ impl Db {
     /// = percent/100. Empty `cost_kind`: `est` when a dollar figure exists,
     /// otherwise `plan` (cursor / spark / grok without an estimate). Grok
     /// rows that already have (or can recover) a cost stay `est`.
-    fn normalize_legacy_usage(&self) -> Result<()> {
-        let conn = self.lock();
+    fn normalize_legacy_usage(conn: &Connection) -> Result<()> {
         conn.execute(
             r#"UPDATE provider_usage
                SET utilization = credit_usage_percent / 100.0,
@@ -790,7 +840,7 @@ impl Db {
                  AND credit_usage_percent IS NOT NULL"#,
             [],
         )?;
-        dedupe_provider_usage_windows(&conn)?;
+        dedupe_provider_usage_windows(conn)?;
         conn.execute(
             r#"UPDATE usage SET cost_kind = 'est'
                WHERE cost_usd IS NOT NULL
@@ -803,7 +853,7 @@ impl Db {
                  AND (cost_kind IS NULL OR cost_kind = '')"#,
             [],
         )?;
-        recover_grok_cost_from_raw(&conn)?;
+        recover_grok_cost_from_raw(conn)?;
         let grok_cache_done: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -812,7 +862,7 @@ impl Db {
             )
             .optional()?;
         if grok_cache_done.as_deref() != Some("1") {
-            recover_grok_cache_from_raw(&conn)?;
+            recover_grok_cache_from_raw(conn)?;
             conn.execute(
                 r#"INSERT INTO meta (key, value) VALUES ('usage_grok_cli_cache_read', '1')
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
@@ -1199,11 +1249,12 @@ impl Db {
     }
 
     pub fn children_of(&self, parent: &str) -> Result<Vec<Task>> {
-        Ok(self
-            .list_tasks()?
-            .into_iter()
-            .filter(|t| t.parent_key.as_deref() == Some(parent))
-            .collect())
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE parent_key = ?1 AND role != 'reflect' ORDER BY updated DESC"
+        ))?;
+        let rows = stmt.query_map(params![parent], row_to_task)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn last_run_outcome(&self, key: &str) -> Result<Option<String>> {
@@ -1267,65 +1318,24 @@ impl Db {
 
     pub fn has_open_run(&self, key: &str) -> Result<bool> {
         let conn = self.lock();
-        let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM runs WHERE task_key = ?1 AND ended IS NULL",
-            params![key],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
+        has_open_run_conn(&conn, key)
     }
 
     /// `None` if this key can be deleted. Running and unfinished rows are refused.
     pub fn delete_refuse_reason(&self, key: &str) -> Result<Option<String>> {
-        match self.get_task(key)? {
-            None => Ok(Some(format!("unknown task {key}"))),
-            Some(t) if t.status == "running" => Ok(Some(format!("task {key} is running"))),
-            Some(t) if !Self::removable_status(&t.status) => Ok(Some(format!(
-                "task {key} is {} (only finished, failed, cancelled, or needs_attention may be removed)",
-                t.status
-            ))),
-            Some(_) if self.has_open_run(key)? => Ok(Some(format!("task {key} has an open run"))),
-            Some(_) => Ok(None),
-        }
+        let conn = self.lock();
+        delete_refuse_reason_conn(&conn, key)
     }
 
-    /// Delete a finished/failed/cancelled/needs_attention task and its sessions, runs, turns, events, messages.
+    /// Delete a finished/failed/cancelled/needs_attention task and its sessions, runs, turns, events, usage, messages.
     pub fn delete_task(&self, key: &str) -> Result<()> {
-        if let Some(reason) = self.delete_refuse_reason(key)? {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(reason) = delete_refuse_reason_conn(&tx, key)? {
             anyhow::bail!("{reason}");
         }
-        self.delete_task_rows(key)
-    }
-
-    fn delete_task_rows(&self, key: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.pragma_update(None, "foreign_keys", "OFF")?;
-        let _ = conn.execute(
-            "DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
-            params![key],
-        );
-        let _ = conn.execute(
-            "DELETE FROM turns WHERE task_key = ?1 OR run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
-            params![key],
-        );
-        let _ = conn.execute(
-            "DELETE FROM verify_results WHERE task_key = ?1 OR run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
-            params![key],
-        );
-        let _ = conn.execute(
-            "DELETE FROM shadow_results WHERE task_key = ?1",
-            params![key],
-        );
-        let _ = conn.execute("DELETE FROM messages WHERE task_key = ?1", params![key]);
-        let _ = conn.execute(
-            "DELETE FROM task_sessions WHERE task_key = ?1",
-            params![key],
-        );
-        let _ = conn.execute("DELETE FROM runs WHERE task_key = ?1", params![key]);
-        let _ = conn.execute("DELETE FROM idempotency WHERE task_key = ?1", params![key]);
-        let _ = conn.execute("DELETE FROM pool_slots WHERE task_key = ?1", params![key]);
-        conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        delete_task_rows_conn(&tx, key)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1442,48 +1452,40 @@ impl Db {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let conn = self.lock();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<Option<u32>> {
-            reconcile_pool_slots(&conn, candidates, inflight, task_key)?;
-            let rows = load_pool_slots(&conn)?;
-            if let Some(slot) = owned_candidate(&rows, task_key, candidates) {
-                return Ok(Some(slot));
-            }
-            let taken = |path: &Path| {
-                rows.iter().any(|r| {
-                    r.task_key != task_key && crate::config::paths_eq(Path::new(&r.path), path)
-                })
-            };
-            if let Some(pref) = preferred {
-                if let Some((slot, path)) = candidates
-                    .iter()
-                    .find(|(_, path)| crate::config::paths_eq(path, pref))
-                {
-                    if !taken(path) {
-                        claim_pool_slot(&conn, task_key, *slot, path)?;
-                        return Ok(Some(*slot));
-                    }
-                }
-            }
-            for (slot, path) in candidates {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        reconcile_pool_slots(&tx, candidates, inflight, task_key)?;
+        let rows = load_pool_slots(&tx)?;
+        if let Some(slot) = owned_candidate(&rows, task_key, candidates) {
+            tx.commit()?;
+            return Ok(Some(slot));
+        }
+        let taken = |path: &Path| {
+            rows.iter().any(|r| {
+                r.task_key != task_key && crate::config::paths_eq(Path::new(&r.path), path)
+            })
+        };
+        if let Some(pref) = preferred {
+            if let Some((slot, path)) = candidates
+                .iter()
+                .find(|(_, path)| crate::config::paths_eq(path, pref))
+            {
                 if !taken(path) {
-                    claim_pool_slot(&conn, task_key, *slot, path)?;
+                    claim_pool_slot(&tx, task_key, *slot, path)?;
+                    tx.commit()?;
                     return Ok(Some(*slot));
                 }
             }
-            Ok(None)
-        })();
-        match result {
-            Ok(slot) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(slot)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
+        }
+        for (slot, path) in candidates {
+            if !taken(path) {
+                claim_pool_slot(&tx, task_key, *slot, path)?;
+                tx.commit()?;
+                return Ok(Some(*slot));
             }
         }
+        tx.commit()?;
+        Ok(None)
     }
 
     /// Reserve `path` for a task that will resume on it (serve restart).
@@ -1495,43 +1497,35 @@ impl Db {
         path: &Path,
         inflight: &[String],
     ) -> Result<bool> {
-        let conn = self.lock();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<bool> {
-            let rows = load_pool_slots(&conn)?;
-            for r in &rows {
-                if r.task_key == task_key && crate::config::paths_eq(Path::new(&r.path), path) {
-                    return Ok(true);
-                }
-            }
-            for r in &rows {
-                if r.task_key != task_key
-                    && crate::config::paths_eq(Path::new(&r.path), path)
-                    && pool_slot_held(&conn, &r.task_key, path, inflight)?
-                {
-                    return Ok(false);
-                }
-            }
-            let live = live_worktrees(&conn, inflight)?;
-            if live
-                .iter()
-                .any(|(key, wt)| key != task_key && crate::config::paths_eq(Path::new(wt), path))
-            {
-                return Ok(false);
-            }
-            claim_pool_slot(&conn, task_key, slot, path)?;
-            Ok(true)
-        })();
-        match result {
-            Ok(held) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(held)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = load_pool_slots(&tx)?;
+        for r in &rows {
+            if r.task_key == task_key && crate::config::paths_eq(Path::new(&r.path), path) {
+                tx.commit()?;
+                return Ok(true);
             }
         }
+        for r in &rows {
+            if r.task_key != task_key
+                && crate::config::paths_eq(Path::new(&r.path), path)
+                && pool_slot_held(&tx, &r.task_key, path, inflight)?
+            {
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        let live = live_worktrees(&tx, inflight)?;
+        if live
+            .iter()
+            .any(|(key, wt)| key != task_key && crate::config::paths_eq(Path::new(wt), path))
+        {
+            tx.commit()?;
+            return Ok(false);
+        }
+        claim_pool_slot(&tx, task_key, slot, path)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Another live task that owns `path`, or whose worktree is `path`.
@@ -1971,42 +1965,28 @@ impl Db {
         let owner = crate::owner::current();
         let now = now_rfc3339();
         let cap = max_parallel.max(1);
-        let conn = self.lock();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let started = (|| -> Result<Option<i64>> {
-            let live = count_live_provider_runs_locked(&conn, provider)?;
-            if live >= cap {
-                return Ok(None);
-            }
-            conn.execute(
-                r#"INSERT INTO runs (task_key, provider, model, started, last_event_at,
-                                     owner_pid, owner_started)
-                   VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
-                params![
-                    task_key,
-                    provider,
-                    model,
-                    now,
-                    owner.pid,
-                    owner.started.as_str(),
-                ],
-            )?;
-            Ok(Some(conn.last_insert_rowid()))
-        })();
-        match started {
-            Ok(Some(id)) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(Some(id))
-            }
-            Ok(None) => {
-                conn.execute_batch("ROLLBACK")?;
-                Ok(None)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let live = count_live_provider_runs_locked(&tx, provider)?;
+        if live >= cap {
+            return Ok(None);
         }
+        tx.execute(
+            r#"INSERT INTO runs (task_key, provider, model, started, last_event_at,
+                                 owner_pid, owner_started)
+               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
+            params![
+                task_key,
+                provider,
+                model,
+                now,
+                owner.pid,
+                owner.started.as_str(),
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Some(id))
     }
 
     pub fn set_run_owner(&self, run_id: i64, owner: Option<&crate::owner::OwnerId>) -> Result<()> {
@@ -2242,38 +2222,52 @@ impl Db {
 
     pub fn prune_runs(&self, before: &str, dry_run: bool) -> Result<u64> {
         let conn = self.lock();
-        let n: i64 = conn.query_row(
+        if dry_run {
+            let n: i64 = conn.query_row(
+                r#"SELECT COUNT(*) FROM runs
+                   WHERE ended IS NOT NULL AND ended < ?1"#,
+                params![before],
+                |r| r.get(0),
+            )?;
+            return Ok(n as u64);
+        }
+        // `usage` rows intentionally survive `prune_runs` even though `usage.run_id`
+        // declares `FOREIGN KEY(run_id) REFERENCES runs(id)`. Disable FK checks
+        // outside the transaction and unconditionally restore via `ForeignKeysOff`.
+        let mut fk = ForeignKeysOff::new(conn)?;
+        let tx =
+            fk.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n: i64 = tx.query_row(
             r#"SELECT COUNT(*) FROM runs
                WHERE ended IS NOT NULL AND ended < ?1"#,
             params![before],
             |r| r.get(0),
         )?;
-        if !dry_run && n > 0 {
-            conn.pragma_update(None, "foreign_keys", "OFF")?;
-            let _ = conn.execute(
+        if n > 0 {
+            tx.execute(
                 r#"DELETE FROM events WHERE run_id IN (
                        SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
                    )"#,
                 params![before],
-            );
-            let _ = conn.execute(
+            )?;
+            tx.execute(
                 r#"DELETE FROM turns WHERE run_id IN (
                        SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
                    )"#,
                 params![before],
-            );
-            let _ = conn.execute(
+            )?;
+            tx.execute(
                 r#"DELETE FROM verify_results WHERE run_id IN (
                        SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
                    )"#,
                 params![before],
-            );
-            conn.execute(
+            )?;
+            tx.execute(
                 "DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?1",
                 params![before],
             )?;
-            conn.pragma_update(None, "foreign_keys", "ON")?;
         }
+        tx.commit()?;
         Ok(n as u64)
     }
 
@@ -3515,16 +3509,41 @@ impl Db {
 
     pub fn runs_on_day(&self, tz: &crate::tz::DisplayTz, day: &str) -> Result<Vec<RunRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {RUN_SELECT} FROM runs WHERE ended IS NOT NULL"
-        ))?;
-        let rows = stmt.query_map([], row_to_run)?;
         let mut out = Vec::new();
-        for r in rows {
-            let r = r?;
-            if let Some(t) = crate::tz::DisplayTz::parse_utc(&r.started) {
-                if tz.day(t) == day {
-                    out.push(r);
+        if let Ok(d) = day.parse::<jiff::civil::Date>() {
+            // +/- 1 day in UTC safely brackets any local calendar date worldwide.
+            let lo = d
+                .yesterday()
+                .map(|x| format!("{x}T00:00:00Z"))
+                .unwrap_or_default();
+            let hi = d
+                .tomorrow()
+                .and_then(|x| x.tomorrow())
+                .map(|x| format!("{x}T00:00:00Z"))
+                .unwrap_or_else(|_| "9999-12-31T23:59:59Z".into());
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_SELECT} FROM runs WHERE ended IS NOT NULL AND started >= ?1 AND started < ?2"
+            ))?;
+            let rows = stmt.query_map(params![lo, hi], row_to_run)?;
+            for r in rows {
+                let r = r?;
+                if let Some(t) = crate::tz::DisplayTz::parse_utc(&r.started) {
+                    if tz.day(t) == day {
+                        out.push(r);
+                    }
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_SELECT} FROM runs WHERE ended IS NOT NULL"
+            ))?;
+            let rows = stmt.query_map([], row_to_run)?;
+            for r in rows {
+                let r = r?;
+                if let Some(t) = crate::tz::DisplayTz::parse_utc(&r.started) {
+                    if tz.day(t) == day {
+                        out.push(r);
+                    }
                 }
             }
         }
@@ -3888,10 +3907,75 @@ fn task_open_run_live(conn: &Connection, task_key: &str) -> Result<bool> {
     Ok(false)
 }
 
+fn has_open_run_conn(conn: &Connection, key: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM runs WHERE task_key = ?1 AND ended IS NULL",
+        params![key],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn delete_refuse_reason_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM tasks WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status {
+        None => Ok(Some(format!("unknown task {key}"))),
+        Some(ref s) if s == "running" => Ok(Some(format!("task {key} is running"))),
+        Some(ref s) if !Db::removable_status(s) => Ok(Some(format!(
+            "task {key} is {s} (only finished, failed, cancelled, or needs_attention may be removed)"
+        ))),
+        Some(_) if has_open_run_conn(conn, key)? => Ok(Some(format!("task {key} has an open run"))),
+        Some(_) => Ok(None),
+    }
+}
+
+fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM verify_results WHERE task_key = ?1 OR run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM usage WHERE run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM turns WHERE task_key = ?1 OR run_id IN (SELECT id FROM runs WHERE task_key = ?1)",
+        params![key],
+    )?;
+    conn.execute(
+        "DELETE FROM shadow_results WHERE task_key = ?1",
+        params![key],
+    )?;
+    conn.execute("DELETE FROM messages WHERE task_key = ?1", params![key])?;
+    conn.execute(
+        "DELETE FROM task_sessions WHERE task_key = ?1",
+        params![key],
+    )?;
+    conn.execute("DELETE FROM runs WHERE task_key = ?1", params![key])?;
+    conn.execute("DELETE FROM idempotency WHERE task_key = ?1", params![key])?;
+    conn.execute("DELETE FROM pool_slots WHERE task_key = ?1", params![key])?;
+    conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
 /// Tasks that are running, in `inflight`, or have a live open run, with a worktree.
 fn live_worktrees(conn: &Connection, inflight: &[String]) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT key, status, worktree FROM tasks WHERE worktree IS NOT NULL AND worktree != ''",
+        r#"SELECT t.key, t.status, t.worktree, r.owner_pid, r.owner_started, r.pid
+           FROM tasks t
+           LEFT JOIN runs r ON r.task_key = t.key AND r.ended IS NULL
+           WHERE t.worktree IS NOT NULL AND t.worktree != ''
+             AND (t.status = 'running' OR r.id IS NOT NULL)"#,
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -3899,19 +3983,45 @@ fn live_worktrees(conn: &Connection, inflight: &[String]) -> Result<Vec<(String,
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (key, status, wt) in rows {
-        let live = if status == "running" || inflight.iter().any(|k| k == &key) {
-            true
-        } else {
-            task_open_run_live(conn, &key)?
-        };
-        if live {
+    for (key, status, wt, owner_pid, owner_started, pid) in rows {
+        if seen.contains(&key) {
+            continue;
+        }
+        let open_live = owner_pid.is_some()
+            && crate::owner::owner_alive(
+                owner_pid.unwrap_or(0),
+                owner_started.as_deref().unwrap_or(""),
+            )
+            || pid.is_some_and(pid_alive);
+        if status == "running" || inflight.iter().any(|k| k == &key) || open_live {
+            seen.insert(key.clone());
             out.push((key, wt));
+        }
+    }
+    for key in inflight {
+        if seen.contains(key) {
+            continue;
+        }
+        if let Some(wt) = conn
+            .query_row(
+                "SELECT worktree FROM tasks WHERE key = ?1 AND worktree IS NOT NULL AND worktree != ''",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            seen.insert(key.clone());
+            out.push((key.clone(), wt));
         }
     }
     Ok(out)
@@ -4674,6 +4784,7 @@ mod tests {
                 "{}",
             )
             .unwrap();
+            db.lock().pragma_update(None, "user_version", 0i64).unwrap();
         }
         let db = Db::open(&path).unwrap();
         let grok = db.list_provider_usage("grok").unwrap();
@@ -4767,6 +4878,7 @@ mod tests {
             )
             .unwrap();
             db.meta_set("usage_grok_ticks_1e10", "0").unwrap();
+            db.lock().pragma_update(None, "user_version", 0i64).unwrap();
         }
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
@@ -4804,6 +4916,7 @@ mod tests {
             )
             .unwrap();
             db.meta_set("usage_grok_cli_cache_read", "0").unwrap();
+            db.lock().pragma_update(None, "user_version", 0i64).unwrap();
         }
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
@@ -4853,6 +4966,7 @@ mod tests {
             )
             .unwrap();
             db.meta_set("usage_codex_input_uncached", "0").unwrap();
+            db.lock().pragma_update(None, "user_version", 0i64).unwrap();
         }
         let db = Db::open(&path).unwrap();
         let runs = db.list_runs(Some("acme-cx")).unwrap();
@@ -4896,6 +5010,7 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.pragma_update(None, "user_version", 0i64).unwrap();
         }
         let db = Db::open(&path).unwrap();
         let grok = db.list_provider_usage("grok").unwrap();
@@ -4947,6 +5062,7 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.pragma_update(None, "user_version", 0i64).unwrap();
         }
         let db = Db::open(&path).unwrap();
         let grok = db.list_provider_usage("grok").unwrap();
@@ -5022,6 +5138,7 @@ mod tests {
                 "{}",
             )
             .unwrap();
+            db.lock().pragma_update(None, "user_version", 0i64).unwrap();
         }
         let db = Db::open(&path).unwrap();
         let runs = db.list_runs(Some("acme-gk")).unwrap();
@@ -5668,5 +5785,111 @@ mod tests {
             Some(0),
             "the same task keeps its slot across retry"
         );
+    }
+
+    #[test]
+    fn user_version_is_idempotent_and_indexes_cover_hot_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let db = Db::open(&path).unwrap();
+        db.upsert_task("parent-1", "/repo", None).unwrap();
+        db.upsert_task_spec("child-1", "/repo", None, None, None, None, None)
+            .unwrap();
+        db.set_parent_key("child-1", "parent-1").unwrap();
+        let rid = db.start_run("parent-1", "claude", "m").unwrap();
+        db.insert_event(rid, "assistant", "{}").unwrap();
+        db.finish_run(rid, "success", Some(0)).unwrap();
+        drop(db);
+
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, CURRENT_SCHEMA_VERSION);
+            let plan = |sql: &str| -> String {
+                let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                st.query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            assert!(
+                plan("SELECT run_id, kind, raw_json FROM events WHERE run_id = 1")
+                    .contains("idx_events_run_id")
+            );
+            assert!(plan("SELECT key FROM tasks WHERE parent_key = 'parent-1'")
+                .contains("idx_tasks_parent_key"));
+            assert!(plan("SELECT id FROM runs WHERE task_key = 'parent-1'")
+                .contains("idx_runs_task_key"));
+            assert!(plan(
+                "SELECT id FROM messages WHERE task_key = 'parent-1' AND consumed_by_run IS NULL"
+            )
+            .contains("idx_messages_pending"));
+        }
+
+        // Reopen existing v2 database preserves rows and user_version.
+        let db2 = Db::open(&path).unwrap();
+        assert_eq!(db2.children_of("parent-1").unwrap().len(), 1);
+        assert_eq!(db2.events_for_task("parent-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_task_keeps_fk_on_and_prune_runs_restores_fk_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+
+        db.upsert_task("del-task", "/repo", None).unwrap();
+        let rid = db.start_run("del-task", "claude", "m").unwrap();
+        db.insert_usage_at(
+            rid,
+            None,
+            "claude",
+            10,
+            2,
+            0,
+            0,
+            Some(0.5),
+            Some("est"),
+            "{}",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        db.finish_run(rid, "success", Some(0)).unwrap();
+        db.set_status("del-task", "waiting").unwrap();
+        db.delete_task("del-task").unwrap();
+        let fk: i64 = db
+            .lock()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+
+        db.upsert_task("keep-task", "/repo", None).unwrap();
+        let rid2 = db.start_run("keep-task", "claude", "m").unwrap();
+        db.insert_usage_at(
+            rid2,
+            None,
+            "claude",
+            20,
+            4,
+            0,
+            0,
+            Some(1.0),
+            Some("est"),
+            "{}",
+            "2025-01-01T00:00:00Z",
+        )
+        .unwrap();
+        db.finish_run(rid2, "success", Some(0)).unwrap();
+        db.set_run_times(rid2, "2025-01-01T00:00:00Z", "2025-01-01T00:01:00Z")
+            .unwrap();
+        let pruned = db.prune_runs("2026-01-01T00:00:00Z", false).unwrap();
+        assert_eq!(pruned, 1);
+        let fk2: i64 = db
+            .lock()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk2, 1, "prune_runs must restore foreign_keys = ON");
     }
 }
