@@ -156,7 +156,20 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
         OutputKind::Webhook => post_webhook(&task.output_spec, &payload),
         OutputKind::Patch => write_patch(&task, workspace, &payload),
         OutputKind::Branch => push_branch(shared, &task),
-        OutputKind::PullRequest => open_pr(shared, &task, &payload),
+        OutputKind::PullRequest => {
+            match open_pr(shared, &task, &payload) {
+                Ok(Some(_)) if source == SourceKind::Telegram && !task.shadow => {
+                    // Send the PR link back to the chat that asked for it.
+                    if let Ok(Some(fresh)) = shared.db.get_task(&task.key) {
+                        let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        crate::telegram::deliver_task_reply(shared, &fresh, text);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(task = %task.key, "open pr: {e:#}"),
+            }
+            Ok(())
+        }
         OutputKind::IssueComment => issue_comment(shared, &task, &payload),
         OutputKind::Triage => record_triage(shared, &task, &payload),
     }
@@ -619,16 +632,17 @@ fn push_head(task: &Task, wt: &Path) -> Result<()> {
     }
 }
 
-fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
+/// Push the task branch and open a PR. `Ok(Some(url))` when one was created,
+/// `Ok(None)` when there is no worktree; `Err` says why nothing was opened.
+pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<Option<String>> {
     let cfg = shared.config.read().unwrap().clone();
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
-        return Ok(());
+        return Ok(None);
     };
     commit_for_delivery(shared, task, wt);
     let base = base_branch(&cfg, task);
     if commits_ahead(wt, &base) == 0 {
-        tracing::warn!(task = %task.key, "no commits past {base}; not opening a PR");
-        return Ok(());
+        anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
     let _ = push_head(task, wt);
     let title = if task.title.trim().is_empty() {
@@ -694,25 +708,31 @@ fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !url.is_empty() {
-                let _ = shared.db.set_task_result(
-                    &task.key,
-                    &task.result_text,
-                    &task.result_diff,
-                    Some(&url),
-                );
+            if url.is_empty() {
+                return Ok(None);
             }
+            let _ = shared.db.set_task_result(
+                &task.key,
+                &task.result_text,
+                &task.result_diff,
+                Some(&url),
+            );
+            Ok(Some(url))
         }
         Ok(o) => {
-            tracing::warn!(
-                task = %task.key,
-                "gh pr create: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
+            let err = String::from_utf8_lossy(&o.stderr);
+            tracing::warn!(task = %task.key, "gh pr create: {err}");
+            let first = err
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("failed");
+            anyhow::bail!("gh pr create failed: {}", first.trim())
         }
-        Err(e) => tracing::warn!(task = %task.key, "gh pr create: {e}"),
+        Err(e) => {
+            tracing::warn!(task = %task.key, "gh pr create: {e}");
+            anyhow::bail!("gh pr create: {e}")
+        }
     }
-    Ok(())
 }
 
 /// Suggest-only triage: write the suggestion to the local review list.

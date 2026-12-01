@@ -268,7 +268,14 @@ fn card_markup(shared: &Shared, t: &Task, has_diff: bool, pr: Option<&str>) -> O
     let diff = has_diff
         .then(|| button("📄 View Diff", cb_data(shared, "df", key)))
         .flatten();
-    let pr_btn = pr.map(|u| json!({"text": "🔗 Open PR ↗", "url": u}));
+    let pr_btn = match pr {
+        Some(u) => Some(json!({"text": "🔗 Open PR ↗", "url": u})),
+        // A finished git task with changes can get a PR in one tap (Confirm-gated).
+        None if has_diff && t.workspace_kind == "git" && !t.shadow && !t.check_only => {
+            button("🚀 Open PR", cb_data(shared, "pr", key))
+        }
+        None => None,
+    };
     match t.status.as_str() {
         "running" | "queued" | "held" => keyboard(vec![vec![
             button("🛑 Cancel", cb_data(shared, "cn", key)),
@@ -414,7 +421,7 @@ pub(super) fn task_callback(
     message_id: Option<i64>,
 ) -> Option<Outgoing> {
     let (prefix, rest) = data.split_once(':')?;
-    if !matches!(prefix, "tk" | "df" | "dl" | "rt" | "cn") {
+    if !matches!(prefix, "tk" | "df" | "dl" | "rt" | "cn" | "pr") {
         return None;
     }
     let invalid = || {
@@ -445,6 +452,7 @@ pub(super) fn task_callback(
         },
         "df" => diff_outgoing(shared, chat, &key),
         "dl" => full_output(shared, chat, &key),
+        "pr" => super::commands::propose_pr(shared, chat, &key),
         "rt" => confirm(
             chat,
             Action::Retry { key: key.clone() },
