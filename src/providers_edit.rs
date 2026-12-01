@@ -34,6 +34,9 @@ fn display_model(p: &crate::config::Provider) -> String {
     if !p.model.is_empty() {
         return p.model.clone();
     }
+    if !p.fallback_models.is_empty() {
+        return "(gemini default)".into();
+    }
     crate::detect::cli_default_model(&p.kind).unwrap_or_else(|| "-".into())
 }
 
@@ -86,7 +89,11 @@ pub fn list_text(cfg: &Config, shared: Option<&crate::app::Shared>) -> String {
             if enabled { "yes".into() } else { "no".into() },
             p.name.clone(),
             p.kind.clone(),
-            display_model(p),
+            if let Some(s) = shared {
+                crate::model_fallback::active_label(&s.db, p)
+            } else {
+                display_model(p)
+            },
             extra,
         ]);
     }

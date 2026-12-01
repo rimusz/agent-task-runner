@@ -861,6 +861,18 @@ impl Config {
                 default_heartbeat()
             };
             let model = fill_model_from_preset(p.model, &p.preset, &presets);
+            let fallback_models = match p.fallback_models {
+                Some(v) => v
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                None if p.kind == "agy" => crate::model_fallback::AGY_DEFAULT_FALLBACK
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                None => Vec::new(),
+            };
             let keep_alive = if p.keep_alive.trim().is_empty() {
                 default_keep_alive(&p.preset, &model)
             } else {
@@ -889,6 +901,7 @@ impl Config {
                     .is_some_and(|s| !s.is_empty()),
                 version_args: p.version_args,
                 model,
+                fallback_models,
                 model_flag: fill_string(
                     p.model_flag,
                     kd_ref.map(|k| k.model_flag).unwrap_or("--model"),

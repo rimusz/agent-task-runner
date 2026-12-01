@@ -378,6 +378,11 @@ pub(super) fn format_status_providers(v: &Value) -> String {
         let inflight = p.get("inflight").and_then(|x| x.as_u64()).unwrap_or(0);
         let max = p.get("max_parallel").and_then(|x| x.as_u64()).unwrap_or(0);
         let mut bits = vec![on_off(on).to_string(), format!("{inflight}/{max} busy")];
+        if let Some(model) = p.get("model").and_then(|x| x.as_str()) {
+            if !model.is_empty() && model != "-" {
+                bits.push(format!("model {model}"));
+            }
+        }
         if p.get("cooling").and_then(|x| x.as_bool()).unwrap_or(false) {
             bits.push("cooling".into());
         }

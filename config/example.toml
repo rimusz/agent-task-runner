@@ -331,6 +331,9 @@ enabled = true
 # enabled = true
 # # Antigravity CLI: stream-json in and out, prompt is a stdin user event,
 # # --dangerously-skip-permissions, resume --conversation. Sign in with `agy`.
+# # After a Gemini quota limit, retry on these models before cooling agy.
+# # Omit the key for this default; set [] to disable.
+# fallback_models = ["claude-sonnet-5-5-medium", "claude-opus-5-5-medium"]
 
 # [[provider]]
 # name = "gemini"

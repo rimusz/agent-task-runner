@@ -306,7 +306,7 @@ pub fn snapshot_period(
                 "usage_reported": usage_line != "-",
                 "usage_segments": [],
                 "plan_line": "",
-                "model": p.model,
+                "model": crate::model_fallback::active_label(&shared.db, p),
                 "version": crate::providers::recorded_version(&shared.config_path, &p.name).map(|(v, _)| v),
                 "last_success": last_ok.get(&p.name).map(|e| tz.format_str(e)),
                 "runs_5h": stat(&stats_5h, &p.name).runs,

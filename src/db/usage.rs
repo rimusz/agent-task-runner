@@ -388,6 +388,35 @@ impl Db {
         Ok((cooling, degraded))
     }
 
+    pub fn set_model_cooldown(&self, provider: &str, model: &str, until: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            r#"INSERT INTO model_cooldown (provider, model, until)
+               VALUES (?1, ?2, ?3)
+               ON CONFLICT(provider, model) DO UPDATE SET until = excluded.until"#,
+            params![provider, model, until],
+        )?;
+        Ok(())
+    }
+
+    /// Models whose cooldown is still in the future.
+    pub fn cooled_models(&self, provider: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT model, until FROM model_cooldown WHERE provider = ?1")?;
+        let rows = stmt.query_map(params![provider], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (model, until) = row?;
+            if future_ts(Some(&until)) {
+                out.push(model);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn cooldown_until(&self, name: &str) -> Result<Option<String>> {
         let conn = self.lock();
         let v = conn

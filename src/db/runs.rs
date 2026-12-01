@@ -96,6 +96,22 @@ impl Db {
         Ok(())
     }
 
+    /// Model recorded on the latest run for this task and provider.
+    pub fn latest_run_model(&self, task_key: &str, provider: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                r#"SELECT model FROM runs
+                   WHERE task_key = ?1 AND provider = ?2
+                   ORDER BY id DESC LIMIT 1"#,
+                params![task_key, provider],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v.filter(|s| !s.is_empty()))
+    }
+
     pub fn start_run(&self, task_key: &str, provider: &str, model: &str) -> Result<i64> {
         let owner = crate::owner::current();
         self.start_run_as(task_key, provider, model, Some(&owner))

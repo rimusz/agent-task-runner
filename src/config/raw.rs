@@ -590,6 +590,9 @@ pub struct RawProvider {
     pub version_args: Vec<String>,
     #[serde(default)]
     pub model: String,
+    /// `None` = kind default (agy: Sonnet then Opus). `Some([])` = off.
+    #[serde(default)]
+    pub fallback_models: Option<Vec<String>>,
     #[serde(default)]
     pub model_flag: String,
     #[serde(default = "default_parallel")]

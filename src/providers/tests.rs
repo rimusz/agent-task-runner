@@ -47,6 +47,7 @@ pub(crate) fn stub(kind: &str) -> Provider {
         legacy_expected_version: false,
         version_args: vec!["--version".into()],
         model: "m".into(),
+        fallback_models: vec![],
         model_flag: if kind == "codex" {
             "-m".into()
         } else {

@@ -113,6 +113,7 @@ fn stub_provider(name: &str, session_id_flag: &str) -> Provider {
         legacy_expected_version: false,
         version_args: vec!["--version".into()],
         model: "m".into(),
+        fallback_models: vec![],
         model_flag: "--model".into(),
         max_parallel: 1,
         cooldown_after_limit: Duration::from_secs(1),

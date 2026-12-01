@@ -750,6 +750,7 @@ impl Shared {
                     } else {
                         p.reported_usage.as_str()
                     },
+                    "model": crate::model_fallback::active_label(&self.db, p),
                     "usage": cli_status_usage(p, self, &cfg.display_timezone, clock.now()),
                     "reported": crate::reported::reported_json(
                         &self.db,
@@ -1615,10 +1616,15 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
                 .and_then(|x| x.as_u64())
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "-".into()),
-            p.get("name")
-                .and_then(|x| x.as_str())
-                .unwrap_or("-")
-                .to_string(),
+            {
+                let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("-");
+                let model = p.get("model").and_then(|x| x.as_str()).unwrap_or("");
+                if model.is_empty() || model == "-" {
+                    name.to_string()
+                } else {
+                    format!("{name} [{model}]")
+                }
+            },
             p.get("kind")
                 .and_then(|x| x.as_str())
                 .unwrap_or("-")
