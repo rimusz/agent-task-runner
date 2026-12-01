@@ -518,9 +518,7 @@ Commands (allowed private chats only; also registered in the `/` menu via setMyC
 | `/doctor` | `atr doctor`, warn/FAIL lines only |
 | `/tokens` | GitHub tokens: owner, env var, ok/warn/fail, days left — never values |
 | `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] <prompt>` | answer-only, an enabled `[[repo]]` git worktree, or the `host` ops dir. Every `/add` waits for Confirm. `--labels` is optional and uses the same one-class rule as `atr add --labels` |
-| `/assistant [provider\|auto]` | show picker, set this chat's provider, or `auto` to clear the pin |
-| `/new` | fresh assistant chat; keeps memory and the provider pin. Confirm if a turn is running or queued |
-| `/steer <id> <message>` | queue a follow-up on that task (also: reply to a `/task` card) |
+| `/assistant [provider]` | show or set this chat's default assistant provider |
 | `/usage`, `/ui`, `/help` | spend, dashboard link, everything else |
 | whoami, memory, remember TEXT, forget N | only when telegram.agent is enabled. Name and memory; save a fact; forget fact N after Confirm |
 | hub, swarm | only when the agent is on. Queue and workers, no LLM turn |

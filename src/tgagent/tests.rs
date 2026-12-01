@@ -218,40 +218,6 @@ log_days = 7
 }
 
 #[test]
-fn memory_show_numbers_facts_with_short_dates() {
-    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
-    let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
-    memory::remember(&cfg, "Prefer short diffs").unwrap();
-    let path = cfg.telegram.agent.memory.dir.join("MEMORY.md");
-    let mut body = fs::read_to_string(&path).unwrap();
-    body = body.replace(
-        body.lines()
-            .find(|l| l.contains("Prefer short diffs"))
-            .unwrap(),
-        "- 2026-12-01T10:00:00Z Prefer short diffs",
-    );
-    fs::write(&path, body).unwrap();
-    let out = handle_update(&shared, &msg("/memory")).unwrap();
-    assert!(
-        out[0].text.contains("1. Dec 1 — Prefer short diffs"),
-        "{}",
-        out[0].text
-    );
-    let data = out[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
-        .as_str()
-        .unwrap();
-    assert_eq!(data, "fg:1");
-    let ask = handle_update(
-        &shared,
-        &json!({"callback_query":{"from":{"id":42},"data":"fg:1","message":{"chat":{"id":42,"type":"private"}}}}),
-    )
-    .unwrap();
-    assert!(ask[0].text.contains("Forget fact 1"), "{}", ask[0].text);
-    assert!(ask[0].markup.is_some());
-}
-
-#[test]
 fn remember_forget_and_secret_refusal() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
@@ -543,6 +509,44 @@ local = true
     let who = handle_update(&shared, &msg("/whoami")).unwrap();
     assert!(who[0].text.contains("Termo"), "{}", who[0].text);
     assert!(who[0].text.contains("memory: off"), "{}", who[0].text);
+}
+
+#[test]
+fn memory_show_numbers_facts_with_short_dates() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    memory::ensure(&cfg).unwrap();
+    let path = cfg.telegram.agent.memory.dir.join("MEMORY.md");
+    fs::write(
+        &path,
+        "# Memory\n- 2026-11-28T10:00:00Z Default nixer proofs\n- 2026-12-01T10:00:00Z Prefer short diffs\n",
+    )
+    .unwrap();
+    let out = handle_update(&shared, &msg("/memory")).unwrap();
+    assert!(
+        out[0].text.contains("1. Nov 28 — Default nixer proofs"),
+        "{}",
+        out[0].text
+    );
+    assert!(
+        out[0].text.contains("2. Dec 1 — Prefer short diffs"),
+        "{}",
+        out[0].text
+    );
+    assert!(!out[0].text.contains("2026-12-01T"), "{}", out[0].text);
+    let data = out[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap();
+    assert_eq!(data, "mf:1");
+    assert!(data.len() <= 64);
+    let ask = handle_update(
+        &shared,
+        &json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":4,"chat":{"id":42,"type":"private"}}}}),
+    )
+    .unwrap();
+    assert!(ask[0].markup.is_some(), "forget stays Confirm-gated");
+    assert_eq!(memory::fact_count(&cfg), 2);
 }
 
 #[test]

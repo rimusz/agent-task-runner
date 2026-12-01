@@ -15,7 +15,6 @@ use crate::github_auth::redact_secrets;
 use crate::telegram::Outgoing;
 use serde_json::Value;
 
-pub use memory::preview_fact;
 pub use status::{
     clear_worker_cache_for_test, note_worker_poll, set_worker_cache_for_test,
     with_worker_cache_for_test,
@@ -211,31 +210,6 @@ pub fn extra_commands(text: &str) -> Vec<String> {
     out
 }
 
-fn memory_pages(chat: i64, cfg: &crate::config::Config) -> Vec<Outgoing> {
-    let text = memory::show(cfg);
-    let buttons = memory::show_card(cfg).1;
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    for (n, label) in buttons {
-        row.push(serde_json::json!({"text": label, "callback_data": format!("fg:{n}")}));
-        if row.len() == 2 {
-            rows.push(std::mem::take(&mut row));
-        }
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    let markup = (!rows.is_empty()).then(|| serde_json::json!({"inline_keyboard": rows}));
-    vec![Outgoing {
-        chat_id: chat,
-        text: redact_secrets(&text),
-        markup,
-        edit_message_id: None,
-        task_key: None,
-        callback_toast: None,
-    }]
-}
-
 fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
     let body = redact_secrets(body);
     let parts = crate::status::split_telegram_text(&body, 3200);
@@ -245,8 +219,8 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             text: "(empty)".into(),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         }];
     }
     parts
@@ -256,8 +230,8 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             text,
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         })
         .collect()
 }
@@ -268,8 +242,8 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
         text: redact_secrets(&text),
         markup: None,
         edit_message_id: None,
-        task_key: None,
         callback_toast: None,
+        task_key: None,
     }]
 }
 
@@ -285,7 +259,13 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/whoami" => Some(one(chat, whoami(&cfg))),
-        "/memory" => Some(memory_pages(chat, &cfg)),
+        "/memory" => {
+            let mut out = pages(chat, &memory::show(&cfg));
+            if let Some(first) = out.first_mut() {
+                first.markup = memory::forget_keyboard(memory::fact_count(&cfg));
+            }
+            Some(out)
+        }
         "/remember" => {
             let rest = text
                 .split_once(char::is_whitespace)
@@ -387,8 +367,8 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         text: redact_secrets(&text),
         markup: None,
         edit_message_id: None,
-        task_key: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 

@@ -16,15 +16,6 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
         if data.starts_with("st:") || data.starts_with("ts:") || data.starts_with("ti:") {
             return Ok(nav_outgoing(shared, chat, data, message_id));
         }
-        if data.starts_with("as:") {
-            return Ok(vec![handle_assistant_callback(shared, chat, data)]);
-        }
-        if let Some(n) = data.strip_prefix("fg:") {
-            return Ok(vec![forget_button(shared, chat, n)]);
-        }
-        if let Some(key) = data.strip_prefix("ir:") {
-            return Ok(vec![interrupt_task(shared, chat, key)]);
-        }
         return Ok(vec![handle_callback(shared, chat, data, message_id)]);
     }
     let msg = match update.get("message") {
@@ -48,8 +39,8 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
         .and_then(|v| v.as_i64())
     {
         if !text.starts_with('/') {
-            if let Some(key) = task_for_reply(shared, chat, mid) {
-                return Ok(vec![steer_task(shared, chat, &key, text)]);
+            if let Some(key) = lookup_task_message(shared, chat, mid) {
+                return Ok(vec![queue_task_followup(shared, chat, &key, text)]);
             }
         }
     }
@@ -80,6 +71,108 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
     }
 }
 
+pub(super) fn task_msg_meta(chat: i64, message_id: i64) -> String {
+    format!("tg_msg_task:{chat}:{message_id}")
+}
+
+pub(super) fn bind_task_message(shared: &Shared, chat: i64, message_id: i64, key: &str) {
+    if message_id <= 0 || key.is_empty() || key.len() > 200 || key.chars().any(|c| c.is_control()) {
+        return;
+    }
+    if !allowed_chats(&shared.config.read().unwrap().telegram).contains(&chat) {
+        return;
+    }
+    let _ = shared.db.meta_set(&task_msg_meta(chat, message_id), key);
+}
+
+pub(super) fn lookup_task_message(shared: &Shared, chat: i64, message_id: i64) -> Option<String> {
+    if message_id <= 0 {
+        return None;
+    }
+    let key = shared
+        .db
+        .meta_get(&task_msg_meta(chat, message_id))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    shared.db.get_task(&key).ok().flatten().map(|t| t.key)
+}
+
+fn task_is_running(shared: &Shared, key: &str) -> bool {
+    if shared
+        .inflight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(key)
+    {
+        return true;
+    }
+    shared
+        .db
+        .get_task(key)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.status == "running")
+}
+
+pub(super) fn queue_task_followup(shared: &Shared, chat: i64, key: &str, text: &str) -> Outgoing {
+    let Some(task) = shared.db.get_task(key).ok().flatten() else {
+        return Outgoing {
+            chat_id: chat,
+            text: format!("unknown task {key}"),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+        };
+    };
+    if crate::telegram::is_assistant_key(key) && key != assistant_task_key(chat) {
+        return Outgoing {
+            chat_id: chat,
+            text: "that task is not for this chat".into(),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+        };
+    }
+    let repo = task.repo.clone();
+    let was_running = task_is_running(shared, key);
+    match shared.submit(
+        key,
+        text,
+        "telegram",
+        repo.as_deref(),
+        task.issue,
+        task.shadow,
+        true,
+    ) {
+        Ok(_) => {
+            let data = format!("ix:{key}");
+            let markup = if was_running && data.len() <= 64 && !key.contains(':') {
+                Some(json!({
+                    "inline_keyboard": [[{
+                        "text": "Interrupt now",
+                        "callback_data": data,
+                    }]]
+                }))
+            } else {
+                None
+            };
+            Outgoing {
+                chat_id: chat,
+                text: format!("Follow-up queued on {key}"),
+                markup,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: Some(key.to_string()),
+            }
+        }
+        Err(e) => fail(chat, e),
+    }
+}
+
 /// Strip `@botname` only from the leading `/cmd@botname` token, leaving
 /// arguments containing `@` (emails, handles) intact.
 pub(crate) fn strip_bot_mention(raw: &str) -> String {
@@ -95,31 +188,6 @@ pub(crate) fn strip_bot_mention(raw: &str) -> String {
     format!("{head}{rest}")
 }
 
-fn forget_button(shared: &Shared, chat: i64, n: &str) -> Outgoing {
-    let Ok(n) = n.parse::<usize>() else {
-        return super::confirm::usage(chat, "/forget <n>");
-    };
-    let cfg = shared.config.read().unwrap().clone();
-    if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
-        return super::confirm::usage(chat, "memory is off");
-    }
-    match crate::tgagent::preview_fact(&cfg, n) {
-        Ok(fact) => confirm(
-            chat,
-            Action::Agent(crate::tgagent::AgentAction::Forget { n }),
-            &format!("Forget fact {n}?\n{fact}"),
-        ),
-        Err(e) => Outgoing {
-            chat_id: chat,
-            text: e,
-            markup: None,
-            edit_message_id: None,
-            task_key: None,
-            callback_toast: None,
-        },
-    }
-}
-
 pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let text = strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
@@ -133,8 +201,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 text: ui_reply(&cfg.dashboard.public_url, &cfg.listen),
                 markup: None,
                 edit_message_id: None,
-                task_key: None,
                 callback_toast: None,
+                task_key: None,
             }
         }
         "/status" => {
@@ -147,8 +215,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     text: "status unavailable".into(),
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 })
         }
         "/tasks" => {
@@ -160,24 +228,24 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             text: format_repos(shared),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         },
         "/doctor" => Outgoing {
             chat_id: chat,
             text: run_doctor_text(shared),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         },
         "/tokens" => Outgoing {
             chat_id: chat,
             text: tokens_text(shared),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         },
         "/task" => {
             let key = parts.next().unwrap_or("");
@@ -187,15 +255,25 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 text: format_task(shared, key),
                 markup: None,
                 edit_message_id: None,
-                task_key: known.then(|| key.to_string()),
                 callback_toast: None,
+                task_key: known.then(|| key.to_string()),
             }
         }
         "/new" => handle_new(shared, chat),
         "/steer" => {
             let key = parts.next().unwrap_or("").to_string();
             let msg = parts.collect::<Vec<_>>().join(" ");
-            steer_task(shared, chat, &key, &msg)
+            if key.is_empty() || msg.trim().is_empty() {
+                return Outgoing {
+                    chat_id: chat,
+                    text: "usage: /steer <key> <message>".into(),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                };
+            }
+            queue_task_followup(shared, chat, &key, msg.trim())
         }
         "/add" => propose_add(shared, chat, &text),
         "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
@@ -218,8 +296,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 text: format_usage(shared, spec, repo),
                 markup: None,
                 edit_message_id: None,
-                task_key: None,
                 callback_toast: None,
+                task_key: None,
             }
         }
         "/shadow" => Outgoing {
@@ -227,8 +305,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             text: format_shadow(shared),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         },
         "/providers" => handle_providers(shared, chat, &mut parts),
         "/config" => handle_config(shared, chat, &mut parts),
@@ -241,8 +319,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     text: "usage: /cancel <key> [force]".into(),
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 };
             }
             confirm(
@@ -262,8 +340,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     text: "usage: /retry <key>".into(),
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 };
             }
             confirm(
@@ -286,8 +364,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     text: "usage: /enable <provider>".into(),
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 };
             }
             confirm(
@@ -304,8 +382,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     text: "usage: /disable <provider>".into(),
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 };
             }
             confirm(
@@ -537,8 +615,8 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                     text: err,
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 };
             }
             confirm(
@@ -554,8 +632,8 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             text: e,
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         },
     }
 }
@@ -568,8 +646,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             text: "telegram intake is disabled".into(),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         };
     }
     if shared.intake_paused.load(Ordering::Relaxed) {
@@ -578,8 +656,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             text: "intake is paused".into(),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         };
     }
     let spec = match parse_add_command(&cfg, raw) {
@@ -590,8 +668,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 text: e,
                 markup: None,
                 edit_message_id: None,
-                task_key: None,
                 callback_toast: None,
+                task_key: None,
             }
         }
     };
@@ -601,8 +679,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             text: err,
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         };
     }
     let prompt = spec.prompt.clone();
@@ -625,8 +703,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 text: format!("{e:#}"),
                 markup: None,
                 edit_message_id: None,
-                task_key: None,
                 callback_toast: None,
+                task_key: None,
             }
         }
     };
@@ -648,8 +726,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                     text: format!("{e:#}"),
                     markup: None,
                     edit_message_id: None,
-                    task_key: None,
                     callback_toast: None,
+                    task_key: None,
                 }
             }
         },
@@ -692,8 +770,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 text: format!("queued {key} ({kind_label})"),
                 markup: None,
                 edit_message_id: None,
-                task_key: None,
                 callback_toast: None,
+                task_key: None,
             }
         }
         Ok(SubmitOutcome::Queued) => {
@@ -703,8 +781,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 text: format!("queued follow-up on {key} ({kind_label})"),
                 markup: None,
                 edit_message_id: None,
-                task_key: None,
                 callback_toast: None,
+                task_key: None,
             }
         }
         Err(e) => Outgoing {
@@ -712,8 +790,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             text: format!("{e:#}"),
             markup: None,
             edit_message_id: None,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         },
     }
 }
@@ -729,8 +807,8 @@ pub(super) fn help_outgoing(shared: &Shared, chat: i64) -> Outgoing {
         text,
         markup: None,
         edit_message_id: None,
-        task_key: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -740,7 +818,7 @@ pub(super) fn assistant_off_outgoing(chat: i64) -> Outgoing {
         text: ASSISTANT_OFF_TIP.into(),
         markup: None,
         edit_message_id: None,
-        task_key: None,
         callback_toast: None,
+        task_key: None,
     }
 }

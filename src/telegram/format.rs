@@ -98,8 +98,8 @@ fn chunk_outgoing(
             text: format!("{mark}(empty)"),
             markup,
             edit_message_id,
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         }];
     }
     parts
@@ -110,8 +110,8 @@ fn chunk_outgoing(
             text: format!("{mark}{text}"),
             markup: if i == 0 { markup.clone() } else { None },
             edit_message_id: if i == 0 { edit_message_id } else { None },
-            task_key: None,
             callback_toast: None,
+            task_key: None,
         })
         .collect()
 }
@@ -305,8 +305,8 @@ pub(super) fn nav_outgoing(
         text: "unknown button".into(),
         markup: None,
         edit_message_id: None,
-        task_key: None,
         callback_toast: None,
+        task_key: None,
     }]
 }
 
@@ -534,8 +534,8 @@ pub(super) fn tasks_outgoing(
         text,
         markup: Some(markup),
         edit_message_id,
-        task_key: None,
         callback_toast: None,
+        task_key: None,
     }
 }
 
@@ -720,8 +720,8 @@ pub(super) fn tasks_nav_callback(
         let page: usize = parts.next()?.parse().unwrap_or(0);
         let idx: usize = parts.next()?.parse().unwrap_or(0);
         let key = task_key_at(shared, scope, page, idx);
-        let text = match &key {
-            Some(k) => format_task(shared, k),
+        let text = match key {
+            Some(k) => format_task(shared, &k),
             None => "that task is not on this page".into(),
         };
         return Some(Outgoing {
@@ -729,8 +729,8 @@ pub(super) fn tasks_nav_callback(
             text,
             markup: None,
             edit_message_id: None,
-            task_key: key,
             callback_toast: None,
+            task_key: None,
         });
     }
     None

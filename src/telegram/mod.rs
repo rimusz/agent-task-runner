@@ -33,8 +33,7 @@ pub use assistant::{
     ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
 };
 use assistant::{
-    handle_assistant, handle_assistant_callback, handle_assistant_cmd, handle_at_provider,
-    handle_new, interrupt_task, parse_at_provider, steer_task, task_for_reply,
+    handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
 };
 pub use client::assistant_footer_html;
 pub use client::{
@@ -49,7 +48,10 @@ use client::{
 };
 pub use commands::handle_update;
 pub(crate) use commands::strip_bot_mention;
-use commands::{assistant_off_outgoing, handle_add, handle_command, help_outgoing, propose_add};
+use commands::{
+    assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
+    propose_add,
+};
 #[cfg(test)]
 use commands::{parse_add_command, AddWorkspace};
 pub(crate) use confirm::confirm_agent;
@@ -85,13 +87,13 @@ Work
 • cancel / retry <id>
 
 Control
-• pause · resume · providers · repos · assistant · new · steer
+• pause · resume · providers · repos · assistant · new
 • enable / disable · config · shadow
 • providers: add · enable · disable · move · model
 • config: get · set
 
 Prefix with / (e.g. /status).
-Plain text or @provider talks to the assistant; queued tasks need Confirm.";
+Plain text or @provider talks to the assistant; reply to a task card to steer. Queued tasks need Confirm.";
 
 /// Marks an `Outgoing` text as Telegram HTML; stripped before sending.
 pub(super) const HTML_MARK: &str = "\u{2063}html\u{2063}";
@@ -169,8 +171,8 @@ pub(super) enum Action {
     Add {
         raw: String,
     },
-    /// Stop a live assistant turn, then clear that chat's CLI session.
-    FreshChat,
+    /// Stop a running `tg<chat>` turn and drop that chat's CLI session.
+    ResetAssistant,
     /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
     Agent(crate::tgagent::AgentAction),
 }
@@ -753,8 +755,8 @@ pub const BOT_COMMANDS: &[(&str, &str)] = &[
         "add",
         "Queue a task: /add [repo|host] [--provider] [--model] [--agent] [--check-only] <prompt>",
     ),
-    ("assistant", "Chat assistant: /assistant [name|auto]"),
-    ("new", "Fresh chat (keeps memory and provider)"),
+    ("assistant", "Chat assistant provider: /assistant [name]"),
+    ("new", "Start a fresh chat session"),
     ("ui", "Dashboard link"),
     ("help", "All commands"),
 ];

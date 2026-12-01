@@ -288,10 +288,9 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
-- `/assistant nope` / `/add --provider nope`: the name must be a configured
-  `[[provider]]`. `@nope …` is ordinary assistant chat, not an error.
-  Unknown `--model`, `--agent`, or other flags fail fast with a usage reply
-  and do not queue.
+- `@nope …` or `/assistant nope` / `/add --provider nope`: the name must be
+  a configured `[[provider]]`. Unknown `--model`, `--agent`, or other flags
+  fail fast with a usage reply and do not queue.
 - `--agent` on cursor, codex, or spark: rejected (only grok and claude
   accept `--agent`).
 - Typed `/add` or an assistant-proposed `/add` but nothing queued: every

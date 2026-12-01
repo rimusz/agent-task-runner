@@ -395,7 +395,7 @@ pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) 
     }
     let mid = send_message_mode(cfg, &token, o.chat_id, &body, markup, None);
     if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
-        super::assistant::remember_task_message(shared, o.chat_id, *id, key);
+        bind_task_message(shared, o.chat_id, *id, key);
     }
     if interim {
         if let Ok(Some(id)) = mid {

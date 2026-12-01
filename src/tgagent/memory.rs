@@ -205,51 +205,48 @@ pub fn forget(cfg: &Config, n: usize) -> Result<String, String> {
     Ok(format!("forgot {n}: {removed}"))
 }
 
+fn fact_date_and_text(bullet: &str, cfg: &Config) -> (String, String) {
+    let body = bullet.trim().trim_start_matches("- ").trim();
+    let (stamp, rest) = body.split_once(' ').unwrap_or((body, ""));
+    if let Ok(ts) = stamp.parse::<Timestamp>() {
+        let date = cfg.display_timezone.format_day_label(ts);
+        let text = if rest.is_empty() { body } else { rest };
+        return (date, text.to_string());
+    }
+    ("—".into(), body.to_string())
+}
+
 pub fn show(cfg: &Config) -> String {
-    show_card(cfg).0
-}
-
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// `1. Dec 1 — fact` plus forget-button labels. Dates come from the ISO stamp.
-pub fn show_card(cfg: &Config) -> (String, Vec<(usize, String)>) {
-    let facts = bullets(&read_memory(cfg));
-    if facts.is_empty() {
-        return ("memory is empty".into(), Vec::new());
+    let items = bullets(&read_memory(cfg));
+    if items.is_empty() {
+        return "memory is empty".into();
     }
-    let mut lines = vec![format!("🧠 Memory · {} facts", facts.len())];
-    let mut buttons = Vec::new();
-    for (i, fact) in facts.iter().enumerate() {
-        let n = i + 1;
-        lines.push(numbered_fact(n, fact));
-        buttons.push((n, format!("🗑 Forget #{n}")));
+    let mut out = format!("Memory · {} facts\n\n", items.len());
+    for (i, bullet) in items.iter().enumerate() {
+        let (date, text) = fact_date_and_text(bullet, cfg);
+        out.push_str(&format!("{}. {date} — {text}\n", i + 1));
     }
-    lines.push(String::new());
-    lines.push("Add with /remember <fact>".into());
-    (redact_secrets(&lines.join("\n")), buttons)
+    out.push_str("\nAdd with /remember <fact>\n");
+    redact_secrets(&out)
 }
 
-fn numbered_fact(n: usize, bullet: &str) -> String {
-    let rest = bullet.trim().trim_start_matches("- ").trim();
-    let (date, text) = match rest.split_once(' ') {
-        Some((stamp, text)) if stamp.len() >= 10 && stamp.as_bytes().get(4) == Some(&b'-') => (
-            short_date(&stamp[..10]).unwrap_or_else(|| stamp.to_string()),
-            text,
-        ),
-        _ => ("—".into(), rest),
-    };
-    format!("{n}. {date} — {text}")
-}
-
-fn short_date(ymd: &str) -> Option<String> {
-    let mut p = ymd.split('-');
-    let _year = p.next()?;
-    let month: usize = p.next()?.parse().ok()?;
-    let day: u32 = p.next()?.parse().ok()?;
-    let name = MONTHS.get(month.checked_sub(1)?)?;
-    Some(format!("{name} {day}"))
+/// Confirm-gated forget buttons. `callback_data` stays well under 64 bytes.
+pub fn forget_keyboard(n: usize) -> Option<serde_json::Value> {
+    if n == 0 {
+        return None;
+    }
+    let mut row = Vec::new();
+    for i in 1..=n.min(8) {
+        let data = format!("mf:{i}");
+        if data.len() > 64 {
+            break;
+        }
+        row.push(serde_json::json!({"text": format!("Forget #{i}"), "callback_data": data}));
+    }
+    if row.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({"inline_keyboard": [row]}))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

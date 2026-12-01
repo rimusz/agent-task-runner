@@ -4,13 +4,23 @@ pub(super) fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Convert common assistant Markdown (fenced code, `code`, **bold**, # headings,
-/// [text](url)) into Telegram HTML. Everything else is escaped verbatim.
-/// Telegram expandable quote. The inner HTML is already escaped or tagged.
-pub(crate) fn expandable_blockquote(html: &str) -> String {
+/// Telegram collapsed quote. Inner text must already be HTML-escaped.
+pub(super) fn expandable_blockquote(html: &str) -> String {
     format!("<blockquote expandable>{html}</blockquote>")
 }
 
+fn fence_lang(info: &str) -> String {
+    info.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '+' || *c == '_')
+        .take(32)
+        .collect()
+}
+
+/// Convert common assistant Markdown (fenced code, `code`, **bold**, *italic*,
+/// ~~strike~~, headings, quotes, [text](url)) into Telegram HTML.
 pub(crate) fn markdown_to_telegram_html(md: &str) -> String {
     let mut out = String::new();
     let mut in_fence = false;
@@ -20,7 +30,7 @@ pub(crate) fn markdown_to_telegram_html(md: &str) -> String {
         if quote.is_empty() {
             return;
         }
-        let inner = quote.join("<br>");
+        let inner = quote.join("\n");
         out.push_str(&expandable_blockquote(&inner));
         out.push('\n');
         quote.clear();
@@ -31,31 +41,26 @@ pub(crate) fn markdown_to_telegram_html(md: &str) -> String {
             flush_quote(&mut quote, &mut out);
             if in_fence {
                 out.push_str(if fence_code {
-                    "</code></pre>\n"
+                    "</code></pre>"
                 } else {
-                    "</pre>\n"
+                    "</pre>"
                 });
                 in_fence = false;
                 fence_code = false;
             } else {
-                let lang = trimmed.trim_start_matches('`').trim();
-                if lang
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '+')
-                    && !lang.is_empty()
-                {
+                let lang = fence_lang(trimmed.trim_start_matches('`'));
+                if lang.is_empty() {
+                    out.push_str("<pre>");
+                } else {
                     out.push_str(&format!(
                         "<pre><code class=\"language-{}\">",
-                        html_escape(lang)
+                        html_escape(&lang)
                     ));
                     fence_code = true;
-                } else {
-                    out.push_str("<pre>");
-                    fence_code = false;
                 }
                 in_fence = true;
-                out.push('\n');
             }
+            out.push('\n');
             continue;
         }
         if in_fence {
@@ -65,11 +70,13 @@ pub(crate) fn markdown_to_telegram_html(md: &str) -> String {
         }
         if let Some(q) = trimmed.strip_prefix('>') {
             let body = q.strip_prefix(' ').unwrap_or(q);
-            quote.push(inline_md(body));
+            if !body.is_empty() {
+                quote.push(inline_md(body));
+            }
             continue;
         }
         flush_quote(&mut quote, &mut out);
-        let t = line.trim_start();
+        let t = trimmed;
         let hashes = t.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
             out.push_str("<b>");
@@ -129,15 +136,43 @@ pub(super) fn inline_md(line: &str) -> String {
                 }
             }
         }
-        if let Some(wrapped) = wrap_mark(rest, '*', "<i>", "</i>") {
-            out.push_str(&wrapped.0);
-            rest = wrapped.1;
-            continue;
+        if rest.starts_with('*') && !rest.starts_with("**") {
+            let r = &rest[1..];
+            if let Some(end) = r.find('*') {
+                let body = &r[..end];
+                let closed = !body.trim().is_empty() && !r[end + 1..].starts_with('*');
+                if closed {
+                    out.push_str("<i>");
+                    out.push_str(&inline_md(body));
+                    out.push_str("</i>");
+                    rest = &r[end + 1..];
+                    continue;
+                }
+            }
         }
-        if let Some(wrapped) = wrap_mark(rest, '_', "<i>", "</i>") {
-            out.push_str(&wrapped.0);
-            rest = wrapped.1;
-            continue;
+        if rest.starts_with('_') {
+            let boundary = out.is_empty()
+                || out
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\''));
+            if boundary {
+                let r = &rest[1..];
+                if let Some(end) = r.find('_') {
+                    let body = &r[..end];
+                    let after = r[end + 1..].chars().next();
+                    let closed = !body.is_empty()
+                        && !body.contains('\n')
+                        && after.is_none_or(|c| !c.is_ascii_alphanumeric());
+                    if closed {
+                        out.push_str("<i>");
+                        out.push_str(&inline_md(body));
+                        out.push_str("</i>");
+                        rest = &r[end + 1..];
+                        continue;
+                    }
+                }
+            }
         }
         if let Some(r) = rest.strip_prefix('[') {
             if let Some(close) = r.find("](") {
@@ -161,20 +196,4 @@ pub(super) fn inline_md(line: &str) -> String {
         rest = &rest[c.len_utf8()..];
     }
     out
-}
-
-fn wrap_mark<'a>(rest: &'a str, mark: char, open: &str, close: &str) -> Option<(String, &'a str)> {
-    let r = rest.strip_prefix(mark)?;
-    if r.starts_with(mark) || r.starts_with(' ') || r.is_empty() {
-        return None;
-    }
-    let end = r.find(mark)?;
-    if end == 0 || r[..end].chars().any(char::is_whitespace) {
-        return None;
-    }
-    let mut html = String::new();
-    html.push_str(open);
-    html.push_str(&inline_md(&r[..end]));
-    html.push_str(close);
-    Some((html, &r[end + mark.len_utf8()..]))
 }

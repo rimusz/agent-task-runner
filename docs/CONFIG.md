@@ -396,14 +396,11 @@ restart) is a no-op with a short reply. Plain assistant Q&A (including
 `@provider …`) does not need Confirm.
 
 `@claude …` / `@codex …` (any configured provider name) runs that one
-assistant turn on that provider. A leading `@name` that is not a configured
-provider is ordinary chat. `/assistant <provider>` persists the chat's
-default assistant provider in the state db. `/assistant auto` clears that
-pin. `/assistant` with no argument shows the active choice and inline
-buttons. `/new` drops the `tg<chat>` CLI session and keeps this pin and
-durable memory; a live turn asks Confirm first. The config default stays
-empty (= first available / `telegram.assistant.providers` / `provider`;
-typically grok when that is first).
+assistant turn on that provider. `/assistant <provider>` persists the
+chat's default assistant provider in the state db; `/assistant` with no
+argument shows it. The config default stays empty (= first available /
+`telegram.assistant.providers` / `provider`; typically grok when that is
+first).
 
 `[telegram.deny]` is applied when atr builds the CLI command for a
 Telegram-originated run (and for the host workspace at minimum):
