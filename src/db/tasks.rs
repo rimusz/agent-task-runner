@@ -195,6 +195,16 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_liveness_paths(&self, key: &str, paths: Option<&[String]>) -> Result<()> {
+        let raw = paths.map(serde_json::to_string).transpose()?;
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET liveness_paths = ?1, updated = ?2 WHERE key = ?3",
+            params![raw, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
     /// Pin a task strictly to its provider (compare arms): no failover.
     pub fn set_pin_strict(&self, key: &str, strict: bool) -> Result<()> {
         let conn = self.lock();

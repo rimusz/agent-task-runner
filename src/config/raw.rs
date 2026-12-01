@@ -126,6 +126,10 @@ pub struct RawConfig {
     /// overflow only if the task did not pin a provider.
     #[serde(default)]
     pub overflow_on_cap: Option<bool>,
+    /// Extra directories (besides the worktree) whose recent file writes count
+    /// as heartbeat liveness (e.g. `["~/nixer-qa"]`).
+    #[serde(default)]
+    pub liveness_paths: Vec<String>,
     /// Per-label overrides (`[labels.proof]`) for the run wall-clock cap.
     #[serde(default)]
     pub labels: BTreeMap<String, RawLabelPolicy>,
@@ -709,6 +713,10 @@ pub struct RawLabelPolicy {
     /// Agent Tincan teammate for tasks with this label (`[notify.tincan]`).
     #[serde(default)]
     pub notify_agent: String,
+    /// Extra directories whose recent file writes count as heartbeat liveness
+    /// for tasks with this label. Overrides global `liveness_paths` when set.
+    #[serde(default)]
+    pub liveness_paths: Option<Vec<String>>,
     /// Ordered provider names. Empty or missing = no class list.
     #[serde(default)]
     pub providers: Vec<String>,
@@ -1070,11 +1078,13 @@ pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<Lab
     if raw.strict == Some(true) && providers.is_empty() {
         bail!("[labels.{name}] strict = true needs a non-empty providers list");
     }
+    let liveness_paths = raw.liveness_paths.as_deref().map(expand_paths);
     Ok(LabelPolicy {
         run_timeout,
         stall_resumes: raw.stall_resumes,
         overflow_on_cap: raw.overflow_on_cap,
         notify_agent,
+        liveness_paths,
         providers: if providers.is_empty() {
             None
         } else {

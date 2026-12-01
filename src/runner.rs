@@ -211,10 +211,22 @@ pub(crate) fn tree_activity_grew(
     })
 }
 
-/// True when a file in the worktree (not `.git/` or `.atr/`) is newer than `since`.
-pub(crate) fn worktree_touched_since(worktree: &Path, since: SystemTime) -> bool {
-    fn walk(path: &Path, since: SystemTime, depth: u32, left: &mut u32) -> bool {
-        if *left == 0 || depth > 8 {
+const LIVENESS_MAX_DEPTH: u32 = 8;
+const LIVENESS_MAX_ENTRIES: u32 = 4000;
+
+/// Grace period after a Claude Code `ScheduleWakeup` timer should fire,
+/// covering API round-trip and first streamed event latency.
+const WAKEUP_GRACE: Duration = Duration::from_secs(120);
+
+fn path_touched_since(root: &Path, since: SystemTime, skip_worktree_meta: bool) -> bool {
+    fn walk(
+        path: &Path,
+        since: SystemTime,
+        depth: u32,
+        left: &mut u32,
+        skip_worktree_meta: bool,
+    ) -> bool {
+        if *left == 0 || depth > LIVENESS_MAX_DEPTH {
             return false;
         }
         let Ok(rd) = std::fs::read_dir(path) else {
@@ -224,9 +236,11 @@ pub(crate) fn worktree_touched_since(worktree: &Path, since: SystemTime) -> bool
             if *left == 0 {
                 return false;
             }
-            let name = ent.file_name();
-            if depth == 0 && (name == ".git" || name == ".atr") {
-                continue;
+            if skip_worktree_meta && depth == 0 {
+                let name = ent.file_name();
+                if name == ".git" || name == ".atr" {
+                    continue;
+                }
             }
             let Ok(ft) = ent.file_type() else {
                 continue;
@@ -241,24 +255,201 @@ pub(crate) fn worktree_touched_since(worktree: &Path, since: SystemTime) -> bool
                         return true;
                     }
                 }
-            } else if ft.is_dir() && walk(&ent.path(), since, depth + 1, left) {
+            } else if ft.is_dir() && walk(&ent.path(), since, depth + 1, left, skip_worktree_meta) {
                 return true;
             }
         }
         false
     }
-    let mut left = 4000u32;
-    walk(worktree, since, 0, &mut left)
+    let Ok(meta) = std::fs::metadata(root) else {
+        return false;
+    };
+    if meta.is_file() {
+        return meta.modified().is_ok_and(|m| m >= since);
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    let mut left = LIVENESS_MAX_ENTRIES;
+    walk(root, since, 0, &mut left, skip_worktree_meta)
 }
 
-/// After first CLI output, silence is not a stall while the tree or worktree
-/// is still doing work (long-running test driver, git, …).
+/// True when a file in the worktree (not `.git/` or `.atr/`) is newer than `since`.
+pub(crate) fn worktree_touched_since(worktree: &Path, since: SystemTime) -> bool {
+    path_touched_since(worktree, since, true)
+}
+
+/// True when a file under any configured extra liveness path is newer than `since`.
+pub(crate) fn paths_touched_since(paths: &[PathBuf], since: SystemTime) -> bool {
+    paths.iter().any(|p| path_touched_since(p, since, false))
+}
+
+/// Active Claude Code `ScheduleWakeup` wait window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingWakeup {
+    pub tool_use_id: Option<String>,
+    pub deadline: Instant,
+}
+
+impl PendingWakeup {
+    pub(crate) fn is_live(&self, now: Instant) -> bool {
+        now < self.deadline
+    }
+}
+
+fn capped_wakeup_deadline(
+    now: Instant,
+    delay: Duration,
+    grace: Duration,
+    started: Instant,
+    run_cap: Duration,
+) -> Instant {
+    let cap_at = started.checked_add(run_cap);
+    let wake = now.checked_add(delay).and_then(|t| t.checked_add(grace));
+    match (wake, cap_at) {
+        (Some(w), Some(c)) => w.min(c),
+        (None, Some(c)) => c,
+        (Some(w), None) => w,
+        (None, None) => now,
+    }
+}
+
+fn parse_wakeup_delay(input: &serde_json::Value) -> Option<Duration> {
+    if input.get("stop").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let raw = input
+        .get("delaySeconds")
+        .or_else(|| input.get("delay_seconds"))
+        .or_else(|| input.get("delay"))?;
+    if let Some(secs) = raw.as_u64() {
+        return (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    if let Some(secs) = raw.as_f64() {
+        if secs.is_finite() && secs > 0.0 {
+            return Duration::try_from_secs_f64(secs).ok();
+        }
+        return None;
+    }
+    if let Some(s) = raw.as_str() {
+        let s = s.trim();
+        if let Ok(secs) = s.parse::<u64>() {
+            return (secs > 0).then(|| Duration::from_secs(secs));
+        }
+        if let Ok(d) = crate::duration::parse_duration(s) {
+            return (!d.is_zero()).then_some(d);
+        }
+    }
+    None
+}
+
+fn apply_tool_use(
+    pending: &mut Option<PendingWakeup>,
+    item: &serde_json::Value,
+    now: Instant,
+    started: Instant,
+    run_cap: Duration,
+    grace: Duration,
+) {
+    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name == "ScheduleWakeup" {
+        if let Some(delay) = item.get("input").and_then(parse_wakeup_delay) {
+            let tool_use_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let deadline = capped_wakeup_deadline(now, delay, grace, started, run_cap);
+            *pending = Some(PendingWakeup {
+                tool_use_id,
+                deadline,
+            });
+        } else {
+            *pending = None;
+        }
+    } else {
+        *pending = None;
+    }
+}
+
+fn tool_result_failed_pending(pending: &PendingWakeup, item: &serde_json::Value) -> bool {
+    if item.get("is_error").and_then(|v| v.as_bool()) != Some(true) {
+        return false;
+    }
+    match pending.tool_use_id.as_deref() {
+        Some(id) => item.get("tool_use_id").and_then(|v| v.as_str()) == Some(id),
+        None => true,
+    }
+}
+
+/// Update pending Claude Code `ScheduleWakeup` state from a parsed stream-json event.
+pub(crate) fn update_pending_wakeup(
+    kind: &str,
+    pending: &mut Option<PendingWakeup>,
+    value: &serde_json::Value,
+    now: Instant,
+    started: Instant,
+    run_cap: Duration,
+    grace: Duration,
+) {
+    if kind != "claude" {
+        return;
+    }
+    let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "assistant" => {
+            if let Some(arr) = value.pointer("/message/content").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        apply_tool_use(pending, item, now, started, run_cap, grace);
+                    }
+                }
+            }
+        }
+        "tool_use" => {
+            apply_tool_use(pending, value, now, started, run_cap, grace);
+        }
+        "user" => {
+            let Some(arr) = value.pointer("/message/content").and_then(|v| v.as_array()) else {
+                *pending = None;
+                return;
+            };
+            let results: Vec<&serde_json::Value> = arr
+                .iter()
+                .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                .collect();
+            if results.is_empty() {
+                *pending = None;
+            } else if let Some(p) = pending.as_ref() {
+                if results.iter().any(|r| tool_result_failed_pending(p, r)) {
+                    *pending = None;
+                }
+            }
+        }
+        "tool_result" => {
+            if let Some(p) = pending.as_ref() {
+                if tool_result_failed_pending(p, value) {
+                    *pending = None;
+                }
+            }
+        }
+        "result" if value.get("is_error").and_then(|v| v.as_bool()) == Some(true) => {
+            *pending = None;
+        }
+        _ => {}
+    }
+}
+
+/// After first CLI output, silence is not a stall while the process tree,
+/// worktree, configured `liveness_paths`, or a pending Claude `ScheduleWakeup`
+/// is still active.
 pub(crate) fn silence_is_live(
     saw_output: bool,
     descendant_activity: bool,
-    worktree_activity: bool,
+    file_activity: bool,
+    wakeup_live: bool,
 ) -> bool {
-    saw_output && (descendant_activity || worktree_activity)
+    saw_output && (descendant_activity || file_activity || wakeup_live)
 }
 
 fn apply_kill(root: u32, tree: &[u32], sig: i32) {
@@ -330,6 +521,7 @@ pub(crate) fn agent_command(spec: &crate::providers::CommandSpec) -> Command {
     cmd
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_cli(
     db: &Db,
     cfg: &Config,
@@ -347,6 +539,51 @@ pub async fn run_cli(
     system_prompt: Option<&Path>,
     dir_workspace: bool,
     files_dir: &Path,
+    liveness_paths: &[PathBuf],
+) -> Result<RunResult> {
+    run_cli_with_wakeup_grace(
+        db,
+        cfg,
+        provider,
+        worktree,
+        prompt,
+        session,
+        new_session,
+        run_id,
+        turn_id,
+        task_key,
+        inflight_pid,
+        path_prepend,
+        fork_from,
+        system_prompt,
+        dir_workspace,
+        files_dir,
+        liveness_paths,
+        WAKEUP_GRACE,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cli_with_wakeup_grace(
+    db: &Db,
+    cfg: &Config,
+    provider: &Provider,
+    worktree: &Path,
+    prompt: &str,
+    session: Option<&str>,
+    new_session: bool,
+    run_id: i64,
+    turn_id: i64,
+    task_key: &str,
+    inflight_pid: Arc<Mutex<Option<u32>>>,
+    path_prepend: Option<&Path>,
+    fork_from: Option<&str>,
+    system_prompt: Option<&Path>,
+    dir_workspace: bool,
+    files_dir: &Path,
+    liveness_paths: &[PathBuf],
+    wakeup_grace: Duration,
 ) -> Result<RunResult> {
     if provider.kind == "grok"
         && provider.plugin
@@ -553,6 +790,7 @@ pub async fn run_cli(
     let mut desc_tick = tokio::time::interval(Duration::from_millis(400));
     desc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut desc_scan: Option<tokio::task::JoinHandle<Vec<(u32, String)>>> = None;
+    let mut pending_wakeup: Option<PendingWakeup> = None;
 
     loop {
         if desc_scan.as_ref().is_some_and(|h| h.is_finished()) {
@@ -564,7 +802,8 @@ pub async fn run_cli(
                 }
             }
         }
-        let until_beat = next_beat.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let until_beat = next_beat.saturating_duration_since(now);
         let until_cap = run_cap.saturating_sub(started.elapsed());
         if until_cap.is_zero() {
             tracing::warn!(provider = %provider.name, run_id, "run wall-clock cap exceeded");
@@ -598,6 +837,7 @@ pub async fn run_cli(
                 stderr_text,
             ));
         }
+        let wait = until_beat.min(until_cap);
         tokio::select! {
             _ = desc_tick.tick() => {
                 if desc_scan.is_none() && pid > 0 {
@@ -616,8 +856,9 @@ pub async fn run_cli(
             line = lines.next_line() => {
                 match line {
                     Ok(Some(line)) => {
+                        let line_now = Instant::now();
                         saw_output = true;
-                        next_beat = Instant::now() + heartbeat;
+                        next_beat = line_now + heartbeat;
                         window_start = SystemTime::now();
                         let _ = db.touch_run(run_id);
                         push_capped_tail(&mut stdout_blob, &line, MAX_STDOUT_BLOB_BYTES);
@@ -628,6 +869,15 @@ pub async fn run_cli(
                             &crate::clock::Clock::system(),
                         );
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            update_pending_wakeup(
+                                &provider.kind,
+                                &mut pending_wakeup,
+                                &v,
+                                line_now,
+                                started,
+                                run_cap,
+                                wakeup_grace,
+                            );
                             if crate::handoff::should_store_event(&v) {
                                 let _ = db.insert_event(
                                     run_id,
@@ -669,18 +919,25 @@ pub async fn run_cli(
                     }
                 }
             }
-            _ = sleep(until_beat.min(until_cap)) => {
+            _ = sleep(wait) => {
+                let check_now = Instant::now();
+                if started.elapsed() >= run_cap || check_now < next_beat {
+                    continue;
+                }
                 let mut desc = std::mem::take(&mut seen_descendants);
                 let wt = worktree.to_path_buf();
+                let extra_paths = liveness_paths.to_vec();
                 let ws = window_start;
-                let (next_desc, now_act, files) = tokio::task::spawn_blocking(move || {
-                    note_descendants(pid, &mut desc);
-                    let now_act = sample_tree_activity(pid);
-                    let files = worktree_touched_since(&wt, ws);
-                    (desc, now_act, files)
-                })
-                .await
-                .unwrap_or_default();
+                let (next_desc, now_act, worktree_files, extra_files) =
+                    tokio::task::spawn_blocking(move || {
+                        note_descendants(pid, &mut desc);
+                        let now_act = sample_tree_activity(pid);
+                        let worktree_files = worktree_touched_since(&wt, ws);
+                        let extra_files = paths_touched_since(&extra_paths, ws);
+                        (desc, now_act, worktree_files, extra_files)
+                    })
+                    .await
+                    .unwrap_or_default();
                 seen_descendants = next_desc;
                 let grew = tree_activity_grew(&last_activity, &now_act);
                 last_activity = now_act;
@@ -690,14 +947,33 @@ pub async fn run_cli(
                 if started.elapsed() >= run_cap {
                     continue;
                 }
-                if silence_is_live(saw_output, grew, files) {
+                let files = worktree_files || extra_files;
+                let wakeup_deadline = pending_wakeup
+                    .as_ref()
+                    .filter(|w| w.is_live(check_now))
+                    .map(|w| w.deadline);
+                let wakeup_live = wakeup_deadline.is_some();
+                if !wakeup_live {
+                    pending_wakeup = None;
+                }
+                if silence_is_live(saw_output, grew, files, wakeup_live) {
                     tracing::debug!(
                         provider = %provider.name,
                         run_id,
-                        "heartbeat silence; process tree or worktree still active"
+                        descendant = grew,
+                        worktree = worktree_files,
+                        liveness_paths = extra_files,
+                        schedule_wakeup = wakeup_live,
+                        "heartbeat silence; liveness signal active"
                     );
                     let _ = db.touch_run(run_id);
-                    next_beat = Instant::now() + heartbeat;
+                    let mut next = check_now + heartbeat;
+                    if !grew && !files {
+                        if let Some(dl) = wakeup_deadline {
+                            next = next.min(dl);
+                        }
+                    }
+                    next_beat = next;
                     window_start = SystemTime::now();
                     continue;
                 }
@@ -1322,19 +1598,23 @@ os._exit(0)
     #[test]
     fn silence_is_live_needs_output_and_activity() {
         assert!(
-            !silence_is_live(false, true, true),
-            "startup timeout is unchanged even if a child exists"
+            !silence_is_live(false, true, true, true),
+            "startup timeout is unchanged even if a child or wakeup exists"
         );
         assert!(
-            silence_is_live(true, true, false),
+            silence_is_live(true, true, false, false),
             "descendant CPU/IO extends the heartbeat"
         );
         assert!(
-            silence_is_live(true, false, true),
-            "worktree file activity extends the heartbeat"
+            silence_is_live(true, false, true, false),
+            "worktree or liveness_paths file activity extends the heartbeat"
         );
         assert!(
-            !silence_is_live(true, false, false),
+            silence_is_live(true, false, false, true),
+            "pending ScheduleWakeup extends the heartbeat"
+        );
+        assert!(
+            !silence_is_live(true, false, false, false),
             "true CLI hang still stalls"
         );
     }
@@ -1432,6 +1712,537 @@ os._exit(0)
         assert_eq!(super::parse_cputime("1:02.50"), Some(6250));
         assert_eq!(super::parse_cputime("0:00.05"), Some(5));
         assert_eq!(super::parse_cputime(""), None);
+    }
+
+    #[test]
+    fn paths_touched_since_checks_configured_dirs_and_respects_bounds() {
+        let before = SystemTime::now() - Duration::from_secs(2);
+        assert!(
+            !paths_touched_since(&[], before),
+            "empty liveness_paths keeps default false"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(!paths_touched_since(std::slice::from_ref(&missing), before));
+
+        let lane = dir.path().join("android-r2");
+        std::fs::create_dir_all(&lane).unwrap();
+        let shot = lane.join("step1.png");
+        std::fs::write(&shot, "png").unwrap();
+
+        assert!(paths_touched_since(&[dir.path().to_path_buf()], before));
+        assert!(paths_touched_since(std::slice::from_ref(&shot), before));
+
+        let future = SystemTime::now() + Duration::from_secs(60);
+        assert!(!paths_touched_since(&[dir.path().to_path_buf()], future));
+
+        // Depth beyond LIVENESS_MAX_DEPTH is ignored (bounded walk).
+        let deep_root = tempfile::tempdir().unwrap();
+        let mut p = deep_root.path().to_path_buf();
+        for i in 0..=(LIVENESS_MAX_DEPTH + 1) {
+            p = p.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("deep.log"), "x").unwrap();
+        assert!(!paths_touched_since(
+            &[deep_root.path().to_path_buf()],
+            before
+        ));
+    }
+
+    #[test]
+    fn schedule_wakeup_tracks_pending_window_and_clears_properly() {
+        let started = Instant::now();
+        let run_cap = Duration::from_secs(3600);
+        let grace = Duration::from_secs(120);
+        let mut pending = None;
+
+        // Non-claude providers ignore ScheduleWakeup.
+        let wake_ev = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "ScheduleWakeup",
+                    "input": { "delaySeconds": 1800, "reason": "Maestro proof" }
+                }]
+            }
+        });
+        update_pending_wakeup(
+            "grok",
+            &mut pending,
+            &wake_ev,
+            started,
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_none());
+
+        // Claude ScheduleWakeup sets deadline = now + delay + grace.
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &wake_ev,
+            started,
+            started,
+            run_cap,
+            grace,
+        );
+        let p = pending.clone().expect("pending wakeup set");
+        assert_eq!(p.tool_use_id.as_deref(), Some("toolu_1"));
+        assert_eq!(p.deadline, started + Duration::from_secs(1920));
+        assert!(p.is_live(started + Duration::from_secs(1800)));
+        assert!(p.is_live(started + Duration::from_secs(1919)));
+        assert!(!p.is_live(started + Duration::from_secs(1920)));
+
+        // Successful tool_result and turn-ending text keep the wakeup live.
+        let ok_res = serde_json::json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": "Scheduled wakeup in 1800s"
+                }]
+            }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &ok_res,
+            started + Duration::from_secs(1),
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_some());
+
+        let text_end = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "Waiting 30m..." }] }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &text_end,
+            started + Duration::from_secs(2),
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_some());
+
+        // Failed tool_result for the matching id clears it.
+        let err_res = serde_json::json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "is_error": true,
+                    "content": "denied"
+                }]
+            }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &err_res,
+            started + Duration::from_secs(3),
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_none());
+
+        // Re-schedule, then another tool_use clears it.
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &wake_ev,
+            started,
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_some());
+        let bash_ev = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_2",
+                    "name": "Bash",
+                    "input": { "command": "echo hi" }
+                }]
+            }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &bash_ev,
+            started + Duration::from_secs(10),
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_none());
+
+        // Re-schedule, then plain user prompt (wakeup fired) clears it.
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &wake_ev,
+            started,
+            started,
+            run_cap,
+            grace,
+        );
+        let user_prompt = serde_json::json!({
+            "type": "user",
+            "message": { "content": "Check Maestro now" }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &user_prompt,
+            started + Duration::from_secs(10),
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_none());
+
+        // stop: true or delaySeconds <= 0 clears it.
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &wake_ev,
+            started,
+            started,
+            run_cap,
+            grace,
+        );
+        let stop_ev = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_3",
+                    "name": "ScheduleWakeup",
+                    "input": { "delaySeconds": 600, "stop": true }
+                }]
+            }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &stop_ev,
+            started + Duration::from_secs(5),
+            started,
+            run_cap,
+            grace,
+        );
+        assert!(pending.is_none());
+
+        // Deadline is capped at started + run_cap (including overflow-huge delays).
+        let huge_ev = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_4",
+                    "name": "ScheduleWakeup",
+                    "input": { "delaySeconds": u64::MAX }
+                }]
+            }
+        });
+        update_pending_wakeup(
+            "claude",
+            &mut pending,
+            &huge_ev,
+            started + Duration::from_secs(100),
+            started,
+            run_cap,
+            grace,
+        );
+        assert_eq!(pending.unwrap().deadline, started + run_cap);
+    }
+
+    fn make_runner_test_env(
+        script_body: &str,
+        heartbeat: Duration,
+        run_timeout: Duration,
+    ) -> (
+        tempfile::TempDir,
+        Db,
+        Config,
+        Provider,
+        PathBuf,
+        PathBuf,
+        i64,
+        i64,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let files_dir = dir.path().join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let cli = dir.path().join("fake-claude.sh");
+        std::fs::write(&cli, format!("#!/bin/sh\n{script_body}\n")).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prompt_file = dir.path().join("system.md");
+        std::fs::write(&prompt_file, "sys\n").unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/wt"
+repo_path = "{wt}"
+system_prompt_file = "{pf}"
+kill_grace = "200ms"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+                d = dir.path().display(),
+                wt = wt.display(),
+                pf = prompt_file.display(),
+                cli = cli.display()
+            ),
+        )
+        .unwrap();
+        let cfg = crate::config::load_config(&cfg_path).unwrap();
+        let db = Db::open(&cfg.state_db).unwrap();
+        db.upsert_task("t-1", &wt.display().to_string(), None)
+            .unwrap();
+        let run_id = db.start_run("t-1", "claude", "opus").unwrap();
+        let turn_id = db.start_turn(run_id, "t-1").unwrap();
+        let mut provider = cfg.provider("claude").unwrap().clone();
+        provider.heartbeat_timeout = heartbeat;
+        provider.health.heartbeat_timeout = heartbeat;
+        provider.health.startup_timeout = Duration::from_secs(5);
+        provider.run_timeout = run_timeout;
+        (dir, db, cfg, provider, wt, files_dir, run_id, turn_id)
+    }
+
+    #[tokio::test]
+    async fn run_cli_default_still_stalls_without_liveness_or_wakeup() {
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) = make_runner_test_env(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-default"}'
+sleep 30
+"#,
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+        );
+        let res = run_cli_with_wakeup_grace(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "hi",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "t-1",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[],
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, "stalled");
+    }
+
+    #[tokio::test]
+    async fn run_cli_stays_live_on_liveness_path_writes() {
+        let ev_dir = tempfile::tempdir().unwrap();
+        let ev_path = ev_dir.path().to_path_buf();
+        let writer_dir = ev_path.clone();
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) = make_runner_test_env(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-ev"}'
+sleep 0.9
+echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+        );
+        let writer = tokio::spawn(async move {
+            let lane = writer_dir.join("android-r2");
+            let _ = std::fs::create_dir_all(&lane);
+            for i in 0..8 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = std::fs::write(lane.join(format!("shot-{i}.png")), "data");
+            }
+        });
+        let res = run_cli_with_wakeup_grace(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "hi",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "t-1",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[ev_path],
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        writer.abort();
+        assert_eq!(res.outcome, "success");
+    }
+
+    #[tokio::test]
+    async fn run_cli_stays_live_during_claude_schedule_wakeup() {
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) = make_runner_test_env(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-wake"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"ScheduleWakeup","input":{"delaySeconds":1,"reason":"wait for proof"}}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"scheduled"}]}}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Waiting for proof..."}]}}'
+sleep 0.9
+echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+        );
+        let res = run_cli_with_wakeup_grace(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "hi",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "t-1",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[],
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, "success");
+    }
+
+    #[tokio::test]
+    async fn run_cli_stalls_after_claude_schedule_wakeup_grace_expires() {
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) = make_runner_test_env(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-wake-expire"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"ScheduleWakeup","input":{"delaySeconds":0.4}}]}}'
+sleep 30
+"#,
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+        );
+        let started = Instant::now();
+        let res = run_cli_with_wakeup_grace(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "hi",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "t-1",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[],
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, "stalled");
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "should stay alive until wake + grace, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "should stall promptly after wake + grace, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_caps_claude_schedule_wakeup_at_run_timeout() {
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) = make_runner_test_env(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-wake-cap"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"ScheduleWakeup","input":{"delaySeconds":3600}}]}}'
+sleep 30
+"#,
+            Duration::from_millis(200),
+            Duration::from_millis(700),
+        );
+        let started = Instant::now();
+        let res = run_cli_with_wakeup_grace(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "hi",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "t-1",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[],
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, crate::config::RUN_TIMEOUT_OUTCOME);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "wakeup must never outlive run_timeout, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }
 

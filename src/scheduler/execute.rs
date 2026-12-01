@@ -482,6 +482,11 @@ pub(super) async fn run_claimed(
         } else {
             None
         };
+    let liveness_paths = if assistant {
+        Vec::new()
+    } else {
+        cfg.liveness_paths_for(&task)
+    };
     let result = runner::run_cli(
         &shared.db,
         &cfg,
@@ -503,6 +508,7 @@ pub(super) async fn run_claimed(
         },
         dir_workspace,
         &files_dir,
+        &liveness_paths,
     )
     .await;
 

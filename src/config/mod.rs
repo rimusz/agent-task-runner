@@ -321,6 +321,9 @@ pub struct Config {
     pub selfheal: SelfhealConfig,
     /// Omit = overflow on cap only when the task did not pin a provider.
     pub overflow_on_cap: Option<bool>,
+    /// Extra directories (besides the worktree) whose recent file writes count
+    /// as heartbeat liveness.
+    pub liveness_paths: Vec<PathBuf>,
     /// `[labels.<name>]` overrides. Lookup is case-insensitive on the name.
     pub labels: BTreeMap<String, LabelPolicy>,
     /// Keys in the file this binary does not know (ignored; `atr doctor` warns).
@@ -792,6 +795,14 @@ pub struct ChecklistConfig {
 
 pub fn expand_path(p: &str) -> PathBuf {
     PathBuf::from(shellexpand::tilde(p.trim()).into_owned())
+}
+
+pub(super) fn expand_paths(raw: &[String]) -> Vec<PathBuf> {
+    raw.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(expand_path)
+        .collect()
 }
 
 /// If the configured path is the default and does not exist yet, reuse an
@@ -1490,6 +1501,7 @@ impl Config {
                 out
             },
             overflow_on_cap: raw.overflow_on_cap,
+            liveness_paths: expand_paths(&raw.liveness_paths),
             labels: {
                 let mut out = BTreeMap::new();
                 for (name, raw_p) in raw.labels {

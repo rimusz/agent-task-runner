@@ -1228,6 +1228,7 @@ fn assert_v0_1_31_upgraded(path: &std::path::Path) {
         "overflow_on_cap",
         "loop_flows",
         "loop_flows_note",
+        "liveness_paths",
     ] {
         assert!(task_cols.iter().any(|c| c == col), "missing tasks.{col}");
     }

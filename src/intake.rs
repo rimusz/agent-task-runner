@@ -67,6 +67,7 @@ pub struct CreateIn {
     pub loop_flows: Option<String>,
     /// Pull request number used when deriving touched flows.
     pub pr: Option<u64>,
+    pub liveness_paths: Option<Vec<String>>,
     pub files: Vec<AttachFile>,
     pub idempotency_key: Option<String>,
     /// MCP uses the watch-repo name as the allocated-key prefix when that
@@ -467,6 +468,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             loop_flows: spec.loop_flows.clone(),
             pr: spec.pr,
             changed_files: None,
+            liveness_paths: spec.liveness_paths.clone(),
         },
         spec.model.as_deref(),
     ) {
@@ -671,6 +673,9 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     }
     if let Some(n) = spec.pr {
         put(&mut h, b"pr", n.to_string().as_bytes());
+    }
+    if let Some(paths) = &spec.liveness_paths {
+        put(&mut h, b"liveness_paths", paths.join("\n").as_bytes());
     }
     for f in &spec.files {
         put(&mut h, b"file.name", f.name.as_bytes());

@@ -1487,6 +1487,53 @@ stall_resumes = 9
         assert_eq!(p.run_timeout, Some(Duration::from_secs(3 * 3600)));
         assert_eq!(p.stall_resumes, Some(4));
     }
+
+    #[test]
+    fn liveness_paths_precedence_is_task_then_label_then_global() {
+        let empty = cap_cfg("");
+        assert!(empty.liveness_paths.is_empty());
+        assert!(empty.liveness_paths_for(&cap_task("", "claude")).is_empty());
+
+        let cfg = cap_cfg(
+            r#"
+liveness_paths = ["~/nixer-qa", "  "]
+[labels.Proof]
+liveness_paths = ["/tmp/proof-qa"]
+[labels.Quiet]
+liveness_paths = []
+"#,
+        );
+        assert!(
+            cfg.unknown_keys.is_empty(),
+            "liveness_paths must be known: {:?}",
+            cfg.unknown_keys
+        );
+
+        let unlabelled = cfg.liveness_paths_for(&cap_task("", "claude"));
+        assert_eq!(unlabelled, vec![expand_path("~/nixer-qa")]);
+
+        let from_label = cfg.liveness_paths_for(&cap_task("for:atr,proof", "claude"));
+        assert_eq!(from_label, vec![PathBuf::from("/tmp/proof-qa")]);
+
+        let cleared_by_label = cfg.liveness_paths_for(&cap_task("quiet", "claude"));
+        assert!(
+            cleared_by_label.is_empty(),
+            "explicit empty label liveness_paths must override global"
+        );
+
+        let mut task = cap_task("proof", "claude");
+        task.liveness_paths = Some(vec!["/tmp/task-qa".into()]);
+        assert_eq!(
+            cfg.liveness_paths_for(&task),
+            vec![PathBuf::from("/tmp/task-qa")]
+        );
+
+        task.liveness_paths = Some(vec![]);
+        assert!(
+            cfg.liveness_paths_for(&task).is_empty(),
+            "explicit empty task liveness_paths must override label and global"
+        );
+    }
 }
 
 mod label_class_tests {

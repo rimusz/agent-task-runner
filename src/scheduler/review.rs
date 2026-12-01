@@ -42,8 +42,23 @@ pub(super) async fn maybe_review(
         == Some(crate::task::WorkspaceKind::Dir);
     let files_dir = runner::runtime_files_dir(&cfg.state_db, key, wt, dir_ws);
     let result = runner::run_cli(
-        &shared.db, cfg, &driver, wt, &prompt, None, true, run_id, turn_id, key, pid_slot, None,
-        None, None, false, &files_dir,
+        &shared.db,
+        cfg,
+        &driver,
+        wt,
+        &prompt,
+        None,
+        true,
+        run_id,
+        turn_id,
+        key,
+        pid_slot,
+        None,
+        None,
+        None,
+        false,
+        &files_dir,
+        &[],
     )
     .await;
     let result = match result {
