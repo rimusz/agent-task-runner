@@ -11,6 +11,7 @@ mod policy;
 mod tests;
 
 pub use io::{http_status, RealActions, RealGh, RealStatus};
+pub(crate) use policy::is_proof_key;
 pub use policy::{
     decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
     proof_lane_sha_token, verdict, view_for, wake_message, Avail, Decision, LaneOutcome, Pick,

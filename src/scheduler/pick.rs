@@ -409,7 +409,8 @@ pub(super) fn unavailable(
         return Ok(Some("missing-cli"));
     }
     let n = live_provider_count(db, inflight, &p.name);
-    if n >= p.max_parallel {
+    // `max_parallel = 0` defers to host task-type slots.
+    if p.max_parallel > 0 && n >= p.max_parallel {
         return Ok(Some("full"));
     }
     if p.is_ollama() {

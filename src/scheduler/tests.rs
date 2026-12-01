@@ -1008,6 +1008,63 @@ cli = "{cli}"
     );
 }
 
+#[test]
+fn max_parallel_zero_does_not_mark_the_provider_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let mut provider = stub_provider("claude", "");
+    provider.max_parallel = 0;
+    provider.cli = std::path::PathBuf::from(existing_true_cli());
+    let cfg = two_provider_cfg(dir.path(), 1.0);
+    let mut inflight = HashMap::new();
+    inflight.insert(
+        "c0".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 1,
+            run_id: 1,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    inflight.insert(
+        "c1".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 1,
+            run_id: 2,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert_eq!(
+        unavailable(
+            &cfg,
+            &provider,
+            &db,
+            &inflight,
+            false,
+            &crate::clock::Clock::system()
+        )
+        .unwrap(),
+        None,
+        "max_parallel 0 defers to host slots"
+    );
+    provider.max_parallel = 1;
+    assert_eq!(
+        unavailable(
+            &cfg,
+            &provider,
+            &db,
+            &inflight,
+            false,
+            &crate::clock::Clock::system()
+        )
+        .unwrap(),
+        Some("full")
+    );
+}
+
 fn existing_true_cli() -> &'static str {
     if std::path::Path::new("/bin/true").exists() {
         "/bin/true"

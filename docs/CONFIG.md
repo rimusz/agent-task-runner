@@ -813,8 +813,50 @@ min_memory_free_pct = 0  # 0..=100; 0 ignores. macOS kern.memorystatus_level, or
 max_swap_used_mb = 0     # swap used, MiB; 0 ignores swap
 settle = "30s"           # gap between starts while gating is on
 gate_cooldown = "0s"     # clean time after a block before the next start; 0s adds none
+max_total = 0            # testing + coding at once; 0 = no cap. Research is not included.
+max_testing = 0          # proof / testing tasks at once; 0 = no cap
+max_coding = 0           # coding tasks at once; 0 = no cap
+max_research = 0         # light research tasks at once; 0 = no cap
 # runner_lock_path = "~/.local/state/runner.lock"   # optional, see below
 ```
+
+`max_total`, `max_testing`, `max_coding`, and `max_research` default to `0`,
+which does not limit concurrency, so an existing config keeps today's
+behaviour. A task that would pass a cap stays `queued` (it is not failed).
+`atr status` adds `host.slots` and, when any cap is set, a `slots …` fragment
+on the host line. A queued task's `why` names the full slot
+(`testing slot full (1/1)`).
+
+Research does **not** count against `max_total`. It is a light, API-bound
+turn (about the same steady RAM as one coding CLI, well under 1 GiB). Folding
+it into `max_total` would leave it queued behind a multi-hour proof even when
+the host still has room. `max_research` is its own cap. On the measured Mini
+(M4 Pro, 48 GiB) and M1 Pro (32 GiB), a safe set is `max_testing = 1`,
+`max_coding = 3`, `max_total = 3` (either 3 coding, or 1 testing + 2 coding),
+and `max_research = 3` beside that mix.
+
+Classification uses what atr already stores (first match):
+
+1. **Exempt** (no slot): TUI keys `cli-*`, Telegram assistant keys `tg<chat>`,
+   roles `reflect` and `plan`.
+2. **Testing**: label `atr:test` or `proof`, a label in `[hub] proof_labels`,
+   `[hub] proof_class_label`, a proof key (`*-ios` / `*-android`), or
+   `check_only` on a task that is not scratch. Scratch is workspace `none` or
+   a key `scratch` / `scratch-*`.
+3. **Coding**: output `pr`, `branch`, or `patch`. A research label does not
+   override this. Research that builds is coding.
+4. **Research**: label `research` or `atr:research`, check-only scratch,
+   output `text`, `triage`, or `issue_comment`, or workspace `none`.
+5. **Coding**: label `atr:code`, and every other git or dir task.
+
+`check_only` on a normal repo runs the repo checks, so it is testing.
+`check_only` on scratch is research. A research task with a proof label or a
+non-scratch `check_only` is testing.
+
+`[[provider]] max_parallel = 0` defers to these host caps (no per-provider
+limit). The worktree pool is then sized to the widest host cap, or 4 when
+every host cap is still `0`. An omitted `max_parallel` stays `1`. Ollama still
+runs one task per model.
 
 Before starting a new task, atr samples host load and free memory (macOS and
 Linux). Linux memory, free percent, and swap come from `/proc/meminfo` (sysinfo

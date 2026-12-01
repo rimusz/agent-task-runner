@@ -783,7 +783,15 @@ impl Shared {
         let host_snap = crate::host::sample();
         let host_tripped = *crate::util::lock_or_recover(&self.host_gate_tripped_at);
         let host_now = std::time::Instant::now();
-        let host = crate::host::status_value(&cfg.host, &host_snap, host_tripped, host_now);
+        let slot_counts =
+            crate::slots::live_counts(&cfg, &self.db, inflight.keys().map(String::as_str));
+        let mut host = crate::host::status_value(&cfg.host, &host_snap, host_tripped, host_now);
+        host["slots"] = slot_counts.to_json(&cfg.host);
+        if let Some(suffix) = slot_counts.status_suffix(&cfg.host) {
+            if let Some(line) = host.get("line").and_then(|v| v.as_str()) {
+                host["line"] = serde_json::json!(format!("{line} · {suffix}"));
+            }
+        }
         let host_wait = host
             .get("waiting")
             .and_then(|w| w.as_str())
@@ -888,6 +896,12 @@ impl Shared {
             }
             if why.is_empty() && t.status == "queued" {
                 if let Some(reason) = host_wait.as_deref() {
+                    why = format!("waiting: {reason}");
+                } else if let Some(reason) = crate::slots::wait_reason(
+                    &cfg.host,
+                    crate::slots::classify(&cfg, t),
+                    &slot_counts,
+                ) {
                     why = format!("waiting: {reason}");
                 }
             }

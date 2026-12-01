@@ -135,6 +135,14 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             continue;
         }
         let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+        let slot_counts =
+            crate::slots::live_counts(&cfg, &shared.db, inflight.keys().map(String::as_str));
+        if let Some(reason) =
+            crate::slots::wait_reason(&cfg.host, crate::slots::classify(&cfg, &task), &slot_counts)
+        {
+            tracing::debug!(task = %key, reason = %reason, "host slot full; keeping queued");
+            continue;
+        }
         if task.shadow {
             let n = inflight.values().filter(|i| i.shadow).count() as u32;
             if n >= cfg.shadow.max_parallel {

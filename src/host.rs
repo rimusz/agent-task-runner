@@ -537,6 +537,10 @@ mod tests {
             settle: Duration::from_secs(30),
             gate_cooldown: Duration::ZERO,
             runner_lock_path: Default::default(),
+            max_total: 0,
+            max_testing: 0,
+            max_coding: 0,
+            max_research: 0,
         }
     }
 

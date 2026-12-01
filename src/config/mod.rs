@@ -542,6 +542,14 @@ pub struct HostConfig {
     /// Extra clean time after a load/memory/pressure/swap block before the next start.
     pub gate_cooldown: Duration,
     pub runner_lock_path: PathBuf,
+    /// Concurrent testing + coding tasks. `0` does not cap. Research is not included.
+    pub max_total: u32,
+    /// Concurrent testing/proof tasks. `0` does not cap.
+    pub max_testing: u32,
+    /// Concurrent coding tasks. `0` does not cap.
+    pub max_coding: u32,
+    /// Concurrent light research tasks. `0` does not cap. Does not count toward `max_total`.
+    pub max_research: u32,
 }
 
 impl Default for HostConfig {
@@ -557,6 +565,41 @@ impl Default for HostConfig {
             settle: Duration::from_secs(30),
             gate_cooldown: Duration::ZERO,
             runner_lock_path: PathBuf::new(),
+            max_total: 0,
+            max_testing: 0,
+            max_coding: 0,
+            max_research: 0,
+        }
+    }
+}
+
+impl Config {
+    /// Provider concurrency passed to `try_start_run`. `max_parallel = 0` defers
+    /// to host slots (no per-provider cap).
+    pub fn provider_run_cap(&self, max_parallel: u32) -> u32 {
+        if max_parallel == 0 {
+            u32::MAX
+        } else {
+            max_parallel
+        }
+    }
+
+    /// Worktree pool width. An explicit provider cap wins. `0` uses the widest
+    /// host slot, or 4 when every host slot is unset.
+    pub fn provider_pool_width(&self, max_parallel: u32) -> u32 {
+        if max_parallel > 0 {
+            return max_parallel;
+        }
+        let n = self
+            .host
+            .max_total
+            .max(self.host.max_coding)
+            .max(self.host.max_testing)
+            .max(self.host.max_research);
+        if n == 0 {
+            4
+        } else {
+            n
         }
     }
 }

@@ -513,6 +513,10 @@ fn known_field_names_cover_nested_tables() {
         "min_memory_free_pct",
         "max_swap_used_mb",
         "gate_cooldown",
+        "max_total",
+        "max_testing",
+        "max_coding",
+        "max_research",
         "resume",
         "timezone",
         "default_agent",
@@ -586,6 +590,10 @@ kind = "claude"
     assert_eq!(cfg.host.max_swap_used_mb, 0);
     assert_eq!(cfg.host.gate_cooldown, Duration::ZERO);
     assert_eq!(cfg.host.settle, Duration::from_secs(30));
+    assert_eq!(cfg.host.max_total, 0);
+    assert_eq!(cfg.host.max_testing, 0);
+    assert_eq!(cfg.host.max_coding, 0);
+    assert_eq!(cfg.host.max_research, 0);
     assert!(cfg.selfheal.enabled);
     assert!(cfg.selfheal.reap);
     assert!(cfg.selfheal.settle);
@@ -623,6 +631,7 @@ kind = "claude"
     assert_eq!(cfg.host.min_testing_memory_mb, 14336);
     assert_eq!(cfg.host.max_swap_used_mb, 4096);
     assert_eq!(cfg.host.gate_cooldown, Duration::from_secs(15));
+    assert_eq!(cfg.host.max_total, 0);
 
     let bad_pressure = parse_config_toml(
         r#"
@@ -669,6 +678,48 @@ min_memory_free_pct = 20
             .all(|k| k.path != "host.max_memory_pressure" && k.path != "host.min_memory_free_pct"),
         "{known:?}"
     );
+}
+
+#[test]
+fn host_slot_keys_default_off_and_parse() {
+    let cfg = parse_config_toml(
+        r#"
+repo_path = "/tmp"
+[host]
+max_total = 3
+max_testing = 1
+max_coding = 3
+max_research = 3
+[[provider]]
+name = "claude"
+kind = "claude"
+max_parallel = 0
+[[provider]]
+name = "spark"
+kind = "codex"
+max_parallel = 1
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.host.max_total, 3);
+    assert_eq!(cfg.host.max_testing, 1);
+    assert_eq!(cfg.host.max_coding, 3);
+    assert_eq!(cfg.host.max_research, 3);
+    assert_eq!(cfg.provider_run_cap(0), u32::MAX);
+    assert_eq!(cfg.provider_pool_width(0), 3);
+    assert_eq!(cfg.provider_run_cap(1), 1);
+    assert_eq!(cfg.provider_pool_width(1), 1);
+    let legacy = parse_config_toml(
+        r#"
+repo_path = "/tmp"
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.providers[0].max_parallel, 1);
+    assert_eq!(legacy.provider_pool_width(0), 4);
 }
 
 #[test]
