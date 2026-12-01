@@ -843,8 +843,23 @@ pub struct RawHost {
     /// Available RAM in MiB. `0` ignores memory.
     #[serde(default = "default_host_mem")]
     pub min_memory_mb: u64,
+    /// Available RAM floor for a testing/proof start. `0` uses `min_memory_mb`.
+    #[serde(default)]
+    pub min_testing_memory_mb: u64,
+    /// `"off"` (default) | `"normal"` | `"warn"`. Opt-in; does not change admission until set.
+    #[serde(default = "default_host_pressure")]
+    pub max_memory_pressure: String,
+    /// Free-memory percent floor (`0` ignores). macOS `kern.memorystatus_level`, or Linux MemAvailable/MemTotal.
+    #[serde(default)]
+    pub min_memory_free_pct: u8,
+    /// Swap used, MiB. `0` ignores swap.
+    #[serde(default)]
+    pub max_swap_used_mb: u64,
     #[serde(default = "default_host_settle")]
     pub settle: String,
+    /// Clean readings required after a host-gate block. `0s` (default) adds no extra wait.
+    #[serde(default = "default_host_cooldown")]
+    pub gate_cooldown: String,
     /// mkdir-style runner lock dir (`owner`/`pid`/`started` inside). Shown in
     /// `/status` as `runner_lock`; empty = not reported.
     #[serde(default)]
@@ -857,7 +872,12 @@ impl Default for RawHost {
             enabled: true,
             max_load: default_host_load(),
             min_memory_mb: default_host_mem(),
+            min_testing_memory_mb: 0,
+            max_memory_pressure: default_host_pressure(),
+            min_memory_free_pct: 0,
+            max_swap_used_mb: 0,
             settle: default_host_settle(),
+            gate_cooldown: default_host_cooldown(),
             runner_lock_path: String::new(),
         }
     }
@@ -958,16 +978,40 @@ pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
             raw.max_load
         );
     }
+    if raw.min_memory_free_pct > 100 {
+        bail!(
+            "[host] min_memory_free_pct {} must be 0..=100",
+            raw.min_memory_free_pct
+        );
+    }
+    let max_memory_pressure = match raw.max_memory_pressure.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => MemoryPressureCap::Off,
+        "normal" => MemoryPressureCap::Normal,
+        "warn" => MemoryPressureCap::Warn,
+        other => {
+            bail!("[host] max_memory_pressure {other:?} must be \"off\", \"normal\", or \"warn\"")
+        }
+    };
     let settle = if raw.settle.trim().is_empty() {
         default_host_settle()
     } else {
         raw.settle
     };
+    let gate_cooldown = if raw.gate_cooldown.trim().is_empty() {
+        default_host_cooldown()
+    } else {
+        raw.gate_cooldown
+    };
     Ok(HostConfig {
         enabled: raw.enabled,
         max_load: raw.max_load,
         min_memory_mb: raw.min_memory_mb,
+        min_testing_memory_mb: raw.min_testing_memory_mb,
+        max_memory_pressure,
+        min_memory_free_pct: raw.min_memory_free_pct,
+        max_swap_used_mb: raw.max_swap_used_mb,
         settle: parse_duration(&settle).context("[host] settle")?,
+        gate_cooldown: parse_duration(&gate_cooldown).context("[host] gate_cooldown")?,
         runner_lock_path: if raw.runner_lock_path.trim().is_empty() {
             PathBuf::new()
         } else {

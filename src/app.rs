@@ -37,6 +37,8 @@ pub struct Shared {
     pub intake_paused: AtomicBool,
     /// Last time a task was started while `[host]` gating is on (settle gap).
     pub last_host_start: Mutex<Option<std::time::Instant>>,
+    /// Last time the host gate blocked a start. Drives `gate_cooldown`.
+    pub host_gate_tripped_at: Mutex<Option<std::time::Instant>>,
     /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
     pub http_bound: AtomicBool,
 }
@@ -174,6 +176,7 @@ impl Shared {
             kick: Notify::new(),
             intake_paused: AtomicBool::new(paused),
             last_host_start: Mutex::new(None),
+            host_gate_tripped_at: Mutex::new(None),
             http_bound: AtomicBool::new(false),
         }))
     }
@@ -778,14 +781,13 @@ impl Shared {
             })
             .unwrap_or_else(|| json!({"headline_min_input": cfg.cache.headline_min_input}));
         let host_snap = crate::host::sample();
-        let host = json!({
-            "enabled": cfg.host.enabled,
-            "load": host_snap.load,
-            "cores": host_snap.cores,
-            "available_memory_mb": host_snap.available_memory_mb,
-            "waiting": crate::host::decide(&cfg.host, &host_snap).map(|w| w.reason),
-            "line": crate::host::format_line(&cfg.host, &host_snap),
-        });
+        let host_tripped = *crate::util::lock_or_recover(&self.host_gate_tripped_at);
+        let host_now = std::time::Instant::now();
+        let host = crate::host::status_value(&cfg.host, &host_snap, host_tripped, host_now);
+        let host_wait = host
+            .get("waiting")
+            .and_then(|w| w.as_str())
+            .map(str::to_string);
         let cutoff = opts.since.map(|d| {
             Timestamp::now()
                 - SignedDuration::try_from(d).unwrap_or(SignedDuration::from_hours(24 * 30))
@@ -882,6 +884,11 @@ impl Shared {
                     crate::scheduler::strict_wait_reason(&cfg, &self.db, &inflight, t, &clock)
                 {
                     why = reason;
+                }
+            }
+            if why.is_empty() && t.status == "queued" {
+                if let Some(reason) = host_wait.as_deref() {
+                    why = format!("waiting: {reason}");
                 }
             }
             if why.is_empty() && !t.loop_flows_note.is_empty() {
@@ -2317,6 +2324,32 @@ cli = "/bin/true"
 
         let json = shared.status_json();
         assert!(json.get("groups").is_some(), "{json}");
+        let pressure = json["host"]["memory_pressure"].as_str().unwrap_or("");
+        assert!(
+            matches!(pressure, "normal" | "warn" | "critical" | "unknown"),
+            "{pressure}"
+        );
+        assert!(
+            json["host"]["memory_free_pct"].is_null()
+                || json["host"]["memory_free_pct"]
+                    .as_u64()
+                    .is_some_and(|n| n <= 100),
+            "{}",
+            json["host"]
+        );
+        assert!(
+            json["host"].get("swap_used_mb").is_some(),
+            "{}",
+            json["host"]
+        );
+        assert!(
+            json["host"]["line"]
+                .as_str()
+                .unwrap_or("")
+                .contains("pressure"),
+            "{}",
+            json["host"]
+        );
         let tasks = json["tasks"].as_array().unwrap();
         let keys: Vec<&str> = tasks.iter().map(|t| t["key"].as_str().unwrap()).collect();
         assert!(keys.contains(&"fail-1") && keys.contains(&"idle-1"));

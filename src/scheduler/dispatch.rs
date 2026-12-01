@@ -91,16 +91,22 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             );
             continue;
         }
-        // Host CPU/memory gate. Separate from per-provider max_parallel.
+        // Host CPU/memory/pressure gate. Holds queued tasks; never fails them.
+        // Separate from per-provider max_parallel. Task-type slots are not here.
         {
             let host = &cfg.host;
             let snap = crate::host::sample();
-            if let Some(wait) = crate::host::decide(host, &snap) {
+            let now = std::time::Instant::now();
+            let tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+            if let Some(wait) = crate::host::gate(host, &snap, tripped, now) {
+                if crate::host::decide(host, &snap).is_some() {
+                    *crate::util::lock_or_recover(&shared.host_gate_tripped_at) = Some(now);
+                }
                 tracing::debug!(task = %key, reason = %wait.reason, "host gate: keeping queued");
                 continue;
             }
             let last = *crate::util::lock_or_recover(&shared.last_host_start);
-            if !crate::host::settle_ready(host, last, std::time::Instant::now()) {
+            if !crate::host::settle_ready(host, last, now) {
                 tracing::debug!(task = %key, "host settle gap");
                 continue;
             }

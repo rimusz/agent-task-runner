@@ -19,12 +19,13 @@ use defaults::{
     default_branch_prefix, default_cache_warn, default_checklist_bytes, default_cooldown,
     default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
     default_gc_shadow, default_gc_worktree, default_gh, default_gh_label, default_handoff_bytes,
-    default_headline_min_input, default_heartbeat, default_host_dir, default_host_load,
-    default_host_mem, default_host_settle, default_kill_grace, default_lessons_bytes,
-    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
-    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
-    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
-    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_headline_min_input, default_heartbeat, default_host_cooldown, default_host_dir,
+    default_host_load, default_host_mem, default_host_pressure, default_host_settle,
+    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
+    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
+    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
+    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
+    default_permission_mode_flag, default_planner_chars, default_planner_mode,
     default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
@@ -513,12 +514,33 @@ impl Default for SelfhealConfig {
     }
 }
 
+/// How high kernel memory pressure may be before a start waits.
+/// `Off` is the default so an upgrade does not change admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPressureCap {
+    /// Ignore pressure.
+    Off,
+    /// Wait on warn and critical.
+    Normal,
+    /// Wait only on critical.
+    Warn,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub enabled: bool,
     pub max_load: f64,
     pub min_memory_mb: u64,
+    /// Available-RAM floor for a testing start. `0` uses [`Self::min_memory_mb`].
+    pub min_testing_memory_mb: u64,
+    pub max_memory_pressure: MemoryPressureCap,
+    /// `kern.memorystatus_level` (or Linux MemAvailable/MemTotal) floor. `0` ignores it.
+    pub min_memory_free_pct: u8,
+    /// Swap used, MiB. `0` ignores swap.
+    pub max_swap_used_mb: u64,
     pub settle: Duration,
+    /// Extra clean time after a load/memory/pressure/swap block before the next start.
+    pub gate_cooldown: Duration,
     pub runner_lock_path: PathBuf,
 }
 
@@ -528,7 +550,12 @@ impl Default for HostConfig {
             enabled: true,
             max_load: default_host_load(),
             min_memory_mb: default_host_mem(),
+            min_testing_memory_mb: 0,
+            max_memory_pressure: MemoryPressureCap::Off,
+            min_memory_free_pct: 0,
+            max_swap_used_mb: 0,
             settle: Duration::from_secs(30),
+            gate_cooldown: Duration::ZERO,
             runner_lock_path: PathBuf::new(),
         }
     }

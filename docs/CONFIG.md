@@ -806,21 +806,38 @@ actions. Every action is logged at INFO with task key and reason.
 [host]
 enabled = true
 max_load = 0.85          # 1-minute load / cores; 0 ignores CPU
-min_memory_mb = 512      # available RAM; 0 ignores memory
+min_memory_mb = 512      # available RAM for a start; 0 ignores memory
+min_testing_memory_mb = 0   # testing floor; 0 uses min_memory_mb (scheduler wiring is separate)
+max_memory_pressure = "off" # "off" | "normal" | "warn"; off does not look at kernel pressure
+min_memory_free_pct = 0  # 0..=100; 0 ignores. macOS kern.memorystatus_level, or Linux MemAvailable/MemTotal
+max_swap_used_mb = 0     # swap used, MiB; 0 ignores swap
 settle = "30s"           # gap between starts while gating is on
+gate_cooldown = "0s"     # clean time after a block before the next start; 0s adds none
 # runner_lock_path = "~/.local/state/runner.lock"   # optional, see below
 ```
 
 Before starting a new task, atr samples host load and free memory (macOS and
-Linux). Linux memory comes from `sysinfo`; macOS memory comes from
+Linux). Linux memory, free percent, and swap come from `/proc/meminfo` (sysinfo
+only if that file cannot be read). macOS memory comes from
 `host_statistics64` as free (minus speculative) + inactive + purgeable pages,
 the same pages `vm_stat` lists, without subtracting compressed pages (before
-v0.1.40 that subtraction often read 0 MiB and held every queued task). A
-reading of 0 counts as unknown and fails open. Over the limit, the task stays `queued` and status /
-the dashboard show why. While the gate is on, queued work starts one at a
-time with `settle` between starts so a burst does not pile on. A sample
-failure fails open (does not stall the scheduler). `enabled = false` turns
-the gate off. Separate from per-provider `max_parallel`.
+v0.1.40 that subtraction often read 0 MiB and held every queued task). macOS
+also reads `kern.memorystatus_vm_pressure_level` (`normal` / `warn` /
+`critical`), `kern.memorystatus_level` (free percent), and `vm.swapusage`.
+A missing reading fails open: available memory of 0 counts as unknown, and an
+unreadable pressure level, free percent, or swap does not hold a start.
+`max_memory_pressure`, `min_memory_free_pct`, `max_swap_used_mb`,
+`min_testing_memory_mb`, and `gate_cooldown` default off, so an existing config
+keeps the load and `min_memory_mb` gate only. Over a limit, the task stays
+`queued` (it is not failed and does not burn `task_timeout`). `atr status` and
+`/status` `host` show `memory_pressure`, `memory_free_pct`, `swap_used_mb`,
+and `waiting`. After a block clears, `gate_cooldown` (when set) requires that
+long of clean samples before the next start, on top of `settle`. While the
+gate is on, queued work starts one at a time with `settle` between starts so a
+burst does not pile on. `enabled = false` turns the gate off. Separate from
+per-provider `max_parallel`. `min_testing_memory_mb` is the floor a testing
+start will use once task-type admission calls it; the default scheduler path
+still uses `min_memory_mb`.
 
 `runner_lock_path` (optional, default empty): a mkdir-style lock directory some
 host tooling uses to keep heavy jobs (emulators, gradle) exclusive. atr does

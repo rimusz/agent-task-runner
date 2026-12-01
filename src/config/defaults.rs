@@ -149,6 +149,16 @@ pub(super) fn default_host_settle() -> String {
     "30s".into()
 }
 
+/// Opt-in. `"off"` does not look at kernel memory pressure.
+pub(super) fn default_host_pressure() -> String {
+    "off".into()
+}
+
+/// Opt-in. `0` does not add a wait after a host-gate block clears.
+pub(super) fn default_host_cooldown() -> String {
+    "0s".into()
+}
+
 pub(super) fn default_tincan_bin() -> String {
     "tincan".into()
 }
