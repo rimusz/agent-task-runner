@@ -46,6 +46,9 @@ pub struct RawHub {
     /// Intake labels whose issues go whole to exactly one worker.
     #[serde(default)]
     pub coding_labels: Vec<String>,
+    /// Intake labels that need a free research slot (light; not part of total).
+    #[serde(default)]
+    pub research_labels: Vec<String>,
     /// Added on a proof claim (same `gh issue edit`). Empty = do not add one.
     /// May also be an intake label; the claim keeps it, and the end of the
     /// cycle removes it.
@@ -56,6 +59,9 @@ pub struct RawHub {
     /// cycle removes it.
     #[serde(default)]
     pub coding_class_label: String,
+    /// Added on a research claim. Empty = do not add one.
+    #[serde(default)]
+    pub research_class_label: String,
     /// `[[repo]]` names the hub watches for intake. Empty = every enabled
     /// `[[repo]]` that has a GitHub slug.
     #[serde(default)]
@@ -85,8 +91,10 @@ impl Default for RawHub {
             intake_labels: default_intake_labels(),
             proof_labels: Vec::new(),
             coding_labels: Vec::new(),
+            research_labels: Vec::new(),
             proof_class_label: String::new(),
             coding_class_label: String::new(),
+            research_class_label: String::new(),
             repos: Vec::new(),
             poll_interval: default_poll(),
             status_poll_interval: default_status_poll(),
@@ -130,6 +138,7 @@ pub struct RawWorker {
 pub enum IntakeKind {
     Proof,
     Coding,
+    Research,
 }
 
 #[derive(Debug, Clone)]
@@ -138,12 +147,15 @@ pub struct HubConfig {
     pub intake_labels: Vec<String>,
     pub proof_labels: Vec<String>,
     pub coding_labels: Vec<String>,
+    pub research_labels: Vec<String>,
     /// Class label added when claiming a proof issue. Empty = off.
     /// May equal an intake label.
     pub proof_class_label: String,
     /// Class label added when claiming a coding issue. Empty = off.
     /// May equal an intake label.
     pub coding_class_label: String,
+    /// Class label added when claiming a research issue. Empty = off.
+    pub research_class_label: String,
     pub repos: Vec<String>,
     pub poll_interval: Duration,
     pub status_poll_interval: Duration,
@@ -160,8 +172,10 @@ impl Default for HubConfig {
             intake_labels: default_intake_labels(),
             proof_labels: Vec::new(),
             coding_labels: Vec::new(),
+            research_labels: Vec::new(),
             proof_class_label: String::new(),
             coding_class_label: String::new(),
+            research_class_label: String::new(),
             repos: Vec::new(),
             poll_interval: Duration::from_secs(60),
             status_poll_interval: Duration::from_secs(120),
@@ -174,9 +188,12 @@ impl Default for HubConfig {
 }
 
 impl HubConfig {
-    /// Coding when listed in `coding_labels`; every other intake label is proof.
+    /// Research, then coding, when the label is listed there. Every other
+    /// intake label is proof.
     pub fn kind_of(&self, label: &str) -> IntakeKind {
-        if self.coding_labels.iter().any(|l| l == label) {
+        if self.research_labels.iter().any(|l| l == label) {
+            IntakeKind::Research
+        } else if self.coding_labels.iter().any(|l| l == label) {
             IntakeKind::Coding
         } else {
             IntakeKind::Proof
@@ -343,16 +360,26 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     }
     let proof = norm_labels(&raw.proof_labels);
     let coding = norm_labels(&raw.coding_labels);
-    for l in proof.iter().chain(&coding) {
+    let research = norm_labels(&raw.research_labels);
+    for l in proof.iter().chain(&coding).chain(&research) {
         if !intake.contains(l) {
-            bail!("[hub] {l:?} is in proof_labels/coding_labels but not in intake_labels");
+            bail!(
+                "[hub] {l:?} is in proof_labels/coding_labels/research_labels but not in intake_labels"
+            );
         }
     }
     if let Some(l) = proof.iter().find(|l| coding.contains(l)) {
         bail!("[hub] {l:?} is both a proof label and a coding label");
     }
+    if let Some(l) = research
+        .iter()
+        .find(|l| coding.contains(l) || proof.contains(l))
+    {
+        bail!("[hub] {l:?} is in research_labels and also a proof or coding label");
+    }
     let proof_class = raw.proof_class_label.trim().to_string();
     let coding_class = raw.coding_class_label.trim().to_string();
+    let research_class = raw.research_class_label.trim().to_string();
     let poll = parse_duration(if raw.poll_interval.trim().is_empty() {
         "60s"
     } else {
@@ -383,8 +410,10 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         intake_labels: intake,
         proof_labels: proof,
         coding_labels: coding,
+        research_labels: research,
         proof_class_label: proof_class,
         coding_class_label: coding_class,
+        research_class_label: research_class,
         repos: raw
             .repos
             .iter()

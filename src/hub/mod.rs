@@ -25,6 +25,7 @@ use policy::{
 use crate::config::Config;
 use crate::db::{Db, HubLane};
 use crate::hub_config::{IntakeKind, WorkerEntry};
+use crate::slots::SlotNeed;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -223,14 +224,16 @@ impl Hub<'_> {
                 && hub.proof_class_label.eq_ignore_ascii_case(label))
             || (!hub.coding_class_label.is_empty()
                 && hub.coding_class_label.eq_ignore_ascii_case(label))
+            || (!hub.research_class_label.is_empty()
+                && hub.research_class_label.eq_ignore_ascii_case(label))
             || self.cfg.is_class_list_label(label)
     }
 
     fn class_for_kind(&self, kind: &str) -> &str {
-        if kind == "coding" {
-            self.cfg.hub.coding_class_label.as_str()
-        } else {
-            self.cfg.hub.proof_class_label.as_str()
+        match kind {
+            "coding" => self.cfg.hub.coding_class_label.as_str(),
+            "research" => self.cfg.hub.research_class_label.as_str(),
+            _ => self.cfg.hub.proof_class_label.as_str(),
         }
     }
 
@@ -360,10 +363,10 @@ impl Hub<'_> {
             }
             Decision::Assign(p) => p,
         };
-        let kind_s = if kind == IntakeKind::Coding {
-            "coding"
-        } else {
-            "proof"
+        let kind_s = match kind {
+            IntakeKind::Coding => "coding",
+            IntakeKind::Research => "research",
+            IntakeKind::Proof => "proof",
         };
         let mut add: Vec<String> = Vec::new();
         let mut lanes: Vec<HubLane> = Vec::new();
@@ -391,6 +394,7 @@ impl Hub<'_> {
         let class = match kind {
             IntakeKind::Proof => hub.proof_class_label.as_str(),
             IntakeKind::Coding => hub.coding_class_label.as_str(),
+            IntakeKind::Research => hub.research_class_label.as_str(),
         };
         if !class.is_empty()
             && !issue.has(class)
@@ -726,7 +730,12 @@ impl Hub<'_> {
             .iter()
             .position(|w| w.name == lane.worker)
             .unwrap_or(usize::MAX);
-        Ok(pick_other(&views, l, exclude).map(|i| {
+        let need = match lane.kind.as_str() {
+            "proof" => SlotNeed::Testing,
+            "research" => SlotNeed::Research,
+            _ => SlotNeed::Coding,
+        };
+        Ok(pick_other(&views, l, exclude, need).map(|i| {
             let w = ws[i];
             let label = match l {
                 Some(x) => w.lane_label(x),

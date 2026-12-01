@@ -1,4 +1,5 @@
 use super::*;
+use crate::slots::{reserve_kind, room_from_status_slots, SlotNeed, SlotRoom};
 
 // ------------------------------------------------------------- pure logic
 
@@ -21,6 +22,8 @@ pub struct WorkerView {
     pub load: usize,
     pub ios: bool,
     pub android: bool,
+    /// Free task-type slots. Unset caps stay unlimited.
+    pub slots: SlotRoom,
 }
 
 impl WorkerView {
@@ -167,28 +170,54 @@ pub(super) fn ranked(views: &[WorkerView], ok: impl Fn(&WorkerView) -> bool) -> 
     idx
 }
 
-pub(super) fn free_only(views: &[WorkerView], lane: Option<&str>) -> Vec<usize> {
-    ranked(views, |v| v.avail == Avail::Free && v.can(lane))
+pub(super) fn free_only(views: &[WorkerView], lane: Option<&str>, need: SlotNeed) -> Vec<usize> {
+    ranked(views, |v| {
+        v.avail == Avail::Free && v.can(lane) && v.slots.fits(need, 1)
+    })
 }
 
 /// Who gets what. Pure.
 ///
-/// * Coding: one worker, only a free one. Never a worker running a proof.
-/// * Proof, two free workers: iOS and Android split across them.
-/// * Proof, one usable worker: both lanes to it.
+/// * Coding: one free worker with a free coding slot and a free total slot.
+/// * Research: one worker with a free research slot (free, then coding-busy,
+///   then proof-busy). Research does not use the total slot.
+/// * Proof: two workers that each have a free testing slot, else one worker
+///   that has room for both lanes. A full testing or total slot waits.
 /// * Nobody: wait (the intake label stays).
+///
+/// A missing `host.slots` object, or a max of 0, is unlimited, so unset caps
+/// keep today's assignment.
 pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
     match kind {
-        IntakeKind::Coding => match free_only(views, None).first() {
+        IntakeKind::Coding => match free_only(views, None, SlotNeed::Coding).first() {
             Some(w) => Decision::Assign(vec![Pick {
                 lane: None,
                 worker: *w,
             }]),
             None => Decision::Wait,
         },
+        IntakeKind::Research => {
+            let tier = |v: &WorkerView| match v.avail {
+                Avail::Free => 0,
+                Avail::CodingBusy => 1,
+                Avail::ProofBusy => 2,
+                Avail::Blocked(_) => 9,
+            };
+            let mut idx: Vec<usize> = (0..views.len())
+                .filter(|i| tier(&views[*i]) < 9 && views[*i].slots.fits(SlotNeed::Research, 1))
+                .collect();
+            idx.sort_by_key(|i| (tier(&views[*i]), views[*i].load, *i));
+            match idx.first() {
+                Some(w) => Decision::Assign(vec![Pick {
+                    lane: None,
+                    worker: *w,
+                }]),
+                None => Decision::Wait,
+            }
+        }
         IntakeKind::Proof => {
-            let ios_free = free_only(views, Some("ios"));
-            let and_free = free_only(views, Some("android"));
+            let ios_free = free_only(views, Some("ios"), SlotNeed::Testing);
+            let and_free = free_only(views, Some("android"), SlotNeed::Testing);
             for a in &ios_free {
                 if let Some(b) = and_free.iter().find(|b| *b != a) {
                     return Decision::Assign(vec![
@@ -203,8 +232,11 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                     ]);
                 }
             }
-            // Not two free workers: one worker takes both lanes if it can.
-            let both = ranked(views, |v| v.ios && v.android);
+            // Not two free workers: one worker takes both lanes when it has
+            // room for two testing tasks.
+            let both = ranked(views, |v| {
+                v.ios && v.android && v.slots.fits(SlotNeed::Testing, 2)
+            });
             if let Some(w) = both.first() {
                 return Decision::Assign(vec![
                     Pick {
@@ -217,20 +249,37 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                     },
                 ]);
             }
-            // No single worker covers both (capabilities differ): per lane.
-            let ios = ranked(views, |v| v.ios);
-            let and = ranked(views, |v| v.android);
-            match (ios.first(), and.first()) {
-                (Some(a), Some(b)) => Decision::Assign(vec![
-                    Pick {
-                        lane: Some("ios"),
-                        worker: *a,
-                    },
-                    Pick {
-                        lane: Some("android"),
-                        worker: *b,
-                    },
-                ]),
+            // No single worker covers both (capabilities differ, or one host
+            // has only one testing slot): per lane.
+            let ios = ranked(views, |v| v.ios && v.slots.fits(SlotNeed::Testing, 1));
+            let and = ranked(views, |v| v.android && v.slots.fits(SlotNeed::Testing, 1));
+            for a in &ios {
+                if let Some(b) = and.iter().copied().find(|b| b != a) {
+                    return Decision::Assign(vec![
+                        Pick {
+                            lane: Some("ios"),
+                            worker: *a,
+                        },
+                        Pick {
+                            lane: Some("android"),
+                            worker: b,
+                        },
+                    ]);
+                }
+            }
+            match ios.first().copied() {
+                Some(a) if and.contains(&a) && views[a].slots.fits(SlotNeed::Testing, 2) => {
+                    Decision::Assign(vec![
+                        Pick {
+                            lane: Some("ios"),
+                            worker: a,
+                        },
+                        Pick {
+                            lane: Some("android"),
+                            worker: a,
+                        },
+                    ])
+                }
                 _ => Decision::Wait,
             }
         }
@@ -239,8 +288,33 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
 
 /// A healthy worker for one lane that is not `exclude` (used to move a lane).
 /// Free workers only: moving onto a busy host just relocates the problem.
-pub fn pick_other(views: &[WorkerView], lane: Option<&str>, exclude: usize) -> Option<usize> {
-    free_only(views, lane).into_iter().find(|i| *i != exclude)
+pub fn pick_other(
+    views: &[WorkerView],
+    lane: Option<&str>,
+    exclude: usize,
+    need: SlotNeed,
+) -> Option<usize> {
+    let ok = |v: &WorkerView| {
+        if !v.can(lane) || !v.slots.fits(need, 1) {
+            return false;
+        }
+        match need {
+            // Research is light: a busy host can still take it.
+            SlotNeed::Research => {
+                matches!(v.avail, Avail::Free | Avail::CodingBusy | Avail::ProofBusy)
+            }
+            SlotNeed::Testing | SlotNeed::Coding => v.avail == Avail::Free,
+        }
+    };
+    let tier = |v: &WorkerView| match v.avail {
+        Avail::Free => 0,
+        Avail::CodingBusy => 1,
+        Avail::ProofBusy => 2,
+        Avail::Blocked(_) => 9,
+    };
+    let mut idx: Vec<usize> = (0..views.len()).filter(|i| ok(&views[*i])).collect();
+    idx.sort_by_key(|i| (tier(&views[*i]), views[*i].load, *i));
+    idx.into_iter().find(|i| *i != exclude)
 }
 
 /// Availability of one worker from its `/status` (None = unreachable), the
@@ -256,6 +330,7 @@ pub fn view_for(
         load: 0,
         ios: false,
         android: false,
+        slots: SlotRoom::unlimited(),
     };
     if !w.enabled {
         return blocked("disabled");
@@ -335,11 +410,21 @@ pub fn view_for(
     } else {
         Avail::Free
     };
+    let mut slots = room_from_status_slots(st.pointer("/host/slots"));
+    // A lane the hub already handed over is not in `host.slots` until the
+    // worker starts it. Count it here so the next claim does not overfill.
+    for lane in &mine {
+        let started = !lane.task_key.is_empty() && running.iter().any(|k| k == &lane.task_key);
+        if !started {
+            reserve_kind(&mut slots, &lane.kind);
+        }
+    }
     WorkerView {
         avail,
         load: running.len().max(inflight.max(0) as usize) + mine.len(),
         ios: cap("ios"),
         android: cap("android"),
+        slots,
     }
 }
 

@@ -10,7 +10,24 @@ fn v(avail: Avail, load: usize) -> WorkerView {
         load,
         ios: true,
         android: true,
+        slots: crate::slots::SlotRoom::unlimited(),
     }
+}
+
+fn with_room(
+    mut view: WorkerView,
+    testing: u32,
+    coding: u32,
+    research: u32,
+    total: u32,
+) -> WorkerView {
+    view.slots = crate::slots::SlotRoom {
+        testing,
+        coding,
+        research,
+        total,
+    };
+    view
 }
 
 fn lanes_of(d: &Decision) -> Vec<(Option<&'static str>, usize)> {
@@ -86,6 +103,37 @@ fn coding_goes_to_one_free_worker_never_to_a_proof_or_busy_one() {
     assert_eq!(d, Decision::Wait);
     let d = decide(&IntakeKind::Coding, &[v(Avail::Free, 2), v(Avail::Free, 1)]);
     assert_eq!(lanes_of(&d), vec![(None, 1)], "lighter load first");
+}
+
+#[test]
+fn dispatch_waits_when_the_task_type_slot_is_full() {
+    let full_testing = with_room(v(Avail::Free, 0), 0, 3, 3, 2);
+    let open = with_room(v(Avail::Free, 1), 2, 3, 3, 2);
+    let d = decide(&IntakeKind::Proof, &[full_testing, open]);
+    assert_eq!(lanes_of(&d), vec![(Some("ios"), 1), (Some("android"), 1)]);
+    // One testing slot cannot hold both proof lanes.
+    let one = with_room(v(Avail::Free, 0), 1, 3, 3, 1);
+    assert_eq!(decide(&IntakeKind::Proof, &[one]), Decision::Wait);
+    // Two hosts with one testing slot each still split.
+    let a = with_room(v(Avail::Free, 0), 1, 3, 3, 1);
+    let b = with_room(v(Avail::CodingBusy, 1), 1, 0, 3, 1);
+    let d = decide(&IntakeKind::Proof, &[a, b]);
+    assert_eq!(lanes_of(&d), vec![(Some("ios"), 0), (Some("android"), 1)]);
+
+    let no_code = with_room(v(Avail::Free, 0), 1, 0, 3, 0);
+    assert_eq!(decide(&IntakeKind::Coding, &[no_code]), Decision::Wait);
+    let code_ok = with_room(v(Avail::Free, 2), 0, 1, 0, 1);
+    let d = decide(&IntakeKind::Coding, &[code_ok]);
+    assert_eq!(lanes_of(&d), vec![(None, 0)]);
+
+    let research_full = with_room(v(Avail::Free, 0), 1, 1, 0, 1);
+    let research_on_proof = with_room(v(Avail::ProofBusy, 2), 0, 0, 2, 0);
+    assert_eq!(
+        decide(&IntakeKind::Research, std::slice::from_ref(&research_full),),
+        Decision::Wait
+    );
+    let d = decide(&IntakeKind::Research, &[research_full, research_on_proof]);
+    assert_eq!(lanes_of(&d), vec![(None, 1)]);
 }
 
 #[test]
@@ -211,6 +259,42 @@ fn hub_lanes_not_yet_visible_in_status_count_as_busy() {
     let vw = view_for(&w, Some(&status(&[], vec![])), &[pending], (12, 0));
     assert_eq!(vw.avail, Avail::ProofBusy);
     assert_eq!(vw.load, 1);
+}
+
+#[test]
+fn view_for_reserves_unstarted_lanes_against_reported_slots() {
+    let w = worker("m1", "");
+    let mut st = status(&[], vec![]);
+    st["host"] = json!({"slots": {
+        "testing": {"inflight": 0, "max": 1},
+        "coding": {"inflight": 0, "max": 3},
+        "research": {"inflight": 0, "max": 3},
+        "total": {"inflight": 0, "max": 3},
+    }});
+    let open = view_for(&w, Some(&st), &[], (12, 0));
+    assert!(open.slots.fits(crate::slots::SlotNeed::Testing, 1));
+    let pending = HubLane {
+        worker: "m1".into(),
+        kind: "proof".into(),
+        state: "assigned".into(),
+        ..HubLane::default()
+    };
+    let held = view_for(&w, Some(&st), &[pending], (12, 0));
+    assert!(!held.slots.fits(crate::slots::SlotNeed::Testing, 1));
+    // A lane whose task is already running is in host.slots; do not reserve twice.
+    let started = HubLane {
+        worker: "m1".into(),
+        kind: "coding".into(),
+        state: "assigned".into(),
+        task_key: "repo-1".into(),
+        ..HubLane::default()
+    };
+    st["running"] = json!(["repo-1"]);
+    st["host"]["slots"]["coding"]["inflight"] = json!(1);
+    st["host"]["slots"]["total"]["inflight"] = json!(1);
+    let once = view_for(&w, Some(&st), &[started], (12, 0));
+    assert_eq!(once.slots.coding, 2);
+    assert_eq!(once.slots.total, 2);
 }
 
 #[test]

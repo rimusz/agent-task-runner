@@ -913,10 +913,12 @@ labels, fail path and follow-ups: [HUB.md](HUB.md).
 [hub]
 enabled = false
 intake_labels = ["atr:go"]    # Nixer labels an issue with one of these
-coding_labels = []            # intake labels that go whole to one worker; the rest are proof labels
-proof_labels = []             # optional, same as the default for intake labels not in coding_labels
+coding_labels = []            # intake labels that go whole to one worker (coding slot)
+research_labels = []          # intake labels that need a free research slot; empty = none
+proof_labels = []             # optional, same as the default for intake labels not listed above
 proof_class_label = ""        # added on a proof claim (empty = off); may also be an intake label
 coding_class_label = ""       # added on a coding claim (empty = off); may also be an intake label
+research_class_label = ""     # added on a research claim (empty = off); may also be an intake label
 repos = []                    # [[repo]] names the hub watches; empty = all enabled [[repo]] with a GitHub slug
 poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
@@ -942,15 +944,26 @@ status_url = "https://m1.example.ts.net/status"   # required for a remote worker
 
 Validation (a bad value is a config error): worker names and labels are unique;
 labels start with `atr:` and do not already carry `:ios`/`:android`; a worker
-label is never an intake label; `proof_class_label` and `coding_class_label`
-may equal an intake label (the claim keeps that label; the end of the cycle
-removes it). A task carries at most one class label;
-`coding_labels`/`proof_labels` are a subset of
+label is never an intake label; `proof_class_label`, `coding_class_label`, and
+`research_class_label` may equal an intake label (the claim keeps that label;
+the end of the cycle removes it). A task carries at most one class label;
+`coding_labels`, `research_labels`, and `proof_labels` are a subset of
 `intake_labels` and disjoint; capabilities are `ios`/`android`; with the hub
 enabled there is exactly one enabled `local = true` worker and every remote
-worker has a `status_url`. An intake label in neither list is a proof label, so
-with only `atr:go` the kind is proof (iOS and Android lanes). Unknown keys are
-ignored as everywhere else.
+worker has a `status_url`. An intake label in none of those lists is a proof
+label, so with only `atr:go` the kind is proof (iOS and Android lanes). Unknown
+keys are ignored as everywhere else.
+
+The hub reads each worker's `host.slots` from `/status` (see [Host resource
+gate](#host-resource-gate)). A proof lane needs a free testing slot and a free
+total slot. A coding issue needs a free coding slot and a free total slot. A
+`research_labels` issue needs a free research slot and does not use total, so
+it can still go to a host that is busy with testing or coding. Two proof lanes
+on one worker need two free testing slots. A lane the hub has assigned but the
+worker has not started yet counts as used. A missing `host.slots` object, or a
+max of `0`, is not a cap, so unset keys keep today's assignment. `atr worker
+list` prints each host's slot line when any cap is set. The dashboard `host`
+object includes the same `slots` counts for this atr.
 
 `atr config get|set` reaches `hub.<key>` and `worker.<name>.<key>`. Edit the
 worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)).
