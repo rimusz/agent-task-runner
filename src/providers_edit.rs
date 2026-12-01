@@ -1,6 +1,5 @@
 use crate::config::{is_known_kind, kind_defaults, Config};
 use crate::presets::BuiltinPreset;
-use crate::util::sighup_daemon;
 use anyhow::{bail, Context, Result};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -132,7 +131,7 @@ pub fn add(path: &Path, name: &str, opts: AddOpts<'_>) -> Result<()> {
         apply_builtin_creds(path, name, bp, &plan, &opts)?;
     }
     let kind = plan.kind.as_str();
-    let mut doc = read_doc(path)?;
+    let mut doc = crate::config_edit::read_doc(path)?;
     let arr = provider_array(&mut doc)?;
     for t in arr.iter() {
         if t.get("name").and_then(|v| v.as_str()) == Some(name) {
@@ -166,7 +165,7 @@ pub fn add(path: &Path, name: &str, opts: AddOpts<'_>) -> Result<()> {
     }
     arr.push(table);
     write_doc(path, &doc)?;
-    sighup_ok(path);
+    crate::config_edit::sighup_ok(path);
     Ok(())
 }
 
@@ -312,7 +311,7 @@ pub fn move_to(path: &Path, name: &str, to: usize) -> Result<()> {
     let next = reorder_provider_blocks(&text, name, to)?;
     crate::config::parse_config_toml(&next)?;
     crate::config_edit::write_atomic(path, &next)?;
-    sighup_ok(path);
+    crate::config_edit::sighup_ok(path);
     Ok(())
 }
 
@@ -660,12 +659,6 @@ fn provider_array(doc: &mut DocumentMut) -> Result<&mut ArrayOfTables> {
         .ok_or_else(|| anyhow::anyhow!("[[provider]] is not an array of tables"))
 }
 
-fn read_doc(path: &Path) -> Result<DocumentMut> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    text.parse()
-        .with_context(|| format!("parse {}", path.display()))
-}
-
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
     let text = doc.to_string();
     crate::config::parse_config_toml(&text)?;
@@ -674,15 +667,6 @@ fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
 
 fn value_str(s: &str) -> Item {
     Item::Value(Value::from(s))
-}
-
-fn sighup_ok(path: &Path) {
-    if let Ok(cfg) = crate::config::load_config(path) {
-        match sighup_daemon(&cfg) {
-            Ok(()) => eprintln!("sent SIGHUP to atr serve"),
-            Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
-        }
-    }
 }
 
 #[cfg(test)]

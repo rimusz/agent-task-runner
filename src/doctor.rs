@@ -124,88 +124,6 @@ fn assistant_providers_check(checks: &mut Vec<Check>, cfg: &Config) {
     }
 }
 
-#[cfg(test)]
-mod assistant_providers_tests {
-    use super::*;
-
-    #[test]
-    fn warns_when_both_provider_and_providers_are_set() {
-        let mut cfg = crate::config::parse_config_toml(
-            r#"
-[[provider]]
-name = "claude"
-kind = "claude"
-cli = "/bin/true"
-[[provider]]
-name = "grok"
-kind = "grok"
-cli = "/bin/true"
-"#,
-        )
-        .unwrap();
-        cfg.telegram.assistant.enabled = true;
-        let mut checks = Vec::new();
-        assistant_providers_check(&mut checks, &cfg);
-        assert!(matches!(checks[0].status, Status::Ok));
-        assert!(checks[0].detail.contains("first available"));
-        cfg.telegram.assistant.providers = vec!["grok".into(), "claude".into()];
-        cfg.telegram.assistant.provider = "claude".into();
-        let mut checks = Vec::new();
-        assistant_providers_check(&mut checks, &cfg);
-        assert!(matches!(checks[0].status, Status::Warn));
-        assert!(
-            checks[0].detail.contains("providers wins"),
-            "{}",
-            checks[0].detail
-        );
-    }
-}
-
-#[cfg(test)]
-mod class_list_tests {
-    use super::*;
-
-    #[test]
-    fn warns_when_a_class_list_names_a_disabled_provider() {
-        let cfg = crate::config::parse_config_toml(
-            r#"
-[[provider]]
-name = "claude"
-kind = "claude"
-cli = "/bin/true"
-enabled = false
-[[provider]]
-name = "grok"
-kind = "grok"
-cli = "/bin/true"
-[labels."atr:test"]
-providers = ["claude", "grok"]
-[labels."atr:code"]
-providers = ["grok"]
-strict = true
-priority = 10
-"#,
-        )
-        .unwrap();
-        let mut checks = Vec::new();
-        class_list_checks(&mut checks, &cfg);
-        assert_eq!(checks.len(), 2);
-        assert!(checks.iter().all(|c| c.name == "class list"));
-        let test = checks
-            .iter()
-            .find(|c| c.detail.contains("atr:test"))
-            .unwrap();
-        assert!(matches!(test.status, Status::Warn), "{}", test.detail);
-        assert!(test.detail.contains("disabled: claude"), "{}", test.detail);
-        let code = checks
-            .iter()
-            .find(|c| c.detail.contains("atr:code"))
-            .unwrap();
-        assert!(matches!(code.status, Status::Ok), "{}", code.detail);
-        assert!(code.detail.contains("(strict)"), "{}", code.detail);
-    }
-}
-
 /// Class lists (`[labels.<name>] providers`). A disabled name is a warning.
 /// The check does not fail the doctor run.
 fn class_list_checks(checks: &mut Vec<Check>, cfg: &Config) {
@@ -2873,5 +2791,77 @@ cli = "/bin/true"
         assert_eq!(probe[0].status, Status::Fail, "{:?}", probe[0]);
         assert!(probe[0].detail.contains("in use"), "{}", probe[0].detail);
         drop(listener);
+    }
+
+    #[test]
+    fn assistant_warns_when_both_provider_and_providers_are_set() {
+        let mut cfg = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+        )
+        .unwrap();
+        cfg.telegram.assistant.enabled = true;
+        let mut checks = Vec::new();
+        assistant_providers_check(&mut checks, &cfg);
+        assert!(matches!(checks[0].status, Status::Ok));
+        assert!(checks[0].detail.contains("first available"));
+        cfg.telegram.assistant.providers = vec!["grok".into(), "claude".into()];
+        cfg.telegram.assistant.provider = "claude".into();
+        let mut checks = Vec::new();
+        assistant_providers_check(&mut checks, &cfg);
+        assert!(matches!(checks[0].status, Status::Warn));
+        assert!(
+            checks[0].detail.contains("providers wins"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[test]
+    fn warns_when_a_class_list_names_a_disabled_provider() {
+        let cfg = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+enabled = false
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+[labels."atr:test"]
+providers = ["claude", "grok"]
+[labels."atr:code"]
+providers = ["grok"]
+strict = true
+priority = 10
+"#,
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        class_list_checks(&mut checks, &cfg);
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|c| c.name == "class list"));
+        let test = checks
+            .iter()
+            .find(|c| c.detail.contains("atr:test"))
+            .unwrap();
+        assert!(matches!(test.status, Status::Warn), "{}", test.detail);
+        assert!(test.detail.contains("disabled: claude"), "{}", test.detail);
+        let code = checks
+            .iter()
+            .find(|c| c.detail.contains("atr:code"))
+            .unwrap();
+        assert!(matches!(code.status, Status::Ok), "{}", code.detail);
+        assert!(code.detail.contains("(strict)"), "{}", code.detail);
     }
 }

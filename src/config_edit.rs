@@ -143,7 +143,7 @@ fn parse_value(raw: &str) -> Result<Value> {
     Ok(Value::from(s))
 }
 
-fn read_doc(path: &Path) -> Result<DocumentMut> {
+pub(crate) fn read_doc(path: &Path) -> Result<DocumentMut> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     text.parse()
         .with_context(|| format!("parse {}", path.display()))
@@ -327,7 +327,7 @@ fn set_nested(table: &mut Table, path: &[&str], val: &Value) -> Result<()> {
     set_nested(child, &path[1..], val)
 }
 
-fn sighup_ok(path: &Path) {
+pub(crate) fn sighup_ok(path: &Path) {
     if let Ok(cfg) = crate::config::load_config(path) {
         match sighup_daemon(&cfg) {
             Ok(()) => eprintln!("sent SIGHUP to atr serve"),

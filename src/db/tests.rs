@@ -1,0 +1,1515 @@
+use super::*;
+
+#[test]
+fn queue_unless_running_never_overwrites_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("q-1", "/tmp/r", None).unwrap();
+    assert!(db.claim_task("q-1").unwrap());
+    assert!(!db.queue_unless_running("q-1").unwrap());
+    assert_eq!(db.get_task("q-1").unwrap().unwrap().status, "running");
+    db.set_status("q-1", "waiting").unwrap();
+    assert!(db.queue_unless_running("q-1").unwrap());
+    assert_eq!(db.get_task("q-1").unwrap().unwrap().status, "queued");
+}
+
+#[test]
+fn ts_in_future_accepts_mixed_historical_strings() {
+    let now = crate::rfc3339::parse("2026-10-13T12:00:00Z").unwrap();
+    assert!(!ts_in_future(Some("2026-10-13T12:00:00.000Z"), now));
+    assert!(!ts_in_future(Some("2026-10-13T12:00:00Z"), now));
+    assert!(!ts_in_future(Some("2026-10-13T12:00:00.000+00:00"), now));
+    assert!(ts_in_future(Some("2026-10-13T12:00:00.001Z"), now));
+    assert!(!ts_in_future(Some("2026-10-13T11:59:59.000Z"), now));
+}
+
+fn new_lesson<'a>(repo: &'a str, text: &'a str) -> NewLesson<'a> {
+    NewLesson {
+        repo,
+        text,
+        signal: "manual",
+        ..Default::default()
+    }
+}
+
+#[test]
+fn lessons_prune_oldest_unpinned_and_keep_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let a = db.add_lesson(&new_lesson("app", "a"), 3).unwrap();
+    let b = db.add_lesson(&new_lesson("app", "b"), 3).unwrap();
+    let c = db.add_lesson(&new_lesson("app", "c"), 3).unwrap();
+    db.add_lesson(&new_lesson("other", "x"), 3).unwrap();
+    assert!(db.set_lesson_pinned(a, true).unwrap());
+    // b was hit recently, so c (older activity) goes first once over cap.
+    {
+        let conn = db.lock();
+        conn.execute(
+            "UPDATE lessons SET created = '2026-01-01T00:00:00Z' WHERE repo = 'app'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE lessons SET last_hit = '2026-06-01T00:00:00Z' WHERE id = ?1",
+            params![b],
+        )
+        .unwrap();
+    }
+    let d = db.add_lesson(&new_lesson("app", "d"), 3).unwrap();
+    let ids: Vec<i64> = db
+        .list_lessons(Some("app"))
+        .unwrap()
+        .iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains(&a), "pinned kept");
+    assert!(ids.contains(&b), "recently hit kept");
+    assert!(ids.contains(&d), "new one kept");
+    assert!(!ids.contains(&c), "oldest unpinned pruned");
+    assert_eq!(ids[0], a, "pinned listed first");
+    assert_eq!(db.list_lessons(Some("other")).unwrap().len(), 1);
+    assert_eq!(db.list_lessons(None).unwrap().len(), 4);
+    assert_eq!(
+        db.lesson_counts().unwrap(),
+        vec![("app".into(), 3), ("other".into(), 1)]
+    );
+}
+
+#[test]
+fn lessons_clear_pin_and_run_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let a = db.add_lesson(&new_lesson("app", "a"), 20).unwrap();
+    let b = db.add_lesson(&new_lesson("app", "b"), 20).unwrap();
+    assert!(!db.set_lesson_pinned(999, true).unwrap());
+    db.upsert_task("app-1", "", None).unwrap();
+    let run = db.start_run("app-1", "claude", "").unwrap();
+    db.record_lessons_injected(run, &[a, b]).unwrap();
+    assert_eq!(db.run_lessons(run).unwrap(), vec![a, b]);
+    assert_eq!(db.get_lesson(a).unwrap().unwrap().hits, 1);
+    assert_eq!(db.clear_lessons("app", Some(a)).unwrap(), 1);
+    assert_eq!(db.clear_lessons("other", None).unwrap(), 0);
+    assert_eq!(db.clear_lessons("app", None).unwrap(), 1);
+    assert!(db.list_lessons(Some("app")).unwrap().is_empty());
+}
+#[test]
+fn degraded_flag_clears_when_window_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let past = crate::rfc3339::millis(Timestamp::now() - SignedDuration::from_mins(1));
+    db.set_degraded_until("claude", Some(&past)).unwrap();
+    let (cooling, degraded) = db.provider_blocked("claude").unwrap();
+    assert!(!cooling);
+    assert!(!degraded, "expired degraded_until must not block");
+    let conn = db.lock();
+    let (flag, until): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT degraded, degraded_until FROM provider_state WHERE name = 'claude'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(flag, 0);
+    assert!(until.is_none());
+}
+
+#[test]
+fn open_run_for_task_tracks_unfinished_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-live", "/repo", Some(1)).unwrap();
+    assert!(db.open_run_for_task("acme-live").unwrap().is_none());
+    let id = db.start_run("acme-live", "claude", "m").unwrap();
+    assert_eq!(db.open_run_for_task("acme-live").unwrap(), Some(id));
+    db.finish_run(id, "success", Some(0)).unwrap();
+    assert!(db.open_run_for_task("acme-live").unwrap().is_none());
+}
+
+#[test]
+fn leftover_degraded_flag_without_until_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    {
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO provider_state (name, degraded, degraded_until) VALUES ('grok', 1, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    let (_, degraded) = db.provider_blocked("grok").unwrap();
+    assert!(!degraded);
+    let conn = db.lock();
+    let flag: i64 = conn
+        .query_row(
+            "SELECT degraded FROM provider_state WHERE name = 'grok'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(flag, 0);
+}
+
+#[test]
+fn successful_session_runs_ignore_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-1", "/repo", Some(1)).unwrap();
+    let stalled = db.start_run("acme-1", "grok", "m").unwrap();
+    db.set_run_session(stalled, "sess-a").unwrap();
+    db.finish_run(stalled, "stalled", None).unwrap();
+    assert_eq!(db.finished_run_count("acme-1").unwrap(), 1);
+    assert_eq!(db.successful_session_runs("acme-1", "sess-a").unwrap(), 0);
+    let ok = db.start_run("acme-1", "grok", "m").unwrap();
+    db.set_run_session(ok, "sess-a").unwrap();
+    db.finish_run(ok, "success", Some(0)).unwrap();
+    assert_eq!(db.successful_session_runs("acme-1", "sess-a").unwrap(), 1);
+    assert_eq!(db.successful_session_runs("acme-1", "other").unwrap(), 0);
+}
+
+#[test]
+fn parent_child_task_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("p", "/repo", Some(1)).unwrap();
+    db.set_task_role("p", "parent").unwrap();
+    db.upsert_task("p-s1", "/repo", Some(1)).unwrap();
+    db.set_parent_key("p-s1", "p").unwrap();
+    db.set_task_role("p-s1", "worker").unwrap();
+    db.set_task_title("p-s1", "one").unwrap();
+    db.upsert_task("p-s2", "/repo", Some(1)).unwrap();
+    db.set_parent_key("p-s2", "p").unwrap();
+    db.set_task_deps("p-s2", "p-s1").unwrap();
+    let kids = db.children_of("p").unwrap();
+    assert_eq!(kids.len(), 2);
+    let t = db.get_task("p-s1").unwrap().unwrap();
+    assert_eq!(t.parent_key.as_deref(), Some("p"));
+    assert_eq!(t.role, "worker");
+    assert_eq!(t.title, "one");
+}
+
+#[test]
+fn task_sessions_are_isolated_per_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-2", "/repo", Some(2)).unwrap();
+    db.set_provider_session("acme-2", Some("claude"), Some("claude-sid"))
+        .unwrap();
+    db.set_provider_session("acme-2", Some("grok"), Some("grok-sid"))
+        .unwrap();
+    assert_eq!(
+        db.task_session("acme-2", "claude").unwrap().as_deref(),
+        Some("claude-sid")
+    );
+    assert_eq!(
+        db.task_session("acme-2", "grok").unwrap().as_deref(),
+        Some("grok-sid")
+    );
+    // Failover clears the task pointer, not the per-provider map.
+    db.set_provider_session("acme-2", None, None).unwrap();
+    let task = db.get_task("acme-2").unwrap().unwrap();
+    assert!(task.session_id.is_none());
+    assert!(task.provider.is_none());
+    assert_eq!(
+        db.task_session("acme-2", "claude").unwrap().as_deref(),
+        Some("claude-sid")
+    );
+    assert_eq!(
+        db.task_session("acme-2", "grok").unwrap().as_deref(),
+        Some("grok-sid")
+    );
+    // Forgetting one provider leaves the others.
+    db.set_provider_session("acme-2", Some("claude"), None)
+        .unwrap();
+    assert!(db.task_session("acme-2", "claude").unwrap().is_none());
+    assert_eq!(
+        db.task_session("acme-2", "grok").unwrap().as_deref(),
+        Some("grok-sid")
+    );
+}
+
+#[test]
+fn usage_days_follow_display_timezone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-tz", "/repo", None).unwrap();
+    let run = db.start_run("acme-tz", "claude", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    // 02:00 UTC is the previous calendar day in America/New_York. A few
+    // days back stays inside usage_by_day_tz(30) without a calendar date
+    // that ages out of the window (2026-10-14 fell out on 2026-11-17).
+    let day = (Timestamp::now() - SignedDuration::from_hours(48))
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+    let recorded_utc = day
+        .at(2, 0, 0, 0)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .expect("02:00 UTC")
+        .timestamp();
+    let recorded = crate::rfc3339::secs(recorded_utc);
+    db.insert_usage_at(
+        run,
+        None,
+        "claude",
+        10,
+        2,
+        0,
+        0,
+        Some(1.0),
+        Some("est"),
+        "{}",
+        &recorded,
+    )
+    .unwrap();
+    let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let ny = crate::tz::DisplayTz::parse("America/New_York").unwrap();
+    let utc_day = utc.day(recorded_utc);
+    let ny_day = ny.day(recorded_utc);
+    assert_ne!(
+        utc_day, ny_day,
+        "02:00 UTC must land on the previous NY calendar day"
+    );
+    let utc_days = db.usage_by_day_tz(30, &utc).unwrap();
+    let ny_days = db.usage_by_day_tz(30, &ny).unwrap();
+    assert!(
+        utc_days
+            .iter()
+            .any(|d| d.day == utc_day && d.provider == "claude"),
+        "{utc_days:?}"
+    );
+    assert!(
+        ny_days
+            .iter()
+            .any(|d| d.day == ny_day && d.provider == "claude"),
+        "{ny_days:?}"
+    );
+    let range = db.usage_by_day_range(&utc_day, &utc_day, &utc).unwrap();
+    assert!(
+        range
+            .iter()
+            .any(|d| d.day == utc_day && d.provider == "claude" && d.input == 10),
+        "{range:?}"
+    );
+    let empty = db
+        .usage_by_day_range("2000-01-01", "2000-01-01", &utc)
+        .unwrap();
+    assert!(empty.is_empty(), "{empty:?}");
+    let ny_range = db.usage_by_day_range(&ny_day, &ny_day, &ny).unwrap();
+    assert!(
+        ny_range
+            .iter()
+            .any(|d| d.day == ny_day && d.provider == "claude"),
+        "{ny_range:?}"
+    );
+}
+
+#[test]
+fn usage_upsert_keeps_one_row_per_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-u", "/repo", None).unwrap();
+    let run = db.start_run("acme-u", "grok", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    db.insert_usage(run, None, "grok", 10, 2, 90, 5, None, Some("plan"), "{}")
+        .unwrap();
+    db.insert_usage(run, None, "grok", 10, 2, 90, 5, None, Some("plan"), "{}")
+        .unwrap();
+    db.insert_usage(
+        run,
+        None,
+        "grok",
+        10,
+        2,
+        90,
+        5,
+        Some(0.004),
+        Some("est"),
+        "{}",
+    )
+    .unwrap();
+    let rows = db.list_usage_for_run(run).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].input, 10);
+    assert_eq!(rows[0].output, 2);
+    assert!((rows[0].cost_usd.unwrap() - 0.004).abs() < 1e-9);
+    assert_eq!(rows[0].cost_kind.as_deref(), Some("est"));
+    let days = db.usage_by_day(1).unwrap();
+    let grok = days.iter().find(|d| d.provider == "grok").unwrap();
+    assert_eq!(grok.input, 10);
+    assert_eq!(grok.runs, 1);
+    assert!((grok.cost_usd - 0.004).abs() < 1e-9);
+}
+
+#[test]
+fn migrate_converts_old_grok_units_and_backfills_cost_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    {
+        let db = Db::open(&path).unwrap();
+        let reset = "2026-10-16T07:36:00.000+00:00";
+        db.upsert_provider_usage(
+            "grok",
+            "weekly",
+            None,
+            Some(14032.0),
+            Some(1.0),
+            Some(reset),
+            None,
+            "2026-10-13T12:00:00.000+00:00",
+        )
+        .unwrap();
+        db.upsert_task("acme-m", "/repo", None).unwrap();
+        let cursor_run = db.start_run("acme-m", "cursor", "m").unwrap();
+        db.finish_run(cursor_run, "success", Some(0)).unwrap();
+        db.insert_usage(
+            cursor_run, None, "cursor", 80, 40, 400, 15, None, None, "{}",
+        )
+        .unwrap();
+        let spark_run = db.start_run("acme-m", "spark", "m").unwrap();
+        db.finish_run(spark_run, "success", Some(0)).unwrap();
+        db.insert_usage(spark_run, None, "spark", 1, 1, 0, 0, None, Some(""), "{}")
+            .unwrap();
+        let grok_run = db.start_run("acme-m", "grok", "m").unwrap();
+        db.finish_run(grok_run, "success", Some(0)).unwrap();
+        db.insert_usage(grok_run, None, "grok", 10, 2, 90, 5, None, None, "{}")
+            .unwrap();
+        let claude_run = db.start_run("acme-m", "claude", "m").unwrap();
+        db.finish_run(claude_run, "success", Some(0)).unwrap();
+        db.insert_usage(
+            claude_run,
+            None,
+            "claude",
+            100,
+            50,
+            800,
+            20,
+            Some(0.0123),
+            None,
+            "{}",
+        )
+        .unwrap();
+        let grok_est = db.start_run("acme-m", "grok", "m").unwrap();
+        db.finish_run(grok_est, "success", Some(0)).unwrap();
+        db.insert_usage(
+            grok_est,
+            None,
+            "grok",
+            10,
+            2,
+            90,
+            5,
+            Some(0.004),
+            None,
+            "{}",
+        )
+        .unwrap();
+        db.lock().pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let grok = db.list_provider_usage("grok").unwrap();
+    assert_eq!(grok.len(), 1);
+    assert!((grok[0].utilization.unwrap() - 0.01).abs() < 1e-9);
+    assert!((grok[0].balance.unwrap() - 140.32).abs() < 1e-9);
+    let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let now = crate::rfc3339::parse("2026-10-13T12:00:00Z").unwrap();
+    assert_eq!(
+        crate::reported::format_provider_usage(
+            &crate::reported::provider_usage_view(&db, "grok"),
+            &tz,
+            now,
+        ),
+        "weekly 1% · resets Oct 16"
+    );
+    let runs = db.list_runs(Some("acme-m")).unwrap();
+    let by = |name: &str| {
+        let id = runs.iter().find(|r| r.provider == name).unwrap().id;
+        db.list_usage_for_run(id).unwrap().remove(0)
+    };
+    let cursor = by("cursor");
+    assert_eq!(cursor.cost_kind.as_deref(), Some("plan"));
+    assert!(cursor.cost_usd.is_none());
+    let spark = runs
+        .iter()
+        .find(|r| r.provider == "spark")
+        .map(|r| db.list_usage_for_run(r.id).unwrap().remove(0))
+        .unwrap();
+    assert_eq!(spark.cost_kind.as_deref(), Some("plan"));
+    let grok_plan = runs
+        .iter()
+        .filter(|r| r.provider == "grok")
+        .find(|r| db.list_usage_for_run(r.id).unwrap()[0].cost_usd.is_none())
+        .map(|r| db.list_usage_for_run(r.id).unwrap().remove(0))
+        .unwrap();
+    assert_eq!(grok_plan.cost_kind.as_deref(), Some("plan"));
+    let grok_est = runs
+        .iter()
+        .filter(|r| r.provider == "grok")
+        .find(|r| db.list_usage_for_run(r.id).unwrap()[0].cost_usd.is_some())
+        .map(|r| db.list_usage_for_run(r.id).unwrap().remove(0))
+        .unwrap();
+    assert_eq!(grok_est.cost_kind.as_deref(), Some("est"));
+    let claude = by("claude");
+    assert_eq!(claude.cost_kind.as_deref(), Some("est"));
+    // Second open must not divide again.
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    let grok = db.list_provider_usage("grok").unwrap();
+    assert!((grok[0].utilization.unwrap() - 0.01).abs() < 1e-9);
+    assert!((grok[0].balance.unwrap() - 140.32).abs() < 1e-9);
+}
+
+#[test]
+fn migrate_grok_ticks_divides_old_cost_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let raw = r#"{"source":"grok usage","sessionId":"g","usage":{"inputTokens":19090,"cost_usd":126.8336}}"#;
+    {
+        let db = Db::open(&path).unwrap();
+        db.upsert_task("acme-gt", "/repo", None).unwrap();
+        let run = db.start_run("acme-gt", "grok", "m").unwrap();
+        db.finish_run(run, "success", Some(0)).unwrap();
+        db.insert_usage(
+            run,
+            None,
+            "grok",
+            1,
+            1,
+            0,
+            0,
+            Some(126.8336),
+            Some("est"),
+            raw,
+        )
+        .unwrap();
+        let other = db.start_run("acme-gt", "claude", "m").unwrap();
+        db.finish_run(other, "success", Some(0)).unwrap();
+        db.insert_usage(
+            other,
+            None,
+            "claude",
+            1,
+            1,
+            0,
+            0,
+            Some(0.5),
+            Some("est"),
+            "{}",
+        )
+        .unwrap();
+        db.meta_set("usage_grok_ticks_1e10", "0").unwrap();
+        db.lock().pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    for _ in 0..2 {
+        let db = Db::open(&path).unwrap();
+        let runs = db.list_runs(Some("acme-gt")).unwrap();
+        let g = runs.iter().find(|r| r.provider == "grok").unwrap();
+        let row = db.list_usage_for_run(g.id).unwrap().remove(0);
+        assert!((row.cost_usd.unwrap() - 0.01268336).abs() < 1e-9);
+        let c = runs.iter().find(|r| r.provider == "claude").unwrap();
+        let row = db.list_usage_for_run(c.id).unwrap().remove(0);
+        assert_eq!(row.cost_usd, Some(0.5));
+    }
+}
+
+#[test]
+fn migrate_grok_usage_record_recovers_cache_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let raw = r#"{"sessionId":"0f5cd62a-4e84-4649-9e0b-4d9558d478f6","source":"grok usage","usage":{"cacheCreationTokens":0,"cachedReadTokens":81792,"cost_usd":0.03995612,"inputTokens":117874,"outputTokens":743}}"#;
+    {
+        let db = Db::open(&path).unwrap();
+        db.upsert_task("acme-gc", "/repo", None).unwrap();
+        let run = db.start_run("acme-gc", "grok", "m").unwrap();
+        db.finish_run(run, "success", Some(0)).unwrap();
+        db.insert_usage(
+            run,
+            None,
+            "grok",
+            117874,
+            743,
+            0,
+            0,
+            Some(0.03995612),
+            Some("est"),
+            raw,
+        )
+        .unwrap();
+        db.meta_set("usage_grok_cli_cache_read", "0").unwrap();
+        db.lock().pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    for _ in 0..2 {
+        let db = Db::open(&path).unwrap();
+        let runs = db.list_runs(Some("acme-gc")).unwrap();
+        let row = db.list_usage_for_run(runs[0].id).unwrap().remove(0);
+        assert_eq!(row.cache_read, 81792);
+        assert_eq!(row.input, 117874 - 81792, "subtracted once");
+        assert_eq!(row.output, 743);
+    }
+}
+
+#[test]
+fn migrate_codex_input_subtracts_cached_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    {
+        let db = Db::open(&path).unwrap();
+        db.upsert_task("acme-cx", "/repo", None).unwrap();
+        let run = db.start_run("acme-cx", "codex", "m").unwrap();
+        db.finish_run(run, "success", Some(0)).unwrap();
+        db.insert_usage(
+            run,
+            None,
+            "codex",
+            200,
+            30,
+            160,
+            10,
+            None,
+            Some("plan"),
+            "{}",
+        )
+        .unwrap();
+        let spark = db.start_run("acme-cx", "spark", "m").unwrap();
+        db.finish_run(spark, "success", Some(0)).unwrap();
+        db.insert_usage(
+            spark,
+            None,
+            "spark",
+            200,
+            30,
+            160,
+            10,
+            None,
+            Some("plan"),
+            "{}",
+        )
+        .unwrap();
+        db.meta_set("usage_codex_input_uncached", "0").unwrap();
+        db.lock().pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let runs = db.list_runs(Some("acme-cx")).unwrap();
+    let codex = runs.iter().find(|r| r.provider == "codex").unwrap();
+    let row = db.list_usage_for_run(codex.id).unwrap().remove(0);
+    assert_eq!(row.input, 40);
+    assert_eq!(row.cache_read, 160);
+    let spark = runs.iter().find(|r| r.provider == "spark").unwrap();
+    let row = db.list_usage_for_run(spark.id).unwrap().remove(0);
+    assert_eq!(row.input, 40);
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    let runs = db.list_runs(Some("acme-cx")).unwrap();
+    let codex = runs.iter().find(|r| r.provider == "codex").unwrap();
+    let row = db.list_usage_for_run(codex.id).unwrap().remove(0);
+    assert_eq!(row.input, 40, "second open must not subtract again");
+}
+
+#[test]
+fn migrate_renames_and_dedupes_grok_window_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    {
+        let _db = Db::open(&path).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            r#"INSERT INTO provider_usage
+               (provider, window, utilization, balance, credit_usage_percent, resets_at, status, updated_at)
+               VALUES ('grok', 'usage_period_type_weekly', NULL, 14032.0, 1.0,
+                       '2026-10-16T07:36:00.000+00:00', NULL, '2026-10-13T12:00:00.000+00:00')"#,
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO provider_usage
+               (provider, window, utilization, balance, credit_usage_percent, resets_at, status, updated_at)
+               VALUES ('grok', 'weekly', 0.01, 140.32, 1.0,
+                       '2026-10-16T07:36:00.000+00:00', NULL, '2026-10-14T10:00:00.000+00:00')"#,
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let grok = db.list_provider_usage("grok").unwrap();
+    assert_eq!(grok.len(), 1, "{grok:?}");
+    assert_eq!(grok[0].window, "weekly");
+    assert!((grok[0].utilization.unwrap() - 0.01).abs() < 1e-9);
+    assert!((grok[0].balance.unwrap() - 140.32).abs() < 1e-9);
+    let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let now = crate::rfc3339::parse("2026-10-13T12:00:00Z").unwrap();
+    assert_eq!(
+        crate::reported::format_provider_usage(
+            &crate::reported::provider_usage_view(&db, "grok"),
+            &tz,
+            now,
+        ),
+        "weekly 1% · resets Oct 16"
+    );
+    db.upsert_provider_usage(
+        "grok",
+        "usage_period_type_weekly",
+        Some(0.02),
+        Some(140.32),
+        Some(2.0),
+        Some("2026-10-16T07:36:00.000+00:00"),
+        None,
+        "2026-10-14T11:00:00.000+00:00",
+    )
+    .unwrap();
+    let grok = db.list_provider_usage("grok").unwrap();
+    assert_eq!(grok.len(), 1, "upsert must canonicalize onto weekly");
+    assert_eq!(grok[0].window, "weekly");
+    assert!((grok[0].utilization.unwrap() - 0.02).abs() < 1e-9);
+}
+
+#[test]
+fn migrate_renames_lone_prefixed_grok_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    {
+        let _db = Db::open(&path).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            r#"INSERT INTO provider_usage
+               (provider, window, utilization, balance, credit_usage_percent, resets_at, status, updated_at)
+               VALUES ('grok', 'usage_period_type_weekly', 0.01, 140.32, 1.0,
+                       '2026-10-16T07:36:00.000+00:00', NULL, '2026-10-13T12:00:00.000+00:00')"#,
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let grok = db.list_provider_usage("grok").unwrap();
+    assert_eq!(grok.len(), 1);
+    assert_eq!(grok[0].window, "weekly");
+}
+
+#[test]
+fn migrate_recovers_grok_cost_kind_from_raw() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let grok_raw = r#"{"text":"done","sessionId":"g1","usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":12},"total_cost_usd":0.004}"#;
+    {
+        let db = Db::open(&path).unwrap();
+        db.upsert_task("acme-gk", "/repo", None).unwrap();
+        let from_raw = db.start_run("acme-gk", "grok", "m").unwrap();
+        db.finish_run(from_raw, "success", Some(0)).unwrap();
+        db.insert_usage(
+            from_raw,
+            None,
+            "grok",
+            10,
+            12,
+            90,
+            5,
+            None,
+            Some("plan"),
+            grok_raw,
+        )
+        .unwrap();
+        let already_cost = db.start_run("acme-gk", "grok", "m").unwrap();
+        db.finish_run(already_cost, "success", Some(0)).unwrap();
+        db.insert_usage(
+            already_cost,
+            None,
+            "grok",
+            10,
+            12,
+            90,
+            5,
+            Some(0.007),
+            Some("plan"),
+            "{}",
+        )
+        .unwrap();
+        let no_cost = db.start_run("acme-gk", "grok", "m").unwrap();
+        db.finish_run(no_cost, "success", Some(0)).unwrap();
+        db.insert_usage(
+            no_cost,
+            None,
+            "grok",
+            10,
+            12,
+            90,
+            5,
+            None,
+            Some("plan"),
+            "{}",
+        )
+        .unwrap();
+        let codex = db.start_run("acme-gk", "codex", "m").unwrap();
+        db.finish_run(codex, "success", Some(0)).unwrap();
+        db.insert_usage(
+            codex,
+            None,
+            "codex",
+            40,
+            30,
+            160,
+            10,
+            None,
+            Some("plan"),
+            "{}",
+        )
+        .unwrap();
+        db.lock().pragma_update(None, "user_version", 0i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let runs = db.list_runs(Some("acme-gk")).unwrap();
+    let grok_usage: Vec<_> = runs
+        .iter()
+        .filter(|r| r.provider == "grok")
+        .map(|r| db.list_usage_for_run(r.id).unwrap().remove(0))
+        .collect();
+    let recovered = grok_usage
+        .iter()
+        .find(|u| {
+            u.cost_usd
+                .map(|c| (c - 0.004).abs() < 1e-9)
+                .unwrap_or(false)
+        })
+        .unwrap();
+    assert_eq!(recovered.cost_kind.as_deref(), Some("est"));
+    let flipped = grok_usage
+        .iter()
+        .find(|u| {
+            u.cost_usd
+                .map(|c| (c - 0.007).abs() < 1e-9)
+                .unwrap_or(false)
+        })
+        .unwrap();
+    assert_eq!(flipped.cost_kind.as_deref(), Some("est"));
+    let still_plan = grok_usage.iter().find(|u| u.cost_usd.is_none()).unwrap();
+    assert_eq!(still_plan.cost_kind.as_deref(), Some("plan"));
+    let codex = runs
+        .iter()
+        .find(|r| r.provider == "codex")
+        .map(|r| db.list_usage_for_run(r.id).unwrap().remove(0))
+        .unwrap();
+    assert_eq!(codex.cost_kind.as_deref(), Some("plan"));
+    assert!(codex.cost_usd.is_none());
+}
+
+#[test]
+fn empty_repo_on_upsert_keeps_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-1", "/shadow/src", Some(1)).unwrap();
+    db.upsert_task("acme-1", "", Some(1)).unwrap();
+    let t = db.get_task("acme-1").unwrap().unwrap();
+    assert_eq!(t.repo.as_deref(), Some("/shadow/src"));
+}
+
+#[test]
+fn migrate_keeps_existing_tasks_and_backfills_generic_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tasks (
+                key TEXT PRIMARY KEY,
+                repo TEXT,
+                issue INTEGER,
+                status TEXT NOT NULL,
+                provider TEXT,
+                session_id TEXT,
+                worktree TEXT,
+                stall_retries INTEGER NOT NULL DEFAULT 0,
+                handoff TEXT,
+                tried TEXT,
+                comment_cursor TEXT,
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                shadow INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO tasks (key, repo, issue, status, created, updated)
+            VALUES ('acme-12', '/src/acme', 12, 'waiting', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO tasks (key, repo, issue, status, created, updated)
+            VALUES ('local-1', '/tmp/notes', NULL, 'queued', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            "#,
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let gh = db.get_task("acme-12").unwrap().unwrap();
+    assert_eq!(gh.issue, Some(12));
+    assert_eq!(gh.repo.as_deref(), Some("/src/acme"));
+    assert_eq!(gh.status, "waiting");
+    assert_eq!(gh.workspace_kind, "git");
+    assert_eq!(gh.output_kind, "reply");
+    assert_eq!(gh.source_kind, "github");
+    let local = db.get_task("local-1").unwrap().unwrap();
+    assert_eq!(local.issue, None);
+    assert_eq!(local.workspace_kind, "git");
+    assert_eq!(local.source_kind, "cli");
+    db.upsert_task("answer-1", "", None).unwrap();
+    let none = db.get_task("answer-1").unwrap().unwrap();
+    assert_eq!(none.workspace_kind, "none");
+    assert_eq!(none.issue, None);
+    assert!(!gh.check_only);
+    assert!(!local.check_only);
+    assert!(!none.check_only);
+}
+
+#[test]
+fn migrate_adds_check_only_default_false_on_existing_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    write_v0_1_31_main_schema(&path);
+    let cols = sqlite_columns(&path, "tasks");
+    assert!(!cols.iter().any(|c| c == "check_only"), "{cols:?}");
+    assert!(!cols.iter().any(|c| c == "loop_flows"), "{cols:?}");
+    let db = Db::open(&path).unwrap();
+    let t = db.get_task("acme-12").unwrap().unwrap();
+    assert!(!t.check_only);
+    assert!(t.loop_flows.is_empty(), "{}", t.loop_flows);
+    assert!(t.loop_flows_note.is_empty(), "{}", t.loop_flows_note);
+    let cols = sqlite_columns(&path, "tasks");
+    assert!(cols.iter().any(|c| c == "check_only"), "{cols:?}");
+    assert!(cols.iter().any(|c| c == "loop_flows"), "{cols:?}");
+    assert!(cols.iter().any(|c| c == "loop_flows_note"), "{cols:?}");
+    db.set_check_only("acme-12", true).unwrap();
+    assert!(db.get_task("acme-12").unwrap().unwrap().check_only);
+    db.upsert_task("next", "/r", None).unwrap();
+    assert!(!db.get_task("next").unwrap().unwrap().check_only);
+}
+
+#[test]
+fn prefix_hash_change_is_detected_per_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-1", "/repo", None).unwrap();
+    let a = db.start_run("acme-1", "claude", "m").unwrap();
+    db.set_run_session(a, "sid-1").unwrap();
+    db.set_run_prefix_hash(a, "aaa").unwrap();
+    db.finish_run(a, "success", Some(0)).unwrap();
+    assert!(!db.session_prefix_changed("acme-1").unwrap());
+    let b = db.start_run("acme-1", "claude", "m").unwrap();
+    db.set_run_session(b, "sid-1").unwrap();
+    db.set_run_prefix_hash(b, "bbb").unwrap();
+    db.finish_run(b, "success", Some(0)).unwrap();
+    assert!(db.session_prefix_changed("acme-1").unwrap());
+    assert_eq!(
+        db.last_prefix_hash("sid-1", "claude", b)
+            .unwrap()
+            .as_deref(),
+        Some("aaa")
+    );
+}
+
+fn count_for(db: &Db, sql: &str, key: &str) -> i64 {
+    let conn = db.lock();
+    conn.query_row(sql, params![key], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn delete_task_removes_children_refuses_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("keep", "/repo-a", None).unwrap();
+    db.set_status("keep", "waiting").unwrap();
+    db.upsert_task("gone", "/repo-a", None).unwrap();
+    db.set_status("gone", "waiting").unwrap();
+    db.set_provider_session("gone", Some("claude"), Some("sid-gone"))
+        .unwrap();
+    let rid = db.start_run("gone", "claude", "m").unwrap();
+    db.start_turn(rid, "gone").unwrap();
+    db.finish_run(rid, "success", Some(0)).unwrap();
+    db.insert_event(rid, "assistant", "{}").unwrap();
+    db.enqueue_message("gone", "hello", "cli").unwrap();
+    db.insert_verify_check(
+        rid,
+        "gone",
+        &VerifyCheck {
+            command: "true".into(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 1,
+            output: String::new(),
+            recorded: now_rfc3339(),
+        },
+    )
+    .unwrap();
+    db.insert_shadow_result(&ShadowResult {
+        task_key: "gone".into(),
+        run_id: Some(rid),
+        provider: "claude".into(),
+        outcome: "success".into(),
+        duration_ms: 1,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        cost_usd: 0.0,
+        cache_hit: None,
+        tests: String::new(),
+        diff: String::new(),
+        diffstat: String::new(),
+        verify: String::new(),
+        recorded: now_rfc3339(),
+    })
+    .unwrap();
+
+    db.delete_task("gone").unwrap();
+    assert!(db.get_task("gone").unwrap().is_none());
+    assert!(db.get_task("keep").unwrap().is_some());
+    assert!(db.list_runs(Some("gone")).unwrap().is_empty());
+    assert!(db.events_for_task("gone").unwrap().is_empty());
+    assert!(db.all_messages("gone").unwrap().is_empty());
+    assert!(db.task_session("gone", "claude").unwrap().is_none());
+    assert_eq!(
+        count_for(
+            &db,
+            "SELECT COUNT(*) FROM turns WHERE task_key = ?1",
+            "gone"
+        ),
+        0
+    );
+    assert_eq!(
+        count_for(
+            &db,
+            "SELECT COUNT(*) FROM verify_results WHERE task_key = ?1",
+            "gone"
+        ),
+        0
+    );
+    assert_eq!(
+        count_for(
+            &db,
+            "SELECT COUNT(*) FROM shadow_results WHERE task_key = ?1",
+            "gone"
+        ),
+        0
+    );
+
+    db.upsert_task("live", "/repo-a", None).unwrap();
+    db.set_status("live", "running").unwrap();
+    let err = db.delete_task("live").unwrap_err().to_string();
+    assert!(err.contains("running"), "{err}");
+    assert!(db.get_task("live").unwrap().is_some());
+
+    db.upsert_task("queued", "/repo-a", None).unwrap();
+    let err = db.delete_task("queued").unwrap_err().to_string();
+    assert!(err.contains("queued"), "{err}");
+
+    db.upsert_task("open", "/repo-a", None).unwrap();
+    db.set_status("open", "waiting").unwrap();
+    db.start_run("open", "claude", "m").unwrap();
+    let err = db.delete_task("open").unwrap_err().to_string();
+    assert!(err.contains("open run"), "{err}");
+    assert!(db.get_task("open").unwrap().is_some());
+}
+
+#[test]
+fn try_start_run_enforces_max_parallel_in_a_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let a = Db::open(&path).unwrap();
+    let b = Db::open(&path).unwrap();
+    a.upsert_task("t1", "/r", None).unwrap();
+    b.upsert_task("t2", "/r", None).unwrap();
+    assert!(a.try_start_run("t1", "claude", "m", 1).unwrap().is_some());
+    assert!(
+        b.try_start_run("t2", "claude", "m", 1).unwrap().is_none(),
+        "second process must not exceed max_parallel"
+    );
+    assert_eq!(a.live_provider_run_count("claude").unwrap(), 1);
+    assert!(b.try_start_run("t2", "claude", "m", 2).unwrap().is_some());
+    assert_eq!(a.live_provider_run_count("claude").unwrap(), 2);
+}
+
+#[test]
+fn try_start_run_ignores_dead_owner_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("dead", "/r", None).unwrap();
+    db.upsert_task("next", "/r", None).unwrap();
+    let run = db.start_run("dead", "claude", "m").unwrap();
+    db.set_run_owner(
+        run,
+        Some(&crate::owner::OwnerId {
+            pid: 1_999_999_999,
+            started: "1".into(),
+        }),
+    )
+    .unwrap();
+    assert!(
+        db.try_start_run("next", "claude", "m", 1)
+            .unwrap()
+            .is_some(),
+        "dead owner must not hold a slot"
+    );
+}
+
+#[test]
+fn register_owner_detects_live_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    assert!(!db.live_owner_kind(crate::owner::KIND_SERVE).unwrap());
+    db.register_owner(crate::owner::KIND_SERVE).unwrap();
+    assert!(db.live_owner_kind(crate::owner::KIND_SERVE).unwrap());
+    assert!(!db.live_owner_kind(crate::owner::KIND_TUI).unwrap());
+}
+
+#[test]
+fn retry_and_hold_columns_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("a", "/r", None).unwrap();
+    db.set_retry("a", 2, Some("2026-01-01T00:02:00.000Z"), "overloaded")
+        .unwrap();
+    db.set_hold("a", "after b failed", true).unwrap();
+    let t = db.get_task("a").unwrap().unwrap();
+    assert_eq!(t.retry_attempt, 2);
+    assert_eq!(t.retry_next_at, "2026-01-01T00:02:00.000Z");
+    assert_eq!(t.retry_reason, "overloaded");
+    assert_eq!(t.hold_reason, "after b failed");
+    assert!(t.hold_notified);
+    db.clear_retry("a").unwrap();
+    db.clear_hold("a").unwrap();
+    let t = db.get_task("a").unwrap().unwrap();
+    assert_eq!(t.retry_attempt, 0);
+    assert!(t.retry_next_at.is_empty());
+    assert!(t.hold_reason.is_empty());
+    assert!(!t.hold_notified);
+}
+
+/// Schema `atr` v0.1.31 (main) left after `migrate()`: `clock_started` and
+/// `idempotency`, but no retry/hold columns, no owner stamps, no `owners`.
+fn write_v0_1_31_main_schema(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE tasks (
+            key TEXT PRIMARY KEY,
+            repo TEXT,
+            issue INTEGER,
+            status TEXT NOT NULL,
+            provider TEXT,
+            session_id TEXT,
+            worktree TEXT,
+            stall_retries INTEGER NOT NULL DEFAULT 0,
+            handoff TEXT,
+            tried TEXT,
+            comment_cursor TEXT,
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL,
+            shadow INTEGER NOT NULL DEFAULT 0,
+            verify_retries INTEGER NOT NULL DEFAULT 0,
+            protect_tests_skip INTEGER NOT NULL DEFAULT 0,
+            labels TEXT,
+            parent_key TEXT,
+            role TEXT NOT NULL DEFAULT 'worker',
+            deps TEXT NOT NULL DEFAULT '',
+            review_rounds INTEGER NOT NULL DEFAULT 0,
+            provider_hint TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            needs TEXT NOT NULL DEFAULT '',
+            workspace_kind TEXT NOT NULL DEFAULT '',
+            output_kind TEXT NOT NULL DEFAULT '',
+            output_spec TEXT NOT NULL DEFAULT '',
+            source_kind TEXT NOT NULL DEFAULT '',
+            result_text TEXT NOT NULL DEFAULT '',
+            result_diff TEXT NOT NULL DEFAULT '',
+            result_pr_url TEXT NOT NULL DEFAULT '',
+            pin_strict INTEGER NOT NULL DEFAULT 0,
+            compare_decision TEXT NOT NULL DEFAULT '',
+            clock_started TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_key TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT,
+            pid INTEGER,
+            started TEXT NOT NULL,
+            ended TEXT,
+            outcome TEXT,
+            last_event_at TEXT,
+            exit_code INTEGER,
+            session_id TEXT,
+            handoff TEXT,
+            prefix_hash TEXT,
+            checklist TEXT,
+            lessons TEXT,
+            FOREIGN KEY(task_key) REFERENCES tasks(key)
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_key TEXT NOT NULL,
+            body TEXT NOT NULL,
+            source TEXT NOT NULL,
+            received TEXT NOT NULL,
+            consumed_by_run INTEGER,
+            FOREIGN KEY(task_key) REFERENCES tasks(key)
+        );
+        CREATE TABLE idempotency (
+            id_key TEXT PRIMARY KEY,
+            request_hash TEXT NOT NULL,
+            task_key TEXT NOT NULL,
+            outcome TEXT NOT NULL DEFAULT '',
+            created TEXT NOT NULL
+        );
+        INSERT INTO tasks (key, repo, issue, status, created, updated, workspace_kind, output_kind, source_kind, clock_started)
+        VALUES ('acme-12', '/src/acme', 12, 'waiting', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'git', 'reply', 'github', '2026-01-01T00:00:00Z');
+        INSERT INTO runs (task_key, provider, model, started, ended, outcome)
+        VALUES ('acme-12', 'claude', 'm', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 'success');
+        INSERT INTO messages (task_key, body, source, received)
+        VALUES ('acme-12', 'fix it', 'cli', '2026-01-01T00:00:00Z');
+        INSERT INTO idempotency (id_key, request_hash, task_key, outcome, created)
+        VALUES ('ik-1', 'hash-1', 'acme-12', 'ok', '2026-01-01T00:00:00Z');
+        "#,
+    )
+    .unwrap();
+}
+
+fn sqlite_columns(path: &std::path::Path, table: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+fn sqlite_has_table(path: &std::path::Path, name: &str) -> bool {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    n == 1
+}
+
+fn assert_v0_1_31_upgraded(path: &std::path::Path) {
+    let db = Db::open(path).unwrap();
+    let t = db.get_task("acme-12").unwrap().unwrap();
+    assert_eq!(t.status, "waiting");
+    assert_eq!(t.repo.as_deref(), Some("/src/acme"));
+    assert_eq!(t.issue, Some(12));
+    assert_eq!(t.clock_started, "2026-01-01T00:00:00Z");
+    assert_eq!(t.retry_attempt, 0);
+    assert!(t.retry_next_at.is_empty());
+    assert!(t.retry_reason.is_empty());
+    assert!(t.hold_reason.is_empty());
+    assert!(!t.hold_notified);
+    assert!(db.get_idempotency("ik-1").unwrap().is_some());
+    assert_eq!(db.list_runs(Some("acme-12")).unwrap().len(), 1);
+    assert_eq!(db.all_messages("acme-12").unwrap().len(), 1);
+
+    let task_cols = sqlite_columns(path, "tasks");
+    for col in [
+        "retry_attempt",
+        "retry_next_at",
+        "retry_reason",
+        "hold_reason",
+        "hold_notified",
+        "owner_pid",
+        "owner_started",
+        "clock_started",
+        "check_only",
+        "run_timeout",
+        "stall_resumes",
+        "overflow_on_cap",
+        "loop_flows",
+        "loop_flows_note",
+    ] {
+        assert!(task_cols.iter().any(|c| c == col), "missing tasks.{col}");
+    }
+    let run_cols = sqlite_columns(path, "runs");
+    assert!(run_cols.iter().any(|c| c == "owner_pid"));
+    assert!(run_cols.iter().any(|c| c == "owner_started"));
+    assert!(sqlite_has_table(path, "owners"));
+
+    db.register_owner(crate::owner::KIND_SERVE).unwrap();
+    assert!(db.live_owner_kind(crate::owner::KIND_SERVE).unwrap());
+    db.upsert_task("next", "/r", None).unwrap();
+    assert!(db
+        .try_start_run("next", "claude", "m", 1)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn migrate_from_v0_1_31_main_db_is_additive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    write_v0_1_31_main_schema(&path);
+    assert!(!sqlite_has_table(&path, "owners"));
+    let before = sqlite_columns(&path, "tasks");
+    assert!(!before.iter().any(|c| c == "retry_attempt"));
+    assert!(!before.iter().any(|c| c == "owner_pid"));
+    assert_v0_1_31_upgraded(&path);
+}
+
+#[test]
+fn migrate_from_v0_1_31_applies_in_either_feature_order() {
+    // Retry/hold columns first (as if that branch migrated), then coexist.
+    let dir = tempfile::tempdir().unwrap();
+    let retry_first = dir.path().join("retry-first.db");
+    write_v0_1_31_main_schema(&retry_first);
+    {
+        let conn = rusqlite::Connection::open(&retry_first).unwrap();
+        conn.execute_batch(
+            r#"
+            ALTER TABLE tasks ADD COLUMN retry_attempt INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE tasks ADD COLUMN retry_next_at TEXT NOT NULL DEFAULT '';
+            ALTER TABLE tasks ADD COLUMN retry_reason TEXT NOT NULL DEFAULT '';
+            ALTER TABLE tasks ADD COLUMN hold_reason TEXT NOT NULL DEFAULT '';
+            ALTER TABLE tasks ADD COLUMN hold_notified INTEGER NOT NULL DEFAULT 0;
+            "#,
+        )
+        .unwrap();
+    }
+    assert_v0_1_31_upgraded(&retry_first);
+
+    // Owner stamps first, then retry/hold.
+    let owner_first = dir.path().join("owner-first.db");
+    write_v0_1_31_main_schema(&owner_first);
+    {
+        let conn = rusqlite::Connection::open(&owner_first).unwrap();
+        conn.execute_batch(
+            r#"
+            ALTER TABLE runs ADD COLUMN owner_pid INTEGER;
+            ALTER TABLE runs ADD COLUMN owner_started TEXT;
+            ALTER TABLE tasks ADD COLUMN owner_pid INTEGER;
+            ALTER TABLE tasks ADD COLUMN owner_started TEXT;
+            CREATE TABLE IF NOT EXISTS owners (
+                pid INTEGER NOT NULL,
+                started TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                heartbeat TEXT NOT NULL,
+                PRIMARY KEY (pid, started)
+            );
+            "#,
+        )
+        .unwrap();
+    }
+    assert_v0_1_31_upgraded(&owner_first);
+}
+
+fn claude_slots(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = dir.join("wt");
+    (
+        root.join("repo/.atr/wt/claude-0"),
+        root.join("repo/.atr/wt/claude-1"),
+    )
+}
+
+#[test]
+fn pool_slots_concurrent_dispatch_gets_distinct_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("s.db");
+    let db = Db::open(&db_path).unwrap();
+    for key in ["mini-299-fa2180dd-ios", "mini-282-05f5f64e-ios"] {
+        db.upsert_task(key, "/repo", None).unwrap();
+        db.set_status(key, "running").unwrap();
+    }
+    drop(db);
+    let (s0, s1) = claude_slots(dir.path());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for key in ["mini-299-fa2180dd-ios", "mini-282-05f5f64e-ios"] {
+        let db_path = db_path.clone();
+        let barrier = barrier.clone();
+        let s0 = s0.clone();
+        let s1 = s1.clone();
+        let key = key.to_string();
+        handles.push(std::thread::spawn(move || {
+            let db = Db::open(&db_path).unwrap();
+            barrier.wait();
+            let candidates = [(0u32, s0.as_path()), (1u32, s1.as_path())];
+            db.allocate_pool_slot(&key, &candidates, None, &[])
+                .unwrap()
+                .expect("a free slot")
+        }));
+    }
+    let mut slots: Vec<u32> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    slots.sort_unstable();
+    assert_eq!(slots, vec![0, 1], "two live tasks must not share claude-0");
+}
+
+#[test]
+fn pool_slot_lingering_finished_task_does_not_steal_a_live_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let (s0, s1) = claude_slots(dir.path());
+    let candidates = [(0u32, s0.as_path()), (1u32, s1.as_path())];
+
+    db.upsert_task("mini-29839d8b-ios-c", "/repo", None)
+        .unwrap();
+    db.set_worktree("mini-29839d8b-ios-c", &s0.display().to_string())
+        .unwrap();
+    db.set_status("mini-29839d8b-ios-c", "waiting").unwrap();
+    assert!(db
+        .hold_pool_slot("mini-29839d8b-ios-c", 0, &s0, &[])
+        .unwrap());
+
+    db.upsert_task("mini-299-fa2180dd-ios", "/repo", None)
+        .unwrap();
+    db.set_status("mini-299-fa2180dd-ios", "running").unwrap();
+    assert_eq!(
+        db.allocate_pool_slot("mini-299-fa2180dd-ios", &candidates, Some(&s0), &[])
+            .unwrap(),
+        Some(0),
+        "a waiting task must not keep the slot"
+    );
+    db.set_worktree("mini-299-fa2180dd-ios", &s0.display().to_string())
+        .unwrap();
+    assert_eq!(
+        db.worktree_blocked_by(&s0, "mini-282-05f5f64e-ios", &[])
+            .unwrap()
+            .as_deref(),
+        Some("mini-299-fa2180dd-ios")
+    );
+
+    // Retry / -c style reuse: B's stored path is still claude-0.
+    db.upsert_task("mini-282-05f5f64e-ios", "/repo", None)
+        .unwrap();
+    db.set_worktree("mini-282-05f5f64e-ios", &s0.display().to_string())
+        .unwrap();
+    db.set_status("mini-282-05f5f64e-ios", "running").unwrap();
+    assert_eq!(
+        db.allocate_pool_slot("mini-282-05f5f64e-ios", &candidates, Some(&s0), &[])
+            .unwrap(),
+        Some(1)
+    );
+
+    db.upsert_task("mini-300", "/repo", None).unwrap();
+    db.set_status("mini-300", "running").unwrap();
+    assert_eq!(
+        db.allocate_pool_slot("mini-300", &candidates, None, &[])
+            .unwrap(),
+        None,
+        "a full pool waits; it must not fall back to slot 0"
+    );
+
+    assert_eq!(
+        db.allocate_pool_slot("mini-299-fa2180dd-ios", &candidates, Some(&s0), &[])
+            .unwrap(),
+        Some(0),
+        "the same task keeps its slot across retry"
+    );
+}
+
+#[test]
+fn user_version_is_idempotent_and_indexes_cover_hot_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let db = Db::open(&path).unwrap();
+    db.upsert_task("parent-1", "/repo", None).unwrap();
+    db.upsert_task_spec("child-1", "/repo", None, None, None, None, None)
+        .unwrap();
+    db.set_parent_key("child-1", "parent-1").unwrap();
+    let rid = db.start_run("parent-1", "claude", "m").unwrap();
+    db.insert_event(rid, "assistant", "{}").unwrap();
+    db.finish_run(rid, "success", Some(0)).unwrap();
+    drop(db);
+
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, CURRENT_SCHEMA_VERSION);
+        let plan = |sql: &str| -> String {
+            let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            st.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        assert!(
+            plan("SELECT run_id, kind, raw_json FROM events WHERE run_id = 1")
+                .contains("idx_events_run_id")
+        );
+        assert!(plan("SELECT key FROM tasks WHERE parent_key = 'parent-1'")
+            .contains("idx_tasks_parent_key"));
+        assert!(
+            plan("SELECT id FROM runs WHERE task_key = 'parent-1'").contains("idx_runs_task_key")
+        );
+        assert!(plan(
+            "SELECT id FROM messages WHERE task_key = 'parent-1' AND consumed_by_run IS NULL"
+        )
+        .contains("idx_messages_pending"));
+    }
+
+    // Reopen existing v2 database preserves rows and user_version.
+    let db2 = Db::open(&path).unwrap();
+    assert_eq!(db2.children_of("parent-1").unwrap().len(), 1);
+    assert_eq!(db2.events_for_task("parent-1").unwrap().len(), 1);
+}
+
+#[test]
+fn delete_task_keeps_fk_on_and_prune_runs_restores_fk_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+
+    db.upsert_task("del-task", "/repo", None).unwrap();
+    let rid = db.start_run("del-task", "claude", "m").unwrap();
+    db.insert_usage_at(
+        rid,
+        None,
+        "claude",
+        10,
+        2,
+        0,
+        0,
+        Some(0.5),
+        Some("est"),
+        "{}",
+        "2026-01-01T00:00:00Z",
+    )
+    .unwrap();
+    db.finish_run(rid, "success", Some(0)).unwrap();
+    db.set_status("del-task", "waiting").unwrap();
+    db.delete_task("del-task").unwrap();
+    let fk: i64 = db
+        .lock()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fk, 1);
+
+    db.upsert_task("keep-task", "/repo", None).unwrap();
+    let rid2 = db.start_run("keep-task", "claude", "m").unwrap();
+    db.insert_usage_at(
+        rid2,
+        None,
+        "claude",
+        20,
+        4,
+        0,
+        0,
+        Some(1.0),
+        Some("est"),
+        "{}",
+        "2025-01-01T00:00:00Z",
+    )
+    .unwrap();
+    db.finish_run(rid2, "success", Some(0)).unwrap();
+    db.set_run_times(rid2, "2025-01-01T00:00:00Z", "2025-01-01T00:01:00Z")
+        .unwrap();
+    let pruned = db.prune_runs("2026-01-01T00:00:00Z", false).unwrap();
+    assert_eq!(pruned, 1);
+    let fk2: i64 = db
+        .lock()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fk2, 1, "prune_runs must restore foreign_keys = ON");
+}

@@ -1,0 +1,2396 @@
+use super::*;
+use crate::db::Db;
+
+#[test]
+fn serve_skips_tui_session_keys() {
+    assert!(serve_dispatches("demo-1"));
+    assert!(serve_dispatches("tg42"));
+    assert!(!serve_dispatches("cli-default"));
+    assert!(!serve_dispatches("cli-work"));
+    assert!(serve_dispatches("cli-"));
+    assert!(serve_dispatches("acme-1"));
+}
+
+#[test]
+fn record_run_usage_last_event_wins_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-u", "/repo", None).unwrap();
+    let run = db.start_run("acme-u", "grok", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let grok = stub_provider("grok", "--session-id");
+    let result = runner::RunResult {
+        outcome: "success".into(),
+        exit_code: Some(0),
+        session_id: Some("s".into()),
+        usage: crate::providers::UsageNumbers {
+            input: 30,
+            output: 6,
+            cache_read: 270,
+            cache_write: 15,
+            cost_usd: Some(0.004),
+        },
+        usage_raw: vec![
+            serde_json::json!({"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":90,"cache_creation_input_tokens":5}}),
+            serde_json::json!({"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":90,"cache_creation_input_tokens":5}}),
+            serde_json::json!({"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":90,"cache_creation_input_tokens":5},"total_cost_usd":0.004}),
+        ],
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+    record_run_usage(&db, run, Some(1), &grok, &result, false).unwrap();
+    record_run_usage(&db, run, Some(1), &grok, &result, false).unwrap();
+    let rows = db.list_usage_for_run(run).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].input, 10);
+    assert_eq!(rows[0].output, 2);
+    assert_eq!(rows[0].cache_read, 90);
+    assert!((rows[0].cost_usd.unwrap() - 0.004).abs() < 1e-9);
+    assert_eq!(rows[0].cost_kind.as_deref(), Some("est"));
+}
+
+#[test]
+fn record_run_usage_plan_when_subscription_has_no_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-c", "/repo", None).unwrap();
+    let run = db.start_run("acme-c", "cursor", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let cursor = stub_provider("cursor", "--resume");
+    let result = runner::RunResult {
+        outcome: "success".into(),
+        exit_code: Some(0),
+        session_id: Some("s".into()),
+        usage: crate::providers::UsageNumbers {
+            input: 80,
+            output: 40,
+            cache_read: 400,
+            cache_write: 15,
+            cost_usd: None,
+        },
+        usage_raw: vec![serde_json::json!({
+            "usage":{"inputTokens":80,"outputTokens":40,"cacheReadTokens":400,"cacheWriteTokens":15}
+        })],
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+    record_run_usage(&db, run, Some(1), &cursor, &result, false).unwrap();
+    let rows = db.list_usage_for_run(run).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cost_kind.as_deref(), Some("plan"));
+    assert!(rows[0].cost_usd.is_none());
+}
+
+#[test]
+fn low_cache_warn_skips_cold_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-9", "/repo", Some(9)).unwrap();
+    assert!(!should_warn_low_cache(&db, "acme-9", None).unwrap());
+    let stalled = db.start_run("acme-9", "grok", "m").unwrap();
+    db.set_run_session(stalled, "sess-9").unwrap();
+    db.finish_run(stalled, "stalled", None).unwrap();
+    assert!(
+        !should_warn_low_cache(&db, "acme-9", Some("sess-9")).unwrap(),
+        "a stalled first run is still a cold session"
+    );
+    let ok = db.start_run("acme-9", "grok", "m").unwrap();
+    db.set_run_session(ok, "sess-9").unwrap();
+    db.finish_run(ok, "success", Some(0)).unwrap();
+    assert!(should_warn_low_cache(&db, "acme-9", Some("sess-9")).unwrap());
+    assert!(!should_warn_low_cache(&db, "acme-9", Some("other")).unwrap());
+}
+
+fn stub_provider(name: &str, session_id_flag: &str) -> Provider {
+    Provider {
+        name: name.into(),
+        kind: name.into(),
+        preset: String::new(),
+        enabled: true,
+        cli: std::path::PathBuf::from(name),
+        legacy_expected_version: false,
+        version_args: vec!["--version".into()],
+        model: "m".into(),
+        model_flag: "--model".into(),
+        max_parallel: 1,
+        cooldown_after_limit: Duration::from_secs(1),
+        degraded_after_stall: Duration::from_secs(2),
+        heartbeat_timeout: Duration::from_secs(1),
+        run_timeout: Duration::from_secs(1),
+        resume_flag: "--resume".into(),
+        session_id_flag: session_id_flag.into(),
+        cwd_flag: String::new(),
+        permission_mode: String::new(),
+        permission_mode_flag: "--permission-mode".into(),
+        prompt_mode: "arg".into(),
+        prompt_file_prefix: "@".into(),
+        profile: String::new(),
+        sandbox: String::new(),
+        args: vec![],
+        extra_args: vec![],
+        config_overrides: vec![],
+        quota: vec![],
+        reported_usage: String::new(),
+        skip_at: 0.9,
+        reported_usage_interval: Duration::from_secs(600),
+        reported_usage_timeout: Duration::from_secs(20),
+        health: Default::default(),
+        plugin: false,
+        max_turns: 0,
+        cache_window: std::time::Duration::from_secs(3600),
+        keepwarm: None,
+        system_prompt_flag: String::new(),
+        keep_alive: String::new(),
+        capabilities: Vec::new(),
+        allow_shell: false,
+    }
+}
+
+#[test]
+fn interrupted_session_resume_rules() {
+    // CLI reported a session: resume it.
+    assert!(interrupted_session_resumable(Some("s1"), None, false));
+    assert!(interrupted_session_resumable(Some("s1"), Some("g1"), true));
+    // Existing session atr resumed: still resumable.
+    assert!(interrupted_session_resumable(None, Some("s0"), false));
+    // Fresh atr-chosen id never confirmed, or nothing at all: start fresh.
+    assert!(!interrupted_session_resumable(None, Some("g1"), true));
+    assert!(!interrupted_session_resumable(None, None, false));
+    assert!(!interrupted_session_resumable(Some(""), None, false));
+}
+
+#[test]
+fn ensure_session_is_per_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-8", "/repo", Some(8)).unwrap();
+    db.set_provider_session("acme-8", Some("claude"), Some("claude-sid"))
+        .unwrap();
+    let claude = stub_provider("claude", "");
+    let grok = stub_provider("grok", "--session-id");
+
+    let (sid, new) = ensure_session(&db, "acme-8", &claude).unwrap();
+    assert_eq!(sid.as_deref(), Some("claude-sid"));
+    assert!(!new, "must resume this provider's own session");
+
+    let (sid, new) = ensure_session(&db, "acme-8", &grok).unwrap();
+    assert!(new, "other provider must start a fresh session");
+    let grok_sid = sid.expect("grok generates a uuid when session_id_flag is set");
+    assert_ne!(grok_sid, "claude-sid");
+    assert_eq!(
+        db.task_session("acme-8", "claude").unwrap().as_deref(),
+        Some("claude-sid")
+    );
+    assert_eq!(
+        db.task_session("acme-8", "grok").unwrap().as_deref(),
+        Some(grok_sid.as_str())
+    );
+}
+
+fn two_provider_cfg(dir: &std::path::Path, budget: f64) -> crate::config::Config {
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[github]
+poll_interval = "60s"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+[[provider.quota]]
+window = "5h"
+budget = {budget}
+unit = "usd"
+threshold = 0.85
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+        cli = cli,
+        budget = budget,
+    );
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    crate::config::Config::from_raw(raw).unwrap()
+}
+
+#[test]
+fn quota_skips_new_task_but_keeps_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 50.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("new-1", "/repo", None).unwrap();
+    db.upsert_task("old-1", "/repo", None).unwrap();
+    db.set_provider_session("old-1", Some("claude"), Some("sid"))
+        .unwrap();
+    let run = db.start_run("old-1", "claude", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let t0 = crate::clock::utc(2026, 10, 13, 12, 0, 0);
+    db.insert_usage_at(
+        run,
+        None,
+        "claude",
+        0,
+        0,
+        0,
+        0,
+        Some(45.0),
+        Some("est"),
+        "{}",
+        &crate::rfc3339::millis(t0 - SignedDuration::from_hours(1)),
+    )
+    .unwrap();
+    let clock = crate::clock::Clock::frozen(t0);
+    let inflight = HashMap::new();
+    let new_task = db.get_task("new-1").unwrap().unwrap();
+    let picked = pick_provider(&cfg, &db, &inflight, &new_task, &clock)
+        .unwrap()
+        .expect("overflow to grok");
+    assert_eq!(picked.name, "grok");
+    let old = db.get_task("old-1").unwrap().unwrap();
+    let picked = pick_provider(&cfg, &db, &inflight, &old, &clock)
+        .unwrap()
+        .expect("existing stays on claude");
+    assert_eq!(picked.name, "claude");
+    let later = crate::clock::Clock::frozen(t0 + SignedDuration::from_hours(5));
+    let picked = pick_provider(&cfg, &db, &inflight, &new_task, &later)
+        .unwrap()
+        .expect("window rolled off");
+    assert_eq!(picked.name, "claude");
+}
+
+#[test]
+fn reported_limit_skips_new_until_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("new-2", "/repo", None).unwrap();
+    db.upsert_task("old-2", "/repo", None).unwrap();
+    db.set_provider_session("old-2", Some("claude"), Some("sid"))
+        .unwrap();
+    let t0 = crate::clock::utc(2026, 10, 13, 12, 0, 0);
+    let reset = t0 + SignedDuration::from_hours(2);
+    db.record_limit(
+        "claude",
+        Some(&crate::rfc3339::millis(reset)),
+        "429",
+        "{}",
+        &crate::rfc3339::millis(t0),
+    )
+    .unwrap();
+    let clock = crate::clock::Clock::frozen(t0);
+    let inflight = HashMap::new();
+    let new_task = db.get_task("new-2").unwrap().unwrap();
+    let picked = pick_provider(&cfg, &db, &inflight, &new_task, &clock)
+        .unwrap()
+        .unwrap();
+    assert_eq!(picked.name, "grok");
+    let old = db.get_task("old-2").unwrap().unwrap();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &old, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
+    let after = crate::clock::Clock::frozen(reset + SignedDuration::from_mins(1));
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &new_task, &after)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
+}
+
+#[test]
+fn reported_usage_skips_new_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_provider_cfg(dir.path(), 10_000.0);
+    cfg.providers[0].reported_usage = "claude_stream".into();
+    cfg.providers[0].skip_at = 0.9;
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("new-r", "/repo", None).unwrap();
+    db.upsert_task("old-r", "/repo", None).unwrap();
+    db.set_provider_session("old-r", Some("claude"), Some("sid"))
+        .unwrap();
+    let t0 = crate::clock::utc(2026, 10, 13, 12, 0, 0);
+    let reset = t0 + SignedDuration::from_hours(2);
+    db.upsert_provider_usage(
+        "claude",
+        "five_hour",
+        Some(0.95),
+        None,
+        None,
+        Some(&crate::rfc3339::millis(reset)),
+        Some("allowed"),
+        &crate::rfc3339::millis(t0),
+    )
+    .unwrap();
+    let clock = crate::clock::Clock::frozen(t0);
+    let inflight = HashMap::new();
+    let new_task = db.get_task("new-r").unwrap().unwrap();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &new_task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "grok"
+    );
+    let old = db.get_task("old-r").unwrap().unwrap();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &old, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
+}
+
+#[test]
+fn all_cooling_stays_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("acme-cool", "/repo", None).unwrap();
+    db.set_tried("acme-cool", Some("claude,grok")).unwrap();
+    db.set_status("acme-cool", "running").unwrap();
+    let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
+    db.set_cooldown("claude", &until).unwrap();
+    db.set_cooldown("grok", &until).unwrap();
+    let clock = crate::clock::Clock::system();
+    assert!(waiting_on_cooldown(&cfg, &db, &clock, None).unwrap());
+    assert_eq!(
+        settle_no_provider(&cfg, &db, "acme-cool", &clock).unwrap(),
+        "queued"
+    );
+    let task = db.get_task("acme-cool").unwrap().unwrap();
+    assert_eq!(task.status, "queued");
+    assert!(task.tried.as_deref().unwrap_or("").is_empty());
+}
+
+#[test]
+fn no_cooldown_and_no_provider_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("acme-done", "/repo", None).unwrap();
+    db.set_tried("acme-done", Some("claude,grok")).unwrap();
+    assert!(!waiting_on_cooldown(&cfg, &db, &crate::clock::Clock::system(), None).unwrap());
+    assert_eq!(
+        settle_no_provider(&cfg, &db, "acme-done", &crate::clock::Clock::system()).unwrap(),
+        "failed"
+    );
+}
+
+#[test]
+fn repo_inflight_counts_matching_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("demo-1-1", "/tmp/demo-1", Some(1)).unwrap();
+    db.upsert_task("demo-2-1", "/tmp/demo-2", Some(1)).unwrap();
+    let mut inflight = HashMap::new();
+    inflight.insert(
+        "demo-1-1".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 1,
+            run_id: 1,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    inflight.insert(
+        "demo-2-1".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 2,
+            run_id: 2,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    let entry = crate::config::RepoEntry {
+        name: "demo-1".into(),
+        path: std::path::PathBuf::from("/tmp/demo-1"),
+        github: "owner/demo-1".into(),
+        label: "for:atr".into(),
+        enabled: true,
+        branch_prefix: String::new(),
+        base: String::new(),
+        system_prompt_file: std::path::PathBuf::new(),
+        max_parallel: 1,
+        lessons: None,
+        shorthand: false,
+    };
+    assert_eq!(repo_inflight_count(&db, &inflight, &entry), 1);
+}
+
+#[test]
+fn order_runnable_prefers_in_window_then_same_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+cache_window = "1h"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        cli = cli,
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap();
+    shared.db.upsert_task("warm", "/repo", None).unwrap();
+    shared.db.upsert_task("batch", "/repo", None).unwrap();
+    shared.db.upsert_task("other", "/repo", None).unwrap();
+    shared.db.upsert_task("done-grok", "/repo", None).unwrap();
+    shared.db.set_status("warm", "waiting").unwrap();
+    shared.db.set_status("batch", "queued").unwrap();
+    shared.db.set_status("other", "queued").unwrap();
+    shared.db.set_status("done-grok", "done").unwrap();
+    shared
+        .db
+        .set_provider_session("warm", Some("claude"), Some("sid-warm"))
+        .unwrap();
+    shared
+        .db
+        .set_provider_session("batch", Some("grok"), None)
+        .unwrap();
+    shared
+        .db
+        .set_provider_session("other", Some("claude"), None)
+        .unwrap();
+    shared.db.enqueue_message("warm", "follow", "test").unwrap();
+    shared.db.enqueue_message("batch", "new", "test").unwrap();
+    shared.db.enqueue_message("other", "new", "test").unwrap();
+    let warm_run = shared.db.start_run("warm", "claude", "m").unwrap();
+    shared.db.finish_run(warm_run, "success", Some(0)).unwrap();
+    let grok_run = shared.db.start_run("done-grok", "grok", "m").unwrap();
+    shared.db.finish_run(grok_run, "success", Some(0)).unwrap();
+    let keys = order_runnable(&shared).unwrap();
+    assert_eq!(keys[0], "warm", "in-window follow-up first: {keys:?}");
+    assert_eq!(
+        keys[1], "batch",
+        "last finished provider batched next: {keys:?}"
+    );
+    assert_eq!(keys[2], "other", "{keys:?}");
+}
+
+fn class_cfg(dir: &std::path::Path, labels: &str) -> crate::config::Config {
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    crate::config::parse_config_toml(&format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+driver = "cursor"
+{labels}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+max_parallel = 1
+capabilities = ["browser"]
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+max_parallel = 1
+[[provider]]
+name = "cursor"
+kind = "cursor"
+cli = "{cli}"
+max_parallel = 1
+capabilities = ["browser"]
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+        cli = cli,
+    ))
+    .unwrap()
+}
+
+fn labelled(db: &Db, key: &str, labels: &str) -> crate::db::Task {
+    db.upsert_task(key, "/repo", None).unwrap();
+    db.set_task_labels(key, labels).unwrap();
+    db.get_task(key).unwrap().unwrap()
+}
+
+#[test]
+fn class_list_picks_the_first_usable_and_waits_when_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\n",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let clock = crate::clock::Clock::system();
+    let task = labelled(&db, "t", "atr:test");
+    let inflight = HashMap::new();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "grok",
+        "class order, not global claude-first"
+    );
+    let mut busy = HashMap::new();
+    busy.insert(
+        "other".into(),
+        InFlight {
+            provider: "grok".into(),
+            pid: 1,
+            run_id: 1,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    // grok is full and still on the list, so the next listed name is used.
+    assert_eq!(
+        pick_provider(&cfg, &db, &busy, &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
+    let only = class_cfg(
+        dir.path(),
+        "[labels.\"atr:test\"]\nproviders = [\"grok\"]\n",
+    );
+    assert!(
+        pick_provider(&only, &db, &busy, &task, &clock)
+            .unwrap()
+            .is_none(),
+        "the only listed provider is full; do not use claude or cursor"
+    );
+    db.set_enabled_override("grok", false).unwrap();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
+}
+
+#[test]
+fn non_strict_disabled_list_falls_through_and_strict_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let loose = class_cfg(
+        dir.path(),
+        "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\n",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.set_enabled_override("grok", false).unwrap();
+    db.set_enabled_override("claude", false).unwrap();
+    let clock = crate::clock::Clock::system();
+    let task = labelled(&db, "t", "atr:test");
+    let inflight = HashMap::new();
+    assert_eq!(
+        pick_provider(&loose, &db, &inflight, &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "cursor"
+    );
+    let strict = class_cfg(
+        dir.path(),
+        "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\nstrict = true\n",
+    );
+    assert!(pick_provider(&strict, &db, &inflight, &task, &clock)
+        .unwrap()
+        .is_none());
+    let why = strict_wait_reason(&strict, &db, &inflight, &task, &clock).unwrap();
+    assert!(why.contains("atr:test"), "{why}");
+    assert!(why.contains("strict"), "{why}");
+    assert!(why.contains("no provider left"), "{why}");
+}
+
+#[test]
+fn soft_hint_outside_a_strict_list_is_skipped_and_one_inside_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:code\"]\nproviders = [\"grok\", \"claude\"]\nstrict = true\n",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let clock = crate::clock::Clock::system();
+    let inflight = HashMap::new();
+    let mut outside = labelled(&db, "out", "atr:code");
+    db.set_provider_hint("out", "cursor").unwrap();
+    outside.provider_hint = "cursor".into();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &outside, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "grok"
+    );
+    let mut inside = labelled(&db, "in", "atr:code");
+    db.set_provider_hint("in", "claude").unwrap();
+    inside.provider_hint = "claude".into();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &inside, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
+    // A non-strict list still lets a soft hint outside the list win.
+    let loose = class_cfg(
+        dir.path(),
+        "[labels.\"atr:code\"]\nproviders = [\"grok\", \"claude\"]\n",
+    );
+    assert_eq!(
+        pick_provider(&loose, &db, &inflight, &outside, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "cursor"
+    );
+}
+
+#[test]
+fn driver_role_outside_a_strict_list_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\n",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("plan-1", "/repo", None).unwrap();
+    db.set_task_labels("plan-1", "atr:code").unwrap();
+    db.set_task_role("plan-1", "plan").unwrap();
+    let task = db.get_task("plan-1").unwrap().unwrap();
+    let clock = crate::clock::Clock::system();
+    assert_eq!(
+        pick_provider(&cfg, &db, &HashMap::new(), &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "grok"
+    );
+}
+
+#[tokio::test]
+async fn two_class_labels_never_start_and_show_in_status_and_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        r#"
+[labels."atr:test"]
+providers = ["claude", "grok"]
+[labels."atr:code"]
+providers = ["grok"]
+strict = true
+"#,
+    );
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap();
+    shared.db.upsert_task("both", "/repo", None).unwrap();
+    shared
+        .db
+        .set_task_labels("both", "atr:code, atr:test")
+        .unwrap();
+    shared.db.set_status("both", "queued").unwrap();
+    shared.db.enqueue_message("both", "do it", "test").unwrap();
+    dispatch_available(&shared).await.unwrap();
+    let both = shared.db.get_task("both").unwrap().unwrap();
+    assert_eq!(both.status, "needs_attention");
+    assert_eq!(
+        both.result_text,
+        "more than one class label: atr:code, atr:test (one allowed)"
+    );
+    assert!(shared.db.list_runs(Some("both")).unwrap().is_empty());
+    let status = shared.status_json();
+    let why = status["groups"]["failing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "both")
+        .unwrap()["why"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("one allowed"), "{why}");
+    let snap = crate::dashboard::snapshot(&shared);
+    let row = snap["finished"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "both")
+        .unwrap();
+    assert_eq!(row["result"], "needs_attention");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("atr:code, atr:test"));
+}
+
+#[test]
+fn strict_model_pin_still_wins_outside_the_class_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\n",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let mut task = labelled(&db, "pin", "atr:code");
+    db.set_provider_hint("pin", "cursor").unwrap();
+    db.set_model_override("pin", "gpt").unwrap();
+    task.provider_hint = "cursor".into();
+    task.model_override = "gpt".into();
+    assert_eq!(
+        pick_provider(
+            &cfg,
+            &db,
+            &HashMap::new(),
+            &task,
+            &crate::clock::Clock::system()
+        )
+        .unwrap()
+        .unwrap()
+        .name,
+        "cursor"
+    );
+}
+
+#[test]
+fn class_list_respects_needs_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:test\"]\nproviders = [\"grok\", \"claude\"]\nstrict = true\n",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let mut task = labelled(&db, "b", "atr:test");
+    db.set_task_needs("b", "browser").unwrap();
+    task.needs = "browser".into();
+    let clock = crate::clock::Clock::system();
+    assert_eq!(
+        pick_provider(&cfg, &db, &HashMap::new(), &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude",
+        "grok has no browser capability"
+    );
+    let only_grok = class_cfg(
+        dir.path(),
+        "[labels.\"atr:test\"]\nproviders = [\"grok\"]\nstrict = true\n",
+    );
+    assert!(
+        pick_provider(&only_grok, &db, &HashMap::new(), &task, &clock)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn assistant_list_is_unchanged_by_a_class_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\n",
+    );
+    cfg.telegram.assistant.providers = vec!["claude".into()];
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let mut task = labelled(&db, "tg42", "atr:code");
+    task.key = "tg42".into();
+    assert_eq!(
+        pick_provider(
+            &cfg,
+            &db,
+            &HashMap::new(),
+            &task,
+            &crate::clock::Clock::system()
+        )
+        .unwrap()
+        .unwrap()
+        .name,
+        "claude"
+    );
+}
+
+#[tokio::test]
+async fn failover_stops_at_the_end_of_a_strict_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        "[labels.\"atr:code\"]\nproviders = [\"grok\"]\nstrict = true\npriority = 10\n",
+    );
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    let task = labelled(&shared.db, "code-1", "atr:code");
+    let grok = cfg.provider("grok").unwrap().clone();
+    let result = runner::RunResult {
+        outcome: "failed".into(),
+        exit_code: Some(1),
+        session_id: None,
+        usage: Default::default(),
+        usage_raw: vec![],
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+    handle_failover(&shared, &cfg, &task.key, &grok, &result, 1, dir.path())
+        .await
+        .unwrap();
+    let after = shared.db.get_task("code-1").unwrap().unwrap();
+    assert_eq!(after.status, "failed", "claude is outside the strict list");
+    assert!(
+        after.result_text.contains("atr:code") && after.result_text.contains("strict"),
+        "{}",
+        after.result_text
+    );
+    assert_eq!(after.tried.as_deref(), Some("grok"));
+}
+
+#[test]
+fn order_runnable_starts_a_later_test_task_before_an_earlier_code_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(
+        dir.path(),
+        r#"
+[labels."atr:test"]
+providers = ["claude", "grok"]
+priority = 0
+[labels."atr:code"]
+providers = ["claude"]
+strict = true
+priority = 10
+"#,
+    );
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap();
+    shared.db.upsert_task("code-old", "/repo", None).unwrap();
+    shared.db.upsert_task("test-new", "/repo", None).unwrap();
+    shared.db.set_task_labels("code-old", "atr:code").unwrap();
+    shared.db.set_task_labels("test-new", "atr:test").unwrap();
+    shared.db.set_status("code-old", "queued").unwrap();
+    shared.db.set_status("test-new", "queued").unwrap();
+    shared
+        .db
+        .set_timestamps("code-old", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
+        .unwrap();
+    shared
+        .db
+        .set_timestamps("test-new", "2026-06-01T00:00:00Z", "2026-06-01T00:00:00Z")
+        .unwrap();
+    shared
+        .db
+        .enqueue_message("code-old", "code", "test")
+        .unwrap();
+    shared
+        .db
+        .enqueue_message("test-new", "test", "test")
+        .unwrap();
+    let keys = order_runnable(&shared).unwrap();
+    assert_eq!(
+        keys[0], "test-new",
+        "priority 0 before priority 10: {keys:?}"
+    );
+    assert_eq!(keys[1], "code-old", "{keys:?}");
+}
+
+#[test]
+fn ollama_same_model_is_serial() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[[provider]]
+name = "ol-a"
+kind = "opencode"
+preset = "ollama"
+model = "ollama/llama3.2"
+cli = "{cli}"
+max_parallel = 2
+[[provider]]
+name = "ol-b"
+kind = "opencode"
+preset = "ollama"
+model = "ollama/llama3.2"
+cli = "{cli}"
+max_parallel = 2
+[[provider]]
+name = "ol-c"
+kind = "opencode"
+preset = "ollama"
+model = "ollama/mistral"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        cli = cli,
+    );
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let a = cfg.provider("ol-a").unwrap();
+    let b = cfg.provider("ol-b").unwrap();
+    let c = cfg.provider("ol-c").unwrap();
+    assert!(a.is_ollama() && b.is_ollama() && c.is_ollama());
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let clock = crate::clock::Clock::system();
+    let mut inflight = HashMap::new();
+    inflight.insert(
+        "t1".into(),
+        InFlight {
+            provider: "ol-a".into(),
+            pid: 1,
+            run_id: 1,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert_eq!(
+        unavailable(&cfg, a, &db, &inflight, false, &clock).unwrap(),
+        Some("full")
+    );
+    assert_eq!(
+        unavailable(&cfg, b, &db, &inflight, false, &clock).unwrap(),
+        Some("full"),
+        "same Ollama model must be serial even on another provider name"
+    );
+    assert_eq!(
+        unavailable(&cfg, c, &db, &inflight, false, &clock).unwrap(),
+        None,
+        "a different Ollama model can run"
+    );
+}
+
+fn existing_true_cli() -> &'static str {
+    if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    }
+}
+
+fn shared_for_reconcile(dir: &std::path::Path) -> std::sync::Arc<Shared> {
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    let cli = existing_true_cli();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    Shared::from_config(dir.join("c.toml"), cfg).unwrap()
+}
+
+#[test]
+fn fail_claimed_marks_running_task_failed_with_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    shared.db.upsert_task("task-etc", "/etc", None).unwrap();
+    shared.db.set_status("task-etc", "running").unwrap();
+    fail_claimed(
+        &shared,
+        "task-etc",
+        &anyhow::anyhow!("/etc is not a git repository"),
+    );
+    let t = shared.db.get_task("task-etc").unwrap().unwrap();
+    assert_eq!(t.status, "failed");
+    assert!(
+        t.result_text.contains("not a git repository"),
+        "{}",
+        t.result_text
+    );
+}
+
+fn shared_with_cli(dir: &std::path::Path, cli: &str) -> std::sync::Arc<Shared> {
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    Shared::from_config(dir.join("c.toml"), cfg).unwrap()
+}
+
+/// A stand-in "CLI" in its own process group, so killing its group can
+/// never reach the test runner.
+fn spawn_sleeper() -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+fn wait_exit(child: &mut std::process::Child, ms: u64) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn reap_orphans_at_start_kills_left_over_cli_and_selfheal_requeues() {
+    // Regression (#5 item 5): serve was SIGKILLed while a CLI ran in its
+    // own process group; the task stayed `running` forever.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/bin/sleep");
+    let mut child = spawn_sleeper();
+    shared.db.upsert_task("task-left", "/etc", None).unwrap();
+    shared.db.set_status("task-left", "running").unwrap();
+    let run = shared.db.start_run("task-left", "claude", "").unwrap();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    // Previous serve is gone: clear the test-process owner stamp so this
+    // looks like a leftover CLI after SIGKILL of serve.
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-left", None).unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 1);
+    assert!(wait_exit(&mut child, 5000), "orphaned CLI must be killed");
+    assert!(reconcile(&shared).unwrap() >= 1);
+    let t = shared.db.get_task("task-left").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+    assert!(
+        t.result_text.contains("re-queued once") || t.result_text.contains("orphaned"),
+        "{}",
+        t.result_text
+    );
+    assert!(shared.db.open_runs().unwrap().is_empty());
+}
+
+#[test]
+fn reap_orphans_at_start_leaves_unrelated_or_inflight_pids_alone() {
+    // A reused PID that is not the provider's CLI must never be killed,
+    // and neither may a run this serve is still tracking.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/bin/true");
+    let mut child = spawn_sleeper();
+    shared.db.upsert_task("task-reused", "/etc", None).unwrap();
+    let run = shared.db.start_run("task-reused", "claude", "").unwrap();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert!(child.try_wait().unwrap().is_none(), "unrelated PID killed");
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let shared2 = shared_with_cli(dir2.path(), "/bin/sleep");
+    shared2.db.upsert_task("task-live", "/etc", None).unwrap();
+    let run2 = shared2.db.start_run("task-live", "claude", "").unwrap();
+    shared2.db.set_run_pid(run2, child.id()).unwrap();
+    crate::util::lock_or_recover(&shared2.inflight).insert(
+        "task-live".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: child.id(),
+            run_id: run2,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert_eq!(reap_orphans_at_start(&shared2).unwrap(), 0);
+    assert_eq!(reconcile(&shared2).unwrap(), 0);
+    assert!(child.try_wait().unwrap().is_none(), "in-flight CLI killed");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn reap_orphans_at_start_spares_live_tui_owner() {
+    // Serve restart must not kill a CLI owned by a live TUI / ask process.
+    let dir = tempfile::tempdir().unwrap();
+    let tui = shared_with_cli(dir.path(), "/bin/sleep");
+    let mut child = spawn_sleeper();
+    tui.db.upsert_task("cli-default", "/etc", None).unwrap();
+    tui.db.set_status("cli-default", "running").unwrap();
+    let run = tui.db.start_run("cli-default", "claude", "").unwrap();
+    tui.db.set_run_pid(run, child.id()).unwrap();
+    assert!(tui.db.list_runs(Some("cli-default")).unwrap()[0].owner_alive());
+
+    let serve = Shared::from_config(
+        dir.path().join("c.toml"),
+        crate::util::read_or_recover(&tui.config).clone(),
+    )
+    .unwrap();
+    assert!(
+        crate::util::lock_or_recover(&serve.inflight).is_empty(),
+        "new serve process has empty inflight"
+    );
+    assert_eq!(reap_orphans_at_start(&serve).unwrap(), 0);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "live TUI CLI must not be killed"
+    );
+    assert_eq!(reconcile(&serve).unwrap(), 0);
+    let t = serve.db.get_task("cli-default").unwrap().unwrap();
+    assert_eq!(t.status, "running");
+    assert!(serve.db.open_run_for_task("cli-default").unwrap().is_some());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn reap_orphans_at_start_still_reaps_dead_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/bin/sleep");
+    let mut child = spawn_sleeper();
+    shared.db.upsert_task("cli-dead", "/etc", None).unwrap();
+    shared.db.set_status("cli-dead", "running").unwrap();
+    let run = shared.db.start_run("cli-dead", "claude", "").unwrap();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    shared
+        .db
+        .set_run_owner(
+            run,
+            Some(&crate::owner::OwnerId {
+                pid: 1_999_999_999,
+                started: "1".into(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 1);
+    assert!(wait_exit(&mut child, 5000), "dead-owner CLI must be killed");
+}
+
+fn live_owner_child(child: &std::process::Child) -> crate::owner::OwnerId {
+    let pid = i64::from(child.id());
+    crate::owner::OwnerId {
+        pid,
+        started: crate::owner::process_start_token(pid).expect("child start token"),
+    }
+}
+
+#[test]
+fn reconcile_spares_live_tui_run_without_cli_pid() {
+    // Window between start_run and set_run_pid: serve must not mark failed.
+    // TUI is a different live process (a sleeper), not this test binary.
+    let dir = tempfile::tempdir().unwrap();
+    let mut tui_proc = spawn_sleeper();
+    let tui_owner = live_owner_child(&tui_proc);
+    let tui = shared_for_reconcile(dir.path());
+    tui.db.upsert_task("cli-default", "/etc", None).unwrap();
+    tui.db.set_status("cli-default", "running").unwrap();
+    let run = tui.db.start_run("cli-default", "grok", "m").unwrap();
+    tui.db.set_run_owner(run, Some(&tui_owner)).unwrap();
+    tui.db
+        .set_task_owner("cli-default", Some(&tui_owner))
+        .unwrap();
+    assert!(tui.db.list_runs(Some("cli-default")).unwrap()[0].owner_alive());
+
+    let serve = Shared::from_config(
+        dir.path().join("c.toml"),
+        crate::util::read_or_recover(&tui.config).clone(),
+    )
+    .unwrap();
+    assert!(!reclaim_dead_open_run(&serve, "cli-default").unwrap());
+    assert_eq!(reconcile(&serve).unwrap(), 0);
+    assert_eq!(
+        serve.db.get_task("cli-default").unwrap().unwrap().status,
+        "running"
+    );
+    assert!(serve.db.open_run_for_task("cli-default").unwrap().is_some());
+    let _ = tui_proc.kill();
+    let _ = tui_proc.wait();
+}
+
+#[test]
+fn reconcile_spares_running_tui_task_with_live_owner_no_run() {
+    // Window between claim_task and start_run.
+    let dir = tempfile::tempdir().unwrap();
+    let mut tui_proc = spawn_sleeper();
+    let tui_owner = live_owner_child(&tui_proc);
+    let tui = shared_for_reconcile(dir.path());
+    tui.db.upsert_task("cli-work", "/etc", None).unwrap();
+    tui.db.set_status("cli-work", "queued").unwrap();
+    assert!(tui.db.claim_task("cli-work").unwrap());
+    tui.db.set_task_owner("cli-work", Some(&tui_owner)).unwrap();
+    assert!(tui.db.task_owner_alive("cli-work").unwrap());
+    assert!(tui.db.open_run_for_task("cli-work").unwrap().is_none());
+
+    let serve = Shared::from_config(
+        dir.path().join("c.toml"),
+        crate::util::read_or_recover(&tui.config).clone(),
+    )
+    .unwrap();
+    assert_eq!(reconcile(&serve).unwrap(), 0);
+    assert_eq!(
+        serve.db.get_task("cli-work").unwrap().unwrap().status,
+        "running"
+    );
+    let _ = tui_proc.kill();
+    let _ = tui_proc.wait();
+}
+
+#[test]
+fn reconcile_leaves_held_and_retry_for_live_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tui_proc = spawn_sleeper();
+    let tui_owner = live_owner_child(&tui_proc);
+    let tui = shared_for_reconcile(dir.path());
+
+    tui.db.upsert_task("held-1", "/etc", None).unwrap();
+    tui.db.set_status("held-1", "held").unwrap();
+    tui.db.set_hold("held-1", "after b failed", true).unwrap();
+    tui.db.enqueue_message("held-1", "go", "cli").unwrap();
+    let run = tui.db.start_run("held-1", "claude", "").unwrap();
+    tui.db.set_run_owner(run, Some(&tui_owner)).unwrap();
+    tui.db.set_task_owner("held-1", Some(&tui_owner)).unwrap();
+
+    tui.db.upsert_task("retry-1", "/etc", None).unwrap();
+    tui.db
+        .set_retry("retry-1", 1, Some("2099-01-01T00:00:00.000Z"), "overloaded")
+        .unwrap();
+    tui.db.enqueue_message("retry-1", "go", "cli").unwrap();
+    tui.db.set_task_owner("retry-1", Some(&tui_owner)).unwrap();
+
+    let serve = Shared::from_config(
+        dir.path().join("c.toml"),
+        crate::util::read_or_recover(&tui.config).clone(),
+    )
+    .unwrap();
+    assert_eq!(reap_orphans_at_start(&serve).unwrap(), 0);
+    assert_eq!(reconcile(&serve).unwrap(), 0);
+    let held = serve.db.get_task("held-1").unwrap().unwrap();
+    assert_eq!(held.status, "held");
+    assert_eq!(held.hold_reason, "after b failed");
+    assert!(serve.db.open_run_for_task("held-1").unwrap().is_some());
+    assert!(!requeue_if_pending(&serve, "held-1").unwrap());
+    assert_eq!(serve.db.get_task("held-1").unwrap().unwrap().status, "held");
+    let retry = serve.db.get_task("retry-1").unwrap().unwrap();
+    assert_eq!(retry.status, "queued");
+    assert_eq!(retry.retry_attempt, 1);
+    assert_eq!(retry.retry_reason, "overloaded");
+    let _ = tui_proc.kill();
+    let _ = tui_proc.wait();
+}
+
+#[test]
+fn reconcile_still_fails_when_tui_owner_is_dead() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    shared.db.upsert_task("cli-gone", "/etc", None).unwrap();
+    shared.db.set_status("cli-gone", "running").unwrap();
+    let run = shared.db.start_run("cli-gone", "claude", "m").unwrap();
+    shared
+        .db
+        .set_run_owner(
+            run,
+            Some(&crate::owner::OwnerId {
+                pid: 1_999_999_999,
+                started: "1".into(),
+            }),
+        )
+        .unwrap();
+    shared
+        .db
+        .set_task_owner(
+            "cli-gone",
+            Some(&crate::owner::OwnerId {
+                pid: 1_999_999_999,
+                started: "1".into(),
+            }),
+        )
+        .unwrap();
+    assert!(reclaim_dead_open_run(&shared, "cli-gone").unwrap());
+    let t = shared.db.get_task("cli-gone").unwrap().unwrap();
+    assert_eq!(t.status, "failed");
+    assert!(
+        t.result_text.contains("orphaned") || t.result_text.contains("process gone"),
+        "{}",
+        t.result_text
+    );
+}
+
+#[test]
+fn unavailable_counts_live_foreign_owner_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let tui = shared_with_cli(dir.path(), existing_true_cli());
+    tui.db.upsert_task("cli-default", "/etc", None).unwrap();
+    tui.db.start_run("cli-default", "claude", "").unwrap();
+    let serve = Shared::from_config(
+        dir.path().join("c.toml"),
+        crate::util::read_or_recover(&tui.config).clone(),
+    )
+    .unwrap();
+    let cfg = crate::util::read_or_recover(&serve.config).clone();
+    let p = cfg.provider("claude").unwrap();
+    let clock = crate::clock::Clock::system();
+    let inflight = HashMap::new();
+    assert_eq!(
+        unavailable(&cfg, p, &serve.db, &inflight, false, &clock).unwrap(),
+        Some("full"),
+        "a live TUI run must fill max_parallel=1 for serve"
+    );
+}
+
+#[test]
+fn reconcile_fails_open_run_whose_pid_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/bin/sleep");
+    let mut child = spawn_sleeper();
+    let pid = child.id();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    shared.db.upsert_task("task-gone", "/etc", None).unwrap();
+    shared.db.set_status("task-gone", "running").unwrap();
+    let run = shared.db.start_run("task-gone", "claude", "").unwrap();
+    shared.db.set_run_pid(run, pid).unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-gone", None).unwrap();
+    assert!(reconcile(&shared).unwrap() >= 1);
+    let t = shared.db.get_task("task-gone").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+    assert!(
+        t.result_text.contains("re-queued once") || t.result_text.contains("process gone"),
+        "{}",
+        t.result_text
+    );
+    let runs = shared.db.list_runs(Some("task-gone")).unwrap();
+    assert_eq!(
+        runs.iter()
+            .find(|r| r.id == run)
+            .unwrap()
+            .outcome
+            .as_deref(),
+        Some("reaped")
+    );
+}
+
+#[test]
+fn reconcile_reaps_orphaned_running_task_without_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    shared.db.upsert_task("task-orphan", "/etc", None).unwrap();
+    shared.db.set_status("task-orphan", "running").unwrap();
+    shared.db.set_task_owner("task-orphan", None).unwrap();
+    let n = reconcile(&shared).unwrap();
+    assert!(n >= 1, "expected to reap orphaned running task");
+    let t = shared.db.get_task("task-orphan").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+    assert!(
+        t.result_text.contains("re-queued once")
+            || t.result_text.contains("orphaned")
+            || t.result_text.contains("setup"),
+        "{}",
+        t.result_text
+    );
+}
+
+fn orphaned_running_with_worktree(shared: &Shared, key: &str, worktree: &std::path::Path) -> i64 {
+    std::fs::create_dir_all(worktree).unwrap();
+    shared.db.upsert_task(key, "/etc", None).unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    shared
+        .db
+        .set_worktree(key, &worktree.display().to_string())
+        .unwrap();
+    let run = shared.db.start_run(key, "claude", "").unwrap();
+    shared.db.set_run_pid(run, 1_999_999_999).unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner(key, None).unwrap();
+    run
+}
+
+#[test]
+fn recover_restart_orphans_resumes_once_with_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let wt = dir.path().join("wt");
+    let run = orphaned_running_with_worktree(&shared, "task-resume", &wt);
+
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+    assert_eq!(reconcile(&shared).unwrap(), 0);
+    let t = shared.db.get_task("task-resume").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+    assert!(
+        t.result_text.contains("atr restart") && t.result_text.contains("resuming"),
+        "{}",
+        t.result_text
+    );
+    let pending = shared.db.pending_messages("task-resume").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].body, prompt::RESTART_CONTINUE);
+    assert_eq!(pending[0].source, "restart");
+    let runs = shared.db.list_runs(Some("task-resume")).unwrap();
+    let finished = runs.iter().find(|r| r.id == run).unwrap();
+    assert_eq!(finished.outcome.as_deref(), Some("restarted"));
+    assert_eq!(
+        prompt::turn_preamble(finished.outcome.as_deref()),
+        Some(prompt::RESTART_PREAMBLE)
+    );
+    assert!(prompt::RESTART_PREAMBLE.contains("atr restart"));
+    assert!(prompt::RESTART_PREAMBLE.contains("git push"));
+}
+
+#[test]
+fn restart_resume_keeps_its_pool_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let repo = dir.path().join("ios");
+    std::fs::create_dir_all(&repo).unwrap();
+    let slot0 = worktree::pool_slot_path(dir.path(), &repo, "claude", 0);
+    let slot1 = worktree::pool_slot_path(dir.path(), &repo, "claude", 1);
+    std::fs::create_dir_all(&slot0).unwrap();
+    shared
+        .db
+        .upsert_task("mini-299-fa2180dd-ios", &repo.display().to_string(), None)
+        .unwrap();
+    shared
+        .db
+        .set_status("mini-299-fa2180dd-ios", "running")
+        .unwrap();
+    shared
+        .db
+        .set_worktree("mini-299-fa2180dd-ios", &slot0.display().to_string())
+        .unwrap();
+    let run = shared
+        .db
+        .start_run("mini-299-fa2180dd-ios", "claude", "")
+        .unwrap();
+    shared.db.set_run_pid(run, 1_999_999_999).unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared
+        .db
+        .set_task_owner("mini-299-fa2180dd-ios", None)
+        .unwrap();
+
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+    let resumed = shared
+        .db
+        .get_task("mini-299-fa2180dd-ios")
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.status, "queued");
+
+    shared
+        .db
+        .upsert_task("mini-282-05f5f64e-ios", &repo.display().to_string(), None)
+        .unwrap();
+    shared
+        .db
+        .set_status("mini-282-05f5f64e-ios", "running")
+        .unwrap();
+    let other = prepare_pool_slot(
+        &shared.db,
+        dir.path(),
+        &repo,
+        "claude",
+        "mini-282-05f5f64e-ios",
+        None,
+        2,
+        &[],
+    )
+    .unwrap();
+    let (slot, dest) = other.expect("second task gets the free slot");
+    assert_eq!(slot, 1);
+    assert_eq!(dest, slot1);
+
+    let again = prepare_pool_slot(
+        &shared.db,
+        dir.path(),
+        &repo,
+        "claude",
+        "mini-299-fa2180dd-ios",
+        Some(&slot0),
+        2,
+        &[],
+    )
+    .unwrap();
+    let (slot, dest) = again.expect("resumed task keeps claude-0");
+    assert_eq!(slot, 0);
+    assert_eq!(dest, slot0);
+}
+
+#[test]
+fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let repo = dir.path().join("ios");
+    std::fs::create_dir_all(&repo).unwrap();
+    let slot0 = worktree::pool_slot_path(dir.path(), &repo, "claude", 0);
+    shared
+        .db
+        .upsert_task("mini-299-fa2180dd-ios", &repo.display().to_string(), None)
+        .unwrap();
+    shared
+        .db
+        .set_status("mini-299-fa2180dd-ios", "running")
+        .unwrap();
+    shared
+        .db
+        .set_worktree("mini-299-fa2180dd-ios", &slot0.display().to_string())
+        .unwrap();
+    shared
+        .db
+        .upsert_task("mini-282-05f5f64e-ios", &repo.display().to_string(), None)
+        .unwrap();
+    shared
+        .db
+        .set_status("mini-282-05f5f64e-ios", "running")
+        .unwrap();
+    shared
+        .db
+        .set_worktree("mini-282-05f5f64e-ios", &slot0.display().to_string())
+        .unwrap();
+    assert_eq!(
+        prepare_pool_slot(
+            &shared.db,
+            dir.path(),
+            &repo,
+            "claude",
+            "mini-282-05f5f64e-ios",
+            Some(&slot0),
+            2,
+            &[],
+        )
+        .unwrap()
+        .map(|(slot, _)| slot),
+        Some(1),
+        "B must not be handed the worktree A is running in"
+    );
+    let owner = shared
+        .db
+        .worktree_blocked_by(&slot0, "mini-282-05f5f64e-ios", &[])
+        .unwrap();
+    assert_eq!(owner.as_deref(), Some("mini-299-fa2180dd-ios"));
+}
+
+#[test]
+fn recover_restart_orphans_second_restart_or_missing_worktree_or_prepare_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let wt = dir.path().join("wt");
+    orphaned_running_with_worktree(&shared, "task-again", &wt);
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+
+    // The resumed turn is now in flight and serve dies again.
+    shared.db.set_status("task-again", "running").unwrap();
+    let run2 = shared.db.start_run("task-again", "claude", "").unwrap();
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages("task-again")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    shared.db.mark_consumed(&ids, run2).unwrap();
+    shared.db.set_run_pid(run2, 1_999_999_998).unwrap();
+    shared.db.set_run_owner(run2, None).unwrap();
+    shared.db.set_task_owner("task-again", None).unwrap();
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 0);
+    assert!(reconcile(&shared).unwrap() >= 1);
+    let t = shared.db.get_task("task-again").unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention");
+    assert!(
+        t.result_text.contains("after one automatic re-queue")
+            || t.result_text.contains("orphaned")
+            || t.result_text.contains("process gone"),
+        "{}",
+        t.result_text
+    );
+
+    let miss_dir = dir.path().join("miss");
+    std::fs::create_dir_all(&miss_dir).unwrap();
+    let missing = shared_for_reconcile(&miss_dir);
+    missing
+        .db
+        .upsert_task("task-gone-wt", "/etc", None)
+        .unwrap();
+    missing.db.set_status("task-gone-wt", "running").unwrap();
+    missing
+        .db
+        .set_worktree("task-gone-wt", "/no/such/worktree")
+        .unwrap();
+    let run = missing.db.start_run("task-gone-wt", "claude", "").unwrap();
+    missing.db.set_run_pid(run, 1_999_999_997).unwrap();
+    missing.db.set_run_owner(run, None).unwrap();
+    missing.db.set_task_owner("task-gone-wt", None).unwrap();
+    assert_eq!(recover_restart_orphans(&missing).unwrap(), 0);
+    assert!(reconcile(&missing).unwrap() >= 1);
+    let t = missing.db.get_task("task-gone-wt").unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention");
+    assert!(
+        t.result_text.contains("worktree missing") || t.result_text.contains("orphaned"),
+        "{}",
+        t.result_text
+    );
+
+    let prep_dir = dir.path().join("prep");
+    std::fs::create_dir_all(&prep_dir).unwrap();
+    let prep = shared_for_reconcile(&prep_dir);
+    let prep_wt = dir.path().join("prep-wt");
+    std::fs::create_dir_all(&prep_wt).unwrap();
+    prep.db.upsert_task("task-prep", "/etc", None).unwrap();
+    prep.db.set_status("task-prep", "running").unwrap();
+    prep.db
+        .set_worktree("task-prep", &prep_wt.display().to_string())
+        .unwrap();
+    prep.db.set_task_owner("task-prep", None).unwrap();
+    assert_eq!(recover_restart_orphans(&prep).unwrap(), 0);
+    assert!(reconcile(&prep).unwrap() >= 1);
+    let t = prep.db.get_task("task-prep").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+    assert!(
+        t.result_text.contains("re-queued once")
+            || t.result_text.contains("orphaned")
+            || t.result_text.contains("setup"),
+        "{}",
+        t.result_text
+    );
+}
+
+#[test]
+fn recover_restart_orphans_respects_config_off_and_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    crate::util::write_or_recover(&shared.config).restart.resume = false;
+    let wt = dir.path().join("wt");
+    orphaned_running_with_worktree(&shared, "task-off", &wt);
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 0);
+    assert!(reconcile(&shared).unwrap() >= 1);
+    assert_eq!(
+        shared.db.get_task("task-off").unwrap().unwrap().status,
+        "queued",
+        "selfheal still re-queues once when [restart] resume is off"
+    );
+
+    let held_dir = dir.path().join("held");
+    std::fs::create_dir_all(&held_dir).unwrap();
+    let held = shared_for_reconcile(&held_dir);
+    let held_wt = dir.path().join("held-wt");
+    orphaned_running_with_worktree(&held, "held-1", &held_wt);
+    held.db.set_status("held-1", "held").unwrap();
+    held.db.set_hold("held-1", "after b failed", true).unwrap();
+    assert_eq!(held.db.get_task("held-1").unwrap().unwrap().status, "held");
+    assert_eq!(recover_restart_orphans(&held).unwrap(), 0);
+    let _ = reconcile(&held).unwrap();
+    let t = held.db.get_task("held-1").unwrap().unwrap();
+    assert_eq!(t.status, "held");
+    assert_eq!(t.hold_reason, "after b failed");
+}
+
+#[test]
+fn selfheal_reap_off_still_fails_dead_open_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    crate::util::write_or_recover(&shared.config).selfheal.reap = false;
+    let wt = dir.path().join("wt");
+    orphaned_running_with_worktree(&shared, "task-off-heal", &wt);
+    assert!(reconcile(&shared).unwrap() >= 1);
+    let t = shared.db.get_task("task-off-heal").unwrap().unwrap();
+    assert_eq!(t.status, "failed");
+    assert!(
+        t.result_text.contains("orphaned") || t.result_text.contains("process gone"),
+        "{}",
+        t.result_text
+    );
+}
+
+#[test]
+fn reclaim_dead_open_run_reclaims_this_process_leftover_without_cli() {
+    // A stale open run stamped with this process (crash after start_run,
+    // or a test fixture) must not block the next TUI turn.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    shared.db.upsert_task("cli-default", "", None).unwrap();
+    shared.db.set_status("cli-default", "running").unwrap();
+    let run = shared.db.start_run("cli-default", "grok", "m").unwrap();
+    shared.db.set_run_pid(run, 1_999_999_999).unwrap();
+    assert!(reclaim_dead_open_run(&shared, "cli-default").unwrap());
+    assert!(shared
+        .db
+        .open_run_for_task("cli-default")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn reclaim_dead_open_run_requeues_pending_without_clobbering_result_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    shared.db.upsert_task("cli-default", "", None).unwrap();
+    shared.db.set_status("cli-default", "failed").unwrap();
+    shared
+        .db
+        .set_task_result(
+            "cli-default",
+            "That looks like a stray keystroke — nothing for me to act on. What did you want to do?",
+            "",
+            None,
+        )
+        .unwrap();
+    let run = shared
+        .db
+        .start_run("cli-default", "grok", "Available")
+        .unwrap();
+    shared.db.set_run_pid(run, 1_999_999_999).unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("cli-default", None).unwrap();
+    shared
+        .db
+        .enqueue_message("cli-default", "what can you do for me?", "cli")
+        .unwrap();
+    assert!(shared
+        .db
+        .open_run_for_task("cli-default")
+        .unwrap()
+        .is_some());
+    assert!(reclaim_dead_open_run(&shared, "cli-default").unwrap());
+    assert!(shared
+        .db
+        .open_run_for_task("cli-default")
+        .unwrap()
+        .is_none());
+    let t = shared.db.get_task("cli-default").unwrap().unwrap();
+    assert!(
+        t.result_text.contains("stray keystroke"),
+        "do not clobber older success: {}",
+        t.result_text
+    );
+    assert!(requeue_if_pending(&shared, "cli-default").unwrap());
+    assert_eq!(
+        shared.db.get_task("cli-default").unwrap().unwrap().status,
+        "queued"
+    );
+    assert_eq!(shared.db.pending_messages("cli-default").unwrap().len(), 1);
+}
+
+#[test]
+fn provider_hint_wins_over_config_order() {
+    // Regression: `atr add --provider grok` must go to grok even though
+    // claude is first in the order and idle.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("hint-1", "/repo", None).unwrap();
+    db.set_provider_hint("hint-1", "grok").unwrap();
+    let clock = crate::clock::Clock::system();
+    let inflight = HashMap::new();
+    let t = db.get_task("hint-1").unwrap().unwrap();
+    let picked = pick_provider(&cfg, &db, &inflight, &t, &clock)
+        .unwrap()
+        .expect("grok");
+    assert_eq!(picked.name, "grok");
+    // Already tried: falls back to the normal order.
+    db.set_tried("hint-1", Some("grok")).unwrap();
+    let t = db.get_task("hint-1").unwrap().unwrap();
+    let picked = pick_provider(&cfg, &db, &inflight, &t, &clock)
+        .unwrap()
+        .expect("claude");
+    assert_eq!(picked.name, "claude");
+    // Unknown hint is ignored rather than stalling the task.
+    db.upsert_task("hint-2", "/repo", None).unwrap();
+    db.set_provider_hint("hint-2", "nope").unwrap();
+    let t = db.get_task("hint-2").unwrap().unwrap();
+    let picked = pick_provider(&cfg, &db, &inflight, &t, &clock)
+        .unwrap()
+        .expect("claude");
+    assert_eq!(picked.name, "claude");
+}
+
+fn fake_cli(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join(name);
+    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn needs_cfg(dir: &std::path::Path, desktop_check: &str) -> crate::config::Config {
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+desktop_check = "{check}"
+[github]
+poll_interval = "60s"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{a}"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{b}"
+capabilities = "browser"
+[[provider]]
+name = "desk"
+kind = "codex"
+cli = "{c}"
+capabilities = ["browser", "desktop"]
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+        check = desktop_check,
+        a = fake_cli(dir, "fake-claude").display(),
+        b = fake_cli(dir, "fake-grok").display(),
+        c = fake_cli(dir, "fake-codex").display(),
+    );
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    crate::config::Config::from_raw(raw).unwrap()
+}
+
+fn pick_name(cfg: &crate::config::Config, db: &Db, key: &str) -> Option<String> {
+    let t = db.get_task(key).unwrap().unwrap();
+    pick_provider(cfg, db, &HashMap::new(), &t, &crate::clock::Clock::system())
+        .unwrap()
+        .map(|p| p.name)
+}
+
+#[test]
+fn needs_route_to_capable_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = needs_cfg(dir.path(), "true");
+    assert_eq!(cfg.provider("grok").unwrap().capabilities, vec!["browser"]);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("plain", "/repo", None).unwrap();
+    assert_eq!(pick_name(&cfg, &db, "plain").as_deref(), Some("claude"));
+
+    db.upsert_task("web", "/repo", None).unwrap();
+    db.set_task_needs("web", "browser").unwrap();
+    assert_eq!(pick_name(&cfg, &db, "web").as_deref(), Some("grok"));
+
+    // A hint for an incapable provider is ignored.
+    db.set_provider_hint("web", "claude").unwrap();
+    assert_eq!(pick_name(&cfg, &db, "web").as_deref(), Some("grok"));
+
+    // GitHub `needs:browser` label works without stored needs.
+    db.upsert_task("gh", "/repo", None).unwrap();
+    db.set_task_labels("gh", "for:atr,needs:browser").unwrap();
+    assert_eq!(pick_name(&cfg, &db, "gh").as_deref(), Some("grok"));
+
+    db.upsert_task("gui", "/repo", None).unwrap();
+    db.set_task_needs("gui", "desktop").unwrap();
+    assert_eq!(pick_name(&cfg, &db, "gui").as_deref(), Some("desk"));
+
+    // No capable provider left: wait instead of using an incapable one.
+    db.set_tried("web", Some("grok,desk")).unwrap();
+    assert_eq!(pick_name(&cfg, &db, "web"), None);
+}
+
+#[test]
+fn desktop_tasks_wait_for_unlocked_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("session-unlocked");
+    // Fake session probe: ready only while the flag file exists.
+    let probe = dir.path().join("fake-session");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&probe, format!("#!/bin/sh\ntest -e '{}'\n", flag.display())).unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let locked = needs_cfg(dir.path(), &probe.display().to_string());
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("gui", "/repo", None).unwrap();
+    db.set_task_needs("gui", "desktop").unwrap();
+    db.upsert_task("web", "/repo", None).unwrap();
+    db.set_task_needs("web", "browser").unwrap();
+    assert_eq!(pick_name(&locked, &db, "gui"), None, "locked: wait");
+    // Browser tasks don't need the graphical session.
+    assert_eq!(pick_name(&locked, &db, "web").as_deref(), Some("grok"));
+
+    std::fs::write(&flag, "").unwrap();
+    // Different command string so the short probe cache is bypassed.
+    let unlocked = needs_cfg(dir.path(), &format!("sh {}", probe.display()));
+    assert_eq!(pick_name(&unlocked, &db, "gui").as_deref(), Some("desk"));
+}
+
+fn model_pin_task(db: &Db, key: &str) -> crate::db::Task {
+    db.upsert_task(key, "/repo", None).unwrap();
+    db.set_provider_hint(key, "grok").unwrap();
+    db.set_model_override(key, "grok-override-9").unwrap();
+    db.get_task(key).unwrap().unwrap()
+}
+
+fn pick(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    t: &crate::db::Task,
+) -> Option<String> {
+    pick_provider(cfg, db, inflight, t, &crate::clock::Clock::system())
+        .unwrap()
+        .map(|p| p.name)
+}
+
+#[test]
+fn model_pin_runs_on_its_provider_ignoring_order_and_stale_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let t = model_pin_task(&db, "pin-1");
+    let none = HashMap::new();
+    assert_eq!(pick(&cfg, &db, &none, &t).as_deref(), Some("grok"));
+    assert_eq!(strict_provider(&t), Some("grok"));
+    // An older soft run on claude, or a `tried` left by it, changes nothing.
+    db.set_provider_session("pin-1", Some("claude"), Some("sid"))
+        .unwrap();
+    db.set_tried("pin-1", Some("grok")).unwrap();
+    let t = db.get_task("pin-1").unwrap().unwrap();
+    assert_eq!(pick(&cfg, &db, &none, &t).as_deref(), Some("grok"));
+}
+
+#[test]
+fn model_pin_waits_while_its_provider_is_busy_cooling_or_degraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_provider_cfg(dir.path(), 10_000.0);
+    cfg.providers[1].max_parallel = 1;
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let t = model_pin_task(&db, "pin-2");
+
+    let mut busy = HashMap::new();
+    busy.insert(
+        "other".to_string(),
+        InFlight {
+            provider: "grok".into(),
+            pid: 0,
+            run_id: 0,
+            kill: Arc::new(Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert_eq!(
+        pick(&cfg, &db, &busy, &t),
+        None,
+        "claude is free but not allowed"
+    );
+
+    let none = HashMap::new();
+    let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
+    db.set_cooldown("grok", &until).unwrap();
+    assert_eq!(pick(&cfg, &db, &none, &t), None);
+    // A session on it does not skip the wait.
+    db.set_provider_session("pin-2", Some("grok"), Some("sid"))
+        .unwrap();
+    let t = db.get_task("pin-2").unwrap().unwrap();
+    assert_eq!(pick(&cfg, &db, &none, &t), None);
+    db.set_cooldown("grok", "2000-01-01T00:00:00Z").unwrap();
+
+    db.set_degraded_until("grok", Some(&until)).unwrap();
+    assert_eq!(pick(&cfg, &db, &none, &t), None);
+}
+
+#[test]
+fn model_pin_reports_why_its_provider_cannot_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let t = model_pin_task(&db, "pin-3");
+    assert_eq!(strict_pin_unusable(&cfg, &db, &t), None);
+    cfg.providers[1].enabled = false;
+    assert_eq!(
+        strict_pin_unusable(&cfg, &db, &t).as_deref(),
+        Some("provider grok is disabled")
+    );
+    assert_eq!(pick(&cfg, &db, &HashMap::new(), &t), None);
+}
+
+#[test]
+fn provider_hint_without_a_model_is_not_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.upsert_task("soft-1", "/repo", None).unwrap();
+    db.set_provider_hint("soft-1", "grok").unwrap();
+    let t = db.get_task("soft-1").unwrap().unwrap();
+    assert!(!strictly_pinned(&t));
+    assert_eq!(strict_provider(&t), None);
+    cfg.providers[1].enabled = false;
+    assert_eq!(
+        pick(&cfg, &db, &HashMap::new(), &t).as_deref(),
+        Some("claude")
+    );
+}
+
+#[test]
+fn assistant_stall_leaves_provider_health_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        cli = cli,
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    shared.db.upsert_task("tg42", "/repo", None).unwrap();
+    shared.db.set_status("tg42", "running").unwrap();
+    let run = shared.db.start_run("tg42", "grok", "").unwrap();
+    shared.db.enqueue_message("tg42", "hi", "telegram").unwrap();
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages("tg42")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    shared.db.mark_consumed(&ids, run).unwrap();
+
+    let provider = cfg
+        .providers
+        .iter()
+        .find(|p| p.name == "grok")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        record_stall(&shared, &cfg, "tg42", &provider, run, true, false).unwrap(),
+        StallFollowup::Done
+    );
+    let (cooling, degraded) = shared.db.provider_blocked("grok").unwrap();
+    assert!(
+        !cooling && !degraded,
+        "assistant stall must not cool or degrade grok"
+    );
+    let t = shared.db.get_task("tg42").unwrap().unwrap();
+    assert_eq!(t.status, "failed");
+    assert_eq!(t.stall_retries, 0);
+
+    shared.db.upsert_task("work-1", "/repo", None).unwrap();
+    shared.db.set_status("work-1", "running").unwrap();
+    let run2 = shared.db.start_run("work-1", "grok", "").unwrap();
+    shared.db.enqueue_message("work-1", "do it", "cli").unwrap();
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages("work-1")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    shared.db.mark_consumed(&ids, run2).unwrap();
+    assert_eq!(
+        record_stall(&shared, &cfg, "work-1", &provider, run2, false, false).unwrap(),
+        StallFollowup::Done
+    );
+    let (_, degraded) = shared.db.provider_blocked("grok").unwrap();
+    assert!(degraded, "normal stall still degrades the provider");
+    let t = shared.db.get_task("work-1").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+}
+
+#[test]
+fn cap_messages_are_not_stall_or_hang() {
+    let resume = cap_resume_text(
+        "mini-9674b0fc-proof",
+        "claude",
+        Duration::from_secs(90 * 60),
+        1,
+        1,
+    );
+    assert_eq!(
+        resume,
+        "cap reached mini-9674b0fc-proof provider=claude after 90m, resuming same session (1/1)"
+    );
+    assert!(!resume.contains("stalled"));
+    assert!(!resume.contains("hang"));
+    assert!(!resume.contains("heartbeat"));
+    let hang = stall_hang_text("mini-9674b0fc-proof", "claude");
+    assert_eq!(
+        hang,
+        "stalled mini-9674b0fc-proof provider=claude (CLI hang / heartbeat)"
+    );
+    let next = cap_exhausted_next_action(false, true, "claude");
+    let exhausted = cap_exhausted_text("mini-9674b0fc-proof", 1, 1, &next);
+    assert_eq!(
+        exhausted,
+        "cap reached mini-9674b0fc-proof, same-session retries exhausted (1/1), not overflowing pinned provider=claude; marking needs_attention"
+    );
+    assert!(!exhausted.contains("stalled"));
+    assert!(!exhausted.contains("hang"));
+    assert_eq!(
+        cap_exhausted_next_action(true, false, "claude"),
+        "overflowing to next provider"
+    );
+}
+
+#[test]
+fn cap_exhaust_is_not_a_usage_limit_and_does_not_overflow_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        cli = cli,
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    shared
+        .db
+        .upsert_task("mini-9674b0fc-proof", "/repo", None)
+        .unwrap();
+    shared
+        .db
+        .set_provider_hint("mini-9674b0fc-proof", "claude")
+        .unwrap();
+    shared
+        .db
+        .set_status("mini-9674b0fc-proof", "running")
+        .unwrap();
+    let run = shared
+        .db
+        .start_run("mini-9674b0fc-proof", "claude", "")
+        .unwrap();
+    shared
+        .db
+        .enqueue_message("mini-9674b0fc-proof", "prove it", "cli")
+        .unwrap();
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages("mini-9674b0fc-proof")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    shared.db.mark_consumed(&ids, run).unwrap();
+    let provider = cfg
+        .providers
+        .iter()
+        .find(|p| p.name == "claude")
+        .unwrap()
+        .clone();
+
+    assert_eq!(
+        record_cap_hit(
+            &shared,
+            &cfg,
+            "mini-9674b0fc-proof",
+            &provider,
+            run,
+            false,
+            false
+        )
+        .unwrap(),
+        StallFollowup::Done
+    );
+    let t = shared.db.get_task("mini-9674b0fc-proof").unwrap().unwrap();
+    assert_eq!(t.status, "queued");
+    assert_eq!(t.stall_retries, 1);
+    let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
+    assert!(!cooling && !degraded, "cap resume must not cool or degrade");
+
+    let run2 = shared
+        .db
+        .start_run("mini-9674b0fc-proof", "claude", "")
+        .unwrap();
+    assert_eq!(
+        record_cap_hit(
+            &shared,
+            &cfg,
+            "mini-9674b0fc-proof",
+            &provider,
+            run2,
+            false,
+            false
+        )
+        .unwrap(),
+        StallFollowup::Done
+    );
+    let t = shared.db.get_task("mini-9674b0fc-proof").unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention");
+    let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
+    assert!(
+        !cooling && !degraded,
+        "cap exhaust must not look like a usage limit"
+    );
+    assert_ne!(
+        unavailable(
+            &cfg,
+            &provider,
+            &shared.db,
+            &HashMap::new(),
+            false,
+            &Clock::system()
+        )
+        .unwrap(),
+        Some("limit")
+    );
+    assert_eq!(
+        crate::config::WALL_CLOCK_CAP_REASON,
+        "wall_clock_cap",
+        "cap skip reason is distinct from limit"
+    );
+}
+
+#[test]
+fn cap_exhaust_overflows_unpinned_without_limit_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        cli = cli,
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    shared.db.upsert_task("free-1", "/repo", None).unwrap();
+    shared.db.set_stall_retries("free-1", 1).unwrap();
+    shared.db.set_status("free-1", "running").unwrap();
+    let run = shared.db.start_run("free-1", "claude", "").unwrap();
+    shared.db.enqueue_message("free-1", "go", "cli").unwrap();
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages("free-1")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    shared.db.mark_consumed(&ids, run).unwrap();
+    let provider = cfg
+        .providers
+        .iter()
+        .find(|p| p.name == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        record_cap_hit(&shared, &cfg, "free-1", &provider, run, false, false).unwrap(),
+        StallFollowup::Failover
+    );
+    let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
+    assert!(!cooling && !degraded);
+    assert_ne!(
+        unavailable(
+            &cfg,
+            &provider,
+            &shared.db,
+            &HashMap::new(),
+            false,
+            &Clock::system()
+        )
+        .unwrap(),
+        Some("limit"),
+        "cap overflow must not classify claude as limit"
+    );
+}

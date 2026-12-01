@@ -1,0 +1,458 @@
+use super::*;
+
+pub(super) static PENDING: OnceLock<Mutex<HashMap<u64, Pending>>> = OnceLock::new();
+pub(super) static NEXT_ID: OnceLock<Mutex<u64>> = OnceLock::new();
+
+pub(super) fn pending() -> &'static Mutex<HashMap<u64, Pending>> {
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn sweep_expired_pending(map: &mut HashMap<u64, Pending>, now: Instant) {
+    map.retain(|_, p| p.expires >= now);
+}
+
+pub(super) fn insert_pending(chat_id: i64, action: Action) -> u64 {
+    let id = next_id();
+    let now = Instant::now();
+    let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
+    sweep_expired_pending(&mut map, now);
+    map.insert(
+        id,
+        Pending {
+            chat_id,
+            action,
+            expires: now + Duration::from_secs(120),
+        },
+    );
+    id
+}
+
+pub(super) fn take_pending(id: u64, chat_id: i64) -> Option<Pending> {
+    let now = Instant::now();
+    let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
+    sweep_expired_pending(&mut map, now);
+    let p = map.remove(&id)?;
+    (p.chat_id == chat_id && p.expires >= now).then_some(p)
+}
+
+pub(super) fn next_id() -> u64 {
+    let cell = NEXT_ID.get_or_init(|| Mutex::new(1));
+    let mut n = cell.lock().unwrap();
+    let id = *n;
+    *n += 1;
+    id
+}
+
+pub(super) fn handle_providers<'a>(
+    shared: &Shared,
+    chat: i64,
+    parts: &mut impl Iterator<Item = &'a str>,
+) -> Outgoing {
+    let sub = parts.next().unwrap_or("");
+    if sub.is_empty() {
+        return Outgoing {
+            chat_id: chat,
+            text: format_providers(shared),
+            markup: None,
+        };
+    }
+    let path = &shared.config_path;
+    match sub {
+        "add" => {
+            let name = parts.next().unwrap_or("").to_string();
+            if name.is_empty() {
+                return usage(
+                    chat,
+                    "/providers add <name> [<key>]  or  /providers add <name> [kind] [model] [<key>]  or  /providers add spark|ollama [url] [model]",
+                );
+            }
+            let parsed = parse_provider_add(&name, parts);
+            if let Some(bp) = crate::presets::builtin(&name) {
+                if let Some(env_name) = bp.env_key {
+                    let shadow = crate::telegram_setup::shadow_env_path(path);
+                    let have = parsed
+                        .key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some()
+                        || std::env::var(env_name)
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .is_some()
+                        || crate::telegram_setup::read_shadow_env_var(&shadow, env_name).is_some();
+                    if !have {
+                        return usage(chat, &format!("/providers add {name} <key>"));
+                    }
+                }
+            }
+            match crate::providers_edit::preview_add(
+                path,
+                &name,
+                parsed.kind.as_deref(),
+                parsed.model.as_deref(),
+            ) {
+                Ok(desc) => {
+                    let secrets: Vec<&str> = parsed.key.iter().map(|s| s.as_str()).collect();
+                    let prompt =
+                        sanitize(&format!("Add provider {name}?\n(none) → {desc}"), &secrets);
+                    confirm(
+                        chat,
+                        Action::ProviderAdd {
+                            name: name.clone(),
+                            kind: parsed.kind,
+                            model: parsed.model,
+                            key: parsed.key,
+                            url: parsed.url,
+                        },
+                        &prompt,
+                    )
+                }
+                Err(e) => fail(chat, e),
+            }
+        }
+        "enable" | "disable" => {
+            let name = parts.next().unwrap_or("").to_string();
+            if name.is_empty() {
+                return usage(chat, &format!("/providers {sub} <name>"));
+            }
+            let on = sub == "enable";
+            match crate::config_edit::preview_set(
+                path,
+                &format!("provider.{name}.enabled"),
+                if on { "true" } else { "false" },
+            ) {
+                Ok(c) => confirm(
+                    chat,
+                    if on {
+                        Action::ProviderEnable(name)
+                    } else {
+                        Action::ProviderDisable(name)
+                    },
+                    &format!("Set {}?\n{} → {}", c.key, c.old, c.new),
+                ),
+                Err(e) => fail(chat, e),
+            }
+        }
+        "move" => {
+            let name = parts.next().unwrap_or("").to_string();
+            let to = parts.next().unwrap_or("");
+            if name.is_empty() || to.is_empty() {
+                return usage(chat, "/providers move <name> <n>");
+            }
+            let Ok(to_n) = to.parse::<usize>() else {
+                return usage(chat, "/providers move <name> <n>");
+            };
+            let cfg = shared.config.read().unwrap();
+            let old = cfg
+                .providers
+                .iter()
+                .position(|p| p.name == name)
+                .map(|i| i + 1);
+            drop(cfg);
+            let Some(old) = old else {
+                return fail(chat, anyhow::anyhow!("unknown provider {name}"));
+            };
+            confirm(
+                chat,
+                Action::ProviderMove {
+                    name: name.clone(),
+                    to: to_n,
+                },
+                &format!("Move {name}?\n#{old} → #{to_n}"),
+            )
+        }
+        "model" => {
+            let name = parts.next().unwrap_or("").to_string();
+            let model = parts.next().unwrap_or("").to_string();
+            if name.is_empty() || model.is_empty() {
+                return usage(chat, "/providers model <name> <model>");
+            }
+            match crate::config_edit::preview_set(path, &format!("provider.{name}.model"), &model) {
+                Ok(c) => confirm(
+                    chat,
+                    Action::ProviderModel { name, model },
+                    &format!("Set {}?\n{} → {}", c.key, c.old, c.new),
+                ),
+                Err(e) => fail(chat, e),
+            }
+        }
+        _ => usage(chat, "/providers [add|enable|disable|move|model] …"),
+    }
+}
+
+pub(super) fn handle_config<'a>(
+    shared: &Shared,
+    chat: i64,
+    parts: &mut impl Iterator<Item = &'a str>,
+) -> Outgoing {
+    let sub = parts.next().unwrap_or("");
+    let path = &shared.config_path;
+    match sub {
+        "get" => {
+            let key = parts.next().unwrap_or("");
+            if key.is_empty() {
+                return usage(chat, "/config get <key>");
+            }
+            match crate::config_edit::get_value(path, key) {
+                Ok(v) => Outgoing {
+                    chat_id: chat,
+                    text: sanitize(&format!("{key} = {v}"), &[]),
+                    markup: None,
+                },
+                Err(e) => fail(chat, e),
+            }
+        }
+        "set" => {
+            let key = parts.next().unwrap_or("").to_string();
+            let value = parts.collect::<Vec<_>>().join(" ");
+            if key.is_empty() {
+                return usage(chat, "/config set <key> <value>");
+            }
+            match crate::config_edit::preview_set(path, &key, &value) {
+                Ok(c) => confirm(
+                    chat,
+                    Action::ConfigSet { key, value },
+                    &format!("Set {}?\n{} → {}", c.key, c.old, c.new),
+                ),
+                Err(e) => fail(chat, e),
+            }
+        }
+        _ => usage(chat, "/config get <key>  |  /config set <key> <value>"),
+    }
+}
+
+pub(super) fn usage(chat: i64, text: &str) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text: format!("usage: {text}"),
+        markup: None,
+    }
+}
+
+pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text: sanitize(&format!("{e:#}"), &[]),
+        markup: None,
+    }
+}
+
+pub(crate) fn confirm_agent(
+    chat: i64,
+    action: crate::tgagent::AgentAction,
+    prompt: &str,
+) -> Outgoing {
+    confirm(chat, Action::Agent(action), prompt)
+}
+
+pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
+    let id = insert_pending(chat, action);
+    Outgoing {
+        chat_id: chat,
+        text: sanitize(prompt, &[]),
+        markup: Some(json!({
+            "inline_keyboard": [[
+                {"text": "Confirm", "callback_data": format!("y:{id}")},
+                {"text": "Cancel", "callback_data": format!("n:{id}")},
+            ]]
+        })),
+    }
+}
+
+pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoing {
+    if data == "doctor" {
+        return Outgoing {
+            chat_id: chat,
+            text: run_doctor_text(shared),
+            markup: None,
+        };
+    }
+    if let Some(key) = data.strip_prefix("cx:") {
+        // Interim "Cancel" button: only the chat's own assistant task.
+        if key != assistant_task_key(chat) {
+            return Outgoing {
+                chat_id: chat,
+                text: "that button is not for this chat".into(),
+                markup: None,
+            };
+        }
+        let text = match shared.cancel(key, false) {
+            Ok(()) => format!("cancelled {key}"),
+            Err(e) => format!("cancel failed: {e:#}"),
+        };
+        return Outgoing {
+            chat_id: chat,
+            text: sanitize(&text, &[]),
+            markup: None,
+        };
+    }
+    let mut parts = data.split(':');
+    let yn = parts.next().unwrap_or("");
+    let id: u64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let Some(p) = take_pending(id, chat) else {
+        return Outgoing {
+            chat_id: chat,
+            text: "that confirmation expired".into(),
+            markup: None,
+        };
+    };
+    if yn != "y" {
+        return Outgoing {
+            chat_id: chat,
+            text: "cancelled".into(),
+            markup: None,
+        };
+    }
+    let redact = match &p.action {
+        Action::ProviderAdd { key: Some(k), .. } if !k.is_empty() => vec![k.clone()],
+        _ => vec![],
+    };
+    let text = match p.action {
+        Action::Cancel { key, force } => match shared.cancel(&key, force) {
+            Ok(()) => format!("cancelled {key}"),
+            Err(e) => format!("cancel failed: {e:#}"),
+        },
+        Action::Retry { key } => match retry_task(shared, &key) {
+            Ok(()) => format!("retried {key}"),
+            Err(e) => format!("retry failed: {e:#}"),
+        },
+        Action::Pause => {
+            shared.set_intake_paused(true);
+            "intake paused".into()
+        }
+        Action::Resume => {
+            shared.set_intake_paused(false);
+            "intake resumed".into()
+        }
+        Action::Enable(name) => {
+            let _ = shared.db.set_enabled_override(&name, true);
+            format!("enabled {name}")
+        }
+        Action::Disable(name) => {
+            let _ = shared.db.set_enabled_override(&name, false);
+            format!("disabled {name}")
+        }
+        Action::ConfigSet { key, value } => apply_edit(shared, || {
+            crate::config_edit::apply_set(&shared.config_path, &key, &value)
+                .map(|c| format!("set {} {} → {}", c.key, c.old, c.new))
+        }),
+        Action::ProviderAdd {
+            name,
+            kind,
+            model,
+            key,
+            url,
+        } => apply_edit(shared, || {
+            crate::providers_edit::add(
+                &shared.config_path,
+                &name,
+                crate::providers_edit::AddOpts {
+                    kind: kind.as_deref(),
+                    model: model.as_deref(),
+                    cli: None,
+                    overrides: &[],
+                    key: key.as_deref(),
+                    url: url.as_deref(),
+                    yes: true,
+                },
+            )
+            .map(|()| format!("added {name}"))
+        }),
+        Action::ProviderEnable(name) => apply_edit(shared, || {
+            crate::providers_edit::set_enabled(&shared.config_path, &name, true)
+                .map(|()| format!("enabled {name} in config"))
+        }),
+        Action::ProviderDisable(name) => apply_edit(shared, || {
+            crate::providers_edit::set_enabled(&shared.config_path, &name, false)
+                .map(|()| format!("disabled {name} in config"))
+        }),
+        Action::ProviderMove { name, to } => apply_edit(shared, || {
+            crate::providers_edit::move_to(&shared.config_path, &name, to)
+                .map(|()| format!("moved {name} to #{to}"))
+        }),
+        Action::ProviderModel { name, model } => apply_edit(shared, || {
+            crate::providers_edit::set_model(&shared.config_path, &name, &model)
+                .map(|()| format!("set provider.{name}.model → {model}"))
+        }),
+        Action::Add { raw } => return handle_add(shared, chat, &raw),
+        Action::Agent(action) => return crate::tgagent::apply_confirmed(shared, chat, action),
+    };
+    let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
+    Outgoing {
+        chat_id: chat,
+        text: sanitize(&text, &secrets),
+        markup: None,
+    }
+}
+
+pub(super) struct ParsedProviderAdd {
+    kind: Option<String>,
+    model: Option<String>,
+    key: Option<String>,
+    url: Option<String>,
+}
+
+pub(super) fn parse_provider_add<'a>(
+    name: &str,
+    parts: &mut impl Iterator<Item = &'a str>,
+) -> ParsedProviderAdd {
+    let first = parts.next().map(str::to_string).filter(|s| !s.is_empty());
+    let second = parts.next().map(str::to_string).filter(|s| !s.is_empty());
+    let third = parts.next().map(str::to_string).filter(|s| !s.is_empty());
+    if let Some(bp) = crate::presets::builtin(name) {
+        if first.as_deref().is_some_and(crate::config::is_known_kind) {
+            return ParsedProviderAdd {
+                kind: first,
+                model: second,
+                key: third,
+                url: None,
+            };
+        }
+        if bp.env_key.is_some() {
+            if first.as_deref().is_some_and(|s| s.contains('/')) {
+                return ParsedProviderAdd {
+                    kind: None,
+                    model: first,
+                    key: second,
+                    url: None,
+                };
+            }
+            return ParsedProviderAdd {
+                kind: None,
+                model: None,
+                key: first,
+                url: None,
+            };
+        }
+        return ParsedProviderAdd {
+            kind: None,
+            model: second,
+            key: None,
+            url: first,
+        };
+    }
+    ParsedProviderAdd {
+        kind: first,
+        model: second,
+        key: third,
+        url: None,
+    }
+}
+
+pub(super) fn apply_edit(shared: &Shared, f: impl FnOnce() -> Result<String>) -> String {
+    match f() {
+        Ok(msg) => {
+            if let Err(e) = shared.reload() {
+                format!("{msg} (reload: {e:#})")
+            } else {
+                msg
+            }
+        }
+        Err(e) => format!("failed: {e:#}"),
+    }
+}
+
+pub(super) fn retry_task(shared: &Shared, key: &str) -> Result<()> {
+    shared.retry(key)
+}

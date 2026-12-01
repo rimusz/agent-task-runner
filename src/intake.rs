@@ -8,7 +8,6 @@ use crate::task::{self, OutputKind, WorkspaceKind};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// Max files on one create. Small on purpose — this is a prompt companion,
@@ -577,7 +576,7 @@ fn allocate_create_key(
 }
 
 fn request_hash(spec: &CreateIn, title: &str) -> String {
-    let mut h = Sha256::new();
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     h.update(b"atr-create-v1");
     put(&mut h, b"body", spec.body.trim().as_bytes());
     put(&mut h, b"title", title.as_bytes());
@@ -675,20 +674,18 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     }
     for f in &spec.files {
         put(&mut h, b"file.name", f.name.as_bytes());
-        let mut fh = Sha256::new();
-        fh.update(&f.bytes);
         put(
             &mut h,
             b"file.sha256",
-            format!("{:x}", fh.finalize()).as_bytes(),
+            crate::util::sha256_hex(&f.bytes).as_bytes(),
         );
     }
-    format!("{:x}", h.finalize())
+    crate::util::sha256_digest_hex(&h.finish())
 }
 
-fn put(h: &mut Sha256, label: &[u8], value: &[u8]) {
+fn put(h: &mut ring::digest::Context, label: &[u8], value: &[u8]) {
     h.update(label);
-    h.update((value.len() as u64).to_be_bytes());
+    h.update(&(value.len() as u64).to_be_bytes());
     h.update(value);
 }
 

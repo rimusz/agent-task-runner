@@ -48,14 +48,7 @@ pub fn is_host_workspace(cfg: &Config, task: &Task) -> bool {
     };
     let host = crate::config::expand_path(&cfg.telegram.host_dir);
     let repo_path = crate::config::expand_path(repo);
-    paths_equal(&host, &repo_path)
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
+    crate::config::paths_eq(&host, &repo_path)
 }
 
 /// Kinds that can take `--agent`.

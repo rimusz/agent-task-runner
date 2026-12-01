@@ -285,12 +285,35 @@ pub fn host_asset() -> &'static str {
     "unknown"
 }
 
+pub(crate) fn sha256_digest_hex(d: &ring::digest::Digest) -> String {
+    use std::fmt::Write;
+    let bytes = d.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    sha256_digest_hex(&ring::digest::digest(&ring::digest::SHA256, data))
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let mut h = Sha256::new();
-    h.update(&data);
-    Ok(format!("{:x}", h.finalize()))
+    use std::io::Read;
+    let mut f = fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Ok(sha256_digest_hex(&ctx.finish()))
 }
 
 pub fn parse_sha256_line(text: &str) -> Option<String> {
@@ -334,6 +357,30 @@ pub fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
         end -= 1;
     }
     s.truncate(end);
+}
+
+/// Lock a mutex, recovering the inner value if a previous holder panicked.
+pub(crate) fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| {
+        tracing::warn!("recovering poisoned mutex lock");
+        e.into_inner()
+    })
+}
+
+/// Acquire a read guard on an `RwLock`, recovering if a previous writer panicked.
+pub(crate) fn read_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| {
+        tracing::warn!("recovering poisoned rwlock read");
+        e.into_inner()
+    })
+}
+
+/// Acquire a write guard on an `RwLock`, recovering if a previous writer panicked.
+pub(crate) fn write_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| {
+        tracing::warn!("recovering poisoned rwlock write");
+        e.into_inner()
+    })
 }
 
 #[cfg(test)]

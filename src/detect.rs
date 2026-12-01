@@ -934,16 +934,6 @@ pub fn cli_default_model_in(kind: &str, home: &Path) -> Option<String> {
     }
 }
 
-fn same_cli_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
-}
-
 fn provider_matches_found(p: &Provider, f: &FoundCli) -> bool {
     f.kind.as_deref() == Some(p.kind.as_str())
         || p.name == f.spec_id
@@ -959,7 +949,7 @@ fn path_mismatch_warning(cfg: &Config, f: &FoundCli) -> Option<String> {
         if p.cli.as_os_str().is_empty() {
             continue;
         }
-        if !same_cli_path(&p.cli, &f.path) {
+        if !crate::config::paths_eq(&p.cli, &f.path) {
             msgs.push(format!(
                 "             warning: config uses {} (detected {})\n",
                 p.cli.display(),

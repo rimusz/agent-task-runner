@@ -1,5 +1,5 @@
 use crate::app::Shared;
-use crate::config::{expand_path, Config};
+use crate::config::Config;
 use crate::db::Db;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
@@ -137,7 +137,14 @@ pub fn run(
         cfg.gc.event_retention = d;
         cfg.gc.run_retention = d;
     }
-    let mut report = run_with(&cfg, &shared.db, dry_run, force, &home_dir(), tasks)?;
+    let mut report = run_with(
+        &cfg,
+        &shared.db,
+        dry_run,
+        force,
+        &crate::service::home_dir(),
+        tasks,
+    )?;
     report.worktree_how = worktree_how;
     report.event_how = event_how;
     report.run_how = run_how;
@@ -218,10 +225,6 @@ fn cutoff(d: Duration) -> String {
     let ts = Timestamp::now()
         - SignedDuration::try_from(d).unwrap_or(SignedDuration::from_hours(24 * 30));
     crate::rfc3339::millis(ts)
-}
-
-fn home_dir() -> PathBuf {
-    expand_path("~")
 }
 
 pub(crate) fn prune_worktrees(

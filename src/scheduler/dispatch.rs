@@ -1,0 +1,526 @@
+use super::*;
+use jiff::Timestamp;
+use std::collections::HashSet;
+
+pub async fn scheduler_loop(shared: Arc<Shared>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = shared.kick.notified() => {}
+        }
+        if let Err(e) = dispatch_available(&shared).await {
+            tracing::error!("dispatch: {e:#}");
+        }
+    }
+}
+
+pub async fn dispatch_available(shared: &Arc<Shared>) -> Result<()> {
+    dispatch_matching(shared, None).await
+}
+
+/// Dispatch at most the runnable work for one task key. Used by `atr tui`
+/// / `atr ask` so an in-process turn does not start leftover queued tasks,
+/// including `cli-*` sessions that serve never auto-dispatches.
+pub async fn dispatch_key(shared: &Arc<Shared>, key: &str) -> Result<()> {
+    // TUI / ask never run `reconcile_loop`. A dead CLI with `outcome` NULL
+    // would block forever (`open_run_for_task` → skip) while messages sit
+    // unconsumed. Reclaim first so this tick can start a real turn.
+    let _ = reclaim_dead_open_run(shared, key);
+    let _ = requeue_if_pending(shared, key);
+    dispatch_matching(shared, Some(key)).await
+}
+
+/// Serve owns daemon work. TUI sessions (`cli-*`) are started only by
+/// [`dispatch_key`] in the TUI process.
+pub fn serve_dispatches(key: &str) -> bool {
+    !crate::tui::is_tui_key(key)
+}
+
+pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<()> {
+    let keys = order_runnable(shared)?;
+    for key in keys {
+        if only.is_some_and(|want| want != key) {
+            continue;
+        }
+        // Full-scheduler ticks (serve) skip TUI sessions so Telegram/GitHub
+        // keep running without racing an in-process `atr tui` on `cli-*`.
+        if only.is_none() && !serve_dispatches(&key) {
+            continue;
+        }
+        if crate::util::lock_or_recover(&shared.inflight).contains_key(&key) {
+            continue;
+        }
+        if shared.db.open_run_for_task(&key)?.is_some() {
+            continue;
+        }
+        let Some(task) = shared.db.get_task(&key)? else {
+            continue;
+        };
+        if task.role == "parent" || task.role == "compare" {
+            continue;
+        }
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let classes = cfg.class_labels_of(&task.labels);
+        if classes.len() > 1 {
+            park_multi_class(shared, &cfg, &task, &classes);
+            continue;
+        }
+        // Dependencies (`after:`). Separate from reaping / max_parallel.
+        match crate::deps::decide(&shared.db, &task)? {
+            crate::deps::Decision::Ready => {}
+            crate::deps::Decision::Waiting { pending } => {
+                tracing::debug!(
+                    task = %key,
+                    pending = %pending.join(","),
+                    "waiting on after"
+                );
+                continue;
+            }
+            crate::deps::Decision::Held { reason } => {
+                hold_blocked(shared, &cfg, &task, &reason);
+                continue;
+            }
+        }
+        if crate::retry::waiting(&task, &Clock::system()) {
+            tracing::debug!(
+                task = %key,
+                next = %task.retry_next_at,
+                reason = %task.retry_reason,
+                "waiting on transient retry"
+            );
+            continue;
+        }
+        // Host CPU/memory gate. Separate from per-provider max_parallel.
+        {
+            let host = &cfg.host;
+            let snap = crate::host::sample();
+            if let Some(wait) = crate::host::decide(host, &snap) {
+                tracing::debug!(task = %key, reason = %wait.reason, "host gate: keeping queued");
+                continue;
+            }
+            let last = *crate::util::lock_or_recover(&shared.last_host_start);
+            if !crate::host::settle_ready(host, last, std::time::Instant::now()) {
+                tracing::debug!(task = %key, "host settle gap");
+                continue;
+            }
+        }
+        if strictly_pinned(&task) {
+            if let Some(reason) = strict_pin_unusable(&cfg, &shared.db, &task) {
+                fail_strict(shared, &cfg, &task, None, &reason);
+                continue;
+            }
+        }
+        if task_over_cap(&shared.db, &cfg, &key)? {
+            tracing::warn!(task = %key, "per-task wall clock exceeded");
+            record_task_timeout(shared, &cfg, &task);
+            shared.db.set_status(&key, "failed")?;
+            notify_run(
+                shared,
+                &cfg,
+                notify::Event::Failed,
+                &format!("failed {key} (task timeout)"),
+                &task,
+            );
+            notify_held_dependents(shared, &cfg, &key, task.shadow);
+            if task.role == crate::compare::ARM_ROLE {
+                crate::compare::after_arm(shared, &key);
+            }
+            continue;
+        }
+        let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+        if task.shadow {
+            let n = inflight.values().filter(|i| i.shadow).count() as u32;
+            if n >= cfg.shadow.max_parallel {
+                continue;
+            }
+        } else if let Some(entry) = cfg.repo_for_task(&task) {
+            if entry.max_parallel > 0 {
+                let n = repo_inflight_count(&shared.db, &inflight, &entry);
+                if n >= entry.max_parallel {
+                    continue;
+                }
+            }
+        }
+        let Some(provider) = pick_provider(&cfg, &shared.db, &inflight, &task, &Clock::system())?
+        else {
+            continue;
+        };
+        log_skips(
+            shared,
+            &cfg,
+            &shared.db,
+            &inflight,
+            &task,
+            &provider,
+            &Clock::system(),
+        );
+        // Register in-flight before the DB claim so the periodic reconcile
+        // never sees a `running` row with no in-flight entry.
+        {
+            let mut map = crate::util::lock_or_recover(&shared.inflight);
+            map.insert(
+                key.clone(),
+                InFlight {
+                    provider: provider.name.clone(),
+                    pid: 0,
+                    run_id: 0,
+                    kill: Arc::new(Mutex::new(None)),
+                    shadow: task.shadow,
+                },
+            );
+        }
+        match shared.db.claim_task(&key) {
+            Ok(true) => {
+                if cfg.host.enabled {
+                    *crate::util::lock_or_recover(&shared.last_host_start) =
+                        Some(std::time::Instant::now());
+                }
+            }
+            Ok(false) => {
+                crate::util::lock_or_recover(&shared.inflight).remove(&key);
+                continue;
+            }
+            Err(e) => {
+                crate::util::lock_or_recover(&shared.inflight).remove(&key);
+                return Err(e);
+            }
+        }
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let _slot = InflightSlot {
+                shared: shared.clone(),
+                key: key.clone(),
+            };
+            if let Err(e) = run_claimed(shared.clone(), key.clone(), provider).await {
+                fail_claimed(&shared, &key, &e);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// In-process inflight plus open runs from every owner that is still alive.
+/// TUI turns count toward the same `max_parallel` as serve.
+pub(super) fn live_provider_count(
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    name: &str,
+) -> u32 {
+    let mut keys = HashSet::new();
+    for (k, i) in inflight {
+        if i.provider == name {
+            keys.insert(k.clone());
+        }
+    }
+    if let Ok(runs) = db.live_open_runs(Some(name)) {
+        for r in runs {
+            keys.insert(r.task_key);
+        }
+    }
+    keys.len() as u32
+}
+
+pub(super) fn live_ollama_same_model(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    model: &str,
+) -> usize {
+    let mut keys = HashSet::new();
+    let same = |prov: &str| {
+        cfg.provider(prov)
+            .is_some_and(|o| o.is_ollama() && o.model == model)
+    };
+    for (k, i) in inflight {
+        if same(&i.provider) {
+            keys.insert(k.clone());
+        }
+    }
+    if let Ok(runs) = db.live_open_runs(None) {
+        for r in runs {
+            if same(&r.provider) {
+                keys.insert(r.task_key);
+            }
+        }
+    }
+    keys.len()
+}
+
+pub(super) fn repo_inflight_count(
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    entry: &crate::config::RepoEntry,
+) -> u32 {
+    inflight
+        .keys()
+        .filter(|k| {
+            db.get_task(k)
+                .ok()
+                .flatten()
+                .and_then(|t| t.repo)
+                .map(|p| crate::config::paths_eq(std::path::Path::new(&p), &entry.path))
+                .unwrap_or(false)
+        })
+        .count() as u32
+}
+
+/// The per-task wall clock was hit: leave a durable record (a finished run
+/// with outcome `task_timeout` plus a `task_timeout` event) and capture the
+/// result/diff, so the failure survives log rotation and can be learned from.
+pub fn record_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db::Task) {
+    let key = task.key.as_str();
+    let provider = task
+        .provider
+        .clone()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "atr".into());
+    let first = shared.db.wall_clock_started(key).ok().flatten();
+    let runs = shared.db.list_runs(Some(key)).map(|r| r.len()).unwrap_or(0);
+    let run_id = match shared.db.start_run(key, &provider, "") {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(task = %key, "record task_timeout: {e:#}");
+            return;
+        }
+    };
+    let detail = serde_json::json!({
+        "type": "task_timeout",
+        "task_timeout_secs": cfg.task_timeout.as_secs(),
+        "first_run_started": first,
+        "runs": runs,
+        "provider": provider,
+    });
+    let _ = shared
+        .db
+        .insert_event(run_id, "task_timeout", &detail.to_string());
+    let _ = shared.db.finish_run(run_id, "task_timeout", None);
+    let _ = crate::output::capture(shared, key);
+    if cfg.lessons_enabled_for(task) {
+        crate::lessons::spawn_reflect(
+            shared.clone(),
+            key.to_string(),
+            "task_timeout",
+            Some(run_id),
+        );
+    }
+}
+
+/// Run outcome and event kind for a model pin that cannot run.
+pub const MODEL_PIN_EVENT: &str = "model_pin_unavailable";
+
+/// Runs on one provider only: a compare arm, or a task that set a model.
+pub fn strictly_pinned(task: &crate::db::Task) -> bool {
+    task.pin_strict || !task.model_override.is_empty()
+}
+
+/// The only provider a strictly pinned task may run on.
+pub fn strict_provider(task: &crate::db::Task) -> Option<&str> {
+    let name = if task.pin_strict {
+        task.provider.as_deref()?
+    } else if !task.model_override.is_empty() {
+        task.provider_hint.as_str()
+    } else {
+        return None;
+    };
+    Some(name).filter(|n| !n.is_empty())
+}
+
+/// Why a strictly pinned task can never run on its provider (unknown,
+/// disabled, missing CLI, or lacking a needed capability), if so.
+pub fn strict_pin_unusable(cfg: &Config, db: &Db, task: &crate::db::Task) -> Option<String> {
+    // `atr add --compare` also probes providers on a not-yet-pinned task.
+    let name = strict_provider(task).or(task.provider.as_deref().filter(|n| !n.is_empty()))?;
+    let Some(p) = cfg.provider(name) else {
+        return Some(format!("provider {name} is not configured"));
+    };
+    let enabled = db
+        .enabled_override(&p.name)
+        .ok()
+        .flatten()
+        .unwrap_or(p.enabled);
+    if !enabled {
+        return Some(format!("provider {name} is disabled"));
+    }
+    if !p.cli.exists() {
+        return Some(format!("provider {name} CLI is missing"));
+    }
+    let needs = crate::task::task_needs(&task.needs, &task.labels);
+    if !provider_has(p, &needs) {
+        return Some(format!("provider {name} lacks {}", needs.join(",")));
+    }
+    None
+}
+
+pub(super) fn fail_strict(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    run_id: Option<i64>,
+    reason: &str,
+) {
+    if task.pin_strict {
+        fail_strict_arm(shared, cfg, task, run_id, reason);
+    } else {
+        fail_model_pin(shared, cfg, task, run_id, reason);
+    }
+}
+
+/// A task that set a model cannot continue on its named provider: fail it
+/// instead of running anywhere else. Records the reason as a
+/// `MODEL_PIN_EVENT` on `run_id`, or on a finished marker run when it never
+/// started.
+pub(super) fn fail_model_pin(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    run_id: Option<i64>,
+    reason: &str,
+) {
+    let key = task.key.as_str();
+    let text = format!(
+        "model override {} pins provider {}: {reason}",
+        task.model_override, task.provider_hint
+    );
+    tracing::warn!(task = %key, "{text}");
+    let detail = serde_json::json!({"type": MODEL_PIN_EVENT, "reason": text}).to_string();
+    match run_id {
+        Some(id) => {
+            let _ = shared.db.insert_event(id, MODEL_PIN_EVENT, &detail);
+        }
+        None => {
+            if let Ok(id) = shared.db.start_run(key, &task.provider_hint, "") {
+                let _ = shared.db.insert_event(id, MODEL_PIN_EVENT, &detail);
+                let _ = shared.db.finish_run(id, MODEL_PIN_EVENT, None);
+            }
+        }
+    }
+    let _ = shared.db.set_status(key, "failed");
+    let _ = crate::output::capture_with(shared, key, Some(&text));
+    notify_run(
+        shared,
+        cfg,
+        notify::Event::Failed,
+        &format!("failed {key} ({text})"),
+        task,
+    );
+    notify_held_dependents(shared, cfg, key, task.shadow);
+}
+
+/// A compare arm cannot continue on its pinned provider: fail it instead of
+/// failing over (so both arms never collapse onto one provider). Records an
+/// `arm_unavailable` event on `run_id`, or on a finished marker run when the
+/// arm never started.
+pub fn fail_strict_arm(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    run_id: Option<i64>,
+    reason: &str,
+) {
+    let key = task.key.as_str();
+    tracing::warn!(task = %key, reason, "compare arm unavailable; not failing over");
+    let detail = serde_json::json!({"type": "arm_unavailable", "reason": reason}).to_string();
+    match run_id {
+        Some(id) => {
+            let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
+        }
+        None => {
+            let provider = task.provider.clone().unwrap_or_else(|| "atr".into());
+            if let Ok(id) = shared.db.start_run(key, &provider, "") {
+                let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
+                let _ = shared.db.finish_run(id, "arm_unavailable", None);
+            }
+        }
+    }
+    let _ = shared.db.set_status(key, "failed");
+    let _ = crate::output::capture(shared, key);
+    notify_run(
+        shared,
+        cfg,
+        notify::Event::Failed,
+        &format!("failed {key} (compare arm: {reason})"),
+        task,
+    );
+    crate::compare::after_arm(shared, key);
+}
+
+/// Two class lists: never start. `needs_attention` with the intake message,
+/// visible in `atr status` (`why`) and the dashboard.
+pub(super) fn park_multi_class(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    names: &[String],
+) {
+    let reason = crate::config::one_class_label_reason(names);
+    tracing::warn!(task = %task.key, "{reason}");
+    let _ = shared.db.set_task_result(&task.key, &reason, "", None);
+    let _ = shared.db.set_status(&task.key, "needs_attention");
+    notify_run(shared, cfg, notify::Event::NeedsAttention, &reason, task);
+    notify_held_dependents(shared, cfg, &task.key, task.shadow);
+    if task.role == crate::compare::ARM_ROLE {
+        crate::compare::after_arm(shared, &task.key);
+    }
+}
+
+pub(super) fn task_over_cap(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
+    // Measured from the first run since the clock was last restarted (retry
+    // or a new turn), never from task creation.
+    let Some(first) = db.wall_clock_started(key)? else {
+        return Ok(false);
+    };
+    let Some(ts) = crate::rfc3339::parse(&first) else {
+        return Ok(false);
+    };
+    let age = Timestamp::now() - ts;
+    Ok(std::time::Duration::try_from(age).unwrap_or_default() > cfg.task_timeout)
+}
+
+pub(super) fn order_runnable(shared: &Shared) -> Result<Vec<String>> {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let keys = shared.db.runnable_keys()?;
+    let last_provider = shared.db.latest_finished_provider().ok().flatten();
+    let clock = Clock::system();
+    let mut scored: Vec<(i32, u8, String, String)> = Vec::new();
+    for key in keys {
+        let Some(task) = shared.db.get_task(&key)? else {
+            continue;
+        };
+        let pref = task.provider.clone().filter(|s| !s.is_empty());
+        let in_window = pref.as_ref().is_some_and(|p| {
+            cfg.provider(p)
+                .is_some_and(|prov| last_run_in_window(&shared.db, &key, prov, &clock))
+        });
+        let batch = pref.as_ref() == last_provider.as_ref() && pref.is_some();
+        let score = if in_window {
+            0
+        } else if batch {
+            1
+        } else {
+            2
+        };
+        // Class priority (lower first) outranks cache window, batch, and age.
+        // A task with no class priority counts as 0.
+        let priority = cfg.label_policy(&task.labels).priority_or_zero();
+        scored.push((priority, score, task.created.clone(), key));
+    }
+    scored.sort();
+    Ok(scored.into_iter().map(|(_, _, _, k)| k).collect())
+}
+
+pub(super) fn last_run_in_window(db: &Db, key: &str, provider: &Provider, clock: &Clock) -> bool {
+    let Ok(Some((name, ended))) = db.last_finished_run(key) else {
+        return false;
+    };
+    if name != provider.name {
+        return false;
+    }
+    let Some(ts) = crate::rfc3339::parse(&ended) else {
+        return false;
+    };
+    let now = clock.now();
+    std::time::Duration::try_from(now.duration_since(ts))
+        .map(|d| d <= provider.cache_window)
+        .unwrap_or(false)
+}

@@ -1,0 +1,569 @@
+use super::*;
+
+#[derive(Debug, Clone)]
+pub struct CommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub stdin_text: Option<String>,
+    /// Extra environment for the child (e.g. OpenCode's permission overlay).
+    pub env: Vec<(String, String)>,
+}
+
+pub fn build_command(
+    p: &Provider,
+    worktree: &Path,
+    prompt_path: &Path,
+    prompt: &str,
+    session: Option<&str>,
+    new_session: bool,
+) -> Result<CommandSpec> {
+    build_command_opts(
+        p,
+        worktree,
+        prompt_path,
+        prompt,
+        session,
+        new_session,
+        None,
+        None,
+    )
+}
+
+/// `fork_from` is the original Grok session to `-r` when retrying via
+/// `--fork-session -s <new uuid>` so the original is not overwritten.
+pub fn build_command_opts(
+    p: &Provider,
+    worktree: &Path,
+    prompt_path: &Path,
+    prompt: &str,
+    session: Option<&str>,
+    new_session: bool,
+    fork_from: Option<&str>,
+    system_prompt: Option<&Path>,
+) -> Result<CommandSpec> {
+    if p.kind == "codex" {
+        return build_codex(p, worktree, prompt_path, prompt, session, system_prompt);
+    }
+    if p.kind == "opencode" {
+        return build_opencode(
+            p,
+            worktree,
+            prompt_path,
+            session,
+            new_session,
+            system_prompt,
+        );
+    }
+    if p.kind == "agy" {
+        return build_agy(p, worktree, prompt, session);
+    }
+
+    let mut args = p.args.clone();
+    if !p.model.is_empty() && !p.model_flag.is_empty() {
+        args.push(p.model_flag.clone());
+        args.push(p.model.clone());
+    }
+    if let Some(old) = fork_from.filter(|s| !s.is_empty()) {
+        if let Some(new_id) = session {
+            args.push("-r".into());
+            args.push(old.to_string());
+            args.push("--fork-session".into());
+            args.push("-s".into());
+            args.push(new_id.to_string());
+        }
+    } else if let Some(sid) = session {
+        if new_session && !p.session_id_flag.is_empty() {
+            args.push(p.session_id_flag.clone());
+            args.push(sid.to_string());
+        } else if !new_session && !p.resume_flag.is_empty() {
+            args.push(p.resume_flag.clone());
+            args.push(sid.to_string());
+        }
+    }
+    if !p.permission_mode.is_empty() {
+        let flag = if p.permission_mode_flag.is_empty() {
+            "--permission-mode"
+        } else {
+            p.permission_mode_flag.as_str()
+        };
+        args.push(flag.into());
+        args.push(p.permission_mode.clone());
+    }
+    if !p.cwd_flag.is_empty() {
+        args.push(p.cwd_flag.clone());
+        args.push(worktree.display().to_string());
+    }
+    args.extend(p.extra_args.iter().cloned());
+    attach_system_prompt(p, &mut args, system_prompt)?;
+    if p.kind == "grok" && !args.iter().any(|a| a == "--max-turns") {
+        let n = crate::config::Config::worker_max_turns(p);
+        args.push("--max-turns".into());
+        args.push(n.to_string());
+    }
+    for ov in &p.config_overrides {
+        args.push("-c".into());
+        args.push(ov.clone());
+    }
+
+    let stdin_text = attach_prompt(p, &mut args, prompt_path, prompt);
+
+    Ok(CommandSpec {
+        program: p.cli.clone(),
+        args,
+        cwd: worktree.to_path_buf(),
+        stdin_text,
+        env: Vec::new(),
+    })
+}
+
+/// Best-effort confinement for `--dir` workspaces. Codex already sandboxes
+/// with `-s`; Claude gets `--add-dir` so the folder is an explicit allowlist
+/// even if the CLI would otherwise walk up to a git root. Grok passes
+/// `--cwd`; OpenCode runs with the folder as its cwd. Gemini gets
+/// `--include-directories`. This is not a hard jail.
+pub fn apply_dir_confinement(p: &Provider, spec: &mut CommandSpec, dir: &Path) {
+    match p.kind.as_str() {
+        "claude" if !spec.args.iter().any(|a| a == "--add-dir") => {
+            spec.args.push("--add-dir".into());
+            spec.args.push(dir.display().to_string());
+        }
+        "codex" if !spec.args.iter().any(|a| a == "-s") => {
+            spec.args.push("-s".into());
+            spec.args.push(if p.sandbox.is_empty() {
+                "workspace-write".into()
+            } else {
+                p.sandbox.clone()
+            });
+        }
+        "gemini" if !spec.args.iter().any(|a| a == "--include-directories") => {
+            spec.args.push("--include-directories".into());
+            spec.args.push(dir.display().to_string());
+        }
+        // https://antigravity.google/docs/cli/reference/ (`--add-dir`, repeatable)
+        "agy" if !spec.args.iter().any(|a| a == "--add-dir") => {
+            spec.args.push("--add-dir".into());
+            spec.args.push(dir.display().to_string());
+        }
+        _ => {}
+    }
+}
+
+/// Antigravity CLI headless turn.
+///
+/// `--input-format stream-json` reads prompts only from stdin. A `-p` argument
+/// is dropped. One `user` event is one turn.
+/// https://antigravity.google/docs/cli/headless
+pub(super) fn build_agy(
+    p: &Provider,
+    worktree: &Path,
+    prompt: &str,
+    session: Option<&str>,
+) -> Result<CommandSpec> {
+    let mut args = p.args.clone();
+    if !args.iter().any(|a| a == "--output-format") {
+        args.push("--output-format".into());
+        args.push("stream-json".into());
+    }
+    if !args.iter().any(|a| a == "--input-format") {
+        args.push("--input-format".into());
+        args.push("stream-json".into());
+    }
+    if !p.model.is_empty() && !p.model_flag.is_empty() {
+        args.push(p.model_flag.clone());
+        args.push(p.model.clone());
+    }
+    if let Some(sid) = session.filter(|s| !s.is_empty()) {
+        let flag = if p.resume_flag.is_empty() {
+            "--conversation"
+        } else {
+            p.resume_flag.as_str()
+        };
+        args.push(flag.into());
+        args.push(sid.to_string());
+    }
+    args.extend(p.extra_args.iter().cloned());
+    let stdin_text = serde_json::json!({
+        "event": "user",
+        "message": { "content": prompt }
+    })
+    .to_string();
+    Ok(CommandSpec {
+        program: p.cli.clone(),
+        args,
+        cwd: worktree.to_path_buf(),
+        stdin_text: Some(stdin_text),
+        env: Vec::new(),
+    })
+}
+
+/// codex-cli config key that replaces the model's base instructions.
+pub const CODEX_INSTRUCTIONS_KEY: &str = "model_instructions_file";
+
+/// True when a `-c` override already sets Codex's base instructions.
+pub(super) fn codex_overrides_instructions(overrides: &[String]) -> bool {
+    overrides.iter().any(|ov| {
+        ov.split_once('=')
+            .is_some_and(|(k, _)| k.trim() == CODEX_INSTRUCTIONS_KEY)
+    })
+}
+
+pub(super) fn build_codex(
+    p: &Provider,
+    worktree: &Path,
+    prompt_path: &Path,
+    prompt: &str,
+    session: Option<&str>,
+    system_prompt: Option<&Path>,
+) -> Result<CommandSpec> {
+    let mut args = Vec::new();
+    if let Some(sid) = session {
+        args.push("exec".into());
+        args.push("resume".into());
+        args.push(sid.to_string());
+        args.push("--json".into());
+        args.push("--skip-git-repo-check".into());
+    } else {
+        args.push("exec".into());
+        args.push("--json".into());
+        // `dir` and `none` workspaces are not git repos (or not trusted);
+        // without this codex exits 1 before reading the prompt.
+        args.push("--skip-git-repo-check".into());
+        args.push("-C".into());
+        args.push(worktree.display().to_string());
+        if !p.sandbox.is_empty() {
+            args.push("-s".into());
+            args.push(p.sandbox.clone());
+        }
+    }
+    if !p.model.is_empty() {
+        let flag = if p.model_flag.is_empty() {
+            "-m"
+        } else {
+            p.model_flag.as_str()
+        };
+        args.push(flag.into());
+        args.push(p.model.clone());
+    }
+    if !p.profile.is_empty() {
+        args.push("--profile".into());
+        args.push(p.profile.clone());
+    }
+    args.extend(p.args.iter().cloned());
+    args.extend(p.extra_args.iter().cloned());
+    for ov in &p.config_overrides {
+        args.push("-c".into());
+        args.push(ov.clone());
+    }
+    // `model_instructions_file` replaces Codex's built-in base prompt with
+    // atr's stable prefix (codex-cli renamed `experimental_instructions_file`
+    // to this in openai/codex#9555 and dropped the old name in #22724; the
+    // older `instructions_file` was never read and is silently ignored).
+    // An operator's own `model_instructions_file` override wins.
+    if let Some(sys) = system_prompt {
+        if !codex_overrides_instructions(&p.config_overrides) {
+            args.push("-c".into());
+            args.push(format!("{CODEX_INSTRUCTIONS_KEY}=\"{}\"", sys.display()));
+        }
+    }
+    let _ = prompt_path;
+    Ok(CommandSpec {
+        program: p.cli.clone(),
+        args,
+        cwd: worktree.to_path_buf(),
+        stdin_text: Some(prompt.to_string()),
+        env: Vec::new(),
+    })
+}
+
+pub(super) fn build_opencode(
+    p: &Provider,
+    worktree: &Path,
+    prompt_path: &Path,
+    session: Option<&str>,
+    new_session: bool,
+    system_prompt: Option<&Path>,
+) -> Result<CommandSpec> {
+    // No `--dir`: OpenCode 2.x rejects it ("Unrecognized flag: --dir") and
+    // exits 1 after printing help. The worktree is already the spawn cwd
+    // (`CommandSpec.cwd`), which every OpenCode release uses as the project.
+    let mut args = vec![
+        "run".into(),
+        "--format".into(),
+        "json".into(),
+        "--auto".into(),
+    ];
+    if !p.model.is_empty() {
+        let flag = if p.model_flag.is_empty() {
+            "--model"
+        } else {
+            p.model_flag.as_str()
+        };
+        args.push(flag.into());
+        args.push(p.model.clone());
+    }
+    if let Some(sid) = session {
+        if !new_session {
+            let flag = if p.resume_flag.is_empty() {
+                "--session"
+            } else {
+                p.resume_flag.as_str()
+            };
+            args.push(flag.into());
+            args.push(sid.to_string());
+        }
+    }
+    args.extend(p.args.iter().cloned());
+    args.extend(p.extra_args.iter().cloned());
+    // The stable prefix is attached first (default flag `--file`; OpenCode
+    // 2.x has no `--system`), so its bytes lead the request and stay cacheable.
+    let has_system = system_prompt.is_some() && !p.system_prompt_flag.trim().is_empty();
+    attach_system_prompt(p, &mut args, system_prompt)?;
+    // Prompt is a file attach, never argv/`ps`.
+    args.push("--file".into());
+    args.push(prompt_path.display().to_string());
+    args.push(if has_system {
+        "Follow the attached files: the first is your standing instructions, the second is the task.".into()
+    } else {
+        "Follow the attached prompt.".into()
+    });
+    let major = opencode_major(&p.cli);
+    let env = vec![(
+        "OPENCODE_CONFIG_CONTENT".to_string(),
+        opencode_config_content(
+            major,
+            p.allow_shell,
+            std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+        ),
+    )];
+    Ok(CommandSpec {
+        program: p.cli.clone(),
+        args,
+        cwd: worktree.to_path_buf(),
+        stdin_text: None,
+        env,
+    })
+}
+
+/// Tools atr denies on every OpenCode worker run. OpenCode 2.x names its
+/// permission actions `shell` (was `bash`), `execute` (Code Mode scripts),
+/// `subagent` (was `task`), `question`, `webfetch`, `websearch`, and
+/// `external_directory`, and `skill`; 1.x uses a `permission` map with
+/// `bash`, `webfetch`, `external_directory`, and `skill`.
+///
+/// Why: the model must never run shell commands (atr commits, pushes, opens
+/// PRs, and posts comments itself through argv/stdin, never a shell string),
+/// and must never touch files outside its worktree (the main checkout is
+/// read-only to it). `skill` is denied because a worker loading skills
+/// (e.g. the atr operator skill) gets instructions to run commands it cannot
+/// run. `allow_shell = true` on the provider keeps `shell`.
+pub const OPENCODE_V2_DENY: &[&str] = &[
+    "shell",
+    "execute",
+    "subagent",
+    "question",
+    "webfetch",
+    "websearch",
+    "external_directory",
+    "skill",
+];
+
+/// JSON for `OPENCODE_CONFIG_CONTENT`, which OpenCode loads last (it wins
+/// over global and project config). `major` is the CLI's major version when
+/// known; unknown emits both the 2.x `permissions` list and the 1.x
+/// `permission` map (2.x ignores the map). An existing object in the
+/// caller's own `OPENCODE_CONFIG_CONTENT` is kept, with atr's denies last.
+pub fn opencode_config_content(
+    major: Option<u32>,
+    allow_shell: bool,
+    existing: Option<&str>,
+) -> String {
+    let mut root = existing
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let obj = root.as_object_mut().expect("object");
+    let want_v2 = major.is_none_or(|m| m >= 2);
+    let want_v1 = major.is_none_or(|m| m < 2);
+    if want_v2 {
+        let mut rules = obj
+            .get("permissions")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for action in OPENCODE_V2_DENY {
+            if allow_shell && *action == "shell" {
+                continue;
+            }
+            rules.push(serde_json::json!({
+                "action": action,
+                "resource": "*",
+                "effect": "deny",
+            }));
+        }
+        obj.insert("permissions".into(), Value::Array(rules));
+    }
+    if want_v1 {
+        let mut map = obj
+            .get("permission")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if !allow_shell {
+            map.insert("bash".into(), Value::from("deny"));
+        }
+        map.insert("webfetch".into(), Value::from("deny"));
+        map.insert("external_directory".into(), Value::from("deny"));
+        map.insert("skill".into(), Value::from("deny"));
+        obj.insert("permission".into(), Value::Object(map));
+    }
+    root.to_string()
+}
+
+/// Major version of an OpenCode CLI (`opencode --version` prints
+/// `opencode v2.0.28` on 2.x and `1.2.3` on 1.x). Cached per path; `None`
+/// when the binary is missing or the output does not parse.
+pub fn opencode_major(cli: &Path) -> Option<u32> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, u32>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(cli) {
+        return Some(v);
+    }
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("--version").stdin(Stdio::null());
+    let v = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(10))
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_opencode_major(&String::from_utf8_lossy(&o.stdout)));
+    if let Some(major) = v {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cli.to_path_buf(), major);
+    }
+    v
+}
+
+pub fn parse_opencode_major(text: &str) -> Option<u32> {
+    text.split_whitespace().find_map(|w| {
+        let w = w.trim_start_matches('v');
+        let major = w.split('.').next()?;
+        if w.contains('.') {
+            major.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Grok Build 1.0.89 `--help`: `--rules <RULES>` is "Extra rules to append to
+/// the system prompt". `--append-system-prompt` is a clap alias of `--rules`.
+/// `--rules-file` is rejected. `--prompt-file` is the task prompt, not rules.
+pub(super) fn grok_rules_flag_is_text(flag: &str) -> bool {
+    matches!(flag, "--rules" | "--append-system-prompt")
+}
+
+/// Largest `--rules` value this OS will accept as one argv element.
+///
+/// Linux `execve` rejects a single string longer than `MAX_ARG_STRLEN`
+/// (32 pages, not counting the trailing NUL). Other Unixes bound the whole
+/// argv plus environment by `ARG_MAX`; 64 KiB is left for the rest of the
+/// command. The value is passed with `Command::arg`, which does not run a
+/// shell, so the limit is the kernel's, not quoting.
+pub(super) fn grok_rules_arg_limit() -> usize {
+    #[cfg(unix)]
+    {
+        let arg_max = sysconf_usize(libc::_SC_ARG_MAX).unwrap_or(256 * 1024);
+        // Linux MAX_ARG_STRLEN is 32 pages. macOS has no per-string cap of
+        // that form; one argument is bounded by ARG_MAX with the rest of
+        // argv and the environment.
+        #[cfg(target_os = "linux")]
+        let per_arg = 32 * sysconf_usize(libc::_SC_PAGESIZE).unwrap_or(4096) - 1;
+        #[cfg(not(target_os = "linux"))]
+        let per_arg = arg_max.saturating_sub(1);
+        let total_budget = arg_max.saturating_sub(64 * 1024);
+        per_arg.min(total_budget).max(4096)
+    }
+    #[cfg(not(unix))]
+    {
+        128 * 1024 - 1
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn sysconf_usize(name: libc::c_int) -> Option<usize> {
+    // SAFETY: `sysconf` reads a process-wide limit. `name` is a `_SC_*`
+    // constant; a negative return means the call failed.
+    let v = unsafe { libc::sysconf(name) };
+    if v > 0 {
+        Some(v as usize)
+    } else {
+        None
+    }
+}
+
+pub(super) fn read_grok_rules(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "read grok rules file {} (--rules takes the text, not this path)",
+            path.display()
+        )
+    })?;
+    if text.as_bytes().contains(&0) {
+        bail!(
+            "grok rules file {} contains a NUL byte, which cannot be one --rules argument",
+            path.display()
+        );
+    }
+    let limit = grok_rules_arg_limit();
+    if text.len() > limit {
+        bail!(
+            "grok rules file {} is {} bytes; this OS allows at most {limit} bytes in one --rules argument. Shorten the system prompt",
+            path.display(),
+            text.len()
+        );
+    }
+    Ok(text)
+}
+
+pub(super) fn attach_system_prompt(
+    p: &Provider,
+    args: &mut Vec<String>,
+    path: Option<&Path>,
+) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if p.kind == "codex" {
+        return Ok(());
+    }
+    let flag = p.system_prompt_flag.trim();
+    if flag.is_empty() {
+        return Ok(());
+    }
+    args.push(flag.to_string());
+    if p.kind == "grok" && grok_rules_flag_is_text(flag) {
+        // One argv element. `Command::arg` does not invoke a shell, so `$`,
+        // backticks, quotes and newlines stay literal.
+        args.push(read_grok_rules(path)?);
+        return Ok(());
+    }
+    args.push(path.display().to_string());
+    Ok(())
+}
+
+pub(super) fn attach_prompt(
+    p: &Provider,
+    args: &mut Vec<String>,
+    prompt_path: &Path,
+    prompt: &str,
+) -> Option<String> {
+    match p.prompt_mode.as_str() {
+        "stdin" | "arg" => Some(prompt.to_string()),
+        _ => {
+            let prefix = p.prompt_file_prefix.as_str();
+            args.push(format!("{prefix}{}", prompt_path.display()));
+            None
+        }
+    }
+}

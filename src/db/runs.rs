@@ -1,0 +1,731 @@
+use super::*;
+
+impl Db {
+    /// Keep-warm: (provider, ended, input + cache_read + cache_write) of the
+    /// task's last finished run.
+    pub fn keepwarm_last_run(&self, key: &str) -> Result<Option<(String, String, u64)>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT r.provider, r.ended, COALESCE(u.input + u.cache_read + u.cache_write, 0)
+                 FROM runs r LEFT JOIN usage u ON u.run_id = r.id
+                 WHERE r.task_key = ?1 AND r.ended IS NOT NULL ORDER BY r.id DESC LIMIT 1",
+                params![key],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Keep-warm pings for (task, provider, session) at or after `since`.
+    pub fn keepwarm_since(
+        &self,
+        key: &str,
+        provider: &str,
+        session: &str,
+        since: &str,
+    ) -> Result<KeepWarmSince> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT at, ok, warm FROM keepwarm_pings
+             WHERE task_key = ?1 AND provider = ?2 AND session_id = ?3
+             ORDER BY id",
+        )?;
+        let since_ts = crate::rfc3339::parse(since);
+        let mut out = KeepWarmSince::default();
+        let rows = stmt.query_map(params![key, provider, session], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        for row in rows {
+            let (at, ok, warm) = row?;
+            let after = match (crate::rfc3339::parse(&at), since_ts) {
+                (Some(a), Some(s)) => a >= s,
+                _ => at.as_str() >= since,
+            };
+            if !after {
+                continue;
+            }
+            out.count += 1;
+            out.last_at = Some(at);
+            out.last_cold = !(ok && warm);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_keepwarm_ping(
+        &self,
+        key: &str,
+        provider: &str,
+        session: &str,
+        ok: bool,
+        warm: bool,
+        usage: &crate::providers::UsageNumbers,
+        note: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO keepwarm_pings
+               (task_key, provider, session_id, at, ok, warm, input, output, cache_read, cache_write, cost_usd, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                key,
+                provider,
+                session,
+                now_rfc3339(),
+                ok as i64,
+                warm as i64,
+                usage.input as i64,
+                usage.output as i64,
+                usage.cache_read as i64,
+                usage.cache_write as i64,
+                usage.cost_usd,
+                note
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn start_run(&self, task_key: &str, provider: &str, model: &str) -> Result<i64> {
+        let owner = crate::owner::current();
+        self.start_run_as(task_key, provider, model, Some(&owner))
+    }
+
+    /// Insert an open run, optionally stamped with `owner` (None = unowned /
+    /// leftover from a dead process or a pre-owner schema).
+    pub fn start_run_as(
+        &self,
+        task_key: &str,
+        provider: &str,
+        model: &str,
+        owner: Option<&crate::owner::OwnerId>,
+    ) -> Result<i64> {
+        let now = now_rfc3339();
+        let conn = self.lock();
+        conn.execute(
+            r#"INSERT INTO runs (task_key, provider, model, started, last_event_at,
+                                 owner_pid, owner_started)
+               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
+            params![
+                task_key,
+                provider,
+                model,
+                now,
+                owner.map(|o| o.pid),
+                owner.map(|o| o.started.as_str()),
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Claim a provider slot and start a run in one write-locked transaction
+    /// so two processes cannot both pass `max_parallel`. Counts only open
+    /// runs whose owner is still alive. Interactive TUI turns count.
+    pub fn try_start_run(
+        &self,
+        task_key: &str,
+        provider: &str,
+        model: &str,
+        max_parallel: u32,
+    ) -> Result<Option<i64>> {
+        let owner = crate::owner::current();
+        let now = now_rfc3339();
+        let cap = max_parallel.max(1);
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let live = count_live_provider_runs_locked(&tx, provider)?;
+        if live >= cap {
+            return Ok(None);
+        }
+        tx.execute(
+            r#"INSERT INTO runs (task_key, provider, model, started, last_event_at,
+                                 owner_pid, owner_started)
+               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
+            params![
+                task_key,
+                provider,
+                model,
+                now,
+                owner.pid,
+                owner.started.as_str(),
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    pub fn set_run_pid(&self, run_id: i64, pid: u32) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET pid = ?1 WHERE id = ?2",
+            params![pid as i64, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_run(&self, run_id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET last_event_at = ?1 WHERE id = ?2",
+            params![now_rfc3339(), run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_session(&self, run_id: i64, session: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET session_id = ?1 WHERE id = ?2",
+            params![session, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_model(&self, run_id: i64, model: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET model = ?1 WHERE id = ?2 AND (model IS NULL OR model = '')",
+            params![model, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_handoff(&self, run_id: i64, handoff: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET handoff = ?1 WHERE id = ?2",
+            params![handoff, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_prefix_hash(&self, run_id: i64, hash: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET prefix_hash = ?1 WHERE id = ?2",
+            params![hash, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_prefix_hash(
+        &self,
+        session: &str,
+        provider: &str,
+        except_run: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                r#"SELECT prefix_hash FROM runs
+                   WHERE session_id = ?1 AND provider = ?2 AND id != ?3
+                     AND prefix_hash IS NOT NULL AND prefix_hash != ''
+                   ORDER BY id DESC LIMIT 1"#,
+                params![session, provider, except_run],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn session_prefix_changed(&self, key: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            r#"SELECT COUNT(*) FROM (
+                   SELECT session_id FROM runs
+                   WHERE task_key = ?1 AND session_id IS NOT NULL
+                     AND prefix_hash IS NOT NULL AND prefix_hash != ''
+                   GROUP BY session_id
+                   HAVING COUNT(DISTINCT prefix_hash) > 1
+               )"#,
+            params![key],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_run_times(&self, run_id: i64, started: &str, ended: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET started = ?1, ended = ?2 WHERE id = ?3",
+            params![started, ended, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_event_at(
+        &self,
+        run_id: i64,
+        kind: &str,
+        raw: &str,
+        recorded: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO events (run_id, recorded, kind, raw_json) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, recorded, kind, raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_events(&self, before: &str, dry_run: bool) -> Result<u64> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE recorded < ?1",
+            params![before],
+            |r| r.get(0),
+        )?;
+        if !dry_run && n > 0 {
+            conn.execute("DELETE FROM events WHERE recorded < ?1", params![before])?;
+        }
+        Ok(n as u64)
+    }
+
+    pub fn prune_runs(&self, before: &str, dry_run: bool) -> Result<u64> {
+        let conn = self.lock();
+        if dry_run {
+            let n: i64 = conn.query_row(
+                r#"SELECT COUNT(*) FROM runs
+                   WHERE ended IS NOT NULL AND ended < ?1"#,
+                params![before],
+                |r| r.get(0),
+            )?;
+            return Ok(n as u64);
+        }
+        // `usage` rows intentionally survive `prune_runs` even though `usage.run_id`
+        // declares `FOREIGN KEY(run_id) REFERENCES runs(id)`. Disable FK checks
+        // outside the transaction and unconditionally restore via `ForeignKeysOff`.
+        let mut fk = ForeignKeysOff::new(conn)?;
+        let tx =
+            fk.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let n: i64 = tx.query_row(
+            r#"SELECT COUNT(*) FROM runs
+               WHERE ended IS NOT NULL AND ended < ?1"#,
+            params![before],
+            |r| r.get(0),
+        )?;
+        if n > 0 {
+            tx.execute(
+                r#"DELETE FROM events WHERE run_id IN (
+                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
+                   )"#,
+                params![before],
+            )?;
+            tx.execute(
+                r#"DELETE FROM turns WHERE run_id IN (
+                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
+                   )"#,
+                params![before],
+            )?;
+            tx.execute(
+                r#"DELETE FROM verify_results WHERE run_id IN (
+                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
+                   )"#,
+                params![before],
+            )?;
+            tx.execute(
+                "DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?1",
+                params![before],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    pub fn insert_event(&self, run_id: i64, kind: &str, raw: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO events (run_id, recorded, kind, raw_json) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, now_rfc3339(), kind, raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn events_for_run(&self, run_id: i64) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT run_id, kind, raw_json FROM events WHERE run_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![run_id], row_to_event)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn events_for_task(&self, key: &str) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT e.run_id, e.kind, e.raw_json FROM events e
+               JOIN runs r ON r.id = e.run_id
+               WHERE r.task_key = ?1
+               ORDER BY e.id"#,
+        )?;
+        let rows = stmt.query_map(params![key], row_to_event)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn all_messages(&self, key: &str) -> Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT id, body, source FROM messages
+               WHERE task_key = ?1 ORDER BY id ASC"#,
+        )?;
+        let rows = stmt.query_map(params![key], |r| {
+            Ok(Message {
+                id: r.get(0)?,
+                body: r.get(1)?,
+                source: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn finish_run(&self, run_id: i64, outcome: &str, exit_code: Option<i32>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET ended = ?1, outcome = ?2, exit_code = ?3 WHERE id = ?4",
+            params![now_rfc3339(), outcome, exit_code, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_outcome(&self, run_id: i64, outcome: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET outcome = ?1 WHERE id = ?2",
+            params![outcome, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn open_runs(&self) -> Result<Vec<RunRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_SELECT} FROM runs WHERE ended IS NULL"
+        ))?;
+        let rows = stmt.query_map([], row_to_run)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_runs(&self, key: Option<&str>) -> Result<Vec<RunRow>> {
+        let conn = self.lock();
+        if let Some(key) = key {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_SELECT} FROM runs WHERE task_key = ?1 ORDER BY id"
+            ))?;
+            let rows = stmt.query_map(params![key], row_to_run)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_SELECT} FROM runs ORDER BY id DESC LIMIT 50"
+        ))?;
+        let rows = stmt.query_map([], row_to_run)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn start_turn(&self, run_id: i64, task_key: &str) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO turns (run_id, task_key, started) VALUES (?1, ?2, ?3)",
+            params![run_id, task_key, now_rfc3339()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn finish_turn(&self, turn_id: i64, outcome: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE turns SET ended = ?1, outcome = ?2 WHERE id = ?3",
+            params![now_rfc3339(), outcome, turn_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn runnable_keys(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT DISTINCT t.key FROM tasks t
+               WHERE t.status IN ('queued', 'waiting')
+                 AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.task_key = t.key AND m.consumed_by_run IS NULL
+                 )
+               ORDER BY t.updated ASC"#,
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Unfinished run row — the live CLI (or its post-processing) still owns the task.
+    pub fn open_run_for_task(&self, key: &str) -> Result<Option<i64>> {
+        let conn = self.lock();
+        let id = conn
+            .query_row(
+                "SELECT id FROM runs WHERE task_key = ?1 AND outcome IS NULL ORDER BY id DESC LIMIT 1",
+                params![key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn task_is_running(&self, key: &str) -> Result<bool> {
+        let conn = self.lock();
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM tasks WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(status.as_deref(), Some("running")))
+    }
+
+    /// Restart the per-task wall clock: only runs started from now on count
+    /// toward `task_timeout`.
+    pub fn restart_task_clock(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        let now = now_rfc3339();
+        conn.execute(
+            "UPDATE tasks SET clock_started = ?1, updated = ?1 WHERE key = ?2",
+            params![now, key],
+        )?;
+        Ok(())
+    }
+
+    /// Start of the current wall-clock window: the first run started at or
+    /// after the task's `clock_started` (all runs when it was never reset).
+    pub fn wall_clock_started(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT MIN(r.started) FROM runs r JOIN tasks t ON t.key = r.task_key
+                 WHERE r.task_key = ?1 AND r.started >= t.clock_started",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn first_run_started(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT MIN(started) FROM runs WHERE task_key = ?1",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+    pub fn run_outcome(&self, run_id: i64) -> Result<Option<String>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                "SELECT outcome FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(v)
+    }
+
+    pub fn finished_run_count(&self, key: &str) -> Result<i64> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE task_key = ?1 AND ended IS NOT NULL",
+            params![key],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// Successful finished runs for this task+session. Used so a session's
+    /// cold first run (including after stalls) does not trip the low-cache warn.
+    pub fn successful_session_runs(&self, key: &str, session: &str) -> Result<i64> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            r#"SELECT COUNT(*) FROM runs
+               WHERE task_key = ?1 AND session_id = ?2
+                 AND ended IS NOT NULL AND outcome = 'success'"#,
+            params![key, session],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    pub fn run_by_id(&self, run_id: i64) -> Result<Option<RunRow>> {
+        let conn = self.lock();
+        let v = conn
+            .query_row(
+                &format!("SELECT {RUN_SELECT} FROM runs WHERE id = ?1"),
+                params![run_id],
+                row_to_run,
+            )
+            .optional()?;
+        Ok(v)
+    }
+
+    pub fn insert_shadow_result(&self, r: &ShadowResult) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            r#"INSERT INTO shadow_results (
+                   task_key, run_id, provider, outcome, duration_ms, input, output,
+                   cache_read, cache_write, cost_usd, cache_hit, tests, diff, diffstat,
+                   verify, recorded
+               ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"#,
+            params![
+                r.task_key,
+                r.run_id,
+                r.provider,
+                r.outcome,
+                r.duration_ms,
+                r.input,
+                r.output,
+                r.cache_read,
+                r.cache_write,
+                r.cost_usd,
+                r.cache_hit,
+                r.tests,
+                r.diff,
+                r.diffstat,
+                r.verify,
+                r.recorded
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_shadow_results(&self, since: Option<&str>) -> Result<Vec<ShadowResult>> {
+        let conn = self.lock();
+        let sql = r#"SELECT task_key, run_id, provider, outcome, duration_ms, input, output,
+                            cache_read, cache_write, cost_usd, cache_hit, tests, diff,
+                            COALESCE(diffstat, ''), COALESCE(verify, ''), recorded
+                     FROM shadow_results
+                     WHERE (?1 IS NULL OR recorded >= ?1)
+                     ORDER BY id"#;
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(ShadowResult {
+                task_key: r.get(0)?,
+                run_id: r.get(1)?,
+                provider: r.get(2)?,
+                outcome: r.get(3)?,
+                duration_ms: r.get(4)?,
+                input: r.get(5)?,
+                output: r.get(6)?,
+                cache_read: r.get(7)?,
+                cache_write: r.get(8)?,
+                cost_usd: r.get(9)?,
+                cache_hit: r.get(10)?,
+                tests: r.get(11)?,
+                diff: r.get(12)?,
+                diffstat: r.get(13)?,
+                verify: r.get(14)?,
+                recorded: r.get(15)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn insert_verify_check(&self, run_id: i64, key: &str, c: &VerifyCheck) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            r#"INSERT INTO verify_results (
+                   run_id, task_key, command, passed, exit_code, duration_ms, output, recorded
+               ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
+            params![
+                run_id,
+                key,
+                c.command,
+                if c.passed { 1 } else { 0 },
+                c.exit_code,
+                c.duration_ms,
+                c.output,
+                c.recorded
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn verify_checks_for_run(&self, run_id: i64) -> Result<Vec<VerifyCheck>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT command, passed, exit_code, duration_ms, output, recorded
+               FROM verify_results WHERE run_id = ?1 ORDER BY id"#,
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(VerifyCheck {
+                command: r.get(0)?,
+                passed: r.get::<_, i64>(1)? != 0,
+                exit_code: r.get(2)?,
+                duration_ms: r.get(3)?,
+                output: r.get(4)?,
+                recorded: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn verify_summary_for_run(&self, run_id: i64) -> Result<String> {
+        Ok(crate::verify::format_checks(
+            &self.verify_checks_for_run(run_id)?,
+        ))
+    }
+
+    pub fn runs_on_day(&self, tz: &crate::tz::DisplayTz, day: &str) -> Result<Vec<RunRow>> {
+        let conn = self.lock();
+        let mut out = Vec::new();
+        if let Ok(d) = day.parse::<jiff::civil::Date>() {
+            // +/- 1 day in UTC safely brackets any local calendar date worldwide.
+            let lo = d
+                .yesterday()
+                .map(|x| format!("{x}T00:00:00Z"))
+                .unwrap_or_default();
+            let hi = d
+                .tomorrow()
+                .and_then(|x| x.tomorrow())
+                .map(|x| format!("{x}T00:00:00Z"))
+                .unwrap_or_else(|_| "9999-12-31T23:59:59Z".into());
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_SELECT} FROM runs WHERE ended IS NOT NULL AND started >= ?1 AND started < ?2"
+            ))?;
+            let rows = stmt.query_map(params![lo, hi], row_to_run)?;
+            for r in rows {
+                let r = r?;
+                if let Some(t) = crate::tz::DisplayTz::parse_utc(&r.started) {
+                    if tz.day(t) == day {
+                        out.push(r);
+                    }
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_SELECT} FROM runs WHERE ended IS NOT NULL"
+            ))?;
+            let rows = stmt.query_map([], row_to_run)?;
+            for r in rows {
+                let r = r?;
+                if let Some(t) = crate::tz::DisplayTz::parse_utc(&r.started) {
+                    if tz.day(t) == day {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}

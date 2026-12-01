@@ -1,0 +1,718 @@
+use super::*;
+
+impl Db {
+    pub(super) fn migrate(&self) -> Result<()> {
+        let conn = self.lock();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version >= CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version < 1 {
+            Self::migrate_v1(&conn)?;
+            conn.pragma_update(None, "user_version", 1i64)?;
+        }
+        if version < 2 {
+            Self::migrate_v2(&conn)?;
+            conn.pragma_update(None, "user_version", 2i64)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_v2(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
+            CREATE INDEX IF NOT EXISTS idx_events_recorded ON events(recorded);
+            CREATE INDEX IF NOT EXISTS idx_runs_task_key ON runs(task_key);
+            CREATE INDEX IF NOT EXISTS idx_runs_open ON runs(ended) WHERE ended IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_runs_provider_open ON runs(provider, ended) WHERE ended IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_messages_pending ON messages(task_key, consumed_by_run) WHERE consumed_by_run IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_verify_results_run_id ON verify_results(run_id);
+            CREATE INDEX IF NOT EXISTS idx_usage_provider_recorded ON usage(provider, recorded);
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_parent_key ON tasks(parent_key) WHERE parent_key IS NOT NULL;
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_v1(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS tasks (
+                key TEXT PRIMARY KEY,
+                repo TEXT,
+                issue INTEGER,
+                status TEXT NOT NULL,
+                provider TEXT,
+                session_id TEXT,
+                worktree TEXT,
+                stall_retries INTEGER NOT NULL DEFAULT 0,
+                handoff TEXT,
+                tried TEXT,
+                comment_cursor TEXT,
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                shadow INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_key TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                pid INTEGER,
+                started TEXT NOT NULL,
+                ended TEXT,
+                outcome TEXT,
+                last_event_at TEXT,
+                exit_code INTEGER,
+                session_id TEXT,
+                FOREIGN KEY(task_key) REFERENCES tasks(key)
+            );
+            CREATE TABLE IF NOT EXISTS turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                task_key TEXT NOT NULL,
+                started TEXT NOT NULL,
+                ended TEXT,
+                outcome TEXT,
+                FOREIGN KEY(run_id) REFERENCES runs(id)
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_key TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source TEXT NOT NULL,
+                received TEXT NOT NULL,
+                consumed_by_run INTEGER,
+                FOREIGN KEY(task_key) REFERENCES tasks(key)
+            );
+            CREATE TABLE IF NOT EXISTS usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                turn_id INTEGER,
+                provider TEXT NOT NULL,
+                input INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0,
+                cache_write INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL,
+                cost_kind TEXT,
+                raw_json TEXT,
+                recorded TEXT NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES runs(id)
+            );
+            CREATE TABLE IF NOT EXISTS provider_state (
+                name TEXT PRIMARY KEY,
+                cooldown_until TEXT,
+                degraded INTEGER NOT NULL DEFAULT 0,
+                degraded_until TEXT
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                recorded TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES runs(id)
+            );
+            CREATE TABLE IF NOT EXISTS task_sessions (
+                task_key TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                PRIMARY KEY (task_key, provider)
+            );
+            CREATE TABLE IF NOT EXISTS shadow_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_key TEXT NOT NULL,
+                run_id INTEGER,
+                provider TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                input INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0,
+                cache_write INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0,
+                cache_hit REAL,
+                tests TEXT,
+                diff TEXT,
+                diffstat TEXT,
+                verify TEXT,
+                recorded TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS verify_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                task_key TEXT NOT NULL,
+                command TEXT NOT NULL,
+                passed INTEGER NOT NULL,
+                exit_code INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                output TEXT,
+                recorded TEXT NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES runs(id)
+            );
+            "#,
+        )?;
+        let _ = conn.execute(
+            "ALTER TABLE provider_state ADD COLUMN degraded_until TEXT",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE runs ADD COLUMN handoff TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE shadow_results ADD COLUMN diffstat TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN verify_retries INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE shadow_results ADD COLUMN verify TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE provider_state ADD COLUMN quota_reset_at TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE provider_state ADD COLUMN last_limit_at TEXT",
+            [],
+        );
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS provider_limits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                recorded TEXT NOT NULL,
+                reset_at TEXT,
+                message TEXT,
+                raw_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )?;
+        let _ = conn.execute(
+            "ALTER TABLE provider_state ADD COLUMN enabled_override INTEGER",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE runs ADD COLUMN prefix_hash TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE usage ADD COLUMN is_resume INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN protect_tests_skip INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN labels TEXT", []);
+        let _ = conn.execute("ALTER TABLE runs ADD COLUMN checklist TEXT", []);
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS provider_usage (
+                provider TEXT NOT NULL,
+                window TEXT NOT NULL,
+                utilization REAL,
+                balance REAL,
+                credit_usage_percent REAL,
+                resets_at TEXT,
+                status TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider, window)
+            );
+            "#,
+        )?;
+        let _ = conn.execute(
+            "ALTER TABLE provider_usage ADD COLUMN credit_usage_percent REAL",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM usage WHERE id NOT IN (SELECT MAX(id) FROM usage GROUP BY run_id)",
+            [],
+        );
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS usage_one_per_run ON usage(run_id)",
+            [],
+        )?;
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN parent_key TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN role TEXT NOT NULL DEFAULT 'worker'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN deps TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN review_rounds INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN provider_hint TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN model_override TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN needs TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN workspace_kind TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN output_kind TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN output_spec TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN source_kind TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN result_text TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN result_diff TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN result_pr_url TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS lessons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo TEXT NOT NULL,
+                text TEXT NOT NULL,
+                task_key TEXT NOT NULL DEFAULT '',
+                run_id INTEGER,
+                signal TEXT NOT NULL,
+                created TEXT NOT NULL,
+                last_hit TEXT,
+                hits INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                shadow INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS lessons_repo ON lessons(repo);
+            "#,
+        )?;
+        let _ = conn.execute("ALTER TABLE runs ADD COLUMN lessons TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN pin_strict INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN compare_decision TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN clock_started TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // Retry/hold (retry-deps-gating) and owner stamps (tui-serve-coexist)
+        // are additive: each `ALTER` / `CREATE TABLE IF NOT EXISTS` is
+        // idempotent, so a v0.1.31 `state.db` upgrades regardless of which
+        // feature's DDL ran first.
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN retry_attempt INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN retry_next_at TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN retry_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN hold_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN hold_notified INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        conn.execute_batch(
+            r#"
+            UPDATE tasks SET workspace_kind = CASE
+                WHEN workspace_kind != '' THEN workspace_kind
+                WHEN repo IS NULL OR repo = '' THEN 'none'
+                ELSE 'git'
+            END;
+            UPDATE tasks SET output_kind = CASE
+                WHEN output_kind != '' THEN output_kind
+                ELSE 'reply'
+            END;
+            UPDATE tasks SET source_kind = CASE
+                WHEN source_kind != '' THEN source_kind
+                WHEN issue IS NOT NULL THEN 'github'
+                ELSE 'cli'
+            END;
+            "#,
+        )?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS idempotency (
+                id_key TEXT PRIMARY KEY,
+                request_hash TEXT NOT NULL,
+                task_key TEXT NOT NULL,
+                outcome TEXT NOT NULL DEFAULT '',
+                created TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idempotency_task ON idempotency(task_key);
+            "#,
+        )?;
+        let _ = conn.execute("ALTER TABLE runs ADD COLUMN owner_pid INTEGER", []);
+        let _ = conn.execute("ALTER TABLE runs ADD COLUMN owner_started TEXT", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN owner_pid INTEGER", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN owner_started TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN check_only INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN run_timeout TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN stall_resumes INTEGER", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN overflow_on_cap INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN loop_flows TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN loop_flows_note TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS owners (
+                pid INTEGER NOT NULL,
+                started TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                heartbeat TEXT NOT NULL,
+                PRIMARY KEY (pid, started)
+            );
+            CREATE INDEX IF NOT EXISTS owners_kind ON owners(kind);
+            CREATE TABLE IF NOT EXISTS keepwarm_pings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_key TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                at TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                warm INTEGER NOT NULL,
+                input INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0,
+                cache_write INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL,
+                note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS keepwarm_task ON keepwarm_pings(task_key, provider);
+            "#,
+        )?;
+        // Hub mode (`docs/HUB.md`): one row per assigned lane, one per end-wake.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_lanes (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                lane TEXT NOT NULL DEFAULT '',
+                intake TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'proof',
+                worker TEXT NOT NULL,
+                label TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'assigned',
+                tries INTEGER NOT NULL DEFAULT 0,
+                misses INTEGER NOT NULL DEFAULT 0,
+                task_key TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                PRIMARY KEY (repo, issue, lane)
+            );
+            CREATE TABLE IF NOT EXISTS hub_wakes (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                verdict TEXT NOT NULL,
+                state TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                at TEXT NOT NULL,
+                PRIMARY KEY (repo, issue)
+            );
+            -- One row per hub note (multi-class comment, class-label release).
+            -- Extra table: a 0.1.66 binary never reads or drops it.
+            CREATE TABLE IF NOT EXISTS hub_notes (
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                sig TEXT NOT NULL,
+                at TEXT NOT NULL,
+                PRIMARY KEY (repo, issue, kind, sig)
+            );
+            "#,
+        )?;
+        // One owner task per pool worktree. Released when that task is no
+        // longer running, in flight, in a live run, or queued to continue
+        // on this path. See `allocate_pool_slot`.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS pool_slots (
+                path TEXT PRIMARY KEY,
+                slot INTEGER NOT NULL,
+                task_key TEXT NOT NULL,
+                acquired TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pool_slots_task ON pool_slots(task_key);
+            "#,
+        )?;
+        Self::normalize_legacy_usage(conn)?;
+        Ok(())
+    }
+
+    /// Old Grok rows stored `prepaidBalance` cents and `creditUsagePercent`
+    /// as-is with utilization blank. Convert once: balance/100, used fraction
+    /// = percent/100. Empty `cost_kind`: `est` when a dollar figure exists,
+    /// otherwise `plan` (cursor / spark / grok without an estimate). Grok
+    /// rows that already have (or can recover) a cost stay `est`.
+    fn normalize_legacy_usage(conn: &Connection) -> Result<()> {
+        conn.execute(
+            r#"UPDATE provider_usage
+               SET utilization = credit_usage_percent / 100.0,
+                   balance = CASE
+                       WHEN balance IS NOT NULL THEN balance / 100.0
+                       ELSE NULL
+                   END
+               WHERE utilization IS NULL
+                 AND credit_usage_percent IS NOT NULL"#,
+            [],
+        )?;
+        dedupe_provider_usage_windows(conn)?;
+        conn.execute(
+            r#"UPDATE usage SET cost_kind = 'est'
+               WHERE cost_usd IS NOT NULL
+                 AND (cost_kind IS NULL OR cost_kind = '')"#,
+            [],
+        )?;
+        conn.execute(
+            r#"UPDATE usage SET cost_kind = 'plan'
+               WHERE cost_usd IS NULL
+                 AND (cost_kind IS NULL OR cost_kind = '')"#,
+            [],
+        )?;
+        recover_grok_cost_from_raw(conn)?;
+        let grok_cache_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params!["usage_grok_cli_cache_read"],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if grok_cache_done.as_deref() != Some("1") {
+            recover_grok_cache_from_raw(conn)?;
+            conn.execute(
+                r#"INSERT INTO meta (key, value) VALUES ('usage_grok_cli_cache_read', '1')
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                [],
+            )?;
+        }
+        conn.execute(
+            r#"UPDATE usage SET cost_kind = 'est'
+               WHERE lower(provider) = 'grok'
+                 AND cost_usd IS NOT NULL
+                 AND cost_kind = 'plan'"#,
+            [],
+        )?;
+        // `grok usage` reports `costUsdTicks` (1 USD = 1e10 ticks). Older atr
+        // divided by 1e6, so those rows are 10,000x too high. Fix them once.
+        let grok_ticks_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params!["usage_grok_ticks_1e10"],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if grok_ticks_done.as_deref() != Some("1") {
+            conn.execute(
+                r#"UPDATE usage SET cost_usd = cost_usd / 10000.0
+                   WHERE cost_usd IS NOT NULL
+                     AND raw_json LIKE '%"source":"grok usage"%'"#,
+                [],
+            )?;
+            conn.execute(
+                r#"INSERT INTO meta (key, value) VALUES ('usage_grok_ticks_1e10', '1')
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                [],
+            )?;
+        }
+        // Codex-kind rows used to store inclusive input (cached ⊂ input).
+        // Subtract once so totals and hit% match the live extractor.
+        let codex_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params!["usage_codex_input_uncached"],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if codex_done.as_deref() != Some("1") {
+            conn.execute(
+                r#"UPDATE usage SET input = input - cache_read
+                   WHERE lower(provider) IN ('codex', 'spark')
+                     AND cache_read > 0
+                     AND input >= cache_read"#,
+                [],
+            )?;
+            conn.execute(
+                r#"INSERT INTO meta (key, value) VALUES ('usage_codex_input_uncached', '1')
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                [],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Merge `usage_period_type_*` rows onto their canonical window. Prefer a
+/// row that already has utilization, then the latest `updated_at`.
+fn dedupe_provider_usage_windows(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        r#"SELECT provider, window, utilization, balance, credit_usage_percent,
+                  resets_at, status, updated_at
+           FROM provider_usage"#,
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ProviderUsageRow {
+                provider: r.get(0)?,
+                window: r.get(1)?,
+                utilization: r.get(2)?,
+                balance: r.get(3)?,
+                credit_usage_percent: r.get(4)?,
+                resets_at: r.get(5)?,
+                status: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut groups: HashMap<(String, String), Vec<ProviderUsageRow>> = HashMap::new();
+    for r in rows {
+        let canon = canonical_usage_window(&r.window);
+        groups
+            .entry((r.provider.clone(), canon))
+            .or_default()
+            .push(r);
+    }
+    for ((provider, canon), mut members) in groups {
+        if members.len() == 1 && members[0].window == canon {
+            continue;
+        }
+        members.sort_by(|a, b| {
+            a.utilization
+                .is_some()
+                .cmp(&b.utilization.is_some())
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+        });
+        let winner = members.pop().expect("group is non-empty");
+        for loser in &members {
+            conn.execute(
+                "DELETE FROM provider_usage WHERE provider = ?1 AND window = ?2",
+                params![loser.provider, loser.window],
+            )?;
+        }
+        if winner.window != canon {
+            conn.execute(
+                "UPDATE provider_usage SET window = ?1 WHERE provider = ?2 AND window = ?3",
+                params![canon, provider, winner.window],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Grok rows written from atr's `grok usage` record were re-parsed with the
+/// generic extractor, which dropped `cachedReadTokens` and kept the inclusive
+/// `inputTokens`. Re-derive them once from `raw_json`.
+fn recover_grok_cache_from_raw(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        r#"SELECT id, raw_json FROM usage
+           WHERE lower(provider) = 'grok'
+             AND cache_read = 0
+             AND raw_json LIKE '%"source":"grok usage"%'"#,
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (id, raw) in rows {
+        let Some(v) = raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else {
+            continue;
+        };
+        let u = crate::providers::extract_usage("grok", &v);
+        if u.cache_read == 0 {
+            continue;
+        }
+        conn.execute(
+            "UPDATE usage SET input = ?1, cache_read = ?2, cache_write = ?3 WHERE id = ?4",
+            params![
+                u.input as i64,
+                u.cache_read as i64,
+                u.cache_write as i64,
+                id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Old grok usage rows sometimes stored the dollar figure only in `raw_json`
+/// (progress last-wins or a backfill that saw `cost_usd` NULL).
+fn recover_grok_cost_from_raw(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        r#"SELECT id, raw_json FROM usage
+           WHERE lower(provider) = 'grok'
+             AND cost_usd IS NULL"#,
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (id, raw) in rows {
+        let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(cost) = crate::providers::extract_usage("grok", &v).cost_usd {
+            conn.execute(
+                "UPDATE usage SET cost_usd = ?1, cost_kind = 'est' WHERE id = ?2",
+                params![cost, id],
+            )?;
+        }
+    }
+    Ok(())
+}
