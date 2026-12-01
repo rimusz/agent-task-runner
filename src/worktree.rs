@@ -67,6 +67,26 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Option<String> {
     }
 }
 
+/// Compare paths even when `dest` is already gone. macOS temp dirs live under
+/// `/var` → `/private/var`, and `git worktree list` prints the real path.
+fn same_worktree_path(listed: &Path, dest: &Path) -> bool {
+    if listed == dest || crate::config::paths_eq(listed, dest) {
+        return true;
+    }
+    let canon = |p: &Path| -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let parent = p.parent()?;
+        let name = p.file_name()?;
+        Some(parent.canonicalize().ok()?.join(name))
+    };
+    match (canon(listed), canon(dest)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// True when `git worktree list` still names `dest` (often prunable after the
 /// directory was removed out from under git).
 fn worktree_registered(repo: &Path, dest: &Path) -> bool {
@@ -87,10 +107,8 @@ fn worktree_registered(repo: &Path, dest: &Path) -> bool {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines().any(|line| {
-        line.strip_prefix("worktree ").is_some_and(|p| {
-            let path = Path::new(p.trim());
-            path == dest || crate::config::paths_eq(path, dest)
-        })
+        line.strip_prefix("worktree ")
+            .is_some_and(|p| same_worktree_path(Path::new(p.trim()), dest))
     })
 }
 
