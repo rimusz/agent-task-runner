@@ -486,7 +486,7 @@ pub(super) fn provider_block_reason(shared: &Shared, key: &str) -> Option<&'stat
     .flatten()
 }
 
-pub(super) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
+pub(crate) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
     if let Some(t) = shared.db.get_task(key)? {
         if t.status == "running" || shared.inflight.lock().unwrap().contains_key(key) {
             bail!("session {key} is running");

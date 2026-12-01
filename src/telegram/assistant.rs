@@ -89,6 +89,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             text: format!("unknown provider {name}; configured: {}", names.join(", ")),
             markup: None,
             edit_message_id: None,
+            task_key: None,
             callback_toast: None,
         };
     }
@@ -98,6 +99,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             text: format!("usage: @{name} <message>"),
             markup: None,
             edit_message_id: None,
+            task_key: None,
             callback_toast: None,
         };
     }
@@ -105,6 +107,113 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
         return assistant_off_outgoing(chat);
     }
     handle_assistant(shared, chat, rest, Some(name))
+}
+
+pub(super) fn assistant_running(shared: &Shared, chat: i64) -> bool {
+    let key = assistant_task_key(chat);
+    shared.inflight.lock().unwrap().contains_key(&key)
+        || shared
+            .db
+            .get_task(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "running" || t.status == "queued")
+}
+
+pub(super) fn clear_assistant_session(shared: &Shared, chat: i64) -> String {
+    let key = assistant_task_key(chat);
+    let cfg = shared.config.read().unwrap().clone();
+    let kept =
+        chat_assistant_provider(shared, chat).unwrap_or_else(|| cfg.telegram.assistant.display());
+    if assistant_running(shared, chat) {
+        let _ = shared.cancel(&key, true);
+    }
+    if let Err(e) = crate::tui::session::reset_session(shared, &key) {
+        return format!("could not reset chat: {e:#}");
+    }
+    format!("✨ Fresh chat started.\nPrevious session cleared (memory & provider {kept} kept).")
+}
+
+pub(super) fn handle_new(shared: &Shared, chat: i64) -> Outgoing {
+    if assistant_running(shared, chat) {
+        return confirm(
+            chat,
+            Action::FreshChat,
+            "Stop the current turn and start a fresh chat?",
+        );
+    }
+    Outgoing {
+        chat_id: chat,
+        text: clear_assistant_session(shared, chat),
+        markup: None,
+        edit_message_id: None,
+        task_key: None,
+        callback_toast: None,
+    }
+}
+
+fn assistant_keyboard(cfg: &Config) -> Value {
+    let mut row = Vec::new();
+    for p in &cfg.providers {
+        let data = format!("as:{}", p.name);
+        if data.len() <= 64 {
+            row.push(json!({"text": p.name, "callback_data": data}));
+        }
+    }
+    json!({
+        "inline_keyboard": [
+            row,
+            [
+                {"text": "↻ Auto (config order)", "callback_data": "as:auto"},
+                {"text": "✨ New chat", "callback_data": "as:new"},
+            ]
+        ]
+    })
+}
+
+pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: Option<&str>) -> Outgoing {
+    let key = assistant_pref_key(chat);
+    let result = match name {
+        Some(name) => shared
+            .db
+            .meta_set(&key, name)
+            .map(|()| format!("assistant provider → {name} (this chat)")),
+        None => shared
+            .db
+            .meta_set(&key, "")
+            .map(|()| "assistant provider → auto (config order)".to_string()),
+    };
+    Outgoing {
+        chat_id: chat,
+        text: result.unwrap_or_else(|e| format!("{e:#}")),
+        markup: None,
+        edit_message_id: None,
+        task_key: None,
+        callback_toast: Some("Updated".into()),
+    }
+}
+
+pub(super) fn handle_assistant_callback(shared: &Shared, chat: i64, data: &str) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    match data {
+        "as:auto" => set_assistant_pin(shared, chat, None),
+        "as:new" => handle_new(shared, chat),
+        other => {
+            let name = other.strip_prefix("as:").unwrap_or("");
+            if cfg.provider(name).is_none() {
+                let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
+                return Outgoing {
+                    chat_id: chat,
+                    text: format!("unknown provider {name}; configured: {}", names.join(", ")),
+                    markup: None,
+                    edit_message_id: None,
+                    task_key: None,
+                    callback_toast: Some("Unknown provider".into()),
+                };
+            }
+            set_assistant_pin(shared, chat, Some(name))
+        }
+    }
 }
 
 pub(super) fn handle_assistant_cmd<'a>(
@@ -115,16 +224,24 @@ pub(super) fn handle_assistant_cmd<'a>(
     let cfg = shared.config.read().unwrap().clone();
     match parts.next() {
         None => {
-            let current = chat_assistant_provider(shared, chat).unwrap_or_else(|| {
-                format!("(config default: {})", cfg.telegram.assistant.display())
-            });
+            let pin = chat_assistant_provider(shared, chat);
+            let order = cfg.telegram.assistant.display();
+            let active = pin.unwrap_or_else(|| format!("auto ({order})"));
             Outgoing {
                 chat_id: chat,
-                text: format!("assistant provider: {current}"),
-                markup: None,
+                text: format!(
+                    "🤖 Chat Assistant\n\nActive: {active}\nOrder: {order} (config default)"
+                ),
+                markup: Some(assistant_keyboard(&cfg)),
                 edit_message_id: None,
+                task_key: None,
                 callback_toast: None,
             }
+        }
+        Some("auto") => {
+            let mut out = set_assistant_pin(shared, chat, None);
+            out.callback_toast = None;
+            out
         }
         Some(name) => {
             if cfg.provider(name).is_none() {
@@ -134,6 +251,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                     text: format!("unknown provider {name}; configured: {}", names.join(", ")),
                     markup: None,
                     edit_message_id: None,
+                    task_key: None,
                     callback_toast: None,
                 };
             }
@@ -143,6 +261,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                     text: format!("{e:#}"),
                     markup: None,
                     edit_message_id: None,
+                    task_key: None,
                     callback_toast: None,
                 };
             }
@@ -151,9 +270,103 @@ pub(super) fn handle_assistant_cmd<'a>(
                 text: format!("assistant provider → {name} (this chat)"),
                 markup: None,
                 edit_message_id: None,
+                task_key: None,
                 callback_toast: None,
             }
         }
+    }
+}
+
+pub(crate) fn task_msg_meta(chat: i64, message_id: i64) -> String {
+    format!("tg_msg_task:{chat}:{message_id}")
+}
+
+pub(crate) fn remember_task_message(shared: &Shared, chat: i64, message_id: i64, key: &str) {
+    if !key.is_empty() {
+        let _ = shared.db.meta_set(&task_msg_meta(chat, message_id), key);
+    }
+}
+
+pub(crate) fn task_for_reply(shared: &Shared, chat: i64, message_id: i64) -> Option<String> {
+    shared
+        .db
+        .meta_get(&task_msg_meta(chat, message_id))
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn steer_task(shared: &Shared, chat: i64, key: &str, text: &str) -> Outgoing {
+    let text = text.trim();
+    if key.is_empty() || text.is_empty() {
+        return Outgoing {
+            chat_id: chat,
+            text: "usage: /steer <key> <message>".into(),
+            markup: None,
+            edit_message_id: None,
+            task_key: None,
+            callback_toast: None,
+        };
+    }
+    if shared.db.get_task(key).ok().flatten().is_none() {
+        return Outgoing {
+            chat_id: chat,
+            text: format!("unknown task {key}"),
+            markup: None,
+            edit_message_id: None,
+            task_key: None,
+            callback_toast: None,
+        };
+    }
+    let running = shared.inflight.lock().unwrap().contains_key(key)
+        || shared
+            .db
+            .get_task(key)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "running");
+    match shared.submit(key, text, "telegram", None, None, false, true) {
+        Ok(_) => {
+            let data = format!("ir:{key}");
+            let markup = (running && data.len() <= 64).then(|| {
+                json!({
+                    "inline_keyboard": [[
+                        {"text": "⚡ Interrupt now", "callback_data": data}
+                    ]]
+                })
+            });
+            Outgoing {
+                chat_id: chat,
+                text: format!("↩️ Follow-up queued on {key}"),
+                markup,
+                edit_message_id: None,
+                task_key: Some(key.to_string()),
+                callback_toast: None,
+            }
+        }
+        Err(e) => fail(chat, e),
+    }
+}
+
+pub(super) fn interrupt_task(shared: &Shared, chat: i64, key: &str) -> Outgoing {
+    match shared.interrupt_live(key) {
+        Ok(crate::app::InterruptOutcome::Interrupted) => Outgoing {
+            chat_id: chat,
+            text: format!("interrupted {key}; the follow-up resumes that session"),
+            markup: None,
+            edit_message_id: None,
+            task_key: None,
+            callback_toast: Some("Interrupted".into()),
+        },
+        Ok(_) => Outgoing {
+            chat_id: chat,
+            text: format!("{key} is not in a resumable live turn; the follow-up stays queued"),
+            markup: None,
+            edit_message_id: None,
+            task_key: None,
+            callback_toast: Some("Not interrupted".into()),
+        },
+        Err(e) => fail(chat, e),
     }
 }
 
@@ -242,6 +455,7 @@ pub(super) fn handle_assistant(
                 },
                 markup: None,
                 edit_message_id: None,
+                task_key: None,
                 callback_toast: None,
             }
         }
@@ -287,6 +501,8 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/task"
             | "/add"
             | "/assistant"
+            | "/new"
+            | "/steer"
             | "/usage"
             | "/ui"
             | "/shadow"
@@ -331,6 +547,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             text: sanitize(&text, &[]),
             markup: None,
             edit_message_id: None,
+            task_key: None,
             callback_toast: None,
         }];
     }
@@ -367,6 +584,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         text: sanitize_full(&visible, &[]),
         markup: None,
         edit_message_id: None,
+        task_key: None,
         callback_toast: None,
     }];
     for cmd in cmds {

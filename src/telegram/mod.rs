@@ -32,7 +32,10 @@ pub use assistant::{
     assistant_task_key, chat_from_assistant_key, deliver_assistant_result, ensure_assistant_repo,
     ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
 };
-use assistant::{handle_assistant, handle_assistant_cmd, handle_at_provider, parse_at_provider};
+use assistant::{
+    handle_assistant, handle_assistant_callback, handle_assistant_cmd, handle_at_provider,
+    handle_new, interrupt_task, parse_at_provider, steer_task, task_for_reply,
+};
 pub use client::assistant_footer_html;
 pub use client::{
     assistant_started, cancel_markup, doctor_markup, interim_done_text, interim_working_text,
@@ -82,7 +85,7 @@ Work
 • cancel / retry <id>
 
 Control
-• pause · resume · providers · repos · assistant
+• pause · resume · providers · repos · assistant · new · steer
 • enable / disable · config · shadow
 • providers: add · enable · disable · move · model
 • config: get · set
@@ -125,6 +128,8 @@ pub struct Outgoing {
     pub edit_message_id: Option<i64>,
     /// Toast for `answerCallbackQuery`. Empty means acknowledge with no text.
     pub callback_toast: Option<String>,
+    /// When set, a successful send stores `tg_msg_task:<chat>:<message_id>`.
+    pub task_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -164,6 +169,8 @@ pub(super) enum Action {
     Add {
         raw: String,
     },
+    /// Stop a live assistant turn, then clear that chat's CLI session.
+    FreshChat,
     /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
     Agent(crate::tgagent::AgentAction),
 }
@@ -746,7 +753,8 @@ pub const BOT_COMMANDS: &[(&str, &str)] = &[
         "add",
         "Queue a task: /add [repo|host] [--provider] [--model] [--agent] [--check-only] <prompt>",
     ),
-    ("assistant", "Chat assistant provider: /assistant [name]"),
+    ("assistant", "Chat assistant: /assistant [name|auto]"),
+    ("new", "Fresh chat (keeps memory and provider)"),
     ("ui", "Dashboard link"),
     ("help", "All commands"),
 ];

@@ -33,7 +33,7 @@ mod chrome;
 mod history;
 mod knobs;
 mod proxy;
-mod session;
+pub(crate) mod session;
 mod slash;
 mod ui;
 

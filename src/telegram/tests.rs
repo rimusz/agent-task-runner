@@ -1291,9 +1291,13 @@ cli = "/bin/true"
 
     let unknown =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"@nope hi"}});
-    assert!(handle_update(&shared, &unknown).unwrap()[0]
-        .text
-        .contains("unknown provider"));
+    let fell = handle_update(&shared, &unknown).unwrap();
+    assert!(
+        fell[0].text.contains("is thinking"),
+        "unknown @handle is chat, not an error: {}",
+        fell[0].text
+    );
+    assert!(!fell[0].text.contains("unknown provider"));
     assert!(is_driveable_command("/assistant"));
 }
 
@@ -1715,6 +1719,25 @@ mod send_retry {
     }
 
     #[test]
+    fn markdown_supports_italic_strike_blockquote_and_language_fence() {
+        let h = markdown_to_telegram_html(
+            "say *yes* and _no_ and ~~old~~\n> quoted & <b>\n```rust\nlet x = 1;\n```",
+        );
+        assert!(h.contains("<i>yes</i>"), "{h}");
+        assert!(h.contains("<i>no</i>"), "{h}");
+        assert!(h.contains("<s>old</s>"), "{h}");
+        assert!(h.contains("<blockquote expandable>"), "{h}");
+        assert!(h.contains("&amp;"), "{h}");
+        assert!(h.contains("&lt;b&gt;"), "{h}");
+        assert!(h.contains("<pre><code class=\"language-rust\">"), "{h}");
+        assert!(h.contains("let x = 1;"), "{h}");
+        assert_eq!(
+            markdown_to_telegram_html("2 * 3 ** x <tag>"),
+            "2 * 3 ** x &lt;tag&gt;"
+        );
+    }
+
+    #[test]
     fn interim_texts_are_short() {
         assert_eq!(provider_label("claude", "opus"), "claude (opus)");
         assert_eq!(provider_label("claude", ""), "claude");
@@ -1786,6 +1809,127 @@ mod send_retry {
         assert_eq!(poll_backoff_delay(1, Some(15)), Duration::from_secs(15));
         assert_eq!(poll_backoff_delay(1, Some(300)), Duration::from_secs(120));
     }
+}
+
+#[test]
+fn new_command_clears_assistant_session_and_keeps_provider_pref() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared
+        .db
+        .meta_set("telegram.assistant.42", "claude")
+        .unwrap();
+    shared.db.upsert_task("tg42", "", None).unwrap();
+    shared.db.set_status("tg42", "done").unwrap();
+    let out = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/new"}}),
+    )
+    .unwrap();
+    assert!(
+        out[0].text.contains("Fresh chat started"),
+        "{}",
+        out[0].text
+    );
+    assert!(out[0].text.contains("claude"), "{}", out[0].text);
+    assert!(shared.db.get_task("tg42").unwrap().is_none());
+    assert_eq!(
+        shared
+            .db
+            .meta_get("telegram.assistant.42")
+            .unwrap()
+            .as_deref(),
+        Some("claude")
+    );
+}
+
+#[test]
+fn new_command_offers_stop_confirm_when_assistant_running() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("tg42", "", None).unwrap();
+    shared.db.set_status("tg42", "running").unwrap();
+    let out = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/new"}}),
+    )
+    .unwrap();
+    assert!(out[0].markup.is_some(), "{}", out[0].text);
+    assert!(
+        out[0].text.to_lowercase().contains("stop"),
+        "{}",
+        out[0].text
+    );
+    assert!(shared.db.get_task("tg42").unwrap().is_some());
+}
+
+#[test]
+fn assistant_picker_shows_buttons_and_auto_clears_pin() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared
+        .db
+        .meta_set("telegram.assistant.42", "claude")
+        .unwrap();
+    let show = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/assistant"}}),
+    )
+    .unwrap();
+    let kb = show[0].markup.as_ref().unwrap().to_string();
+    assert!(kb.contains("as:claude"), "{kb}");
+    assert!(kb.contains("as:auto"), "{kb}");
+    assert!(kb.contains("as:new"), "{kb}");
+    let cleared = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/assistant auto"}}),
+    )
+    .unwrap();
+    assert!(cleared[0].text.contains("auto"), "{}", cleared[0].text);
+    assert_eq!(
+        shared
+            .db
+            .meta_get("telegram.assistant.42")
+            .unwrap()
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn at_unknown_handle_falls_through_to_assistant_instead_of_error() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[telegram.assistant]
+enabled = true
+"#,
+    );
+    let out = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"@someone hello there"}}),
+    )
+    .unwrap();
+    assert!(out[0].text.contains("is thinking"), "{}", out[0].text);
+    let pending = shared.db.pending_messages("tg42").unwrap();
+    assert!(pending[0].body.contains("@someone"), "{}", pending[0].body);
+}
+
+#[test]
+fn reply_to_task_card_queues_followup_on_that_task_key() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("demo-task", "", None).unwrap();
+    shared.db.set_status("demo-task", "done").unwrap();
+    super::assistant::remember_task_message(&shared, 42, 77, "demo-task");
+    let out = handle_update(
+        &shared,
+        &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"also add yesterday","reply_to_message":{"message_id":77}}}),
+    )
+    .unwrap();
+    assert!(out[0].text.contains("demo-task"), "{}", out[0].text);
+    let pending = shared.db.pending_messages("demo-task").unwrap();
+    assert!(pending[0].body.contains("yesterday"), "{}", pending[0].body);
 }
 
 #[test]

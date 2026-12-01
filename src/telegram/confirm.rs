@@ -55,6 +55,7 @@ pub(super) fn handle_providers<'a>(
             text: format_providers(shared),
             markup: None,
             edit_message_id: None,
+            task_key: None,
             callback_toast: None,
         };
     }
@@ -202,6 +203,7 @@ pub(super) fn handle_config<'a>(
                     text: sanitize(&format!("{key} = {v}"), &[]),
                     markup: None,
                     edit_message_id: None,
+                    task_key: None,
                     callback_toast: None,
                 },
                 Err(e) => fail(chat, e),
@@ -232,6 +234,7 @@ pub(super) fn usage(chat: i64, text: &str) -> Outgoing {
         text: format!("usage: {text}"),
         markup: None,
         edit_message_id: None,
+        task_key: None,
         callback_toast: None,
     }
 }
@@ -242,6 +245,7 @@ pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
         text: sanitize(&format!("{e:#}"), &[]),
         markup: None,
         edit_message_id: None,
+        task_key: None,
         callback_toast: None,
     }
 }
@@ -266,6 +270,7 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
             ]]
         })),
         edit_message_id: None,
+        task_key: None,
         callback_toast: None,
     }
 }
@@ -278,6 +283,7 @@ fn settled(chat: i64, message_id: Option<i64>, text: String, toast: &str) -> Out
         text,
         markup: Some(json!({"inline_keyboard": []})),
         edit_message_id: message_id,
+        task_key: None,
         callback_toast: Some(toast.to_string()),
     }
 }
@@ -294,6 +300,7 @@ pub(super) fn handle_callback(
             text: run_doctor_text(shared),
             markup: None,
             edit_message_id: None,
+            task_key: None,
             callback_toast: Some("Running doctor".into()),
         };
     }
@@ -305,6 +312,7 @@ pub(super) fn handle_callback(
                 text: "that button is not for this chat".into(),
                 markup: None,
                 edit_message_id: None,
+                task_key: None,
                 callback_toast: None,
             };
         }
@@ -317,6 +325,7 @@ pub(super) fn handle_callback(
             text: sanitize(&text, &[]),
             markup: None,
             edit_message_id: None,
+            task_key: None,
             callback_toast: None,
         };
     }
@@ -406,6 +415,7 @@ pub(super) fn handle_callback(
                 .map(|()| format!("set provider.{name}.model → {model}"))
         }),
         Action::Add { raw } => handle_add(shared, chat, &raw).text,
+        Action::FreshChat => super::assistant::clear_assistant_session(shared, chat),
         Action::Agent(action) => crate::tgagent::apply_confirmed(shared, chat, action).text,
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
