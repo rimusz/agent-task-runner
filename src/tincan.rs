@@ -14,7 +14,34 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const WARN_EVERY: Duration = Duration::from_secs(60);
+const TINCAN_QUEUE_CAP: usize = 64;
+const TINCAN_WORKERS: usize = 4;
 static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+static TINCAN_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>> =
+    std::sync::OnceLock::new();
+
+fn notify_sender() -> &'static std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>> {
+    TINCAN_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(TINCAN_QUEUE_CAP);
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for i in 0..TINCAN_WORKERS {
+            let rx = std::sync::Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("tincan-notify-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(f) => f(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        tx
+    })
+}
 
 /// Fields copied off a task for one ping. Tests build this directly.
 #[derive(Debug, Clone, Default)]
@@ -75,37 +102,33 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
     let cfg = cfg.clone();
     let task = task.cloned();
     let body = body.to_string();
-    // `Builder::spawn` returns the error. `thread::spawn` panics, which would
-    // fail the run this ping must not affect.
-    let spawned = std::thread::Builder::new()
-        .name("tincan-notify".into())
-        .spawn(move || {
-            let budget = cfg.notify.tincan.timeout;
-            let started = Instant::now();
-            let mut ping = Ping {
-                bin: cfg.notify.tincan.bin.clone(),
-                agent,
-                about: task
-                    .as_ref()
-                    .map(|t| t.about.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                urgent: cfg.notify.tincan.urgent && urgent_event(event),
-                timeout: budget,
-                message: format_message(&cfg, event, &body, task.as_ref()),
-                scrub: scrub_keys(&cfg),
-            };
-            let rest = budget.saturating_sub(started.elapsed());
-            if rest < Duration::from_millis(100) {
-                warn_fail(&"tincan notify timed out building the message");
-                return;
-            }
-            ping.timeout = rest;
-            if let Err(e) = deliver(&ping) {
-                warn_fail(&e);
-            }
-        });
-    if let Err(e) = spawned {
-        warn_fail(&e);
+    let sent = notify_sender().try_send(Box::new(move || {
+        let budget = cfg.notify.tincan.timeout;
+        let started = Instant::now();
+        let mut ping = Ping {
+            bin: cfg.notify.tincan.bin.clone(),
+            agent,
+            about: task
+                .as_ref()
+                .map(|t| t.about.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            urgent: cfg.notify.tincan.urgent && urgent_event(event),
+            timeout: budget,
+            message: format_message(&cfg, event, &body, task.as_ref()),
+            scrub: scrub_keys(&cfg),
+        };
+        let rest = budget.saturating_sub(started.elapsed());
+        if rest < Duration::from_millis(100) {
+            warn_fail(&"tincan notify timed out building the message");
+            return;
+        }
+        ping.timeout = rest;
+        if let Err(e) = deliver(&ping) {
+            warn_fail(&e);
+        }
+    }));
+    if let Err(e) = sent {
+        warn_fail(&format!("tincan notify dropped: {e}"));
     }
 }
 

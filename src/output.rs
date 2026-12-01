@@ -8,13 +8,6 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn result_payload(shared: &Shared, task: &Task) -> Value {
-    let cfg = shared.config.read().unwrap().clone();
-    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
-    let raw_text = if task.result_text.trim().is_empty() {
-        last_text(shared, &task.key)
-    } else {
-        task.result_text.clone()
-    };
     let raw_diff = if task.result_diff.trim().is_empty() {
         task.worktree
             .as_deref()
@@ -22,6 +15,32 @@ pub fn result_payload(shared: &Shared, task: &Task) -> Value {
             .unwrap_or_default()
     } else {
         task.result_diff.clone()
+    };
+    build_result_payload(shared, task, raw_diff)
+}
+
+pub async fn result_payload_async(shared: &Shared, task: &Task) -> Value {
+    let raw_diff = if task.result_diff.trim().is_empty() {
+        if let Some(wt) = task.worktree.clone() {
+            tokio::task::spawn_blocking(move || git_diff(Path::new(&wt)))
+                .await
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        task.result_diff.clone()
+    };
+    build_result_payload(shared, task, raw_diff)
+}
+
+fn build_result_payload(shared: &Shared, task: &Task, raw_diff: String) -> Value {
+    let cfg = shared.config.read().unwrap().clone();
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let raw_text = if task.result_text.trim().is_empty() {
+        last_text(shared, &task.key)
+    } else {
+        task.result_text.clone()
     };
     let text = crate::dashboard::redact_secret_values(&raw_text, &secrets);
     let diff = crate::dashboard::redact_secret_values(&raw_diff, &secrets);
@@ -70,11 +89,9 @@ pub fn git_diff(wt: &Path) -> String {
     if !crate::worktree::is_git_repo(wt) {
         return String::new();
     }
-    let staged = crate::util::git_capture()
-        .args(["diff", "HEAD"])
-        .current_dir(wt)
-        .output();
-    match staged {
+    let mut cmd = crate::util::git_capture();
+    cmd.args(["diff", "HEAD"]).current_dir(wt);
+    match crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(15)) {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             if s.len() > 80_000 {

@@ -23,8 +23,23 @@ pub fn extra_bind(listen: &str, bind: &str) -> Option<String> {
         return None;
     }
     let (host, port) = split_host_port(listen)?;
-    if host == bind {
+    let norm_host = host.trim_matches(['[', ']']);
+    let norm_bind = bind.trim_matches(['[', ']']);
+    if norm_host.eq_ignore_ascii_case(norm_bind) {
         return None;
+    }
+    if let Ok(ip) = norm_bind.parse::<std::net::IpAddr>() {
+        if let Ok(port_num) = port.parse::<u16>() {
+            let sa = std::net::SocketAddr::new(ip, port_num);
+            if sa.ip().is_loopback() {
+                return None;
+            }
+            return Some(sa.to_string());
+        }
+        return Some(match ip {
+            std::net::IpAddr::V6(_) => format!("[{ip}]:{port}"),
+            std::net::IpAddr::V4(_) => format!("{ip}:{port}"),
+        });
     }
     Some(format!("{bind}:{port}"))
 }
@@ -95,6 +110,19 @@ pub fn snapshot_period(
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let now = crate::clock::Clock::system().now();
 
+    let mut latest_run_by_task: std::collections::HashMap<&str, &crate::db::RunRow> =
+        std::collections::HashMap::new();
+    for r in &runs {
+        latest_run_by_task
+            .entry(r.task_key.as_str())
+            .and_modify(|cur| {
+                if r.id > cur.id {
+                    *cur = r;
+                }
+            })
+            .or_insert(r);
+    }
+
     let mut running = Vec::new();
     let mut queued = Vec::new();
     for t in &tasks {
@@ -103,14 +131,15 @@ pub fn snapshot_period(
                 continue;
             }
         }
+        let cached_last = latest_run_by_task.get(t.key.as_str()).copied();
         let live = inflight.contains_key(&t.key) || t.status == "running";
         if live {
-            let mut j = task_json(shared, &cfg, t, "running");
+            let mut j = task_json(shared, &cfg, t, "running", cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
             j["progress"] = json!(progress_for(shared, t, &secrets));
             running.push(j);
         } else if t.status == "queued" || t.status == "held" {
-            let mut j = task_json(shared, &cfg, t, t.status.as_str());
+            let mut j = task_json(shared, &cfg, t, t.status.as_str(), cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
             j["hold_reason"] = json!(redact(&t.hold_reason, &secret_refs));
             j["retry_reason"] = json!(redact(&t.retry_reason, &secret_refs));
@@ -371,7 +400,7 @@ pub fn snapshot_period(
         "github_auth": crate::gh_token::status_json(&cfg, &shared.config_path, Timestamp::now()),
         "telegram_health": crate::telegram_health::status_json(&cfg, &shared.config_path, Timestamp::now()),
         "repos": repos,
-        "telegram_assistant": telegram_assistant(&cfg, &shared.db),
+        "telegram_assistant": telegram_assistant_from(&cfg, &tasks, &runs),
         "running": running,
         "queued": queued,
         "host": host,
@@ -389,14 +418,26 @@ pub fn snapshot_period(
     v
 }
 
-fn task_json(shared: &Shared, cfg: &Config, t: &crate::db::Task, state: &str) -> Value {
-    let last = shared
-        .db
-        .list_runs(Some(&t.key))
-        .ok()
-        .and_then(|rs| rs.into_iter().last());
+fn task_json(
+    shared: &Shared,
+    cfg: &Config,
+    t: &crate::db::Task,
+    state: &str,
+    cached_last: Option<&crate::db::RunRow>,
+) -> Value {
+    let fetched;
+    let last = match cached_last {
+        Some(r) => Some(r),
+        None => {
+            fetched = shared
+                .db
+                .list_runs(Some(&t.key))
+                .ok()
+                .and_then(|rs| rs.into_iter().last());
+            fetched.as_ref()
+        }
+    };
     let model = last
-        .as_ref()
         .and_then(|r| r.model.clone())
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -405,7 +446,6 @@ fn task_json(shared: &Shared, cfg: &Config, t: &crate::db::Task, state: &str) ->
         })
         .unwrap_or_default();
     let started = last
-        .as_ref()
         .map(|r| r.started.as_str())
         .unwrap_or(t.updated.as_str());
     json!({
@@ -520,19 +560,28 @@ pub fn telegram_assistant(cfg: &Config, db: &crate::db::Db) -> Value {
     if !(cfg.telegram.enabled && cfg.telegram.assistant.enabled) {
         return Value::Null;
     }
+    let tasks = db.list_tasks().unwrap_or_default();
+    let runs = db.list_runs(None).unwrap_or_default();
+    telegram_assistant_from(cfg, &tasks, &runs)
+}
+
+fn telegram_assistant_from(
+    cfg: &Config,
+    tasks: &[crate::db::Task],
+    runs: &[crate::db::RunRow],
+) -> Value {
+    if !(cfg.telegram.enabled && cfg.telegram.assistant.enabled) {
+        return Value::Null;
+    }
     let tz = &cfg.display_timezone;
     let now = crate::clock::Clock::system().now();
     let day_start = start_of_local_day(tz, now);
-    let tasks: Vec<crate::db::Task> = db
-        .list_tasks()
-        .unwrap_or_default()
-        .into_iter()
+    let tasks: Vec<&crate::db::Task> = tasks
+        .iter()
         .filter(|t| crate::telegram::is_assistant_key(&t.key))
         .collect();
-    let runs_today: Vec<crate::db::RunRow> = db
-        .list_runs(None)
-        .unwrap_or_default()
-        .into_iter()
+    let runs_today: Vec<&crate::db::RunRow> = runs
+        .iter()
         .filter(|r| crate::telegram::is_assistant_key(&r.task_key) && r.started >= day_start)
         .collect();
     let mut chats: Vec<&str> = runs_today.iter().map(|r| r.task_key.as_str()).collect();
@@ -543,13 +592,11 @@ pub fn telegram_assistant(cfg: &Config, db: &crate::db::Db) -> Value {
     let provider = ast.provider.trim();
     let configured = ast.display();
     // The provider the assistant actually used last (its newest run).
-    let last_provider = db
-        .list_runs(None)
-        .unwrap_or_default()
-        .into_iter()
+    let last_provider = runs
+        .iter()
         .filter(|r| crate::telegram::is_assistant_key(&r.task_key))
         .max_by_key(|r| r.id)
-        .map(|r| r.provider);
+        .map(|r| r.provider.clone());
     let display = match &last_provider {
         Some(p) if configured != *p => format!("{p} (config: {configured})"),
         Some(p) => p.clone(),
@@ -983,14 +1030,35 @@ fn secs_human(secs: u64) -> String {
 }
 
 fn tail_logs(cfg: &Config, secrets: &[String]) -> Vec<String> {
-    if cfg.log.path.as_os_str().is_empty() || !cfg.log.path.exists() {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_READ_BYTES: u64 = 64 * 1024;
+    if cfg.log.path.as_os_str().is_empty() {
         return Vec::new();
     }
-    let Ok(text) = std::fs::read_to_string(&cfg.log.path) else {
+    let Ok(mut f) = std::fs::File::open(&cfg.log.path) else {
         return Vec::new();
     };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(TAIL_READ_BYTES);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(TAIL_READ_BYTES).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if start > 0 {
+        // Discard potential partial first line (or split multi-byte char) at seek offset.
+        text.split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or(text.as_ref())
+    } else {
+        text.as_ref()
+    };
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    text.lines()
+    slice
+        .lines()
         .rev()
         .take(LOG_LINES)
         .map(|l| redact(l, &refs))
@@ -1724,5 +1792,35 @@ kind = "claude"
         assert_eq!(secs_human(12), "12s");
         assert_eq!(secs_human(75), "1m 15s");
         assert_eq!(secs_human(3600), "1h");
+    }
+
+    #[test]
+    fn tail_logs_seeks_last_64k_and_redacts_secrets() {
+        let (shared, dir) = harness();
+        let log_path = dir.path().join("atr.log");
+        let mut content = "older-line-that-should-be-skipped\n".repeat(3500);
+        content.push_str(&"recent-line\n".repeat(LOG_LINES));
+        content.push_str("secret-token=tok123\n");
+        std::fs::write(&log_path, &content).unwrap();
+        let mut cfg = shared.config.read().unwrap().clone();
+        cfg.log.path = log_path;
+        let lines = tail_logs(&cfg, &["tok123".into()]);
+        assert!(lines.len() <= LOG_LINES);
+        assert!(!lines.iter().any(|l| l.contains("older-line")));
+        assert!(lines.iter().any(|l| l == "secret-token=***"));
+    }
+
+    #[test]
+    fn extra_bind_brackets_bare_ipv6_and_skips_loopback() {
+        assert_eq!(
+            extra_bind("127.0.0.1:4100", "fd7a::1").as_deref(),
+            Some("[fd7a::1]:4100")
+        );
+        assert_eq!(
+            extra_bind("127.0.0.1:4100", "[fd7a::1]").as_deref(),
+            Some("[fd7a::1]:4100")
+        );
+        assert_eq!(extra_bind("[::1]:4100", "::1"), None);
+        assert_eq!(extra_bind("[fd7a::1]:4100", "fd7a::1"), None);
     }
 }

@@ -29,7 +29,7 @@ pub fn git_capture() -> Command {
 
 /// Bounded HTTP client for outbound calls (Telegram, webhooks, notify).
 /// ureq has no default timeout; without one a hung peer blocks the thread forever.
-pub(crate) fn ureq_agent(timeout: Duration) -> ureq::Agent {
+pub fn ureq_agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(timeout)
         .user_agent("atr")
@@ -71,6 +71,98 @@ pub async fn output_retry_busy(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     retry_exec_busy(|| cmd.spawn())?.wait_with_output().await
+}
+
+/// Async version of [`output_with_timeout`] for `tokio::process::Command`.
+/// Kills the child process when `timeout` expires.
+pub async fn output_retry_busy_timeout(
+    cmd: &mut tokio::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = retry_exec_busy(|| cmd.spawn())?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => Ok(res?),
+        Err(_) => bail!("command timed out after {}s", timeout.as_secs()),
+    }
+}
+
+/// Run `cmd` capturing stdout and stderr concurrently, killing (its process
+/// group on Unix) and reaping it if `timeout` elapses.
+pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
+    use std::io::Read;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = retry_exec_busy(|| cmd.spawn())?;
+    let out_reader = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                kill_and_reap(&mut child);
+                if let Some(h) = out_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
+                bail!("command timed out after {}s", timeout.as_secs());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                kill_and_reap(&mut child);
+                if let Some(h) = out_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
+                return Err(e.into());
+            }
+        }
+    };
+    let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn kill_and_reap(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn current_bin() -> PathBuf {
@@ -209,6 +301,15 @@ pub fn parse_sha256_line(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Read at most `max_bytes + 1` bytes from `path` so oversized files cannot OOM callers.
+pub(crate) fn read_capped_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Slice `s` to at most `max_bytes` bytes on a valid UTF-8 char boundary.
@@ -371,5 +472,21 @@ cli = "{cli}"
         let mut owned = s.to_string();
         truncate_utf8_in_place(&mut owned, 5);
         assert_eq!(owned, "abc");
+    }
+
+    #[test]
+    fn output_with_timeout_runs_fast_and_kills_hung_child() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf hello"]).stdin(Stdio::null());
+        let out = output_with_timeout(&mut ok_cmd, Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello");
+
+        let mut slow_cmd = Command::new("sh");
+        slow_cmd.args(["-c", "sleep 30"]).stdin(Stdio::null());
+        let started = std::time::Instant::now();
+        let err = output_with_timeout(&mut slow_cmd, Duration::from_millis(120)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

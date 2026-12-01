@@ -77,10 +77,17 @@ pub(crate) async fn run(
         match end? {
             LoopEnd::Quit(code) => return Ok(code),
             LoopEnd::Native => {
-                let msg = match proxy::run_native_cli(&shared, &key, &ws) {
-                    Ok(m) => m,
-                    Err(e) => format!("{e:#}"),
-                };
+                let sh = Arc::clone(&shared);
+                let k = key.clone();
+                let w = ws.clone();
+                let msg =
+                    match tokio::task::spawn_blocking(move || proxy::run_native_cli(&sh, &k, &w))
+                        .await
+                    {
+                        Ok(Ok(m)) => m,
+                        Ok(Err(e)) => format!("{e:#}"),
+                        Err(e) => format!("{e:#}"),
+                    };
                 app.push(Role::System, msg);
             }
         }
@@ -164,6 +171,8 @@ struct Msg {
     at: Timestamp,
 }
 
+const MAX_APP_MESSAGES: usize = 2000;
+
 impl App {
     fn new(shared: &Shared, key: &str) -> Self {
         let welcome = super::banner_text(shared, key).trim_end().to_string();
@@ -187,6 +196,13 @@ impl App {
         }
     }
 
+    fn trim_messages(&mut self) {
+        if self.messages.len() > MAX_APP_MESSAGES {
+            let excess = self.messages.len() - MAX_APP_MESSAGES;
+            self.messages.drain(..excess);
+        }
+    }
+
     fn push(&mut self, role: Role, text: impl Into<String>) {
         let text = text.into();
         if text.is_empty() {
@@ -197,6 +213,7 @@ impl App {
             text,
             at: Timestamp::now(),
         });
+        self.trim_messages();
         self.follow = true;
         self.scroll = 0;
     }
@@ -208,8 +225,65 @@ impl App {
                 text: String::new(),
                 at: Timestamp::now(),
             });
+            self.trim_messages();
         }
         &mut self.messages.last_mut().unwrap().text
+    }
+}
+
+struct ChromeSnapshot {
+    status: String,
+    workspace: String,
+    ws_debug: String,
+    refreshed_at: std::time::Instant,
+    inflight: Option<tokio::task::JoinHandle<(String, String, String)>>,
+    dirty: bool,
+}
+
+impl ChromeSnapshot {
+    fn new(shared: &Shared, key: &str, ws: &Workspace) -> Self {
+        Self {
+            status: composer_status_line(shared, key),
+            workspace: workspace_chrome_line(shared, ws),
+            ws_debug: format!("{ws:?}"),
+            refreshed_at: std::time::Instant::now(),
+            inflight: None,
+            dirty: false,
+        }
+    }
+
+    async fn poll(&mut self, shared: &Arc<Shared>, key: &str, ws: &Workspace) {
+        if let Some(h) = &self.inflight {
+            if h.is_finished() {
+                if let Some(h) = self.inflight.take() {
+                    if let Ok((ws_d, status, workspace)) = h.await {
+                        self.ws_debug = ws_d;
+                        self.status = status;
+                        self.workspace = workspace;
+                        self.refreshed_at = std::time::Instant::now();
+                    }
+                }
+            }
+        }
+        let ws_now = format!("{ws:?}");
+        if ws_now != self.ws_debug {
+            self.dirty = true;
+        }
+        if self.inflight.is_none()
+            && (self.dirty || self.refreshed_at.elapsed() >= Duration::from_secs(3))
+        {
+            self.dirty = false;
+            let sh = Arc::clone(shared);
+            let k = key.to_string();
+            let w = ws.clone();
+            self.inflight = Some(tokio::task::spawn_blocking(move || {
+                (
+                    ws_now,
+                    composer_status_line(&sh, &k),
+                    workspace_chrome_line(&sh, &w),
+                )
+            }));
+        }
     }
 }
 
@@ -223,6 +297,7 @@ async fn event_loop(
 ) -> Result<LoopEnd> {
     let mut ticks = 0u32;
     let mut owner_ticks = 0u32;
+    let mut chrome = ChromeSnapshot::new(shared, key, ws);
     loop {
         owner_ticks += 1;
         if owner_ticks >= 50 {
@@ -230,7 +305,8 @@ async fn event_loop(
             let _ = shared.db.touch_owner();
         }
         sync_model_picker(app, shared, key, ws);
-        term.draw(|f| draw(f, app, shared, key, ws))?;
+        chrome.poll(shared, key, ws).await;
+        term.draw(|f| draw(f, app, shared, key, &chrome))?;
         if app.busy {
             scheduler::dispatch_key(shared, key).await?;
             ticks += 1;
@@ -253,6 +329,7 @@ async fn event_loop(
             if idle {
                 app.busy = false;
                 ticks = 0;
+                chrome.dirty = true;
                 if let Some(s) = snap {
                     if !s.ok && !std::mem::take(&mut app.interrupted) {
                         app.push(Role::Error, "turn failed");
@@ -266,6 +343,7 @@ async fn event_loop(
                 if let Err(e) = super::check_provider_available(shared, key) {
                     app.busy = false;
                     ticks = 0;
+                    chrome.dirty = true;
                     app.push(Role::Error, format!("{e:#}"));
                     if let Some(end) = flush_parked(app, shared, key, ws, pin)? {
                         return Ok(end);
@@ -278,11 +356,14 @@ async fn event_loop(
             continue;
         }
         match event::read()? {
-            Event::Key(k) if key_down(&k) => match handle_key(app, shared, key, ws, pin, k)? {
-                Some(LoopEnd::Quit(code)) => return Ok(LoopEnd::Quit(code)),
-                Some(LoopEnd::Native) => return Ok(LoopEnd::Native),
-                None => {}
-            },
+            Event::Key(k) if key_down(&k) => {
+                chrome.dirty = true;
+                match handle_key(app, shared, key, ws, pin, k)? {
+                    Some(LoopEnd::Quit(code)) => return Ok(LoopEnd::Quit(code)),
+                    Some(LoopEnd::Native) => return Ok(LoopEnd::Native),
+                    None => {}
+                }
+            }
             Event::Resize(_, _) => {}
             _ => {}
         }
@@ -938,7 +1019,7 @@ fn move_right(app: &mut App) {
     app.cursor += next;
 }
 
-fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, ws: &Workspace) {
+fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, chrome: &ChromeSnapshot) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -965,10 +1046,11 @@ fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, ws: &Workspace) {
     let height = chunks[1].height.max(1);
     let tz = shared.config.read().unwrap().display_timezone.clone();
     let body = transcript_lines(app, width, &tz);
+    let scroll = scroll_pair_for_len(app, height, body.len());
     // Lines are already wrapped to `width`; wrap stays on as a safety net.
     let para = Paragraph::new(body)
         .wrap(Wrap { trim: false })
-        .scroll(scroll_pair(app, height, width, &tz));
+        .scroll(scroll);
     f.render_widget(para, chunks[1]);
 
     f.render_widget(Paragraph::new(divider_line(app, width)), chunks[2]);
@@ -985,13 +1067,12 @@ fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, ws: &Workspace) {
     .style(well);
     f.render_widget(input, chunks[3]);
 
-    let status = composer_status_line(shared, key);
-    let workspace = truncate_middle_end(
-        &workspace_chrome_line(shared, ws),
-        chunks[4].width.max(1) as usize,
-    );
+    let workspace = truncate_middle_end(&chrome.workspace, chunks[4].width.max(1) as usize);
     let strip = vec![
-        Line::from(Span::styled(status, Style::default().fg(Color::Gray))),
+        Line::from(Span::styled(
+            chrome.status.clone(),
+            Style::default().fg(Color::Gray),
+        )),
         Line::from(Span::styled(
             workspace,
             Style::default().fg(Color::DarkGray),
@@ -1300,8 +1381,7 @@ fn apply_page_down(app: &mut App, page: u16) {
     }
 }
 
-fn scroll_pair(app: &App, height: u16, width: u16, tz: &DisplayTz) -> (u16, u16) {
-    let n = wrapped_count(app, width, tz);
+fn scroll_pair_for_len(app: &App, height: u16, n: usize) -> (u16, u16) {
     let max = u16::try_from(n.saturating_sub(height as usize)).unwrap_or(u16::MAX);
     if app.follow {
         (max, 0)
@@ -1310,6 +1390,12 @@ fn scroll_pair(app: &App, height: u16, width: u16, tz: &DisplayTz) -> (u16, u16)
     }
 }
 
+#[cfg(test)]
+fn scroll_pair(app: &App, height: u16, width: u16, tz: &DisplayTz) -> (u16, u16) {
+    scroll_pair_for_len(app, height, wrapped_count(app, width, tz))
+}
+
+#[cfg(test)]
 fn wrapped_count(app: &App, width: u16, tz: &DisplayTz) -> usize {
     transcript_lines(app, width, tz).len()
 }

@@ -544,7 +544,11 @@ pub async fn run_with_listen(
     }
 
     if crate::auth_probe::enabled() {
-        for note in crate::auth_probe::probe_providers(&cfg.providers) {
+        let provs = cfg.providers.clone();
+        let notes = tokio::task::spawn_blocking(move || crate::auth_probe::probe_providers(&provs))
+            .await
+            .unwrap_or_default();
+        for note in notes {
             let st = match note.status {
                 crate::auth_probe::Status::Ok => Status::Ok,
                 crate::auth_probe::Status::Warn => Status::Warn,

@@ -486,20 +486,23 @@ pub fn opencode_config_content(
 pub fn opencode_major(cli: &Path) -> Option<u32> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<u32>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, u32>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(v) = cache.lock().unwrap().get(cli) {
-        return *v;
+    if let Some(&v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(cli) {
+        return Some(v);
     }
-    let v = std::process::Command::new(cli)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("--version").stdin(Stdio::null());
+    let v = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(10))
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| parse_opencode_major(&String::from_utf8_lossy(&o.stdout)));
-    cache.lock().unwrap().insert(cli.to_path_buf(), v);
+    if let Some(major) = v {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cli.to_path_buf(), major);
+    }
     v
 }
 

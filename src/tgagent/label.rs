@@ -81,8 +81,8 @@ fn gh(
         .unwrap_or(cli);
     let mut cmd = Command::new(&bin);
     crate::gh_token::apply_std(&mut cmd, cfg, Some(config_path), Some(repo));
-    cmd.args(args)
-        .output()
+    cmd.args(args).stdin(std::process::Stdio::null());
+    crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
         .map_err(|e| format!("gh failed to start: {e}"))
 }
 

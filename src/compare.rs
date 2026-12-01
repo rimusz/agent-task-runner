@@ -268,7 +268,7 @@ pub fn diff_stats(wt: &Path, base: &str) -> (u64, u64, u64) {
                 continue;
             }
             files += 1;
-            let lines = std::fs::read(wt.join(path))
+            let lines = crate::util::read_capped_bytes(&wt.join(path), 512 * 1024)
                 .map(|b| {
                     let n = b.iter().filter(|c| **c == b'\n').count() as u64;
                     if !b.is_empty() && !b.ends_with(b"\n") {

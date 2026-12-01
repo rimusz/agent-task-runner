@@ -193,22 +193,21 @@ async fn list_issues(
 ) -> Result<Vec<Issue>> {
     let mut cmd = Command::new(gh);
     crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(github));
-    let out = cmd
-        .args([
-            "issue",
-            "list",
-            "--repo",
-            github,
-            "--label",
-            label,
-            "--state",
-            "open",
-            "--limit",
-            "50",
-            "--json",
-            "number,title,body,labels",
-        ])
-        .output()
+    cmd.args([
+        "issue",
+        "list",
+        "--repo",
+        github,
+        "--label",
+        label,
+        "--state",
+        "open",
+        "--limit",
+        "50",
+        "--json",
+        "number,title,body,labels",
+    ]);
+    let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
         .await?;
     crate::gh_token::observe_gh(
         cfg,
@@ -248,9 +247,8 @@ async fn ingest_comments(
     let path = format!("repos/{repo}/issues/{number}/comments");
     let mut cmd = Command::new(gh);
     crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(repo));
-    let out = cmd
-        .args(["api", &path, "--paginate", "--slurp"])
-        .output()
+    cmd.args(["api", &path, "--paginate", "--slurp"]);
+    let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
         .await?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     crate::gh_token::observe_gh(

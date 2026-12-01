@@ -682,17 +682,13 @@ pub(crate) fn begin_session_models_refresh(shared: &Shared, key: &str, ws: &Work
 
 pub(crate) fn run_models_list(cli: &Path, kind: &str, cwd: &Path) -> Result<String> {
     let args = models_argv(kind).context("no models subcommand for this kind")?;
-    let out = crate::util::retry_exec_busy(|| {
-        Command::new(cli)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("ATR_TUI_SIDE", "1")
-            .output()
-    })
-    .with_context(|| format!("run {} models", cli.display()))?;
+    let mut cmd = Command::new(cli);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env("ATR_TUI_SIDE", "1");
+    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
+        .with_context(|| format!("run {} models", cli.display()))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.trim().is_empty() {

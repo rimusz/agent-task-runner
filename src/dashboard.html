@@ -297,6 +297,24 @@ function kpi(label, value, sub) {
     '<div class="kpi-val">' + value + '</div>' +
     (sub ? '<div class="kpi-sub">' + sub + '</div>' : "") + "</div>";
 }
+function sortVal(s) {
+  const t = String(s || "").trim();
+  const dur = /^(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?$/.exec(t);
+  if (dur && (dur[1] != null || dur[2] != null || dur[3] != null)) {
+    return (Number(dur[1] || 0) * 3600) + (Number(dur[2] || 0) * 60) + Number(dur[3] || 0);
+  }
+  if (/^[+\-$%]?\s*[\d,]+(?:\.\d+)?\s*%?$/.test(t)) {
+    const n = Number(t.replace(/[$,%\s,]/g, ""));
+    if (!isNaN(n)) return n;
+  }
+  return null;
+}
+function cmpSort(a, b) {
+  const x = String(a ?? ""), y = String(b ?? "");
+  const nx = sortVal(x), ny = sortVal(y);
+  if (nx !== null && ny !== null) return nx - ny;
+  return x.localeCompare(y);
+}
 // headers: string or {t: label, tip: tooltip, num: true}
 function rows(id, headers, items, cells, totalRow, colCls, yScroll) {
   if ((!items || !items.length) && !totalRow) return '<p class="empty">(none)</p>';
@@ -311,12 +329,7 @@ function rows(id, headers, items, cells, totalRow, colCls, yScroll) {
   const body = (items || []).map(it => ({html: cellHtml(cells(it)), key: cells(it).map(c => String(c).replace(/<[^>]*>/g, ""))}));
   const st = sortState[id];
   if (st) {
-    body.sort((a, b) => {
-      const x = a.key[st.col] ?? "", y = b.key[st.col] ?? "";
-      const nx = parseFloat(x.replace(/[$,%]/g, "")), ny = parseFloat(y.replace(/[$,%]/g, ""));
-      const c = (!isNaN(nx) && !isNaN(ny)) ? nx - ny : x.localeCompare(y);
-      return st.dir * c;
-    });
+    body.sort((a, b) => st.dir * cmpSort(a.key[st.col], b.key[st.col]));
   }
   for (const r of body) h += "<tr>" + r.html + "</tr>";
   if (totalRow) h += '<tr class="total">' + cellHtml(cells(totalRow)) + "</tr>";
@@ -627,21 +640,33 @@ function query() {
   if (repo) q += "&repo=" + encodeURIComponent(repo);
   return q;
 }
-async function tick() {
+let inFlight = false;
+let rerunPending = false;
+async function tick(force) {
+  if (inFlight) {
+    if (force) rerunPending = true;
+    return;
+  }
+  inFlight = true;
   try {
-    const r = await fetch("dashboard.json?" + query(), {cache: "no-store"});
-    if (!r.ok) throw new Error(r.status);
-    paint(await r.json());
+    do {
+      rerunPending = false;
+      const r = await fetch("dashboard.json?" + query(), {cache: "no-store"});
+      if (!r.ok) throw new Error(r.status);
+      paint(await r.json());
+    } while (rerunPending);
   } catch (e) {
     $("meta").textContent = "dashboard unavailable: " + e;
     setStatus("fail", "Unavailable");
+  } finally {
+    inFlight = false;
   }
 }
-["period","from","to","repoFilter"].forEach(id => $(id).addEventListener("change", tick));
+["period","from","to","repoFilter"].forEach(id => $(id).addEventListener("change", () => tick(true)));
 ["statusFilter","providerFilter","windowFilter"].forEach(id => $(id).addEventListener("change", () => last && paint(last)));
 setInterval(() => document.querySelectorAll(".live").forEach(el => el.textContent = elapsedSince(el.dataset.since)), 1000);
-tick();
-setInterval(tick, 5000);
+tick(true);
+setInterval(() => tick(false), 5000);
 </script>
 </body>
 </html>

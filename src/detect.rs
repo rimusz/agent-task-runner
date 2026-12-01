@@ -381,7 +381,10 @@ fn is_cli(p: &Path) -> bool {
 }
 
 fn probe_version(cli: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new(cli).args(args).output().ok()?;
+    let mut cmd = Command::new(cli);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    let out =
+        crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(10)).ok()?;
     let text = combined(&out);
     first_version_token(&text)
 }
@@ -443,13 +446,17 @@ fn probe_grok_auth(cli: &Path, env: &DetectEnv) -> Auth {
 }
 
 fn probe_grok_billing_sync(cli: &Path) -> Auth {
-    let mut child = match Command::new(cli)
-        .args(["agent", "stdio"])
+    let mut cmd = Command::new(cli);
+    cmd.args(["agent", "stdio"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return Auth::Unknown,
     };
@@ -461,54 +468,73 @@ fn probe_grok_billing_sync(cli: &Path) -> Auth {
 "#,
         );
     }
-    let pid = child.id();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
-    });
-    let started = std::time::Instant::now();
-    let mut stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => {
-            let _ = child.kill();
-            return Auth::Unknown;
-        }
+    let Some(stdout) = child.stdout.take() else {
+        kill_reap_grok(&mut child);
+        return Auth::Unknown;
     };
-    use std::io::{BufRead, BufReader};
-    let mut lines = BufReader::new(&mut stdout).lines();
-    while started.elapsed() < std::time::Duration::from_secs(5) {
-        let Some(Ok(line)) = lines.next() else {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(Ok(line)) = lines.next() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut result = Auth::Unknown;
+    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let Ok(line) = rx.recv_timeout(rem) else {
             break;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             let low = line.to_ascii_lowercase();
             if crate::providers::looks_like_keychain_lock(&line) {
-                let _ = child.kill();
-                return Auth::KeychainLocked;
+                result = Auth::KeychainLocked;
+                break;
             }
             if low.contains("not logged") || low.contains("unauthorized") {
-                let _ = child.kill();
-                return Auth::No;
+                result = Auth::No;
+                break;
             }
             continue;
         };
         if v.get("id") == Some(&serde_json::Value::from(2)) {
-            let _ = child.kill();
-            if v.get("error").is_some() {
-                return Auth::No;
+            result = if v.get("error").is_some() {
+                Auth::No
+            } else {
+                Auth::Yes
+            };
+            break;
+        }
+    }
+    kill_reap_grok(&mut child);
+    let _ = reader.join();
+    result
+}
+
+fn kill_reap_grok(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
             }
-            return Auth::Yes;
         }
     }
     let _ = child.kill();
-    Auth::Unknown
+    let _ = child.wait();
 }
 
 fn probe_auth(cli: &Path, args: &[&str]) -> Auth {
     if args.is_empty() {
         return Auth::Unknown;
     }
-    match Command::new(cli).args(args).output() {
+    let mut cmd = Command::new(cli);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    match crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(10)) {
         Ok(out) => parse_auth_output(&combined(&out), out.status.success()),
         Err(_) => Auth::Unknown,
     }
@@ -656,14 +682,25 @@ fn file_auth(id: &str, env: &DetectEnv) -> Auth {
 }
 
 fn probe_opencode(cli: &Path) -> OpencodeInfo {
-    let providers = match Command::new(cli).args(["auth", "list"]).output() {
-        Ok(out) => parse_auth_providers(&combined(&out)),
-        Err(_) => Vec::new(),
-    };
-    let mut models = match Command::new(cli).args(["models"]).output() {
-        Ok(out) => parse_models(&combined(&out)),
-        Err(_) => Vec::new(),
-    };
+    let mut auth_cmd = Command::new(cli);
+    auth_cmd
+        .args(["auth", "list"])
+        .stdin(std::process::Stdio::null());
+    let providers =
+        match crate::util::output_with_timeout(&mut auth_cmd, std::time::Duration::from_secs(10)) {
+            Ok(out) => parse_auth_providers(&combined(&out)),
+            Err(_) => Vec::new(),
+        };
+    let mut models_cmd = Command::new(cli);
+    models_cmd
+        .args(["models"])
+        .stdin(std::process::Stdio::null());
+    let mut models =
+        match crate::util::output_with_timeout(&mut models_cmd, std::time::Duration::from_secs(15))
+        {
+            Ok(out) => parse_models(&combined(&out)),
+            Err(_) => Vec::new(),
+        };
     for bp in presets::BUILTINS.iter().filter(|b| b.needs_url) {
         if crate::opencode_cfg::provider_base_url(
             &crate::opencode_cfg::config_path(),

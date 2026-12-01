@@ -1722,6 +1722,19 @@ fn read_body(body: Option<String>, file: Option<PathBuf>) -> Result<String> {
     bail!("provide --body, --body-file, or pipe stdin")
 }
 
+fn encode_path_seg(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn http_submit(
     listen: &str,
@@ -1740,8 +1753,9 @@ fn http_submit(
     stall_resumes: Option<u32>,
     overflow_on_cap: Option<bool>,
 ) -> Result<u16> {
-    let url = format!("http://{listen}/tasks/{key}/messages");
-    let mut req = ureq::post(&url).set("User-Agent", "atr");
+    let url = format!("http://{listen}/tasks/{}/messages", encode_path_seg(key));
+    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
+    let mut req = agent.post(&url);
     if let Some(a) = auth {
         req = req.set("Authorization", a);
     }
@@ -1844,7 +1858,8 @@ fn http_create(
             payload["triage"] = serde_json::Value::String(spec.into());
         }
     }
-    let mut req = ureq::post(&url).set("User-Agent", "atr");
+    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
+    let mut req = agent.post(&url);
     if let Some(a) = auth {
         req = req.set("Authorization", a);
     }
@@ -1862,7 +1877,8 @@ enum PostErr {
 /// POST `{}` to a write route on the running `atr serve`, with the MCP bearer token.
 fn http_post_json(cfg: &atr::config::Config, route: &str) -> Result<serde_json::Value, PostErr> {
     let url = format!("http://{}/{route}", cfg.listen);
-    let mut req = ureq::post(&url).set("User-Agent", "atr");
+    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
+    let mut req = agent.post(&url);
     if let Some(a) = atr::mcp::auth_header(&cfg.mcp) {
         req = req.set("Authorization", &a);
     }
@@ -1882,8 +1898,9 @@ fn http_post_json(cfg: &atr::config::Config, route: &str) -> Result<serde_json::
 }
 
 fn http_cancel(listen: &str, auth: Option<&str>, key: &str, force: bool) -> Result<()> {
-    let url = format!("http://{listen}/tasks/{key}/cancel");
-    let mut req = ureq::post(&url).set("User-Agent", "atr");
+    let url = format!("http://{listen}/tasks/{}/cancel", encode_path_seg(key));
+    let agent = atr::util::ureq_agent(std::time::Duration::from_secs(15));
+    let mut req = agent.post(&url);
     if let Some(a) = auth {
         req = req.set("Authorization", a);
     }

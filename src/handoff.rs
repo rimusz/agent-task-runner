@@ -379,7 +379,15 @@ pub fn git_snapshot(worktree: &Path, base: &str) -> (String, String, String) {
         }
         let extra = git(worktree, &["diff", "--no-index", "--", "/dev/null", p]);
         if extra.trim().is_empty() {
-            let body = std::fs::read_to_string(worktree.join(p)).unwrap_or_default();
+            const MAX_UNTRACKED: usize = 512 * 1024;
+            let body = match crate::util::read_capped_bytes(&worktree.join(p), MAX_UNTRACKED) {
+                Ok(b) if b.len() > MAX_UNTRACKED => format!(
+                    "{}\n…[truncated at 512 KiB]\n",
+                    String::from_utf8_lossy(&b[..MAX_UNTRACKED])
+                ),
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(_) => String::new(),
+            };
             diff.push_str(&format!("\n--- untracked: {p}\n{body}"));
         } else {
             if !diff.is_empty() && !diff.ends_with('\n') {

@@ -68,7 +68,9 @@ pub async fn daily_loop(shared: std::sync::Arc<crate::app::Shared>) {
             .unwrap_or_default();
         if let Some(text) = alert_text(&notes) {
             tracing::warn!("{text}");
-            telegram::send_alert(&cfg.telegram, &text, true);
+            let tg = cfg.telegram.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || telegram::send_alert(&tg, &text, true)).await;
         } else if !notes.is_empty() {
             tracing::info!(n = notes.len(), "auth probe ok");
         }

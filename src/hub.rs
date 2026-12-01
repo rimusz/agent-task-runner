@@ -1313,7 +1313,9 @@ impl RealGh<'_> {
     fn run(&self, repo: &str, args: &[String]) -> Result<Vec<u8>> {
         let mut cmd = std::process::Command::new(&self.gh);
         crate::gh_token::apply_std(&mut cmd, self.cfg, Some(self.config_path), Some(repo));
-        let out = cmd.args(args).output().context("run gh")?;
+        cmd.args(args).stdin(std::process::Stdio::null());
+        let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(60))
+            .context("run gh")?;
         crate::gh_token::observe_gh(
             self.cfg,
             Some(self.config_path),
