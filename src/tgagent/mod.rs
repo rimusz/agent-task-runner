@@ -221,6 +221,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             chat_id: chat,
             text: "(empty)".into(),
             markup: None,
+            edit_message_id: None,
         }];
     }
     parts
@@ -229,6 +230,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             chat_id: chat,
             text,
             markup: None,
+            edit_message_id: None,
         })
         .collect()
 }
@@ -238,6 +240,7 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
         chat_id: chat,
         text: redact_secrets(&text),
         markup: None,
+        edit_message_id: None,
     }]
 }
 
@@ -354,6 +357,7 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         chat_id: chat,
         text: redact_secrets(&text),
         markup: None,
+        edit_message_id: None,
     }
 }
 

@@ -54,11 +54,11 @@ use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 use confirm::{insert_pending, next_id, pending, take_pending};
 pub use format::daily_summary_text;
 use format::{
-    format_providers, format_repos, format_shadow, format_status, format_task, format_tasks,
-    format_usage, status_messages,
+    format_providers, format_repos, format_shadow, format_status, format_task, format_usage,
+    nav_outgoing, parse_status_args, status_messages, status_outgoing, tasks_command_outgoing,
 };
 #[cfg(test)]
-use format::{format_status_body, human_reset_date, nonempty, parse_status_args, repo_bullet};
+use format::{format_status_body, human_reset_date, nonempty, repo_bullet};
 use markdown::html_escape;
 pub(crate) use markdown::markdown_to_telegram_html;
 use notify_batch::maybe_daily;
@@ -120,6 +120,8 @@ pub struct Outgoing {
     pub chat_id: i64,
     pub text: String,
     pub markup: Option<Value>,
+    /// When set, `send_outgoing` edits this message instead of posting a new one.
+    pub edit_message_id: Option<i64>,
 }
 
 #[derive(Clone)]

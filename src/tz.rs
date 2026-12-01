@@ -139,6 +139,40 @@ impl DisplayTz {
     pub fn today(&self) -> String {
         self.day(Timestamp::now())
     }
+
+    /// Midnight at the start of the civil day that contains `utc`, as a UTC timestamp.
+    pub fn start_of_day(&self, utc: Timestamp) -> Timestamp {
+        self.zoned(utc)
+            .with()
+            .hour(0)
+            .minute(0)
+            .second(0)
+            .subsec_nanosecond(0)
+            .build()
+            .map(|z| z.timestamp())
+            .unwrap_or(utc)
+    }
+
+    /// Midnight of [`Self::today`] in this zone, as a UTC timestamp.
+    pub fn start_of_today(&self) -> Timestamp {
+        self.start_of_day(Timestamp::now())
+    }
+
+    /// Unpadded month and day, e.g. `Dec 1`.
+    pub fn format_day_label(&self, utc: Timestamp) -> String {
+        let t = self.zoned(utc);
+        format!("{} {}", t.strftime("%b"), t.day())
+    }
+
+    /// `HH:MM` when `utc` falls on the same civil day as `now`, otherwise `Nov 29`.
+    pub fn format_time_or_date(&self, utc: Timestamp, now: Timestamp) -> String {
+        let t = self.zoned(utc);
+        if self.day(utc) == self.day(now) {
+            format!("{:02}:{:02}", t.hour(), t.minute())
+        } else {
+            format!("{} {}", t.strftime("%b"), t.day())
+        }
+    }
 }
 
 pub(crate) fn ampm_label(hour24: u32, minute: u32) -> String {
@@ -218,6 +252,35 @@ mod tests {
         let utc = DisplayTz::parse("UTC").unwrap();
         let t = crate::clock::utc(2026, 10, 28, 11, 4, 0);
         assert_eq!(utc.format_ampm(t), "11:04 AM");
+    }
+
+    #[test]
+    fn start_of_today_respects_named_timezone() {
+        let utc = DisplayTz::parse("UTC").unwrap();
+        let t = crate::clock::utc(2026, 10, 14, 2, 0, 0);
+        assert_eq!(
+            utc.start_of_day(t),
+            crate::clock::utc(2026, 10, 14, 0, 0, 0)
+        );
+        // 02:00 UTC is still Oct 13 in New York (EDT, UTC−4). Midnight there is 04:00 UTC.
+        let ny = DisplayTz::parse("America/New_York").unwrap();
+        assert_eq!(ny.day(t), "2026-10-13");
+        assert_eq!(ny.start_of_day(t), crate::clock::utc(2026, 10, 13, 4, 0, 0));
+        // 21:00 UTC is already Oct 15 in Dubai (UTC+4). Midnight there is 20:00 UTC the day before.
+        let dxb = DisplayTz::parse("Asia/Dubai").unwrap();
+        let evening = crate::clock::utc(2026, 10, 14, 21, 0, 0);
+        assert_eq!(dxb.day(evening), "2026-10-15");
+        assert_eq!(
+            dxb.start_of_day(evening),
+            crate::clock::utc(2026, 10, 14, 20, 0, 0)
+        );
+        let now = Timestamp::now();
+        let start = utc.start_of_today();
+        assert!(start <= now);
+        assert_eq!(utc.day(start), utc.today());
+        assert_eq!(utc.format_time_or_date(t, t), "02:00");
+        let next = crate::clock::utc(2026, 11, 29, 15, 0, 0);
+        assert_eq!(utc.format_time_or_date(next, t), "Nov 29");
     }
 }
 

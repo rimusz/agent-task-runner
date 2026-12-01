@@ -12,6 +12,10 @@ pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let message_id = cb.pointer("/message/message_id").and_then(|v| v.as_i64());
+        if data.starts_with("st:") || data.starts_with("ts:") || data.starts_with("ti:") {
+            return Ok(nav_outgoing(shared, chat, data, message_id));
+        }
         return Ok(vec![handle_callback(shared, chat, data)]);
     }
     let msg = match update.get("message") {
@@ -77,38 +81,42 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 chat_id: chat,
                 text: ui_reply(&cfg.dashboard.public_url, &cfg.listen),
                 markup: None,
+                edit_message_id: None,
             }
         }
         "/status" => {
             let rest: Vec<&str> = parts.collect();
-            Outgoing {
-                chat_id: chat,
-                text: format_status(shared, &rest),
-                markup: None,
-            }
+            status_outgoing(shared, chat, &parse_status_args(&rest), None)
+                .into_iter()
+                .next()
+                .unwrap_or(Outgoing {
+                    chat_id: chat,
+                    text: "status unavailable".into(),
+                    markup: None,
+                    edit_message_id: None,
+                })
         }
         "/tasks" => {
             let repo = parts.next();
-            Outgoing {
-                chat_id: chat,
-                text: format_tasks(shared, repo),
-                markup: None,
-            }
+            tasks_command_outgoing(shared, chat, repo)
         }
         "/repos" => Outgoing {
             chat_id: chat,
             text: format_repos(shared),
             markup: None,
+            edit_message_id: None,
         },
         "/doctor" => Outgoing {
             chat_id: chat,
             text: run_doctor_text(shared),
             markup: None,
+            edit_message_id: None,
         },
         "/tokens" => Outgoing {
             chat_id: chat,
             text: tokens_text(shared),
             markup: None,
+            edit_message_id: None,
         },
         "/task" => {
             let key = parts.next().unwrap_or("");
@@ -116,6 +124,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 chat_id: chat,
                 text: format_task(shared, key),
                 markup: None,
+                edit_message_id: None,
             }
         }
         "/add" => propose_add(shared, chat, &text),
@@ -138,12 +147,14 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 chat_id: chat,
                 text: format_usage(shared, spec, repo),
                 markup: None,
+                edit_message_id: None,
             }
         }
         "/shadow" => Outgoing {
             chat_id: chat,
             text: format_shadow(shared),
             markup: None,
+            edit_message_id: None,
         },
         "/providers" => handle_providers(shared, chat, &mut parts),
         "/config" => handle_config(shared, chat, &mut parts),
@@ -155,6 +166,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     chat_id: chat,
                     text: "usage: /cancel <key> [force]".into(),
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             confirm(
@@ -173,6 +185,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     chat_id: chat,
                     text: "usage: /retry <key>".into(),
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             confirm(
@@ -194,6 +207,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     chat_id: chat,
                     text: "usage: /enable <provider>".into(),
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             confirm(
@@ -209,6 +223,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     chat_id: chat,
                     text: "usage: /disable <provider>".into(),
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             confirm(
@@ -439,6 +454,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                     chat_id: chat,
                     text: err,
                     markup: None,
+                    edit_message_id: None,
                 };
             }
             confirm(
@@ -453,6 +469,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             chat_id: chat,
             text: e,
             markup: None,
+            edit_message_id: None,
         },
     }
 }
@@ -464,6 +481,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             chat_id: chat,
             text: "telegram intake is disabled".into(),
             markup: None,
+            edit_message_id: None,
         };
     }
     if shared.intake_paused.load(Ordering::Relaxed) {
@@ -471,6 +489,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             chat_id: chat,
             text: "intake is paused".into(),
             markup: None,
+            edit_message_id: None,
         };
     }
     let spec = match parse_add_command(&cfg, raw) {
@@ -480,6 +499,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 chat_id: chat,
                 text: e,
                 markup: None,
+                edit_message_id: None,
             }
         }
     };
@@ -488,6 +508,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             chat_id: chat,
             text: err,
             markup: None,
+            edit_message_id: None,
         };
     }
     let prompt = spec.prompt.clone();
@@ -509,6 +530,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 chat_id: chat,
                 text: format!("{e:#}"),
                 markup: None,
+                edit_message_id: None,
             }
         }
     };
@@ -529,6 +551,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                     chat_id: chat,
                     text: format!("{e:#}"),
                     markup: None,
+                    edit_message_id: None,
                 }
             }
         },
@@ -570,6 +593,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 chat_id: chat,
                 text: format!("queued {key} ({kind_label})"),
                 markup: None,
+                edit_message_id: None,
             }
         }
         Ok(SubmitOutcome::Queued) => {
@@ -578,12 +602,14 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 chat_id: chat,
                 text: format!("queued follow-up on {key} ({kind_label})"),
                 markup: None,
+                edit_message_id: None,
             }
         }
         Err(e) => Outgoing {
             chat_id: chat,
             text: format!("{e:#}"),
             markup: None,
+            edit_message_id: None,
         },
     }
 }
@@ -598,6 +624,7 @@ pub(super) fn help_outgoing(shared: &Shared, chat: i64) -> Outgoing {
         chat_id: chat,
         text,
         markup: None,
+        edit_message_id: None,
     }
 }
 
@@ -606,5 +633,6 @@ pub(super) fn assistant_off_outgoing(chat: i64) -> Outgoing {
         chat_id: chat,
         text: ASSISTANT_OFF_TIP.into(),
         markup: None,
+        edit_message_id: None,
     }
 }

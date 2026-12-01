@@ -60,6 +60,9 @@ pub struct StatusJsonOpts<'a> {
     pub repo: Option<&'a str>,
     pub include_reflect: bool,
     pub since: Option<Duration>,
+    /// Drop tasks last updated before this instant unless they are live,
+    /// `queued`, or `held`. Sets `hidden_older_failing` and `hidden_older_done`.
+    pub since_ts: Option<Timestamp>,
 }
 
 /// CLI flags for `atr status` (human view, `--json`, `--check`, `--watch`).
@@ -84,6 +87,7 @@ impl StatusCli {
             repo: self.repo.as_deref(),
             include_reflect: self.all,
             since: self.since,
+            since_ts: None,
         }
     }
 
@@ -801,6 +805,8 @@ impl Shared {
         let tz = &cfg.display_timezone;
         let mut task_vals = Vec::new();
         let mut grouped = Vec::new();
+        let mut hidden_older_failing = 0usize;
+        let mut hidden_older_done = 0usize;
         for t in &tasks {
             if let Some(f) = opts.repo {
                 if !cfg.task_matches_repo(t, f) {
@@ -812,6 +818,19 @@ impl Shared {
                     if u < cut {
                         continue;
                     }
+                }
+            }
+            let live = status::is_live(&t.status, &t.key, &inflight_keys, &live_open);
+            if let Some(day_cut) = opts.since_ts {
+                let fresh = crate::rfc3339::parse(&t.updated).is_some_and(|u| u >= day_cut);
+                let sticky = live || t.status == "queued" || t.status == "held";
+                if !fresh && !sticky {
+                    match status::classify(&t.status, false) {
+                        status::Bucket::Failing => hidden_older_failing += 1,
+                        status::Bucket::Done => hidden_older_done += 1,
+                        _ => {}
+                    }
+                    continue;
                 }
             }
             let val = crate::output::with_task_model(
@@ -840,7 +859,6 @@ impl Shared {
                 t,
             );
             task_vals.push(val.clone());
-            let live = status::is_live(&t.status, &t.key, &inflight_keys, &live_open);
             let bucket = status::classify(&t.status, live);
             let last = self
                 .db
@@ -954,6 +972,10 @@ impl Shared {
             "review": cfg.review.enabled,
             "cache": cache,
         });
+        if opts.since_ts.is_some() {
+            v["hidden_older_failing"] = json!(hidden_older_failing);
+            v["hidden_older_done"] = json!(hidden_older_done);
+        }
         // telegram agent: counts only, and only while the agent is on.
         if let Some(extra) = crate::tgagent::dashboard_field(&cfg) {
             v["telegram_agent"] = extra;
