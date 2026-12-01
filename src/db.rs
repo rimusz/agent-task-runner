@@ -3268,10 +3268,10 @@ impl Db {
             tx.execute(
                 "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
                     tries, misses, task_key, detail, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
                 params![
                     repo, issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
-                    l.task_key, l.detail, now
+                    l.misses, l.task_key, l.detail, now
                 ],
             )?;
         }
@@ -3298,6 +3298,34 @@ impl Db {
 
     const HUB_LANE_COLS: &'static str =
         "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail";
+
+    /// Insert one lane when `(repo, issue, lane)` is absent. Does not touch
+    /// other lanes or the wake record. `Ok(true)` when a row was inserted.
+    pub fn hub_insert_lane_if_absent(&self, l: &HubLane) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM hub_lanes WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
+            params![l.repo, l.issue, l.lane],
+            |r| r.get(0),
+        )?;
+        if n > 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let now = now_rfc3339();
+        tx.execute(
+            "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
+                tries, misses, task_key, detail, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            params![
+                l.repo, l.issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
+                l.misses, l.task_key, l.detail, now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
 
     /// Lanes of one issue, `ios` before `android`, the whole-issue lane first.
     pub fn hub_lanes_for(&self, repo: &str, issue: i64) -> Result<Vec<HubLane>> {
@@ -3371,6 +3399,18 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// `(verdict, state, attempts)` of the wake for one issue, if any.
+    pub fn hub_wake_record(&self, repo: &str, issue: i64) -> Result<Option<(String, String, i64)>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT verdict, state, attempts FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+                params![repo, issue],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     }
 
     /// `(state, attempts)` of the wake for one issue, if any.

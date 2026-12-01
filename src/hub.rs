@@ -10,7 +10,7 @@ use crate::hub_config::{IntakeKind, WorkerEntry};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,13 @@ use std::time::{Duration, Instant};
 pub const MISS_LIMIT: i64 = 3;
 /// End-wake send attempts before the hub gives up (and records it).
 pub const WAKE_ATTEMPTS: i64 = 3;
+/// Statuses that still owe a wake when `/status` has no `updated` field.
+/// `failed` and parked `waiting`/`done` tasks stay in `/status` forever, so
+/// they are not backfilled unless `updated` is recent. See `adopt_observed`.
+const OBSERVED_LIVE: [&str; 4] = ["needs_attention", "running", "queued", "held"];
+/// How long a worker-reported `updated` still counts as a finish or fail
+/// the hub might have missed while the task was in flight.
+const OBSERVED_FRESH_HOURS: i64 = 24;
 
 // ---------------------------------------------------------------- GitHub
 
@@ -124,8 +131,84 @@ pub enum Decision {
     Assign(Vec<Pick>),
 }
 
+/// One proof-lane task key: issue, `ios`/`android`, and retry round (1 = no `-rN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofLaneKey {
+    pub issue: i64,
+    pub lane: &'static str,
+    pub round: u32,
+}
+
+/// `mini-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
+/// `nixer-app-11-ios` → issue 11, lane ios, round 1.
+///
+/// A trailing `-rN` is the round. The token before the lane is a git sha when
+/// it is 7 or more hex characters, and that token is not the issue number even
+/// when it is all digits (`mini-345-47835836-ios` is issue 345, not 47835836).
+/// The issue is the rightmost all-digit segment of at most 6 digits before that.
+pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
+    let (stem, round) = match key.rsplit_once("-r") {
+        Some((head, tail))
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail.chars().all(|c| c.is_ascii_digit())
+                && (head.ends_with("-ios") || head.ends_with("-android")) =>
+        {
+            (head, tail.parse::<u32>().ok()?)
+        }
+        _ => (key, 1),
+    };
+    let (lane, issue_stem) = if let Some(s) = stem.strip_suffix("-ios") {
+        ("ios", s)
+    } else {
+        let s = stem.strip_suffix("-android")?;
+        ("android", s)
+    };
+    if issue_stem.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = issue_stem.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 && is_sha_token(parts[parts.len() - 1]) {
+        parts.pop();
+    }
+    let issue = parts.iter().rev().find_map(|seg| {
+        if (1..=6).contains(&seg.len()) && seg.chars().all(|c| c.is_ascii_digit()) {
+            seg.parse::<i64>().ok()
+        } else {
+            None
+        }
+    })?;
+    Some(ProofLaneKey { issue, lane, round })
+}
+
+fn is_sha_token(seg: &str) -> bool {
+    seg.len() >= 7 && seg.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 fn is_proof_key(key: &str) -> bool {
-    key.ends_with("-ios") || key.ends_with("-android")
+    parse_proof_lane_key(key).is_some() || key.ends_with("-ios") || key.ends_with("-android")
+}
+
+/// `status_repo` is the name workers put on `/status`: a `[[repo]]` name,
+/// an `owner/name` slug, or a checkout path. `{name}-atr` is the same repo.
+fn repo_names_match(status_repo: &str, repo_name: &str) -> bool {
+    let status_repo = status_repo.trim();
+    let repo_name = repo_name.trim();
+    if status_repo.is_empty() || repo_name.is_empty() {
+        return false;
+    }
+    if status_repo.eq_ignore_ascii_case(repo_name) {
+        return true;
+    }
+    let base = status_repo
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(status_repo);
+    if base.eq_ignore_ascii_case(repo_name) {
+        return true;
+    }
+    base.strip_suffix("-atr")
+        .is_some_and(|s| s.eq_ignore_ascii_case(repo_name))
 }
 
 /// Order candidates: free before coding-busy, then lighter load, then config order.
@@ -338,8 +421,16 @@ const FAIL_OUTCOMES: [&str; 8] = [
 ];
 
 /// The lane's task on a worker, read from its `/status`: `(task key, outcome)`.
-/// The task is the one for this repo and issue whose key carries the lane
-/// suffix (whole-issue lane: no suffix). Plan/reflect/arm tasks never match.
+///
+/// `/status` lists tasks newest first. The first match is the current head,
+/// so an older round later in the list does not win.
+///
+/// A proof lane matches when the key parses to this issue and lane
+/// (`mini-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
+/// is that number and the key ends with `-{lane}`. The repo may be the watch
+/// name, `owner/name`, or a checkout path ending in the name or `{name}-atr`.
+/// An empty repo is accepted only when the key itself parses to this lane.
+/// The whole-issue lane ignores proof keys. Plan/reflect tasks never match.
 pub fn lane_outcome(
     status: &Value,
     repo_name: &str,
@@ -349,18 +440,9 @@ pub fn lane_outcome(
     let Some(tasks) = status.get("tasks").and_then(|v| v.as_array()) else {
         return (None, LaneOutcome::Pending);
     };
-    let found = tasks.iter().rev().find(|t| {
-        let key = t.get("key").and_then(|k| k.as_str()).unwrap_or("");
-        let role = t.get("role").and_then(|r| r.as_str()).unwrap_or("worker");
-        t.get("issue").and_then(|i| i.as_i64()) == Some(issue)
-            && t.get("repo").and_then(|r| r.as_str()) == Some(repo_name)
-            && t.get("parent").is_none_or(|p| p.is_null())
-            && (role == "worker" || role.is_empty())
-            && match lane {
-                Some(l) => key.ends_with(&format!("-{l}")),
-                None => !is_proof_key(key),
-            }
-    });
+    let found = tasks
+        .iter()
+        .find(|t| task_matches_lane(t, repo_name, issue, lane));
     let Some(t) = found else {
         return (None, LaneOutcome::Pending);
     };
@@ -393,6 +475,35 @@ pub fn lane_outcome(
         _ => LaneOutcome::Pending,
     };
     (Some(key), res)
+}
+
+fn task_matches_lane(t: &Value, repo_name: &str, issue: i64, lane: Option<&str>) -> bool {
+    let key = t.get("key").and_then(|k| k.as_str()).unwrap_or("");
+    let role = t.get("role").and_then(|r| r.as_str()).unwrap_or("worker");
+    if !(role == "worker" || role.is_empty()) || t.get("parent").is_some_and(|p| !p.is_null()) {
+        return false;
+    }
+    let parsed = parse_proof_lane_key(key);
+    let status_repo = t.get("repo").and_then(|r| r.as_str()).unwrap_or("");
+    let repo_ok = repo_names_match(status_repo, repo_name)
+        || (status_repo.is_empty()
+            && parsed
+                .as_ref()
+                .is_some_and(|p| p.issue == issue && lane == Some(p.lane)));
+    if !repo_ok {
+        return false;
+    }
+    match lane {
+        Some(l) => {
+            let by_key = parsed
+                .as_ref()
+                .is_some_and(|p| p.issue == issue && p.lane == l);
+            let by_field = t.get("issue").and_then(|i| i.as_i64()) == Some(issue)
+                && key.ends_with(&format!("-{l}"));
+            by_key || by_field
+        }
+        None => !is_proof_key(key) && t.get("issue").and_then(|i| i.as_i64()) == Some(issue),
+    }
 }
 
 fn lane_name(l: &HubLane) -> &str {
@@ -429,7 +540,10 @@ pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) ->
     out
 }
 
-/// `passed` when every lane passed, `failed` when any failed, else none yet.
+/// `failed` when any lane has finally failed. `passed` when every lane passed.
+/// A proof issue (any non-empty lane, or `kind = proof`) passes only once both
+/// `ios` and `android` rows exist, so one observed success cannot wake before
+/// the other lane has been seen. A fail does not wait for the sibling.
 pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
     if lanes.is_empty() {
         return None;
@@ -437,10 +551,43 @@ pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
     if lanes.iter().any(|l| l.state == "failed") {
         return Some("failed");
     }
+    let proof = lanes
+        .iter()
+        .any(|l| l.kind == "proof" || !l.lane.is_empty());
+    if proof {
+        let has_ios = lanes.iter().any(|l| l.lane == "ios");
+        let has_android = lanes.iter().any(|l| l.lane == "android");
+        if !has_ios || !has_android {
+            return None;
+        }
+    }
     if lanes.iter().all(|l| l.state == "passed") {
         return Some("passed");
     }
     None
+}
+
+struct ObservedTask {
+    repo: String,
+    issue: i64,
+    lane: String,
+    round: u32,
+    key: String,
+    worker: String,
+    label: String,
+    /// `needs_attention` / in flight: owed a wake even with no `updated`.
+    live: bool,
+    /// `updated` within [`OBSERVED_FRESH_HOURS`], so a missed finish or fail
+    /// is still caught.
+    fresh: bool,
+}
+
+fn updated_is_fresh(updated: Option<jiff::Timestamp>) -> bool {
+    let Some(updated) = updated else {
+        return false;
+    };
+    let age = jiff::Timestamp::now().duration_since(updated);
+    age <= jiff::SignedDuration::from_hours(OBSERVED_FRESH_HOURS)
 }
 
 // ------------------------------------------------------------------ hub
@@ -770,10 +917,13 @@ impl Hub<'_> {
             })
             .collect();
         // Rows first: a crash after the edit must still be tracked. If the
-        // edit fails the rows are dropped and the intake label drives a retry.
+        // edit fails, put back whatever this claim replaced (an observed
+        // cycle and its wake) instead of forgetting a wake already sent.
+        let previous = self.db.hub_lanes_for(repo, issue.number)?;
+        let previous_wake = self.db.hub_wake_record(repo, issue.number)?;
         self.db.hub_replace_issue(repo, issue.number, &lanes)?;
         if let Err(e) = self.env.gh.edit(repo, issue.number, &add, &remove) {
-            let _ = self.db.hub_replace_issue(repo, issue.number, &[]);
+            let _ = self.restore_replaced(repo, issue.number, &previous, previous_wake.as_ref());
             return Err(e.context("gh issue edit"));
         }
         tracing::info!(repo, issue = issue.number, labels = %add.join(","), "hub: assigned");
@@ -794,12 +944,16 @@ impl Hub<'_> {
         Ok(true)
     }
 
-    /// One outcome pass: read worker `/status`, update lanes, retry or move
-    /// failures, send due end-wakes.
+    /// One outcome pass: adopt unclaimed proof lanes, read worker `/status`,
+    /// update lanes, retry or move failures the hub itself assigned, send
+    /// due end-wakes.
     pub fn outcome_tick(&self) -> Result<()> {
+        let statuses = self.fetch_all();
+        if let Err(e) = self.adopt_observed(&statuses) {
+            tracing::warn!("hub observe failed: {e:#}");
+        }
         let active = self.db.hub_active_lanes()?;
         if !active.is_empty() {
-            let statuses = self.fetch_all();
             // Pass 1 records progress and passes, so pass 2 (retry/move) sees
             // the freed workers. Order of lanes must not decide a move.
             let mut failed: Vec<(HubLane, String)> = Vec::new();
@@ -822,6 +976,135 @@ impl Hub<'_> {
             if let Err(e) = self.maybe_wake(&repo, issue) {
                 tracing::warn!(%repo, issue, "hub wake failed: {e:#}");
             }
+        }
+        Ok(())
+    }
+
+    /// Record proof lanes that are on a worker but were not claimed here.
+    ///
+    /// `/status` keeps every old task, so only a live status
+    /// (`needs_attention`, `running`, `queued`, `held`) or a task whose
+    /// `updated` is within [`OBSERVED_FRESH_HOURS`] starts a record. The
+    /// other lane of that issue is recorded in the same pass. The newest
+    /// task for a lane wins (workers list `/status` by `updated` descending).
+    /// Nothing is retried, moved, or labelled: `intake` stays empty so
+    /// [`Self::on_failure`] treats the lane as already owned by the dispatcher.
+    fn adopt_observed(&self, statuses: &Statuses) -> Result<()> {
+        let mut chosen: Vec<ObservedTask> = Vec::new();
+        let mut seen: HashSet<(String, i64, String)> = HashSet::new();
+        for w in self.workers() {
+            let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let Some(tasks) = st.get("tasks").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for t in tasks {
+                let Some(obs) = self.observed_task(w, t) else {
+                    continue;
+                };
+                if !seen.insert((obs.repo.clone(), obs.issue, obs.lane.clone())) {
+                    continue;
+                }
+                chosen.push(obs);
+            }
+        }
+        let seeded: HashSet<(String, i64)> = chosen
+            .iter()
+            .filter(|o| o.live || o.fresh)
+            .map(|o| (o.repo.clone(), o.issue))
+            .collect();
+        for o in &chosen {
+            if !seeded.contains(&(o.repo.clone(), o.issue)) {
+                continue;
+            }
+            let lane = HubLane {
+                repo: o.repo.clone(),
+                issue: o.issue,
+                lane: o.lane.clone(),
+                intake: String::new(),
+                kind: "proof".into(),
+                worker: o.worker.clone(),
+                label: o.label.clone(),
+                state: "assigned".into(),
+                tries: i64::from(o.round >= 2),
+                misses: 0,
+                task_key: o.key.clone(),
+                detail: format!("observed {}", o.key),
+            };
+            if self.db.hub_insert_lane_if_absent(&lane)? {
+                tracing::info!(
+                    repo = %lane.repo,
+                    issue = lane.issue,
+                    lane = %lane.lane,
+                    task = %lane.task_key,
+                    "hub: observed lane"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn observed_task(&self, w: &WorkerEntry, t: &Value) -> Option<ObservedTask> {
+        let key = t.get("key").and_then(|k| k.as_str()).unwrap_or("");
+        let parsed = parse_proof_lane_key(key)?;
+        let role = t.get("role").and_then(|r| r.as_str()).unwrap_or("worker");
+        if !(role == "worker" || role.is_empty()) || t.get("parent").is_some_and(|p| !p.is_null()) {
+            return None;
+        }
+        let status_repo = t.get("repo").and_then(|r| r.as_str()).unwrap_or("");
+        let repo = self.watch_repo_for(status_repo)?;
+        if repo.github.trim().is_empty() {
+            return None;
+        }
+        let status = t
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let updated = t
+            .get("updated")
+            .and_then(|v| v.as_str())
+            .and_then(crate::rfc3339::parse);
+        Some(ObservedTask {
+            repo: repo.github,
+            issue: parsed.issue,
+            lane: parsed.lane.to_string(),
+            round: parsed.round,
+            key: key.to_string(),
+            worker: w.name.clone(),
+            label: w.lane_label(parsed.lane),
+            live: OBSERVED_LIVE.contains(&status.as_str()),
+            fresh: updated_is_fresh(updated),
+        })
+    }
+
+    fn watch_repo_for(&self, status_repo: &str) -> Option<crate::config::RepoEntry> {
+        let mut hits = self
+            .cfg
+            .enabled_watch_repos()
+            .into_iter()
+            .filter(|r| repo_names_match(status_repo, &r.name));
+        let first = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// Put back lanes and the wake a failed claim edit wiped.
+    fn restore_replaced(
+        &self,
+        repo: &str,
+        issue: i64,
+        lanes: &[HubLane],
+        wake: Option<&(String, String, i64)>,
+    ) -> Result<()> {
+        self.db.hub_replace_issue(repo, issue, lanes)?;
+        if let Some((verdict, state, attempts)) = wake {
+            self.db
+                .hub_set_wake(repo, issue, verdict, state, *attempts)?;
         }
         Ok(())
     }
@@ -873,14 +1156,17 @@ impl Hub<'_> {
     }
 
     /// Retry once on the local worker, move once off a remote one, else final.
+    /// An observed lane (`intake` empty) was dispatched outside the hub. Do
+    /// not retry it and do not edit GitHub; the terminal state wakes as-is.
     fn on_failure(&self, mut lane: HubLane, why: &str, statuses: &Statuses) -> Result<()> {
+        let observed = lane.intake.is_empty();
         let local = self
             .cfg
             .workers
             .iter()
             .find(|w| w.name == lane.worker)
             .is_some_and(|w| w.local);
-        if self.cfg.hub.retry_once && lane.tries == 0 {
+        if !observed && self.cfg.hub.retry_once && lane.tries == 0 {
             if local && !lane.task_key.is_empty() {
                 match self.env.act.retry_local(&lane.task_key) {
                     Ok(()) => {
@@ -912,7 +1198,9 @@ impl Hub<'_> {
             }
         }
         lane.state = "failed".into();
-        lane.detail = if lane.tries > 0 {
+        lane.detail = if observed {
+            format!("observed: {why}")
+        } else if lane.tries > 0 {
             format!("failed after retry/move: {why}")
         } else {
             why.to_string()
@@ -1327,6 +1615,14 @@ mod tests {
                "parent": null, "status": st, "last_outcome": outcome, "why": ""})
     }
 
+    /// A dispatcher key: null issue, repo as the worker reports it, no `updated`
+    /// unless the caller sets it. This is the shape atr 0.1.69 puts on `/status`.
+    fn cli_task(key: &str, repo: &str, st: &str, outcome: &str) -> Value {
+        json!({"key": key, "issue": null, "repo": repo, "role": "worker",
+               "parent": null, "status": st, "last_outcome": outcome, "why": "",
+               "retry_next_at": ""})
+    }
+
     #[test]
     fn view_reads_status_lock_window_and_running_proofs() {
         let w = worker("m1", "runner_lock = true");
@@ -1457,6 +1753,170 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[test]
+    fn parse_proof_lane_key_skips_a_numeric_sha_and_reads_round_suffixes() {
+        assert_eq!(
+            parse_proof_lane_key("mini-347-3ea14be3-ios-r3"),
+            Some(ProofLaneKey {
+                issue: 347,
+                lane: "ios",
+                round: 3
+            })
+        );
+        assert_eq!(
+            parse_proof_lane_key("m1pro-347-3ea14be3-android-r2"),
+            Some(ProofLaneKey {
+                issue: 347,
+                lane: "android",
+                round: 2
+            })
+        );
+        assert_eq!(
+            parse_proof_lane_key("nixer-app-11-ios"),
+            Some(ProofLaneKey {
+                issue: 11,
+                lane: "ios",
+                round: 1
+            })
+        );
+        // 47835836 is an 8-digit sha, not the issue.
+        assert_eq!(
+            parse_proof_lane_key("mini-345-47835836-ios"),
+            Some(ProofLaneKey {
+                issue: 345,
+                lane: "ios",
+                round: 1
+            })
+        );
+        assert_eq!(
+            parse_proof_lane_key("mini-325-13046861-ios"),
+            Some(ProofLaneKey {
+                issue: 325,
+                lane: "ios",
+                round: 1
+            })
+        );
+        assert_eq!(parse_proof_lane_key("mini-13a3e6e5-ios"), None);
+        assert_eq!(parse_proof_lane_key("nixer-app-9"), None);
+        assert_eq!(parse_proof_lane_key("mini-343-ios-postjob-fix"), None);
+        let w = worker("m1", "");
+        assert_eq!(
+            view_for(
+                &w,
+                Some(&status(&["mini-347-3ea14be3-ios-r3"], vec![])),
+                &[],
+                (12, 0)
+            )
+            .avail,
+            Avail::ProofBusy
+        );
+    }
+
+    #[test]
+    fn lane_outcome_reads_round_keys_null_issue_and_path_repos() {
+        let path = "/Users/tom/atr-repos/nixer-app-atr";
+        let st = status(
+            &[],
+            vec![
+                cli_task("mini-347-3ea14be3-ios-r3", path, "waiting", "success"),
+                cli_task("mini-347-3ea14be3-ios", path, "failed", "failed"),
+                cli_task(
+                    "m1pro-347-3ea14be3-android-r2",
+                    "nixer-app",
+                    "needs_attention",
+                    "",
+                ),
+                cli_task(
+                    "m1pro-347-3ea14be3-android",
+                    "nixer-app",
+                    "failed",
+                    "failed",
+                ),
+                // Newer head is round 1 and is listed first. An older sha's
+                // higher round later in the list must not hide it.
+                cli_task(
+                    "m1pro-343-da465396-android",
+                    "NixerTechnologies/nixer-app",
+                    "needs_attention",
+                    "",
+                ),
+                cli_task(
+                    "m1pro-343-41e16a89-android-r5",
+                    "nixer-app",
+                    "waiting",
+                    "success",
+                ),
+            ],
+        );
+        let (k, o) = lane_outcome(&st, "nixer-app", 347, Some("ios"));
+        assert_eq!(k.as_deref(), Some("mini-347-3ea14be3-ios-r3"));
+        assert!(matches!(o, LaneOutcome::Passed(_)));
+        let (k, o) = lane_outcome(&st, "nixer-app", 347, Some("android"));
+        assert_eq!(k.as_deref(), Some("m1pro-347-3ea14be3-android-r2"));
+        assert!(matches!(o, LaneOutcome::Failed(_)));
+        let (k, o) = lane_outcome(&st, "nixer-app", 343, Some("android"));
+        assert_eq!(k.as_deref(), Some("m1pro-343-da465396-android"));
+        assert!(matches!(o, LaneOutcome::Failed(_)), "{o:?}");
+        // Empty repo is accepted when the key parses to this lane.
+        let bare = status(
+            &[],
+            vec![
+                json!({"key": "mini-347-3ea14be3-ios-r3", "issue": null, "repo": "",
+                        "role": "worker", "parent": null, "status": "waiting",
+                        "last_outcome": "success"}),
+            ],
+        );
+        assert_eq!(
+            lane_outcome(&bare, "nixer-app", 347, Some("ios"))
+                .0
+                .as_deref(),
+            Some("mini-347-3ea14be3-ios-r3")
+        );
+        // A different repo's task is not this lane.
+        let other = status(
+            &[],
+            vec![cli_task(
+                "mini-347-3ea14be3-ios-r3",
+                "other-app",
+                "waiting",
+                "success",
+            )],
+        );
+        assert_eq!(lane_outcome(&other, "nixer-app", 347, Some("ios")).0, None);
+    }
+
+    #[test]
+    fn proof_pass_waits_for_both_lanes_and_a_fail_does_not() {
+        let ios = HubLane {
+            lane: "ios".into(),
+            kind: "proof".into(),
+            state: "passed".into(),
+            ..HubLane::default()
+        };
+        assert_eq!(verdict(std::slice::from_ref(&ios)), None);
+        let android_fail = HubLane {
+            lane: "android".into(),
+            kind: "proof".into(),
+            state: "failed".into(),
+            ..HubLane::default()
+        };
+        assert_eq!(verdict(&[ios.clone(), android_fail]), Some("failed"));
+        let android_ok = HubLane {
+            lane: "android".into(),
+            kind: "proof".into(),
+            state: "passed".into(),
+            ..HubLane::default()
+        };
+        assert_eq!(verdict(&[ios, android_ok]), Some("passed"));
+        let coding = HubLane {
+            lane: String::new(),
+            kind: "coding".into(),
+            state: "passed".into(),
+            ..HubLane::default()
+        };
+        assert_eq!(verdict(&[coding]), Some("passed"));
     }
 
     // ---- hub with mocked GitHub, workers, and wake ---------------------
@@ -2000,6 +2460,239 @@ runner_lock = true
         r.hub().outcome_tick().unwrap();
         assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
         assert_eq!(r.db.hub_wake(REPO, 14).unwrap().unwrap().0, "sent");
+    }
+
+    #[test]
+    fn observed_needs_attention_wakes_once_without_retry_or_github_edit() {
+        let r = rig("");
+        // No claim. Same shapes as the #347 lanes: null issue, round suffix,
+        // path repo on the mini and short name on the remote worker.
+        r.st.set(
+            "mini",
+            Some(status(
+                &[],
+                vec![
+                    cli_task(
+                        "mini-347-3ea14be3-ios-r3",
+                        "/tmp/nixer-app-atr",
+                        "waiting",
+                        "success",
+                    ),
+                    cli_task(
+                        "mini-347-3ea14be3-ios",
+                        "/tmp/nixer-app-atr",
+                        "failed",
+                        "failed",
+                    ),
+                ],
+            )),
+        );
+        r.st.set(
+            "m1",
+            Some(status(
+                &[],
+                vec![
+                    cli_task(
+                        "m1pro-347-3ea14be3-android-r2",
+                        "nixer-app",
+                        "needs_attention",
+                        "",
+                    ),
+                    cli_task(
+                        "m1pro-347-3ea14be3-android",
+                        "nixer-app",
+                        "failed",
+                        "failed",
+                    ),
+                ],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        assert!(
+            r.gh.edits.lock().unwrap().is_empty(),
+            "adopting a lane must not edit GitHub"
+        );
+        assert!(
+            r.act.retries.lock().unwrap().is_empty(),
+            "an observed lane is not retried"
+        );
+        let wakes = r.act.wakes.lock().unwrap().clone();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].0, "nixer");
+        assert!(wakes[0].2, "needs_attention wake is urgent");
+        assert!(
+            wakes[0].1.contains("acme/nixer-app#347 failed"),
+            "{}",
+            wakes[0].1
+        );
+        assert!(
+            wakes[0].1.contains("m1pro-347-3ea14be3-android-r2"),
+            "{}",
+            wakes[0].1
+        );
+        assert!(
+            wakes[0].1.contains("mini-347-3ea14be3-ios-r3"),
+            "{}",
+            wakes[0].1
+        );
+        let lanes = r.lanes(347);
+        assert_eq!(lanes.len(), 2);
+        let android = lanes.iter().find(|l| l.lane == "android").unwrap();
+        let ios = lanes.iter().find(|l| l.lane == "ios").unwrap();
+        assert_eq!(android.state, "failed");
+        assert_eq!(android.tries, 1, "round 2 is already a retry");
+        assert!(
+            android.detail.starts_with("observed:"),
+            "{}",
+            android.detail
+        );
+        assert_eq!(ios.state, "passed");
+        assert_eq!(ios.worker, "mini");
+        assert_eq!(android.worker, "m1");
+        // Restart does not ping again.
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+
+        // A later claim whose GitHub edit fails must not forget that wake.
+        r.gh.issue(REPO, 347, &["atr:go"]);
+        *r.gh.fail_edit.lock().unwrap() = true;
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+        assert!(r.gh.edits.lock().unwrap().is_empty());
+        assert_eq!(r.db.hub_wake(REPO, 347).unwrap().unwrap().0, "sent");
+        assert_eq!(r.lanes(347).len(), 2);
+        assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn observed_round_one_needs_attention_does_not_retry_locally() {
+        let r = rig("");
+        r.st.set(
+            "mini",
+            Some(status(
+                &[],
+                vec![cli_task(
+                    "mini-345-47835836-ios",
+                    "nixer-app",
+                    "needs_attention",
+                    "",
+                )],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        assert!(r.act.retries.lock().unwrap().is_empty());
+        assert!(r.gh.edits.lock().unwrap().is_empty());
+        assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+        assert!(r.lanes(47835836).is_empty(), "numeric sha is not the issue");
+        assert_eq!(r.lanes(345).len(), 1);
+        assert_eq!(r.lanes(345)[0].state, "failed");
+        assert_eq!(r.lanes(345)[0].tries, 0);
+    }
+
+    #[test]
+    fn a_single_observed_success_does_not_wake_until_both_lanes_pass() {
+        let r = rig("");
+        // In flight first, so the lane is adopted without an `updated` field.
+        r.st.set(
+            "mini",
+            Some(status(
+                &[],
+                vec![cli_task("mini-20-aabbccd-ios", "nixer-app", "running", "")],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        assert!(r.act.wakes.lock().unwrap().is_empty());
+        assert_eq!(r.lanes(20)[0].state, "assigned");
+        r.st.set(
+            "mini",
+            Some(status(
+                &[],
+                vec![cli_task(
+                    "mini-20-aabbccd-ios",
+                    "nixer-app",
+                    "waiting",
+                    "success",
+                )],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        assert!(
+            r.act.wakes.lock().unwrap().is_empty(),
+            "one passed proof lane does not wake"
+        );
+        assert_eq!(r.lanes(20)[0].state, "passed");
+        // Android still running: still no wake.
+        r.st.set(
+            "m1",
+            Some(status(
+                &[],
+                vec![cli_task(
+                    "m1pro-20-aabbccd-android",
+                    "nixer-app",
+                    "running",
+                    "",
+                )],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        assert!(r.act.wakes.lock().unwrap().is_empty());
+        assert_eq!(r.lanes(20).len(), 2);
+        r.st.set(
+            "m1",
+            Some(status(
+                &[],
+                vec![cli_task(
+                    "m1pro-20-aabbccd-android",
+                    "nixer-app",
+                    "done",
+                    "success",
+                )],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        let wakes = r.act.wakes.lock().unwrap().clone();
+        assert_eq!(wakes.len(), 1);
+        assert!(!wakes[0].2, "a pass is not urgent");
+        assert!(wakes[0].1.contains("#20 passed"), "{}", wakes[0].1);
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn old_parked_tasks_are_not_adopted_but_a_fresh_fail_is() {
+        let r = rig("");
+        let mut old = cli_task("mini-333-2f906b8e-ios", "nixer-app", "waiting", "success");
+        old["updated"] = json!("2020-01-01T00:00:00Z");
+        let mut old_and = cli_task(
+            "m1pro-333-2f906b8e-android-r2",
+            "nixer-app",
+            "waiting",
+            "success",
+        );
+        old_and["updated"] = json!("2020-01-01T00:00:00Z");
+        r.st.set("mini", Some(status(&[], vec![old])));
+        r.st.set("m1", Some(status(&[], vec![old_and])));
+        r.hub().outcome_tick().unwrap();
+        assert!(r.lanes(333).is_empty(), "history must not wake");
+        assert!(r.act.wakes.lock().unwrap().is_empty());
+
+        let mut fresh = cli_task("mini-21-aabbccd-ios", "nixer-app", "failed", "failed");
+        fresh["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
+        let mut fresh_and = cli_task("m1pro-21-aabbccd-android", "nixer-app", "running", "");
+        fresh_and["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
+        r.st.set("mini", Some(status(&[], vec![fresh])));
+        r.st.set("m1", Some(status(&[], vec![fresh_and])));
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(
+            r.act.wakes.lock().unwrap().len(),
+            1,
+            "a fresh fail wakes at once"
+        );
+        assert!(r.act.wakes.lock().unwrap()[0].2);
+        assert_eq!(
+            r.lanes(21).iter().find(|l| l.lane == "ios").unwrap().state,
+            "failed"
+        );
+        assert!(r.gh.edits.lock().unwrap().is_empty());
     }
 
     #[test]
