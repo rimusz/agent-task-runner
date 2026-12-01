@@ -812,6 +812,7 @@ impl Shared {
                     "retry_next_at": t.retry_next_at,
                     "retry_reason": t.retry_reason,
                     "hold_reason": t.hold_reason,
+                    "updated": t.updated,
                 }),
                 t,
             );
