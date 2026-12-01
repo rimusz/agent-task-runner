@@ -420,6 +420,7 @@ fn tool_schema(name: &str) -> Value {
                 "overflow_on_cap": {"type": "boolean", "description": "Overflow to another provider when the run cap is exhausted"},
                 "loop_flows": {"type": "string", "description": "Comma-separated Dev Client flow ids for a Nixer proof lane, e.g. customer.smoke,provider.smoke. Unknown or empty tokens are an error. Stored and ignored when the task is not a Nixer proof lane."},
                 "pr": {"type": "integer", "description": "Pull request number used to derive touched flows when loop_flows is omitted"},
+                "liveness_paths": {"type": "array", "items": {"type": "string"}, "description": "Extra directories whose recent file writes count as heartbeat liveness. Omit to inherit label/global."},
                 "hint": {"type": "string"},
                 "idempotency_key": {"type": "string", "description": "Optional. Same key + same request returns the existing task; same key + different body/files is a conflict."},
                 "files": {
@@ -698,6 +699,13 @@ fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
             overflow_on_cap: args.get("overflow_on_cap").and_then(|v| v.as_bool()),
             loop_flows: arg_loop_flows(args),
             pr: args.get("pr").and_then(|v| v.as_u64()).filter(|n| *n > 0),
+            liveness_paths: args.get("liveness_paths").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+            }),
             files,
             idempotency_key: arg_str(args, &["idempotency_key", "idempotencyKey"]),
             repo_named_prefix: true,

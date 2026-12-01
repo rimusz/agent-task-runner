@@ -340,6 +340,8 @@ struct TaskIn {
     /// Pull request number used when deriving touched flows.
     #[serde(default)]
     pr: Option<u64>,
+    #[serde(default)]
+    liveness_paths: Option<Vec<String>>,
 }
 
 fn de_labels<'de, D>(d: D) -> std::result::Result<String, D::Error>
@@ -386,6 +388,8 @@ struct MessageIn {
     stall_resumes: Option<u32>,
     #[serde(default)]
     overflow_on_cap: Option<bool>,
+    #[serde(default)]
+    liveness_paths: Option<Vec<String>>,
 }
 
 async fn create_task(
@@ -447,6 +451,7 @@ async fn create_task(
             overflow_on_cap: payload.overflow_on_cap,
             loop_flows: payload.loop_flows,
             pr: payload.pr,
+            liveness_paths: payload.liveness_paths,
             files,
             idempotency_key,
             repo_named_prefix: false,
@@ -558,6 +563,7 @@ async fn post_message(
             run_timeout: payload.run_timeout.unwrap_or_default(),
             stall_resumes: payload.stall_resumes,
             overflow_on_cap: payload.overflow_on_cap,
+            liveness_paths: payload.liveness_paths,
             ..crate::app::SubmitOpts::default()
         },
     ) {

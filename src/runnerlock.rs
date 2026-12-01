@@ -1088,6 +1088,7 @@ except Exception:
             None,
             false,
             &files,
+            &[],
         ))
         .unwrap()
     }
@@ -1295,8 +1296,23 @@ except Exception:
         let handle = std::thread::spawn(move || {
             let db = Db::open(&cfg.state_db).unwrap();
             block_on(crate::runner::run_cli(
-                &db, &cfg, &provider, &worktree, "ping", None, true, run_id, 0, &key, kill2, None,
-                None, None, false, &files,
+                &db,
+                &cfg,
+                &provider,
+                &worktree,
+                "ping",
+                None,
+                true,
+                run_id,
+                0,
+                &key,
+                kill2,
+                None,
+                None,
+                None,
+                false,
+                &files,
+                &[],
             ))
         });
         let start = std::time::Instant::now();

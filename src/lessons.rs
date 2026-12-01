@@ -733,6 +733,7 @@ pub async fn reflect(
         None,
         true,
         &files_dir,
+        &[],
     )
     .await;
     let result = match result {

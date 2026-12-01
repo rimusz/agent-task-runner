@@ -17,6 +17,7 @@ pub(crate) struct HttpSubmitReq<'a> {
     pub(crate) run_timeout: Option<&'a str>,
     pub(crate) stall_resumes: Option<u32>,
     pub(crate) overflow_on_cap: Option<bool>,
+    pub(crate) liveness_paths: Option<&'a [String]>,
 }
 
 pub(crate) struct HttpCreateReq<'a> {
@@ -41,6 +42,7 @@ pub(crate) struct HttpCreateReq<'a> {
     pub(crate) overflow_on_cap: Option<bool>,
     pub(crate) loop_flows: Option<&'a str>,
     pub(crate) pr: Option<u64>,
+    pub(crate) liveness_paths: Option<&'a [String]>,
 }
 
 pub(crate) enum PostErr {
@@ -105,6 +107,7 @@ pub(crate) fn http_submit(r: HttpSubmitReq<'_>) -> Result<u16> {
             "run_timeout": r.run_timeout,
             "stall_resumes": r.stall_resumes,
             "overflow_on_cap": r.overflow_on_cap,
+            "liveness_paths": r.liveness_paths,
         }),
     )?;
     Ok(resp.status())
@@ -159,6 +162,9 @@ pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
     }
     if let Some(n) = r.pr {
         payload["pr"] = serde_json::json!(n);
+    }
+    if let Some(paths) = r.liveness_paths {
+        payload["liveness_paths"] = serde_json::json!(paths);
     }
     if let Some(spec) = r.output_spec {
         if r.output == "webhook" {

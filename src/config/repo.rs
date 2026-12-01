@@ -56,6 +56,7 @@ pub struct LabelPolicy {
     pub stall_resumes: Option<u32>,
     pub overflow_on_cap: Option<bool>,
     pub notify_agent: Option<String>,
+    pub liveness_paths: Option<Vec<PathBuf>>,
     /// Ordered class list. `None` = this label does not name providers.
     pub providers: Option<Vec<String>>,
     /// `None` = this label did not set `strict`.
@@ -207,6 +208,9 @@ impl Config {
             if out.notify_agent.is_none() {
                 out.notify_agent = p.notify_agent.clone();
             }
+            if out.liveness_paths.is_none() {
+                out.liveness_paths = p.liveness_paths.clone();
+            }
             if out.providers.is_none() {
                 if let Some(list) = &p.providers {
                     if !list.is_empty() {
@@ -300,6 +304,18 @@ impl Config {
                 })
                 .collect(),
         )
+    }
+
+    /// Extra liveness directories for `task` (task > label > global).
+    /// Empty when nothing is configured.
+    pub fn liveness_paths_for(&self, task: &crate::db::Task) -> Vec<PathBuf> {
+        if let Some(paths) = &task.liveness_paths {
+            return expand_paths(paths);
+        }
+        if let Some(paths) = self.label_policy(&task.labels).liveness_paths {
+            return paths;
+        }
+        self.liveness_paths.clone()
     }
 
     /// Task > label > global / provider default.

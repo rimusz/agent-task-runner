@@ -109,6 +109,8 @@ pub struct Task {
     pub loop_flows: String,
     /// Why `loop_flows` was chosen (explicit, derived, fallback, or ignored).
     pub loop_flows_note: String,
+    /// Per-task extra heartbeat liveness directories. `None` = inherit.
+    pub liveness_paths: Option<Vec<String>>,
 }
 
 impl Default for Task {
@@ -159,6 +161,7 @@ impl Default for Task {
             overflow_on_cap: None,
             loop_flows: String::new(),
             loop_flows_note: String::new(),
+            liveness_paths: None,
         }
     }
 }
@@ -173,7 +176,7 @@ pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, sessio
                           retry_attempt, retry_next_at, retry_reason,
                           hold_reason, hold_notified, model_override, check_only,
                           run_timeout, stall_resumes, overflow_on_cap,
-                          loop_flows, loop_flows_note";
+                          loop_flows, loop_flows_note, liveness_paths";
 
 pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
@@ -402,6 +405,9 @@ pub(super) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         overflow_on_cap: r.get::<_, Option<i64>>(42)?.map(|n| n != 0),
         loop_flows: r.get::<_, Option<String>>(43)?.unwrap_or_default(),
         loop_flows_note: r.get::<_, Option<String>>(44)?.unwrap_or_default(),
+        liveness_paths: r
+            .get::<_, Option<String>>(45)?
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()),
     })
 }
 
