@@ -2933,3 +2933,154 @@ fn open_pr_failure_is_reported_on_the_card() {
     );
     assert_eq!(done.markup, Some(json!({"inline_keyboard": []})));
 }
+
+const HUB_TEST_CFG: &str = r#"
+[telegram.agent]
+enabled = true
+allow_issue_labels = true
+[telegram.agent.memory]
+enabled = false
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:test"]
+proof_labels = ["atr:test"]
+proof_class_label = "atr:test"
+[[worker]]
+name = "mini"
+local = true
+[labels."atr:test"]
+providers = ["claude"]
+"#;
+
+#[test]
+fn test_with_issue_number_routes_to_hub_proof_label_confirm() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(&format!("{CODE_REPO_CFG}\n{HUB_TEST_CFG}"));
+    let out = handle_update(&shared, &priv_msg("/test demo #345")).unwrap();
+    let t = &out[0].text;
+    assert!(t.contains("Trigger hub proof?"), "{t}");
+    assert!(t.contains("atr:test") && t.contains("o/demo#345"), "{t}");
+    let cbs = callbacks_of(&out[0]);
+    assert!(cbs.len() == 2 && cbs[0].starts_with("y:") && cbs[1].starts_with("n:"));
+    assert!(cbs.iter().all(|c| c.len() <= 64));
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    // A PR URL for the same repo is accepted; a foreign one is refused.
+    let out = handle_update(&shared, &priv_msg("/test https://github.com/o/demo/pull/7")).unwrap();
+    assert!(out[0].text.contains("o/demo#7"), "{}", out[0].text);
+    let out = handle_update(
+        &shared,
+        &priv_msg("/test demo https://github.com/x/y/pull/7"),
+    )
+    .unwrap();
+    assert!(out[0].text.contains("does not match"), "{}", out[0].text);
+    // Bare /test: picker with tp: buttons (disabled repos hidden).
+    let out = handle_update(&shared, &priv_msg("/test")).unwrap();
+    assert!(out[0].text.contains("Run or trigger a proof"));
+    assert_eq!(callbacks_of(&out[0]), vec!["tp:demo".to_string()]);
+    let o = tap(&shared, "tp:demo");
+    assert!(o.text.contains("/test demo #123"), "{}", o.text);
+    assert_eq!(o.markup, Some(json!({"inline_keyboard": []})));
+    assert!(tap(&shared, "tp:off").text.contains("not available"));
+}
+
+#[test]
+fn test_with_prompt_queues_check_only_with_test_class_label() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(&format!("{CODE_REPO_CFG}\n{HUB_TEST_CFG}"));
+    let out = handle_update(&shared, &priv_msg("/test demo run <cargo> test")).unwrap();
+    let t = &out[0].text;
+    assert!(
+        t.starts_with(HTML_MARK) && t.contains("check-only proof"),
+        "{t}"
+    );
+    assert!(
+        t.contains("run &lt;cargo&gt; test") && t.contains("Class:"),
+        "{t}"
+    );
+    let cbs = callbacks_of(&out[0]);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let done = tap(&shared, &cbs[0]);
+    assert!(done.text.contains("queued"), "{}", done.text);
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].check_only);
+    assert_eq!(tasks[0].labels, "atr:test");
+    assert_eq!(tasks[0].workspace_kind, "git");
+    assert_eq!(tasks[0].output_kind, "reply");
+    // Repo alone is a usage hint, not a task.
+    let out = handle_update(&shared, &priv_msg("/test demo")).unwrap();
+    assert!(out[0].text.starts_with("usage: /test"), "{}", out[0].text);
+}
+
+#[test]
+fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(CODE_REPO_CFG);
+    let out = handle_update(&shared, &priv_msg("/test demo check it")).unwrap();
+    tap(&shared, &callbacks_of(&out[0])[0]);
+    let task = shared.db.list_tasks().unwrap().remove(0);
+    let key = task.key.clone();
+
+    let pass_text =
+        "VERDICT: PASS\nSummary: 72 passed, 0 failed\nrunning 72 tests\ntest result: ok";
+    let o = task_card::task_reply_outgoing(&shared, &task, pass_text).unwrap();
+    assert!(o.text.contains("🧪 <b>Proof PASS</b>"), "{}", o.text);
+    assert!(o.text.contains("<b>Verdict:</b> PASS"), "{}", o.text);
+    assert!(o.text.contains("72 passed, 0 failed"), "{}", o.text);
+    assert!(o.text.contains("<blockquote expandable>"), "{}", o.text);
+    let cbs = callbacks_of(&o);
+    assert!(cbs.iter().any(|c| c.starts_with("rt:")), "{cbs:?}");
+    assert!(cbs.iter().any(|c| c.starts_with("dl:")), "{cbs:?}");
+    assert!(cbs.iter().all(|c| c.len() <= 64));
+
+    let fail_text = "VERDICT: FAIL\nSummary: sign-in step failed <badly>";
+    let o = task_card::task_reply_outgoing(&shared, &task, fail_text).unwrap();
+    assert!(o.text.contains("❌ <b>Proof FAIL</b>"), "{}", o.text);
+    assert!(
+        o.text.contains("sign-in step failed &lt;badly&gt;"),
+        "{}",
+        o.text
+    );
+
+    // A failed task without a verdict line is still a FAIL.
+    shared.db.set_task_result(&key, "boom", "", None).unwrap();
+    let mut failed = shared.db.get_task(&key).unwrap().unwrap();
+    failed.status = "failed".into();
+    let cfg = shared.config.read().unwrap().clone();
+    let v = task_card::proof_verdict(&cfg, &failed, "boom", false).unwrap();
+    assert!(!v.pass && v.verdict == "FAIL");
+    // A normal (non-check-only) task keeps the ordinary card.
+    let mut normal = failed.clone();
+    normal.check_only = false;
+    assert!(task_card::proof_verdict(&cfg, &normal, "boom", false).is_none());
+    // A running check-only task is not a verdict yet.
+    let mut running = task.clone();
+    running.status = "running".into();
+    assert!(task_card::proof_verdict(&cfg, &running, "", false).is_none());
+}
+
+#[test]
+fn test_refuses_issue_trigger_cleanly_when_hub_or_allow_issue_labels_off() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    // No hub at all.
+    let shared = harness_shared_with(CODE_REPO_CFG);
+    let out = handle_update(&shared, &priv_msg("/test demo #345")).unwrap();
+    assert!(out[0].text.contains("not a hub"), "{}", out[0].text);
+    assert!(out[0].markup.is_none());
+    // Hub on, labels off.
+    let shared = harness_shared_with(&format!(
+        "{CODE_REPO_CFG}\n[telegram.agent]\nenabled = true\nallow_issue_labels = false\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n"
+    ));
+    let out = handle_update(&shared, &priv_msg("/test demo #345")).unwrap();
+    assert!(
+        out[0].text.contains("issue labels are off"),
+        "{}",
+        out[0].text
+    );
+    assert!(
+        out[0].text.contains("check-only"),
+        "points at the local path"
+    );
+    assert!(out[0].markup.is_none());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+}

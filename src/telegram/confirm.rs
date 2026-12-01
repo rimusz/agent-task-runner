@@ -395,6 +395,9 @@ pub(super) fn handle_callback(
     if let Some(o) = super::task_card::task_callback(shared, chat, data, message_id) {
         return o;
     }
+    if let Some(repo) = data.strip_prefix("tp:") {
+        return super::commands::test_pick_callback(shared, chat, repo, message_id);
+    }
     if let Some(repo) = data.strip_prefix("cd:") {
         return super::commands::code_pick_callback(shared, chat, repo, message_id);
     }

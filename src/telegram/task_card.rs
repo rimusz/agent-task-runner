@@ -150,6 +150,17 @@ fn keyboard(rows: Vec<Vec<Option<Value>>>) -> Option<Value> {
 
 /// The HTML body (with `HTML_MARK`) and contextual buttons for `/task <key>`.
 pub(super) fn task_card(shared: &Shared, key: &str) -> Option<(String, Option<Value>)> {
+    task_card_with(shared, key, "", false)
+}
+
+/// [`task_card`], using `fresh` as the result text when the stored row has none
+/// yet (the stored row may predate the capture).
+fn task_card_with(
+    shared: &Shared,
+    key: &str,
+    fresh: &str,
+    delivered: bool,
+) -> Option<(String, Option<Value>)> {
     let cfg = shared.config.read().unwrap().clone();
     let tz = &cfg.display_timezone;
     let t = shared.db.get_task(key).ok().flatten()?;
@@ -159,12 +170,30 @@ pub(super) fn task_card(shared: &Shared, key: &str) -> Option<(String, Option<Va
         .ok()
         .and_then(|r| r.into_iter().last());
     let status = status::display_status(&t.status).to_string();
-    let mut out = format!(
-        "{} <code>{}</code> — {}",
-        status_icon(&t),
-        html_escape(key),
-        html_escape(&status)
+    let stored = result_text_of(shared, &t);
+    let result_raw = redact_all(
+        shared,
+        if stored.trim().is_empty() {
+            fresh.trim()
+        } else {
+            stored.trim()
+        },
     );
+    let proof = proof_verdict(&cfg, &t, &result_raw, delivered);
+    let mut out = match &proof {
+        Some(v) => format!(
+            "{} <b>Proof {}</b> · <code>{}</code>",
+            if v.pass { "🧪" } else { "❌" },
+            if v.pass { "PASS" } else { "FAIL" },
+            html_escape(key)
+        ),
+        None => format!(
+            "{} <code>{}</code> — {}",
+            status_icon(&t),
+            html_escape(key),
+            html_escape(&status)
+        ),
+    };
     if t.check_only {
         out.push_str(" · check-only");
     }
@@ -246,18 +275,94 @@ pub(super) fn task_card(shared: &Shared, key: &str) -> Option<(String, Option<Va
             out.push_str(&format!("… {} more files\n", files - 8));
         }
     }
-    let text = redact_all(shared, result_text_of(shared, &t).trim());
+    let text = result_raw;
+    if let Some(v) = &proof {
+        out.push_str(&format!("\n<b>Verdict:</b> {}\n", html_escape(&v.verdict)));
+        if let Some(sum) = &v.summary {
+            out.push_str(&format!("{}\n", html_escape(&truncate_chars(sum, 300))));
+        }
+    }
     if !text.is_empty() {
         let shown = html_escape(&truncate_chars(&text, RESULT_PREVIEW));
-        out.push_str("\n<b>Result</b>\n");
-        if text.chars().count() > RESULT_QUOTE_AT {
+        out.push_str(if proof.is_some() {
+            "\n<b>Log</b>\n"
+        } else {
+            "\n<b>Result</b>\n"
+        });
+        if proof.is_some() || text.chars().count() > RESULT_QUOTE_AT {
             out.push_str(&format!("<blockquote expandable>{shown}</blockquote>\n"));
         } else {
             out.push_str(&format!("{shown}\n"));
         }
     }
-    let markup = card_markup(shared, &t, files > 0, is_http_url(pr).then_some(pr));
+    let markup = if proof.is_some() {
+        keyboard(vec![vec![
+            button("🔁 Re-run", cb_data(shared, "rt", key)),
+            button("📎 Full Log", cb_data(shared, "dl", key)),
+            button("🔍 Task", cb_data(shared, "tk", key)),
+        ]])
+    } else {
+        card_markup(shared, &t, files > 0, is_http_url(pr).then_some(pr))
+    };
     Some((format!("{HTML_MARK}{}", out.trim_end()), markup))
+}
+
+/// A finished proof / check-only run, read for the result card.
+pub(super) struct ProofVerdict {
+    pub pass: bool,
+    /// `PASS`, `FAIL`, or the agent's own verdict word (`needs_attention`).
+    pub verdict: String,
+    pub summary: Option<String>,
+}
+
+/// Whether `t` is a proof run (check-only, or carrying the proof class label)
+/// that has finished; `None` for everything else (incl. still running).
+pub(super) fn proof_verdict(
+    cfg: &Config,
+    t: &Task,
+    result: &str,
+    delivered: bool,
+) -> Option<ProofVerdict> {
+    if !delivered && matches!(t.status.as_str(), "running" | "queued" | "held") {
+        return None;
+    }
+    let class = cfg.hub.proof_class_label.trim();
+    let labelled = !class.is_empty()
+        && t.labels
+            .split(',')
+            .any(|l| l.trim().eq_ignore_ascii_case(class));
+    if !(t.check_only || labelled) {
+        return None;
+    }
+    let mut word: Option<String> = None;
+    let mut summary: Option<String> = None;
+    for line in result.lines() {
+        let l = line.trim();
+        let low = l.to_ascii_lowercase();
+        if word.is_none() && low.starts_with("verdict:") {
+            word = Some(l[8..].trim().to_string()).filter(|w| !w.is_empty());
+        } else if summary.is_none() && low.starts_with("summary:") {
+            summary = Some(l[8..].trim().to_string()).filter(|w| !w.is_empty());
+        }
+    }
+    let failed = is_failed_status(&t.status);
+    let pass = match word.as_deref().map(str::to_ascii_lowercase) {
+        Some(w) if w.starts_with("pass") || w.starts_with("ok") => !failed,
+        Some(w) if w.starts_with("fail") || w.starts_with("needs") => false,
+        _ => !failed,
+    };
+    let verdict = word.map(|w| truncate_chars(&w, 80)).unwrap_or_else(|| {
+        if pass {
+            "PASS".into()
+        } else {
+            "FAIL".into()
+        }
+    });
+    Some(ProofVerdict {
+        pass,
+        verdict,
+        summary,
+    })
 }
 
 fn card_markup(shared: &Shared, t: &Task, has_diff: bool, pr: Option<&str>) -> Option<Value> {
@@ -486,28 +591,8 @@ pub(super) fn task_reply_outgoing(shared: &Shared, task: &Task, text: &str) -> O
     if t.result_text.trim().is_empty() {
         t.result_text = text.to_string();
     }
-    let (body, markup) = match task_card(shared, &t.key) {
-        Some((b, m)) => {
-            // The stored row may predate the capture; prefer the fresh text.
-            if task.result_text.trim().is_empty() && !text.trim().is_empty() {
-                let shown = html_escape(&truncate_chars(
-                    &redact_all(shared, text.trim()),
-                    RESULT_PREVIEW,
-                ));
-                if b.contains("<b>Result</b>") {
-                    (b, m)
-                } else {
-                    (
-                        format!(
-                            "{b}\n\n<b>Result</b>\n<blockquote expandable>{shown}</blockquote>"
-                        ),
-                        m,
-                    )
-                }
-            } else {
-                (b, m)
-            }
-        }
+    let (body, markup) = match task_card_with(shared, &t.key, text, true) {
+        Some(bm) => bm,
         None => (
             format!("{HTML_MARK}<code>{}</code> finished", html_escape(&t.key)),
             None,
