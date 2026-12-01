@@ -85,7 +85,9 @@ Capabilities: a lane needs the worker's configured capability **and**, when the 
 
 ## Outcomes
 
-Source of truth: each worker's `/status`, polled every `status_poll_interval`. The lane's task is the one with the matching repo name and issue number whose key ends `-ios`/`-android` (whole-issue lane: no suffix). So the hub's `[[repo]] name` must equal the workers' repo names.
+Source of truth: each worker's `/status`, polled every `status_poll_interval`. Tasks are listed newest first. The lane's task is the first match, not an older round later in the list.
+
+A claimed lane matches the watch repo's name and issue number and a key ending `-ios`/`-android` (whole-issue lane: no suffix). A dispatcher key also matches: `{worker}-{issue}-{sha}-{ios|android}` with an optional `-rN` round (`mini-347-3ea14be3-ios-r3`, `m1pro-347-3ea14be3-android-r2`). The sha is 7 or more hex characters and is not the issue number, even when it is all digits. The issue column may be null. The repo may be the `[[repo]]` name, `owner/name`, or a checkout path whose last component is that name or `{name}-atr`.
 
 | Worker state | Hub reads |
 |---|---|
@@ -93,6 +95,14 @@ Source of truth: each worker's `/status`, polled every `status_poll_interval`. T
 | `failed`, `needs_attention`, `cancelled`, or a parked task whose last outcome is `failed`, `stalled`, `error`, `task_timeout`, `unavailable`, `interrupted`, `reaped`, `cancelled` | failed |
 | `queued`, `running`, `held`, an automatic transient retry pending, or no task yet | pending |
 | worker unreachable `MISS_LIMIT` (3) polls in a row | failed ("worker unreachable") |
+
+`needs_attention` is a failed end state. It wakes once the lane is final (see the fail path). It does not wait for the other lane.
+
+## Observed lanes
+
+The hub also records proof lanes it did not claim, when `/status` shows them. A lane is adopted when its current task is `needs_attention`, `running`, `queued`, or `held`, or when that task's `updated` (RFC 3339, on `/status` tasks) is at most 24 hours old. `failed`, `waiting`, and `done` without a recent `updated` are left alone: `/status` keeps them forever, and waking each one would replay history. The other lane of an adopted issue is recorded in the same pass, so a parked success sits next to a `needs_attention` sibling.
+
+Adopting does not edit GitHub, does not retry, and does not move the lane. The dispatcher already used `-rN`. A round of 2 or more is stored as already retried. A pass wake still waits until both iOS and Android have passed, so one observed success stays silent while the other lane is unseen or still running. A final fail does not wait. One wake is recorded, as for a claimed issue. A claim edit that fails afterwards restores the rows and the wake it replaced, so a later intake attempt cannot forget a wake already sent.
 
 ## Fail path
 
@@ -108,8 +118,8 @@ All lanes are recorded before any failure is handled, so one lane passing in the
 
 Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`), through the existing `[notify.tincan]` binary/timeout/scrubbing:
 
-- when every lane has passed, or
-- as soon as one lane has finally failed (after retry/move). Later results for the other lane do not ping again.
+- when every lane has passed (a proof issue only once both the iOS and Android rows exist and both have passed), or
+- as soon as one lane has finally failed (after retry/move, or immediately for an observed lane, including `needs_attention`). Later results for the other lane do not ping again.
 
 Never on start, never mid-retry. The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
 
