@@ -21,7 +21,7 @@ pub(super) fn insert_pending(chat_id: i64, action: Action) -> u64 {
         Pending {
             chat_id,
             action,
-            expires: now + Duration::from_secs(120),
+            expires: now + PENDING_TTL,
         },
     );
     id
@@ -55,6 +55,7 @@ pub(super) fn handle_providers<'a>(
             text: format_providers(shared),
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         };
     }
     let path = &shared.config_path;
@@ -201,6 +202,7 @@ pub(super) fn handle_config<'a>(
                     text: sanitize(&format!("{key} = {v}"), &[]),
                     markup: None,
                     edit_message_id: None,
+                    callback_toast: None,
                 },
                 Err(e) => fail(chat, e),
             }
@@ -230,6 +232,7 @@ pub(super) fn usage(chat: i64, text: &str) -> Outgoing {
         text: format!("usage: {text}"),
         markup: None,
         edit_message_id: None,
+        callback_toast: None,
     }
 }
 
@@ -239,6 +242,7 @@ pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
         text: sanitize(&format!("{e:#}"), &[]),
         markup: None,
         edit_message_id: None,
+        callback_toast: None,
     }
 }
 
@@ -262,16 +266,35 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
             ]]
         })),
         edit_message_id: None,
+        callback_toast: None,
     }
 }
 
-pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoing {
+/// Edit the Confirm card in place and clear its buttons. `take_pending` already
+/// removed the id, so a second tap cannot run the action again.
+fn settled(chat: i64, message_id: Option<i64>, text: String, toast: &str) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text,
+        markup: Some(json!({"inline_keyboard": []})),
+        edit_message_id: message_id,
+        callback_toast: Some(toast.to_string()),
+    }
+}
+
+pub(super) fn handle_callback(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    message_id: Option<i64>,
+) -> Outgoing {
     if data == "doctor" {
         return Outgoing {
             chat_id: chat,
             text: run_doctor_text(shared),
             markup: None,
             edit_message_id: None,
+            callback_toast: Some("Running doctor".into()),
         };
     }
     if let Some(key) = data.strip_prefix("cx:") {
@@ -282,6 +305,7 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
                 text: "that button is not for this chat".into(),
                 markup: None,
                 edit_message_id: None,
+                callback_toast: None,
             };
         }
         let text = match shared.cancel(key, false) {
@@ -293,26 +317,22 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
             text: sanitize(&text, &[]),
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         };
     }
     let mut parts = data.split(':');
     let yn = parts.next().unwrap_or("");
     let id: u64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
     let Some(p) = take_pending(id, chat) else {
-        return Outgoing {
-            chat_id: chat,
-            text: "that confirmation expired".into(),
-            markup: None,
-            edit_message_id: None,
-        };
+        return settled(
+            chat,
+            message_id,
+            "✖️ Expired — that confirmation expired".into(),
+            "Expired",
+        );
     };
     if yn != "y" {
-        return Outgoing {
-            chat_id: chat,
-            text: "cancelled".into(),
-            markup: None,
-            edit_message_id: None,
-        };
+        return settled(chat, message_id, "✖️ Cancelled".into(), "Cancelled");
     }
     let redact = match &p.action {
         Action::ProviderAdd { key: Some(k), .. } if !k.is_empty() => vec![k.clone()],
@@ -385,16 +405,17 @@ pub(super) fn handle_callback(shared: &Shared, chat: i64, data: &str) -> Outgoin
             crate::providers_edit::set_model(&shared.config_path, &name, &model)
                 .map(|()| format!("set provider.{name}.model → {model}"))
         }),
-        Action::Add { raw } => return handle_add(shared, chat, &raw),
-        Action::Agent(action) => return crate::tgagent::apply_confirmed(shared, chat, action),
+        Action::Add { raw } => handle_add(shared, chat, &raw).text,
+        Action::Agent(action) => crate::tgagent::apply_confirmed(shared, chat, action).text,
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
-    Outgoing {
-        chat_id: chat,
-        text: sanitize(&text, &secrets),
-        markup: None,
-        edit_message_id: None,
-    }
+    let body = sanitize(&text, &secrets);
+    settled(
+        chat,
+        message_id,
+        format!("✅ Confirmed — {body}"),
+        "Confirmed",
+    )
 }
 
 pub(super) struct ParsedProviderAdd {

@@ -89,6 +89,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             text: format!("unknown provider {name}; configured: {}", names.join(", ")),
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         };
     }
     if rest.is_empty() {
@@ -97,6 +98,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             text: format!("usage: @{name} <message>"),
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         };
     }
     if !cfg.telegram.assistant.enabled {
@@ -121,6 +123,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                 text: format!("assistant provider: {current}"),
                 markup: None,
                 edit_message_id: None,
+                callback_toast: None,
             }
         }
         Some(name) => {
@@ -131,6 +134,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                     text: format!("unknown provider {name}; configured: {}", names.join(", ")),
                     markup: None,
                     edit_message_id: None,
+                    callback_toast: None,
                 };
             }
             if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
@@ -139,6 +143,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                     text: format!("{e:#}"),
                     markup: None,
                     edit_message_id: None,
+                    callback_toast: None,
                 };
             }
             Outgoing {
@@ -146,6 +151,7 @@ pub(super) fn handle_assistant_cmd<'a>(
                 text: format!("assistant provider → {name} (this chat)"),
                 markup: None,
                 edit_message_id: None,
+                callback_toast: None,
             }
         }
     }
@@ -236,6 +242,7 @@ pub(super) fn handle_assistant(
                 },
                 markup: None,
                 edit_message_id: None,
+                callback_toast: None,
             }
         }
         Err(e) => fail(chat, e),
@@ -254,16 +261,13 @@ pub fn parse_atr_commands(text: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        let cmd = if let Some(rest) = line
+        let Some(rest) = line
             .strip_prefix("ATR:")
             .or_else(|| line.strip_prefix("atr:"))
-        {
-            rest.trim()
-        } else if line.starts_with('/') {
-            line
-        } else {
+        else {
             continue;
         };
+        let cmd = rest.trim();
         if !is_driveable_command(cmd) {
             continue;
         }
@@ -327,6 +331,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             text: sanitize(&text, &[]),
             markup: None,
             edit_message_id: None,
+            callback_toast: None,
         }];
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
@@ -362,6 +367,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         text: sanitize_full(&visible, &[]),
         markup: None,
         edit_message_id: None,
+        callback_toast: None,
     }];
     for cmd in cmds {
         if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
@@ -377,7 +383,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
 
 pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
     let cfg = shared.config.read().unwrap().telegram.clone();
-    if let Some(chat) = chat_from_assistant_key(key) {
+    let footer = if let Some(chat) = chat_from_assistant_key(key) {
         let provider = inflight_provider(shared, key);
         finish_interim(
             shared,
@@ -385,14 +391,17 @@ pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome
             chat,
             provider.as_deref(),
             outcome == "success",
-        );
-    }
+        )
+        .map(|(provider, secs)| assistant_footer_html(&provider, secs))
+    } else {
+        None
+    };
     for (i, o) in assistant_reply(shared, key, run_id, outcome)
         .into_iter()
         .enumerate()
     {
         if i == 0 && outcome == "success" {
-            send_one_markdown(&cfg, o.chat_id, &o.text, o.markup);
+            send_one_markdown_footer(&cfg, o.chat_id, &o.text, o.markup, footer.as_deref());
         } else {
             send_one(&cfg, o.chat_id, &o.text, o.markup);
         }

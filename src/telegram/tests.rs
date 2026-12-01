@@ -1395,9 +1395,9 @@ fn parse_atr_commands_only_driveable() {
         vec![
             "/providers add kimi".to_string(),
             "/config set listen 127.0.0.1:9".to_string(),
-            "/status".to_string()
         ]
     );
+    assert!(!cmds.iter().any(|c| c == "/status"));
 }
 
 #[test]
@@ -1488,7 +1488,7 @@ fn assistant_add_queues_only_after_confirm() {
 
     let cancel = json!({"callback_query":{"from":{"id":42},"data":no,"message":{"chat":{"id":42,"type":"private"}}}});
     let out = handle_update(&shared, &cancel).unwrap();
-    assert!(out[0].text.contains("cancelled"), "{}", out[0].text);
+    assert!(out[0].text.contains("Cancelled"), "{}", out[0].text);
     assert!(queued_non_assistant(&shared).is_empty());
 
     let stale = json!({"callback_query":{"from":{"id":42},"data":"y:999999","message":{"chat":{"id":42,"type":"private"}}}});
@@ -1747,7 +1747,7 @@ mod send_retry {
     #[test]
     fn parse_atr_commands_ignores_fenced_code_blocks() {
         let reply = "Done.\n```\n/add repo ignored example\nATR: /status\n```\n/tasks\n";
-        assert_eq!(parse_atr_commands(reply), vec!["/tasks"]);
+        assert_eq!(parse_atr_commands(reply), Vec::<String>::new());
     }
 
     #[test]
@@ -1973,4 +1973,205 @@ fn tasks_paginates_without_midword_truncation() {
         .collect::<Vec<_>>();
     assert!(buttons.iter().any(|t| t == "◀ Prev"), "{buttons:?}");
     assert!(!buttons.iter().any(|t| t.contains("Next")), "{buttons:?}");
+}
+
+fn empty_keyboard() -> Value {
+    json!({"inline_keyboard": []})
+}
+
+#[test]
+fn confirm_callback_edits_original_message_and_clears_markup() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let id = insert_pending(42, Action::Pause);
+    let data = format!("y:{id}");
+    assert!(data.len() <= 64, "{data}");
+    let cb = json!({"callback_query":{
+        "id": "cb-1",
+        "from": {"id": 42},
+        "data": data,
+        "message": {"message_id": 55, "chat": {"id": 42, "type": "private"}}
+    }});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert_eq!(out[0].edit_message_id, Some(55));
+    assert_eq!(out[0].markup, Some(empty_keyboard()));
+    assert!(out[0].text.contains("Confirmed"), "{}", out[0].text);
+    assert!(out[0].text.contains("intake paused"), "{}", out[0].text);
+    assert_eq!(out[0].callback_toast.as_deref(), Some("Confirmed"));
+    assert!(shared
+        .intake_paused
+        .load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        take_pending(id, 42).is_none(),
+        "first tap consumes the pending id"
+    );
+}
+
+#[test]
+fn cancel_callback_edits_original_message_to_cancelled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.set_intake_paused(true);
+    let id = insert_pending(42, Action::Resume);
+    let cb = json!({"callback_query":{
+        "from": {"id": 42},
+        "data": format!("n:{id}"),
+        "message": {"message_id": 56, "chat": {"id": 42, "type": "private"}}
+    }});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert_eq!(out[0].edit_message_id, Some(56));
+    assert_eq!(out[0].markup, Some(empty_keyboard()));
+    assert!(out[0].text.contains("Cancelled"), "{}", out[0].text);
+    assert_eq!(out[0].callback_toast.as_deref(), Some("Cancelled"));
+    assert!(shared
+        .intake_paused
+        .load(std::sync::atomic::Ordering::Relaxed));
+    let stale = json!({"callback_query":{
+        "from": {"id": 42},
+        "data": format!("y:{id}"),
+        "message": {"message_id": 56, "chat": {"id": 42, "type": "private"}}
+    }});
+    let out = handle_update(&shared, &stale).unwrap();
+    assert_eq!(out[0].callback_toast.as_deref(), Some("Expired"));
+    assert!(out[0].text.contains("expired"), "{}", out[0].text);
+    assert_eq!(out[0].markup, Some(empty_keyboard()));
+}
+
+#[test]
+fn pending_confirm_ttl_is_ten_minutes() {
+    let id = insert_pending(4242, Action::Pause);
+    let left = {
+        let map = pending().lock().unwrap();
+        map.get(&id)
+            .unwrap()
+            .expires
+            .saturating_duration_since(Instant::now())
+    };
+    assert!(left > Duration::from_secs(9 * 60), "{left:?}");
+    assert!(left <= PENDING_TTL, "{left:?}");
+    assert!(take_pending(id, 4242).is_some());
+}
+
+#[test]
+fn parse_atr_commands_ignores_bare_slash_lines_in_prose() {
+    let prose = "Try running:\n/status\nto check.\nATR: /status\natr: /tasks today\n";
+    assert_eq!(
+        parse_atr_commands(prose),
+        vec!["/status".to_string(), "/tasks today".to_string()]
+    );
+}
+
+#[test]
+fn assistant_footer_is_italic_provider_and_seconds() {
+    assert_eq!(assistant_footer_html("grok", 6), "<i>grok · 6s</i>");
+    assert_eq!(assistant_footer_html("a<b>", 1), "<i>a&lt;b&gt; · 1s</i>");
+    let payload = client::chat_action_payload(42, "typing").unwrap();
+    assert_eq!(payload["action"], "typing");
+    assert!(client::chat_action_payload(42, "record_audio").is_none());
+}
+
+#[test]
+fn typing_ticker_pulses_every_four_seconds_then_stops() {
+    let chat = 88_001;
+    disarm_typing(chat);
+    let t0 = Instant::now();
+    assert!(!typing_due(t0).contains(&chat));
+    arm_typing(chat);
+    assert!(typing_due(t0).contains(&chat));
+    mark_typing_sent(chat, t0);
+    assert!(!typing_due(t0 + Duration::from_secs(3)).contains(&chat));
+    assert!(typing_due(t0 + TYPING_INTERVAL).contains(&chat));
+    mark_typing_sent(chat, t0 + TYPING_INTERVAL);
+    assert!(!typing_due(t0 + TYPING_INTERVAL + Duration::from_secs(3)).contains(&chat));
+    disarm_typing(chat);
+    assert!(!typing_due(t0 + Duration::from_secs(30)).contains(&chat));
+}
+
+#[test]
+fn slow_commands_are_doctor_and_label_only() {
+    assert!(update_is_slow(&json!({"message":{"text":"/doctor"}})));
+    assert!(update_is_slow(
+        &json!({"message":{"text":"/doctor@atrbot"}})
+    ));
+    assert!(update_is_slow(
+        &json!({"message":{"text":"/label nixer-app 345 atr:test"}})
+    ));
+    assert!(update_is_slow(&json!({"callback_query":{"data":"doctor"}})));
+    assert!(!update_is_slow(&json!({"message":{"text":"/status"}})));
+    assert!(!update_is_slow(
+        &json!({"message":{"text":"please run /doctor"}})
+    ));
+    assert!(!update_is_slow(
+        &json!({"callback_query":{"data":"st:today"}})
+    ));
+}
+
+#[test]
+fn doctor_handler_does_not_block_other_updates() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    hold_slow_update(9001, barrier.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    capture_slow_update(9001, tx);
+    let doctor = json!({
+        "update_id": 9001,
+        "message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "/doctor"}
+    });
+    let started = std::time::Instant::now();
+    assert!(dispatch_polled_update(&shared, &doctor));
+    let status =
+        json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
+    let out = handle_update(&shared, &status).unwrap();
+    assert!(out[0].text.contains("Today"), "{}", out[0].text);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "status waited on /doctor ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "doctor finished before the gate opened"
+    );
+    assert!(
+        typing_due(Instant::now() + TYPING_INTERVAL).contains(&42),
+        "typing stays armed while doctor runs"
+    );
+    barrier.wait();
+    let done = rx
+        .recv_timeout(Duration::from_secs(90))
+        .expect("doctor result");
+    assert!(done[0].text.starts_with("doctor:"), "{}", done[0].text);
+    disarm_typing(42);
+}
+
+#[test]
+fn assistant_snapshot_uses_today_status_not_historical_failures() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let old = "2020-01-01T00:00:00.000Z";
+    shared
+        .db
+        .upsert_task("old-fail-snap", "/repo", None)
+        .unwrap();
+    shared.db.set_status("old-fail-snap", "failed").unwrap();
+    shared.db.set_timestamps("old-fail-snap", old, old).unwrap();
+    shared
+        .db
+        .upsert_task("done-today-snap", "/repo", None)
+        .unwrap();
+    shared.db.set_status("done-today-snap", "done").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let snap = rt.block_on(assistant_snapshot(&shared));
+    assert!(snap.contains("done-today-snap"), "{snap}");
+    assert!(snap.contains("Today"), "{snap}");
+    assert!(!snap.contains("old-fail-snap"), "{snap}");
+    assert!(
+        snap.contains("older failed/attn") || snap.contains("History:"),
+        "{snap}"
+    );
 }
