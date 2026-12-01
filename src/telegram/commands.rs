@@ -1,3 +1,4 @@
+use super::confirm::insert_pending;
 use super::*;
 
 /// Handle one Telegram update. Public for tests.
@@ -297,6 +298,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             queue_task_followup(shared, chat, &key, msg.trim())
         }
         "/add" => propose_add(shared, chat, &text),
+        "/code" => propose_code(shared, chat, &text),
+        "/pr" => propose_pr(shared, chat, parts.next().unwrap_or("")),
         "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
         "/usage" => {
             let a = parts.next();
@@ -452,6 +455,8 @@ pub(super) struct AddSpec {
     pub(super) model: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) check_only: bool,
+    /// `--pr`: open a pull request when the task finishes (repo workspace only).
+    pub(super) pr: bool,
     /// Empty when `--labels` is absent. Additive: today's `/add` lines stay the same.
     pub(super) labels: String,
     pub(super) prompt: String,
@@ -471,6 +476,7 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
     let mut model = None;
     let mut agent = None;
     let mut check_only = false;
+    let mut pr = false;
     let mut labels = String::new();
     let mut i = 0;
     let mut saw_workspace = false;
@@ -509,6 +515,10 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
                 }
                 "check-only" | "check_only" => {
                     check_only = true;
+                    i += 1;
+                }
+                "pr" => {
+                    pr = true;
                     i += 1;
                 }
                 "labels" => {
@@ -578,12 +588,19 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
             }
         }
     }
+    if pr && !matches!(workspace, AddWorkspace::Repo(_)) {
+        return Err("--pr needs a repo workspace: /code <repo> --pr <prompt>".into());
+    }
+    if pr && check_only {
+        return Err("--pr and --check-only cannot be combined".into());
+    }
     Ok(AddSpec {
         workspace,
         provider,
         model,
         agent,
         check_only,
+        pr,
         labels,
         prompt,
     })
@@ -597,14 +614,25 @@ pub(super) fn add_summary(cfg: &Config, spec: &AddSpec) -> String {
         }
         AddWorkspace::Repo(name) => format!("repo {name}"),
     };
-    let provider = spec.provider.as_deref().unwrap_or("(default)");
-    let model = spec.model.as_deref().unwrap_or("(default)");
-    let agent = spec.agent.as_deref().unwrap_or("(none)");
-    let check_only = if spec.check_only { "yes" } else { "no" };
     let preview: String = spec.prompt.chars().take(200).collect();
-    let mut text = format!(
-        "Queue this task?\n\nworkspace: {workspace}\nprovider: {provider}\nmodel: {model}\nagent: {agent}\ncheck-only: {check_only}\nprompt: {preview}"
-    );
+    let mut text = format!("Queue this task?\n\nworkspace: {workspace}");
+    // Only non-default overrides are listed.
+    if let Some(p) = spec.provider.as_deref() {
+        text.push_str(&format!("\nprovider: {p}"));
+    }
+    if let Some(m) = spec.model.as_deref() {
+        text.push_str(&format!("\nmodel: {m}"));
+    }
+    if let Some(a) = spec.agent.as_deref() {
+        text.push_str(&format!("\nagent: {a}"));
+    }
+    if spec.check_only {
+        text.push_str("\ncheck-only: yes");
+    }
+    if spec.pr {
+        text.push_str("\ndelivery: open a PR when done");
+    }
+    text.push_str(&format!("\nprompt: {preview}"));
     // `--labels` absent: the summary bytes stay exactly as before.
     if !spec.labels.is_empty() {
         let class = cfg
@@ -768,7 +796,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         false,
         crate::app::SubmitOpts {
             workspace_kind: Some(workspace_kind.into()),
-            output_kind: Some("reply".into()),
+            output_kind: Some(if spec.pr { "pr" } else { "reply" }.into()),
             output_spec: Some(chat.to_string()),
             source_kind: Some("telegram".into()),
             title: Some(title),
@@ -842,4 +870,231 @@ pub(super) fn assistant_off_outgoing(chat: i64) -> Outgoing {
         callback_toast: None,
         task_key: None,
     }
+}
+
+pub(super) fn code_usage() -> String {
+    "usage: /code <repo> [--pr] [--provider P] [--model M] <prompt>\n\
+     bare /code lists repos to pick from"
+        .into()
+}
+
+fn plain(chat: i64, text: String) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text,
+        markup: None,
+        edit_message_id: None,
+        callback_toast: None,
+        task_key: None,
+    }
+}
+
+/// Inline repo picker: one `cd:<repo>` button per enabled repo.
+pub(super) fn code_picker(cfg: &Config, chat: i64, note: Option<&str>) -> Outgoing {
+    let names: Vec<String> = cfg
+        .effective_repos()
+        .into_iter()
+        .filter(|r| r.enabled && format!("cd:{}", r.name).len() <= 64)
+        .map(|r| r.name)
+        .collect();
+    if names.is_empty() {
+        return plain(chat, "no enabled repos; add one with atr repos add".into());
+    }
+    let rows: Vec<Vec<Value>> = names
+        .chunks(2)
+        .map(|c| {
+            c.iter()
+                .map(|n| json!({"text": n, "callback_data": format!("cd:{n}")}))
+                .collect()
+        })
+        .collect();
+    let mut text = format!("{HTML_MARK}💻 <b>Start a coding task</b>\nPick a repo, or send <code>/code &lt;repo&gt; &lt;prompt&gt;</code>");
+    if let Some(n) = note {
+        text.push_str(&format!("\n{}", html_escape(n)));
+    }
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": rows})),
+        ..plain(chat, text)
+    }
+}
+
+/// `cd:<repo>` tap: say how to continue. Repo must be configured and enabled.
+pub(super) fn code_pick_callback(
+    shared: &Shared,
+    chat: i64,
+    repo: &str,
+    message_id: Option<i64>,
+) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    let ok = cfg.repo_by_name(repo).is_some_and(|r| r.enabled);
+    let (text, toast) = if ok {
+        (
+            format!(
+                "{HTML_MARK}💻 <b>{r}</b>\nNow send:\n<code>/code {r} &lt;prompt&gt;</code>",
+                r = html_escape(repo)
+            ),
+            "Picked",
+        )
+    } else {
+        ("that repo is not available".to_string(), "Invalid")
+    };
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": []})),
+        edit_message_id: message_id,
+        callback_toast: Some(toast.into()),
+        ..plain(chat, text)
+    }
+}
+
+pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    let rest = raw
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim())
+        .unwrap_or("");
+    if rest.is_empty() {
+        return code_picker(&cfg, chat, None);
+    }
+    // Default class label for coding work, when configured and valid.
+    let class = cfg.hub.coding_class_label.trim().to_string();
+    let inject = !class.is_empty() && cfg.ensure_one_class_label(&class).is_ok();
+    let injected_raw = format!("/add --labels {class} {rest}");
+    let plain_raw = format!("/add {rest}");
+    let first = if inject {
+        parse_add_command(&cfg, &injected_raw)
+    } else {
+        parse_add_command(&cfg, &plain_raw)
+    };
+    // An explicit --labels in `rest` conflicts with the injected one: fall back.
+    let (spec, add_raw) = match first {
+        Ok(s) => (s, if inject { injected_raw } else { plain_raw }),
+        Err(_) if inject => match parse_add_command(&cfg, &plain_raw) {
+            Ok(s) => (s, plain_raw),
+            Err(e) if e.starts_with("usage: /add") => return plain(chat, code_usage()),
+            Err(e) => return plain(chat, e),
+        },
+        Err(e) if e.starts_with("usage: /add") => return plain(chat, code_usage()),
+        Err(e) => return plain(chat, e),
+    };
+    let AddWorkspace::Repo(repo) = spec.workspace.clone() else {
+        return code_picker(&cfg, chat, Some("Name a repo first."));
+    };
+    if let Some(err) = class_label_refusal(&cfg, &spec) {
+        return plain(chat, err);
+    }
+    let github = cfg
+        .repo_by_name(&repo)
+        .map(|r| r.github)
+        .filter(|g| !g.is_empty());
+    let mut text = format!(
+        "{HTML_MARK}💻 <b>Queue coding task?</b>\n\nRepo: <b>{}</b>",
+        html_escape(&repo)
+    );
+    if let Some(g) = github {
+        text.push_str(&format!(" ({})", html_escape(&g)));
+    }
+    if !spec.labels.is_empty() {
+        let list = cfg
+            .label_policy(&spec.labels)
+            .list_line()
+            .unwrap_or_else(|| "global order".into());
+        text.push_str(&format!("\nClass: {}", html_escape(&list)));
+    }
+    if let Some(p) = spec.provider.as_deref() {
+        text.push_str(&format!("\nProvider: {}", html_escape(p)));
+    }
+    if let Some(m) = spec.model.as_deref() {
+        text.push_str(&format!("\nModel: {}", html_escape(m)));
+    }
+    text.push_str(if spec.pr {
+        "\nDelivery: PR when done"
+    } else {
+        "\nDelivery: result here, then /pr to open a PR"
+    });
+    let preview: String = spec.prompt.chars().take(200).collect();
+    text.push_str(&format!(
+        "\nTask: {}",
+        html_escape(&sanitize(&preview, &[]))
+    ));
+    let id = insert_pending(
+        chat,
+        Action::Add {
+            raw: add_raw.clone(),
+        },
+    );
+    let mut row = vec![json!({"text": "✅ Confirm", "callback_data": format!("y:{id}")})];
+    if !spec.pr && !spec.check_only {
+        let pr_raw = add_raw.replacen("/add ", "/add --pr ", 1);
+        let pid = insert_pending(chat, Action::Add { raw: pr_raw });
+        row.push(json!({"text": "🚀 Confirm + Auto-PR", "callback_data": format!("y:{pid}")}));
+    }
+    let cancel = json!({"text": "✖️ Cancel", "callback_data": format!("n:{id}")});
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": [row, [cancel]]})),
+        ..plain(chat, text)
+    }
+}
+
+/// `/pr <key>`: Confirm-gated PR for a finished git task.
+pub(super) fn propose_pr(shared: &Shared, chat: i64, key: &str) -> Outgoing {
+    if key.is_empty() {
+        return plain(chat, "usage: /pr <key>".into());
+    }
+    let cfg = shared.config.read().unwrap().clone();
+    let Some(t) = shared.db.get_task(key).ok().flatten() else {
+        return plain(chat, format!("unknown task {key}"));
+    };
+    if is_assistant_key(key) && key != assistant_task_key(chat) {
+        return plain(chat, format!("unknown task {key}"));
+    }
+    if t.shadow || t.workspace_kind != "git" {
+        return plain(
+            chat,
+            format!(
+                "{key} has no git worktree (answer-only, host and shadow tasks cannot open a PR)"
+            ),
+        );
+    }
+    let pr = t.result_pr_url.trim();
+    if pr.starts_with("http") {
+        return plain(chat, format!("{key} already has a PR: {pr}"));
+    }
+    if matches!(t.status.as_str(), "running" | "queued" | "held") {
+        return plain(
+            chat,
+            format!("{key} is still {}; wait for it to finish", t.status),
+        );
+    }
+    let Some(wt) = t
+        .worktree
+        .as_deref()
+        .map(std::path::Path::new)
+        .filter(|p| p.is_dir())
+    else {
+        return plain(
+            chat,
+            format!("{key}: the worktree is gone; nothing to push"),
+        );
+    };
+    let base = crate::output::base_branch(&cfg, &t);
+    if crate::output::worktree_unchanged(wt, &base) {
+        return plain(
+            chat,
+            format!("{key} has no changes past {base}; no PR to open"),
+        );
+    }
+    let (files, add, del, _) = super::task_card::diffstat(&t.result_diff);
+    let changes = if files > 0 {
+        format!("{files} files (+{add} −{del})")
+    } else {
+        "changes in the worktree".into()
+    };
+    let github = cfg.repo_for_task(&t).map(|r| r.github).unwrap_or_default();
+    confirm(
+        chat,
+        Action::OpenPr {
+            key: key.to_string(),
+        },
+        &format!("Open a PR for {key}?\nrepo: {github} (base {base})\nchanges: {changes}"),
+    )
 }

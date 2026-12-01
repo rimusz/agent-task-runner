@@ -30,6 +30,7 @@ pub fn assistant_stable_suffix() -> String {
 You are answering in Telegram about atr.\n\
 Never use the shell, edit files, or run git/gh. Do not write config.toml or shadow.env.\n\
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
+For coding requests on a repo propose `ATR: /code <repo> <prompt>`; `ATR: /add` still works.\n\
 atr will show Confirm before applying anything (config as old → new; /add as workspace / provider / model / agent / prompt).\n\n\
 ## atr skill\n\n{}\n",
         crate::skill::SKILL_MD
@@ -467,6 +468,8 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/task"
             | "/diff"
             | "/add"
+            | "/code"
+            | "/pr"
             | "/assistant"
             | "/new"
             | "/steer"

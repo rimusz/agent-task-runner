@@ -395,6 +395,9 @@ pub(super) fn handle_callback(
     if let Some(o) = super::task_card::task_callback(shared, chat, data, message_id) {
         return o;
     }
+    if let Some(repo) = data.strip_prefix("cd:") {
+        return super::commands::code_pick_callback(shared, chat, repo, message_id);
+    }
     if let Some(n) = data.strip_prefix("mf:") {
         return memory_forget_button(shared, chat, n, message_id);
     }
@@ -454,7 +457,11 @@ pub(super) fn handle_callback(
         Action::ProviderAdd { key: Some(k), .. } if !k.is_empty() => vec![k.clone()],
         _ => vec![],
     };
+    if let Action::OpenPr { key } = &p.action {
+        return open_pr_settled(shared, chat, key, message_id);
+    }
     let text = match p.action {
+        Action::OpenPr { .. } => unreachable!("handled above"),
         Action::Cancel { key, force } => match shared.cancel(&key, force) {
             Ok(()) => format!("cancelled {key}"),
             Err(e) => format!("cancel failed: {e:#}"),
@@ -538,6 +545,44 @@ pub(super) fn handle_callback(
         format!("✅ Confirmed — {body}"),
         "Confirmed",
     )
+}
+
+/// Run the confirmed `/pr`: edit the card in place; on success it carries a
+/// URL button to the PR.
+fn open_pr_settled(shared: &Shared, chat: i64, key: &str, message_id: Option<i64>) -> Outgoing {
+    let result = match shared.db.get_task(key).ok().flatten() {
+        None => Err(anyhow::anyhow!("unknown task {key}")),
+        Some(t) => {
+            let payload = json!({"text": t.result_text});
+            crate::output::open_pr(shared, &t, &payload)
+        }
+    };
+    match result {
+        Ok(Some(url)) if url.starts_with("http") => {
+            let mut o = settled(
+                chat,
+                message_id,
+                sanitize(&format!("✅ PR opened — {key}\n{url}"), &[]),
+                "PR opened",
+            );
+            o.markup = Some(json!({"inline_keyboard": [[
+                {"text": "🔗 Open PR ↗", "url": url}
+            ]]}));
+            o
+        }
+        Ok(_) => settled(
+            chat,
+            message_id,
+            format!("✖️ No PR was opened for {key}"),
+            "No PR",
+        ),
+        Err(e) => settled(
+            chat,
+            message_id,
+            sanitize(&format!("✖️ PR failed — {e:#}"), &[]),
+            "Failed",
+        ),
+    }
 }
 
 pub(super) struct ParsedProviderAdd {

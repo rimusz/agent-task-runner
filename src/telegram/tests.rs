@@ -2606,3 +2606,330 @@ fn telegram_add_reply_delivers_even_when_events_excludes_finished() {
     let other = shared.db.get_task("add-2").unwrap().unwrap();
     assert!(task_card::task_reply_outgoing(&shared, &other, "x").is_none());
 }
+
+const CODE_REPO_CFG: &str = r#"
+[[repo]]
+name = "demo"
+path = "{root}"
+github = "o/demo"
+enabled = true
+[[repo]]
+name = "off"
+path = "{root}"
+github = "o/off"
+enabled = false
+"#;
+
+fn tap(shared: &Shared, data: &str) -> Outgoing {
+    let cb = json!({"callback_query":{"id":"1","from":{"id":42},"data":data,"message":{"message_id":7,"chat":{"id":42,"type":"private"}}}});
+    handle_update(shared, &cb).unwrap().remove(0)
+}
+
+fn callbacks_of(o: &Outgoing) -> Vec<String> {
+    all_callbacks(&o.markup)
+}
+
+#[test]
+fn code_bare_returns_repo_picker_keyboard() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(CODE_REPO_CFG);
+    let out = handle_update(&shared, &priv_msg("/code")).unwrap();
+    assert!(out[0].text.starts_with(HTML_MARK), "{}", out[0].text);
+    assert!(out[0].text.contains("Start a coding task"));
+    let cbs = callbacks_of(&out[0]);
+    assert_eq!(cbs, vec!["cd:demo".to_string()], "disabled repos hidden");
+    assert!(cbs.iter().all(|c| c.len() <= 64));
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    // A prompt without a repo also lands on the picker.
+    let out = handle_update(&shared, &priv_msg("/code fix the login")).unwrap();
+    assert!(callbacks_of(&out[0]).contains(&"cd:demo".to_string()));
+    // Tapping a repo explains the next step and clears the buttons.
+    let o = tap(&shared, "cd:demo");
+    assert_eq!(o.edit_message_id, Some(7));
+    assert!(o.text.contains("/code demo"), "{}", o.text);
+    assert_eq!(o.markup, Some(json!({"inline_keyboard": []})));
+    let bad = tap(&shared, "cd:off");
+    assert!(bad.text.contains("not available"), "{}", bad.text);
+}
+
+#[test]
+fn code_with_repo_proposes_confirm_with_auto_pr_option_and_code_class() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(&format!(
+        "{CODE_REPO_CFG}\n[labels.\"atr:code\"]\nproviders = [\"claude\"]\n[hub]\ncoding_class_label = \"atr:code\"\n"
+    ));
+    let out = handle_update(&shared, &priv_msg("/code demo fix <the> login")).unwrap();
+    let t = &out[0].text;
+    assert!(t.starts_with(HTML_MARK), "{t}");
+    assert!(t.contains("Queue coding task?"), "{t}");
+    assert!(t.contains("Repo: <b>demo</b> (o/demo)"), "{t}");
+    assert!(t.contains("Class:"), "{t}");
+    assert!(t.contains("fix &lt;the&gt; login"), "prompt escaped: {t}");
+    // Compact: no noisy defaults.
+    assert!(!t.contains("(default)") && !t.contains("check-only"), "{t}");
+    let cbs = callbacks_of(&out[0]);
+    assert_eq!(cbs.len(), 3, "{cbs:?}");
+    assert!(cbs.iter().all(|c| c.len() <= 64));
+    assert!(cbs[0].starts_with("y:") && cbs[1].starts_with("y:") && cbs[2].starts_with("n:"));
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    // Plain Confirm: reply output, class label attached.
+    let done = tap(&shared, &cbs[0]);
+    assert!(done.text.contains("queued"), "{}", done.text);
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].output_kind, "reply");
+    assert_eq!(tasks[0].labels, "atr:code");
+    assert_eq!(tasks[0].workspace_kind, "git");
+}
+
+#[test]
+fn code_confirm_auto_pr_sets_output_kind_pr_and_notifies_telegram() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(CODE_REPO_CFG);
+    let out = handle_update(&shared, &priv_msg("/code demo --pr add a badge")).unwrap();
+    // --pr already chosen: no second Auto-PR button.
+    assert_eq!(callbacks_of(&out[0]).len(), 2);
+    assert!(out[0].text.contains("PR when done"), "{}", out[0].text);
+    let out = handle_update(&shared, &priv_msg("/code demo add a badge")).unwrap();
+    let cbs = callbacks_of(&out[0]);
+    let done = tap(&shared, &cbs[1]);
+    assert!(done.text.contains("queued"), "{}", done.text);
+    let t = &shared.db.list_tasks().unwrap()[0];
+    assert_eq!(t.output_kind, "pr");
+    assert_eq!(t.output_spec, "42");
+    assert_eq!(t.source_kind, "telegram");
+    // The chat is the delivery target, so the PR link goes back to it.
+    let mut done_task = shared.db.get_task(&t.key).unwrap().unwrap();
+    done_task.result_pr_url = "https://github.com/o/demo/pull/5".into();
+    let o = task_card::task_reply_outgoing(&shared, &done_task, "ok").unwrap();
+    assert_eq!(o.chat_id, 42);
+    // Misuse is refused up front.
+    let bad = handle_update(&shared, &priv_msg("/add --pr what is 2+2?")).unwrap();
+    assert!(bad[0].text.contains("--pr needs a repo"), "{}", bad[0].text);
+    let bad = handle_update(&shared, &priv_msg("/code demo")).unwrap();
+    assert!(bad[0].text.starts_with("usage: /code"), "{}", bad[0].text);
+}
+
+#[test]
+fn add_summary_omits_default_lines() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(CODE_REPO_CFG);
+    let out = handle_update(&shared, &priv_msg("/add demo fix it")).unwrap();
+    let t = &out[0].text;
+    assert!(
+        t.contains("workspace: repo demo") && t.contains("prompt: fix it"),
+        "{t}"
+    );
+    for noisy in ["(default)", "(none)", "check-only", "agent:"] {
+        assert!(!t.contains(noisy), "{noisy} in {t}");
+    }
+    let out = handle_update(
+        &shared,
+        &priv_msg("/add demo --check-only --provider claude fix it"),
+    )
+    .unwrap();
+    assert!(out[0].text.contains("check-only: yes") && out[0].text.contains("provider: claude"));
+}
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) {
+    assert!(std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// A git task whose worktree is a real repo on branch `atr/<key>` with one edit.
+fn seed_git_task(shared: &Shared, key: &str) -> std::path::PathBuf {
+    let dir = tempfile::tempdir().unwrap().keep();
+    crate::worktree::init_sample_repo(&dir).unwrap();
+    git_ok(&dir, &["checkout", "-q", "-b", &format!("atr/{key}")]);
+    std::fs::write(dir.join("README.md"), "test repo\nedited\n").unwrap();
+    shared
+        .db
+        .upsert_task_spec(
+            key,
+            &dir.display().to_string(),
+            None,
+            Some("git"),
+            Some("reply"),
+            Some("42"),
+            Some("telegram"),
+        )
+        .unwrap();
+    shared
+        .db
+        .set_worktree(key, &dir.display().to_string())
+        .unwrap();
+    shared.db.set_task_title(key, "Edit readme").unwrap();
+    shared.db.set_status(key, "waiting").unwrap();
+    shared
+        .db
+        .set_task_result(key, "done", SMALL_DIFF, None)
+        .unwrap();
+    dir
+}
+
+#[test]
+fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    // Usage and unknown key.
+    let o = handle_update(&shared, &priv_msg("/pr")).unwrap().remove(0);
+    assert!(o.text.starts_with("usage: /pr"));
+    let o = handle_update(&shared, &priv_msg("/pr nope"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("unknown task"));
+    // Answer-only task: no git worktree.
+    shared
+        .db
+        .upsert_task_spec(
+            "ans-1",
+            "",
+            None,
+            Some("none"),
+            Some("reply"),
+            Some("42"),
+            Some("telegram"),
+        )
+        .unwrap();
+    let o = handle_update(&shared, &priv_msg("/pr ans-1"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("no git worktree"), "{}", o.text);
+    assert!(o.markup.is_none());
+    // Git task with a clean worktree: nothing to open.
+    let dir = seed_git_task(&shared, "pr-clean");
+    git_ok(&dir, &["checkout", "-q", "--", "."]);
+    let o = handle_update(&shared, &priv_msg("/pr pr-clean"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("no changes"), "{}", o.text);
+    // With changes: a Confirm card, nothing executed yet.
+    let dir = seed_git_task(&shared, "pr-ok");
+    let o = handle_update(&shared, &priv_msg("/pr pr-ok"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("Open a PR for pr-ok?"), "{}", o.text);
+    assert!(o.text.contains("1 files (+2 −1)"), "{}", o.text);
+    let cbs = callbacks_of(&o);
+    assert!(
+        cbs[0].starts_with("y:") && cbs[1].starts_with("n:"),
+        "{cbs:?}"
+    );
+    assert!(
+        crate::output::has_uncommitted(&dir),
+        "no commit before Confirm"
+    );
+    // The done card offers the one-tap button (and the button is Confirm-gated too).
+    let card = handle_update(&shared, &priv_msg("/task pr-ok"))
+        .unwrap()
+        .remove(0);
+    let pr_btn = callbacks_of(&card)
+        .into_iter()
+        .find(|c| c.starts_with("pr:"))
+        .expect("pr button");
+    let o = tap(&shared, &pr_btn);
+    assert!(o.text.contains("Open a PR for pr-ok?"), "{}", o.text);
+    // Cancel runs nothing.
+    let cancel = tap(&shared, &callbacks_of(&o)[1]);
+    assert!(cancel.text.contains("Cancelled"));
+    assert!(crate::output::has_uncommitted(&dir));
+    // A task that already has a PR is not reopened.
+    shared
+        .db
+        .set_task_result(
+            "pr-ok",
+            "done",
+            SMALL_DIFF,
+            Some("https://github.com/o/r/pull/3"),
+        )
+        .unwrap();
+    let o = handle_update(&shared, &priv_msg("/pr pr-ok"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("already has a PR"), "{}", o.text);
+}
+
+#[test]
+fn open_pr_callback_edits_card_with_url_button() {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let gh_dir = tempfile::tempdir().unwrap().keep();
+    let gh = gh_dir.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shared.config.write().unwrap().github.cli = gh.display().to_string();
+    let dir = seed_git_task(&shared, "pr-go");
+    let o = handle_update(&shared, &priv_msg("/pr pr-go"))
+        .unwrap()
+        .remove(0);
+    let confirm_cb = callbacks_of(&o)[0].clone();
+    // The Confirm tap is routed off the poll loop; the second tap finds nothing.
+    let upd = json!({"callback_query":{"id":"1","from":{"id":42},"data":confirm_cb,"message":{"message_id":9,"chat":{"id":42,"type":"private"}}}});
+    assert!(update_is_slow(&upd));
+    let done = handle_update(&shared, &upd).unwrap().remove(0);
+    assert_eq!(done.edit_message_id, Some(9));
+    assert!(
+        done.text.contains("PR opened") && done.text.contains("pull/77"),
+        "{}",
+        done.text
+    );
+    let m = done.markup.unwrap().to_string();
+    assert!(
+        m.contains("\"url\":\"https://github.com/o/r/pull/77\""),
+        "{m}"
+    );
+    assert!(
+        !crate::output::has_uncommitted(&dir),
+        "atr committed the edit"
+    );
+    let t = shared.db.get_task("pr-go").unwrap().unwrap();
+    assert_eq!(t.result_pr_url, "https://github.com/o/r/pull/77");
+    let again = tap(&shared, &confirm_cb);
+    assert!(
+        again.text.contains("Expired"),
+        "double tap does nothing: {}",
+        again.text
+    );
+    // Normal confirms stay on the poll loop.
+    let o = handle_update(&shared, &priv_msg("/pause"))
+        .unwrap()
+        .remove(0);
+    let pause = json!({"callback_query":{"id":"1","from":{"id":42},"data":callbacks_of(&o)[0],"message":{"message_id":9,"chat":{"id":42,"type":"private"}}}});
+    assert!(!update_is_slow(&pause));
+}
+
+#[test]
+fn open_pr_failure_is_reported_on_the_card() {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let gh_dir = tempfile::tempdir().unwrap().keep();
+    let gh = gh_dir.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\ncat >/dev/null\necho 'gh auth login required' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shared.config.write().unwrap().github.cli = gh.display().to_string();
+    seed_git_task(&shared, "pr-bad");
+    let o = handle_update(&shared, &priv_msg("/pr pr-bad"))
+        .unwrap()
+        .remove(0);
+    let done = tap(&shared, &callbacks_of(&o)[0]);
+    assert!(
+        done.text.contains("PR failed") && done.text.contains("gh auth login"),
+        "{}",
+        done.text
+    );
+    assert_eq!(done.markup, Some(json!({"inline_keyboard": []})));
+}

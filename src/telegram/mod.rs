@@ -86,7 +86,7 @@ Watch
 
 Work
 • add [repo|host] [flags] <prompt> — queue (Confirm)
-• cancel / retry <id>
+• code <repo> [--pr] <prompt> · cancel / retry / pr <id>
 
 Control
 • pause · resume · providers · repos · assistant · new
@@ -172,6 +172,10 @@ pub(super) enum Action {
     },
     Add {
         raw: String,
+    },
+    /// Push the task branch and open a PR (runs off the poll loop).
+    OpenPr {
+        key: String,
     },
     /// Stop a running `tg<chat>` turn and drop that chat's CLI session.
     ResetAssistant,
@@ -507,6 +511,9 @@ pub(super) fn update_is_slow(update: &Value) -> bool {
     {
         return true;
     }
+    if confirm_is_open_pr(update) {
+        return true;
+    }
     let Some(text) = update
         .pointer("/message/text")
         .and_then(|v| v.as_str())
@@ -522,6 +529,30 @@ pub(super) fn update_is_slow(update: &Value) -> bool {
         cmd.split_whitespace().next().unwrap_or(""),
         "/doctor" | "/label"
     )
+}
+
+/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`.
+fn confirm_is_open_pr(update: &Value) -> bool {
+    let Some(data) = update
+        .pointer("/callback_query/data")
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    let Some(id) = data.strip_prefix("y:").and_then(|n| n.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(chat) = update
+        .pointer("/callback_query/message/chat/id")
+        .and_then(|v| v.as_i64())
+    else {
+        return false;
+    };
+    confirm::pending()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .is_some_and(|p| p.chat_id == chat && matches!(p.action, Action::OpenPr { .. }))
 }
 
 pub(super) fn update_chat_id(update: &Value) -> Option<i64> {
@@ -626,7 +657,12 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
                 .pointer("/callback_query/id")
                 .and_then(|v| v.as_str())
             {
-                answer_callback(&cfg, &token, id, Some("Running doctor"));
+                let toast = if confirm_is_open_pr(update) {
+                    "Opening PR"
+                } else {
+                    "Running doctor"
+                };
+                answer_callback(&cfg, &token, id, Some(toast));
             }
         } else if let Some(chat) = update_chat_id(update) {
             arm_typing(chat);
@@ -750,6 +786,8 @@ pub const BOT_COMMANDS: &[(&str, &str)] = &[
     ("tasks", "Recent and running tasks"),
     ("task", "One task: /task <id>"),
     ("diff", "Task diff: /diff <id>"),
+    ("code", "Code on a repo: /code <repo> <prompt>"),
+    ("pr", "Open a PR for a task: /pr <id>"),
     ("cancel", "Cancel a task: /cancel <id>"),
     ("doctor", "Health checks (warn/FAIL only)"),
     ("tokens", "GitHub tokens: state, days left"),
