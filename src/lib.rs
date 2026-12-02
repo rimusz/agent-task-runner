@@ -26,6 +26,7 @@ pub mod host;
 pub mod hostcaps;
 pub mod http;
 pub mod hub;
+pub mod hub_cmd;
 pub mod hub_config;
 pub mod inbox;
 pub mod init;

@@ -156,9 +156,13 @@ pub(super) fn handle_worker<'a>(
 }
 
 fn repo_issue<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Option<(String, i64)> {
-    let repo = parts.next()?.to_string();
+    let first = parts.next()?;
+    if let Some((repo, num)) = first.split_once('#') {
+        let issue = num.trim().parse().ok()?;
+        return (repo.contains('/') && issue > 0).then_some((repo.to_string(), issue));
+    }
     let issue = parts.next()?.trim_start_matches('#').parse().ok()?;
-    (repo.contains('/')).then_some((repo, issue))
+    (first.contains('/') && issue > 0).then_some((first.to_string(), issue))
 }
 
 /// `/hub <sub> ...` (bare `/hub` is `/hosts`, handled by the caller).
@@ -228,7 +232,18 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
             Err(e) => format!("failed: {e:#}"),
         },
         HubAction::Reset { repo, issue } => match shared.db.hub_reset_issue(&repo, issue) {
-            Ok(n) => format!("{repo}#{issue}: dropped {n} hub row(s)"),
+            Ok(n) => {
+                if n > 0 {
+                    let _ = shared.db.hub_record_event(
+                        &repo,
+                        issue,
+                        "",
+                        "cycle_reset",
+                        "telegram /hub reset",
+                    );
+                }
+                format!("{repo}#{issue}: dropped {n} hub row(s)")
+            }
             Err(e) => format!("failed: {e:#}"),
         },
     }

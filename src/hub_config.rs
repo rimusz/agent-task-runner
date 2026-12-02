@@ -86,10 +86,17 @@ pub struct RawHub {
     /// else the hub moves the lane to another worker. Default `3m`; `0` = off.
     #[serde(default = "default_ack_timeout")]
     pub ack_timeout: String,
+    /// Max age of an open cycle before it closes as `expired`. Default `6h`; `0` = off.
+    #[serde(default = "default_cycle_max_age")]
+    pub cycle_max_age: String,
 }
 
 fn default_ack_timeout() -> String {
     "3m".into()
+}
+
+fn default_cycle_max_age() -> String {
+    "6h".into()
 }
 
 impl Default for RawHub {
@@ -111,6 +118,7 @@ impl Default for RawHub {
             listen_agent: String::new(),
             audit_comment: false,
             ack_timeout: default_ack_timeout(),
+            cycle_max_age: default_cycle_max_age(),
         }
     }
 }
@@ -177,6 +185,8 @@ pub struct HubConfig {
     pub audit_comment: bool,
     /// Zero = no ack deadline.
     pub ack_timeout: Duration,
+    /// Zero = no max age for open cycles.
+    pub cycle_max_age: Duration,
 }
 
 impl Default for HubConfig {
@@ -198,6 +208,7 @@ impl Default for HubConfig {
             listen_agent: String::new(),
             audit_comment: false,
             ack_timeout: Duration::from_secs(180),
+            cycle_max_age: Duration::from_secs(6 * 3600),
         }
     }
 }
@@ -430,6 +441,14 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     } else {
         parse_duration(ack_raw).context("[hub] ack_timeout")?
     };
+    let cycle_max_raw = raw.cycle_max_age.trim();
+    let cycle_max_age = if cycle_max_raw.is_empty() {
+        Duration::from_secs(6 * 3600)
+    } else if cycle_max_raw == "0" {
+        Duration::ZERO
+    } else {
+        parse_duration(cycle_max_raw).context("[hub] cycle_max_age")?
+    };
     Ok(HubConfig {
         enabled: raw.enabled,
         intake_labels: intake,
@@ -452,6 +471,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         listen_agent,
         audit_comment: raw.audit_comment,
         ack_timeout,
+        cycle_max_age,
     })
 }
 
@@ -737,5 +757,19 @@ daytime_only = true
         ))
         .unwrap();
         assert_eq!(c.workers.len(), 1);
+    }
+
+    #[test]
+    fn cycle_max_age_defaults_parses_zero_and_rejects_invalid() {
+        let def = cfg(BASE).unwrap();
+        assert_eq!(def.hub.cycle_max_age, Duration::from_secs(6 * 3600));
+        let custom = cfg(&format!("{BASE}\n[hub]\ncycle_max_age = \"30m\"\n")).unwrap();
+        assert_eq!(custom.hub.cycle_max_age, Duration::from_secs(1800));
+        let off = cfg(&format!("{BASE}\n[hub]\ncycle_max_age = \"0\"\n")).unwrap();
+        assert_eq!(off.hub.cycle_max_age, Duration::ZERO);
+        let err = cfg(&format!("{BASE}\n[hub]\ncycle_max_age = \"nope\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cycle_max_age"), "{err}");
     }
 }

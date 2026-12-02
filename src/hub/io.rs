@@ -14,6 +14,10 @@ pub(super) struct RawIssue {
     title: String,
     #[serde(default)]
     labels: Vec<LabelName>,
+    #[serde(default, rename = "headRefOid")]
+    head_sha: String,
+    #[serde(default)]
+    state: String,
 }
 
 // ------------------------------------------------------------ real world
@@ -52,19 +56,14 @@ impl RealGh<'_> {
 /// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
 /// not return pull requests (gh 2.103), so intake must ask both and union.
 pub(super) fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
+    let fields = if kind == "pr" {
+        "number,title,labels,headRefOid"
+    } else {
+        "number,title,labels"
+    };
     [
-        kind,
-        "list",
-        "--repo",
-        repo,
-        "--label",
-        label,
-        "--state",
-        "open",
-        "--limit",
-        "50",
-        "--json",
-        "number,title,labels",
+        kind, "list", "--repo", repo, "--label", label, "--state", "open", "--limit", "50",
+        "--json", fields,
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -79,8 +78,25 @@ pub(super) fn parse_hub_issues(raw: &[u8]) -> Result<Vec<HubIssue>> {
             number: r.number,
             title: r.title,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
+            head_sha: r.head_sha,
         })
         .collect())
+}
+
+pub(super) fn parse_hub_issue_view(raw: &[u8]) -> Result<Option<HubIssue>> {
+    let r: RawIssue = serde_json::from_slice(raw)?;
+    if matches!(
+        r.state.trim().to_ascii_uppercase().as_str(),
+        "CLOSED" | "MERGED"
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(HubIssue {
+        number: r.number,
+        title: r.title,
+        labels: r.labels.into_iter().map(|l| l.name).collect(),
+        head_sha: r.head_sha,
+    }))
 }
 
 /// Issues first, then PRs. Same number (shared GitHub number space) keeps
@@ -93,6 +109,9 @@ pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec
                 if !existing.labels.iter().any(|l| l == &label) {
                     existing.labels.push(label);
                 }
+            }
+            if existing.head_sha.is_empty() && !pr.head_sha.is_empty() {
+                existing.head_sha = pr.head_sha;
             }
         } else {
             out.push(pr);
@@ -110,6 +129,38 @@ impl GhApi for RealGh<'_> {
         let prs = parse_hub_issues(&self.run(repo, &gh_labelled_list_args("pr", repo, label))?)
             .context("parse gh pr list")?;
         Ok(merge_hub_issues(issues, prs))
+    }
+
+    fn inspect(&self, repo: &str, issue: i64) -> Result<Option<HubIssue>> {
+        let pr_args: Vec<String> = [
+            "pr",
+            "view",
+            &issue.to_string(),
+            "--repo",
+            repo,
+            "--json",
+            "number,title,labels,headRefOid,state",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if let Ok(out) = self.run(repo, &pr_args) {
+            return parse_hub_issue_view(&out).context("parse gh pr view");
+        }
+        let issue_args: Vec<String> = [
+            "issue",
+            "view",
+            &issue.to_string(),
+            "--repo",
+            repo,
+            "--json",
+            "number,title,labels,state",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let out = self.run(repo, &issue_args)?;
+        parse_hub_issue_view(&out).context("parse gh issue view")
     }
 
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()> {

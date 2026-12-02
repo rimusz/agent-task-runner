@@ -1005,7 +1005,8 @@ retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
 listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
-ack_timeout = "3m"            # remote lane must show a task by then, else it is moved (0 = off)
+ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
+cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
 
 [[worker]]
 name = "mini"                 # letters, digits, - or _; unique
@@ -1047,7 +1048,7 @@ list` prints each host's slot line when any cap is set. The dashboard `host`
 object includes the same `slots` counts for this atr.
 
 `atr config get|set` reaches `hub.<key>` and `worker.<name>.<key>`. Edit the
-worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)).
+worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)), and inspect or close cycles with `atr hub cycles` / `atr hub reset <repo>#<n>`.
 `atr doctor` adds a `hub` line, an end-wake check (`[notify.tincan]` must be
 on), a warning when a hub repo's `[[repo]] label` holds an intake label, and one
 line per remote worker (`/status` reachable, GitHub auth, live capabilities); a
