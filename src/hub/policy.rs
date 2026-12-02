@@ -439,11 +439,12 @@ pub enum LaneOutcome {
     Failed(String),
 }
 
-pub(super) const FAIL_OUTCOMES: [&str; 8] = [
+pub(super) const FAIL_OUTCOMES: [&str; 9] = [
     "failed",
     "stalled",
     "error",
     "task_timeout",
+    crate::config::PROOF_HARD_FAIL_OUTCOME,
     "unavailable",
     "interrupted",
     "reaped",

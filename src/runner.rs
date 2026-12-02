@@ -541,7 +541,7 @@ pub async fn run_cli(
     files_dir: &Path,
     liveness_paths: &[PathBuf],
 ) -> Result<RunResult> {
-    run_cli_with_wakeup_grace(
+    run_cli_with_options(
         db,
         cfg,
         provider,
@@ -560,10 +560,13 @@ pub async fn run_cli(
         files_dir,
         liveness_paths,
         WAKEUP_GRACE,
+        crate::proof_evidence::DEFAULT_STOP_GRACE,
+        crate::proof_evidence::DEFAULT_POLL_INTERVAL,
     )
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_with_wakeup_grace(
     db: &Db,
@@ -584,6 +587,54 @@ async fn run_cli_with_wakeup_grace(
     files_dir: &Path,
     liveness_paths: &[PathBuf],
     wakeup_grace: Duration,
+) -> Result<RunResult> {
+    run_cli_with_options(
+        db,
+        cfg,
+        provider,
+        worktree,
+        prompt,
+        session,
+        new_session,
+        run_id,
+        turn_id,
+        task_key,
+        inflight_pid,
+        path_prepend,
+        fork_from,
+        system_prompt,
+        dir_workspace,
+        files_dir,
+        liveness_paths,
+        wakeup_grace,
+        crate::proof_evidence::DEFAULT_STOP_GRACE,
+        crate::proof_evidence::DEFAULT_POLL_INTERVAL,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_cli_with_options(
+    db: &Db,
+    cfg: &Config,
+    provider: &Provider,
+    worktree: &Path,
+    prompt: &str,
+    session: Option<&str>,
+    new_session: bool,
+    run_id: i64,
+    turn_id: i64,
+    task_key: &str,
+    inflight_pid: Arc<Mutex<Option<u32>>>,
+    path_prepend: Option<&Path>,
+    fork_from: Option<&str>,
+    system_prompt: Option<&Path>,
+    dir_workspace: bool,
+    files_dir: &Path,
+    liveness_paths: &[PathBuf],
+    wakeup_grace: Duration,
+    proof_stop_grace: Duration,
+    proof_poll_interval: Duration,
 ) -> Result<RunResult> {
     if provider.kind == "grok"
         && provider.plugin
@@ -632,6 +683,7 @@ async fn run_cli_with_wakeup_grace(
         crate::providers::apply_dir_confinement(provider, &mut spec, worktree);
     }
     let mut atr_loop_flows = None;
+    let mut proof_watch = None;
     if let Ok(Some(task)) = db.get_task(task_key) {
         if crate::deny::applies(cfg, &task) {
             crate::deny::apply_to_spec(
@@ -641,6 +693,14 @@ async fn run_cli_with_wakeup_grace(
             );
         }
         atr_loop_flows = crate::proof_scope::env_value(&task);
+        if !cfg.dry_run && crate::slots::is_proof_lane(cfg, &task) {
+            proof_watch = Some(crate::proof_evidence::ProofEvidenceWatch::new(
+                &task,
+                worktree,
+                liveness_paths,
+                prompt,
+            ));
+        }
     }
     tracing::info!(
         provider = %provider.name,
@@ -790,6 +850,13 @@ async fn run_cli_with_wakeup_grace(
     let mut desc_tick = tokio::time::interval(Duration::from_millis(400));
     desc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut desc_scan: Option<tokio::task::JoinHandle<Vec<(u32, String)>>> = None;
+    let mut proof_tick =
+        tokio::time::interval_at(Instant::now() + proof_poll_interval, proof_poll_interval);
+    proof_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut proof_scan: Option<
+        tokio::task::JoinHandle<Option<crate::proof_evidence::HardFlowFailure>>,
+    > = None;
+    let mut proof_stop_detected: Option<(Instant, crate::proof_evidence::HardFlowFailure)> = None;
     let mut pending_wakeup: Option<PendingWakeup> = None;
 
     loop {
@@ -802,11 +869,65 @@ async fn run_cli_with_wakeup_grace(
                 }
             }
         }
+        if let Some((detected_at, _)) = &proof_stop_detected {
+            if detected_at.elapsed() >= proof_stop_grace {
+                let (_, hit) = proof_stop_detected.take().expect("checked");
+                tracing::warn!(
+                    provider = %provider.name,
+                    task = %task_key,
+                    run_id,
+                    flow = %hit.flow,
+                    path = %hit.path.display(),
+                    line = %hit.line,
+                    "proof lane hard flow failure; stopping run early"
+                );
+                if let Some(h) = proof_scan.take() {
+                    h.abort();
+                }
+                if let Some(h) = desc_scan.take() {
+                    if let Ok(found) = h.await {
+                        for (p, tok) in found {
+                            seen_descendants.entry(p).or_insert(tok);
+                        }
+                    }
+                }
+                let mut desc = std::mem::take(&mut seen_descendants);
+                seen_descendants = tokio::task::spawn_blocking(move || {
+                    note_descendants(pid, &mut desc);
+                    desc
+                })
+                .await
+                .unwrap_or_default();
+                terminate(pid, cfg.kill_grace).await;
+                let _ = child.wait().await;
+                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+                let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let _ = db.insert_event(
+                    run_id,
+                    crate::config::PROOF_HARD_FAIL_OUTCOME,
+                    &hit.event_json().to_string(),
+                );
+                return Ok(finish(
+                    crate::config::PROOF_HARD_FAIL_OUTCOME,
+                    None,
+                    session_id_found,
+                    usage,
+                    usage_raw,
+                    hit.format_report(),
+                    None,
+                    stderr_text,
+                ));
+            }
+        }
         let now = Instant::now();
         let until_beat = next_beat.saturating_duration_since(now);
         let until_cap = run_cap.saturating_sub(started.elapsed());
         if until_cap.is_zero() {
             tracing::warn!(provider = %provider.name, run_id, "run wall-clock cap exceeded");
+            if let Some(h) = proof_scan.take() {
+                h.abort();
+            }
             if let Some(h) = desc_scan.take() {
                 if let Ok(found) = h.await {
                     for (p, tok) in found {
@@ -837,7 +958,11 @@ async fn run_cli_with_wakeup_grace(
                 stderr_text,
             ));
         }
-        let wait = until_beat.min(until_cap);
+        let mut wait = until_beat.min(until_cap);
+        if let Some((detected_at, _)) = &proof_stop_detected {
+            let until_proof_stop = proof_stop_grace.saturating_sub(detected_at.elapsed());
+            wait = wait.min(until_proof_stop);
+        }
         tokio::select! {
             _ = desc_tick.tick() => {
                 if desc_scan.is_none() && pid > 0 {
@@ -853,6 +978,31 @@ async fn run_cli_with_wakeup_grace(
                     }));
                 }
             }
+            _ = proof_tick.tick(), if proof_watch.is_some() && proof_stop_detected.is_none() => {
+                if proof_scan.is_none() {
+                    if let Some(watch) = proof_watch.clone() {
+                        proof_scan = Some(tokio::task::spawn_blocking(move || watch.poll()));
+                    }
+                }
+            }
+            res = async { proof_scan.as_mut().expect("guarded").await }, if proof_scan.is_some() => {
+                proof_scan = None;
+                if let Ok(Some(hit)) = res {
+                    if proof_stop_detected.is_none() {
+                        tracing::warn!(
+                            provider = %provider.name,
+                            task = %task_key,
+                            run_id,
+                            flow = %hit.flow,
+                            path = %hit.path.display(),
+                            line = %hit.line,
+                            grace_secs = proof_stop_grace.as_secs(),
+                            "proof evidence recorded hard flow failure; starting stop grace"
+                        );
+                        proof_stop_detected = Some((Instant::now(), hit));
+                    }
+                }
+            }
             line = lines.next_line() => {
                 match line {
                     Ok(Some(line)) => {
@@ -862,6 +1012,9 @@ async fn run_cli_with_wakeup_grace(
                         window_start = SystemTime::now();
                         let _ = db.touch_run(run_id);
                         push_capped_tail(&mut stdout_blob, &line, MAX_STDOUT_BLOB_BYTES);
+                        if let Some(w) = proof_watch.as_mut() {
+                            w.observe_text(&line);
+                        }
                         let _ = crate::reported::store_claude_line(
                             db,
                             provider,
@@ -921,7 +1074,12 @@ async fn run_cli_with_wakeup_grace(
             }
             _ = sleep(wait) => {
                 let check_now = Instant::now();
-                if started.elapsed() >= run_cap || check_now < next_beat {
+                if started.elapsed() >= run_cap
+                    || proof_stop_detected
+                        .as_ref()
+                        .is_some_and(|(at, _)| at.elapsed() >= proof_stop_grace)
+                    || check_now < next_beat
+                {
                     continue;
                 }
                 let mut desc = std::mem::take(&mut seen_descendants);
@@ -994,6 +1152,9 @@ async fn run_cli_with_wakeup_grace(
                 };
                 terminate(pid, cfg.kill_grace).await;
                 let _ = child.wait().await;
+                if let Some(h) = proof_scan.take() {
+                    h.abort();
+                }
                 if let Some(h) = desc_scan.take() {
                     if let Ok(found) = h.await {
                         for (p, tok) in found {
@@ -1018,6 +1179,9 @@ async fn run_cli_with_wakeup_grace(
         }
     }
 
+    if let Some(h) = proof_scan.take() {
+        h.abort();
+    }
     if let Some(h) = desc_scan.take() {
         if let Ok(found) = h.await {
             for (p, tok) in found {
@@ -2086,7 +2250,7 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         let writer = tokio::spawn(async move {
             let lane = writer_dir.join("android-r2");
             let _ = std::fs::create_dir_all(&lane);
-            for i in 0..8 {
+            for i in 0..40 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::write(lane.join(format!("shot-{i}.png")), "data");
             }
@@ -2243,6 +2407,200 @@ sleep 30
             "wakeup must never outlive run_timeout, elapsed={:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn run_cli_stops_proof_lane_early_on_hard_flow_failure() {
+        let ev_dir = tempfile::tempdir().unwrap();
+        let run_dir = ev_dir.path().join("E-356-M1PRO-0bb1067b-android");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let lanes = run_dir.join("lanes.txt");
+        let flow_log = run_dir.join("flow.log");
+        let script = format!(
+            r#"
+echo '{{"type":"system","subtype":"init","session_id":"s-proof"}}'
+cat > '{}' <<'EOF'
+Running customer.smoke...
+Unknown Property: visibilityPercentage in qa/e2e/maestro/flows/customer/smoke.yaml
+EOF
+cat > '{}' <<'EOF'
+android drive start 09:57:47Z
+android stopped on customer.smoke smoke FAIL rc=1
+EOF
+i=0
+while [ "$i" -lt 200 ]; do
+  echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"retrying flow..."}}]}}}}'
+  sleep 0.05
+  i=$((i + 1))
+done
+"#,
+            flow_log.display(),
+            lanes.display()
+        );
+        let (_dir, db, cfg, provider, wt, files_dir, _run_id, _turn_id) =
+            make_runner_test_env(&script, Duration::from_secs(5), Duration::from_secs(60));
+        db.upsert_task(
+            "nixer-app-356-android",
+            &wt.display().to_string(),
+            Some(356),
+        )
+        .unwrap();
+        db.set_task_labels("nixer-app-356-android", "proof")
+            .unwrap();
+        let run_id = db
+            .start_run("nixer-app-356-android", "claude", "opus")
+            .unwrap();
+        let turn_id = db.start_turn(run_id, "nixer-app-356-android").unwrap();
+
+        let started = Instant::now();
+        let res = run_cli_with_options(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "run proof",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "nixer-app-356-android",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[ev_dir.path().to_path_buf()],
+            Duration::from_secs(120),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, crate::config::PROOF_HARD_FAIL_OUTCOME);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "should stop early instead of waiting for run_timeout, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(
+            res.snippet
+                .contains("android stopped on customer.smoke smoke FAIL rc=1"),
+            "{}",
+            res.snippet
+        );
+        assert!(
+            res.snippet
+                .contains("Unknown Property: visibilityPercentage"),
+            "{}",
+            res.snippet
+        );
+        let events = db.events_for_run(run_id).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == crate::config::PROOF_HARD_FAIL_OUTCOME),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_does_not_stop_non_proof_task_on_lanes_txt() {
+        let ev_dir = tempfile::tempdir().unwrap();
+        let lanes = ev_dir.path().join("lanes.txt");
+        let script = format!(
+            r#"
+echo '{{"type":"system","subtype":"init","session_id":"s-code"}}'
+printf 'android stopped on customer.smoke smoke FAIL rc=1\n' > '{}'
+sleep 0.15
+echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tokens":5,"output_tokens":3}}}}'
+"#,
+            lanes.display()
+        );
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) =
+            make_runner_test_env(&script, Duration::from_secs(5), Duration::from_secs(60));
+        let res = run_cli_with_options(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "hi",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "t-1",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[ev_dir.path().to_path_buf()],
+            Duration::from_secs(120),
+            Duration::from_millis(30),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, "success");
+    }
+
+    #[tokio::test]
+    async fn run_cli_allows_proof_agent_to_exit_within_grace() {
+        let ev_dir = tempfile::tempdir().unwrap();
+        let run_dir = ev_dir.path().join("E-356-M1PRO-0bb1067b-android");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let lanes = run_dir.join("lanes.txt");
+        let script = format!(
+            r#"
+echo '{{"type":"system","subtype":"init","session_id":"s-grace"}}'
+printf 'android stopped on customer.smoke smoke FAIL rc=1\n' > '{}'
+sleep 0.1
+echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{{"input_tokens":5,"output_tokens":3}}}}'
+"#,
+            lanes.display()
+        );
+        let (_dir, db, cfg, provider, wt, files_dir, _run_id, _turn_id) =
+            make_runner_test_env(&script, Duration::from_secs(5), Duration::from_secs(60));
+        db.upsert_task(
+            "nixer-app-356-android",
+            &wt.display().to_string(),
+            Some(356),
+        )
+        .unwrap();
+        db.set_task_labels("nixer-app-356-android", "proof")
+            .unwrap();
+        let run_id = db
+            .start_run("nixer-app-356-android", "claude", "opus")
+            .unwrap();
+        let turn_id = db.start_turn(run_id, "nixer-app-356-android").unwrap();
+
+        let res = run_cli_with_options(
+            &db,
+            &cfg,
+            &provider,
+            &wt,
+            "run proof",
+            None,
+            true,
+            run_id,
+            turn_id,
+            "nixer-app-356-android",
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            true,
+            &files_dir,
+            &[ev_dir.path().to_path_buf()],
+            Duration::from_secs(120),
+            Duration::from_millis(600),
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outcome, "success");
     }
 }
 
