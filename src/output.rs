@@ -1075,6 +1075,7 @@ cli = "/bin/true"
                 system_prompt_file: PathBuf::new(),
                 max_parallel: 1,
                 lessons: None,
+                notify_agent: String::new(),
                 shorthand: false,
             });
         let cfg = e.shared.config.read().unwrap().clone();

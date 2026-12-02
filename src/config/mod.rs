@@ -1364,7 +1364,7 @@ impl Config {
                             bail!("duplicate [[repo]] name {name}");
                         }
                         Ok(RepoEntry {
-                            name,
+                            name: name.clone(),
                             path: expand_path(&r.path),
                             github: r.github.trim().to_string(),
                             label: [&r.label, &github_label]
@@ -1382,6 +1382,14 @@ impl Config {
                             },
                             max_parallel: r.max_parallel,
                             lessons: r.lessons,
+                            notify_agent: if r.notify_agent.trim().is_empty() {
+                                String::new()
+                            } else {
+                                crate::tincan::validate_agent(
+                                    &format!("[[repo]] {name} notify_agent"),
+                                    &r.notify_agent,
+                                )?
+                            },
                             shorthand: false,
                         })
                     })

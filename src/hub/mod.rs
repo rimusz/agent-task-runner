@@ -761,7 +761,7 @@ impl Hub<'_> {
             None => 0,
         };
         let msg = wake_message(repo, issue, v, &lanes);
-        let agent = self.cfg.hub.notify_agent.clone();
+        let agent = self.cfg.hub_notify_agent(repo);
         match self.env.act.wake(&agent, &msg, v == "failed") {
             Ok(()) => {
                 self.db.hub_set_wake(repo, issue, v, "sent", attempts + 1)?;

@@ -555,7 +555,9 @@ A `[[repo]]` with no `label` inherits `[github] label`; if both are empty it use
 `for:atr`. A repo's own non-empty `label` wins.
 
 Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`,
-`lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo).
+`lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
+`notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
+issues of this repo; empty = `[hub] notify_agent`).
 
 ```bash
 atr repos list

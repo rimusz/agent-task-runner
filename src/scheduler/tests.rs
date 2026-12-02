@@ -436,6 +436,7 @@ fn repo_inflight_counts_matching_path() {
         system_prompt_file: std::path::PathBuf::new(),
         max_parallel: 1,
         lessons: None,
+        notify_agent: String::new(),
         shorthand: false,
     };
     assert_eq!(repo_inflight_count(&db, &inflight, &entry), 1);
