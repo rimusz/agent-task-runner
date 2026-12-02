@@ -59,6 +59,7 @@ pub mod runner;
 pub mod runnerlock;
 pub mod scheduler;
 pub mod scratch;
+pub mod selfcheck;
 pub mod selfheal;
 pub mod service;
 pub mod shadow;
