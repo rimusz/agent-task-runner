@@ -1028,6 +1028,9 @@ or is deleted, the dependent goes to `held` (needs a human; notified once).
 `atr retry <key>` on a held task clears the hold and the `after` list so it
 can run. A new message to a held task does the same unless you pass a new
 `after`.
+Retrying the failed dependency itself releases its held dependents (and any
+held behind them) back to `queued`: they wait while it runs, start when it
+succeeds, and are held again if it fails again.
 
 ### Notify hook
 

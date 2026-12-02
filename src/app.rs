@@ -491,6 +491,8 @@ impl Shared {
             }
         }
         self.db.set_status(key, "queued")?;
+        // Dependents held because this task failed go back to waiting.
+        let _ = crate::deps::release_dependents(&self.db, key);
         self.kick.notify_waiters();
         Ok(())
     }
@@ -2773,6 +2775,91 @@ cli = "/bin/true"
         assert_eq!(t.status, "queued");
         assert!(t.deps.is_empty());
         assert!(t.hold_reason.is_empty());
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn retrying_a_failed_dependency_releases_held_chain() {
+        use crate::deps::{decide, Decision};
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("a", "/repo", None).unwrap();
+        for (k, dep) in [("b", "a"), ("c", "b")] {
+            shared
+                .submit_with(
+                    k,
+                    "x",
+                    "cli",
+                    None,
+                    None,
+                    false,
+                    false,
+                    SubmitOpts {
+                        after: vec![dep.into()],
+                        ..SubmitOpts::default()
+                    },
+                )
+                .unwrap();
+        }
+        shared.db.set_status("a", "failed").unwrap();
+        crate::deps::hold_dependents(&shared.db, "a").unwrap();
+        // c is held behind held b, as the scheduler does on its next tick.
+        shared.db.set_status("c", "held").unwrap();
+        shared.db.set_hold("c", "after b is held", true).unwrap();
+        assert_eq!(shared.db.get_task("b").unwrap().unwrap().status, "held");
+
+        shared.retry("a").unwrap();
+        for k in ["b", "c"] {
+            let t = shared.db.get_task(k).unwrap().unwrap();
+            assert_eq!(t.status, "queued", "{k}");
+            assert!(t.hold_reason.is_empty(), "{k}");
+        }
+        let b = shared.db.get_task("b").unwrap().unwrap();
+        let c = shared.db.get_task("c").unwrap().unwrap();
+        // While a runs, b waits; c waits behind b.
+        assert!(matches!(
+            decide(&shared.db, &b).unwrap(),
+            Decision::Waiting { .. }
+        ));
+        // a succeeds: b is runnable, c still waits for b.
+        shared.db.set_status("a", "done").unwrap();
+        assert_eq!(decide(&shared.db, &b).unwrap(), Decision::Ready);
+        assert!(matches!(
+            decide(&shared.db, &c).unwrap(),
+            Decision::Waiting { .. }
+        ));
+        shared.db.set_status("b", "done").unwrap();
+        assert_eq!(decide(&shared.db, &c).unwrap(), Decision::Ready);
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn retried_dependency_failing_again_holds_dependents_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("a", "/repo", None).unwrap();
+        shared
+            .submit_with(
+                "b",
+                "x",
+                "cli",
+                None,
+                None,
+                false,
+                false,
+                SubmitOpts {
+                    after: vec!["a".into()],
+                    ..SubmitOpts::default()
+                },
+            )
+            .unwrap();
+        shared.db.set_status("a", "failed").unwrap();
+        crate::deps::hold_dependents(&shared.db, "a").unwrap();
+        shared.retry("a").unwrap();
+        assert_eq!(shared.db.get_task("b").unwrap().unwrap().status, "queued");
+        shared.db.set_status("a", "failed").unwrap();
+        crate::deps::hold_dependents(&shared.db, "a").unwrap();
+        assert_eq!(shared.db.get_task("b").unwrap().unwrap().status, "held");
         std::mem::forget(dir);
     }
 
