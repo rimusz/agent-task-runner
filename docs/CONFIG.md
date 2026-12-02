@@ -935,6 +935,13 @@ true when the directory exists, its pid is alive, and its owner task is still
 missing, is `stale` (free): that pass logs the reason, stops leftover pids from
 the lock, and removes the directory. The same cleanup runs from the self-heal
 and gc ticks. A directory with no readable pid and a live owner counts as held.
+The `owner` string alone never decides a kill: when any pid in the lock is a
+live atr run's CLI or one of its descendants, the lock counts as held and is
+not reaped, whatever the owner says. atr logs that at warn and sends one
+Telegram / `[notify] command` alert (`runner_lock_live_block`,
+`ATR_ALERT_SOURCE=runner_lock`) per lock state. Every reap is logged as
+`runner lock reap` with its owner, reason, and pids. The CLI gets
+`ATR_TASK_KEY`; host lock scripts should write it as `owner`.
 `/status` also reports `capabilities` (`ios`: `xcrun simctl help` works on
 macOS; `android`: `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT`
 `platform-tools`; cached for ten minutes). The JSON holds no secrets; [hub

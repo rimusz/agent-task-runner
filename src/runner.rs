@@ -664,6 +664,8 @@ async fn run_cli_with_wakeup_grace(
 
     let mut cmd = agent_command(&spec);
     cmd.env("ATR_PROVIDER", &provider.name);
+    // Host tooling (runner-lock scripts) writes this as the lock owner (#181).
+    cmd.env("ATR_TASK_KEY", task_key);
     if let Some(flows) = atr_loop_flows {
         cmd.env("ATR_LOOP_FLOWS", flows);
     }
@@ -2086,7 +2088,10 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         let writer = tokio::spawn(async move {
             let lane = writer_dir.join("android-r2");
             let _ = std::fs::create_dir_all(&lane);
-            for i in 0..8 {
+            // Keep writing until the run ends (aborted below). A fixed 8 writes
+            // (~800ms) stopped before the stand-in's 0.9s sleep plus startup, so a
+            // loaded macOS host saw a 250ms window with no writes and stalled.
+            for i in 0..200 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::write(lane.join(format!("shot-{i}.png")), "data");
             }

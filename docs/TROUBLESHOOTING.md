@@ -171,7 +171,10 @@ and later reparented to pid 1) and removes the lock directory if that task owns
 it. `/status` shows `runner_lock` `held=false` and `stale=true` when the pid is
 dead or the owner task is already terminal or gone, and that same pass removes
 a stale directory so the next task is not blocked on the port. An empty
-`runner_lock_path` does nothing.
+`runner_lock_path` does nothing. A lock that lists a live run's CLI pid (or one
+of its children) is never reaped, even when `owner` is not a task key; look for
+`runner lock not reaped: a listed pid belongs to a live run` in the log and make
+the host script write `$ATR_TASK_KEY` as the lock owner.
 
 **Two tasks checked out the same `.atr/wt/<provider>-<n>` folder.** Slots are
 owned by task id. A live task keeps its slot; the next task gets
