@@ -95,11 +95,15 @@ enabled = {enabled}
 cli = "{cli}"
 model = "test-model"
 max_parallel = 1
-run_timeout = "8s"
-heartbeat_timeout = "2s"
+# Success fakes exit immediately. These caps must sit well above a loaded
+# `cargo test --test-threads=4` pause: a 2s heartbeat marks the provider
+# degraded while the runtime is busy, and the next turn then dies with
+# "no provider available". The 8s run cap raced the 8s status wait.
+run_timeout = "120s"
+heartbeat_timeout = "60s"
 [provider.health]
-startup_timeout = "2s"
-heartbeat_timeout = "2s"
+startup_timeout = "60s"
+heartbeat_timeout = "60s"
 "#,
         name = name,
         kind = kind,
@@ -955,7 +959,7 @@ async fn serve_dispatch_skips_tui_session() {
     assert!(!atr::scheduler::serve_dispatches("cli-hold"));
 
     atr::scheduler::dispatch_available(&shared).await.unwrap();
-    wait_status(&shared, "demo-1", &["waiting", "done"], 8000).await;
+    wait_status(&shared, "demo-1", &["waiting", "done"], 60_000).await;
     let tui = shared.db.get_task("cli-hold").unwrap().unwrap();
     assert_eq!(tui.status, "queued", "serve must not start cli-* sessions");
     assert!(shared.db.list_runs(Some("cli-hold")).unwrap().is_empty());
@@ -963,7 +967,7 @@ async fn serve_dispatch_skips_tui_session() {
     atr::scheduler::dispatch_key(&shared, "cli-hold")
         .await
         .unwrap();
-    wait_status(&shared, "cli-hold", &["waiting", "done"], 8000).await;
+    wait_status(&shared, "cli-hold", &["waiting", "done"], 60_000).await;
     let runs = shared.db.list_runs(Some("cli-hold")).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].outcome.as_deref(), Some("success"));

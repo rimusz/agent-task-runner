@@ -142,6 +142,16 @@ agent process while serve is still up, the supervisor finishes the run as
 `failed`; that is not a self-heal reap (the reaper is for orphans after
 serve died).
 
+**Something looks stuck and you want to know what atr already did.** Run
+`atr doctor --live`. It shows the last `[selfcheck]` sweep (every 10m by
+default): stalled live runs it resumed once, held tasks it released after
+their dependency recovered, hub lanes it asked to reassign, idle dirty slots
+it cleaned (changes kept under `refs/atr/leftover/...`, `git show <ref>`),
+and the problems it alerted on (provider cooldown/degraded, unreachable
+worker, listener down, second stall). A `stale` sweep line means serve is
+down or its loop stopped: `atr service status`, `atr logs -f`. Alerts are
+sent once per problem; set `[selfcheck] fix = false` to only alert.
+
 **Task is `idle` (stored `waiting`) with a finished `summary.md` and looks stuck.** A sealed
 summary (not writable, or marked `<!-- atr-sealed -->` / `sealed: true`)
 is settled to `done`. Unsealed files stay `idle` (stored `waiting`).

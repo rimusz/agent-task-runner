@@ -153,6 +153,8 @@ atr worker add --name mini --local
 atr worker remove --name m1
 atr worker drain --name m1      # no new lanes; in-flight finish
 atr worker undrain --name m1
+atr hub cycles [--all] [--json]
+atr hub reset <repo>#<n>
 ```
 
 `add` first fetches the worker's `/status`: it must answer, `github_auth.level` must be `ok`, and the capabilities (`--capabilities ios,android`, default what the worker reports) must be reported live. On a failed check it exits non-zero and writes nothing; `--disabled` writes the entry with `enabled = false` instead. `--local` registers this atr itself and needs no URL.
@@ -231,6 +233,7 @@ atr usage --plan
 atr usage --plan --json
 atr logs -f
 atr doctor
+atr doctor --live
 atr selfheal status
 atr cancel my-task --force
 atr retry my-task

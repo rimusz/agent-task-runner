@@ -2088,12 +2088,14 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         let writer = tokio::spawn(async move {
             let lane = writer_dir.join("android-r2");
             let _ = std::fs::create_dir_all(&lane);
-            // Keep writing until the run ends (aborted below). A fixed 8 writes
-            // (~800ms) stopped before the stand-in's 0.9s sleep plus startup, so a
-            // loaded macOS host saw a 250ms window with no writes and stalled.
-            for i in 0..200 {
+            // Write until the run ends (aborted below). A fixed count raced
+            // CLI spawn latency: the writer could stop before the fake CLI's
+            // last heartbeat window, which is then (correctly) a stall.
+            let mut i = 0u64;
+            loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::write(lane.join(format!("shot-{i}.png")), "data");
+                i += 1;
             }
         });
         let res = run_cli_with_wakeup_grace(

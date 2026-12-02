@@ -481,6 +481,35 @@ fn reset_pool_slot(dest: &Path, branch: &str, main: &str) -> Result<()> {
     Ok(())
 }
 
+/// True when `git status --porcelain` lists anything (atr's `.atr/` is
+/// excluded per worktree). A path that is not a git worktree is not dirty.
+pub fn is_dirty(dest: &Path) -> bool {
+    capture_git()
+        .args(["status", "--porcelain"])
+        .current_dir(dest)
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
+}
+
+/// Idle pool slot cleanup (self-check): save leftovers under
+/// `refs/atr/leftover/...` (see [`save_leftovers`]), then `reset --hard` and
+/// `clean -fd`. The branch is not switched. Returns the saved ref, if any.
+pub fn clean_idle_slot(dest: &Path) -> Result<Option<String>> {
+    let branch = current_branch(dest).unwrap_or_else(|| "HEAD".into());
+    let saved = save_leftovers(dest, &branch)?;
+    for args in [&["reset", "--hard"][..], &["clean", "-fd"][..]] {
+        let st = quiet_git()
+            .args(args)
+            .current_dir(dest)
+            .status()
+            .with_context(|| format!("git {}", args.join(" ")))?;
+        if !st.success() {
+            bail!("git {} failed in {}", args.join(" "), dest.display());
+        }
+    }
+    Ok(saved)
+}
+
 /// Snapshot tracked + untracked changes (not `.atr/`, which is excluded) as a
 /// commit under `refs/atr/leftover/<slot>-<unix-ts>` without touching the
 /// shared stash stack or the worktree's real index. Returns the ref name, or

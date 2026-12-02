@@ -241,6 +241,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<WorkerCmd>,
     },
+    /// Inspect or reset hub cycles (hub mode; see docs/HUB.md).
+    Hub {
+        #[command(subcommand)]
+        cmd: HubCmd,
+    },
     /// Convert shorthand repo_path + [github].repo into [[repo]] (never automatic).
     Config {
         #[command(subcommand)]
@@ -316,6 +321,10 @@ enum Cmd {
         /// Per-turn timeout for --probe (e.g. 90s, 3m).
         #[arg(long, default_value = "120s", requires = "probe")]
         probe_timeout: String,
+        /// Show the last self-check sweep (stuck work found, fixed, alerted)
+        /// and probe the serve listener, instead of the full doctor.
+        #[arg(long, conflicts_with_all = ["cache", "probe"])]
+        live: bool,
     },
     /// Self-heal reaper, sealed-summary settle, cleanup, and health file.
     Selfheal {
@@ -646,6 +655,29 @@ enum WorkerCmd {
     Undrain {
         #[arg(long)]
         name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HubCmd {
+    /// List open hub cycles (or all recorded cycles with --all).
+    Cycles {
+        /// Include closed cycles (passed, failed, expired).
+        #[arg(long)]
+        all: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a hub cycle (`<owner/repo>#<n>` or `<repo>#<n>`).
+    Reset {
+        /// Issue/PR target (`owner/repo#350`, `repo#350`, or `<repo>` with `<n>`).
+        target: String,
+        /// Optional issue number when passed separately (`owner/repo 350`).
+        issue: Option<i64>,
+        /// Optional reason recorded in hub events.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -1270,6 +1302,31 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Hub { cmd } => {
+            let cfg = load_config(&path)?;
+            let db = atr::db::Db::open(&cfg.state_db)?;
+            match cmd {
+                HubCmd::Cycles { all, json } => {
+                    let rows = atr::hub_cmd::cycles(&db, all)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else {
+                        print!("{}", atr::hub_cmd::cycles_text(&rows, all));
+                    }
+                }
+                HubCmd::Reset {
+                    target,
+                    issue,
+                    reason,
+                } => {
+                    print!(
+                        "{}",
+                        atr::hub_cmd::reset(&cfg, &db, &target, issue, reason.as_deref())?
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Migrate => {
                 print!("{}", atr::repos::migrate_text(&path)?);
@@ -1401,7 +1458,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             probe,
             probe_providers,
             probe_timeout,
+            live,
         } => {
+            if live {
+                let cfg = load_config(&path)?;
+                let db = atr::db::Db::open(&cfg.state_db)?;
+                let report = atr::selfcheck::live_report(&cfg, &db);
+                if json {
+                    println!("{}", report.to_json());
+                } else {
+                    print!("{}", report.format());
+                }
+                return Ok(if report.ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
             let probe_opts = if probe {
                 Some(atr::probe::ProbeOpts {
                     providers: probe_providers,

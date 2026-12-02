@@ -23,6 +23,49 @@ impl Db {
             Self::migrate_v4(&conn)?;
             conn.pragma_update(None, "user_version", 4i64)?;
         }
+        if version < 5 {
+            Self::migrate_v5(&conn)?;
+            conn.pragma_update(None, "user_version", 5i64)?;
+        }
+        Ok(())
+    }
+
+    /// Add `head_sha` and `labels_sig` to `hub_lanes` and create `hub_events`
+    /// for DBs upgrading from v4. Idempotent.
+    fn migrate_v5(conn: &Connection) -> Result<()> {
+        let mut have = std::collections::HashSet::new();
+        {
+            let mut st = conn.prepare("PRAGMA table_info(hub_lanes)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows {
+                have.insert(name?);
+            }
+        }
+        for (name, ddl) in [
+            ("head_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("labels_sig", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !have.contains(name) {
+                conn.execute(
+                    &format!("ALTER TABLE hub_lanes ADD COLUMN {name} {ddl}"),
+                    [],
+                )?;
+            }
+        }
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                lane TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_hub_events_issue ON hub_events(repo, issue, id);
+            "#,
+        )?;
         Ok(())
     }
 
@@ -500,6 +543,8 @@ impl Db {
                 detail TEXT NOT NULL DEFAULT '',
                 created TEXT NOT NULL,
                 updated TEXT NOT NULL,
+                head_sha TEXT NOT NULL DEFAULT '',
+                labels_sig TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (repo, issue, lane)
             );
             CREATE TABLE IF NOT EXISTS hub_wakes (
@@ -521,6 +566,16 @@ impl Db {
                 at TEXT NOT NULL,
                 PRIMARY KEY (repo, issue, kind, sig)
             );
+            CREATE TABLE IF NOT EXISTS hub_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo TEXT NOT NULL,
+                issue INTEGER NOT NULL,
+                lane TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_hub_events_issue ON hub_events(repo, issue, id);
             "#,
         )?;
         // One owner task per pool worktree. Released when that task is no
