@@ -309,7 +309,7 @@ pub struct HubLane {
     pub created: String,
 }
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 

@@ -1514,3 +1514,33 @@ fn delete_task_keeps_fk_on_and_prune_runs_restores_fk_on() {
         .unwrap();
     assert_eq!(fk2, 1, "prune_runs must restore foreign_keys = ON");
 }
+
+#[test]
+fn migrate_v4_adds_liveness_paths_to_v3_db_missing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    drop(Db::open(&path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("ALTER TABLE tasks DROP COLUMN liveness_paths", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 3i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "liveness_paths"));
+    let db = Db::open(&path).unwrap();
+    assert!(sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "liveness_paths"));
+    db.upsert_task("t", "/r", None).unwrap();
+    db.set_liveness_paths("t", Some(&["/x".to_string()]))
+        .unwrap();
+    assert_eq!(
+        db.get_task("t").unwrap().unwrap().liveness_paths,
+        Some(vec!["/x".to_string()])
+    );
+    drop(db);
+    // Idempotent on reopen.
+    Db::open(&path).unwrap();
+}
