@@ -816,6 +816,7 @@ impl Shared {
         for r in self.db.open_runs().unwrap_or_default() {
             open_by_key.entry(r.task_key.clone()).or_insert(r);
         }
+        let latest_by_key = self.db.latest_runs_by_task().unwrap_or_default();
         let secrets = crate::dashboard::collect_secrets(&cfg);
         let tz = &cfg.display_timezone;
         let mut task_vals = Vec::new();
@@ -875,17 +876,12 @@ impl Shared {
             );
             task_vals.push(val.clone());
             let bucket = status::classify(&t.status, live);
-            let last = self
-                .db
-                .list_runs(Some(&t.key))
-                .ok()
-                .and_then(|rs| rs.into_iter().last());
+            let last = latest_by_key.get(&t.key);
             let open = open_by_key.get(&t.key);
             let mut why = match bucket {
-                status::Bucket::Failing => status::failing_why(
-                    &t.result_text,
-                    last.as_ref().and_then(|r| r.outcome.as_deref()),
-                ),
+                status::Bucket::Failing => {
+                    status::failing_why(&t.result_text, last.and_then(|r| r.outcome.as_deref()))
+                }
                 status::Bucket::Waiting => status::waiting_why(t),
                 status::Bucket::Running | status::Bucket::Done | status::Bucket::Other => {
                     String::new()
@@ -919,10 +915,14 @@ impl Shared {
                 ),
                 None => (None, None),
             };
-            let progress = crate::dashboard::first_line(
-                &crate::dashboard::progress_for(self, t, &secrets),
-                80,
-            );
+            let progress = open
+                .map(|r| {
+                    crate::dashboard::first_line(
+                        &crate::dashboard::progress_for_run(self, r.id, &secrets),
+                        80,
+                    )
+                })
+                .unwrap_or_default();
             let model = if bucket == status::Bucket::Running {
                 let from_run = open.and_then(|r| r.model.clone()).filter(|s| !s.is_empty());
                 Some(from_run.unwrap_or_else(|| {
@@ -938,8 +938,8 @@ impl Shared {
             let item = status::enrich_item(
                 val,
                 Enrich {
-                    exit_code: last.as_ref().and_then(|r| r.exit_code),
-                    last_outcome: last.as_ref().and_then(|r| r.outcome.clone()),
+                    exit_code: last.and_then(|r| r.exit_code),
+                    last_outcome: last.and_then(|r| r.outcome.clone()),
                     elapsed,
                     elapsed_s,
                     progress: if progress.is_empty() {

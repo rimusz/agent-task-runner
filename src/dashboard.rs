@@ -132,18 +132,7 @@ pub fn snapshot_period(
         .and_then(|w| w.as_str())
         .map(str::to_string);
 
-    let mut latest_run_by_task: std::collections::HashMap<&str, &crate::db::RunRow> =
-        std::collections::HashMap::new();
-    for r in &runs {
-        latest_run_by_task
-            .entry(r.task_key.as_str())
-            .and_modify(|cur| {
-                if r.id > cur.id {
-                    *cur = r;
-                }
-            })
-            .or_insert(r);
-    }
+    let latest_run_by_task = shared.db.latest_runs_by_task().unwrap_or_default();
 
     let mut running = Vec::new();
     let mut queued = Vec::new();
@@ -153,15 +142,15 @@ pub fn snapshot_period(
                 continue;
             }
         }
-        let cached_last = latest_run_by_task.get(t.key.as_str()).copied();
+        let cached_last = latest_run_by_task.get(t.key.as_str());
         let live = inflight.contains_key(&t.key) || t.status == "running";
         if live {
-            let mut j = task_json(shared, &cfg, t, "running", cached_last);
+            let mut j = task_json(&cfg, t, "running", cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
             j["progress"] = json!(progress_for(shared, t, &secrets));
             running.push(j);
         } else if t.status == "queued" || t.status == "held" {
-            let mut j = task_json(shared, &cfg, t, t.status.as_str(), cached_last);
+            let mut j = task_json(&cfg, t, t.status.as_str(), cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
             j["hold_reason"] = json!(redact(&t.hold_reason, &secret_refs));
             j["retry_reason"] = json!(redact(&t.retry_reason, &secret_refs));
@@ -446,24 +435,11 @@ pub fn snapshot_period(
 }
 
 fn task_json(
-    shared: &Shared,
     cfg: &Config,
     t: &crate::db::Task,
     state: &str,
-    cached_last: Option<&crate::db::RunRow>,
+    last: Option<&crate::db::RunRow>,
 ) -> Value {
-    let fetched;
-    let last = match cached_last {
-        Some(r) => Some(r),
-        None => {
-            fetched = shared
-                .db
-                .list_runs(Some(&t.key))
-                .ok()
-                .and_then(|rs| rs.into_iter().last());
-            fetched.as_ref()
-        }
-    };
     let model = last
         .and_then(|r| r.model.clone())
         .filter(|s| !s.is_empty())
@@ -864,7 +840,11 @@ pub(crate) fn progress_for(shared: &Shared, t: &crate::db::Task, secrets: &[Stri
     else {
         return String::new();
     };
-    let Some(ev) = shared.db.last_event_for_run(run.id).ok().flatten() else {
+    progress_for_run(shared, run.id, secrets)
+}
+
+pub(crate) fn progress_for_run(shared: &Shared, run_id: i64, secrets: &[String]) -> String {
+    let Some(ev) = shared.db.last_event_for_run(run_id).ok().flatten() else {
         return String::new();
     };
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();

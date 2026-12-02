@@ -275,12 +275,16 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         let raw = shared.status_json();
         let cfg = shared.config.read().unwrap().clone();
         let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
-        let redacted = crate::dashboard::redact_secret_values(&raw.to_string(), &secrets);
-        serde_json::from_str::<serde_json::Value>(&redacted).unwrap_or(raw)
+        crate::dashboard::redact_secret_values(&raw.to_string(), &secrets)
     })
     .await;
     match built {
-        Ok(val) => Json(val).into_response(),
+        Ok(body) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("status: {e}")})),
