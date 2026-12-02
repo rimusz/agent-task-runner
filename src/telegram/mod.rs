@@ -32,6 +32,7 @@ pub use assistant::{
     apply_assistant_timeout, assistant_reply, assistant_snapshot, assistant_stable_suffix,
     assistant_task_key, chat_from_assistant_key, deliver_assistant_result, ensure_assistant_repo,
     ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
+    thread_from_assistant_key,
 };
 use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
@@ -44,8 +45,9 @@ pub use client::{
 #[cfg(test)]
 pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};
 use client::{
-    configured_agent_name, finish_interim, inflight_provider, send_all, send_chat_action, send_one,
-    send_one_markdown_footer, send_outgoing,
+    configured_agent_name, current_thread, drafts_supported, finish_interim, inflight_provider,
+    send_all, send_chat_action, send_message_draft, send_one, send_one_markdown_footer,
+    send_outgoing, with_thread,
 };
 pub use commands::handle_update;
 pub(crate) use commands::strip_bot_mention;
@@ -146,6 +148,8 @@ pub struct Outgoing {
     pub callback_toast: Option<String>,
     /// When set, a successful send stores `tg_msg_task:<chat>:<message_id>`.
     pub task_key: Option<String>,
+    /// Forum-topic thread in a private chat; `None` is the main thread.
+    pub thread_id: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -482,6 +486,86 @@ pub(super) fn typing_due(now: Instant) -> Vec<i64> {
     chats
 }
 
+/// Per-run stream state for `sendMessageDraft`: last send time and last text.
+struct DraftState {
+    run_id: i64,
+    last: Option<Instant>,
+    text: String,
+}
+
+fn draft_states() -> &'static Mutex<HashMap<String, DraftState>> {
+    static S: OnceLock<Mutex<HashMap<String, DraftState>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Stable non-zero draft id for one run of one session.
+pub(super) fn draft_id_for(run_id: i64) -> i64 {
+    run_id.max(0).wrapping_add(1)
+}
+
+/// Stream the in-flight assistant text of every private chat into a draft.
+/// No-op unless `[telegram] stream_drafts`; stops quietly when Telegram does
+/// not know `sendMessageDraft` (the interim message keeps working).
+pub(super) fn pulse_drafts(shared: &Shared) {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    if !cfg.stream_drafts || !drafts_supported() {
+        return;
+    }
+    let Some(token) = bot_token(&cfg) else {
+        return;
+    };
+    let allowed = allowed_chats(&cfg);
+    let live: Vec<(String, i64)> = shared
+        .inflight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(k, _)| is_assistant_key(k))
+        .map(|(k, f)| (k.clone(), f.run_id))
+        .collect();
+    let mut states = draft_states().lock().unwrap_or_else(|e| e.into_inner());
+    states.retain(|k, _| live.iter().any(|(lk, _)| lk == k));
+    for (key, run_id) in live {
+        let Some(chat) = chat_from_assistant_key(&key).filter(|c| allowed.contains(c)) else {
+            continue;
+        };
+        let events = shared.db.events_for_run(run_id).unwrap_or_default();
+        let Some(text) = crate::handoff::last_assistant_text(&events) else {
+            continue;
+        };
+        let text = sanitize(&text, &[&token]);
+        let st = states.entry(key.clone()).or_insert(DraftState {
+            run_id,
+            last: None,
+            text: String::new(),
+        });
+        if st.run_id != run_id {
+            *st = DraftState {
+                run_id,
+                last: None,
+                text: String::new(),
+            };
+        }
+        if text.trim().is_empty() || text == st.text {
+            continue;
+        }
+        let sent = with_thread(thread_from_assistant_key(&key), || {
+            send_message_draft(
+                &cfg,
+                &token,
+                chat,
+                draft_id_for(run_id),
+                &text,
+                None,
+                &mut st.last,
+            )
+        });
+        if sent {
+            st.text = text;
+        }
+    }
+}
+
 pub(super) fn pulse_typing(shared: &Shared) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
@@ -508,7 +592,11 @@ fn ensure_typing_ticker(shared: Arc<Shared>) {
         loop {
             tokio::time::sleep(TYPING_INTERVAL).await;
             let shared2 = shared.clone();
-            let _ = tokio::task::spawn_blocking(move || pulse_typing(&shared2)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                pulse_typing(&shared2);
+                pulse_drafts(&shared2);
+            })
+            .await;
         }
     });
 }

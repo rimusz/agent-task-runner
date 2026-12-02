@@ -100,6 +100,7 @@ fn chunk_outgoing(
             edit_message_id,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         }];
     }
     parts
@@ -112,6 +113,7 @@ fn chunk_outgoing(
             edit_message_id: if i == 0 { edit_message_id } else { None },
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         })
         .collect()
 }
@@ -318,6 +320,7 @@ pub(super) fn nav_outgoing(
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }]
 }
 
@@ -559,6 +562,7 @@ pub(super) fn tasks_outgoing(
         edit_message_id,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -752,6 +756,7 @@ pub(super) fn tasks_nav_callback(
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         });
     }
     None

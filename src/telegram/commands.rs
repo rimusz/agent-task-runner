@@ -3,6 +3,25 @@ use super::*;
 
 /// Handle one Telegram update. Public for tests.
 pub fn handle_update(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
+    let thread = update_thread_id(update);
+    let mut outs = with_thread(thread, || handle_update_inner(shared, update))?;
+    for o in &mut outs {
+        o.thread_id = o.thread_id.or(thread);
+    }
+    Ok(outs)
+}
+
+/// Private-chat forum topic of an update (`message_thread_id`), if any. Only
+/// called after `update_allowed`, which keeps groups and channels out.
+pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
+    update
+        .pointer("/callback_query/message/message_thread_id")
+        .or_else(|| update.pointer("/message/message_thread_id"))
+        .and_then(|v| v.as_i64())
+        .filter(|t| *t > 0)
+}
+
+fn handle_update_inner(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !update_allowed(&cfg, update) {
         return Ok(Vec::new());
@@ -129,6 +148,7 @@ pub(super) fn queue_task_followup(shared: &Shared, chat: i64, key: &str, text: &
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     };
     if crate::telegram::is_assistant_key(key) && key != assistant_task_key(chat) {
@@ -139,6 +159,7 @@ pub(super) fn queue_task_followup(shared: &Shared, chat: i64, key: &str, text: &
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let repo = task.repo.clone();
@@ -171,6 +192,7 @@ pub(super) fn queue_task_followup(shared: &Shared, chat: i64, key: &str, text: &
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: Some(key.to_string()),
+                thread_id: None,
             }
         }
         Err(e) => fail(chat, e),
@@ -207,6 +229,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             }
         }
         "/status" => {
@@ -221,6 +244,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 })
         }
         "/tasks" => {
@@ -234,6 +258,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
         "/doctor" => Outgoing {
             chat_id: chat,
@@ -242,6 +267,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
         "/tokens" => Outgoing {
             chat_id: chat,
@@ -250,6 +276,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
         "/task" => {
             let key = parts.next().unwrap_or("");
@@ -261,6 +288,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             let visible = !is_assistant_key(key) || key == assistant_task_key(chat);
@@ -272,6 +300,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: Some(key.to_string()),
+                    thread_id: None,
                 },
                 None => Outgoing {
                     chat_id: chat,
@@ -280,6 +309,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 },
             }
         }
@@ -296,6 +326,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             queue_task_followup(shared, chat, &key, msg.trim())
@@ -328,6 +359,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
         "/providers" => handle_providers(shared, chat, &mut parts),
         "/config" => handle_config(shared, chat, &mut parts),
@@ -342,6 +374,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             confirm(
@@ -363,6 +396,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             confirm(
@@ -387,6 +421,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             confirm(
@@ -405,6 +440,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             confirm(
@@ -436,6 +472,7 @@ pub(super) fn hosts_outgoing(shared: &Shared, chat: i64, edit: Option<i64>) -> O
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -454,6 +491,7 @@ pub(super) fn usage_outgoing(
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -703,6 +741,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 };
             }
             confirm(
@@ -720,6 +759,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
     }
 }
@@ -734,6 +774,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     if shared.intake_paused.load(Ordering::Relaxed) {
@@ -744,6 +785,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let spec = match parse_add_command(&cfg, raw) {
@@ -756,6 +798,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             }
         }
     };
@@ -767,6 +810,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let prompt = spec.prompt.clone();
@@ -791,6 +835,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             }
         }
     };
@@ -814,6 +859,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 }
             }
         },
@@ -858,6 +904,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             }
         }
         Ok(SubmitOutcome::Queued) => {
@@ -869,6 +916,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             }
         }
         Err(e) => Outgoing {
@@ -878,6 +926,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
     }
 }
@@ -933,6 +982,7 @@ pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i6
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -962,6 +1012,7 @@ pub(super) fn assistant_off_outgoing(chat: i64) -> Outgoing {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -979,6 +1030,7 @@ fn plain(chat: i64, text: String) -> Outgoing {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 

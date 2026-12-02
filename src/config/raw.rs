@@ -433,6 +433,10 @@ pub struct RawTelegram {
     /// Override API host (tests). Empty = `https://api.telegram.org`.
     #[serde(default)]
     pub api_base: String,
+    /// Stream assistant prose into a `sendMessageDraft` while a turn runs
+    /// (Bot API 9.3+, private chats). Default off.
+    #[serde(default)]
+    pub stream_drafts: bool,
     #[serde(default)]
     pub assistant: RawTelegramAssistant,
     /// Plain-dir ops workspace for `/add host` (created if missing).

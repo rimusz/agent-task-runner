@@ -1,5 +1,7 @@
 use super::*;
 use crate::app::Shared;
+use client::{draft_due, draft_payload, send_message_mode};
+use commands::update_thread_id;
 use std::sync::Arc;
 
 #[test]
@@ -3295,4 +3297,202 @@ fn help_card_adds_dashboard_button_and_admin_back() {
         .unwrap()
         .to_string()
         .contains("hp:main"));
+}
+
+fn topic_msg(thread: i64, text: &str) -> Value {
+    json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},
+        "message_thread_id":thread,"is_topic_message":true,"text":text}})
+}
+
+/// One-shot HTTP stub: answers each connection with the next status and
+/// records the request bodies.
+fn stub_api(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    std::thread::spawn(move || {
+        for status in statuses {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        seen.lock().unwrap().push(body.to_string());
+                        break;
+                    }
+                }
+            }
+            let reply = if status == 200 {
+                r#"{"ok":true,"result":{"message_id":9}}"#
+            } else {
+                r#"{"ok":false,"description":"nope"}"#
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, bodies)
+}
+
+#[test]
+fn assistant_key_roundtrips_topic_thread() {
+    assert_eq!(chat_from_assistant_key("tg42"), Some(42));
+    assert_eq!(thread_from_assistant_key("tg42"), None);
+    assert_eq!(chat_from_assistant_key("tg42_t7"), Some(42));
+    assert_eq!(thread_from_assistant_key("tg42_t7"), Some(7));
+    for bad in ["tg42_t", "tg42_t0", "tg42_tx", "tg42_t-3", "tgx_t7"] {
+        assert_eq!(chat_from_assistant_key(bad), None, "{bad}");
+    }
+    with_thread(Some(7), || assert_eq!(assistant_task_key(42), "tg42_t7"));
+    assert_eq!(assistant_task_key(42), "tg42");
+    assert!("tg-1001234567890_t12".len() < 64);
+}
+
+#[test]
+fn private_topic_message_thread_id_isolates_assistant_session_and_echoes_thread_id() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.assistant.enabled = true;
+
+    let main = handle_update(&shared, &priv_msg("hello main")).unwrap();
+    assert_eq!(main[0].thread_id, None);
+    let a = handle_update(&shared, &topic_msg(7, "hello topic a")).unwrap();
+    let b = handle_update(&shared, &topic_msg(8, "hello topic b")).unwrap();
+    assert_eq!(a[0].thread_id, Some(7));
+    assert_eq!(b[0].thread_id, Some(8));
+    for key in ["tg42", "tg42_t7", "tg42_t8"] {
+        assert!(shared.db.get_task(key).unwrap().is_some(), "{key}");
+    }
+
+    // /new inside a topic resets only that topic.
+    shared.db.set_status("tg42_t7", "done").unwrap();
+    let out = handle_update(&shared, &topic_msg(7, "/new")).unwrap();
+    assert!(out[0].text.contains("Fresh chat"), "{}", out[0].text);
+    assert_eq!(out[0].thread_id, Some(7));
+    assert!(shared.db.get_task("tg42_t7").unwrap().is_none());
+    assert!(shared.db.get_task("tg42_t8").unwrap().is_some());
+    assert!(shared.db.get_task("tg42").unwrap().is_some());
+}
+
+#[test]
+fn topic_thread_is_ignored_outside_private_allowlisted_chats() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    let group = json!({"message":{"chat":{"id":42,"type":"supergroup"},"from":{"id":42},
+        "message_thread_id":7,"text":"hi"}});
+    assert!(handle_update(&shared, &group).unwrap().is_empty());
+    let stranger = json!({"message":{"chat":{"id":99,"type":"private"},"from":{"id":99},
+        "message_thread_id":7,"text":"hi"}});
+    assert!(handle_update(&shared, &stranger).unwrap().is_empty());
+    assert!(shared.db.get_task("tg42_t7").unwrap().is_none());
+    // zero / negative thread ids are not topics
+    let zero = topic_msg(0, "hi");
+    assert_eq!(update_thread_id(&zero), None);
+    assert_eq!(update_thread_id(&topic_msg(-5, "hi")), None);
+}
+
+#[test]
+fn topic_callback_reply_echoes_thread_id() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let cb = json!({"callback_query":{"id":"1","data":"st:today","from":{"id":42},
+        "message":{"message_id":5,"message_thread_id":7,"chat":{"id":42,"type":"private"}}}});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|o| o.thread_id == Some(7)));
+}
+
+#[test]
+fn sends_inside_a_topic_carry_message_thread_id() {
+    let (base, bodies) = stub_api(vec![200, 200]);
+    let cfg = TelegramConfig {
+        api_base: base,
+        ..Default::default()
+    };
+    with_thread(Some(7), || {
+        send_message_mode(&cfg, "tok", 42, "hi", None, None).unwrap();
+    });
+    send_message_mode(&cfg, "tok", 42, "main", None, None).unwrap();
+    let b = bodies.lock().unwrap().clone();
+    assert!(b[0].contains("\"message_thread_id\":7"), "{b:?}");
+    assert!(!b[1].contains("message_thread_id"), "{b:?}");
+}
+
+#[test]
+fn draft_stream_throttles_and_falls_back_cleanly() {
+    client::reset_drafts_supported();
+    let now = Instant::now();
+    assert!(draft_due(None, now));
+    assert!(!draft_due(Some(now), now + Duration::from_millis(400)));
+    assert!(draft_due(Some(now), now + Duration::from_millis(1000)));
+    let p = draft_payload(42, 3, "hi", Some("HTML"), Some(7));
+    assert_eq!(p["draft_id"], 3);
+    assert_eq!(p["message_thread_id"], 7);
+    assert_eq!(p["parse_mode"], "HTML");
+    assert!(draft_payload(42, 3, "hi", None, None)
+        .get("message_thread_id")
+        .is_none());
+
+    let (base, bodies) = stub_api(vec![200, 400]);
+    let cfg = TelegramConfig {
+        api_base: base,
+        ..Default::default()
+    };
+    let mut last = None;
+    assert!(send_message_draft(
+        &cfg, "tok", 42, 3, "one", None, &mut last
+    ));
+    // immediate second call is throttled: no request, no state change
+    assert!(!send_message_draft(
+        &cfg, "tok", 42, 3, "two", None, &mut last
+    ));
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    // draft_id 0 is never sent
+    let mut fresh = None;
+    assert!(!send_message_draft(
+        &cfg, "tok", 42, 0, "x", None, &mut fresh
+    ));
+    // Telegram answers 400: fall back and stop trying
+    assert!(!send_message_draft(
+        &cfg, "tok", 42, 3, "three", None, &mut fresh
+    ));
+    assert!(!drafts_supported());
+    let mut again = None;
+    assert!(!send_message_draft(
+        &cfg, "tok", 42, 3, "four", None, &mut again
+    ));
+    assert_eq!(bodies.lock().unwrap().len(), 2);
+    client::reset_drafts_supported();
+    assert_ne!(draft_id_for(0), 0);
+    assert_ne!(draft_id_for(41), draft_id_for(42));
+}
+
+#[test]
+fn stream_drafts_defaults_off() {
+    assert!(!TelegramConfig::default().stream_drafts);
+    let shared = harness_shared_with("stream_drafts = true");
+    assert!(shared.config.read().unwrap().telegram.stream_drafts);
 }

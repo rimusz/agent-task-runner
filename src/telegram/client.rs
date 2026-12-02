@@ -87,8 +87,13 @@ pub(super) fn send_document(
     caption: &str,
 ) -> std::result::Result<(), String> {
     let url = format!("{}/bot{}/sendDocument", api_base(cfg), token);
-    let (ct, body) =
-        crate::telegram_health::multipart_document(chat_id, filename, content, caption);
+    let (ct, body) = crate::telegram_health::multipart_document_in(
+        chat_id,
+        current_thread(),
+        filename,
+        content,
+        caption,
+    );
     crate::util::ureq_agent(SEND_HTTP_TIMEOUT)
         .post(&url)
         .set("Content-Type", &ct)
@@ -128,6 +133,106 @@ pub fn cancel_markup(key: &str) -> Value {
     json!({"inline_keyboard": [[{"text": "Cancel", "callback_data": format!("cx:{key}")}]]})
 }
 
+thread_local! {
+    static OUT_THREAD: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Topic the current send belongs to (set by [`with_thread`]).
+pub(super) fn current_thread() -> Option<i64> {
+    OUT_THREAD.with(|t| t.get())
+}
+
+/// Run `f` so every `sendMessage` / `sendDocument` inside it targets `thread`.
+pub(super) fn with_thread<T>(thread: Option<i64>, f: impl FnOnce() -> T) -> T {
+    let prev = OUT_THREAD.with(|t| t.replace(thread));
+    let out = f();
+    OUT_THREAD.with(|t| t.set(prev));
+    out
+}
+
+/// Minimum gap between `sendMessageDraft` calls for one draft.
+pub(super) const DRAFT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Set once Telegram answers 400/404 to `sendMessageDraft` (older Bot API or
+/// stub); streaming then stays off until restart and callers use the interim
+/// message instead.
+static DRAFTS_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn drafts_supported() -> bool {
+    !DRAFTS_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn reset_drafts_supported() {
+    DRAFTS_UNSUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True when a draft update may go out now (>= 1s since the last one).
+pub(super) fn draft_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= DRAFT_INTERVAL)
+}
+
+pub(super) fn draft_payload(
+    chat_id: i64,
+    draft_id: i64,
+    text: &str,
+    parse_mode: Option<&str>,
+    thread: Option<i64>,
+) -> Value {
+    let mut p = json!({ "chat_id": chat_id, "draft_id": draft_id, "text": text });
+    if let Some(pm) = parse_mode {
+        p["parse_mode"] = json!(pm);
+    }
+    if let Some(t) = thread {
+        p["message_thread_id"] = json!(t);
+    }
+    p
+}
+
+/// `sendMessageDraft` (Bot API 9.3+, private chats): streams `text` into an
+/// ephemeral draft. `draft_id` must be non-zero and stable for one stream.
+/// Throttled to one call per second via `last`. Returns `true` when the draft
+/// was sent; `false` means skipped (throttled), unsupported or failed, so the
+/// caller keeps using the interim message.
+pub(super) fn send_message_draft(
+    cfg: &TelegramConfig,
+    token: &str,
+    chat_id: i64,
+    draft_id: i64,
+    text: &str,
+    parse_mode: Option<&str>,
+    last: &mut Option<Instant>,
+) -> bool {
+    let now = Instant::now();
+    if draft_id == 0 || !drafts_supported() || !draft_due(*last, now) {
+        return false;
+    }
+    *last = Some(now);
+    let url = format!("{}/bot{}/sendMessageDraft", api_base(cfg), token);
+    let payload = draft_payload(chat_id, draft_id, text, parse_mode, current_thread());
+    match crate::util::ureq_agent(Duration::from_secs(10))
+        .post(&url)
+        .send_json(payload)
+    {
+        Ok(_) => true,
+        Err(ureq::Error::Status(code, _)) => {
+            if code == 400 || code == 404 {
+                DRAFTS_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            tracing::debug!("telegram sendMessageDraft HTTP {code}; using interim message");
+            false
+        }
+        Err(e) => {
+            tracing::debug!(
+                "telegram sendMessageDraft failed: {}",
+                redact(&e.to_string(), token)
+            );
+            false
+        }
+    }
+}
+
 pub(super) fn send_message(
     cfg: &TelegramConfig,
     token: &str,
@@ -158,6 +263,9 @@ pub(super) fn send_message_mode(
     }
     if let Some(pm) = parse_mode {
         payload["parse_mode"] = json!(pm);
+    }
+    if let Some(t) = current_thread() {
+        payload["message_thread_id"] = json!(t);
     }
     let agent = crate::util::ureq_agent(SEND_HTTP_TIMEOUT);
     let mut message_id = None;
@@ -275,7 +383,10 @@ pub const INTERIM_PREFIX: &str = "⏳";
 const THINKING_NAME_FALLBACK: &str = "Atr";
 
 pub(super) fn interim_meta_key(chat: i64) -> String {
-    format!("telegram_interim:{chat}")
+    match current_thread() {
+        Some(t) => format!("telegram_interim:{chat}:t{t}"),
+        None => format!("telegram_interim:{chat}"),
+    }
 }
 
 /// Short label for a provider: `claude (opus)` or just `claude`.
@@ -336,6 +447,11 @@ pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
 /// Send an outgoing message; interim assistant messages are tracked so they
 /// can be edited when a provider is chosen and when the reply arrives.
 pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
+    let thread = o.thread_id;
+    with_thread(thread, || send_outgoing_inner(shared, cfg, o));
+}
+
+fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
     let Some(token) = bot_token(cfg) else {
         return;
     };
@@ -422,6 +538,12 @@ pub(super) fn interim_get(shared: &Shared, chat: i64) -> Option<(i64, i64, Strin
 
 /// Called by the scheduler once a provider is picked for an assistant turn.
 pub fn assistant_started(shared: &Shared, key: &str, provider: &str) {
+    with_thread(thread_from_assistant_key(key), || {
+        assistant_started_inner(shared, key, provider)
+    });
+}
+
+fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
     let Some(chat) = chat_from_assistant_key(key) else {
         return;
     };

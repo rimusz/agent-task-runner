@@ -228,6 +228,8 @@ pub struct TelegramConfig {
     pub notify_interval: Duration,
     pub daily_summary: String,
     pub api_base: String,
+    /// `[telegram] stream_drafts`: live `sendMessageDraft` while the assistant works.
+    pub stream_drafts: bool,
     pub assistant: TelegramAssistant,
     pub host_dir: String,
     pub deny: TelegramDeny,
@@ -249,6 +251,7 @@ impl Default for TelegramConfig {
             notify_interval: Duration::from_secs(20),
             daily_summary: String::new(),
             api_base: String::new(),
+            stream_drafts: false,
             assistant: TelegramAssistant::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
@@ -1179,6 +1182,7 @@ impl Config {
                         .unwrap_or(Duration::from_secs(20)),
                     daily_summary: t.daily_summary,
                     api_base: t.api_base,
+                    stream_drafts: t.stream_drafts,
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
                         provider: t.assistant.provider,
