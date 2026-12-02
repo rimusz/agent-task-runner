@@ -152,7 +152,7 @@ where the keyring is locked.
 3. Permissions (this repo):
    - **Contents** — Read and write (`git clone`, `git push` of task branches)
    - **Issues** — Read and write (`gh issue list/view/comment/edit`, `gh label create`)
-   - **Pull requests** — Read and write (`gh pr create`, `gh pr comment`)
+   - **Pull requests** — Read and write (`gh pr list/create`, `gh pr comment`)
    - **Workflows** — Read and write, only if tasks push changes under `.github/workflows`
    - **Metadata** — Read (always required)
 
