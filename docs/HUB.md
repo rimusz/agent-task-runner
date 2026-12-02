@@ -30,7 +30,7 @@ sequenceDiagram
 
 **Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
-**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller. It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
+**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller (lists both issues and pull requests via `gh issue list` and `gh pr list`). It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
 
 ## Labels
 
