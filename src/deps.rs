@@ -181,6 +181,34 @@ pub fn hold_dependents(db: &Db, failed_key: &str) -> Result<Vec<(String, String)
     Ok(out)
 }
 
+/// A halted dependency was retried: put every task held behind it (directly or
+/// through a chain of held tasks) back to `queued`, so the scheduler re-checks
+/// them. They wait while the dependency runs, start when it succeeds and are
+/// held again by `hold_dependents` if it fails again. Returns released keys.
+pub fn release_dependents(db: &Db, retried_key: &str) -> Result<Vec<String>> {
+    let held: Vec<Task> = db
+        .list_all_tasks()?
+        .into_iter()
+        .filter(|t| t.status == "held" && !t.deps.is_empty())
+        .collect();
+    let mut released: Vec<String> = Vec::new();
+    let mut frontier = vec![retried_key.to_string()];
+    while let Some(dep) = frontier.pop() {
+        for t in &held {
+            if t.key == retried_key || released.contains(&t.key) {
+                continue;
+            }
+            if split_deps(&t.deps).contains(&dep) {
+                db.set_status(&t.key, "queued")?;
+                db.clear_hold(&t.key)?;
+                released.push(t.key.clone());
+                frontier.push(t.key.clone());
+            }
+        }
+    }
+    Ok(released)
+}
+
 /// Serde helper: `after = "a"`, `"a, b"`, or a list.
 pub fn de_after<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
 where

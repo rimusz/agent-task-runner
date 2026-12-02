@@ -399,6 +399,8 @@ dependency is `done` or `waiting`. A missing, failed, cancelled, or already
 dashboard show the reason; notify fires once. Cycles and unknown keys are
 rejected at create time. `atr retry <key>` on a held task clears the hold and
 the `after` list so it can run anyway.
+Retrying the failed dependency releases its held dependents (and chained
+holds) back to `queued`; they run once it succeeds and are re-held if it fails again.
 
 ## Host CPU / memory gate
 
