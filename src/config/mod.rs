@@ -30,15 +30,17 @@ use defaults::{
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
     default_retry_backoff, default_review_rounds, default_review_turns, default_run_timeout,
-    default_selfheal_artifact, default_selfheal_check_interval, default_selfheal_disk,
-    default_selfheal_health_dir, default_selfheal_interval, default_selfheal_locks,
-    default_selfheal_slot_grace, default_selfheal_stuck, default_selfheal_summaries,
-    default_shadow_parallel, default_shadow_token_env, default_shadow_verify_mode,
-    default_shell_timeout, default_skip_at, default_state_db, default_status_inject_chars,
-    default_system_prompt, default_task_prefix, default_task_timeout, default_tg_notify,
-    default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true, default_update_repo,
-    default_verify_output, default_verify_retries, default_verify_timeout, default_version_args,
-    default_worktree_root, resolve_host_dir,
+    default_selfcheck_assign_after, default_selfcheck_held_after, default_selfcheck_interval,
+    default_selfcheck_slot_idle, default_selfcheck_stall_after, default_selfheal_artifact,
+    default_selfheal_check_interval, default_selfheal_disk, default_selfheal_health_dir,
+    default_selfheal_interval, default_selfheal_locks, default_selfheal_slot_grace,
+    default_selfheal_stuck, default_selfheal_summaries, default_shadow_parallel,
+    default_shadow_token_env, default_shadow_verify_mode, default_shell_timeout, default_skip_at,
+    default_state_db, default_status_inject_chars, default_system_prompt, default_task_prefix,
+    default_task_timeout, default_tg_notify, default_tg_prefix, default_tg_token_env,
+    default_tincan_bin, default_true, default_update_repo, default_verify_output,
+    default_verify_retries, default_verify_timeout, default_version_args, default_worktree_root,
+    resolve_host_dir,
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
@@ -51,15 +53,16 @@ pub use provider::{
     KindDefaults, Provider, ProviderHealth, QuotaUnit, QuotaWindow,
 };
 use raw::{
-    parse_host, parse_label_policy, parse_retry, parse_selfheal, parse_telegram_agent, parse_tincan,
+    parse_host, parse_label_policy, parse_retry, parse_selfcheck, parse_selfheal,
+    parse_telegram_agent, parse_tincan,
 };
 pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
     RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
     RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
-    RawSelfheal, RawShadow, RawSource, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory,
-    RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawVerify,
-    RawVerifyRepo,
+    RawSelfcheck, RawSelfheal, RawShadow, RawSource, RawTelegram, RawTelegramAgent,
+    RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi,
+    RawUpdate, RawVerify, RawVerifyRepo,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -348,6 +351,8 @@ pub struct Config {
     pub workers: Vec<crate::hub_config::WorkerEntry>,
     /// Automatic reaper, sealed-summary settle, cleanup, and health file.
     pub selfheal: SelfhealConfig,
+    /// `[selfcheck]`: periodic stuck-work sweep (detect, safe fix, alert once).
+    pub selfcheck: SelfcheckConfig,
     /// Omit = overflow on cap only when the task did not pin a provider.
     pub overflow_on_cap: Option<bool>,
     /// Extra directories (besides the worktree) whose recent file writes count
@@ -542,6 +547,33 @@ impl Default for SelfhealConfig {
             lock_files: default_selfheal_locks(),
             prune_dirs: Vec::new(),
             summary_names: default_selfheal_summaries(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfcheckConfig {
+    pub enabled: bool,
+    pub fix: bool,
+    pub alert: bool,
+    pub interval: Duration,
+    pub stall_after: Duration,
+    pub held_after: Duration,
+    pub assign_after: Duration,
+    pub slot_idle: Duration,
+}
+
+impl Default for SelfcheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fix: true,
+            alert: true,
+            interval: Duration::from_secs(10 * 60),
+            stall_after: Duration::from_secs(30 * 60),
+            held_after: Duration::from_secs(10 * 60),
+            assign_after: Duration::from_secs(30 * 60),
+            slot_idle: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -1378,6 +1410,7 @@ impl Config {
             workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
             hub,
             selfheal: parse_selfheal(raw.selfheal)?,
+            selfcheck: parse_selfcheck(raw.selfcheck)?,
             repos: {
                 let mut seen = std::collections::BTreeSet::new();
                 raw.repos

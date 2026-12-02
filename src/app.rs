@@ -1144,6 +1144,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let kw = shared.clone();
     let heal = shared.clone();
     let hub = shared.clone();
+    let check = shared.clone();
 
     // Dropped on every exit, including an HTTP error. Main already selects on
     // SIGTERM and Ctrl-C (`shutdown_signal`); this guard reaps in-flight
@@ -1160,6 +1161,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = crate::inbox::poll_loop(inbox) => {}
         _ = crate::gc::daily_loop(gc) => {}
         _ = crate::selfheal::selfheal_loop(heal) => {}
+        _ = crate::selfcheck::run_loop(check) => {}
         _ = sighup_loop(hup) => {}
         _ = gated(role.runs_tasks(), crate::keepwarm::keepwarm_loop(kw)) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
@@ -1239,6 +1241,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let heal = shared.clone();
     tokio::spawn(async move {
         crate::selfheal::selfheal_loop(heal).await;
+    });
+    let check = shared.clone();
+    tokio::spawn(async move {
+        crate::selfcheck::run_loop(check).await;
     });
     let auth = shared.clone();
     tokio::spawn(async move {

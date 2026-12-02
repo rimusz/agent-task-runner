@@ -421,6 +421,21 @@ rejected at create time. `atr retry <key>` on a held task clears the hold and
 the `after` list so it can run anyway.
 Retrying the failed dependency releases its held dependents (and chained
 holds) back to `queued`; they run once it succeeds and are re-held if it fails again.
+If the dependency recovers some other way, the `[selfcheck]` sweep releases
+the held task after `held_after` (default 10m).
+
+## Self-check sweep
+
+Every `[selfcheck] interval` (default 10m) serve sweeps for stuck work: a live
+run with no output (stall), a provider in cooldown or degraded, a task held
+after its dependency recovered, a hub worker whose `/status` is unreachable, a
+hub lane that no worker picked up, a finished task's dirty pool slot, and the
+HTTP listener. It fixes what is safe (resume the stall once, release the hold,
+request a lane reassign once, save and clean the slot) and sends one
+de-duplicated Telegram alert plus, in hub mode, one Tincan wake to the repo's
+`notify_agent` for the rest. Each worker sweeps its own tasks; the hub also
+checks its workers and lanes. The last sweep is kept in the state DB and shown
+by `atr doctor --live`. Details: [CONFIG.md](CONFIG.md#self-check-selfcheck).
 
 ## Host CPU / memory gate
 
