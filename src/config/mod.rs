@@ -652,6 +652,9 @@ pub const WALL_CLOCK_CAP_REASON: &str = "wall_clock_cap";
 
 /// Run outcome when `run_timeout` fires. Distinct from heartbeat `stalled`.
 pub const RUN_TIMEOUT_OUTCOME: &str = "run_timeout";
+/// Run outcome when a proof lane's evidence records a hard flow failure
+/// (e.g. `lanes.txt` `stopped on <flow>`) and atr stops the run early.
+pub const PROOF_HARD_FAIL_OUTCOME: &str = "proof_hard_fail";
 /// Default `[github] label`. Existing configs keep whatever they already set.
 pub const DEFAULT_GITHUB_LABEL: &str = "for:atr";
 

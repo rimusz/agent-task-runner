@@ -2064,6 +2064,37 @@ fn owner_reassign_moves_a_running_remote_lane_and_reset_forgets_the_cycle() {
 }
 
 #[test]
+fn lane_outcome_treats_proof_hard_fail_as_failed() {
+    let mut t1 = task(
+        "nixer-app-356-android",
+        356,
+        "failed",
+        crate::config::PROOF_HARD_FAIL_OUTCOME,
+    );
+    t1["why"] = json!("proof hard flow failure: android stopped on customer.smoke smoke FAIL rc=1");
+    let st1 = status(&[], vec![t1]);
+    let (k1, o1) = lane_outcome(&st1, "nixer-app", 356, Some("android"));
+    assert_eq!(k1.as_deref(), Some("nixer-app-356-android"));
+    assert!(
+        matches!(o1, LaneOutcome::Failed(ref msg) if msg.contains("stopped on customer.smoke")),
+        "{o1:?}"
+    );
+
+    let t2 = task(
+        "nixer-app-356-android",
+        356,
+        "waiting",
+        crate::config::PROOF_HARD_FAIL_OUTCOME,
+    );
+    let st2 = status(&[], vec![t2]);
+    let (_, o2) = lane_outcome(&st2, "nixer-app", 356, Some("android"));
+    assert_eq!(
+        o2,
+        LaneOutcome::Failed(crate::config::PROOF_HARD_FAIL_OUTCOME.into())
+    );
+}
+
+#[test]
 fn ack_timeout_reassign_records_event_notifies_repo_agent_and_keeps_sig_stable() {
     let mut r = rig("");
     r.cfg.repos[0].notify_agent = "termo".into();
