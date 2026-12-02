@@ -221,6 +221,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         }];
     }
     parts
@@ -232,6 +233,7 @@ fn pages(chat: i64, body: &str) -> Vec<Outgoing> {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         })
         .collect()
 }
@@ -244,6 +246,7 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }]
 }
 
@@ -390,6 +393,7 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 

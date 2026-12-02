@@ -1,8 +1,14 @@
 use super::*;
 use anyhow::bail;
 
+/// Session key for `chat`. Inside a private-chat topic (see [`with_thread`])
+/// each topic gets its own session: `tg<chat>_t<thread>`; the main thread
+/// stays `tg<chat>`.
 pub fn assistant_task_key(chat: i64) -> String {
-    format!("{ASSISTANT_PREFIX}{chat}")
+    match current_thread() {
+        Some(t) => format!("{ASSISTANT_PREFIX}{chat}_t{t}"),
+        None => format!("{ASSISTANT_PREFIX}{chat}"),
+    }
 }
 
 pub fn is_assistant_key(key: &str) -> bool {
@@ -10,7 +16,20 @@ pub fn is_assistant_key(key: &str) -> bool {
 }
 
 pub fn chat_from_assistant_key(key: &str) -> Option<i64> {
-    key.strip_prefix(ASSISTANT_PREFIX)?.parse().ok()
+    let rest = key.strip_prefix(ASSISTANT_PREFIX)?;
+    match rest.split_once("_t") {
+        Some((chat, thread)) => {
+            thread.parse::<i64>().ok().filter(|t| *t > 0)?;
+            chat.parse().ok()
+        }
+        None => rest.parse().ok(),
+    }
+}
+
+/// Topic of a `tg<chat>_t<thread>` key; `None` for the main-thread session.
+pub fn thread_from_assistant_key(key: &str) -> Option<i64> {
+    chat_from_assistant_key(key)?;
+    key.rsplit_once("_t")?.1.parse().ok()
 }
 
 /// Stable assistant prefix: today's suffix, plus the agent persona only when
@@ -93,6 +112,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     if rest.is_empty() {
@@ -103,6 +123,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     if !cfg.telegram.assistant.enabled {
@@ -182,6 +203,7 @@ pub(super) fn handle_new(shared: &Shared, chat: i64) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         },
         Err(e) => fail(chat, e),
     }
@@ -226,6 +248,7 @@ fn assistant_picker(shared: &Shared, chat: i64) -> Outgoing {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -247,6 +270,7 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
@@ -257,6 +281,7 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let mut card = assistant_picker(shared, chat);
@@ -274,6 +299,7 @@ pub(super) fn clear_assistant_pin(shared: &Shared, chat: i64) -> Outgoing {
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let mut card = assistant_picker(shared, chat);
@@ -296,6 +322,7 @@ pub(super) fn handle_assistant_callback(
             edit_message_id: message_id,
             callback_toast: Some("Invalid".into()),
             task_key: None,
+            thread_id: None,
         };
     }
     let which = &data[3..];
@@ -314,6 +341,7 @@ pub(super) fn handle_assistant_callback(
             edit_message_id: None,
             callback_toast: Some("Unknown".into()),
             task_key: None,
+            thread_id: None,
         },
     };
     if out.edit_message_id.is_none() {
@@ -424,6 +452,7 @@ pub(super) fn handle_assistant(
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             }
         }
         Err(e) => fail(chat, e),
@@ -504,6 +533,17 @@ pub(super) fn strip_atr_lines(text: &str) -> String {
 
 /// Build the outgoing assistant reply (text + Confirm buttons). Public for tests.
 pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -> Vec<Outgoing> {
+    let thread = thread_from_assistant_key(key);
+    let mut outs = with_thread(thread, || {
+        assistant_reply_inner(shared, key, run_id, outcome)
+    });
+    for o in &mut outs {
+        o.thread_id = o.thread_id.or(thread);
+    }
+    outs
+}
+
+fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) -> Vec<Outgoing> {
     let Some(chat) = chat_from_assistant_key(key) else {
         return Vec::new();
     };
@@ -520,6 +560,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         }];
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
@@ -557,6 +598,7 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }];
     for cmd in cmds {
         if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
@@ -571,6 +613,12 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
 }
 
 pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
+    with_thread(thread_from_assistant_key(key), || {
+        deliver_assistant_result_inner(shared, key, run_id, outcome)
+    });
+}
+
+fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let footer = if let Some(chat) = chat_from_assistant_key(key) {
         let provider = inflight_provider(shared, key);

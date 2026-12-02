@@ -389,6 +389,17 @@ pub fn multipart_document(
     content: &[u8],
     caption: &str,
 ) -> (String, Vec<u8>) {
+    multipart_document_in(chat_id, None, filename, content, caption)
+}
+
+/// Same as [`multipart_document`], optionally posting into a private-chat topic.
+pub fn multipart_document_in(
+    chat_id: i64,
+    thread: Option<i64>,
+    filename: &str,
+    content: &[u8],
+    caption: &str,
+) -> (String, Vec<u8>) {
     let boundary = format!("atr{:x}", Timestamp::now().as_nanosecond());
     let mut b: Vec<u8> = Vec::new();
     let mut field = |name: &str, val: &str| {
@@ -400,6 +411,9 @@ pub fn multipart_document(
         );
     };
     field("chat_id", &chat_id.to_string());
+    if let Some(t) = thread {
+        field("message_thread_id", &t.to_string());
+    }
     if !caption.is_empty() {
         field("caption", caption);
     }

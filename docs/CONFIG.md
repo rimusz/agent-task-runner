@@ -337,6 +337,12 @@ allowed_chat_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
 # Live Mini: only problems.
 events = ["failed", "needs_attention", "stalled"]
+# Default false. true streams the assistant's partial reply into a Telegram
+# `sendMessageDraft` while a turn runs (Bot API 9.3+, private chats, at most
+# one update per second). If Telegram rejects it (400/404) atr stops trying and
+# keeps the normal "thinking" message. Private-chat forum topics need no config:
+# each topic (`message_thread_id`) gets its own assistant session `tg<chat>_t<id>`.
+# stream_drafts = true
 # Plain-dir ops workspace for `/add host` (created if missing). Not a git
 # worktree; separate from repo worktrees and the assistant throwaway repo.
 # `mini_dir` is still accepted as a deprecated alias; host_dir wins if both set.

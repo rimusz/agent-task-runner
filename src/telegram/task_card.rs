@@ -21,6 +21,7 @@ fn outgoing(chat: i64, text: String, markup: Option<Value>, edit: Option<i64>) -
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 

@@ -57,6 +57,7 @@ pub(super) fn handle_providers<'a>(
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let path = &shared.config_path;
@@ -205,6 +206,7 @@ pub(super) fn handle_config<'a>(
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
+                    thread_id: None,
                 },
                 Err(e) => fail(chat, e),
             }
@@ -236,6 +238,7 @@ pub(super) fn usage(chat: i64, text: &str) -> Outgoing {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -247,6 +250,7 @@ pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -272,6 +276,7 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -285,6 +290,7 @@ fn settled(chat: i64, message_id: Option<i64>, text: String, toast: &str) -> Out
         edit_message_id: message_id,
         callback_toast: Some(toast.to_string()),
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -297,6 +303,7 @@ fn memory_forget_button(shared: &Shared, chat: i64, n: &str, message_id: Option<
             edit_message_id: message_id,
             callback_toast: Some("Invalid".into()),
             task_key: None,
+            thread_id: None,
         };
     };
     if n == 0 {
@@ -307,6 +314,7 @@ fn memory_forget_button(shared: &Shared, chat: i64, n: &str, message_id: Option<
             edit_message_id: message_id,
             callback_toast: Some("Invalid".into()),
             task_key: None,
+            thread_id: None,
         };
     }
     let pages = crate::tgagent::try_pages(shared, chat, &format!("/forget {n}"));
@@ -318,6 +326,7 @@ fn memory_forget_button(shared: &Shared, chat: i64, n: &str, message_id: Option<
             edit_message_id: message_id,
             callback_toast: Some("Off".into()),
             task_key: None,
+            thread_id: None,
         };
     };
     page.callback_toast = Some("Confirm to forget".into());
@@ -337,6 +346,7 @@ fn interrupt_task_button(
         edit_message_id: message_id,
         callback_toast: Some("Invalid".into()),
         task_key: None,
+        thread_id: None,
     };
     if key.is_empty()
         || key.len() > 60
@@ -353,6 +363,7 @@ fn interrupt_task_button(
             edit_message_id: message_id,
             callback_toast: Some("Unknown".into()),
             task_key: None,
+            thread_id: None,
         };
     }
     let text = match shared.interrupt_live(key) {
@@ -370,6 +381,7 @@ fn interrupt_task_button(
         edit_message_id: message_id,
         callback_toast: Some("Interrupt".into()),
         task_key: None,
+        thread_id: None,
     }
 }
 
@@ -387,6 +399,7 @@ pub(super) fn handle_callback(
             edit_message_id: message_id,
             callback_toast: Some("Invalid".into()),
             task_key: None,
+            thread_id: None,
         };
     }
     if data.starts_with("as:") {
@@ -415,6 +428,7 @@ pub(super) fn handle_callback(
             edit_message_id: None,
             callback_toast: Some("Running doctor".into()),
             task_key: None,
+            thread_id: None,
         };
     }
     if let Some(key) = data.strip_prefix("cx:") {
@@ -427,6 +441,7 @@ pub(super) fn handle_callback(
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
+                thread_id: None,
             };
         }
         let text = match shared.cancel(key, false) {
@@ -440,6 +455,7 @@ pub(super) fn handle_callback(
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
+            thread_id: None,
         };
     }
     let mut parts = data.split(':');
