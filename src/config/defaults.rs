@@ -117,6 +117,21 @@ pub(super) fn default_host_mem() -> u64 {
     512
 }
 
+pub(super) fn default_selfcheck_interval() -> String {
+    "10m".into()
+}
+pub(super) fn default_selfcheck_stall_after() -> String {
+    "30m".into()
+}
+pub(super) fn default_selfcheck_held_after() -> String {
+    "10m".into()
+}
+pub(super) fn default_selfcheck_assign_after() -> String {
+    "30m".into()
+}
+pub(super) fn default_selfcheck_slot_idle() -> String {
+    "1h".into()
+}
 pub(super) fn default_selfheal_interval() -> String {
     "30s".into()
 }

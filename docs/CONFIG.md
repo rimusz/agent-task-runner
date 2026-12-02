@@ -836,6 +836,49 @@ Serve runs this on `interval` so the hand-run operator bot can stay frozen.
 actions. Every action is logged at INFO with task key and reason.
 `enabled = false` turns the loop off.
 
+### Self-check (`[selfcheck]`)
+
+```toml
+[selfcheck]
+enabled = true
+interval = "10m"
+fix = true            # false = detect and alert only
+alert = true          # false = record only (atr doctor --live)
+stall_after = "30m"
+held_after = "10m"
+assign_after = "30m"
+slot_idle = "1h"
+```
+
+Serve runs one sweep a minute after start, then every `interval`. It looks
+for stuck work, applies the safe fix, and alerts once for the rest.
+
+| Check | Finds | Safe fix |
+|-------|-------|----------|
+| `stall` | A live (PID alive) serve-owned run with no output or liveness touch for `max(stall_after, provider heartbeat_timeout)` | Stop the turn and resume the same session with a continue prompt, **once** per task. A second stall alerts. |
+| `held` | A task `held` behind `after` deps that are no longer failed (done, retried, or running again), held longer than `held_after` | Put it back to `queued`; the scheduler re-checks its deps. |
+| `provider` | An enabled provider in cooldown (limited) or degraded (failing) | none: alert |
+| `worker` | Hub mode: a remote `[[worker]]` whose `/status` does not answer | none: alert |
+| `assignment` | Hub mode: a lane the hub assigned, with no task on the worker after `assign_after` | Remote lane not moved yet: mark it for reassignment (same as `/hub reassign`); the hub moves it on its next poll. A local lane or one already moved alerts. |
+| `slot` | A pool slot (`.atr/wt/...`) whose tasks are all done, failed, or cancelled, idle for `slot_idle`, with uncommitted changes | Save the changes under `refs/atr/leftover/<slot>-<ts>`, then `reset --hard` and `clean -fd`. |
+| `listener` | This serve's HTTP `listen` does not answer a TCP connect (skipped on port 0) | none: alert |
+
+A dead PID is not a stall: `[selfheal]` reaps it. Tasks that are queued,
+running, held, idle (`waiting`), needing attention, or in flight keep their
+slot untouched.
+
+**Alerts.** Problems the sweep cannot fix go out as one Telegram message per
+sweep (only problems not alerted before) and, with `[hub] enabled` and
+`[notify.tincan] enabled`, one urgent Tincan wake per agent: the repo's
+`notify_agent` for a repo problem, else `[hub] notify_agent`. A problem
+alerts again only after a sweep where it was gone.
+
+**Viewing.** `atr doctor --live [--json]` prints the last sweep from the
+state DB (age, host, fixed and open per check) and probes `listen` from the
+CLI. The sweep line is FAIL when the last sweep is older than
+`2 × interval + 1m` (serve down or the loop stopped), and the listener line
+is FAIL when `listen` does not answer. Exit 1 on any FAIL.
+
 ### Host resource gate
 
 ```toml
