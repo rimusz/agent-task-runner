@@ -321,6 +321,10 @@ enum Cmd {
         /// Per-turn timeout for --probe (e.g. 90s, 3m).
         #[arg(long, default_value = "120s", requires = "probe")]
         probe_timeout: String,
+        /// Show the last self-check sweep (stuck work found, fixed, alerted)
+        /// and probe the serve listener, instead of the full doctor.
+        #[arg(long, conflicts_with_all = ["cache", "probe"])]
+        live: bool,
     },
     /// Self-heal reaper, sealed-summary settle, cleanup, and health file.
     Selfheal {
@@ -1454,7 +1458,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             probe,
             probe_providers,
             probe_timeout,
+            live,
         } => {
+            if live {
+                let cfg = load_config(&path)?;
+                let db = atr::db::Db::open(&cfg.state_db)?;
+                let report = atr::selfcheck::live_report(&cfg, &db);
+                if json {
+                    println!("{}", report.to_json());
+                } else {
+                    print!("{}", report.format());
+                }
+                return Ok(if report.ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
             let probe_opts = if probe {
                 Some(atr::probe::ProbeOpts {
                     providers: probe_providers,

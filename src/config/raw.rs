@@ -115,6 +115,9 @@ pub struct RawConfig {
     /// Automatic reaper, sealed-summary settle, cleanup, and health file.
     #[serde(default)]
     pub selfheal: RawSelfheal,
+    /// Periodic self-check sweep: detect stuck work, fix what is safe, alert once.
+    #[serde(default)]
+    pub selfcheck: RawSelfcheck,
     /// Opt-in hub mode (`docs/HUB.md`). Off unless `enabled = true`.
     #[serde(default)]
     pub hub: crate::hub_config::RawHub,
@@ -981,6 +984,65 @@ pub(super) fn parse_selfheal(raw: RawSelfheal) -> Result<SelfhealConfig> {
         } else {
             names
         },
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawSelfcheck {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Apply the safe auto-actions. `false` = detect and alert only.
+    #[serde(default = "default_true")]
+    pub fix: bool,
+    /// Telegram alert plus hub notify for what it cannot fix.
+    #[serde(default = "default_true")]
+    pub alert: bool,
+    #[serde(default = "default_selfcheck_interval")]
+    pub interval: String,
+    /// Live run with no output or liveness progress for this long is stalled.
+    #[serde(default = "default_selfcheck_stall_after")]
+    pub stall_after: String,
+    /// Held task whose dependency is no longer failed, for this long.
+    #[serde(default = "default_selfcheck_held_after")]
+    pub held_after: String,
+    /// Hub lane assigned to a worker that shows no task for this long.
+    #[serde(default = "default_selfcheck_assign_after")]
+    pub assign_after: String,
+    /// Finished task's pool slot left dirty and idle for this long.
+    #[serde(default = "default_selfcheck_slot_idle")]
+    pub slot_idle: String,
+}
+
+impl Default for RawSelfcheck {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fix: true,
+            alert: true,
+            interval: default_selfcheck_interval(),
+            stall_after: default_selfcheck_stall_after(),
+            held_after: default_selfcheck_held_after(),
+            assign_after: default_selfcheck_assign_after(),
+            slot_idle: default_selfcheck_slot_idle(),
+        }
+    }
+}
+
+pub(super) fn parse_selfcheck(raw: RawSelfcheck) -> Result<SelfcheckConfig> {
+    let dur = |s: &str, fallback: &str, what: &str| -> Result<Duration> {
+        let t = s.trim();
+        parse_duration(if t.is_empty() { fallback } else { t })
+            .with_context(|| format!("[selfcheck] {what}"))
+    };
+    Ok(SelfcheckConfig {
+        enabled: raw.enabled,
+        fix: raw.fix,
+        alert: raw.alert,
+        interval: dur(&raw.interval, "10m", "interval")?,
+        stall_after: dur(&raw.stall_after, "30m", "stall_after")?,
+        held_after: dur(&raw.held_after, "10m", "held_after")?,
+        assign_after: dur(&raw.assign_after, "30m", "assign_after")?,
+        slot_idle: dur(&raw.slot_idle, "1h", "slot_idle")?,
     })
 }
 

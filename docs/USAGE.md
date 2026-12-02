@@ -233,6 +233,7 @@ atr usage --plan
 atr usage --plan --json
 atr logs -f
 atr doctor
+atr doctor --live
 atr selfheal status
 atr cancel my-task --force
 atr retry my-task
