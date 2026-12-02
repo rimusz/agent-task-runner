@@ -214,6 +214,30 @@ impl Default for TelegramAgent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TelegramAlerts {
+    #[default]
+    All,
+    Failures,
+}
+
+impl TelegramAlerts {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(Self::All),
+            "failures" => Ok(Self::Failures),
+            other => bail!("unknown telegram.alerts value {other:?}; expected all or failures"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Failures => "failures",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TelegramConfig {
     pub enabled: bool,
@@ -222,6 +246,7 @@ pub struct TelegramConfig {
     pub allowed_user_ids: Vec<i64>,
     /// Canonical event names. Empty = send every task event.
     pub events: Vec<String>,
+    pub alerts: TelegramAlerts,
     pub token_file: String,
     pub chat_id_file: String,
     pub prefix: String,
@@ -245,6 +270,7 @@ impl Default for TelegramConfig {
             allowed_chat_ids: Vec::new(),
             allowed_user_ids: Vec::new(),
             events: Vec::new(),
+            alerts: TelegramAlerts::All,
             token_file: String::new(),
             chat_id_file: String::new(),
             prefix: default_tg_prefix(),
@@ -1171,6 +1197,7 @@ impl Config {
                     allowed_chat_ids: t.allowed_chat_ids,
                     allowed_user_ids: t.allowed_user_ids,
                     events: crate::notify::parse_event_names(&t.events)?,
+                    alerts: TelegramAlerts::parse(&t.alerts)?,
                     token_file: t.token_file,
                     chat_id_file: t.chat_id_file,
                     prefix: if t.prefix.is_empty() {

@@ -330,9 +330,29 @@ work.
 
 The bot is private-chat only (`chat.type == private`; `from.id` must be
 allowed). Outbound text goes through `redact_secrets`. `[telegram] events`
-filters task notifies; command replies, health, token-expiry and the daily
-summary stay unfiltered. There is no `/sh` and no Telegram path that execs
+filters task notifies, and `[telegram] alerts = "failures"` keeps only
+`failed`, `needs_attention`, `held`, and cap-exhausted alerts (`all` is the
+default); command replies, health, token-expiry and the daily summary stay
+unfiltered. There is no `/sh` and no Telegram path that execs
 a shell.
+
+Scheduler task alerts render as short plain-words cards (3–6 lines): state in
+words, task title with issue/PR links, a `Why:` line (including changed test
+files with `+A/-D` line counts for `tests_modified`), `<host> · <provider>/<model> · ran <dur> · try N/M`,
+and a `Next:` line with the exact command (`/approve <key>`, `/retry <key>`,
+`/task <key>`, `/diff <key>`, `/cancel <key>`). Repeated alerts for the same
+task and state are suppressed for 6 hours (or until the task transitions to a
+new state), and batched messages group cards from the same task chain together
+while dropping exact duplicates. `/approve <key>` is Confirm-gated on a
+`needs_attention` task: it keeps the agent's test edits (`protect_tests_skip`),
+queues a short note, and re-runs the task.
+
+On a hub with remote `[[worker]]` entries, `/status` appends an **Other hosts**
+section by polling each enabled remote worker's `/status` in parallel (3s
+timeout), showing running, waiting, held, and needs-you tasks with their reason
+and PR/issue link (or `unreachable`). Setting `[telegram] daily_summary = "04:00 UTC"`
+sends a morning digest with **Needs you**, **Still open**, and **Done** task
+lists (with links) plus provider usage.
 
 `/add [repo|host] [--provider P] [--model M] [--agent A] [--labels a,b] <prompt>` parses
 flags, then posts Confirm (workspace, provider, model, agent, prompt

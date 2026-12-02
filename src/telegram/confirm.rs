@@ -489,6 +489,10 @@ pub(super) fn handle_callback(
             Ok(()) => format!("retried {key}"),
             Err(e) => format!("retry failed: {e:#}"),
         },
+        Action::Approve { key } => match approve_task(shared, &key) {
+            Ok(()) => format!("approved {key} (test edits kept; queued for re-run)"),
+            Err(e) => format!("approve failed: {e:#}"),
+        },
         Action::Pause => {
             shared.set_intake_paused(true);
             "intake paused".into()
@@ -674,4 +678,28 @@ pub(super) fn apply_edit(shared: &Shared, f: impl FnOnce() -> Result<String>) ->
 
 pub(super) fn retry_task(shared: &Shared, key: &str) -> Result<()> {
     shared.retry(key)
+}
+
+pub(super) fn approve_task(shared: &Shared, key: &str) -> Result<()> {
+    let Some(t) = shared.db.get_task(key)? else {
+        anyhow::bail!("unknown task {key}");
+    };
+    if t.status == "running" || crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+        anyhow::bail!("task {key} is running");
+    }
+    if t.status != "needs_attention" {
+        anyhow::bail!("task {key} is {}, not needs_attention", t.status);
+    }
+    shared.db.set_protect_tests_skip(key, true)?;
+    shared.db.restart_task_clock(key)?;
+    shared.db.clear_retry(key)?;
+    shared.db.enqueue_message(
+        key,
+        "The operator approved your test-file edits (/approve). Keep the test changes, verify all checks pass, and finish the task.",
+        "telegram",
+    )?;
+    shared.db.set_status(key, "queued")?;
+    let _ = crate::deps::release_dependents(&shared.db, key);
+    shared.kick.notify_waiters();
+    Ok(())
 }

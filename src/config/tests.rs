@@ -1668,3 +1668,22 @@ strict = true
         );
     }
 }
+
+#[test]
+fn telegram_alerts_mode_parses_all_and_failures() {
+    let def = parse_config_toml("[[provider]]\nname = \"claude\"\nkind = \"claude\"\n").unwrap();
+    assert_eq!(def.telegram.alerts, TelegramAlerts::All);
+
+    let fail = parse_config_toml(
+        "[telegram]\nalerts = \"failures\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+    )
+    .unwrap();
+    assert_eq!(fail.telegram.alerts, TelegramAlerts::Failures);
+
+    let err = parse_config_toml(
+        "[telegram]\nalerts = \"noisy\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown telegram.alerts value"), "{err}");
+}

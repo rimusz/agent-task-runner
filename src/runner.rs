@@ -967,7 +967,8 @@ async fn run_cli_with_wakeup_grace(
                         "heartbeat silence; liveness signal active"
                     );
                     let _ = db.touch_run(run_id);
-                    let mut next = check_now + heartbeat;
+                    let sample_done = Instant::now();
+                    let mut next = sample_done + heartbeat;
                     if !grew && !files {
                         if let Some(dl) = wakeup_deadline {
                             next = next.min(dl);
@@ -2086,7 +2087,7 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         let writer = tokio::spawn(async move {
             let lane = writer_dir.join("android-r2");
             let _ = std::fs::create_dir_all(&lane);
-            for i in 0..8 {
+            for i in 0u64..=u64::MAX {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::write(lane.join(format!("shot-{i}.png")), "data");
             }
