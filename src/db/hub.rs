@@ -18,11 +18,24 @@ impl Db {
         for l in lanes {
             tx.execute(
                 "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
-                    tries, misses, task_key, detail, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    tries, misses, task_key, detail, created, updated, head_sha, labels_sig)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
                 params![
-                    repo, issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
-                    l.misses, l.task_key, l.detail, now
+                    repo,
+                    issue,
+                    l.lane,
+                    l.intake,
+                    l.kind,
+                    l.worker,
+                    l.label,
+                    l.state,
+                    l.tries,
+                    l.misses,
+                    l.task_key,
+                    l.detail,
+                    now,
+                    l.head_sha,
+                    l.labels_sig,
                 ],
             )?;
         }
@@ -45,11 +58,13 @@ impl Db {
             task_key: r.get(10)?,
             detail: r.get(11)?,
             created: r.get(12)?,
+            head_sha: r.get(13)?,
+            labels_sig: r.get(14)?,
         })
     }
 
     const HUB_LANE_COLS: &'static str =
-        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created";
+        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created, head_sha, labels_sig";
 
     /// Insert one lane when `(repo, issue, lane)` is absent. Does not touch
     /// other lanes or the wake record. `Ok(true)` when a row was inserted.
@@ -68,11 +83,24 @@ impl Db {
         let now = now_rfc3339();
         tx.execute(
             "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
-                tries, misses, task_key, detail, created, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                tries, misses, task_key, detail, created, updated, head_sha, labels_sig)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
             params![
-                l.repo, l.issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
-                l.misses, l.task_key, l.detail, now
+                l.repo,
+                l.issue,
+                l.lane,
+                l.intake,
+                l.kind,
+                l.worker,
+                l.label,
+                l.state,
+                l.tries,
+                l.misses,
+                l.task_key,
+                l.detail,
+                now,
+                l.head_sha,
+                l.labels_sig,
             ],
         )?;
         tx.commit()?;
@@ -161,7 +189,8 @@ impl Db {
         let conn = self.lock();
         conn.execute(
             "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
-                 task_key = ?9, detail = ?10, updated = ?11, created = ?12
+                 task_key = ?9, detail = ?10, updated = ?11, created = ?12,
+                 head_sha = ?13, labels_sig = ?14
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
             params![
                 l.repo,
@@ -175,10 +204,79 @@ impl Db {
                 l.task_key,
                 l.detail,
                 now_rfc3339(),
-                l.created
+                l.created,
+                l.head_sha,
+                l.labels_sig,
             ],
         )?;
         Ok(())
+    }
+
+    /// Update `labels_sig` on all lane rows for `(repo, issue)`.
+    pub fn hub_set_labels_sig(&self, repo: &str, issue: i64, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE hub_lanes SET labels_sig = ?3, updated = ?4
+             WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue, sig, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Record a hub lifecycle event (ack timeout, expiry, supersede, reset).
+    pub fn hub_record_event(
+        &self,
+        repo: &str,
+        issue: i64,
+        lane: &str,
+        kind: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_events (repo, issue, lane, kind, detail, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![repo, issue, lane, kind, detail, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    fn hub_event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubEvent> {
+        Ok(HubEvent {
+            id: r.get(0)?,
+            repo: r.get(1)?,
+            issue: r.get(2)?,
+            lane: r.get(3)?,
+            kind: r.get(4)?,
+            detail: r.get(5)?,
+            at: r.get(6)?,
+        })
+    }
+
+    /// Hub lifecycle events for one issue, oldest first.
+    pub fn hub_events_for(&self, repo: &str, issue: i64) -> Result<Vec<HubEvent>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT id, repo, issue, lane, kind, detail, at
+             FROM hub_events WHERE repo = ?1 AND issue = ?2 ORDER BY id ASC",
+        )?;
+        let rows = st
+            .query_map(params![repo, issue], Self::hub_event_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Most recent hub lifecycle events across all issues, newest first.
+    pub fn hub_recent_events(&self, limit: usize) -> Result<Vec<HubEvent>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT id, repo, issue, lane, kind, detail, at
+             FROM hub_events ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = st
+            .query_map(params![limit as i64], Self::hub_event_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// `(verdict, state, attempts)` of the wake for one issue, if any.
