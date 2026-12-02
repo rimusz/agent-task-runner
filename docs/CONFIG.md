@@ -566,6 +566,34 @@ atr repos enable website
 atr config migrate
 ```
 
+### GitHub intake output
+
+A labelled GitHub issue becomes a git-workspace task. What a green run
+delivers depends on the issue's labels:
+
+```toml
+[github]
+# Labels that mark coding work. [hub] coding_labels and
+# [hub] coding_class_label count too. Default ["atr:code"].
+coding_labels = ["atr:code"]
+# What a coding issue delivers: "pr" (default), "branch", or "reply".
+coding_output = "pr"
+
+# Optional per label, wins over the class: "pr", "branch", or "reply".
+[labels."needs:pr"]
+output = "pr"
+```
+
+Order: a lane-scoped proof task (`atr:<worker>:ios|android`) always gets
+`reply`; else the first `[labels.<name>] output` on the issue; else a proof
+label (`[hub] proof_labels` / `proof_class_label`) gives `reply`; else a coding
+label gives `coding_output`; else `reply` (as before). With `pr` atr commits,
+pushes the task branch, and opens the pull request (`Closes #<issue>`); with
+`branch` it commits and pushes only. `reply` posts nothing on its own for a
+GitHub source, so a coding run with `reply` stays `waiting` (idle) with its diff
+in the worktree. Any other value in `coding_output` or `output` is a config
+error.
+
 ### Lessons
 
 Per-repo notes from earlier runs, injected into the per-task part of the
@@ -723,6 +751,7 @@ stall_resumes = 4
 # providers = ["claude", "grok"]   # ordered; names must be a [[provider]]
 # strict = false                    # true: never leave this list (needs a non-empty providers)
 # priority = 0                      # lower starts first; unset counts as 0
+# output = "pr"                     # GitHub intake output: pr, branch, or reply (see GitHub intake output)
 ```
 
 A class is nothing but a label on the task (`atr add --labels`, a GitHub

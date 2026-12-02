@@ -146,7 +146,7 @@ async fn poll_repo(
                     false,
                     crate::app::SubmitOpts {
                         workspace_kind: Some("git".into()),
-                        output_kind: Some("reply".into()),
+                        output_kind: Some(intake_output_kind(cfg, &labels, lane).into()),
                         output_spec: None,
                         source_kind: Some("github".into()),
                         title: Some(issue.title.clone()),
@@ -180,6 +180,50 @@ async fn poll_repo(
     match failed {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Output for a GitHub intake task (#183).
+///
+/// A lane-scoped proof task (`atr:<worker>:ios|android`) always replies.
+/// Otherwise the first `[labels.<name>] output` on the issue wins; then a
+/// proof label (`[hub] proof_labels` / `proof_class_label`) keeps `reply`;
+/// then a coding label (`[github] coding_labels`, `[hub] coding_labels`,
+/// `[hub] coding_class_label`) gets `[github] coding_output` (default `pr`),
+/// so a green coding run commits, pushes, and opens a PR instead of going
+/// idle. Everything else replies, as before.
+pub(crate) fn intake_output_kind(
+    cfg: &crate::config::Config,
+    labels: &[&str],
+    lane: Option<&str>,
+) -> &'static str {
+    const REPLY: &str = "reply";
+    if lane.is_some() {
+        return REPLY;
+    }
+    let norm = |raw: &str| {
+        crate::task::OutputKind::parse(raw)
+            .map(|k| k.as_str())
+            .unwrap_or(REPLY)
+    };
+    if let Some(out) = cfg.label_policy(&labels.join(",")).output {
+        return norm(&out);
+    }
+    let has = |l: &str| {
+        let l = l.trim();
+        !l.is_empty() && labels.iter().any(|x| x.trim().eq_ignore_ascii_case(l))
+    };
+    let hub = &cfg.hub;
+    if hub.proof_labels.iter().any(|l| has(l)) || has(&hub.proof_class_label) {
+        return REPLY;
+    }
+    let coding = cfg.github.coding_labels.iter().any(|l| has(l))
+        || hub.coding_labels.iter().any(|l| has(l))
+        || has(&hub.coding_class_label);
+    if coding {
+        norm(&cfg.github.coding_output)
+    } else {
+        REPLY
     }
 }
 
@@ -850,6 +894,148 @@ cli = "/bin/true"
         let flat = parse_slurped_comments(slurped).unwrap();
         assert_eq!(flat.len(), 3);
         assert_eq!(flat[2].id, 3);
+    }
+
+    fn issue(dir: &std::path::Path, number: i64, labels: &str) {
+        let fake = dir.join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-issues.json"),
+            format!(r#"[{{"number":{number},"title":"T","body":"b","labels":[{labels}]}}]"#),
+        )
+        .unwrap();
+    }
+
+    const CODE_EXTRA: &str = r#"
+[[repo]]
+name = "acme"
+path = "/tmp/acme-output-test"
+github = "owner/acme"
+label = "atr:go,atr:code,atr:test,atr:m1:ios"
+"#;
+
+    #[tokio::test]
+    async fn coding_label_issue_gets_pr_output_not_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        issue(dir.path(), 7, r#"{"name":"atr:code"}"#);
+        let s = shared(dir.path(), CODE_EXTRA);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-7").unwrap().expect("coding task");
+        assert_eq!(t.output_kind, "pr", "atr:code must deliver a PR (#183)");
+        assert_eq!(t.workspace_kind, "git");
+    }
+
+    #[tokio::test]
+    async fn coding_output_branch_is_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        issue(dir.path(), 8, r#"{"name":"atr:code"}"#);
+        let extra = format!("coding_output = \"branch\"\n{CODE_EXTRA}");
+        let s = shared(dir.path(), &extra);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-8").unwrap().expect("coding task");
+        assert_eq!(t.output_kind, "branch");
+    }
+
+    #[tokio::test]
+    async fn proof_labels_keep_reply_output() {
+        for (n, labels, key) in [
+            (9, r#"{"name":"atr:go"}"#, "acme-9"),
+            (10, r#"{"name":"atr:test"}"#, "acme-10"),
+            (
+                11,
+                r#"{"name":"atr:m1:ios"},{"name":"atr:code"}"#,
+                "acme-11-ios",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            issue(dir.path(), n, labels);
+            let s = shared(dir.path(), CODE_EXTRA);
+            poll_once(&s).await.unwrap();
+            let t = s.db.get_task(key).unwrap().expect(key);
+            assert_eq!(t.output_kind, "reply", "{key} must not open a PR");
+        }
+    }
+
+    fn cfg_with(extra: &str) -> crate::config::Config {
+        crate::config::parse_config_toml(&format!(
+            r#"
+repo_path = "/tmp/r"
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn intake_output_kind_picks_by_label_class() {
+        let cfg = cfg_with("");
+        assert_eq!(intake_output_kind(&cfg, &["atr:code"], None), "pr");
+        assert_eq!(intake_output_kind(&cfg, &["ATR:Code"], None), "pr");
+        assert_eq!(intake_output_kind(&cfg, &["atr:go"], None), "reply");
+        assert_eq!(intake_output_kind(&cfg, &["atr:test"], None), "reply");
+        assert_eq!(intake_output_kind(&cfg, &[], None), "reply");
+        // A proof lane never opens a PR, even with a coding label.
+        assert_eq!(
+            intake_output_kind(&cfg, &["atr:code", "atr:m1:ios"], Some("ios")),
+            "reply"
+        );
+    }
+
+    #[test]
+    fn intake_output_kind_reads_hub_and_label_config() {
+        let cfg = cfg_with(
+            r#"
+[github]
+coding_labels = ["feature"]
+coding_output = "branch"
+[hub]
+intake_labels = ["atr:go", "atr:build", "atr:proof"]
+coding_labels = ["atr:build"]
+proof_labels = ["atr:proof"]
+coding_class_label = "class:code"
+[labels."atr:test"]
+output = "reply"
+[labels."needs:pr"]
+output = "pull-request"
+"#,
+        );
+        assert_eq!(intake_output_kind(&cfg, &["feature"], None), "branch");
+        assert_eq!(intake_output_kind(&cfg, &["atr:code"], None), "reply");
+        assert_eq!(intake_output_kind(&cfg, &["atr:build"], None), "branch");
+        assert_eq!(intake_output_kind(&cfg, &["class:code"], None), "branch");
+        // A proof label wins over a coding label.
+        assert_eq!(
+            intake_output_kind(&cfg, &["atr:build", "atr:proof"], None),
+            "reply"
+        );
+        // An explicit `[labels.<name>] output` wins over the class.
+        assert_eq!(
+            intake_output_kind(&cfg, &["feature", "atr:test"], None),
+            "reply"
+        );
+        assert_eq!(intake_output_kind(&cfg, &["needs:pr"], None), "pr");
+        assert_eq!(
+            intake_output_kind(&cfg, &["atr:go", "needs:pr"], None),
+            "pr"
+        );
+    }
+
+    #[test]
+    fn bad_intake_output_config_is_rejected() {
+        for extra in [
+            "[github]\ncoding_output = \"webhook\"\n",
+            "[github]\ncoding_output = \"nope\"\n",
+            "[labels.x]\noutput = \"triage\"\n",
+        ] {
+            let err = crate::config::parse_config_toml(&format!(
+                "repo_path = \"/tmp/r\"\n{extra}[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n"
+            ));
+            assert!(err.is_err(), "{extra} should fail");
+        }
     }
 
     fn make_issue(number: i64, title: &str, body: Option<&str>, labels: &[&str]) -> Issue {

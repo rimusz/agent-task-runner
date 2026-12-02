@@ -7,9 +7,10 @@ impl Db {
     /// The choice and the insert happen in one write-locked transaction so
     /// two serves (or two tasks spawned in one tick) cannot both take slot 0.
     /// A row is kept while its task is running, listed in `inflight`, has a
-    /// live open run, or is queued to continue on this same path. Idle
-    /// finished tasks (`waiting` and the other removable statuses) are dropped
-    /// here. When `candidates` is empty the pool has no room.
+    /// live open run, is queued to continue on this same path, or is
+    /// `waiting` / `needs_attention` with undelivered git work still in that
+    /// tree (#183). Other idle finished tasks are dropped here. When
+    /// `candidates` is empty the pool has no room.
     pub fn allocate_pool_slot(
         &self,
         task_key: &str,
@@ -83,7 +84,8 @@ impl Db {
                 return Ok(false);
             }
         }
-        let live = live_worktrees(&tx, inflight)?;
+        let mut live = live_worktrees(&tx, inflight)?;
+        live.extend(undelivered_holders(&tx, &[path])?);
         if live
             .iter()
             .any(|(key, wt)| key != task_key && crate::config::paths_eq(Path::new(wt), path))
@@ -113,12 +115,30 @@ impl Db {
                 return Ok(Some(r.task_key.clone()));
             }
         }
-        for (key, wt) in live_worktrees(&conn, inflight)? {
+        let mut live = live_worktrees(&conn, inflight)?;
+        live.extend(undelivered_holders(&conn, &[path])?);
+        for (key, wt) in live {
             if key != task_key && crate::config::paths_eq(Path::new(&wt), path) {
                 return Ok(Some(key));
             }
         }
         Ok(None)
+    }
+
+    /// True while `task_key` must keep `path` because its tree there still
+    /// has undelivered work (self-heal and gc ask before dropping a slot).
+    pub fn pool_slot_holds_work(&self, task_key: &str, path: &Path) -> Result<bool> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT status, worktree FROM tasks WHERE key = ?1",
+                params![task_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        drop(conn);
+        Ok(row
+            .is_some_and(|(status, wt)| holds_undelivered(&status, wt.as_deref(), task_key, path)))
     }
 
     /// Pool slot rows (path, task_key) for cleanup.
@@ -174,7 +194,8 @@ fn owned_candidate(
 }
 
 /// True when this task must keep the slot: running, in this process's
-/// inflight set, a live open run, or queued to continue on this exact path.
+/// inflight set, a live open run, queued to continue on this exact path, or
+/// parked (`waiting` / `needs_attention`) with undelivered work in it.
 fn pool_slot_held(
     conn: &Connection,
     task_key: &str,
@@ -204,7 +225,59 @@ fn pool_slot_held(
             }
         }
     }
-    Ok(false)
+    Ok(holds_undelivered(
+        &status,
+        worktree.as_deref(),
+        task_key,
+        path,
+    ))
+}
+
+/// Statuses whose tree may still hold work atr has not delivered.
+fn status_may_hold_work(status: &str) -> bool {
+    matches!(status, "waiting" | "needs_attention")
+}
+
+/// A finished (`waiting`) or `needs_attention` task keeps `path` while its
+/// tree there still has undelivered git work (#183): uncommitted edits or
+/// unpushed commits. Delivered, done, cancelled, failed, or clean trees do not.
+fn holds_undelivered(status: &str, worktree: Option<&str>, task_key: &str, path: &Path) -> bool {
+    status_may_hold_work(status)
+        && worktree
+            .filter(|w| !w.is_empty())
+            .is_some_and(|w| crate::config::paths_eq(Path::new(w), path))
+        && crate::worktree::undelivered_work(path, task_key)
+}
+
+/// Tasks parked on one of `paths` with undelivered work there (#183).
+fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT key, status, worktree FROM tasks
+         WHERE status IN ('waiting', 'needs_attention')
+           AND worktree IS NOT NULL AND worktree != ''",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (key, status, wt) in rows {
+        let Some(path) = paths
+            .iter()
+            .find(|p| crate::config::paths_eq(Path::new(&wt), p))
+        else {
+            continue;
+        };
+        if holds_undelivered(&status, Some(&wt), &key, path) {
+            out.push((key, wt));
+        }
+    }
+    Ok(out)
 }
 
 /// Tasks that are running, in `inflight`, or have a live open run, with a worktree.
@@ -303,7 +376,9 @@ fn reconcile_pool_slots(
             conn.execute("DELETE FROM pool_slots WHERE path = ?1", params![r.path])?;
         }
     }
-    let live = live_worktrees(conn, inflight)?;
+    let mut live = live_worktrees(conn, inflight)?;
+    let paths: Vec<&Path> = candidates.iter().map(|(_, p)| *p).collect();
+    live.extend(undelivered_holders(conn, &paths)?);
     let rows = load_pool_slots(conn)?;
     for (slot, path) in candidates {
         if rows

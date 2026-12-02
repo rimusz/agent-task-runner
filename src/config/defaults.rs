@@ -62,6 +62,12 @@ pub(super) fn default_gh() -> String {
 pub(super) fn default_gh_label() -> String {
     DEFAULT_GITHUB_LABEL.into()
 }
+pub(super) fn default_gh_coding_labels() -> Vec<String> {
+    vec!["atr:code".into()]
+}
+pub(super) fn default_gh_coding_output() -> String {
+    "pr".into()
+}
 pub(super) fn default_poll() -> String {
     "60s".into()
 }

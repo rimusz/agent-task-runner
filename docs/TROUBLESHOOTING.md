@@ -193,7 +193,26 @@ owned by task id. A live task keeps its slot; the next task gets
 `<provider>-<n+1>` or stays queued until a slot is free. atr will not
 `checkout` a worktree another live task owns. Restarting serve re-reserves
 the slot for a task it resumes. A finished task left pointing at the folder
-does not hold it.
+does not hold it, unless it is `waiting` / `needs_attention` with undelivered
+work there (see below).
+
+**`worktree slots full; waiting` while every slot's owner is `idle` or
+`needs_attention`.** A parked task whose pool tree still has undelivered work
+(uncommitted edits, or commits not on any remote or other local branch) keeps
+its slot so the next task cannot `reset --hard` over it. Deliver it (follow up
+so it opens the PR, or push the branch), or release it with `atr cancel <key>`
+(the next task saves any uncommitted leftovers under `refs/atr/leftover/...`
+before reusing the slot). A clean tree, or one whose branch is pushed, is free
+again on the next pass. Raising `max_parallel` for the provider also adds slots.
+
+**GitHub coding issue finished green but sits `idle` with no PR.** It ran
+with `reply` output, which posts nothing for a GitHub source. Coding labels
+(`[github] coding_labels`, default `atr:code`, and `[hub] coding_labels` /
+`coding_class_label`) now get `[github] coding_output` (default `pr`); other
+labels keep `reply`. Add the label to `coding_labels` or set
+`[labels.<name>] output = "pr"` (or `"branch"`). Tasks created before the change
+keep their stored output; their work stays in the held slot until you deliver
+or cancel it.
 
 **Task is `held`.** It declared `after:` and a dependency failed, was
 cancelled, or is gone. Status / notify show `hold_reason`. Fix or retry the
