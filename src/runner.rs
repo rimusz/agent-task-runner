@@ -664,6 +664,8 @@ async fn run_cli_with_wakeup_grace(
 
     let mut cmd = agent_command(&spec);
     cmd.env("ATR_PROVIDER", &provider.name);
+    // Host tooling (runner-lock scripts) writes this as the lock owner (#181).
+    cmd.env("ATR_TASK_KEY", task_key);
     if let Some(flows) = atr_loop_flows {
         cmd.env("ATR_LOOP_FLOWS", flows);
     }
