@@ -445,6 +445,26 @@ fn reset_pool_slot(dest: &Path, branch: &str, main: &str) -> Result<()> {
         }
         Ok(())
     };
+    // Leftovers from a cancelled/failed run would make `checkout -B` fail
+    // ("local changes would be overwritten"): save them under a named ref,
+    // then clean, before switching.
+    match save_leftovers(dest, branch) {
+        Ok(Some(r)) => tracing::warn!(
+            worktree = %dest.display(),
+            leftover_ref = %r,
+            "saved uncommitted leftovers before reusing slot (git show {r})"
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(worktree = %dest.display(), "could not save leftovers: {e:#}"),
+    }
+    let _ = quiet_git()
+        .args(["reset", "--hard"])
+        .current_dir(dest)
+        .status();
+    let _ = quiet_git()
+        .args(["clean", "-fd"])
+        .current_dir(dest)
+        .status();
     // Detach first so -B can recreate the task branch on this slot.
     let _ = quiet_git()
         .args(["checkout", "--detach"])
@@ -459,6 +479,73 @@ fn reset_pool_slot(dest: &Path, branch: &str, main: &str) -> Result<()> {
     let _ = std::fs::remove_file(dest.join(crate::scratch::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REVERTED_REL_PATH));
     Ok(())
+}
+
+/// Snapshot tracked + untracked changes (not `.atr/`, which is excluded) as a
+/// commit under `refs/atr/leftover/<slot>-<unix-ts>` without touching the
+/// shared stash stack or the worktree's real index. Returns the ref name, or
+/// `None` when the worktree is clean.
+pub fn save_leftovers(dest: &Path, branch: &str) -> Result<Option<String>> {
+    let st = capture_git()
+        .args(["status", "--porcelain"])
+        .current_dir(dest)
+        .output()
+        .context("git status")?;
+    if !st.status.success() || st.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let idx_path = capture_git()
+        .args(["rev-parse", "--git-path", "atr-leftover-index"])
+        .current_dir(dest)
+        .output()
+        .context("git rev-parse")?;
+    let idx = String::from_utf8_lossy(&idx_path.stdout).trim().to_string();
+    let idx = if Path::new(&idx).is_absolute() {
+        PathBuf::from(idx)
+    } else {
+        dest.join(idx)
+    };
+    let _ = std::fs::remove_file(&idx);
+    let run = |args: &[&str]| -> Result<String> {
+        let out = capture_git()
+            .args(args)
+            .env("GIT_INDEX_FILE", &idx)
+            .env("GIT_AUTHOR_NAME", "atr")
+            .env("GIT_AUTHOR_EMAIL", "atr@localhost")
+            .env("GIT_COMMITTER_NAME", "atr")
+            .env("GIT_COMMITTER_EMAIL", "atr@localhost")
+            .current_dir(dest)
+            .output()
+            .with_context(|| format!("git {}", args.join(" ")))?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let res = (|| {
+        run(&["read-tree", "HEAD"])?;
+        run(&["add", "-A"])?;
+        let tree = run(&["write-tree"])?;
+        let msg = format!("atr leftovers from {branch}");
+        let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", &msg])?;
+        let slot = dest
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "slot".into());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = format!("refs/atr/leftover/{slot}-{ts}");
+        run(&["update-ref", &name, &commit])?;
+        Ok(name)
+    })();
+    let _ = std::fs::remove_file(&idx);
+    res.map(Some)
 }
 
 /// Ignore runner files in this worktree only (`.git/info/exclude`).
@@ -827,6 +914,57 @@ mod tests {
             Some("atr/task-b"),
             "claude slot must detach so grok can take the task branch"
         );
+    }
+
+    #[test]
+    fn dirty_slot_is_saved_then_reset_for_next_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let a = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        // Tracked edit, staged edit, and an untracked file.
+        let tracked = std::fs::read_dir(&a)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_file() && p.file_name().is_some_and(|n| n != ".git"))
+            .expect("tracked file");
+        std::fs::write(&tracked, "dirty edit\n").unwrap();
+        std::fs::write(a.join("untracked.txt"), "new\n").unwrap();
+        let b = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(current_branch(&b).as_deref(), Some("atr/task-b"));
+        assert!(!b.join("untracked.txt").exists());
+        let refs = capture_git()
+            .args(["for-each-ref", "--format=%(refname)", "refs/atr/leftover/"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let name = String::from_utf8_lossy(&refs.stdout).trim().to_string();
+        assert!(name.contains("claude-0"), "ref: {name:?}");
+        let show = capture_git()
+            .args(["show", &format!("{name}:untracked.txt")])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "new\n");
+        // Clean slot: no new ref.
+        let _ = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-c", "atr", "main", true, false,
+        )
+        .unwrap();
+        let refs2 = capture_git()
+            .args(["for-each-ref", "--format=%(refname)", "refs/atr/leftover/"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(refs2.stdout.iter().filter(|b| **b == b'\n').count(), 1);
     }
 
     fn head_sha(dest: &Path) -> String {

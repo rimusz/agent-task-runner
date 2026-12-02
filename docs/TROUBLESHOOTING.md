@@ -468,3 +468,7 @@ starts. A 401/503 is a token problem, not a fallback. Check the result with
 - **An arm failed with `arm_unavailable`:** its provider hit a limit, auth error, stall or was disabled. Arms never fail over to the other provider. The other arm can still win (a walkover); see `atr compare show K`.
 - **Both arms failed verify:** `K` is in `needs_attention` and both arm worktrees are kept (`atr tasks K-a`, `atr tasks K-b` show their paths). There is no PR.
 - **Arms fail at start with a `gh` error:** like shadow runs, arms run behind a read-only `gh` wrapper, which needs `[github] cli` to resolve to a real `gh`.
+
+## Slot worktree had leftover changes
+
+After `atr cancel --force` a pool slot (`.atr/wt/<provider>-<n>`) may keep uncommitted edits. When the next task lands on the slot, atr saves them as a commit under `refs/atr/leftover/<slot>-<unix-ts>` in the repo (see the warning in the log; `git show <ref>` or `git branch rescue <ref>` to recover), then resets the slot. A live run's slot is never touched. Remove old refs with `git update-ref -d <ref>`.
