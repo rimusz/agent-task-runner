@@ -27,6 +27,16 @@ async fn harness(grok: &str, claude_on: bool, list: &[&str]) -> Harness {
         cfg.telegram.assistant.enabled = true;
         cfg.telegram.assistant.timeout = Duration::from_secs(60);
         cfg.telegram.assistant.providers = list.iter().map(|s| s.to_string()).collect();
+        // Harness defaults are a 2s heartbeat and an 8s run cap. Under a full
+        // verify those fire while the fake CLI is still the running task, so
+        // the 12s wait panics with last=running (or the provider is degraded
+        // and the next pick finds nobody).
+        for p in &mut cfg.providers {
+            p.run_timeout = Duration::from_secs(120);
+            p.heartbeat_timeout = Duration::from_secs(60);
+            p.health.startup_timeout = Duration::from_secs(60);
+            p.health.heartbeat_timeout = Duration::from_secs(60);
+        }
     }
     h
 }
@@ -58,7 +68,7 @@ async fn first_listed_available_provider_is_used_and_named() {
     let text = ask(&h);
     assert!(text.contains("is thinking"), "{text}");
     assert!(!text.to_lowercase().contains("grok"), "{text}");
-    h.wait_status("tg42", &["waiting"], 12000).await;
+    h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
     let task = h.shared.db.get_task("tg42").unwrap().unwrap();
     assert_eq!(task.provider.as_deref(), Some("grok"));
@@ -71,7 +81,7 @@ async fn cooling_first_choice_falls_back_to_the_next() {
     let text = ask(&h);
     assert!(text.contains("is thinking"), "{text}");
     assert!(!text.to_lowercase().contains("claude"), "{text}");
-    h.wait_status("tg42", &["waiting"], 12000).await;
+    h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["claude"]);
     // The status/dashboard line names the provider actually used.
     let cfg = h.shared.config.read().unwrap().clone();
@@ -88,7 +98,7 @@ async fn cooling_first_choice_falls_back_to_the_next() {
 async fn rate_limited_run_moves_down_the_list() {
     let h = harness("rate_limit", true, &["grok", "claude"]).await;
     ask(&h);
-    h.wait_status("tg42", &["waiting"], 15000).await;
+    h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["grok", "claude"]);
 }
 
@@ -105,7 +115,7 @@ async fn waits_while_listed_providers_are_only_cooling() {
     let past = atr::rfc3339::auto(Timestamp::now() - SignedDuration::from_mins(1));
     h.shared.db.set_cooldown("grok", &past).unwrap();
     h.shared.kick.notify_waiters();
-    h.wait_status("tg42", &["waiting"], 12000).await;
+    h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
 }
 
@@ -114,7 +124,7 @@ async fn unusable_list_keeps_todays_first_available_behaviour() {
     let h = harness("success", true, &["grok"]).await;
     h.shared.db.set_enabled_override("grok", false).unwrap();
     ask(&h);
-    h.wait_status("tg42", &["waiting"], 12000).await;
+    h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["claude"]);
 }
 
@@ -125,6 +135,6 @@ async fn empty_list_keeps_the_single_provider_pin() {
     let text = ask(&h);
     assert!(text.contains("is thinking"), "{text}");
     assert!(!text.to_lowercase().contains("grok"), "{text}");
-    h.wait_status("tg42", &["waiting"], 12000).await;
+    h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
 }

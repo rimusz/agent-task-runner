@@ -603,16 +603,20 @@ pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) ->
     out
 }
 
-/// `failed` when any lane has finally failed. `passed` when every lane passed.
+/// `failed` when any lane has finally failed. `expired` when any lane hit
+/// `[hub] cycle_max_age`. `passed` when every lane passed.
 /// A proof issue (any non-empty lane, or `kind = proof`) passes only once both
 /// `ios` and `android` rows exist, so one observed success cannot wake before
-/// the other lane has been seen. A fail does not wait for the sibling.
+/// the other lane has been seen. A fail or expiry does not wait for the sibling.
 pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
     if lanes.is_empty() {
         return None;
     }
     if lanes.iter().any(|l| l.state == "failed") {
         return Some("failed");
+    }
+    if lanes.iter().any(|l| l.state == "expired") {
+        return Some("expired");
     }
     let proof = lanes
         .iter()
@@ -628,6 +632,21 @@ pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
         return Some("passed");
     }
     None
+}
+
+/// Age of a cycle relative to `now`, measured from the earliest `created`
+/// timestamp across its lanes.
+pub fn cycle_age(lanes: &[HubLane], now: jiff::Timestamp) -> Option<Duration> {
+    let earliest = lanes
+        .iter()
+        .filter_map(|l| crate::rfc3339::parse(&l.created))
+        .min()?;
+    let secs = now.duration_since(earliest).as_secs_f64();
+    if secs <= 0.0 {
+        Some(Duration::ZERO)
+    } else {
+        Some(Duration::from_secs_f64(secs))
+    }
 }
 
 pub(super) struct ObservedTask {

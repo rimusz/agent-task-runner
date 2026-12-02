@@ -836,6 +836,49 @@ Serve runs this on `interval` so the hand-run operator bot can stay frozen.
 actions. Every action is logged at INFO with task key and reason.
 `enabled = false` turns the loop off.
 
+### Self-check (`[selfcheck]`)
+
+```toml
+[selfcheck]
+enabled = true
+interval = "10m"
+fix = true            # false = detect and alert only
+alert = true          # false = record only (atr doctor --live)
+stall_after = "30m"
+held_after = "10m"
+assign_after = "30m"
+slot_idle = "1h"
+```
+
+Serve runs one sweep a minute after start, then every `interval`. It looks
+for stuck work, applies the safe fix, and alerts once for the rest.
+
+| Check | Finds | Safe fix |
+|-------|-------|----------|
+| `stall` | A live (PID alive) serve-owned run with no output or liveness touch for `max(stall_after, provider heartbeat_timeout)` | Stop the turn and resume the same session with a continue prompt, **once** per task. A second stall alerts. |
+| `held` | A task `held` behind `after` deps that are no longer failed (done, retried, or running again), held longer than `held_after` | Put it back to `queued`; the scheduler re-checks its deps. |
+| `provider` | An enabled provider in cooldown (limited) or degraded (failing) | none: alert |
+| `worker` | Hub mode: a remote `[[worker]]` whose `/status` does not answer | none: alert |
+| `assignment` | Hub mode: a lane the hub assigned, with no task on the worker after `assign_after` | Remote lane not moved yet: mark it for reassignment (same as `/hub reassign`); the hub moves it on its next poll. A local lane or one already moved alerts. |
+| `slot` | A pool slot (`.atr/wt/...`) whose tasks are all done, failed, or cancelled, idle for `slot_idle`, with uncommitted changes | Save the changes under `refs/atr/leftover/<slot>-<ts>`, then `reset --hard` and `clean -fd`. |
+| `listener` | This serve's HTTP `listen` does not answer a TCP connect (skipped on port 0) | none: alert |
+
+A dead PID is not a stall: `[selfheal]` reaps it. Tasks that are queued,
+running, held, idle (`waiting`), needing attention, or in flight keep their
+slot untouched.
+
+**Alerts.** Problems the sweep cannot fix go out as one Telegram message per
+sweep (only problems not alerted before) and, with `[hub] enabled` and
+`[notify.tincan] enabled`, one urgent Tincan wake per agent: the repo's
+`notify_agent` for a repo problem, else `[hub] notify_agent`. A problem
+alerts again only after a sweep where it was gone.
+
+**Viewing.** `atr doctor --live [--json]` prints the last sweep from the
+state DB (age, host, fixed and open per check) and probes `listen` from the
+CLI. The sweep line is FAIL when the last sweep is older than
+`2 × interval + 1m` (serve down or the loop stopped), and the listener line
+is FAIL when `listen` does not answer. Exit 1 on any FAIL.
+
 ### Host resource gate
 
 ```toml
@@ -962,7 +1005,8 @@ retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
 listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
-ack_timeout = "3m"            # remote lane must show a task by then, else it is moved (0 = off)
+ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
+cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
 
 [[worker]]
 name = "mini"                 # letters, digits, - or _; unique
@@ -1004,7 +1048,7 @@ list` prints each host's slot line when any cap is set. The dashboard `host`
 object includes the same `slots` counts for this atr.
 
 `atr config get|set` reaches `hub.<key>` and `worker.<name>.<key>`. Edit the
-worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)).
+worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)), and inspect or close cycles with `atr hub cycles` / `atr hub reset <repo>#<n>`.
 `atr doctor` adds a `hub` line, an end-wake check (`[notify.tincan]` must be
 on), a warning when a hub repo's `[[repo]] label` holds an intake label, and one
 line per remote worker (`/status` reachable, GitHub auth, live capabilities); a
