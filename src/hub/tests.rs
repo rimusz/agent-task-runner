@@ -1425,6 +1425,51 @@ cli = "/bin/true"
 }
 
 #[test]
+fn per_repo_notify_agent_overrides_the_hub_agent() {
+    let mut r = rig("");
+    r.cfg.repos[0].notify_agent = "termo".into();
+    two_lane_issue(&r, 16);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-16-ios", 16, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-16-android", 16, "done", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].0, "termo");
+}
+
+#[test]
+fn repo_without_notify_agent_falls_back_to_the_hub_agent() {
+    let r = rig("");
+    assert_eq!(r.cfg.hub_notify_agent(REPO), "nixer");
+    assert_eq!(r.cfg.hub_notify_agent("other/unknown"), "nixer");
+}
+
+#[test]
+fn repo_notify_agent_is_parsed_and_validated() {
+    let ok = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[[repo]]\nname=\"atr\"\npath=\"/tmp\"\ngithub=\"o/atr\"\nnotify_agent=\" Termo \"\n",
+    )
+    .unwrap();
+    assert_eq!(ok.hub_notify_agent("o/atr"), "termo");
+    let bad = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[[repo]]\nname=\"atr\"\npath=\"/tmp\"\ngithub=\"o/atr\"\nnotify_agent=\"a b\"\n",
+    );
+    assert!(bad.is_err());
+}
+
+#[test]
 fn a_failed_wake_is_retried_a_bounded_number_of_times() {
     let r = rig("");
     r.gh.issue(REPO, 15, &["atr:code"]);

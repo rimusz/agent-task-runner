@@ -128,7 +128,7 @@ All lanes are recorded before any failure is handled, so one lane passing in the
 
 ## End wake
 
-Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`), through the existing `[notify.tincan]` binary/timeout/scrubbing:
+Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`) or, when the issue's `[[repo]]` sets `notify_agent`, to that agent, through the existing `[notify.tincan]` binary/timeout/scrubbing:
 
 - when every lane has passed (a proof issue only once both the iOS and Android rows exist and both have passed), or
 - as soon as one lane has finally failed (after retry/move, or immediately for an observed lane, including `needs_attention`). Later results for the other lane do not ping again.

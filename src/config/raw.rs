@@ -291,6 +291,9 @@ pub struct RawRepo {
     /// Per-repo lessons opt-in/out; omitted = `[lessons] enabled`.
     #[serde(default)]
     pub lessons: Option<bool>,
+    /// Hub end-wake agent for this repo; empty = `[hub] notify_agent`.
+    #[serde(default)]
+    pub notify_agent: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

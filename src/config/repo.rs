@@ -22,6 +22,8 @@ pub struct RepoEntry {
     pub max_parallel: u32,
     /// `[[repo]] lessons`; `None` = follow `[lessons] enabled`.
     pub lessons: Option<bool>,
+    /// `[[repo]] notify_agent`: hub end-wake agent; empty = `[hub] notify_agent`.
+    pub notify_agent: String,
     /// True when synthesized from top-level `repo_path` + `[github]` (no `[[repo]]`).
     pub shorthand: bool,
 }
@@ -400,6 +402,7 @@ impl Config {
             system_prompt_file: PathBuf::new(),
             max_parallel: 0,
             lessons: None,
+            notify_agent: String::new(),
             shorthand: true,
         }
     }
@@ -409,6 +412,17 @@ impl Config {
             .into_iter()
             .filter(|r| r.enabled)
             .collect()
+    }
+
+    /// Hub end-wake agent for the repo with GitHub slug (or `[[repo]]` name)
+    /// `repo`: its `[[repo]] notify_agent`, else `[hub] notify_agent`.
+    pub fn hub_notify_agent(&self, repo: &str) -> String {
+        self.effective_repos()
+            .into_iter()
+            .find(|r| r.github == repo || r.name == repo)
+            .map(|r| r.notify_agent)
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| self.hub.notify_agent.clone())
     }
 
     pub fn repo_by_name(&self, name: &str) -> Option<RepoEntry> {
