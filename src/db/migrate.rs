@@ -19,6 +19,40 @@ impl Db {
             Self::migrate_v3(&conn)?;
             conn.pragma_update(None, "user_version", 3i64)?;
         }
+        if version < 4 {
+            Self::migrate_v4(&conn)?;
+            conn.pragma_update(None, "user_version", 4i64)?;
+        }
+        Ok(())
+    }
+
+    /// Re-add `tasks` columns that were only ever added inside `migrate_v1`,
+    /// which is skipped for DBs already at user_version >= 3 (so an upgrade
+    /// crashed with `no such column: liveness_paths`). Idempotent: each column
+    /// is added only when `PRAGMA table_info` does not list it.
+    fn migrate_v4(conn: &Connection) -> Result<()> {
+        let mut have = std::collections::HashSet::new();
+        {
+            let mut st = conn.prepare("PRAGMA table_info(tasks)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows {
+                have.insert(name?);
+            }
+        }
+        const COLS: &[(&str, &str)] = &[
+            ("stall_resumes", "INTEGER"),
+            ("overflow_on_cap", "INTEGER"),
+            ("run_timeout", "TEXT NOT NULL DEFAULT ''"),
+            ("check_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("loop_flows", "TEXT NOT NULL DEFAULT ''"),
+            ("loop_flows_note", "TEXT NOT NULL DEFAULT ''"),
+            ("liveness_paths", "TEXT"),
+        ];
+        for (name, ddl) in COLS {
+            if !have.contains(*name) {
+                conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {name} {ddl}"), [])?;
+            }
+        }
         Ok(())
     }
 
