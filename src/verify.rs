@@ -678,6 +678,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -720,6 +722,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -760,6 +764,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -801,6 +807,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -835,6 +843,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -1188,6 +1198,8 @@ worktree_root = "{root}"
 repo_path = "{repo}"
 repo_default_branch = "main"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]

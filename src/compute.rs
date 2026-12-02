@@ -150,13 +150,15 @@ pub fn build_env(
         .collect()
 }
 
-/// Lower the priority of a child about to `exec`. Async-signal-safe (one
-/// syscall); called from `pre_exec`. `0` does nothing.
+/// Lower the priority of a child about to `exec` by `increment` nice levels.
+/// Async-signal-safe syscalls only; called from `pre_exec`. `0` does nothing.
 pub fn nice_in_child(increment: i32) {
     if increment > 0 {
-        // SAFETY: setpriority is a plain syscall; failure leaves the default.
+        // SAFETY: getpriority and setpriority are plain syscalls; failure leaves the default.
         unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, 0, increment);
+            let cur = libc::getpriority(libc::PRIO_PROCESS, 0);
+            let target = cur.saturating_add(increment).min(19);
+            libc::setpriority(libc::PRIO_PROCESS, 0, target);
         }
     }
 }
