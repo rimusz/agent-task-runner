@@ -696,11 +696,24 @@ async fn run_cli_with_wakeup_grace(
             }
         }
     }
+    // Busy host: cap cargo build/test parallelism for this agent's builds.
+    {
+        let heavy = crate::slots::live_counts(cfg, db, std::iter::empty::<&str>()).coding;
+        let busy = crate::compute::build_env(&cfg.host, &crate::host::sample(), heavy, &spec.env);
+        if !busy.is_empty() {
+            tracing::info!(task = %task_key, env = ?busy, "host busy: capping build parallelism");
+        }
+        for (k, v) in busy {
+            cmd.env(k, v);
+        }
+    }
+    let nice = cfg.host.nice;
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            crate::compute::nice_in_child(nice);
             Ok(())
         });
     }

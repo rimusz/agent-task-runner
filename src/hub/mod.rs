@@ -5,6 +5,7 @@
 //! tests run with no network. See `docs/HUB.md`.
 
 mod io;
+pub mod placement;
 mod policy;
 
 #[cfg(test)]
@@ -182,6 +183,14 @@ impl Hub<'_> {
             return Ok(0);
         }
         let statuses = self.fetch_all();
+        if let Ok((ws, views)) = self.views(&statuses) {
+            placement::note_workers(
+                ws.iter()
+                    .zip(&views)
+                    .map(|(w, v)| placement::worker_json(&w.name, v, &self.cfg.hub))
+                    .collect(),
+            );
+        }
         let watched_slugs: HashSet<String> = repos.iter().map(|r| r.github.clone()).collect();
         let mut seen: HashSet<(String, i64)> = HashSet::new();
         for repo in repos {
@@ -285,6 +294,7 @@ impl Hub<'_> {
                 }
             }
         }
+        placement::retain_waits(&watched_slugs, &seen);
         Ok(claimed)
     }
 
@@ -769,9 +779,13 @@ impl Hub<'_> {
         } else {
             return Ok(false);
         };
-        let (ws, views) = self.views(statuses)?;
+        let (ws, mut views) = self.views(statuses)?;
+        let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
+        placement::constrain(&mut views, &names, repo, &kind, hub);
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
+                let why = placement::wait_reason(&views, &names);
+                placement::note_wait(repo, issue.number, &why);
                 if let Some((old_lanes, _)) = &superseded_from {
                     let remove: Vec<String> = old_lanes
                         .iter()
@@ -793,10 +807,13 @@ impl Hub<'_> {
                         );
                     }
                 }
-                tracing::info!(repo, issue = issue.number, "hub: no free worker; waiting");
+                tracing::info!(repo, issue = issue.number, reason = %why, "hub: waiting");
                 return Ok(false);
             }
-            Decision::Assign(p) => p,
+            Decision::Assign(p) => {
+                placement::clear_wait(repo, issue.number);
+                p
+            }
         };
         let kind_s = match kind {
             IntakeKind::Coding => "coding",
@@ -1397,7 +1414,15 @@ impl Hub<'_> {
 
     /// Another healthy worker for this lane, and the label to put on the issue.
     fn move_target(&self, lane: &HubLane, statuses: &Statuses) -> Result<Option<(String, String)>> {
-        let (ws, views) = self.views(statuses)?;
+        let (ws, mut views) = self.views(statuses)?;
+        let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
+        placement::constrain(
+            &mut views,
+            &names,
+            &lane.repo,
+            &placement::kind_from_lane(&lane.kind),
+            &self.cfg.hub,
+        );
         let l = (!lane.lane.is_empty()).then(|| {
             crate::hub_config::LANES
                 .iter()

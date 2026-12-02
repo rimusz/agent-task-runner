@@ -541,6 +541,7 @@ mod tests {
             max_testing: 0,
             max_coding: 0,
             max_research: 0,
+            ..HostConfig::default()
         }
     }
 

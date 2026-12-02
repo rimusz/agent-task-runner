@@ -191,6 +191,7 @@ pub async fn run(
         cfg,
         std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
     );
+    let child = admit_verify(cfg, db, key).await;
     let (passed, checks, tests_modified, reason) = if changed.is_empty() {
         let (p, c) = run_cmds(
             &cmds,
@@ -198,6 +199,7 @@ pub async fn run(
             cfg.verify.timeout,
             cfg.verify.max_output_bytes,
             &scrub,
+            &child,
         )
         .await;
         (p, c, Vec::new(), None)
@@ -209,6 +211,7 @@ pub async fn run(
             cfg.verify.timeout,
             cfg.verify.max_output_bytes,
             &scrub,
+            &child,
         )
         .await;
         drop(guard);
@@ -221,6 +224,7 @@ pub async fn run(
                 cfg.verify.timeout,
                 cfg.verify.max_output_bytes,
                 &scrub,
+                &child,
             )
             .await;
             if agent_ok {
@@ -260,17 +264,57 @@ pub async fn run(
     })
 }
 
+/// Extra env and priority for verify children on a busy host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildOpts {
+    pub env: Vec<(String, String)>,
+    pub nice: i32,
+}
+
+/// Wait (bounded by `[host] verify_wait`) while the host gate would hold a
+/// new start, so heavy verify commands do not pile onto an overloaded host.
+/// Then cap build/test parallelism if the host is still busy.
+async fn admit_verify(cfg: &Config, db: &Db, key: &str) -> ChildOpts {
+    let host = &cfg.host;
+    let started = Instant::now();
+    let mut snap = crate::host::sample();
+    if host.enabled && !host.verify_wait.is_zero() {
+        let mut logged = false;
+        while let Some(wait) = crate::host::decide(host, &snap) {
+            let spent = started.elapsed();
+            if spent >= host.verify_wait {
+                tracing::warn!(task = %key, reason = %wait.reason, "verify: host still busy after verify_wait; running with capped parallelism");
+                break;
+            }
+            if !logged {
+                tracing::info!(task = %key, reason = %wait.reason, "verify: waiting for host headroom");
+                logged = true;
+            }
+            tokio::time::sleep(Duration::from_secs(10).min(host.verify_wait - spent)).await;
+            snap = crate::host::sample();
+        }
+    }
+    let heavy = crate::slots::live_counts(cfg, db, std::iter::empty::<&str>())
+        .coding
+        .max(1);
+    ChildOpts {
+        env: crate::compute::build_env(host, &snap, heavy, &[]),
+        nice: host.nice,
+    }
+}
+
 async fn run_cmds(
     cmds: &[String],
     cwd: &Path,
     limit: Duration,
     max_output: usize,
     scrub: &[String],
+    child: &ChildOpts,
 ) -> (bool, Vec<VerifyCheck>) {
     let mut checks = Vec::with_capacity(cmds.len());
     let mut passed = true;
     for cmd in cmds {
-        let check = run_one(cmd, cwd, limit, max_output, scrub).await;
+        let check = run_one(cmd, cwd, limit, max_output, scrub, child).await;
         if !check.passed {
             passed = false;
         }
@@ -469,6 +513,7 @@ async fn run_one(
     limit: Duration,
     max_output: usize,
     scrub: &[String],
+    child_opts: &ChildOpts,
 ) -> VerifyCheck {
     let started = Instant::now();
     let mut cmd = Command::new("sh");
@@ -482,6 +527,10 @@ async fn run_one(
     for k in scrub {
         cmd.env_remove(k);
     }
+    for (k, v) in &child_opts.env {
+        cmd.env(k, v);
+    }
+    crate::compute::apply_nice(&mut cmd, child_opts.nice);
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1005,9 +1054,30 @@ cli = "/bin/true"
             Duration::from_secs(10),
             4000,
             &scrub,
+            &ChildOpts::default(),
         )
         .await;
         assert_eq!(check.output, "unset kept");
+    }
+
+    #[tokio::test]
+    async fn busy_host_env_and_nice_reach_verify_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = ChildOpts {
+            env: vec![("CARGO_BUILD_JOBS".into(), "3".into())],
+            nice: 5,
+        };
+        let check = run_one(
+            "echo \"$CARGO_BUILD_JOBS $(ps -o nice= -p $$ | tr -d ' ')\"",
+            dir.path(),
+            Duration::from_secs(10),
+            4000,
+            &[],
+            &opts,
+        )
+        .await;
+        let base = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(check.output.trim(), format!("3 {}", (base + 5).min(19)));
     }
 
     #[test]

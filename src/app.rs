@@ -787,18 +787,15 @@ impl Shared {
                 })
             })
             .unwrap_or_else(|| json!({"headline_min_input": cfg.cache.headline_min_input}));
-        let host_snap = crate::host::sample();
         let host_tripped = *crate::util::lock_or_recover(&self.host_gate_tripped_at);
-        let host_now = std::time::Instant::now();
-        let slot_counts =
-            crate::slots::live_counts(&cfg, &self.db, inflight.keys().map(String::as_str));
-        let mut host = crate::host::status_value(&cfg.host, &host_snap, host_tripped, host_now);
-        host["slots"] = slot_counts.to_json(&cfg.host);
-        if let Some(suffix) = slot_counts.status_suffix(&cfg.host) {
-            if let Some(line) = host.get("line").and_then(|v| v.as_str()) {
-                host["line"] = serde_json::json!(format!("{line} · {suffix}"));
-            }
-        }
+        let (host, slot_counts, external_heavy) =
+            crate::compute::host_status(crate::compute::HostStatusIn {
+                cfg: &cfg,
+                db: &self.db,
+                inflight_keys: inflight.keys().map(String::as_str).collect(),
+                tripped_at: host_tripped,
+                disk_path: &cfg.worktree_root,
+            });
         let host_wait = host
             .get("waiting")
             .and_then(|w| w.as_str())
@@ -902,14 +899,14 @@ impl Shared {
                 }
             }
             if why.is_empty() && t.status == "queued" {
-                if let Some(reason) = host_wait.as_deref() {
-                    why = format!("waiting: {reason}");
-                } else if let Some(reason) = crate::slots::wait_reason(
-                    &cfg.host,
-                    crate::slots::classify(&cfg, t),
+                if let Some(reason) = crate::compute::queued_wait_reason(
+                    &cfg,
+                    t,
+                    host_wait.as_deref(),
                     &slot_counts,
+                    external_heavy,
                 ) {
-                    why = format!("waiting: {reason}");
+                    why = reason;
                 }
             }
             if why.is_empty() && !t.loop_flows_note.is_empty() {
@@ -984,6 +981,7 @@ impl Shared {
             "tasks": task_vals,
             "groups": groups,
             "host": host,
+            "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "retry": {
@@ -1801,6 +1799,12 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
     {
         out.push_str(line);
         out.push('\n');
+    }
+    if let Some(hp) = v.get("hub_placement") {
+        for line in crate::hub::placement::status_lines(hp) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     if let Some(line) = crate::selfheal::status_line(&cfg.selfheal) {
         out.push_str(&format!("selfheal: {line}\n"));

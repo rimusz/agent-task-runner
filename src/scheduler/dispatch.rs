@@ -39,6 +39,7 @@ pub fn serve_dispatches(key: &str) -> bool {
 
 pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<()> {
     let keys = order_runnable(shared)?;
+    let mut external_heavy: Option<u32> = None;
     for key in keys {
         if only.is_some_and(|want| want != key) {
             continue;
@@ -137,11 +138,21 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
         let slot_counts =
             crate::slots::live_counts(&cfg, &shared.db, inflight.keys().map(String::as_str));
-        if let Some(reason) =
-            crate::slots::wait_reason(&cfg.host, crate::slots::classify(&cfg, &task), &slot_counts)
-        {
+        let slot = crate::slots::classify(&cfg, &task);
+        if let Some(reason) = crate::slots::wait_reason(&cfg.host, slot, &slot_counts) {
             tracing::debug!(task = %key, reason = %reason, "host slot full; keeping queued");
             continue;
+        }
+        // Heavy-run cap: atr coding runs plus live external heavy-job markers.
+        if cfg.host.max_heavy > 0 && slot == crate::slots::TaskSlot::Coding {
+            let external = *external_heavy
+                .get_or_insert_with(|| crate::compute::external_jobs(&cfg.host).count);
+            if let Some(reason) =
+                crate::compute::heavy_wait_reason(&cfg.host, slot, slot_counts.coding, external)
+            {
+                tracing::debug!(task = %key, reason = %reason, "heavy cap; keeping queued");
+                continue;
+            }
         }
         if task.shadow {
             let n = inflight.values().filter(|i| i.shadow).count() as u32;

@@ -5,6 +5,7 @@ pub mod auth_probe;
 pub mod checklist;
 pub mod clock;
 pub mod compare;
+pub mod compute;
 pub mod config;
 pub mod config_edit;
 pub mod dashboard;
