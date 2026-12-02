@@ -429,6 +429,18 @@ a time with `settle` (default 30s) between them. Sampling uses `sysinfo` and
 fails open. Separate from per-provider `max_parallel`. `enabled = false` or
 thresholds of `0` turn the checks off.
 
+On top of the start gate (#185): `max_heavy` caps atr coding runs plus
+external heavy jobs that outside tools announce with pid marker files in
+`external_jobs_dir`; on a busy host agent CLIs and verify commands get
+`CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` caps; verify waits up to
+`verify_wait` for headroom; and `nice` can lower the priority of those
+children. `dashboard.json` and `/status` are built on the blocking thread pool,
+so `/`, `/health`, and `/status` stay responsive while the host is saturated.
+In hub mode the hub projects each worker's load and memory after the task's
+estimated cost and assigns to the worker with the most headroom, or waits with
+`no worker under limits (…)`. See [CONFIG.md](CONFIG.md#heavy-runs-external-jobs-and-build-parallelism)
+and [HUB.md](HUB.md#compute-aware-placement).
+
 ## Task wall clock
 
 `task_timeout` (default `4h`) caps one attempt of a task, measured from the

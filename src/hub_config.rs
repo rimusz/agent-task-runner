@@ -5,6 +5,7 @@
 use crate::duration::parse_duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub const LANES: [&str; 2] = ["ios", "android"];
@@ -89,6 +90,92 @@ pub struct RawHub {
     /// Max age of an open cycle before it closes as `expired`. Default `6h`; `0` = off.
     #[serde(default = "default_cycle_max_age")]
     pub cycle_max_age: String,
+    /// Compute-aware placement: project each worker's load and memory after
+    /// the task's estimated cost and skip workers that would go over their
+    /// limits. Default on; workers that do not report compute are not checked.
+    #[serde(default = "default_true")]
+    pub placement: bool,
+    /// Load per core a worker may reach after placement when its `/status`
+    /// does not report its own `[host] max_load`. Default `0.85`.
+    #[serde(default = "default_placement_max_load")]
+    pub placement_max_load: f64,
+    /// Worker names allowed per repo slug (`owner/repo`) or per class
+    /// (`coding`, `proof`, `research`). A key that is absent allows every worker.
+    #[serde(default)]
+    pub allowed_workers: BTreeMap<String, Vec<String>>,
+    /// Estimated cost of one task per class: `coding`, `proof`, `research`.
+    #[serde(default)]
+    pub cost: BTreeMap<String, RawCost>,
+}
+
+/// `[hub.cost.<class>]`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawCost {
+    /// Cores of 1-minute load one task adds.
+    #[serde(default)]
+    pub cores: Option<f64>,
+    /// MiB of RAM one task uses.
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+}
+
+fn default_placement_max_load() -> f64 {
+    0.85
+}
+
+/// Estimated resource cost of one task.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskCost {
+    pub cores: f64,
+    pub memory_mb: u64,
+}
+
+/// Per-class costs. Defaults: coding 4 cores / 4096 MiB (cargo build plus an
+/// agent CLI), proof 3 cores / 6144 MiB (simulator or emulator), research
+/// 0.5 core / 512 MiB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskCosts {
+    pub coding: TaskCost,
+    pub proof: TaskCost,
+    pub research: TaskCost,
+}
+
+impl Default for TaskCosts {
+    fn default() -> Self {
+        Self {
+            coding: TaskCost {
+                cores: 4.0,
+                memory_mb: 4096,
+            },
+            proof: TaskCost {
+                cores: 3.0,
+                memory_mb: 6144,
+            },
+            research: TaskCost {
+                cores: 0.5,
+                memory_mb: 512,
+            },
+        }
+    }
+}
+
+impl TaskCosts {
+    pub fn for_kind(&self, kind: &IntakeKind) -> TaskCost {
+        match kind {
+            IntakeKind::Coding => self.coding,
+            IntakeKind::Proof => self.proof,
+            IntakeKind::Research => self.research,
+        }
+    }
+
+    /// Cost of a hub lane kind string (`coding`, `proof`, `research`).
+    pub fn for_lane_kind(&self, kind: &str) -> TaskCost {
+        match kind {
+            "proof" => self.proof,
+            "research" => self.research,
+            _ => self.coding,
+        }
+    }
 }
 
 fn default_ack_timeout() -> String {
@@ -119,6 +206,10 @@ impl Default for RawHub {
             audit_comment: false,
             ack_timeout: default_ack_timeout(),
             cycle_max_age: default_cycle_max_age(),
+            placement: true,
+            placement_max_load: default_placement_max_load(),
+            allowed_workers: BTreeMap::new(),
+            cost: BTreeMap::new(),
         }
     }
 }
@@ -187,6 +278,13 @@ pub struct HubConfig {
     pub ack_timeout: Duration,
     /// Zero = no max age for open cycles.
     pub cycle_max_age: Duration,
+    /// Compute-aware placement on/off.
+    pub placement: bool,
+    /// Fallback per-core load limit for projection.
+    pub placement_max_load: f64,
+    /// Allowed worker names per repo slug or class name (lowercase keys).
+    pub allowed_workers: BTreeMap<String, Vec<String>>,
+    pub costs: TaskCosts,
 }
 
 impl Default for HubConfig {
@@ -209,6 +307,10 @@ impl Default for HubConfig {
             audit_comment: false,
             ack_timeout: Duration::from_secs(180),
             cycle_max_age: Duration::from_secs(6 * 3600),
+            placement: true,
+            placement_max_load: default_placement_max_load(),
+            allowed_workers: BTreeMap::new(),
+            costs: TaskCosts::default(),
         }
     }
 }
@@ -223,6 +325,19 @@ impl HubConfig {
             IntakeKind::Coding
         } else {
             IntakeKind::Proof
+        }
+    }
+
+    /// Worker names allowed for `repo` (GitHub slug) and class `kind`
+    /// (`coding`/`proof`/`research`). `None` = every worker. A worker must be
+    /// in both lists when both are set.
+    pub fn allowed_for(&self, repo: &str, kind: &str) -> Option<Vec<String>> {
+        let by_repo = self.allowed_workers.get(&repo.trim().to_ascii_lowercase());
+        let by_kind = self.allowed_workers.get(&kind.to_ascii_lowercase());
+        match (by_repo, by_kind) {
+            (None, None) => None,
+            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+            (Some(a), Some(b)) => Some(a.iter().filter(|w| b.contains(w)).cloned().collect()),
         }
     }
 }
@@ -441,6 +556,26 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     } else {
         parse_duration(ack_raw).context("[hub] ack_timeout")?
     };
+    if !raw.placement_max_load.is_finite() || raw.placement_max_load < 0.0 {
+        bail!(
+            "[hub] placement_max_load {} must be a finite number >= 0",
+            raw.placement_max_load
+        );
+    }
+    let costs = parse_costs(&raw.cost)?;
+    let allowed_workers: BTreeMap<String, Vec<String>> = raw
+        .allowed_workers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.trim().to_ascii_lowercase(),
+                v.iter()
+                    .map(|w| w.trim().to_string())
+                    .filter(|w| !w.is_empty())
+                    .collect(),
+            )
+        })
+        .collect();
     let cycle_max_raw = raw.cycle_max_age.trim();
     let cycle_max_age = if cycle_max_raw.is_empty() {
         Duration::from_secs(6 * 3600)
@@ -472,7 +607,33 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         audit_comment: raw.audit_comment,
         ack_timeout,
         cycle_max_age,
+        placement: raw.placement,
+        placement_max_load: raw.placement_max_load,
+        allowed_workers,
+        costs,
     })
+}
+
+fn parse_costs(raw: &BTreeMap<String, RawCost>) -> Result<TaskCosts> {
+    let mut costs = TaskCosts::default();
+    for (k, c) in raw {
+        let slot = match k.trim().to_ascii_lowercase().as_str() {
+            "coding" => &mut costs.coding,
+            "proof" => &mut costs.proof,
+            "research" => &mut costs.research,
+            other => bail!("[hub.cost] {other:?} must be coding, proof, or research"),
+        };
+        if let Some(cores) = c.cores {
+            if !cores.is_finite() || cores < 0.0 {
+                bail!("[hub.cost.{k}] cores {cores} must be a finite number >= 0");
+            }
+            slot.cores = cores;
+        }
+        if let Some(mb) = c.memory_mb {
+            slot.memory_mb = mb;
+        }
+    }
+    Ok(costs)
 }
 
 pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerEntry>> {

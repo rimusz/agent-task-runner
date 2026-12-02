@@ -257,7 +257,7 @@ async fn dashboard_json(
     State(shared): State<Arc<Shared>>,
     uri: axum::http::Uri,
 ) -> impl IntoResponse {
-    crate::dashboard::json(&shared, uri.query()).await
+    crate::dashboard::json(shared, uri.query()).await
 }
 
 async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
@@ -269,13 +269,28 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
     }))
 }
 
-async fn status(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    let raw = shared.status_json();
-    let cfg = shared.config.read().unwrap().clone();
-    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
-    let redacted = crate::dashboard::redact_secret_values(&raw.to_string(), &secrets);
-    let val: serde_json::Value = serde_json::from_str(&redacted).unwrap_or(raw);
-    Json(val)
+async fn status(State(shared): State<Arc<Shared>>) -> Response {
+    // Blocking DB/host work runs on the blocking pool, not the async workers.
+    let built = tokio::task::spawn_blocking(move || {
+        let raw = shared.status_json();
+        let cfg = shared.config.read().unwrap().clone();
+        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+        crate::dashboard::redact_secret_values(&raw.to_string(), &secrets)
+    })
+    .await;
+    match built {
+        Ok(body) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("status: {e}")})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1822,5 +1837,112 @@ token_file = "{token}"
         assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"evil.example."}}"#).is_none());
         assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"*.ts.net."}}"#).is_none());
         assert!(magic_dns_from_status("{}").is_none());
+    }
+
+    /// #185: `/`, `/dashboard.json`, and `/status` stay well under 2 s while
+    /// many clients poll at once and every core is busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dashboard_and_status_respond_fast_under_concurrent_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        for i in 0..200 {
+            s.db.upsert_task(&format!("load-{i}"), "", Some(i)).unwrap();
+        }
+        let base = listen(s).await;
+        // Saturate the CPU for the length of the test.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let burners: Vec<_> = (0..cores)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    }
+                    x
+                })
+            })
+            .collect();
+        // Warm up once (first DB open, plan-usage cache).
+        let warm = base.clone();
+        tokio::task::spawn_blocking(move || {
+            ureq::get(&format!("{warm}/dashboard.json"))
+                .call()
+                .expect("warm-up");
+        })
+        .await
+        .unwrap();
+        let mut handles = Vec::new();
+        for i in 0..24 {
+            let path = ["/dashboard.json", "/", "/status"][i % 3];
+            let url = format!("{base}{path}");
+            handles.push(tokio::task::spawn_blocking(move || {
+                let t = std::time::Instant::now();
+                let resp = ureq::get(&url)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .call()
+                    .expect("request");
+                assert_eq!(resp.status(), 200);
+                let _ = resp.into_string();
+                (path, t.elapsed())
+            }));
+        }
+        let mut worst = std::time::Duration::ZERO;
+        for h in handles {
+            let (path, took) = h.await.unwrap();
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "{path} took {took:?}"
+            );
+            worst = worst.max(took);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for b in burners {
+            let _ = b.join();
+        }
+        assert!(worst < std::time::Duration::from_secs(2), "{worst:?}");
+    }
+
+    /// #185: with the heavy-run cap filled by an external marker, a further
+    /// coding task stays queued and every surface names why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heavy_cap_with_external_marker_keeps_task_queued_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path().join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(
+            jobs.join("grok-cargo-test"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        let extra = format!(
+            "[host]\nenabled = true\nmax_load = 0\nmin_memory_mb = 0\nsettle = \"0s\"\nmax_heavy = 1\nexternal_jobs_dir = \"{}\"\n",
+            jobs.display()
+        );
+        let s = shared(dir.path(), &extra);
+        s.db.upsert_task_spec("heavy-1", "", Some(1), Some("git"), Some("pr"), None, None)
+            .unwrap();
+        crate::scheduler::dispatch_available(&s).await.unwrap();
+        let t = s.db.get_task("heavy-1").unwrap().unwrap();
+        assert_eq!(t.status, "queued");
+        let st = s.status_json().to_string();
+        assert!(
+            st.contains("waiting: heavy runs full (1/1: 0 atr, 1 external)"),
+            "{st}"
+        );
+        let host = &s.status_json()["host"];
+        assert_eq!(host["heavy"]["external"], 1);
+        assert_eq!(host["heavy"]["max"], 1);
+        assert!(host["compute"]["cores"].as_u64().unwrap() >= 1);
+        let dash = crate::dashboard::snapshot(&s);
+        let reason = dash["queued"][0]["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("heavy runs full"), "{dash}");
+        let text = crate::app::format_status_table(&s, None);
+        assert!(text.contains("heavy 1/1 (1 external)"), "{text}");
+        // The marker's process is gone: the task may start.
+        std::fs::write(jobs.join("grok-cargo-test"), "2147483000\n").unwrap();
+        let st = s.status_json().to_string();
+        assert!(!st.contains("heavy runs full"), "{st}");
     }
 }

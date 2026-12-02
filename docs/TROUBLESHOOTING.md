@@ -114,6 +114,8 @@ the ones a check needs in `[verify] pass_env` (CONFIG.md).
 
 **Task stays `queued` and `atr status` `why` says `waiting on class …` or `no provider left in class … (strict)`.** The task's label matches a `[labels.<name>]` with `strict = true`. atr will not use a provider outside that list. A listed provider is busy, cooling, or limited (`waiting on`), or every listed provider is disabled or missing its CLI (`no provider left`). `atr providers` and `atr doctor` show the list (`class atr:code (strict): claude > agy > grok > spark`). Doctor warns when a listed provider is disabled. Enable one, wait out the cooldown, or change the list with `atr config set labels.<name>.providers` / `.strict`. A non-strict list with nothing usable falls through to the global `[[provider]]` order instead of waiting.
 
+**Task stays `queued` and `why` says `waiting: heavy runs full (…)`, `waiting: CPU load …`, or `waiting: … slot full`.** The host is at a limit from `[host]`: heavy runs (`max_heavy`, counting live markers in `external_jobs_dir`), the load/memory gate, or a slot cap. The task starts by itself once there is room. `/status` `host.heavy.external_names` lists the markers that count; a marker whose pid has exited stops counting on its own. In hub mode, an issue that stays unclaimed with `hub waiting: … no worker under limits (…)` in `atr status` means every allowed worker would go over its load or memory limits with that task; the reason names each worker. Tune `[hub.cost]`, `[hub.allowed_workers]`, or the workers' `[host]` limits ([HUB.md](HUB.md#compute-aware-placement)).
+
 **Task stays `queued` with a retry time.** A transient provider error
 (overloaded, 429 without a parsed reset, 5xx, 408 / request timeout,
 dropped stream) is waiting

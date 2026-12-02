@@ -29,6 +29,9 @@ pub fn strict_wait_reason(
     task: &crate::db::Task,
     clock: &Clock,
 ) -> Option<String> {
+    if !cfg.label_policy(&task.labels).is_strict_list() {
+        return None;
+    }
     let pick = pick_detail(cfg, db, inflight, task, clock).ok()?;
     if pick.provider.is_some() {
         return None;
