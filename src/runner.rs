@@ -2086,9 +2086,11 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         let writer = tokio::spawn(async move {
             let lane = writer_dir.join("android-r2");
             let _ = std::fs::create_dir_all(&lane);
-            for i in 0..8 {
+            let mut i = 0;
+            loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = std::fs::write(lane.join(format!("shot-{i}.png")), "data");
+                i += 1;
             }
         });
         let res = run_cli_with_wakeup_grace(
