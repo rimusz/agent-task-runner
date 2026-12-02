@@ -20,27 +20,28 @@ use defaults::{
     default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
     default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
     default_gh_coding_output, default_gh_label, default_handoff_bytes, default_headline_min_input,
-    default_heartbeat, default_host_cooldown, default_host_dir, default_host_load,
-    default_host_mem, default_host_pressure, default_host_settle, default_kill_grace,
-    default_lessons_bytes, default_lessons_entries, default_lessons_ttl, default_listen,
-    default_log_bytes, default_log_keep, default_max_prompt_bytes, default_mcp_token_env,
-    default_mcp_token_file, default_memory_inject_chars, default_memory_log_days,
-    default_no_shell_extra_retries, default_parallel, default_permission_mode_flag,
-    default_planner_chars, default_planner_mode, default_planner_subtasks, default_planner_turns,
-    default_poll, default_prompt_mode, default_protect_skip_label, default_quota_threshold,
-    default_quota_unit, default_reported_interval, default_reported_timeout,
-    default_retry_attempts, default_retry_backoff, default_review_rounds, default_review_turns,
-    default_run_timeout, default_selfcheck_assign_after, default_selfcheck_held_after,
-    default_selfcheck_interval, default_selfcheck_slot_idle, default_selfcheck_stall_after,
-    default_selfheal_artifact, default_selfheal_check_interval, default_selfheal_disk,
-    default_selfheal_health_dir, default_selfheal_interval, default_selfheal_locks,
-    default_selfheal_slot_grace, default_selfheal_stuck, default_selfheal_summaries,
-    default_shadow_parallel, default_shadow_token_env, default_shadow_verify_mode,
-    default_shell_timeout, default_skip_at, default_state_db, default_status_inject_chars,
-    default_system_prompt, default_task_prefix, default_task_timeout, default_tg_notify,
-    default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true, default_update_repo,
-    default_verify_output, default_verify_retries, default_verify_timeout, default_version_args,
-    default_worktree_root, resolve_host_dir,
+    default_heartbeat, default_host_build_jobs_load, default_host_cooldown, default_host_dir,
+    default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
+    default_host_settle, default_host_verify_wait, default_kill_grace, default_lessons_bytes,
+    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
+    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
+    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
+    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
+    default_protect_skip_label, default_quota_threshold, default_quota_unit,
+    default_reported_interval, default_reported_timeout, default_retry_attempts,
+    default_retry_backoff, default_review_rounds, default_review_turns, default_run_timeout,
+    default_selfcheck_assign_after, default_selfcheck_held_after, default_selfcheck_interval,
+    default_selfcheck_slot_idle, default_selfcheck_stall_after, default_selfheal_artifact,
+    default_selfheal_check_interval, default_selfheal_disk, default_selfheal_health_dir,
+    default_selfheal_interval, default_selfheal_locks, default_selfheal_slot_grace,
+    default_selfheal_stuck, default_selfheal_summaries, default_shadow_parallel,
+    default_shadow_token_env, default_shadow_verify_mode, default_shell_timeout, default_skip_at,
+    default_state_db, default_status_inject_chars, default_system_prompt, default_task_prefix,
+    default_task_timeout, default_tg_notify, default_tg_prefix, default_tg_token_env,
+    default_tincan_bin, default_true, default_update_repo, default_verify_output,
+    default_verify_retries, default_verify_timeout, default_version_args, default_worktree_root,
+    resolve_host_dir,
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
@@ -598,6 +599,20 @@ pub struct HostConfig {
     pub max_coding: u32,
     /// Concurrent light research tasks. `0` does not cap. Does not count toward `max_total`.
     pub max_research: u32,
+    /// Concurrent heavy runs (atr coding runs + live external markers). `0` does not cap.
+    pub max_heavy: u32,
+    /// External heavy-job marker directory. Empty = off.
+    pub external_jobs_dir: PathBuf,
+    /// How long a marker without a readable pid still counts.
+    pub external_job_ttl: Duration,
+    /// Build/test parallelism for children on a busy host. `0` = auto.
+    pub build_jobs: u32,
+    /// Load per core at which the build-jobs cap applies. `0` = never.
+    pub build_jobs_load: f64,
+    /// `nice` increment for agent and verify children. `0` = off.
+    pub nice: i32,
+    /// Longest wait for the host gate before verify commands. Zero = no wait.
+    pub verify_wait: Duration,
 }
 
 impl Default for HostConfig {
@@ -617,6 +632,13 @@ impl Default for HostConfig {
             max_testing: 0,
             max_coding: 0,
             max_research: 0,
+            max_heavy: 0,
+            external_jobs_dir: PathBuf::new(),
+            external_job_ttl: Duration::from_secs(6 * 3600),
+            build_jobs: 0,
+            build_jobs_load: default_host_build_jobs_load(),
+            nice: 0,
+            verify_wait: Duration::from_secs(300),
         }
     }
 }
@@ -662,6 +684,9 @@ pub const WALL_CLOCK_CAP_REASON: &str = "wall_clock_cap";
 
 /// Run outcome when `run_timeout` fires. Distinct from heartbeat `stalled`.
 pub const RUN_TIMEOUT_OUTCOME: &str = "run_timeout";
+/// Run outcome when a proof lane's evidence records a hard flow failure
+/// (e.g. `lanes.txt` `stopped on <flow>`) and atr stops the run early.
+pub const PROOF_HARD_FAIL_OUTCOME: &str = "proof_hard_fail";
 /// Default `[github] label`. Existing configs keep whatever they already set.
 pub const DEFAULT_GITHUB_LABEL: &str = "for:atr";
 

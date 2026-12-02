@@ -24,6 +24,30 @@ pub struct WorkerView {
     pub android: bool,
     /// Free task-type slots. Unset caps stay unlimited.
     pub slots: SlotRoom,
+    /// Live compute from `/status` (`None` = not reported; not projected).
+    pub compute: Option<super::placement::Compute>,
+    /// Hub lanes on this worker that have not started yet.
+    pub pending: super::placement::Pending,
+    /// Placement rank (higher = more room). `0` when not projected.
+    pub headroom: i64,
+    /// Room for two lanes of the task at once (proof on one host).
+    pub fits_two: bool,
+}
+
+impl Default for WorkerView {
+    fn default() -> Self {
+        Self {
+            avail: Avail::Free,
+            load: 0,
+            ios: true,
+            android: true,
+            slots: SlotRoom::unlimited(),
+            compute: None,
+            pending: super::placement::Pending::default(),
+            headroom: 0,
+            fits_two: true,
+        }
+    }
 }
 
 impl WorkerView {
@@ -156,7 +180,8 @@ pub(super) fn repo_names_match(status_repo: &str, repo_name: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(repo_name))
 }
 
-/// Order candidates: free before coding-busy, then lighter load, then config order.
+/// Order candidates: free before coding-busy, then most compute headroom,
+/// then lighter load, then config order.
 pub(super) fn ranked(views: &[WorkerView], ok: impl Fn(&WorkerView) -> bool) -> Vec<usize> {
     let tier = |v: &WorkerView| match v.avail {
         Avail::Free => 0,
@@ -166,8 +191,12 @@ pub(super) fn ranked(views: &[WorkerView], ok: impl Fn(&WorkerView) -> bool) -> 
     let mut idx: Vec<usize> = (0..views.len())
         .filter(|i| tier(&views[*i]) < 9 && ok(&views[*i]))
         .collect();
-    idx.sort_by_key(|i| (tier(&views[*i]), views[*i].load, *i));
+    idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
     idx
+}
+
+fn rank_key(tier: u8, v: &WorkerView, i: usize) -> (u8, std::cmp::Reverse<i64>, usize, usize) {
+    (tier, std::cmp::Reverse(v.headroom), v.load, i)
 }
 
 pub(super) fn free_only(views: &[WorkerView], lane: Option<&str>, need: SlotNeed) -> Vec<usize> {
@@ -206,7 +235,7 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
             let mut idx: Vec<usize> = (0..views.len())
                 .filter(|i| tier(&views[*i]) < 9 && views[*i].slots.fits(SlotNeed::Research, 1))
                 .collect();
-            idx.sort_by_key(|i| (tier(&views[*i]), views[*i].load, *i));
+            idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
             match idx.first() {
                 Some(w) => Decision::Assign(vec![Pick {
                     lane: None,
@@ -235,7 +264,7 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
             // Not two free workers: one worker takes both lanes when it has
             // room for two testing tasks.
             let both = ranked(views, |v| {
-                v.ios && v.android && v.slots.fits(SlotNeed::Testing, 2)
+                v.ios && v.android && v.fits_two && v.slots.fits(SlotNeed::Testing, 2)
             });
             if let Some(w) = both.first() {
                 return Decision::Assign(vec![
@@ -268,7 +297,11 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                 }
             }
             match ios.first().copied() {
-                Some(a) if and.contains(&a) && views[a].slots.fits(SlotNeed::Testing, 2) => {
+                Some(a)
+                    if and.contains(&a)
+                        && views[a].fits_two
+                        && views[a].slots.fits(SlotNeed::Testing, 2) =>
+                {
                     Decision::Assign(vec![
                         Pick {
                             lane: Some("ios"),
@@ -313,7 +346,7 @@ pub fn pick_other(
         Avail::Blocked(_) => 9,
     };
     let mut idx: Vec<usize> = (0..views.len()).filter(|i| ok(&views[*i])).collect();
-    idx.sort_by_key(|i| (tier(&views[*i]), views[*i].load, *i));
+    idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
     idx.into_iter().find(|i| *i != exclude)
 }
 
@@ -327,10 +360,9 @@ pub fn view_for(
 ) -> WorkerView {
     let blocked = |why: &str| WorkerView {
         avail: Avail::Blocked(why.into()),
-        load: 0,
         ios: false,
         android: false,
-        slots: SlotRoom::unlimited(),
+        ..WorkerView::default()
     };
     if !w.enabled {
         return blocked("disabled");
@@ -414,12 +446,15 @@ pub fn view_for(
         Avail::Free
     };
     let mut slots = room_from_status_slots(st.pointer("/host/slots"));
-    // A lane the hub already handed over is not in `host.slots` until the
-    // worker starts it. Count it here so the next claim does not overfill.
+    let mut pending = super::placement::Pending::default();
+    // A lane the hub already handed over is not in `host.slots` (or the
+    // worker's load) until the worker starts it. Count it here so the next
+    // claim does not overfill.
     for lane in &mine {
         let started = !lane.task_key.is_empty() && running.iter().any(|k| k == &lane.task_key);
         if !started {
             reserve_kind(&mut slots, &lane.kind);
+            pending.add_kind(&lane.kind);
         }
     }
     WorkerView {
@@ -428,6 +463,10 @@ pub fn view_for(
         ios: cap("ios"),
         android: cap("android"),
         slots,
+        compute: super::placement::compute_from_status(st),
+        pending,
+        headroom: 0,
+        fits_two: true,
     }
 }
 
@@ -439,11 +478,12 @@ pub enum LaneOutcome {
     Failed(String),
 }
 
-pub(super) const FAIL_OUTCOMES: [&str; 8] = [
+pub(super) const FAIL_OUTCOMES: [&str; 9] = [
     "failed",
     "stalled",
     "error",
     "task_timeout",
+    crate::config::PROOF_HARD_FAIL_OUTCOME,
     "unavailable",
     "interrupted",
     "reaped",

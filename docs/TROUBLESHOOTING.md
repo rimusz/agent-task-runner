@@ -114,6 +114,8 @@ the ones a check needs in `[verify] pass_env` (CONFIG.md).
 
 **Task stays `queued` and `atr status` `why` says `waiting on class …` or `no provider left in class … (strict)`.** The task's label matches a `[labels.<name>]` with `strict = true`. atr will not use a provider outside that list. A listed provider is busy, cooling, or limited (`waiting on`), or every listed provider is disabled or missing its CLI (`no provider left`). `atr providers` and `atr doctor` show the list (`class atr:code (strict): claude > agy > grok > spark`). Doctor warns when a listed provider is disabled. Enable one, wait out the cooldown, or change the list with `atr config set labels.<name>.providers` / `.strict`. A non-strict list with nothing usable falls through to the global `[[provider]]` order instead of waiting.
 
+**Task stays `queued` and `why` says `waiting: heavy runs full (…)`, `waiting: CPU load …`, or `waiting: … slot full`.** The host is at a limit from `[host]`: heavy runs (`max_heavy`, counting live markers in `external_jobs_dir`), the load/memory gate, or a slot cap. The task starts by itself once there is room. `/status` `host.heavy.external_names` lists the markers that count; a marker whose pid has exited stops counting on its own. In hub mode, an issue that stays unclaimed with `hub waiting: … no worker under limits (…)` in `atr status` means every allowed worker would go over its load or memory limits with that task; the reason names each worker. Tune `[hub.cost]`, `[hub.allowed_workers]`, or the workers' `[host]` limits ([HUB.md](HUB.md#compute-aware-placement)).
+
 **Task stays `queued` with a retry time.** A transient provider error
 (overloaded, 429 without a parsed reset, 5xx, 408 / request timeout,
 dropped stream) is waiting
@@ -181,7 +183,10 @@ and later reparented to pid 1) and removes the lock directory if that task owns
 it. `/status` shows `runner_lock` `held=false` and `stale=true` when the pid is
 dead or the owner task is already terminal or gone, and that same pass removes
 a stale directory so the next task is not blocked on the port. An empty
-`runner_lock_path` does nothing.
+`runner_lock_path` does nothing. A lock that lists a live run's CLI pid (or one
+of its children) is never reaped, even when `owner` is not a task key; look for
+`runner lock not reaped: a listed pid belongs to a live run` in the log and make
+the host script write `$ATR_TASK_KEY` as the lock owner.
 
 **Two tasks checked out the same `.atr/wt/<provider>-<n>` folder.** Slots are
 owned by task id. A live task keeps its slot; the next task gets

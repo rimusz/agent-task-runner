@@ -30,7 +30,7 @@ sequenceDiagram
 
 **Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
-**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller. It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
+**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller (lists both issues and pull requests via `gh issue list` and `gh pr list`). It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
 
 ## Labels
 
@@ -90,6 +90,47 @@ Task-type slots come from that same `/status` (`host.slots`: testing, coding, re
 Research does not count against `max_total` (testing + coding only). A max of `0`, or a worker that does not report `host.slots`, means that cap is off. A lane already assigned by the hub but not yet running on the worker counts as used, so a second claim in the same poll cannot overfill. `atr worker list` shows `slots testing 0/1, coding 1/3, research 0/3, total 1/3` when any cap is set. The dashboard host line shows the same counts for this process.
 
 On the measured Mini (M4 Pro, 48 GiB) and M1 Pro (32 GiB) a safe worker config is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, `max_research = 3`. See [CONFIG.md](CONFIG.md#host-resource-gate).
+
+## Compute-aware placement
+
+Every worker reports live compute on `/status`: `host.compute` (cores,
+1-/5-minute load, load per core, available and total memory, free percent,
+free disk, `ac`/`battery` power on laptops), `host.heavy` (atr coding runs,
+testing runs, live external heavy-job markers), and `host.limits` (its own
+`[host] max_load`, `min_memory_mb`, `min_memory_free_pct`, `max_heavy`). See
+[CONFIG.md](CONFIG.md#heavy-runs-external-jobs-and-build-parallelism).
+
+Before an assignment (and before moving a lane) the hub, for each candidate:
+
+1. drops a worker not in `[hub.allowed_workers]` for the issue's repo slug or
+   class (`coding` / `proof` / `research`; absent keys allow everyone, and
+   when both a repo and a class list exist the worker must be in both);
+2. projects its 1-minute load plus the estimated cost of this task
+   (`[hub.cost.<class>]`, default coding 4 cores / 4096 MiB, proof 3 cores /
+   6144 MiB, research 0.5 core / 512 MiB) plus every hub lane it was handed
+   but has not started, and the same for memory;
+3. blocks it when the projection goes over the worker's own limits (load per
+   core > `max_load`, or `[hub] placement_max_load` when it reports none;
+   memory below `min_memory_mb` or `min_memory_free_pct`; coding over
+   `max_heavy`);
+4. ranks the rest by headroom (the smaller of CPU and memory headroom, in 5%
+   steps), then by fewer running tasks, then config order. A proof issue puts
+   both lanes on one host only when that host has room for two.
+
+If nobody fits, the issue stays unclaimed (its intake label stays) and the
+hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
+m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
+`hub waiting: owner/repo#N — …` lines, and `/status` / `dashboard.json` carry
+`hub_placement` (`workers` with state, reason, load, coding headroom;
+`waiting` issues with reasons). A worker that reports no compute (older atr)
+is not projected. `placement = false` turns projection off; allowed-worker
+lists still apply.
+
+The worker re-checks at start: its own host gate, slot caps, and
+`max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
+if the host got busy between assignment and start, instead of overloading it.
+`daytime_only` + `window` is the per-worker active time window (for example a
+laptop that only works 09:00-18:00).
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
@@ -185,6 +226,8 @@ On the hub the `[[repo]] label` must list only that host's own worker labels (`a
 Read-only, no secrets (also shown to anyone who can already read `/status`):
 
 - `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
+- `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
+- `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
 
 ## Security

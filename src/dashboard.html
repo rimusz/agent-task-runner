@@ -411,6 +411,20 @@ function setStatus(level, label) {
   if (dot) dot.className = "dot" + (level && level !== "ok" ? " " + level : "");
   if (txt) txt.textContent = label || (level === "fail" ? "Failing" : level === "warn" ? "Degraded" : "Online");
 }
+// Hub compute-aware placement: per-worker state/headroom and held issues (text only).
+function hubPlacementText(hp) {
+  if (!hp) return "";
+  const ws = (hp.workers || []).map(w => {
+    const c = w.compute || null;
+    let t = w.name + " " + w.state;
+    if (c && c.load_per_core != null) t += " " + Number(c.load_per_core).toFixed(2) + "/" + Number(c.max_load).toFixed(2);
+    if (c && c.coding_headroom != null) t += " room " + Number(c.coding_headroom).toFixed(2);
+    if (w.reason) t += " (" + w.reason + ")";
+    return t;
+  });
+  const waits = (hp.waiting || []).map(x => x.issue + ": " + x.reason);
+  return (ws.length ? " · hub " + ws.join(", ") : "") + (waits.length ? " · hub waiting " + waits.join("; ") : "");
+}
 // GitHub is shown only when it is configured and has a real ok/warn/fail.
 // `off` (not configured) and `unknown` (not connected yet) are omitted and
 // must not mark overall/host health degraded.
@@ -444,7 +458,7 @@ function paint(d) {
     " · " + (d.listen || "") + (d.intake_paused ? " · intake paused" : "") +
     (d.driver ? " · driver " + d.driver : "") +
     ((d.class_lists && d.class_lists.length) ? " · " + d.class_lists.map(c => c.line).join(" · ") : "") +
-    (d.host && d.host.line ? " · " + d.host.line : "") + " · refresh 5s";
+    (d.host && d.host.line ? " · " + d.host.line : "") + hubPlacementText(d.hub_placement) + " · refresh 5s";
   const st = d.stats_today || {};
   const todayRows = d.today || [];
   const sumToday = k => todayRows.reduce((a, r) => a + (Number(r[k]) || 0), 0);

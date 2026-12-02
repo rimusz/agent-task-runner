@@ -8,9 +8,7 @@ fn v(avail: Avail, load: usize) -> WorkerView {
     WorkerView {
         avail,
         load,
-        ios: true,
-        android: true,
-        slots: crate::slots::SlotRoom::unlimited(),
+        ..WorkerView::default()
     }
 }
 
@@ -2064,6 +2062,37 @@ fn owner_reassign_moves_a_running_remote_lane_and_reset_forgets_the_cycle() {
 }
 
 #[test]
+fn lane_outcome_treats_proof_hard_fail_as_failed() {
+    let mut t1 = task(
+        "nixer-app-356-android",
+        356,
+        "failed",
+        crate::config::PROOF_HARD_FAIL_OUTCOME,
+    );
+    t1["why"] = json!("proof hard flow failure: android stopped on customer.smoke smoke FAIL rc=1");
+    let st1 = status(&[], vec![t1]);
+    let (k1, o1) = lane_outcome(&st1, "nixer-app", 356, Some("android"));
+    assert_eq!(k1.as_deref(), Some("nixer-app-356-android"));
+    assert!(
+        matches!(o1, LaneOutcome::Failed(ref msg) if msg.contains("stopped on customer.smoke")),
+        "{o1:?}"
+    );
+
+    let t2 = task(
+        "nixer-app-356-android",
+        356,
+        "waiting",
+        crate::config::PROOF_HARD_FAIL_OUTCOME,
+    );
+    let st2 = status(&[], vec![t2]);
+    let (_, o2) = lane_outcome(&st2, "nixer-app", 356, Some("android"));
+    assert_eq!(
+        o2,
+        LaneOutcome::Failed(crate::config::PROOF_HARD_FAIL_OUTCOME.into())
+    );
+}
+
+#[test]
 fn ack_timeout_reassign_records_event_notifies_repo_agent_and_keeps_sig_stable() {
     let mut r = rig("");
     r.cfg.repos[0].notify_agent = "termo".into();
@@ -2449,4 +2478,262 @@ esac
         .unwrap();
     assert_eq!(issue.number, 12);
     assert_eq!(issue.head_sha, "");
+}
+
+// ---- compute-aware placement (#185) ----------------------------------
+
+/// A worker `/status` that reports live compute and its own limits.
+fn status_compute(load: f64, cores: u32, avail_mb: u64) -> Value {
+    let mut st = status(&[], vec![]);
+    st["host"] = json!({
+        "waiting": null,
+        "load": load,
+        "cores": cores,
+        "compute": {
+            "cores": cores,
+            "load1": load,
+            "available_memory_mb": avail_mb,
+            "total_memory_mb": 32768,
+        },
+        "limits": {"enabled": true, "max_load": 0.85, "min_memory_mb": 2048,
+                   "min_memory_free_pct": 0, "max_heavy": 0},
+        "heavy": {"atr": 0, "external": 0},
+    });
+    st
+}
+
+fn hub_cfg(extra: &str) -> crate::hub_config::HubConfig {
+    crate::config::parse_config_toml(&format!(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[hub]\nenabled = true\n{extra}\n[[worker]]\nname=\"a\"\nlocal=true\n"
+    ))
+    .unwrap()
+    .hub
+}
+
+fn placed_views(statuses: &[Value]) -> Vec<WorkerView> {
+    let w = worker("a", "");
+    statuses
+        .iter()
+        .map(|st| view_for(&w, Some(st), &[], (12, 0)))
+        .collect()
+}
+
+#[test]
+fn placement_picks_the_worker_with_the_most_headroom() {
+    let hub = hub_cfg("");
+    // 14-core hosts: busy (6.0), idle (1.0), medium (3.5). Coding adds 4 cores.
+    let mut views = placed_views(&[
+        status_compute(6.0, 14, 20_000),
+        status_compute(1.0, 14, 20_000),
+        status_compute(3.5, 14, 20_000),
+    ]);
+    let names = ["busy", "idle", "medium"];
+    placement::constrain(&mut views, &names, REPO, &IntakeKind::Coding, &hub);
+    assert!(views.iter().all(|v| v.avail == Avail::Free), "{views:?}");
+    assert!(views[1].headroom > views[2].headroom && views[2].headroom > views[0].headroom);
+    let d = decide(&IntakeKind::Coding, &views);
+    assert_eq!(lanes_of(&d), vec![(None, 1)]);
+    // Memory headroom counts too: the idle host is short on RAM.
+    let mut views = placed_views(&[
+        status_compute(3.0, 14, 30_000),
+        status_compute(1.0, 14, 7_000),
+    ]);
+    placement::constrain(
+        &mut views,
+        &["roomy", "tight"],
+        REPO,
+        &IntakeKind::Coding,
+        &hub,
+    );
+    assert_eq!(
+        lanes_of(&decide(&IntakeKind::Coding, &views)),
+        vec![(None, 0)]
+    );
+}
+
+#[test]
+fn placement_holds_when_every_worker_would_go_over_its_limits() {
+    let hub = hub_cfg("");
+    // The 2026-12-02 Mini: load 31 on 14 cores. The other host is short on RAM.
+    let mut views = placed_views(&[
+        status_compute(31.0, 14, 20_000),
+        status_compute(1.0, 10, 5_000),
+    ]);
+    let names = ["mini", "m1"];
+    placement::constrain(&mut views, &names, REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(decide(&IntakeKind::Coding, &views), Decision::Wait);
+    let why = placement::wait_reason(&views, &names);
+    assert!(why.starts_with("no worker under limits ("), "{why}");
+    assert!(
+        why.contains("mini: projected load 2.50/core > 0.85"),
+        "{why}"
+    );
+    assert!(
+        why.contains("m1: projected memory 904 MiB < 2048 MiB"),
+        "{why}"
+    );
+    // Light research (0.5 core / 512 MiB) still fits the second host.
+    let mut views = placed_views(&[
+        status_compute(31.0, 14, 20_000),
+        status_compute(1.0, 10, 5_000),
+    ]);
+    placement::constrain(&mut views, &names, REPO, &IntakeKind::Research, &hub);
+    assert_eq!(
+        lanes_of(&decide(&IntakeKind::Research, &views)),
+        vec![(None, 1)]
+    );
+}
+
+#[test]
+fn placement_counts_unstarted_hub_lanes_and_heavy_caps() {
+    let hub = hub_cfg("");
+    let w = worker("a", "");
+    // 0.5/core now; two handed-over coding lanes (+8 cores) push it over.
+    let lane = |n: i64| HubLane {
+        repo: REPO.into(),
+        issue: n,
+        kind: "coding".into(),
+        worker: "a".into(),
+        state: "assigned".into(),
+        ..HubLane::default()
+    };
+    let st = status_compute(7.0, 14, 30_000);
+    let mut v = vec![view_for(&w, Some(&st), &[lane(1), lane(2)], (12, 0))];
+    assert_eq!(v[0].pending.coding, 2);
+    // CodingBusy because of its own lanes; projection blocks it outright.
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        matches!(&v[0].avail, Avail::Blocked(r) if r.contains("projected load")),
+        "{v:?}"
+    );
+    // Heavy cap: external markers fill max_heavy on an idle host.
+    let mut st = status_compute(0.5, 14, 30_000);
+    st["host"]["limits"]["max_heavy"] = json!(2);
+    st["host"]["heavy"] = json!({"atr": 0, "external": 2});
+    let mut v = vec![view_for(&w, Some(&st), &[], (12, 0))];
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        matches!(&v[0].avail, Avail::Blocked(r) if r.contains("heavy runs full (2/2)")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn placement_respects_allowed_workers_and_time_windows() {
+    let hub = hub_cfg(
+        "[hub.allowed_workers]\n\"acme/nixer-app\" = [\"mini\", \"laptop\"]\ncoding = [\"laptop\", \"m1\"]\n",
+    );
+    assert_eq!(
+        hub.allowed_for(REPO, "coding"),
+        Some(vec!["laptop".to_string()])
+    );
+    assert_eq!(
+        hub.allowed_for("acme/other", "proof"),
+        None,
+        "absent keys allow every worker"
+    );
+    let laptop = worker("laptop", "daytime_only = true\nwindow = \"09:00-17:00\"");
+    let st = status_compute(0.5, 10, 20_000);
+    let names = ["mini", "laptop", "m1"];
+    let views_at = |hm: (u32, u32)| {
+        vec![
+            view_for(&worker("mini", ""), Some(&st), &[], hm),
+            view_for(&laptop, Some(&st), &[], hm),
+            view_for(&worker("m1", ""), Some(&st), &[], hm),
+        ]
+    };
+    // Daytime: only the laptop is allowed for this repo's coding work.
+    let mut v = views_at((12, 0));
+    placement::constrain(&mut v, &names, REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(lanes_of(&decide(&IntakeKind::Coding, &v)), vec![(None, 1)]);
+    // Night: the laptop is outside its window and nobody else is allowed.
+    let mut v = views_at((22, 0));
+    placement::constrain(&mut v, &names, REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(decide(&IntakeKind::Coding, &v), Decision::Wait);
+    let why = placement::wait_reason(&v, &names);
+    assert!(
+        why.contains("mini: not allowed for acme/nixer-app coding"),
+        "{why}"
+    );
+    assert!(why.contains("laptop: outside its daytime window"), "{why}");
+}
+
+#[test]
+fn placement_keeps_both_proof_lanes_off_a_host_without_room_for_two() {
+    let hub = hub_cfg("");
+    // One iOS+Android host: 3 cores per lane on 10 cores at load 2.0 → one
+    // lane is 0.5/core, both would be 0.8/core (fits); at load 3.0 both = 0.9.
+    let mut v = placed_views(&[status_compute(3.0, 10, 30_000)]);
+    placement::constrain(&mut v, &["solo"], REPO, &IntakeKind::Proof, &hub);
+    assert!(!v[0].fits_two);
+    assert_eq!(decide(&IntakeKind::Proof, &v), Decision::Wait);
+    let mut v = placed_views(&[status_compute(2.0, 10, 30_000)]);
+    placement::constrain(&mut v, &["solo"], REPO, &IntakeKind::Proof, &hub);
+    assert!(v[0].fits_two);
+    assert_eq!(
+        lanes_of(&decide(&IntakeKind::Proof, &v)),
+        vec![(Some("ios"), 0), (Some("android"), 0)]
+    );
+}
+
+#[test]
+fn placement_off_or_old_workers_keep_todays_choice() {
+    // No compute on /status (older worker): nothing is projected.
+    let hub = hub_cfg("");
+    let mut v = vec![v(Avail::Free, 2), v(Avail::Free, 0)];
+    placement::constrain(&mut v, &["a", "b"], REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(lanes_of(&decide(&IntakeKind::Coding, &v)), vec![(None, 1)]);
+    // placement = false: an overloaded worker is not blocked by projection.
+    let off = hub_cfg("placement = false");
+    let mut v = placed_views(&[status_compute(31.0, 14, 20_000)]);
+    placement::constrain(&mut v, &["mini"], REPO, &IntakeKind::Coding, &off);
+    assert_eq!(v[0].avail, Avail::Free);
+}
+
+#[test]
+fn hub_cost_config_overrides_defaults_and_rejects_bad_keys() {
+    let hub = hub_cfg("[hub.cost.coding]\ncores = 1.5\nmemory_mb = 2048\n");
+    assert_eq!(hub.costs.coding.cores, 1.5);
+    assert_eq!(hub.costs.coding.memory_mb, 2048);
+    assert_eq!(
+        hub.costs.proof.memory_mb, 6144,
+        "unset classes keep defaults"
+    );
+    let bad = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[hub]\nenabled = true\n[hub.cost.gpu]\ncores = 1\n",
+    );
+    assert!(bad.is_err());
+}
+
+#[test]
+fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
+    let r = rig("");
+    // mini is the local worker and listed first; m1 has far more headroom.
+    r.st.set("mini", Some(status_compute(10.0, 14, 20_000)));
+    r.st.set("m1", Some(status_compute(1.0, 10, 20_000)));
+    r.gh.issue(REPO, 41, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(41);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].worker, "m1");
+    // Both overloaded now: the next issue stays unclaimed with a reason.
+    r.st.set("mini", Some(status_compute(31.0, 14, 20_000)));
+    r.st.set("m1", Some(status_compute(9.0, 10, 20_000)));
+    r.gh.issue(REPO, 42, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(42).is_empty());
+    let st = placement::status_json();
+    let waits = st["waiting"].as_array().unwrap();
+    let mine = waits
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#42"))
+        .expect("wait recorded");
+    let why = mine["reason"].as_str().unwrap();
+    assert!(why.contains("no worker under limits"), "{why}");
+    assert!(why.contains("mini: projected load"), "{why}");
+    let lines = placement::status_lines(&st);
+    assert!(
+        lines.iter().any(|l| l.starts_with("hub waiting: ")),
+        "{lines:?}"
+    );
 }

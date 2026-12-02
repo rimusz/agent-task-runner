@@ -203,7 +203,7 @@ The goal is high prompt-cache hit rates on first runs and resumes.
 
 | Lever | Behaviour |
 |---|---|
-| Worktree pool | Reuses `.atr/wt/<provider>-<n>` per repo+provider so cwd/git in the CLI system prompt stay byte-stable. Each slot has one persisted owner (task id). A second live task gets the next free slot, or waits if every slot is owned. Checkout is refused when another live task still owns the tree. Idle finished tasks do not keep a slot, except a `waiting` or `needs_attention` task whose tree still has undelivered work: uncommitted edits, or commits that no remote-tracking ref and no other local branch has (its own `<prefix>/<key>` branch does not count). That task keeps the slot (allocation, `worktree_blocked_by`, self-heal slot cleanup, and gc all agree) until the work is pushed or opened as a PR, the task is done/cancelled/failed, or the tree is clean; the next task takes another slot or waits instead of `reset --hard` over it. If a slot directory is gone but git still lists it (`missing but already registered`), atr runs `git worktree prune` in that repo and adds the slot again (once; `-f` only when the path is still absent). Self-heal slot cleanup skips queued/running/in-flight owners and any task whose status changed inside `[selfheal] slot_grace` (default `2m`); a leftover tree from a finished PASS is not treated as the new occupant's to fail. If a slot is still reclaimed under a `waiting` task that never got a session, that task is re-queued. Before a reset, uncommitted leftovers (tracked and untracked) are saved as a commit under `refs/atr/leftover/<slot>-<unix-ts>` in the repo (`git show <ref>`; the path is logged as a warning) and the slot is cleaned, so a cancelled run can never make the next task's `checkout -B` fail. Reset (`checkout -B`, `reset --hard`, `clean -fd`) only when a **different** task lands on a slot it owns. A proof-lane key that embeds a PR sha (`m1pro-347-3ea14be3-android-r3`) resets to that commit, clean index and worktree, instead of the base branch. `protect_tests` diffs against the same commit so a head that is behind the base is not `tests_modified`. Same-session stall retry, resume, session fork, follow-ups, and a restart resume reuse the tree as-is when that task still owns it (including detached HEAD and dirty files). `[cache] worktree_pool = false` restores one folder per task key. |
+| Worktree pool | Reuses `.atr/wt/<provider>-<n>` per repo+provider so cwd/git in the CLI system prompt stay byte-stable. Each slot has one persisted owner (task id). A second live task gets the next free slot, or waits if every slot is owned. Checkout is refused when another live task still owns the tree. Idle finished tasks do not keep a slot, except a `waiting` or `needs_attention` task whose tree still has undelivered work: uncommitted edits, or commits that no remote-tracking ref and no other local branch has (its own `<prefix>/<key>` branch does not count). That task keeps the slot (allocation, `worktree_blocked_by`, self-heal slot cleanup, and gc all agree) until the work is pushed or opened as a PR, the task is done/cancelled/failed, or the tree is clean; the next task takes another slot or waits instead of `reset --hard` over it. If a slot directory is gone but git still lists it (`missing but already registered`), atr runs `git worktree prune` in that repo and adds the slot again (once; `-f` only when the path is still absent). Self-heal slot cleanup skips queued/running/in-flight owners and any task whose status changed inside `[selfheal] slot_grace` (default `2m`); a leftover tree from a finished PASS is not treated as the new occupant's to fail. If a slot is still reclaimed under a `waiting` task that never got a session, that task is re-queued. Before a reset, uncommitted leftovers (tracked and untracked) are saved as a commit under `refs/atr/leftover/<slot>-<unix-ts>` in the repo (`git show <ref>`; the path is logged as a warning) and the slot is cleaned, so a cancelled run can never make the next task's `checkout -B` fail. Reset (`checkout -B`, `reset --hard`, `clean -fd`) only when a **different** task lands on a slot it owns. A proof-lane key that embeds a PR sha (`m1pro-347-3ea14be3-android-r3`) resets to that commit, clean index and worktree, instead of the base branch. `protect_tests` diffs against the same commit so a head that is behind the base is not `tests_modified`; on a same-session retry after a wall-clock cap, `protect_tests` snapshots test files before the retry run so pre-existing divergence is not flagged when only the retry did not touch them. Same-session stall retry, resume, session fork, follow-ups, and a restart resume reuse the tree as-is when that task still owns it (including detached HEAD and dirty files). `[cache] worktree_pool = false` restores one folder per task key. |
 | CLI system-prompt slot | Stable prefix (system prompt + `AGENTS.md` + provider contract) is written to `{worktree}/.atr/system.md`. Claude gets `--append-system-prompt-file` (path). Codex gets `-c model_instructions_file` (path; replaces Codex's base prompt). OpenCode gets a first `--file` attach (2.x has no `--system`). Grok Build's `--rules` is the rules text (`grok 1.0.89 --help`: `--rules <RULES>`, "Extra rules to append to the system prompt"; no rules-file flag), so atr reads that file and passes the bytes as one `--rules` argument, with no shell. Cursor and Gemini have no slot; the prefix stays in the prompt file. |
 | Resume delta | Follow-ups send only the new messages (and optional handoff). The stable prefix is not re-sent. |
 | Variable tail | Per-task text (task header, workspace note, `## Repo lessons (atr)` when `[lessons]` is on, handoff, messages) goes after `----- atr variable -----`, so it never changes the prefix hash. |
@@ -315,7 +315,10 @@ quota with a reset already handled by `quota.rs`, and task-logic failures
 Stall hangs still use `[[provider]].health.stall_resumes`. A stall retry
 reuses the same worktree without checkout/reset. Heartbeat silence is not a
 stall while the CLI process tree is still burning CPU/IO or the worktree is
-being written (a detached test driver counts). The per-run wall-clock cap
+being written (a detached test driver counts). When a proof lane's evidence
+(`lanes.txt`) records a hard flow failure (`stopped on <flow>`), atr waits a
+short stop grace (`60s`) and then terminates the CLI as `proof_hard_fail`
+instead of waiting for `run_timeout`. The per-run wall-clock cap
 (`[[provider]] run_timeout`, default `90m`) is a different event: outcome
 `run_timeout`, Telegram `cap reached …`, skip reason `wall_clock_cap`. It
 does not mark the provider degraded or cooling, and a pinned provider does
@@ -425,6 +428,18 @@ prints `host: load … — waiting: …`. While the gate is on, starts are one a
 a time with `settle` (default 30s) between them. Sampling uses `sysinfo` and
 fails open. Separate from per-provider `max_parallel`. `enabled = false` or
 thresholds of `0` turn the checks off.
+
+On top of the start gate (#185): `max_heavy` caps atr coding runs plus
+external heavy jobs that outside tools announce with pid marker files in
+`external_jobs_dir`; on a busy host agent CLIs and verify commands get
+`CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` caps; verify waits up to
+`verify_wait` for headroom; and `nice` can lower the priority of those
+children. `dashboard.json` and `/status` are built on the blocking thread pool,
+so `/`, `/health`, and `/status` stay responsive while the host is saturated.
+In hub mode the hub projects each worker's load and memory after the task's
+estimated cost and assigns to the worker with the most headroom, or waits with
+`no worker under limits (…)`. See [CONFIG.md](CONFIG.md#heavy-runs-external-jobs-and-build-parallelism)
+and [HUB.md](HUB.md#compute-aware-placement).
 
 ## Task wall clock
 

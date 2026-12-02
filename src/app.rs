@@ -787,18 +787,15 @@ impl Shared {
                 })
             })
             .unwrap_or_else(|| json!({"headline_min_input": cfg.cache.headline_min_input}));
-        let host_snap = crate::host::sample();
         let host_tripped = *crate::util::lock_or_recover(&self.host_gate_tripped_at);
-        let host_now = std::time::Instant::now();
-        let slot_counts =
-            crate::slots::live_counts(&cfg, &self.db, inflight.keys().map(String::as_str));
-        let mut host = crate::host::status_value(&cfg.host, &host_snap, host_tripped, host_now);
-        host["slots"] = slot_counts.to_json(&cfg.host);
-        if let Some(suffix) = slot_counts.status_suffix(&cfg.host) {
-            if let Some(line) = host.get("line").and_then(|v| v.as_str()) {
-                host["line"] = serde_json::json!(format!("{line} · {suffix}"));
-            }
-        }
+        let (host, slot_counts, external_heavy) =
+            crate::compute::host_status(crate::compute::HostStatusIn {
+                cfg: &cfg,
+                db: &self.db,
+                inflight_keys: inflight.keys().map(String::as_str).collect(),
+                tripped_at: host_tripped,
+                disk_path: &cfg.worktree_root,
+            });
         let host_wait = host
             .get("waiting")
             .and_then(|w| w.as_str())
@@ -819,6 +816,7 @@ impl Shared {
         for r in self.db.open_runs().unwrap_or_default() {
             open_by_key.entry(r.task_key.clone()).or_insert(r);
         }
+        let latest_by_key = self.db.latest_runs_by_task().unwrap_or_default();
         let secrets = crate::dashboard::collect_secrets(&cfg);
         let tz = &cfg.display_timezone;
         let mut task_vals = Vec::new();
@@ -878,17 +876,12 @@ impl Shared {
             );
             task_vals.push(val.clone());
             let bucket = status::classify(&t.status, live);
-            let last = self
-                .db
-                .list_runs(Some(&t.key))
-                .ok()
-                .and_then(|rs| rs.into_iter().last());
+            let last = latest_by_key.get(&t.key);
             let open = open_by_key.get(&t.key);
             let mut why = match bucket {
-                status::Bucket::Failing => status::failing_why(
-                    &t.result_text,
-                    last.as_ref().and_then(|r| r.outcome.as_deref()),
-                ),
+                status::Bucket::Failing => {
+                    status::failing_why(&t.result_text, last.and_then(|r| r.outcome.as_deref()))
+                }
                 status::Bucket::Waiting => status::waiting_why(t),
                 status::Bucket::Running | status::Bucket::Done | status::Bucket::Other => {
                     String::new()
@@ -902,14 +895,14 @@ impl Shared {
                 }
             }
             if why.is_empty() && t.status == "queued" {
-                if let Some(reason) = host_wait.as_deref() {
-                    why = format!("waiting: {reason}");
-                } else if let Some(reason) = crate::slots::wait_reason(
-                    &cfg.host,
-                    crate::slots::classify(&cfg, t),
+                if let Some(reason) = crate::compute::queued_wait_reason(
+                    &cfg,
+                    t,
+                    host_wait.as_deref(),
                     &slot_counts,
+                    external_heavy,
                 ) {
-                    why = format!("waiting: {reason}");
+                    why = reason;
                 }
             }
             if why.is_empty() && !t.loop_flows_note.is_empty() {
@@ -922,10 +915,14 @@ impl Shared {
                 ),
                 None => (None, None),
             };
-            let progress = crate::dashboard::first_line(
-                &crate::dashboard::progress_for(self, t, &secrets),
-                80,
-            );
+            let progress = open
+                .map(|r| {
+                    crate::dashboard::first_line(
+                        &crate::dashboard::progress_for_run(self, r.id, &secrets),
+                        80,
+                    )
+                })
+                .unwrap_or_default();
             let model = if bucket == status::Bucket::Running {
                 let from_run = open.and_then(|r| r.model.clone()).filter(|s| !s.is_empty());
                 Some(from_run.unwrap_or_else(|| {
@@ -941,8 +938,8 @@ impl Shared {
             let item = status::enrich_item(
                 val,
                 Enrich {
-                    exit_code: last.as_ref().and_then(|r| r.exit_code),
-                    last_outcome: last.as_ref().and_then(|r| r.outcome.clone()),
+                    exit_code: last.and_then(|r| r.exit_code),
+                    last_outcome: last.and_then(|r| r.outcome.clone()),
                     elapsed,
                     elapsed_s,
                     progress: if progress.is_empty() {
@@ -984,6 +981,7 @@ impl Shared {
             "tasks": task_vals,
             "groups": groups,
             "host": host,
+            "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "retry": {
@@ -1801,6 +1799,12 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
     {
         out.push_str(line);
         out.push('\n');
+    }
+    if let Some(hp) = v.get("hub_placement") {
+        for line in crate::hub::placement::status_lines(hp) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     if let Some(line) = crate::selfheal::status_line(&cfg.selfheal) {
         out.push_str(&format!("selfheal: {line}\n"));

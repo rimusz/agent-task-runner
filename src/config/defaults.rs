@@ -119,6 +119,18 @@ pub(super) fn default_host_load() -> f64 {
     0.85
 }
 
+pub(super) fn default_host_external_ttl() -> String {
+    "6h".into()
+}
+
+pub(super) fn default_host_build_jobs_load() -> f64 {
+    0.7
+}
+
+pub(super) fn default_host_verify_wait() -> String {
+    "5m".into()
+}
+
 pub(super) fn default_host_mem() -> u64 {
     512
 }

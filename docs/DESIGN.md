@@ -353,7 +353,9 @@ Wall-clock cap (`run_timeout` per provider, default `90m`); per-task and
 `[labels.<name>]` overrides (task > label > provider). Hitting the cap is
 outcome `run_timeout` / skip reason `wall_clock_cap`, not `stalled` and not
 usage `limit`. Same-session resumes share `stall_resumes`. A pinned provider
-does not overflow on cap exhaustion unless `overflow_on_cap` is set. Orphan
+does not overflow on cap exhaustion unless `overflow_on_cap` is set. Proof
+lanes also stop early as `proof_hard_fail` after a `60s` grace when
+evidence (`lanes.txt`) records a hard flow failure (`stopped on <flow>`). Orphan
 sweep at startup: runs marked running whose pid is gone → failed.
 
 ## 8. Message queueing
@@ -406,7 +408,7 @@ a blocking main-checkout guard (other providers: warning only) and a fresh
 session on `atr retry` (other providers resume). Every provider gets `PWD` =
 worktree, atr-owned commit/push/PR, honest no-ops, and sanitized
 `issue_comment` output capped at GitHub's 65,000-character limit.
-`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo.
+`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
 Opt-out: `atr:tests-ok` or `--tests-ok`. `[checklist]` keeps
 `.atr/checklist.md` in the variable prompt (prefix unchanged).
 

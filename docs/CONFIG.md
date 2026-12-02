@@ -925,8 +925,57 @@ max_total = 0            # testing + coding at once; 0 = no cap. Research is not
 max_testing = 0          # proof / testing tasks at once; 0 = no cap
 max_coding = 0           # coding tasks at once; 0 = no cap
 max_research = 0         # light research tasks at once; 0 = no cap
+max_heavy = 0            # heavy runs at once: atr coding runs + live external markers; 0 = no cap
+external_jobs_dir = ""   # marker dir for outside heavy jobs (first token = pid); empty = off
+external_job_ttl = "6h"  # a marker without a readable pid counts this long after its mtime
+build_jobs = 0           # CARGO_BUILD_JOBS / RUST_TEST_THREADS on a busy host; 0 = auto
+build_jobs_load = 0.7    # load per core at which build_jobs applies; 0 = never
+nice = 0                 # nice increment (0..=19) for agent and verify children; 0 = off
+verify_wait = "5m"       # longest wait for the host gate before verify commands; 0s = no wait
 # runner_lock_path = "~/.local/state/runner.lock"   # optional, see below
 ```
+
+#### Heavy runs, external jobs, and build parallelism
+
+A cargo build or `cargo test` can use every core, so a few at once (atr's own
+plus another tool's) can push the load far past the start gate after the
+tasks have started. These keys keep that in check:
+
+- `max_heavy` (default `0`, off) caps **heavy runs**: atr coding runs plus
+  live external markers. A further coding task stays `queued` with
+  `waiting: heavy runs full (3/3: 2 atr, 1 external)`. Proof lanes keep their
+  own `max_testing`; research is not heavy.
+- `external_jobs_dir` (default empty, off): a directory outside tools (another
+  agent CLI, a CI runner, a script running `cargo test`) drop a marker file
+  into while they run. The first whitespace token of the file is the job's
+  pid; a dead pid does not count (dead markers are ignored, never deleted).
+  A marker without a pid counts until it is `external_job_ttl` old. Hidden
+  files and subdirectories are skipped. Example wrapper:
+  `echo $$ > ~/.local/state/heavy-jobs/grok-$$; cargo test; rm -f ~/.local/state/heavy-jobs/grok-$$`.
+- `build_jobs_load` (default `0.7`): when the 1-minute load per core is at or
+  above this as an agent CLI or a verify command starts, atr sets
+  `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` in that child's env to
+  `build_jobs`, or (with `build_jobs = 0`) to `cores / (2 × heavy runs)`,
+  never below 2. A variable already set in atr's own env (or by the provider)
+  is left alone. `0` turns this off; `[host] enabled = false` too.
+- `nice` (default `0`, off): agent CLIs and verify commands run with this
+  `nice` increment, so `atr serve` (scheduler, HTTP, dashboard) keeps CPU
+  when the host is saturated.
+- `verify_wait` (default `5m`): before verify commands run, atr waits (polling
+  every 10s) while the host gate would hold a new start, up to this long, then
+  runs them with the capped parallelism above. `0s` runs them at once.
+
+`/status` and the dashboard `host` object add `heavy`
+(`{atr, testing, external, external_names, max}`), `compute` (`cores`,
+`load1`, `load5`, `load_per_core`, `available_memory_mb`, `total_memory_mb`,
+`memory_free_pct`, `free_disk_mb`, `power` = `ac` / `battery` on laptops or
+`null`, and the `build_jobs` cap that applies now), and `limits` (this host's
+`max_load`, `min_memory_mb`, `min_memory_free_pct`, `max_heavy`, and slot
+caps). The hub uses those for placement. The host line adds
+`heavy 2/3 (1 external)` when `max_heavy` is set or a marker is live. A held
+queued task's `why` in `atr status`, `/status`, and the dashboard's queued
+table names the reason (`waiting: CPU load …`, `waiting: coding slot full
+(3/3)`, `waiting: heavy runs full (…)`).
 
 `max_total`, `max_testing`, `max_coding`, and `max_research` default to `0`,
 which does not limit concurrency, so an existing config keeps today's
@@ -1007,6 +1056,13 @@ true when the directory exists, its pid is alive, and its owner task is still
 missing, is `stale` (free): that pass logs the reason, stops leftover pids from
 the lock, and removes the directory. The same cleanup runs from the self-heal
 and gc ticks. A directory with no readable pid and a live owner counts as held.
+The `owner` string alone never decides a kill: when any pid in the lock is a
+live atr run's CLI or one of its descendants, the lock counts as held and is
+not reaped, whatever the owner says. atr logs that at warn and sends one
+Telegram / `[notify] command` alert (`runner_lock_live_block`,
+`ATR_ALERT_SOURCE=runner_lock`) per lock state. Every reap is logged as
+`runner lock reap` with its owner, reason, and pids. The CLI gets
+`ATR_TASK_KEY`; host lock scripts should write it as `owner`.
 `/status` also reports `capabilities` (`ios`: `xcrun simctl help` works on
 macOS; `android`: `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT`
 `platform-tools`; cached for ten minutes). The JSON holds no secrets; [hub
@@ -1052,6 +1108,31 @@ drain = false                 # true = no new lanes, in-flight lanes finish (atr
 name = "m1"
 status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
 ```
+
+Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
+
+```toml
+[hub]
+placement = true              # project load/memory before assigning; false = slots and free/busy only
+placement_max_load = 0.85     # per-core limit when a worker does not report its own [host] max_load
+
+[hub.allowed_workers]         # absent key = every worker; repo and class lists combine (both must allow)
+"acme/app" = ["mini", "m1"]   # GitHub slug
+coding = ["mini", "m1"]       # class: coding | proof | research
+
+[hub.cost.coding]             # estimated cost of one task; defaults shown
+cores = 4.0
+memory_mb = 4096
+[hub.cost.proof]
+cores = 3.0
+memory_mb = 6144
+[hub.cost.research]
+cores = 0.5
+memory_mb = 512
+```
+
+`[hub.cost]` keys other than `coding`, `proof`, and `research`, a negative
+`cores`, or a negative `placement_max_load` are config errors.
 
 Validation (a bad value is a config error): worker names and labels are unique;
 labels start with `atr:` and do not already carry `:ios`/`:android`; a worker
