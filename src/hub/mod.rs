@@ -645,7 +645,7 @@ impl Hub<'_> {
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
-                o
+                self.ack_deadline(&lane, o)
             }
         };
         match outcome {
@@ -661,6 +661,42 @@ impl Hub<'_> {
         }
         self.db.hub_update_lane(&lane)?;
         Ok(None)
+    }
+
+    /// A claimed lane on a remote worker must show a task (the ack) within
+    /// `[hub] ack_timeout`; otherwise it counts as failed so it is moved.
+    /// `created` is the claim time (reset on a move). Local lanes need no ack.
+    fn ack_deadline(&self, lane: &HubLane, o: LaneOutcome) -> LaneOutcome {
+        let limit = self.cfg.hub.ack_timeout;
+        let asked = lane.detail == crate::db::HUB_REASSIGN_MARK;
+        let remote = self
+            .cfg
+            .workers
+            .iter()
+            .find(|w| w.name == lane.worker)
+            .is_some_and(|w| !w.local);
+        if !matches!(o, LaneOutcome::Pending) || !remote || lane.intake.is_empty() {
+            return o;
+        }
+        if asked {
+            return LaneOutcome::Failed("reassign requested by the owner".into());
+        }
+        if limit.is_zero() || !lane.task_key.is_empty() {
+            return o;
+        }
+        let Some(at) = crate::rfc3339::parse(&lane.created) else {
+            return o;
+        };
+        let age = jiff::Timestamp::now().duration_since(at);
+        if age.as_secs_f64() >= limit.as_secs_f64() {
+            LaneOutcome::Failed(format!(
+                "no ack: {} showed no task within {}s",
+                lane.worker,
+                limit.as_secs()
+            ))
+        } else {
+            o
+        }
     }
 
     /// Retry once on the local worker, move once off a remote one, else final.
@@ -698,6 +734,7 @@ impl Hub<'_> {
                             lane.tries = 1;
                             lane.misses = 0;
                             lane.task_key.clear();
+                            lane.created = crate::db::now_rfc3339();
                             return self.db.hub_update_lane(&lane);
                         }
                         Err(e) => tracing::warn!("hub move failed: {e:#}"),

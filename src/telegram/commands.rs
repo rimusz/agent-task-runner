@@ -449,6 +449,11 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 &format!("Disable {name}?"),
             )
         }
+        "/workers" => super::hub_cmds::workers(shared, chat),
+        "/worker" => super::hub_cmds::handle_worker(shared, chat, &mut parts),
+        "/hub" if parts.clone().next().is_some() => {
+            super::hub_cmds::handle_hub(shared, chat, &mut parts)
+        }
         "/hosts" | "/hub" | "/swarm" => hosts_outgoing(shared, chat, None),
         other => {
             let name: String = other.chars().take(32).collect();
@@ -947,6 +952,7 @@ const HELP_CARD: &str = "\
 📊 <b>Ops</b>
 • /status — today's overview · /tasks — task list
 • /usage — quotas &amp; spend · /hosts — hub &amp; workers
+• /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /doctor — health checks";
 
 fn help_keyboard(public_url: &str, admin: bool) -> Value {

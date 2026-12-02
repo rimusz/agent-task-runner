@@ -1055,7 +1055,38 @@ async fn prepare_serve(
     Ok((cfg, listener, addr))
 }
 
-pub async fn serve(shared: Arc<Shared>) -> Result<()> {
+/// Which loops `atr serve` runs. `Both` is the single-process default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Role {
+    /// Hub loop plus the task runner (single host; the default).
+    #[default]
+    Both,
+    /// Hub control loop, `/status`, Telegram and dashboard only. Runs no tasks
+    /// and polls no GitHub labels of its own.
+    Hub,
+    /// Task runner and pollers only; no hub loop.
+    Worker,
+}
+
+impl Role {
+    pub fn runs_tasks(self) -> bool {
+        self != Role::Hub
+    }
+    pub fn runs_hub(self) -> bool {
+        self != Role::Worker
+    }
+}
+
+/// Run `f` when `on`, otherwise never complete (so `select!` ignores it).
+async fn gated<F: std::future::Future<Output = ()>>(on: bool, f: F) {
+    if on {
+        f.await
+    } else {
+        std::future::pending::<()>().await
+    }
+}
+
+pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let k = scheduler::reap_orphans_at_start(&shared)?;
     if k > 0 {
         tracing::warn!(k, "killed orphaned CLI runs from a previous serve");
@@ -1110,21 +1141,22 @@ pub async fn serve(shared: Arc<Shared>) -> Result<()> {
     // Dropped on every exit, including an HTTP error. Main already selects on
     // SIGTERM and Ctrl-C (`shutdown_signal`); this guard reaps in-flight
     // dev servers when that arm (or any other) ends `serve`.
+    tracing::info!(?role, "atr serve role");
     let _stop = ServeShutdown(shared.clone());
     tokio::select! {
         r = axum::serve(listener, http::router(http)) => r?,
-        _ = scheduler::reconcile_loop(rec) => {}
-        _ = scheduler::scheduler_loop(sched) => {}
-        _ = crate::github::poll_loop(gh) => {}
-        _ = crate::shadow::poll_loop(shadow) => {}
+        _ = gated(role.runs_tasks(), scheduler::reconcile_loop(rec)) => {}
+        _ = gated(role.runs_tasks(), scheduler::scheduler_loop(sched)) => {}
+        _ = gated(role.runs_tasks(), crate::github::poll_loop(gh)) => {}
+        _ = gated(role.runs_tasks(), crate::shadow::poll_loop(shadow)) => {}
         _ = crate::telegram::bot_loop(tg) => {}
         _ = crate::inbox::poll_loop(inbox) => {}
         _ = crate::gc::daily_loop(gc) => {}
         _ = crate::selfheal::selfheal_loop(heal) => {}
         _ = sighup_loop(hup) => {}
-        _ = crate::keepwarm::keepwarm_loop(kw) => {}
-        _ = crate::auth_probe::daily_loop(shared.clone()) => {}
-        _ = crate::hub::run_loop(hub) => {}
+        _ = gated(role.runs_tasks(), crate::keepwarm::keepwarm_loop(kw)) => {}
+        _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
+        _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
         _ = shutdown_signal() => {
             tracing::info!("shutdown signal received; stopping atr serve");
         }

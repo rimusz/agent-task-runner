@@ -129,12 +129,39 @@ impl Db {
         Ok(rows)
     }
 
+    /// Ask the hub to move every still-assigned lane of an issue to another
+    /// worker on its next outcome poll (`/hub reassign`). Returns the rows marked.
+    pub fn hub_request_reassign(&self, repo: &str, issue: i64) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE hub_lanes SET detail = ?3, tries = 0, updated = ?4
+             WHERE repo = ?1 AND issue = ?2 AND state = 'assigned' AND intake != ''",
+            params![repo, issue, HUB_REASSIGN_MARK, now_rfc3339()],
+        )?)
+    }
+
+    /// Forget one issue's cycle (lane rows and wake). GitHub labels are not touched.
+    pub fn hub_reset_issue(&self, repo: &str, issue: i64) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM hub_lanes WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue],
+        )?;
+        tx.execute(
+            "DELETE FROM hub_wakes WHERE repo = ?1 AND issue = ?2",
+            params![repo, issue],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Update one lane after a status poll, retry, or move.
     pub fn hub_update_lane(&self, l: &HubLane) -> Result<()> {
         let conn = self.lock();
         conn.execute(
             "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
-                 task_key = ?9, detail = ?10, updated = ?11
+                 task_key = ?9, detail = ?10, updated = ?11, created = ?12
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
             params![
                 l.repo,
@@ -147,7 +174,8 @@ impl Db {
                 l.misses,
                 l.task_key,
                 l.detail,
-                now_rfc3339()
+                now_rfc3339(),
+                l.created
             ],
         )?;
         Ok(())

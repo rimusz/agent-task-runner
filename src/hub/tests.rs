@@ -1781,3 +1781,241 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
     );
     assert!(matches!(new_res, LaneOutcome::Passed(_)));
 }
+
+fn backdate(r: &Rig, n: i64, lane: &str, secs: i64) {
+    let mut l = r
+        .lanes(n)
+        .into_iter()
+        .find(|l| l.lane == lane)
+        .expect("lane");
+    let t = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(secs))
+        .unwrap();
+    l.created = crate::rfc3339::millis(t);
+    r.db.hub_update_lane(&l).unwrap();
+}
+
+#[test]
+fn unacked_remote_lane_is_reassigned_after_the_ack_timeout() {
+    let r = rig("");
+    two_lane_issue(&r, 21);
+    // m1 never shows a task for android; mini is free and shows its ios pass.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-21-ios", 21, "waiting", "success")],
+        )),
+    );
+    // Inside the window: still pending, no edit beyond the claim.
+    let edits = r.gh.edits.lock().unwrap().len();
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.gh.edits.lock().unwrap().len(), edits);
+    // Past the 3 minute default: moved to mini.
+    backdate(&r, 21, "android", 400);
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(21)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(
+        (a.worker.as_str(), a.tries, a.state.as_str()),
+        ("mini", 1, "assigned")
+    );
+    assert!(a.detail.contains("no ack"), "{}", a.detail);
+    assert!(r.gh.labels(21).contains(&"atr:mini:android".to_string()));
+    assert!(!r.gh.labels(21).contains(&"atr:m1:android".to_string()));
+    // The new assignment gets a fresh deadline.
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(21)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.tries), ("mini", 1));
+}
+
+#[test]
+fn a_task_on_the_worker_is_the_ack_and_ack_timeout_zero_disables_it() {
+    let r = rig("");
+    two_lane_issue(&r, 22);
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-22-android"],
+            vec![task("nixer-app-22-android", 22, "running", "")],
+        )),
+    );
+    backdate(&r, 22, "android", 400);
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(22)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.tries), ("m1", 0), "acked lane stays");
+
+    let r = rig("ack_timeout = \"0\"");
+    two_lane_issue(&r, 23);
+    backdate(&r, 23, "android", 4000);
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(23)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.tries), ("m1", 0));
+}
+
+#[test]
+fn unacked_lane_with_nowhere_to_go_fails_finally() {
+    let r = rig("");
+    two_lane_issue(&r, 24);
+    r.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-24-ios"],
+            vec![task("nixer-app-24-ios", 24, "running", "")],
+        )),
+    );
+    backdate(&r, 24, "android", 400);
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(24)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(a.state, "failed");
+    assert!(a.detail.contains("no ack"), "{}", a.detail);
+}
+
+#[test]
+fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
+    let r = rig("");
+    two_lane_issue(&r, 25);
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-25-android"],
+            vec![task("nixer-app-25-android", 25, "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    // "Restart": a fresh Db handle on the same file, a fresh Hub.
+    let path = r._dir.path().join("s.db");
+    let db2 = Db::open(&path).unwrap();
+    let before = db2.hub_lanes_for(REPO, 25).unwrap();
+    assert_eq!(before.len(), 2, "lanes survive the restart");
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-25-android", 25, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-25-ios", 25, "waiting", "success")],
+        )),
+    );
+    let hub = Hub {
+        cfg: &r.cfg,
+        db: &db2,
+        env: Env {
+            gh: &r.gh,
+            status: &r.st,
+            act: &r.act,
+        },
+    };
+    hub.outcome_tick().unwrap();
+    assert!(db2
+        .hub_lanes_for(REPO, 25)
+        .unwrap()
+        .iter()
+        .all(|l| l.state == "passed"));
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1, "one wake, no replay");
+}
+
+#[test]
+fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
+    let w = worker(
+        "m1",
+        "status_url=\"https://m1.example.ts.net/status\"\ndrain=true",
+    );
+    assert!(w.drain);
+    let v = view_for(&w, Some(&status(&[], vec![])), &[], (12, 0));
+    assert!(
+        matches!(v.avail, Avail::Blocked(ref s) if s == "draining"),
+        "{:?}",
+        v.avail
+    );
+
+    // Hub-level: lane already on m1, m1 later drained in config; the lane is
+    // still advanced from its /status and passes, it is not failed as "unreachable".
+    let r = rig("");
+    two_lane_issue(&r, 26);
+    let mut cfg = r.cfg.clone();
+    cfg.workers
+        .iter_mut()
+        .find(|w| w.name == "m1")
+        .unwrap()
+        .drain = true;
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-26-android", 26, "waiting", "success")],
+        )),
+    );
+    let hub = Hub {
+        cfg: &cfg,
+        db: &r.db,
+        env: Env {
+            gh: &r.gh,
+            status: &r.st,
+            act: &r.act,
+        },
+    };
+    hub.outcome_tick().unwrap();
+    let a = r
+        .lanes(26)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(a.state, "passed");
+}
+
+#[test]
+fn owner_reassign_moves_a_running_remote_lane_and_reset_forgets_the_cycle() {
+    let r = rig("");
+    two_lane_issue(&r, 27);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-27-ios", 27, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-27-android"],
+            vec![task("nixer-app-27-android", 27, "running", "")],
+        )),
+    );
+    assert_eq!(r.db.hub_request_reassign(REPO, 27).unwrap(), 2);
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(27)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.tries), ("mini", 1));
+    assert!(r.gh.labels(27).contains(&"atr:mini:android".to_string()));
+
+    assert!(r.db.hub_reset_issue(REPO, 27).unwrap() >= 2);
+    assert!(r.lanes(27).is_empty());
+}

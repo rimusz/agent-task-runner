@@ -46,7 +46,12 @@ enum Cmd {
         force_service: bool,
     },
     /// Run the local HTTP server, scheduler, and GitHub poller.
-    Serve,
+    /// Run the daemon. `--role hub` runs only the hub control loop (no tasks);
+    /// `--role worker` runs tasks without the hub loop; default `both`.
+    Serve {
+        #[arg(long, value_enum, env = "ATR_ROLE", default_value = "both")]
+        role: app::Role,
+    },
     /// MCP server on stdio (local agents). HTTP is POST /mcp on `atr serve`.
     Mcp,
     /// Enqueue a message for a task key (queued if the task is already running).
@@ -632,6 +637,16 @@ enum WorkerCmd {
         #[arg(long)]
         name: String,
     },
+    /// Stop giving a worker new lanes; in-flight lanes finish (use before an upgrade).
+    Drain {
+        #[arg(long)]
+        name: String,
+    },
+    /// Let a drained worker take lanes again.
+    Undrain {
+        #[arg(long)]
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -817,7 +832,7 @@ async fn open_after_init(path: PathBuf, starting: &str) -> Result<std::sync::Arc
 async fn run(cli: Cli) -> Result<ExitCode> {
     let path = cli.config.unwrap_or_else(default_config_path);
     let cmd = command_or_tui(cli.cmd, cli.sess);
-    if !matches!(cmd, Cmd::Serve | Cmd::Tui { .. } | Cmd::Ask { .. }) {
+    if !matches!(cmd, Cmd::Serve { .. } | Cmd::Tui { .. } | Cmd::Ask { .. }) {
         atr::logrotate::init_tracing(None);
     }
     match cmd {
@@ -838,13 +853,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             print!("{text}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Serve => {
+        Cmd::Serve { role } => {
             let shared = Shared::open(path)?;
             {
                 let log = shared.config.read().unwrap().log.clone();
                 atr::logrotate::init_tracing(Some(&log));
             }
-            app::serve(shared).await?;
+            app::serve(shared, role).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Mcp => {
@@ -1246,6 +1261,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     print!("{msg}");
                 }
                 WorkerCmd::Remove { name } => print!("{}", atr::worker_cmd::remove(&path, &name)?),
+                WorkerCmd::Drain { name } => {
+                    print!("{}", atr::worker_cmd::set_drain(&path, &name, true)?)
+                }
+                WorkerCmd::Undrain { name } => {
+                    print!("{}", atr::worker_cmd::set_drain(&path, &name, false)?)
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
