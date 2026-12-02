@@ -962,16 +962,18 @@ retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
 listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
+ack_timeout = "3m"            # remote lane must show a task by then, else it is moved (0 = off)
 
 [[worker]]
 name = "mini"                 # letters, digits, - or _; unique
 label = "atr:mini"            # default atr:<name>; starts with atr:, no lane suffix; unique
-local = true                  # this process; exactly one enabled local worker when the hub is on
+local = true                  # this process; at most one local worker (a hub-only service has none)
 capabilities = ["ios", "android"]   # default both
 daytime_only = false
 window = ""                   # HH:MM-HH:MM in the display timezone; default 08:00-20:00 when daytime_only
 runner_lock = false           # treat the worker's /status runner_lock.held as busy
 enabled = true
+drain = false                 # true = no new lanes, in-flight lanes finish (atr worker drain)
 
 [[worker]]
 name = "m1"

@@ -3,6 +3,7 @@ mod client;
 mod commands;
 mod confirm;
 mod format;
+mod hub_cmds;
 mod markdown;
 mod notify_batch;
 mod task_card;
@@ -195,6 +196,8 @@ pub(super) enum Action {
     },
     /// Stop a running `tg<chat>` turn and drop that chat's CLI session.
     ResetAssistant,
+    /// Hub operations (`/worker ...`, `/hub reassign|reset`).
+    Hub(hub_cmds::HubAction),
     /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
     Agent(crate::tgagent::AgentAction),
 }

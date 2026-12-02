@@ -3496,3 +3496,126 @@ fn stream_drafts_defaults_off() {
     let shared = harness_shared_with("stream_drafts = true");
     assert!(shared.config.read().unwrap().telegram.stream_drafts);
 }
+
+const HUB_EXTRA: &str = r#"
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+"#;
+
+fn confirm_id(o: &Outgoing) -> String {
+    o.markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn worker_drain_needs_confirm_then_edits_config_and_undrain_reverts() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(HUB_EXTRA);
+    let o = handle_update(&shared, &tg_msg("/worker drain m1"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("Drain m1"), "{}", o.text);
+    assert!(
+        !std::fs::read_to_string(&shared.config_path)
+            .unwrap()
+            .contains("drain"),
+        "nothing changes before Confirm"
+    );
+    let out = tap(&shared, &confirm_id(&o)).text;
+    assert!(out.contains("draining m1"), "{out}");
+    assert!(std::fs::read_to_string(&shared.config_path)
+        .unwrap()
+        .contains("drain = true"));
+    assert!(shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .any(|w| w.name == "m1" && w.drain));
+
+    let o = handle_update(&shared, &tg_msg("/worker undrain m1"))
+        .unwrap()
+        .remove(0);
+    tap(&shared, &confirm_id(&o));
+    assert!(!shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .any(|w| w.drain));
+
+    let o = handle_update(&shared, &tg_msg("/worker drain ghost"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("unknown worker"), "{}", o.text);
+    let o = handle_update(&shared, &tg_msg("/worker"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.starts_with("usage:"), "{}", o.text);
+}
+
+#[test]
+fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(HUB_EXTRA);
+    let o = handle_update(&shared, &tg_msg("/worker remove m1"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("Remove worker m1"), "{}", o.text);
+    assert_eq!(shared.config.read().unwrap().workers.len(), 2);
+    tap(&shared, &confirm_id(&o));
+    assert_eq!(shared.config.read().unwrap().workers.len(), 1);
+
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 5,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "mini".into(),
+        label: "atr:mini:ios".into(),
+        state: "assigned".into(),
+        tries: 0,
+        misses: 0,
+        task_key: String::new(),
+        detail: String::new(),
+        created: String::new(),
+    };
+    shared.db.hub_replace_issue("acme/app", 5, &[lane]).unwrap();
+    let o = handle_update(&shared, &tg_msg("/hub cycles"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("acme/app#5 ios → mini: assigned"),
+        "{}",
+        o.text
+    );
+
+    let o = handle_update(&shared, &tg_msg("/hub reassign acme/app 5"))
+        .unwrap()
+        .remove(0);
+    assert!(o.markup.is_some(), "reassign needs Confirm");
+    let out = tap(&shared, &confirm_id(&o)).text;
+    assert!(out.contains("1 lane(s) will move"), "{out}");
+
+    let o = handle_update(&shared, &tg_msg("/hub reset acme/app #5"))
+        .unwrap()
+        .remove(0);
+    let out = tap(&shared, &confirm_id(&o)).text;
+    assert!(out.contains("dropped 1"), "{out}");
+    assert!(shared.db.hub_lanes_for("acme/app", 5).unwrap().is_empty());
+    let o = handle_update(&shared, &tg_msg("/hub bogus"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.starts_with("usage:"), "{}", o.text);
+}

@@ -4,7 +4,7 @@ One always-on atr (the **hub**) hands labelled GitHub issues to atr **workers** 
 
 Hub mode is **opt-in**. With `[hub]` absent or `enabled = false`, atr behaves exactly as before: the hub loop is idle, `/status` only gains two read-only fields (below), and nothing is written to GitHub.
 
-Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
+Operating it (separate hub and worker services, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
 
 ## Who does what
 
@@ -28,7 +28,7 @@ sequenceDiagram
   Hub->>Nixer: one Tincan wake (all passed, or a final fail)
 ```
 
-**Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, exactly one). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
+**Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
 **Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller. It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
 
@@ -192,7 +192,7 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 ## Open follow-ups
 
 - **Pushed worker events.** `src/tincan.rs` is send-only (`ask`/`ping`); atr has no Tincan receive path, and a hub-side listener would be a new mesh member, so `[hub] listen_agent` is parsed but unused. Outcomes come from polling `/status` only. Latency is `status_poll_interval`.
-- **Lane never started.** A lane whose worker is reachable but never creates the task (missing label on the repo, worker watching the wrong label) stays pending; there is no timeout yet. Check `atr worker list` and the worker's `[[repo]] label`.
+- **Lane never started.** A remote lane whose worker never shows a task is moved after `[hub] ack_timeout` (default 3m, checked at the status poll) and, after the one move, failed as `no ack`. Check `atr worker list` and the worker's `[[repo]] label`.
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
 - **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.

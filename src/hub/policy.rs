@@ -335,6 +335,9 @@ pub fn view_for(
     if !w.enabled {
         return blocked("disabled");
     }
+    if w.drain {
+        return blocked("draining");
+    }
     if !w.in_window(hm) {
         return blocked("outside its daytime window");
     }

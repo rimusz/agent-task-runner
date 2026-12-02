@@ -554,6 +554,7 @@ pub(super) fn handle_callback(
                 Err(e) => format!("reset failed: {e:#}"),
             }
         }
+        Action::Hub(action) => super::hub_cmds::apply(shared, action),
         Action::Agent(action) => crate::tgagent::apply_confirmed(shared, chat, action).text,
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();

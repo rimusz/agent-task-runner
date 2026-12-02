@@ -82,6 +82,14 @@ pub struct RawHub {
     /// Post a one-line `atr-hub: assigned ...` comment on the issue.
     #[serde(default)]
     pub audit_comment: bool,
+    /// A remote worker must show a task for a claimed lane within this long,
+    /// else the hub moves the lane to another worker. Default `3m`; `0` = off.
+    #[serde(default = "default_ack_timeout")]
+    pub ack_timeout: String,
+}
+
+fn default_ack_timeout() -> String {
+    "3m".into()
 }
 
 impl Default for RawHub {
@@ -102,6 +110,7 @@ impl Default for RawHub {
             notify_agent: default_notify_agent(),
             listen_agent: String::new(),
             audit_comment: false,
+            ack_timeout: default_ack_timeout(),
         }
     }
 }
@@ -132,6 +141,9 @@ pub struct RawWorker {
     pub runner_lock: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Take no new lanes, but keep polling `/status` so in-flight lanes finish.
+    #[serde(default)]
+    pub drain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +175,8 @@ pub struct HubConfig {
     pub notify_agent: String,
     pub listen_agent: String,
     pub audit_comment: bool,
+    /// Zero = no ack deadline.
+    pub ack_timeout: Duration,
 }
 
 impl Default for HubConfig {
@@ -183,6 +197,7 @@ impl Default for HubConfig {
             notify_agent: default_notify_agent(),
             listen_agent: String::new(),
             audit_comment: false,
+            ack_timeout: Duration::from_secs(180),
         }
     }
 }
@@ -215,6 +230,8 @@ pub struct WorkerEntry {
     pub window_raw: String,
     pub runner_lock: bool,
     pub enabled: bool,
+    /// Drained: no new lanes; in-flight lanes are still followed.
+    pub drain: bool,
 }
 
 impl WorkerEntry {
@@ -405,6 +422,14 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     } else {
         crate::tincan::validate_agent("hub.listen_agent", &raw.listen_agent)?
     };
+    let ack_raw = raw.ack_timeout.trim();
+    let ack_timeout = if ack_raw.is_empty() {
+        Duration::from_secs(180)
+    } else if ack_raw == "0" {
+        Duration::ZERO
+    } else {
+        parse_duration(ack_raw).context("[hub] ack_timeout")?
+    };
     Ok(HubConfig {
         enabled: raw.enabled,
         intake_labels: intake,
@@ -426,6 +451,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         notify_agent,
         listen_agent,
         audit_comment: raw.audit_comment,
+        ack_timeout,
     })
 }
 
@@ -503,14 +529,18 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
             window_raw,
             runner_lock: w.runner_lock,
             enabled: w.enabled,
+            drain: w.drain,
         });
     }
     if hub.enabled {
         let active: Vec<&WorkerEntry> = out.iter().filter(|w| w.enabled).collect();
         let locals = active.iter().filter(|w| w.local).count();
-        if locals != 1 {
+        // A hub-only service (`atr serve --role hub`) runs no tasks itself, so
+        // every worker is remote (zero local). Never more than one local.
+        if locals > 1 || active.is_empty() {
             bail!(
-                "[hub] enabled needs exactly one enabled [[worker]] with local = true (found {locals})"
+                "[hub] enabled needs at least one enabled [[worker]] and at most one with local = true (found {} workers, {locals} local)",
+                active.len()
             );
         }
         for w in &active {
@@ -682,10 +712,16 @@ daytime_only = true
         ))
         .unwrap();
         assert_eq!(trimmed.hub.coding_class_label, "ATR:GO");
-        assert!(bad("[hub]\nenabled = true\n").contains("exactly one"));
+        assert!(bad("[hub]\nenabled = true\n").contains("at least one enabled"));
+        // Hub-only: every worker remote is fine.
+        let hub_only = cfg(&format!(
+            "{BASE}\n[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nstatus_url = \"https://a/status\"\n"
+        ))
+        .unwrap();
+        assert!(hub_only.workers.iter().all(|w| !w.local));
         assert!(
             bad("[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nlocal = true\n[[worker]]\nname = \"b\"\nlocal = true\nstatus_url = \"https://b/status\"\n")
-                .contains("exactly one")
+                .contains("at most one")
         );
         assert!(
             bad("[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nlocal = true\n[[worker]]\nname = \"b\"\n")

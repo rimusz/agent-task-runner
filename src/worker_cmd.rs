@@ -230,6 +230,36 @@ pub fn remove(config_path: &Path, name: &str) -> Result<String> {
     ))
 }
 
+/// `atr worker drain|undrain`: set `drain` on a worker. A drained worker gets
+/// no new lanes; its in-flight lanes are still followed to the end.
+pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> {
+    let mut doc = read_doc(config_path)?;
+    let arr = doc
+        .get_mut("worker")
+        .and_then(|i| i.as_array_of_tables_mut())
+        .ok_or_else(|| anyhow::anyhow!("unknown worker {name}"))?;
+    let t = arr
+        .iter_mut()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        .ok_or_else(|| anyhow::anyhow!("unknown worker {name}"))?;
+    if drain {
+        t["drain"] = toml_edit::value(true);
+    } else {
+        t.remove("drain");
+    }
+    let text = doc.to_string();
+    crate::config::parse_config_toml(&text).context("config would be invalid after this edit")?;
+    crate::config_edit::backup_config(config_path)?;
+    std::fs::write(config_path, text)
+        .with_context(|| format!("write {}", config_path.display()))?;
+    sighup(config_path);
+    Ok(if drain {
+        format!("draining {name}: no new lanes; in-flight lanes finish. Upgrade it, then `atr worker undrain --name {name}`\n")
+    } else {
+        format!("{name} takes new lanes again\n")
+    })
+}
+
 /// One row of `atr worker list`.
 pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value {
     let s = |p: &str| status.and_then(|v| v.pointer(p)).cloned();
@@ -238,6 +268,7 @@ pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value 
         "label": w.label,
         "local": w.local,
         "enabled": w.enabled,
+        "drain": w.drain,
         "status_url": w.status_url,
         "capabilities": w.capabilities,
         "daytime_only": w.daytime_only,
@@ -293,6 +324,7 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
     for r in rows {
         let g = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let b = |k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let drain = if b("drain") { " [draining]" } else { "" };
         let state = if !b("enabled") {
             "disabled".to_string()
         } else if r.get("reachable").and_then(|v| v.as_bool()) == Some(true) {
@@ -340,7 +372,7 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
             .map(|s| format!(" {s}"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "{:<10} {:<12} {} {}{day} [{state}]{slots}\n",
+            "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}\n",
             g("name"),
             g("label"),
             if b("local") { "local " } else { "remote" },
@@ -353,6 +385,23 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_sets_and_clears_the_flag_and_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, format!("{BASE}\n[[worker]]\nname = \"m1\"\nstatus_url = \"https://m1.example.ts.net/status\"\n")).unwrap();
+        let msg = set_drain(&p, "m1", true).unwrap();
+        assert!(msg.contains("draining m1"), "{msg}");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# my config") && text.contains("drain = true"));
+        let cfg = crate::config::parse_config_toml(&text).unwrap();
+        assert!(cfg.workers.iter().find(|w| w.name == "m1").unwrap().drain);
+        set_drain(&p, "m1", false).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("drain"), "{text}");
+        assert!(set_drain(&p, "nope", true).is_err());
+    }
 
     const BASE: &str = r#"# my config
 [[provider]]
