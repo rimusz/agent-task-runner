@@ -2453,3 +2453,151 @@ cli = "{cli}"
         "cap overflow must not classify claude as limit"
     );
 }
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) {
+    let st = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?} in {}", dir.display());
+}
+
+/// Task `key` runs on `repo`'s pool and leaves `README.md` edited in its slot.
+fn park_with_edit(
+    shared: &Shared,
+    root: &std::path::Path,
+    repo: &std::path::Path,
+    key: &str,
+    status: &str,
+) -> std::path::PathBuf {
+    shared
+        .db
+        .upsert_task(key, &repo.display().to_string(), None)
+        .unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    let (slot, dest) = prepare_pool_slot(&shared.db, root, repo, "claude", key, None, 1, &[])
+        .unwrap()
+        .expect("free slot");
+    let wt = worktree::acquire_pool_worktree(
+        repo, root, "claude", slot, key, "atr", "main", true, false,
+    )
+    .unwrap();
+    assert_eq!(wt, dest);
+    shared
+        .db
+        .set_worktree(key, &wt.display().to_string())
+        .unwrap();
+    std::fs::write(wt.join("README.md"), "undelivered edit\n").unwrap();
+    shared.db.set_status(key, status).unwrap();
+    wt
+}
+
+fn next_slot(
+    shared: &Shared,
+    root: &std::path::Path,
+    repo: &std::path::Path,
+    key: &str,
+) -> Option<u32> {
+    shared
+        .db
+        .upsert_task(key, &repo.display().to_string(), None)
+        .unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    prepare_pool_slot(&shared.db, root, repo, "claude", key, None, 1, &[])
+        .unwrap()
+        .map(|(slot, _)| slot)
+}
+
+/// #183: a `waiting` / `needs_attention` task with undelivered work keeps its
+/// pool slot, so the next task cannot `reset --hard` / `clean -fd` over it.
+#[test]
+fn parked_task_with_undelivered_work_holds_its_pool_slot() {
+    for status in ["waiting", "needs_attention"] {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared_for_reconcile(dir.path());
+        let repo = dir.path().join("app");
+        worktree::init_sample_repo(&repo).unwrap();
+        let wt = park_with_edit(&shared, dir.path(), &repo, "gh-1", status);
+
+        assert_eq!(
+            next_slot(&shared, dir.path(), &repo, "gh-2"),
+            None,
+            "{status}: dirty slot must stay with gh-1"
+        );
+        assert_eq!(
+            shared
+                .db
+                .worktree_blocked_by(&wt, "gh-2", &[])
+                .unwrap()
+                .as_deref(),
+            Some("gh-1")
+        );
+        assert!(shared.db.pool_slot_holds_work("gh-1", &wt).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md")).unwrap(),
+            "undelivered edit\n",
+            "the edit must survive"
+        );
+        assert_eq!(worktree::current_branch(&wt).as_deref(), Some("atr/gh-1"));
+
+        // Committed but never pushed is still undelivered.
+        git_ok(&wt, &["commit", "-qam", "work"]);
+        assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-2"), None);
+
+        // The same task continuing (follow-up) still gets its own slot back.
+        shared.db.set_status("gh-1", "queued").unwrap();
+        assert_eq!(
+            prepare_pool_slot(
+                &shared.db,
+                dir.path(),
+                &repo,
+                "claude",
+                "gh-1",
+                Some(&wt),
+                1,
+                &[]
+            )
+            .unwrap()
+            .map(|(s, _)| s),
+            Some(0)
+        );
+        shared.db.set_status("gh-1", status).unwrap();
+
+        // Delivered: the branch is on the remote, so the slot is free.
+        let remote = dir.path().join("remote.git");
+        git_ok(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        git_ok(&wt, &["push", "-q", "-u", "origin", "HEAD"]);
+        assert!(!shared.db.pool_slot_holds_work("gh-1", &wt).unwrap());
+        assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-2"), Some(0));
+    }
+}
+
+#[test]
+fn done_or_clean_parked_task_frees_its_pool_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let repo = dir.path().join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+
+    // Done (delivered or closed by the operator) never holds, dirty or not.
+    let wt = park_with_edit(&shared, dir.path(), &repo, "gh-1", "done");
+    assert!(!shared.db.pool_slot_holds_work("gh-1", &wt).unwrap());
+    assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-2"), Some(0));
+    shared.db.set_status("gh-2", "failed").unwrap();
+    shared.db.release_pool_slots("gh-2").unwrap();
+
+    // A waiting task whose tree has nothing past main does not hold either.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let repo = dir.path().join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    let wt = park_with_edit(&shared, dir.path(), &repo, "gh-3", "waiting");
+    git_ok(&wt, &["checkout", "-q", "--", "."]);
+    assert!(!shared.db.pool_slot_holds_work("gh-3", &wt).unwrap());
+    assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-4"), Some(0));
+}

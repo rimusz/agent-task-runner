@@ -18,29 +18,29 @@ use defaults::{
     default_agent_name, default_assistant_timeout, default_at, default_branch,
     default_branch_prefix, default_cache_warn, default_checklist_bytes, default_cooldown,
     default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
-    default_gc_shadow, default_gc_worktree, default_gh, default_gh_label, default_handoff_bytes,
-    default_headline_min_input, default_heartbeat, default_host_cooldown, default_host_dir,
-    default_host_load, default_host_mem, default_host_pressure, default_host_settle,
-    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
-    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
-    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
-    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
-    default_permission_mode_flag, default_planner_chars, default_planner_mode,
-    default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
-    default_protect_skip_label, default_quota_threshold, default_quota_unit,
-    default_reported_interval, default_reported_timeout, default_retry_attempts,
-    default_retry_backoff, default_review_rounds, default_review_turns, default_run_timeout,
-    default_selfcheck_assign_after, default_selfcheck_held_after, default_selfcheck_interval,
-    default_selfcheck_slot_idle, default_selfcheck_stall_after, default_selfheal_artifact,
-    default_selfheal_check_interval, default_selfheal_disk, default_selfheal_health_dir,
-    default_selfheal_interval, default_selfheal_locks, default_selfheal_slot_grace,
-    default_selfheal_stuck, default_selfheal_summaries, default_shadow_parallel,
-    default_shadow_token_env, default_shadow_verify_mode, default_shell_timeout, default_skip_at,
-    default_state_db, default_status_inject_chars, default_system_prompt, default_task_prefix,
-    default_task_timeout, default_tg_notify, default_tg_prefix, default_tg_token_env,
-    default_tincan_bin, default_true, default_update_repo, default_verify_output,
-    default_verify_retries, default_verify_timeout, default_version_args, default_worktree_root,
-    resolve_host_dir,
+    default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
+    default_gh_coding_output, default_gh_label, default_handoff_bytes, default_headline_min_input,
+    default_heartbeat, default_host_cooldown, default_host_dir, default_host_load,
+    default_host_mem, default_host_pressure, default_host_settle, default_kill_grace,
+    default_lessons_bytes, default_lessons_entries, default_lessons_ttl, default_listen,
+    default_log_bytes, default_log_keep, default_max_prompt_bytes, default_mcp_token_env,
+    default_mcp_token_file, default_memory_inject_chars, default_memory_log_days,
+    default_no_shell_extra_retries, default_parallel, default_permission_mode_flag,
+    default_planner_chars, default_planner_mode, default_planner_subtasks, default_planner_turns,
+    default_poll, default_prompt_mode, default_protect_skip_label, default_quota_threshold,
+    default_quota_unit, default_reported_interval, default_reported_timeout,
+    default_retry_attempts, default_retry_backoff, default_review_rounds, default_review_turns,
+    default_run_timeout, default_selfcheck_assign_after, default_selfcheck_held_after,
+    default_selfcheck_interval, default_selfcheck_slot_idle, default_selfcheck_stall_after,
+    default_selfheal_artifact, default_selfheal_check_interval, default_selfheal_disk,
+    default_selfheal_health_dir, default_selfheal_interval, default_selfheal_locks,
+    default_selfheal_slot_grace, default_selfheal_stuck, default_selfheal_summaries,
+    default_shadow_parallel, default_shadow_token_env, default_shadow_verify_mode,
+    default_shell_timeout, default_skip_at, default_state_db, default_status_inject_chars,
+    default_system_prompt, default_task_prefix, default_task_timeout, default_tg_notify,
+    default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true, default_update_repo,
+    default_verify_output, default_verify_retries, default_verify_timeout, default_version_args,
+    default_worktree_root, resolve_host_dir,
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
@@ -54,7 +54,7 @@ pub use provider::{
 };
 use raw::{
     parse_host, parse_label_policy, parse_retry, parse_selfcheck, parse_selfheal,
-    parse_telegram_agent, parse_tincan,
+    parse_telegram_agent, parse_tincan, validate_github,
 };
 pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
@@ -130,6 +130,14 @@ pub struct GithubConfig {
     /// unmapped owners use the default token chain.
     #[serde(default)]
     pub tokens: std::collections::BTreeMap<String, String>,
+    /// Issue labels that mark coding work: a green run delivers
+    /// `coding_output` instead of a reply. `[hub] coding_labels` and
+    /// `[hub] coding_class_label` count too. Default `["atr:code"]`.
+    #[serde(default = "default_gh_coding_labels")]
+    pub coding_labels: Vec<String>,
+    /// Output for coding issues: `pr` (default), `branch`, or `reply`.
+    #[serde(default = "default_gh_coding_output")]
+    pub coding_output: String,
 }
 
 impl Default for GithubConfig {
@@ -141,6 +149,8 @@ impl Default for GithubConfig {
             label: default_gh_label(),
             poll_interval: default_poll(),
             tokens: Default::default(),
+            coding_labels: default_gh_coding_labels(),
+            coding_output: default_gh_coding_output(),
         }
     }
 }
@@ -1181,7 +1191,7 @@ impl Config {
             } else {
                 &raw.github.poll_interval
             })?,
-            github: raw.github,
+            github: validate_github(raw.github)?,
             dashboard: DashboardConfig {
                 enabled: raw.dashboard.enabled,
                 bind: if raw.dashboard.bind.trim().is_empty() {

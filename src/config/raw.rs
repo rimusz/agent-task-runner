@@ -737,6 +737,10 @@ pub struct RawLabelPolicy {
     /// Lower runs first. Missing stays unset (a task with none counts as 0).
     #[serde(default)]
     pub priority: Option<i32>,
+    /// GitHub intake output for issues with this label: `pr`, `branch`, or
+    /// `reply`. Empty = not set (coding labels give `[github] coding_output`).
+    #[serde(default)]
+    pub output: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1148,6 +1152,15 @@ pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<Lab
         bail!("[labels.{name}] strict = true needs a non-empty providers list");
     }
     let liveness_paths = raw.liveness_paths.as_deref().map(expand_paths);
+    let output = if raw.output.trim().is_empty() {
+        None
+    } else {
+        Some(
+            intake_output(&raw.output)
+                .with_context(|| format!("[labels.{name}] output"))?
+                .to_string(),
+        )
+    };
     Ok(LabelPolicy {
         run_timeout,
         stall_resumes: raw.stall_resumes,
@@ -1162,7 +1175,42 @@ pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<Lab
         strict: raw.strict,
         priority: raw.priority,
         providers_from: None,
+        output,
     })
+}
+
+/// GitHub intake output names: `pr`, `branch`, or `reply` (normalised).
+pub(super) fn intake_output(raw: &str) -> Result<&'static str> {
+    let kind = crate::task::OutputKind::parse(raw)?;
+    match kind {
+        crate::task::OutputKind::PullRequest
+        | crate::task::OutputKind::Branch
+        | crate::task::OutputKind::Reply => Ok(kind.as_str()),
+        other => bail!(
+            "output {:?} is not allowed for GitHub intake (use pr, branch, or reply)",
+            other.as_str()
+        ),
+    }
+}
+
+/// Normalise `[github] coding_labels` / `coding_output`.
+pub(super) fn validate_github(mut raw: GithubConfig) -> Result<GithubConfig> {
+    let mut labels: Vec<String> = Vec::new();
+    for l in &raw.coding_labels {
+        let l = l.trim();
+        if !l.is_empty() && !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+            labels.push(l.to_string());
+        }
+    }
+    raw.coding_labels = labels;
+    raw.coding_output = if raw.coding_output.trim().is_empty() {
+        "pr".into()
+    } else {
+        intake_output(&raw.coding_output)
+            .context("[github] coding_output")?
+            .to_string()
+    };
+    Ok(raw)
 }
 
 pub(super) fn parse_tincan(raw: RawTincan) -> Result<TincanConfig> {
