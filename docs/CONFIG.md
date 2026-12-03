@@ -90,7 +90,17 @@ timezone = "Asia/Dubai"        # optional IANA override; wins over display_timez
 worktree_pool = true
 headline_min_input = 40000
 avoidable_miss_warn_rate = 0.25
+slot_ignore_untracked = [".boost", ".boostgraph"]
 ```
+
+`slot_ignore_untracked` lists untracked paths (relative to the worktree root)
+that are tool caches, not task work. A finished task whose pool tree holds
+nothing else does not keep its slot, and those paths are left out of the
+`refs/atr/leftover/...` snapshot when the slot is reused. A tracked file under
+one of them still counts once it changes. The default is `.boost` and
+`.boostgraph`; `[]` turns the rule off. An entry that is absolute or contains
+`..` is skipped with a warning. See
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) for held slots and `atr slots`.
 
 Per provider: `cache_window` (Claude default `5m`, others `60m`),
 `system_prompt_flag`, `keep_alive` (Ollama default `24h`). `avoidable_miss_warn_rate`

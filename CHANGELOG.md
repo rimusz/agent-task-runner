@@ -27,6 +27,8 @@
 
 ### Fixed
 
+- Queued task blocked by held worktree slots (#212). A finished task with undelivered work keeps its pool slot (#183); a new task for the same provider used to be claimed and put back every pass with only `worktree slots full; waiting` in the log, so `atr status` showed plain `queued` next to `running: (none)`. Slots are now checked before the claim. The task stays `queued` and `atr status`, `atr tasks` (`wait` line), the dashboard and `atr doctor` (`worktree slots`) show `waiting for a worktree slot: held by <task> (<reason>)`, for example `held by nixer-app-359 (needs_attention, 27 uncommitted files)`. The log line is written once per change. A task blocked only by held slots runs on the next provider its class list or the global order allows; a model pin, or slots owned by live tasks, still wait. New `atr slots` lists owned slots (`--json`), and `atr slots release <task>` frees a held one after saving its uncommitted and unpushed work under `refs/atr/leftover/<slot>-<unix-ts>`; the task keeps its status, and a slot in use by a live task is refused. Untracked tool caches no longer count as undelivered work: `[cache] slot_ignore_untracked` (default `.boost`, `.boostgraph`; `[]` is off), and they are left out of leftover snapshots. `ignoring unusable --model` now says why (an alias such as `opus` is not a full model id, so the CLI runs on its default), is logged once per provider and model instead of on every start, and `atr doctor` warns as `model <provider>`.
+
 - `atr doctor` `tincan ping <agent>` now passes `--wait` and captures stderr so
   a live peer whose relay request was accepted/queued (timed out waiting for
   the pong) reports `ok` (`slow (...)`) instead of `warn`; refused, unknown,

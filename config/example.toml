@@ -62,6 +62,8 @@ token_file = "~/.config/atr/mcp.token"
 worktree_pool = true
 # Headline hit% ignores runs below this prompt-token count.
 headline_min_input = 40000
+# Untracked tool caches that never count as undelivered work in a pool slot.
+# slot_ignore_untracked = [".boost", ".boostgraph"]
 
 [update]
 # GitHub repo used by `atr upgrade`.

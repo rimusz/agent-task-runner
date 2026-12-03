@@ -44,6 +44,78 @@ pub fn strict_wait_reason(
     pick.strict_reason
 }
 
+/// A provider pick that also knows about worktree pool slots (#212).
+pub(super) struct SlotPick {
+    pub(super) pick: Pick,
+    /// Set when the task has no provider only because the pool slots of the
+    /// one it would run on are all owned by other tasks.
+    pub(super) blocked: Option<crate::poolslots::SlotBlock>,
+    /// Providers passed over because finished tasks hold their slots.
+    pub(super) passed: Vec<String>,
+}
+
+/// [`pick_detail`], then make sure the chosen provider has a free worktree
+/// pool slot for this task. When finished tasks with undelivered work hold
+/// every slot, that provider is passed over and the next one the normal
+/// rules allow is tried (a class list stays inside its list; a strict pin
+/// never moves). Slots owned only by live tasks free themselves: wait.
+pub(super) fn pick_with_slots(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    clock: &Clock,
+) -> Result<SlotPick> {
+    let keys: Vec<String> = inflight.keys().cloned().collect();
+    let mut pick = pick_detail(cfg, db, inflight, task, clock)?;
+    let mut blocked = None;
+    let mut passed: Vec<String> = Vec::new();
+    while let Some(p) = pick.provider.as_ref() {
+        let Some(block) = crate::poolslots::pool_block(cfg, db, task, p, &keys)? else {
+            break;
+        };
+        let name = p.name.clone();
+        let held = block.held();
+        blocked.get_or_insert(block);
+        pick.provider = None;
+        if !held || strictly_pinned(task) {
+            break;
+        }
+        passed.push(name);
+        let next = pick_detail_excluding(cfg, db, inflight, task, clock, &passed)?;
+        match next.provider.as_ref() {
+            Some(n) if !passed.contains(&n.name) => pick = next,
+            _ => break,
+        }
+    }
+    if pick.provider.is_some() {
+        blocked = None;
+    } else {
+        passed.clear();
+    }
+    Ok(SlotPick {
+        pick,
+        blocked,
+        passed,
+    })
+}
+
+/// `waiting for a worktree slot: held by <task> (<reason>)` when that is why
+/// a queued task is not starting (`atr status`, `atr tasks`, dashboard).
+pub fn slot_wait_reason(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    clock: &Clock,
+) -> Option<String> {
+    if task.status != "queued" || task.role == "parent" || task.role == "compare" {
+        return None;
+    }
+    let sp = pick_with_slots(cfg, db, inflight, task, clock).ok()?;
+    sp.blocked.map(|b| b.reason())
+}
+
 pub(super) fn pick_detail(
     cfg: &Config,
     db: &Db,
@@ -51,12 +123,26 @@ pub(super) fn pick_detail(
     task: &crate::db::Task,
     clock: &Clock,
 ) -> Result<Pick> {
+    pick_detail_excluding(cfg, db, inflight, task, clock, &[])
+}
+
+/// [`pick_detail`] that also skips `exclude`, exactly like providers the
+/// task already tried, without counting them as retries.
+pub(super) fn pick_detail_excluding(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    clock: &Clock,
+    exclude: &[String],
+) -> Result<Pick> {
     let tried = task
         .tried
         .as_deref()
         .unwrap_or("")
         .split(',')
         .filter(|s| !s.is_empty())
+        .chain(exclude.iter().map(String::as_str))
         .collect::<Vec<_>>();
 
     let needs = crate::task::task_needs(&task.needs, &task.labels);
@@ -335,7 +421,16 @@ fn router_pick(
         .filter(|s| !s.is_empty())
         .collect();
     let kind = task_intake_kind(cfg, &labels);
-    let retries = task_retry_count(db, task, tried);
+    // `tried` may also carry providers passed over for held worktree slots;
+    // only the task's own list counts as retries.
+    let own_tried: Vec<&str> = task
+        .tried
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let retries = task_retry_count(db, task, &own_tried);
     let tier = crate::hub::router::classify_tier(&labels, kind.as_ref(), &cfg.hub.router, retries);
     let class_list: Vec<String> = class
         .providers

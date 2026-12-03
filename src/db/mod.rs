@@ -11,6 +11,7 @@ mod usage;
 mod tests;
 
 use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
+pub use pool::SlotHolder;
 
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};

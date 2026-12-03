@@ -67,6 +67,7 @@ pub use session::{
     collect_result, is_tui_key, is_turn_text, launch_provider, model_meta_key, provider_at_limit,
     sanitize_spawn_model, session_chrome_label, session_model, session_model_for,
     session_provider_now, session_title, set_session_model, tui_provider_now, tui_task_key,
+    unusable_model_reason,
 };
 pub(crate) use session::{enqueue_turn, last_run_model_for, load_recent_repos, turn_is_idle};
 use session::{
@@ -896,6 +897,25 @@ enabled = true
         ))
         .unwrap();
         cfg.provider("grok").unwrap().clone()
+    }
+
+    /// #212: the dropped `--model` is explained, and a usable id is silent.
+    #[test]
+    fn unusable_model_reason_names_the_alias() {
+        let why = unusable_model_reason("claude", "opus").unwrap();
+        assert!(why.contains("`opus` is a Claude alias"), "{why}");
+        assert!(why.contains("full model ids"), "{why}");
+        let why = unusable_model_reason("gemini", "flash").unwrap();
+        assert!(why.contains("Gemini alias"), "{why}");
+        assert!(unusable_model_reason("claude", "sonnet-latest")
+            .unwrap()
+            .contains("not a full Claude model id"));
+        assert!(unusable_model_reason("grok", "Available")
+            .unwrap()
+            .contains("not a usable model id for kind grok"));
+        assert_eq!(unusable_model_reason("claude", "claude-opus-5-5"), None);
+        assert_eq!(unusable_model_reason("claude", ""), None);
+        assert_eq!(unusable_model_reason("grok", "grok-4.7"), None);
     }
 
     #[test]

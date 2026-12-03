@@ -203,14 +203,48 @@ the slot for a task it resumes. A finished task left pointing at the folder
 does not hold it, unless it is `waiting` / `needs_attention` with undelivered
 work there (see below).
 
-**`worktree slots full; waiting` while every slot's owner is `idle` or
-`needs_attention`.** A parked task whose pool tree still has undelivered work
-(uncommitted edits, or commits not on any remote or other local branch) keeps
-its slot so the next task cannot `reset --hard` over it. Deliver it (follow up
-so it opens the PR, or push the branch), or release it with `atr cancel <key>`
-(the next task saves any uncommitted leftovers under `refs/atr/leftover/...`
-before reusing the slot). A clean tree, or one whose branch is pushed, is free
-again on the next pass. Raising `max_parallel` for the provider also adds slots.
+**A task stays `queued` and `why` is `waiting for a worktree slot: held by
+<task> (<reason>)`.** A parked task (`idle` or `needs_attention`) whose pool
+tree still has undelivered work (uncommitted edits, or commits not on any
+remote or other local branch) keeps its slot so the next task cannot
+`reset --hard` over it. `atr status`, `atr tasks`, the dashboard and
+`atr doctor` (`worktree slots`) name the holder and what it holds, for example
+`held by nixer-app-359 (needs_attention, 27 uncommitted files)`. The log has
+the same line once per change, not once per pass. `atr slots` lists every
+owned slot.
+
+A task blocked only by held slots runs on the next provider the normal rules
+allow (the class list, then the global order; a strict list stays inside the
+list). It waits when it is pinned to that provider with a model, when no other
+provider is usable, or when the slots are owned by live tasks, which free them
+on their own.
+
+To free a held slot:
+
+- Deliver the work: follow up so the task opens its PR, or push its branch.
+  A clean tree, or one whose branch is pushed, is free on the next pass.
+- `atr slots release <task>` frees it now and loses nothing. The uncommitted
+  and unpushed work is saved as a commit under
+  `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), the
+  tree is cleaned, and the task keeps its status and history but no longer
+  points at the tree. The command prints the ref and how to inspect or restore
+  it. A slot a live task is using is refused.
+- `atr cancel <key>` also releases it (the next task saves any uncommitted
+  leftovers before reusing the slot).
+- Raising `max_parallel` for the provider adds slots.
+
+Untracked tool caches such as `.boost/` do not hold a slot:
+`[cache] slot_ignore_untracked` (default `.boost`, `.boostgraph`).
+
+`worktree slots full; waiting` in the log is the same wait, seen only when a
+slot was taken between the check and the start, or for a shadow task.
+
+**`WARN ignoring unusable --model ... model=opus`.** The provider's `model` in
+the config is an alias (`opus`, `sonnet`, `flash`) or not a model id for that
+kind. atr passes only full ids, so that run gets no `--model` and the CLI uses
+its own default. It is logged once per provider and model for each `atr serve`,
+and `atr doctor` warns as `model <provider>`. Set a full id:
+`atr providers model claude claude-opus-5-5`.
 
 **GitHub coding issue finished green but sits `idle` with no PR.** It ran
 with `reply` output, which posts nothing for a GitHub source. Coding labels

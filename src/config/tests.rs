@@ -107,6 +107,34 @@ fn no_shell_providers_get_one_more_verify_retry() {
     assert!(parse_config_toml(&format!("[scratch]\nscope = \"bogus\"\n{P}")).is_err());
 }
 
+/// #212: `[cache] slot_ignore_untracked` has a built-in default, takes a
+/// list, drops entries that are not plain relative paths, and `[]` is off.
+#[test]
+fn slot_ignore_untracked_default_and_override() {
+    let text = std::fs::read_to_string("config/example.toml").unwrap();
+    let cfg = parse_config_toml(&text).unwrap();
+    assert_eq!(
+        cfg.cache.slot_ignore_untracked,
+        vec![".boost".to_string(), ".boostgraph".to_string()]
+    );
+    let set = |value: &str| {
+        let with = text.replacen(
+            "[cache]\n",
+            &format!("[cache]\nslot_ignore_untracked = {value}\n"),
+            1,
+        );
+        parse_config_toml(&with)
+            .unwrap()
+            .cache
+            .slot_ignore_untracked
+    };
+    assert_eq!(
+        set(r#"[".boost/", "tools/cache", "/abs", "../up", ""]"#),
+        vec![".boost".to_string(), "tools/cache".to_string()]
+    );
+    assert!(set("[]").is_empty(), "an empty list turns the rule off");
+}
+
 #[test]
 fn keepwarm_parses_and_is_claude_only() {
     let text = std::fs::read_to_string("config/example.toml").unwrap();
