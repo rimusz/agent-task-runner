@@ -462,6 +462,22 @@ estimated cost and assigns to the worker with the most headroom, or waits with
 `no worker under limits (…)`. See [CONFIG.md](CONFIG.md#heavy-runs-external-jobs-and-build-parallelism)
 and [HUB.md](HUB.md#compute-aware-placement).
 
+## Shared config (hub-owned class lists and repo list)
+
+Off unless `[shared_config]` is set. The hub (`serve = true`) answers
+`GET /shared-config` with its `[labels.<name>]` class lists (`providers`,
+`strict`, `priority`), its hub-routed `[[repo]]` list (`name`, `github`,
+`notify_agent`, the repo's `[hub.allowed_workers]` list) and each `[[worker]]` name and label, plus a version that is a
+hash of those lists. A worker (`hub_url`) pulls it on start and every
+`poll_interval`, saves it beside its state db, and lays it over its own config
+at every load: the hub's lists win for those fields, and slots, platforms,
+paths, `[[provider]]` blocks and tokens stay as the local file says. A new
+version reloads the worker's config without a restart. The worker reports the
+version it applied in `/status` (`shared_config`); the hub compares it with its
+own and flags a worker that differs in `atr worker list`, `atr status`, the
+dashboard and `/config shared`. Operating it:
+[hub-and-workers.md](hub-and-workers.md#shared-config).
+
 ## Task wall clock
 
 `task_timeout` (default `4h`) caps one attempt of a task, measured from the
