@@ -1722,8 +1722,10 @@ fn host_size(cores: Option<u64>, total_memory_mb: Option<u64>) -> String {
 const SLOT_CAPS_HINT: &str = "atr config set host.max_coding <n> (also host.max_testing, host.max_total, host.max_research, host.max_heavy); see docs/CONFIG.md, Host resource gate";
 
 /// This host's `[host]` task caps. They default to `0` (off), so a host can
-/// run with only the load/memory gate and nothing says so. On a hub that is
-/// a warning: the hub places work by the free slots a worker reports.
+/// run with only the load/memory gate and nothing says so. On a hub that
+/// also runs tasks here (a `local = true` worker) that is a warning: the hub
+/// places work by the free slots a worker reports. A hub-only config runs no
+/// tasks, and its remote workers each get a `hub slots <worker>` line.
 fn host_slots_check(
     checks: &mut Vec<Check>,
     cfg: &Config,
@@ -1735,7 +1737,8 @@ fn host_slots_check(
         push(checks, "host slots", Status::Ok, caps.summary(), None);
         return;
     }
-    let status = if cfg.hub.enabled {
+    let hub_runs_tasks_here = cfg.hub.enabled && cfg.workers.iter().any(|w| w.enabled && w.local);
+    let status = if hub_runs_tasks_here {
         Status::Warn
     } else {
         Status::Ok
@@ -2464,7 +2467,13 @@ window = "00:00-00:01"
             c.detail,
             "no caps set (14 cores, 48 GiB); only the load/memory gate limits how many tasks run at once"
         );
-        // A hub with no caps: a warning with the keys to set.
+        // A hub-only config (every worker remote) runs no tasks here: the
+        // same informational line. Its workers get `hub slots <name>`.
+        let mut hub_only = hub_cfg("");
+        hub_only.workers.retain(|w| !w.local);
+        assert_eq!(line(&hub_only).status, Status::Ok);
+        // A hub that also runs tasks here (a local worker) with no caps: a
+        // warning with the keys to set.
         let hub = hub_cfg("");
         let c = line(&hub);
         assert_eq!(c.status, Status::Warn);

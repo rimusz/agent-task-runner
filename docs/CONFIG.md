@@ -1121,10 +1121,11 @@ ok    host slots             testing 1, coding 3, research 3, total 3, heavy off
 ```
 
 With no cap set the line is `no caps set (14 cores, 48 GiB); only the
-load/memory gate limits how many tasks run at once`. That is a warning when
-`[hub] enabled = true` and informational on any other host. On a hub, doctor
-also prints one `hub slots <worker>` line per reachable remote worker, read
-from that worker's `/status`. It is a warning when the worker reports no caps,
+load/memory gate limits how many tasks run at once`. That is a warning on a
+hub that also runs tasks itself (`[hub] enabled = true` with a `local = true`
+worker) and informational everywhere else, including a hub-only config, which
+runs no tasks. On a hub, doctor also prints one `hub slots <worker>` line per
+reachable remote worker, read from that worker's `/status`. It is a warning when the worker reports no caps,
 because the hub then treats every slot there as free. `atr worker list` prints
 `slots: no caps set` for such a worker.
 
