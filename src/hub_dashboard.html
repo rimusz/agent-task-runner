@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>atr hub</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7;
+  --surface: #fcfcfb;
+  --ink: #0b0b0b;
+  --ink-2: #52514e;
+  --muted: #6f6d68;
+  --hairline: #e1e0d9;
+  --border: rgba(11,11,11,0.10);
+  --accent: #2a78d6;
+  --good: #0ca30c;
+  --warning: #fab219;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0d0d0d;
+    --surface: #1a1a19;
+    --ink: #f0efec;
+    --ink-2: #c3c2b7;
+    --muted: #9a9892;
+    --hairline: #2c2c2a;
+    --border: rgba(255,255,255,0.10);
+    --accent: #3987e5;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d;
+  --surface: #1a1a19;
+  --ink: #f0efec;
+  --ink-2: #c3c2b7;
+  --muted: #9a9892;
+  --hairline: #2c2c2a;
+  --border: rgba(255,255,255,0.10);
+  --accent: #3987e5;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { overflow-x: hidden; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
+a:hover { text-decoration-color: var(--ink); }
+.page { max-width: 1080px; margin: 0 auto; padding: 16px 16px 48px; }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 12px; }
+.top h1 { font-size: 1.05rem; font-weight: 650; margin: 0; }
+.top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 auto; }
+button.theme {
+  font: inherit; font-size: .85rem; color: var(--ink-2);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
+  padding: 4px 12px; cursor: pointer; min-height: 32px;
+}
+button.theme:hover { color: var(--ink); }
+h2 { font-size: 1rem; font-weight: 650; margin: 28px 0 10px; }
+h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  min-width: 0;
+}
+.muted { color: var(--muted); }
+.ink2 { color: var(--ink-2); }
+.small { font-size: .88rem; }
+
+/* Status is always an icon plus a word; colour never stands alone. */
+.mark {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.25em; height: 1.25em; border-radius: 50%;
+  font-size: .8em; font-weight: 700; line-height: 1; flex: none;
+  color: #fff; background: var(--muted);
+}
+.mark.ok { background: var(--good); }
+.mark.warn { background: var(--warning); color: #0b0b0b; }
+.mark.fail { background: var(--critical); }
+.mark.info { background: var(--accent); }
+.mark.muted { background: var(--muted); }
+.state { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+
+/* The answer to "is everything OK?" */
+.hero { display: flex; gap: 14px; align-items: flex-start; padding: 18px; border-left: 6px solid var(--muted); }
+.hero.ok { border-left-color: var(--good); }
+.hero.attention { border-left-color: var(--warning); }
+.hero.down { border-left-color: var(--critical); }
+.hero .mark { font-size: 1.15rem; width: 1.7em; height: 1.7em; margin-top: 2px; }
+.hero .headline { font-size: 1.6rem; font-weight: 700; line-height: 1.2; margin: 0; }
+.hero .summary { color: var(--ink-2); margin: 2px 0 0; }
+.hero ul { margin: 10px 0 0; padding: 0; list-style: none; }
+.hero li { display: flex; gap: 8px; align-items: baseline; margin: 4px 0; }
+.hero li .mark { font-size: .7rem; width: 1.3em; height: 1.3em; margin: 0; position: relative; top: 1px; }
+
+.machines { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.machine .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.machine .name { font-size: 1.1rem; font-weight: 650; overflow-wrap: anywhere; }
+.machine .note { color: var(--ink-2); margin: 2px 0 10px; }
+.facts { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.machine .now { margin: 10px 0 0; padding: 10px 0 0; border-top: 1px solid var(--hairline); }
+.machine .now ul { margin: 4px 0 0; padding: 0 0 0 1.1em; }
+.machine .now li { overflow-wrap: anywhere; }
+
+details { margin-top: 8px; }
+summary { cursor: pointer; color: var(--muted); font-size: .88rem; width: fit-content; min-height: 28px; display: flex; align-items: center; gap: 4px; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: "▸"; display: inline-block; }
+details[open] > summary::before { content: "▾"; }
+summary:hover { color: var(--ink); }
+.kv { margin: 6px 0 0; display: grid; grid-template-columns: minmax(8rem, auto) 1fr; gap: 2px 12px; font-size: .88rem; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; overflow-wrap: anywhere; }
+
+.group { padding: 0; overflow: hidden; }
+.group .empty { padding: 12px 16px; color: var(--muted); }
+.task { padding: 12px 16px; border-top: 1px solid var(--hairline); }
+.task:first-child { border-top: 0; }
+.task .line1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.task .title { font-weight: 600; overflow-wrap: anywhere; flex: 1 1 14rem; min-width: 0; }
+.task .where { color: var(--ink-2); font-size: .88rem; white-space: nowrap; }
+.task .what { color: var(--muted); font-size: .88rem; }
+.task .reason { margin: 2px 0 0; overflow-wrap: anywhere; }
+.task .extra { color: var(--ink-2); font-size: .88rem; margin: 2px 0 0; overflow-wrap: anywhere; }
+.task .links { font-size: .88rem; margin: 4px 0 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.more { padding: 10px 16px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: .88rem; }
+.stuck-on { border-color: var(--critical); }
+
+/* Meter list: a name, a bar and a figure per row. The fill carries the level,
+   the track is a lighter step of the same colour. */
+.meters .prov { padding: 12px 16px; border-top: 1px solid var(--hairline); }
+.meters .prov:first-child { border-top: 0; }
+.meters .pname { font-weight: 600; }
+.meter { display: grid; grid-template-columns: minmax(8rem, 13rem) 1fr auto; gap: 4px 12px; align-items: center; margin: 6px 0 0; }
+.meter .label { color: var(--ink-2); font-size: .9rem; }
+.meter .track { height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--fill) 20%, var(--surface)); overflow: hidden; min-width: 60px; }
+.meter .fill { display: block; height: 100%; border-radius: 4px; background: var(--fill); min-width: 2px; }
+.meter .fig { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+.meter .sub { grid-column: 1 / -1; color: var(--muted); font-size: .85rem; display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: center; }
+.meter.ok { --fill: var(--accent); }
+.meter.warn { --fill: var(--warning); }
+.meter.fail { --fill: var(--critical); }
+@media (max-width: 560px) {
+  .meter { grid-template-columns: 1fr auto; }
+  .meter .track { grid-column: 1 / -1; grid-row: 2; }
+  .hero .headline { font-size: 1.35rem; }
+  .page { padding: 12px 12px 40px; }
+}
+pre {
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--page); border: 1px solid var(--hairline); border-radius: 6px;
+  padding: 10px; margin: 8px 0 0; max-height: 20rem; overflow: auto;
+}
+.events { margin: 6px 0 0; padding: 0; list-style: none; font-size: .9rem; }
+.events li { padding: 6px 0; border-top: 1px solid var(--hairline); overflow-wrap: anywhere; }
+.events li:first-child { border-top: 0; }
+footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
+.stale .machines, .stale .tasks, .stale .meters { opacity: .55; }
+</style>
+</head>
+<body>
+<div class="page" id="root">
+  <div class="top">
+    <h1>atr hub</h1>
+    <span class="when" id="when">loading…</span>
+    <button class="theme" id="theme" type="button" title="Switch between light and dark">Theme: auto</button>
+  </div>
+  <section class="card hero" id="hero" aria-live="polite">
+    <span class="mark muted" aria-hidden="true">…</span>
+    <div><p class="headline">Loading…</p></div>
+  </section>
+
+  <h2>Machines</h2>
+  <div class="machines" id="machines"></div>
+
+  <div class="tasks" id="tasks"></div>
+
+  <h2>Provider usage</h2>
+  <section class="card group meters" id="usage"></section>
+
+  <h2>Behind the scenes</h2>
+  <section class="card" id="behind"></section>
+
+  <footer id="foot"></footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+}
+// Only http(s) links are ever written into the page.
+function link(l) {
+  const u = String((l && l.url) || "");
+  if (!/^https?:\/\//.test(u)) return esc(l && l.text);
+  return '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">' + esc(l.text) + "</a>";
+}
+const ICON = {ok: "✓", warn: "!", fail: "✕", info: "i", muted: "–"};
+function mark(level) {
+  const l = ICON[level] ? level : "muted";
+  return '<span class="mark ' + l + '" aria-hidden="true">' + ICON[l] + "</span>";
+}
+function kv(pairs) {
+  if (!pairs || !pairs.length) return "";
+  return '<dl class="kv">' + pairs.map(p => "<dt>" + esc(p[0]) + "</dt><dd>" + esc(p[1]) + "</dd>").join("") + "</dl>";
+}
+function details(id, label, inner) {
+  if (!inner) return "";
+  return '<details data-id="' + esc(id) + '"><summary>' + esc(label) + "</summary>" + inner + "</details>";
+}
+
+function hero(o, lost) {
+  const level = lost ? "down" : o.level;
+  const lv = level === "ok" ? "ok" : level === "down" ? "fail" : "warn";
+  const probs = lost ? [] : (o.problems || []);
+  return mark(lv) + "<div>" +
+    '<p class="headline">' + esc(lost ? "Down" : o.headline) + "</p>" +
+    '<p class="summary">' + esc(lost || o.summary) + "</p>" +
+    (probs.length ? "<ul>" + probs.map(p => "<li>" + mark(p.level) + "<span>" + esc(p.text) + "</span></li>").join("") + "</ul>" : "") +
+    "</div>";
+}
+
+function machine(w) {
+  const hb = w.heartbeat;
+  const run = w.running || [];
+  const more = (w.running_total || 0) - run.length;
+  let now = "";
+  if (w.state !== "down" && w.state !== "off") {
+    now = '<div class="now"><span class="muted">Running now</span>' +
+      (run.length
+        ? "<ul>" + run.map(r => "<li>" + (r.url ? link({url: r.url, text: r.title}) : esc(r.title)) +
+            (r.since ? ' <span class="muted">for ' + esc(r.since) + "</span>" : "") + "</li>").join("") +
+            (more > 0 ? '<li class="muted">and ' + more + " more</li>" : "") + "</ul>"
+        : '<div class="ink2">nothing</div>') + "</div>";
+  }
+  return '<section class="card machine">' +
+    '<div class="head"><span class="name">' + esc(w.name) + "</span>" +
+    '<span class="state">' + mark(w.level) + esc(w.word) + "</span></div>" +
+    '<div class="note">' + esc(w.note) + "</div>" +
+    '<dl class="facts">' +
+    "<dt>Last heartbeat</dt><dd>" + (hb ? '<span title="' + esc(hb.at) + '">' + esc(hb.text) + "</span>" : "never") + "</dd>" +
+    (w.slots ? "<dt>Free slots</dt><dd>" + esc(w.slots.text) + "</dd>" : "") +
+    (w.cpu ? "<dt>CPU load</dt><dd>" + esc(w.cpu) + "</dd>" : "") +
+    (w.memory ? "<dt>Memory</dt><dd>" + esc(w.memory) + "</dd>" : "") +
+    "</dl>" + now +
+    details("machine/" + w.name, "Details",
+      kv((hb ? [["Last heartbeat at", hb.at]] : []).concat(
+        ((w.slots && w.slots.rows) || []).map(r => ["Slots for " + r.name, r.free + " of " + r.max + " free"]),
+        w.details || []))) +
+    "</section>";
+}
+
+function task(t) {
+  return '<div class="task">' +
+    '<div class="line1"><span class="title">' + esc(t.title) + "</span>" +
+    (t.machine ? '<span class="where">on ' + esc(t.machine) + "</span>" : "") +
+    (t.since ? '<span class="where muted">' + esc(t.since) + "</span>" : "") + "</div>" +
+    (t.what ? '<div class="what">' + esc(t.what) + "</div>" : "") +
+    '<div class="reason">' + esc(t.reason) + "</div>" +
+    (t.note ? '<div class="extra">' + esc(t.note) + "</div>" : "") +
+    ((t.links || []).length ? '<div class="links">' + t.links.map(link).join("") + "</div>" : "") +
+    details("task/" + t.id, "Details", kv(t.details)) +
+    "</div>";
+}
+
+const GROUPS = [
+  ["running", "Running", "Nothing is running."],
+  ["waiting", "Waiting", "Nothing is waiting."],
+  ["held", "Held", "Nothing is on hold."],
+  ["stuck", "Stuck", "Nothing is stuck."],
+  ["done", "Done today", "Nothing has finished today yet."],
+];
+function tasks(t) {
+  return GROUPS.map(([key, title, none]) => {
+    const g = t[key] || {rows: [], total: 0};
+    const rows = g.rows || [];
+    const hidden = (g.total || 0) - rows.length;
+    let extra = "";
+    if (hidden > 0) extra += '<div class="more">and ' + hidden + " more</div>";
+    if (key === "stuck" && t.older_failed) {
+      extra += '<div class="more">' + t.older_failed + " older failed task" + (t.older_failed === 1 ? " is" : "s are") +
+        " not listed (more than a day old).</div>";
+    }
+    return '<h2 id="' + key + '">' + esc(title) + '<span class="count">' + (g.total || 0) + "</span></h2>" +
+      '<section class="card group' + (key === "stuck" && rows.length ? " stuck-on" : "") + '">' +
+      (rows.length ? rows.map(task).join("") : '<div class="empty">' + esc(none) + "</div>") + extra + "</section>";
+  }).join("");
+}
+
+function usage(u) {
+  const rows = u.rows || [];
+  let h = rows.map(p =>
+    '<div class="prov"><div class="pname">' + esc(p.provider) + "</div>" +
+    (p.note ? '<div class="small ink2">' + esc(p.note) + "</div>" : "") +
+    (p.bars || []).map(b =>
+      '<div class="meter ' + esc(b.level) + '" title="' + esc(b.label + ": " + b.pct + "% used" + (b.resets ? ", " + b.resets : "")) + '">' +
+      '<span class="label">' + esc(b.label) + "</span>" +
+      '<span class="track"><span class="fill" style="width:' + Math.max(0, Math.min(100, Number(b.pct) || 0)) + '%"></span></span>' +
+      '<span class="fig">' + esc(b.pct) + "% used</span>" +
+      '<span class="sub">' + (b.word ? '<span class="state small">' + mark(b.level) + esc(b.word) + "</span>" : "") +
+      (b.resets ? "<span>" + esc(b.resets) + "</span>" : "") +
+      ((b.machines || []).length > 1 ? "<span>same on " + esc(b.machines.join(", ")) + "</span>" : "") +
+      "</span></div>").join("") +
+    "</div>").join("");
+  if (!rows.length) h += '<div class="empty">No machine reports usage numbers yet.</div>';
+  if ((u.no_numbers || []).length) {
+    h += '<div class="more">No usage numbers for: ' + esc(u.no_numbers.join(", ")) + ".</div>";
+  }
+  return h;
+}
+
+function behind(d) {
+  const ev = (d.hub && d.hub.events) || [];
+  const logs = (d.logs || []).join("\n");
+  return '<div class="ink2">What the hub did in the last day, how it is set up, and its log.</div>' +
+    details("hub/events", "Hub activity (" + ev.length + ")",
+      ev.length ? '<ul class="events">' + ev.map(e =>
+        '<li><span class="muted" title="' + esc(e.when) + '">' + esc(e.ago) + "</span> · " +
+        link({url: e.url, text: e.issue}) + " · " + esc(e.text) + "</li>").join("") + "</ul>"
+      : '<div class="muted small">Nothing in the last day.</div>') +
+    details("hub/about", "How this hub is set up", kv((d.hub && d.hub.about) || [])) +
+    details("hub/log", "Hub log", "<pre>" + esc(logs || "(empty)") + "</pre>");
+}
+
+let lastGood = null;
+function paint(d) {
+  const open = new Set([...document.querySelectorAll("details[open]")].map(x => x.dataset.id));
+  $("root").classList.remove("stale");
+  $("when").textContent = "Updated " + d.now;
+  const h = $("hero");
+  h.className = "card hero " + d.overall.level;
+  h.innerHTML = hero(d.overall, null);
+  $("machines").innerHTML = (d.workers || []).map(machine).join("") ||
+    '<section class="card muted">No machines yet.</section>';
+  $("tasks").innerHTML = tasks(d.tasks || {});
+  $("usage").innerHTML = usage(d.usage || {});
+  $("behind").innerHTML = behind(d);
+  $("foot").textContent = "atr " + (d.version || "") + " · read-only · refreshes every " + (d.refresh_s || 10) +
+    " s · this machine's own page: /machine (on the machine itself)";
+  document.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
+  document.title = (d.overall.level === "ok" ? "" : d.overall.headline + " · ") + "atr hub";
+}
+function lost(err) {
+  $("root").classList.add("stale");
+  const h = $("hero");
+  h.className = "card hero down";
+  h.innerHTML = hero({}, "This page cannot reach the hub (" + err + ")." +
+    (lastGood ? " Showing what it said at " + lastGood + "." : ""));
+  document.title = "Down · atr hub";
+}
+let busy = false, every = 10;
+async function tick() {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await fetch("hub.json", {cache: "no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    every = Number(d.refresh_s) || 10;
+    paint(d);
+    lastGood = d.now;
+  } catch (e) {
+    lost(e && e.message ? e.message : e);
+  } finally {
+    busy = false;
+    setTimeout(tick, every * 1000);
+  }
+}
+
+// Theme: auto follows the device; the choice is kept on this device.
+const THEMES = ["auto", "light", "dark"];
+function applyTheme(t) {
+  if (t === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", t);
+  $("theme").textContent = "Theme: " + t;
+}
+let theme = "auto";
+try { theme = localStorage.getItem("atr-hub-theme") || "auto"; } catch (e) {}
+if (!THEMES.includes(theme)) theme = "auto";
+applyTheme(theme);
+$("theme").addEventListener("click", () => {
+  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+  try { localStorage.setItem("atr-hub-theme", theme); } catch (e) {}
+  applyTheme(theme);
+});
+tick();
+</script>
+</body>
+</html>

@@ -1,0 +1,885 @@
+use super::*;
+
+const NOW: &str = "2026-12-03T11:05:00Z";
+
+fn now() -> Timestamp {
+    crate::rfc3339::parse(NOW).unwrap()
+}
+
+fn at(s: &str) -> Timestamp {
+    crate::rfc3339::parse(s).unwrap()
+}
+
+fn cfg(extra: &str) -> Config {
+    crate::config::parse_config_toml(&format!(
+        r#"
+display_timezone = "Asia/Dubai"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "nixer-app"
+path = "/tmp"
+github = "acme/nixer-app"
+label = "atr:mini"
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+[[worker]]
+name = "mini"
+status_url = "http://127.0.0.1:1/status"
+[[worker]]
+name = "m1"
+status_url = "http://127.0.0.1:2/status"
+{extra}
+"#
+    ))
+    .unwrap()
+}
+
+/// A worker `/status` with the fields the hub reads. `tasks` are raw rows.
+fn status(tasks: Vec<Value>) -> Value {
+    let running: Vec<Value> = tasks
+        .iter()
+        .filter(|t| t["status"] == "running")
+        .map(|t| t["key"].clone())
+        .collect();
+    json!({
+        "version": "0.1.75",
+        "github_auth": {"level": "ok"},
+        "intake_paused": false,
+        "running": running,
+        "providers": [{"name": "claude", "kind": "claude", "enabled": true, "inflight": running.len()}],
+        "host": {
+            "waiting": null,
+            "slots": {
+                "testing": {"inflight": 0, "max": 1},
+                "coding": {"inflight": running.len(), "max": 3},
+                "research": {"inflight": 0, "max": 3},
+                "total": {"inflight": running.len(), "max": 3},
+            },
+            "compute": {"cores": 10, "load1": 4.2, "load_per_core": 0.42,
+                        "available_memory_mb": 21504, "total_memory_mb": 49152},
+            "heavy": {"atr": 0, "testing": 0, "external": 0, "max": 0},
+            "limits": {"enabled": false},
+        },
+        "runner_lock": {"held": false},
+        "capabilities": {"ios": true, "android": true},
+        "tasks": tasks,
+    })
+}
+
+fn task(key: &str, issue: i64, st: &str, updated: &str) -> Value {
+    json!({
+        "key": key, "issue": issue, "repo": "nixer-app", "role": "worker", "status": st,
+        "title": format!("Fix the thing in #{issue}"), "provider": "claude",
+        "updated": updated, "why": "", "last_outcome": if st == "done" { "success" } else { "" },
+        "issue_url": format!("https://github.com/acme/nixer-app/issues/{issue}"),
+    })
+}
+
+fn up(v: Value, secs_ago: i64) -> Snap {
+    let t = now() - jiff::SignedDuration::from_secs(secs_ago);
+    Snap {
+        status: Some(v),
+        ok_at: Some(t),
+        tried_at: Some(t),
+        error: String::new(),
+    }
+}
+
+fn silent(last_ok_secs_ago: Option<i64>) -> Snap {
+    Snap {
+        status: None,
+        ok_at: last_ok_secs_ago.map(|s| now() - jiff::SignedDuration::from_secs(s)),
+        tried_at: Some(now()),
+        error: "GET http://127.0.0.1:2/status: connection refused".into(),
+    }
+}
+
+struct Fix {
+    cfg: Config,
+    snaps: HashMap<String, Snap>,
+    lanes: Vec<HubLane>,
+    events: Vec<HubEvent>,
+    waiting: Vec<(String, String)>,
+    paused: bool,
+}
+
+impl Fix {
+    fn new(extra: &str) -> Self {
+        Self {
+            cfg: cfg(extra),
+            snaps: HashMap::new(),
+            lanes: Vec::new(),
+            events: Vec::new(),
+            waiting: Vec::new(),
+            paused: false,
+        }
+    }
+    fn snap(mut self, name: &str, s: Snap) -> Self {
+        self.snaps.insert(name.into(), s);
+        self
+    }
+    fn build(&self) -> Value {
+        build(&Input {
+            cfg: &self.cfg,
+            now: now(),
+            snaps: &self.snaps,
+            lanes: &self.lanes,
+            events: &self.events,
+            waiting: &self.waiting,
+            intake_paused: self.paused,
+        })
+    }
+}
+
+fn lane(issue: i64, name: &str, worker: &str, state: &str, created: &str) -> HubLane {
+    HubLane {
+        repo: "acme/nixer-app".into(),
+        issue,
+        lane: name.into(),
+        intake: "atr:go".into(),
+        kind: if name.is_empty() { "coding" } else { "proof" }.into(),
+        worker: worker.into(),
+        label: if name.is_empty() {
+            format!("atr:{worker}")
+        } else {
+            format!("atr:{worker}:{name}")
+        },
+        state: state.into(),
+        tries: 0,
+        misses: 0,
+        task_key: String::new(),
+        detail: String::new(),
+        created: created.into(),
+        head_sha: String::new(),
+        labels_sig: String::new(),
+        route_reason: String::new(),
+    }
+}
+
+fn rows<'a>(v: &'a Value, group: &str) -> &'a Vec<Value> {
+    v["tasks"][group]["rows"].as_array().unwrap()
+}
+
+fn card<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == name)
+        .unwrap()
+}
+
+#[test]
+fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
+    let f = Fix::new("")
+        .snap(
+            "mini",
+            up(
+                status(vec![task(
+                    "nixer-app-363",
+                    363,
+                    "running",
+                    "2026-12-03T10:50:00Z",
+                )]),
+                12,
+            ),
+        )
+        .snap("m1", up(status(vec![]), 3));
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "ok");
+    assert_eq!(v["overall"]["headline"], "All good");
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up · 1 task running · 0 waiting · 0 stuck"
+    );
+    assert!(v["overall"]["problems"].as_array().unwrap().is_empty());
+    // UTC first, the display zone's city in brackets.
+    assert_eq!(v["now"], "11:05 UTC (15:05 Dubai)");
+
+    let mini = card(&v, "mini");
+    assert_eq!(mini["word"], "Up");
+    assert_eq!(mini["note"], "working");
+    assert_eq!(mini["heartbeat"]["text"], "12 s ago");
+    assert_eq!(mini["heartbeat"]["at"], "11:04 UTC (15:04 Dubai)");
+    assert_eq!(mini["slots"]["text"], "2 of 3 slots free");
+    assert_eq!(mini["cpu"], "42%");
+    assert_eq!(mini["memory"], "21 of 48 GB free");
+    assert_eq!(mini["running"][0]["title"], "Fix the thing in #363");
+    assert_eq!(
+        mini["running"][0]["url"],
+        "https://github.com/acme/nixer-app/issues/363"
+    );
+    let m1 = card(&v, "m1");
+    assert_eq!(
+        (m1["word"].as_str(), m1["note"].as_str()),
+        (Some("Up"), Some("idle"))
+    );
+    assert_eq!(m1["heartbeat"]["text"], "just now");
+    assert_eq!(m1["slots"]["text"], "3 of 3 slots free");
+
+    let run = rows(&v, "running");
+    assert_eq!(run.len(), 1);
+    assert_eq!(run[0]["machine"], "mini");
+    assert_eq!(run[0]["what"], "nixer-app #363");
+    assert_eq!(run[0]["links"][0]["text"], "issue #363");
+}
+
+#[test]
+fn a_silent_machine_needs_attention_and_all_silent_is_down() {
+    let f = Fix::new("")
+        .snap("mini", up(status(vec![]), 5))
+        .snap("m1", silent(Some(6 * 60)));
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "attention");
+    assert_eq!(v["overall"]["headline"], "Needs attention");
+    assert_eq!(
+        v["overall"]["problems"][0]["text"],
+        "m1 is not answering (last answered 6 min ago)"
+    );
+    let m1 = card(&v, "m1");
+    assert_eq!(m1["word"], "Down");
+    assert_eq!(m1["level"], "fail");
+    assert_eq!(m1["note"], "not answering; last answered 6 min ago");
+    assert_eq!(m1["heartbeat"]["text"], "6 min ago");
+    assert!(m1["slots"].is_null());
+    // The connection error is a detail, not main-view text.
+    let d = m1["details"].to_string();
+    assert!(d.contains("connection refused"), "{d}");
+
+    let f = Fix::new("")
+        .snap("mini", silent(None))
+        .snap("m1", silent(Some(40)));
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "down");
+    assert_eq!(v["overall"]["headline"], "Down");
+    assert_eq!(v["overall"]["summary"], "No machine is answering the hub.");
+    assert_eq!(card(&v, "mini")["note"], "has not answered the hub yet");
+    assert!(card(&v, "mini")["heartbeat"].is_null());
+}
+
+#[test]
+fn a_machine_never_read_is_down_until_it_answers() {
+    // No snapshot at all (hub just started): not "all good".
+    let v = Fix::new("").build();
+    assert_eq!(v["overall"]["level"], "down");
+}
+
+#[test]
+fn resting_draining_and_off_machines_are_not_problems() {
+    // 15:05 in Dubai is outside 20:00-23:00.
+    let f = Fix::new(
+        r#"
+[[worker]]
+name = "laptop"
+status_url = "http://127.0.0.1:3/status"
+daytime_only = true
+window = "20:00-23:00"
+[[worker]]
+name = "old"
+status_url = "http://127.0.0.1:4/status"
+enabled = false
+[[worker]]
+name = "leaving"
+status_url = "http://127.0.0.1:5/status"
+drain = true
+"#,
+    )
+    .snap("mini", up(status(vec![]), 1))
+    .snap("m1", up(status(vec![]), 1))
+    .snap("laptop", silent(None))
+    .snap("leaving", up(status(vec![]), 1));
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+    assert_eq!(
+        v["overall"]["summary"],
+        "3 of 3 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+    let l = card(&v, "laptop");
+    assert_eq!(l["word"], "Resting");
+    assert_eq!(l["note"], "outside its working hours (20:00-23:00)");
+    assert_eq!(card(&v, "old")["word"], "Off");
+    let d = card(&v, "leaving");
+    assert_eq!(d["word"], "Draining");
+    assert_eq!(d["note"], "finishing its work; gets nothing new");
+}
+
+#[test]
+fn machine_states_read_in_plain_words() {
+    let mut auth = status(vec![]);
+    auth["github_auth"]["level"] = json!("fail");
+    let mut paused = status(vec![]);
+    paused["intake_paused"] = json!(true);
+    let f = Fix::new("")
+        .snap("mini", up(auth, 1))
+        .snap("m1", up(paused, 1));
+    let v = f.build();
+    assert_eq!(card(&v, "mini")["word"], "Needs attention");
+    assert_eq!(
+        card(&v, "mini")["note"],
+        "GitHub sign-in is failing on this machine"
+    );
+    assert_eq!(card(&v, "m1")["word"], "Paused");
+    assert_eq!(v["overall"]["level"], "attention");
+    assert_eq!(
+        v["overall"]["problems"][0]["text"],
+        "GitHub sign-in is failing on mini"
+    );
+}
+
+#[test]
+fn a_paused_hub_needs_attention() {
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 1))
+        .snap("m1", up(status(vec![]), 1));
+    f.paused = true;
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "attention");
+    assert!(v["overall"]["problems"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("New work is paused on the hub"));
+}
+
+#[test]
+fn tasks_are_grouped_with_plain_reasons_and_links() {
+    let mut queued = task("nixer-app-401", 401, "queued", "2026-12-03T11:00:00Z");
+    queued["why"] = json!("after nixer-app-170");
+    let mut held = task("nixer-app-402", 402, "held", "2026-12-03T10:05:00Z");
+    held["why"] = json!("waiting for #170 to merge");
+    let mut needs = task(
+        "nixer-app-403",
+        403,
+        "needs_attention",
+        "2026-12-03T09:05:00Z",
+    );
+    needs["why"] = json!("tests edited; approve to continue");
+    let mut failed = task("nixer-app-404", 404, "failed", "2026-12-03T08:05:00Z");
+    failed["why"] = json!("stalled");
+    let old_failed = task("nixer-app-300", 300, "failed", "2026-11-20T08:05:00Z");
+    let cancelled = task("nixer-app-405", 405, "cancelled", "2026-12-03T08:05:00Z");
+    let mut done = task("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
+    done["pr_url"] = json!("https://github.com/acme/nixer-app/pull/410");
+    // Done yesterday in Dubai: 2026-12-02 19:00 UTC is 23:00 on Dec 2 there.
+    let done_yesterday = task("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
+    // 21:00 UTC on Dec 2 is already Dec 3 in Dubai: counts as today.
+    let done_early = task("nixer-app-391", 391, "waiting", "2026-12-02T21:00:00Z");
+    let chat = task("tg42", 0, "waiting", "2026-12-03T10:00:00Z");
+    let tui = task("cli-default", 0, "waiting", "2026-12-03T10:00:00Z");
+    let mut plain = task("free-queue", 0, "queued", "2026-12-03T11:04:00Z");
+    plain["title"] = json!("");
+    plain["issue"] = Value::Null;
+    plain["issue_url"] = Value::Null;
+    let mut queued2 = task("nixer-app-407", 407, "queued", "2026-12-03T11:00:00Z");
+    queued2["why"] = json!("after nixer-app-401,other-key");
+    let f = Fix::new("")
+        .snap(
+            "mini",
+            up(
+                status(vec![
+                    queued,
+                    queued2,
+                    held,
+                    needs,
+                    failed,
+                    old_failed,
+                    cancelled,
+                    done,
+                    done_yesterday,
+                    done_early,
+                    chat,
+                    tui,
+                    plain,
+                ]),
+                2,
+            ),
+        )
+        .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+
+    let w = rows(&v, "waiting");
+    assert_eq!(w.len(), 3, "{w:?}");
+    let q = w.iter().find(|r| r["what"] == "nixer-app #401").unwrap();
+    // The task it waits for is not on this machine's list: its name stays.
+    assert_eq!(q["reason"], "waiting for nixer-app-170 to finish");
+    let q2 = w.iter().find(|r| r["what"] == "nixer-app #407").unwrap();
+    assert_eq!(
+        q2["reason"],
+        "waiting for nixer-app #401, other-key to finish"
+    );
+    assert_eq!(q["since"], "5 min ago");
+    let p = w.iter().find(|r| r["title"] == "free-queue").unwrap();
+    assert_eq!(p["reason"], "waiting for a free slot on mini");
+
+    let h = rows(&v, "held");
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0]["reason"], "waiting for #170 to merge");
+
+    let s = rows(&v, "stuck");
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(
+        s.iter().find(|r| r["what"] == "nixer-app #403").unwrap()["reason"],
+        "needs you: tests edited; approve to continue"
+    );
+    assert_eq!(
+        s.iter().find(|r| r["what"] == "nixer-app #404").unwrap()["reason"],
+        "failed: stalled"
+    );
+    assert_eq!(v["tasks"]["older_failed"], 1);
+
+    let d = rows(&v, "done");
+    let whats: Vec<&str> = d.iter().map(|r| r["what"].as_str().unwrap()).collect();
+    assert_eq!(whats.len(), 2, "{whats:?}");
+    assert!(whats.contains(&"nixer-app #406") && whats.contains(&"nixer-app #391"));
+    let pr = d.iter().find(|r| r["what"] == "nixer-app #406").unwrap();
+    assert_eq!(pr["reason"], "finished");
+    assert_eq!(pr["since"], "07:00 UTC (11:00 Dubai)");
+    assert_eq!(pr["links"][0]["text"], "pull request");
+    assert_eq!(
+        pr["links"][0]["url"],
+        "https://github.com/acme/nixer-app/pull/410"
+    );
+    assert_eq!(pr["links"][1]["text"], "issue #406");
+
+    assert_eq!(v["overall"]["level"], "attention");
+    assert!(v["overall"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["text"] == "2 tasks are stuck"));
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up · 0 tasks running · 4 waiting · 2 stuck"
+    );
+}
+
+#[test]
+fn main_view_shows_no_task_names_or_raw_states() {
+    let mut t = task(
+        "nixer-app-363-ios",
+        363,
+        "needs_attention",
+        "2026-12-03T10:00:00Z",
+    );
+    t["why"] = json!("simulator did not boot");
+    t["route_reason"] = json!("tier normal; 5h ok; host mini load 0.2");
+    let f = Fix::new("")
+        .snap("mini", up(status(vec![t]), 2))
+        .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    let r = &rows(&v, "stuck")[0];
+    assert_eq!(r["what"], "nixer-app #363 · iOS");
+    let main = format!("{} {} {} {}", r["title"], r["what"], r["reason"], r["note"]);
+    assert!(!main.contains("nixer-app-363-ios"), "{main}");
+    assert!(!main.contains("needs_attention"), "{main}");
+    assert!(!main.contains("tier normal"), "{main}");
+    // They are one click away.
+    let details = r["details"].to_string();
+    assert!(details.contains("nixer-app-363-ios"), "{details}");
+    assert!(details.contains("tier normal"), "{details}");
+}
+
+#[test]
+fn groups_from_a_newer_worker_use_its_reasons_and_progress() {
+    // A worker that reports `groups`: display-zone `updated`, `why`, progress.
+    let raw = task("nixer-app-363", 363, "running", "2026-12-03T10:50:00Z");
+    let mut st = status(vec![raw.clone()]);
+    let mut item = raw;
+    item["updated"] = json!("2026-12-03 14:50 Asia/Dubai");
+    item["elapsed_s"] = json!(900);
+    item["progress"] = json!("running cargo test\nmore");
+    item["model"] = json!("opus");
+    st["groups"] = json!({"failing": [], "running": [item], "waiting": [], "done": []});
+    let f = Fix::new("")
+        .snap("mini", up(st, 2))
+        .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    let r = &rows(&v, "running")[0];
+    assert_eq!(r["reason"], "running cargo test");
+    assert_eq!(r["since"], "15 min");
+    assert!(r["details"].to_string().contains("claude / opus"));
+    assert_eq!(card(&v, "mini")["running"][0]["since"], "15 min");
+}
+
+#[test]
+fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 2))
+        .snap("m1", silent(Some(300)));
+    f.lanes = vec![
+        lane(500, "", "mini", "assigned", "2026-12-03T11:04:20Z"),
+        HubLane {
+            misses: 2,
+            ..lane(501, "ios", "m1", "assigned", "2026-12-03T10:55:00Z")
+        },
+    ];
+    f.events = vec![HubEvent {
+        id: 1,
+        repo: "acme/nixer-app".into(),
+        issue: 500,
+        lane: String::new(),
+        kind: "ack_timeout_reassigned".into(),
+        detail: "m1 -> mini: no ack".into(),
+        at: "2026-12-03T11:04:20Z".into(),
+    }];
+    let v = f.build();
+    let w = rows(&v, "waiting");
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0]["title"], "acme/nixer-app #500 · code");
+    assert_eq!(w[0]["machine"], "mini");
+    assert_eq!(
+        w[0]["reason"],
+        "handed to mini, not started yet; the hub moves it if it has not started within 3 min"
+    );
+    assert_eq!(w[0]["since"], "40 s ago");
+    assert_eq!(
+        w[0]["note"],
+        "Earlier: the machine did not start it in time, so the hub moved it (m1 -> mini: no ack)."
+    );
+    assert_eq!(
+        w[0]["links"][0]["url"],
+        "https://github.com/acme/nixer-app/issues/500"
+    );
+    let s = rows(&v, "stuck");
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["title"], "acme/nixer-app #501 · iOS · test");
+    assert_eq!(
+        s[0]["reason"],
+        "m1 is not answering (2 of 3 checks missed); the hub moves or fails it after that"
+    );
+    assert_eq!(v["hub"]["events"][0]["issue"], "acme/nixer-app #500");
+    assert_eq!(v["hub"]["events"][0]["ago"], "40 s ago");
+}
+
+#[test]
+fn a_lane_the_worker_already_shows_is_one_row_not_two() {
+    let mut f = Fix::new("")
+        .snap(
+            "mini",
+            up(
+                status(vec![
+                    task("nixer-app-500", 500, "running", "2026-12-03T11:00:00Z"),
+                    task("nixer-app-502-ios", 502, "queued", "2026-12-03T11:00:00Z"),
+                ]),
+                2,
+            ),
+        )
+        .snap("m1", up(status(vec![]), 2));
+    f.lanes = vec![
+        // Acked: the hub recorded the task key.
+        HubLane {
+            task_key: "nixer-app-500".into(),
+            ..lane(500, "", "mini", "assigned", "2026-12-03T10:59:00Z")
+        },
+        // Not acked by the hub yet, but the worker already lists the task.
+        lane(502, "ios", "mini", "assigned", "2026-12-03T10:59:30Z"),
+        // Finished lanes never add rows.
+        lane(480, "", "mini", "passed", "2026-12-03T09:00:00Z"),
+    ];
+    f.events = vec![HubEvent {
+        id: 1,
+        repo: "acme/nixer-app".into(),
+        issue: 500,
+        lane: String::new(),
+        kind: "lane_moved".into(),
+        detail: "m1 -> mini: failed".into(),
+        at: "2026-12-03T10:59:00Z".into(),
+    }];
+    let v = f.build();
+    assert_eq!(rows(&v, "running").len(), 1);
+    assert_eq!(rows(&v, "waiting").len(), 1, "{:?}", rows(&v, "waiting"));
+    assert_eq!(rows(&v, "waiting")[0]["what"], "nixer-app #502 · iOS");
+    assert!(rows(&v, "stuck").is_empty());
+    assert_eq!(
+        rows(&v, "running")[0]["note"],
+        "Earlier: it failed and the hub moved it to another machine (m1 -> mini: failed)."
+    );
+}
+
+#[test]
+fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 2))
+        .snap("m1", up(status(vec![]), 2));
+    f.lanes = vec![
+        HubLane {
+            detail: "no ack".into(),
+            ..lane(510, "", "m1", "failed", "2026-12-03T10:00:00Z")
+        },
+        // Older than a day: gone from the main view.
+        HubLane {
+            detail: "no ack".into(),
+            ..lane(400, "", "m1", "failed", "2026-11-30T10:00:00Z")
+        },
+    ];
+    f.waiting = vec![(
+        "acme/nixer-app#520".into(),
+        "no worker under limits (mini: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
+    )];
+    let v = f.build();
+    let s = rows(&v, "stuck");
+    assert_eq!(s.len(), 1);
+    assert_eq!(
+        s[0]["reason"],
+        "no machine started it in time; the hub gave it back"
+    );
+    let w = rows(&v, "waiting");
+    assert_eq!(w[0]["title"], "acme/nixer-app #520");
+    assert_eq!(
+        w[0]["reason"],
+        "no machine can take it yet: mini: busy (coding); m1: projected load 1.10/core > 0.85"
+    );
+    assert_eq!(
+        w[0]["links"][0]["url"],
+        "https://github.com/acme/nixer-app/issues/520"
+    );
+}
+
+fn plan(provider: &str, metric: &str, pct: f64, resets: &str) -> Value {
+    json!({"provider": provider, "metric": metric, "pct": pct, "resets_at": resets,
+           "status": "ok", "source": "test", "read_at": NOW})
+}
+
+#[test]
+fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
+    let mut a = status(vec![]);
+    a["plan_usage"] = json!([
+        plan("claude", "five_hour", 12.0, "2026-12-03T14:00:00Z"),
+        plan("claude", "seven_day", 95.0, "2026-12-05T09:00:00Z"),
+        // Already reset: an old number, not shown.
+        plan("claude", "weekly", 80.0, "2026-12-03T10:00:00Z"),
+    ]);
+    a["providers"] = json!([
+        {"name": "claude", "kind": "claude", "enabled": true, "inflight": 0},
+        {"name": "spark", "kind": "codex", "enabled": true, "inflight": 0},
+    ]);
+    let mut b = status(vec![]);
+    b["plan_usage"] = json!([
+        plan("claude", "five_hour", 12.4, "2026-12-03T14:00:00Z"),
+        plan("claude", "seven_day", 40.0, "2026-12-06T09:00:00Z"),
+    ]);
+    b["providers"] = json!([
+        {"name": "claude", "kind": "claude", "enabled": true, "cooling": true, "inflight": 0},
+    ]);
+    let f = Fix::new("").snap("mini", up(a, 2)).snap("m1", up(b, 2));
+    let v = f.build();
+    let u = &v["usage"];
+    assert_eq!(u["machines_reporting"], 2);
+    let claude = &u["rows"][0];
+    assert_eq!(claude["provider"], "claude");
+    assert_eq!(claude["note"], "cooling down on m1");
+    let bars = claude["bars"].as_array().unwrap();
+    let labels: Vec<&str> = bars.iter().map(|b| b["label"].as_str().unwrap()).collect();
+    assert_eq!(
+        labels,
+        vec!["5 hours", "7 days on mini", "7 days on m1"],
+        "{bars:?}"
+    );
+    assert_eq!(bars[0]["pct"], 12);
+    assert_eq!(bars[0]["level"], "ok");
+    assert_eq!(bars[0]["machines"], json!(["mini", "m1"]));
+    assert_eq!(
+        bars[0]["resets"],
+        "resets 14:00 UTC (18:00 Dubai) (in 2 h 55 min)"
+    );
+    assert_eq!(bars[1]["pct"], 95);
+    assert_eq!(bars[1]["level"], "fail");
+    assert_eq!(bars[1]["word"], "almost used up");
+    assert_eq!(
+        bars[1]["resets"],
+        "resets Dec 5 09:00 UTC (13:00 Dubai) (in 1 d 21 h)"
+    );
+    assert_eq!(bars[2]["level"], "ok");
+    assert_eq!(u["no_numbers"], json!(["spark"]));
+}
+
+#[test]
+fn usage_is_empty_without_a_reachable_machine() {
+    let v = Fix::new("")
+        .snap("mini", silent(None))
+        .snap("m1", silent(None))
+        .build();
+    assert!(v["usage"]["rows"].as_array().unwrap().is_empty());
+    assert_eq!(v["usage"]["machines_reporting"], 0);
+}
+
+#[test]
+fn utc_display_zone_adds_no_brackets() {
+    let mut f = Fix::new("").snap("mini", up(status(vec![]), 2));
+    f.cfg.display_timezone = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let v = f.build();
+    assert_eq!(v["now"], "11:05 UTC");
+}
+
+#[test]
+fn no_enabled_machine_is_down_with_a_next_step() {
+    let mut f = Fix::new("");
+    for w in &mut f.cfg.workers {
+        w.enabled = false;
+    }
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "down");
+    assert!(v["overall"]["problems"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("atr worker add"));
+}
+
+#[test]
+fn group_rows_are_capped_and_the_total_is_kept() {
+    let tasks: Vec<Value> = (0..(GROUP_CAP as i64 + 5))
+        .map(|n| {
+            task(
+                &format!("nixer-app-{n}"),
+                n + 1,
+                "queued",
+                "2026-12-03T11:00:00Z",
+            )
+        })
+        .collect();
+    let v = Fix::new("")
+        .snap("mini", up(status(tasks), 2))
+        .snap("m1", up(status(vec![]), 2))
+        .build();
+    assert_eq!(v["tasks"]["waiting"]["total"], GROUP_CAP + 5);
+    assert_eq!(rows(&v, "waiting").len(), GROUP_CAP);
+}
+
+#[test]
+fn wording_helpers() {
+    assert_eq!(span_text(0), "0 s");
+    assert_eq!(span_text(59), "59 s");
+    assert_eq!(span_text(60), "1 min");
+    assert_eq!(span_text(3600), "1 h");
+    assert_eq!(span_text(3 * 3600 + 5 * 60), "3 h 5 min");
+    assert_eq!(span_text(2 * 86_400), "2 d");
+    assert_eq!(span_text(2 * 86_400 + 3 * 3600), "2 d 3 h");
+    assert_eq!(span_text(-5), "0 s");
+
+    let same = |k: &str| k.to_string();
+    let wr = |why: &str| waiting_reason(why, "m1", &same);
+    assert_eq!(wr(""), "waiting for a free slot on m1");
+    assert_eq!(wr("after a,b"), "waiting for a, b to finish");
+    assert_eq!(
+        wr("waiting: load 9.1 above 8.0"),
+        "m1 is busy: load 9.1 above 8.0"
+    );
+    assert_eq!(
+        wr("retry 2026-12-03 15:10 (rate limit)"),
+        "will try again 2026-12-03 15:10 (rate limit)"
+    );
+    assert_eq!(wr("waiting on class atr:code"), "waiting on class atr:code");
+
+    assert_eq!(unplaced_reason(""), "no machine can take it yet");
+    assert_eq!(unplaced_reason("something else"), "something else");
+
+    assert_eq!(
+        event_text("cycle_expired", ""),
+        "open too long; the hub closed it"
+    );
+    assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
+
+    assert_eq!(window_label("5h"), "5 hours");
+    assert_eq!(window_label("weekly"), "7 days");
+    assert_eq!(window_label("gemini_5h"), "Gemini, 5 hours");
+    assert_eq!(window_label("claude_gpt_7d"), "Claude and GPT, 7 days");
+    assert_eq!(window_label("odd_meter"), "odd meter");
+
+    assert_eq!(place_name("Asia/Dubai").as_deref(), Some("Dubai"));
+    assert_eq!(place_name("America/New_York").as_deref(), Some("New York"));
+    assert_eq!(place_name("UTC"), None);
+    assert_eq!(place_name("Etc/UTC"), None);
+}
+
+#[test]
+fn cache_keeps_the_last_heartbeat_through_a_failed_read() {
+    let c = Cache::default();
+    let t1 = at("2026-12-03T11:00:00Z");
+    let t2 = at("2026-12-03T11:02:00Z");
+    c.note("m1", Ok(&json!({"version": "1"})), t1);
+    c.note("m1", Err("connection refused"), t2);
+    let s = &c.snapshot()["m1"];
+    assert!(s.status.is_none());
+    assert_eq!(s.ok_at, Some(t1));
+    assert_eq!(s.tried_at, Some(t2));
+    assert_eq!(s.error, "connection refused");
+    c.note("m1", Ok(&json!({"version": "2"})), t2);
+    let s = &c.snapshot()["m1"];
+    assert_eq!(s.ok_at, Some(t2));
+    assert!(s.error.is_empty());
+}
+
+#[test]
+fn page_is_read_only() {
+    assert!(!PAGE.contains("<form"));
+    assert!(!PAGE.to_ascii_lowercase().contains("method:"));
+    // One request, a GET for the data. The only button switches the theme.
+    assert_eq!(PAGE.matches("fetch(").count(), 1);
+    assert!(PAGE.contains("fetch(\"hub.json\""));
+    assert_eq!(PAGE.matches("<button").count(), 1);
+    assert!(PAGE.contains("id=\"theme\""));
+    // Readable on a phone, light and dark.
+    assert!(PAGE.contains("width=device-width"));
+    assert!(PAGE.contains("prefers-color-scheme: dark"));
+    assert!(PAGE.contains("data-theme"));
+}
+
+#[test]
+fn a_machine_with_github_intake_off_is_limited_not_a_problem() {
+    let mut off = status(vec![]);
+    off["github_auth"]["level"] = json!("off");
+    let v = Fix::new("")
+        .snap("mini", up(status(vec![]), 1))
+        .snap("m1", up(off, 1))
+        .build();
+    let c = card(&v, "m1");
+    assert_eq!(c["word"], "Limited");
+    assert_eq!(
+        c["note"],
+        "GitHub intake is off on this machine, so the hub cannot hand it work"
+    );
+    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+}
+
+#[test]
+fn a_lane_is_matched_under_the_workers_own_repo_name() {
+    // The worker calls acme/nixer-app `app`; the hub calls it `nixer-app`.
+    let mut t = task("app-502", 502, "queued", "2026-12-03T11:00:00Z");
+    t["repo"] = json!("app");
+    let mut st = status(vec![t]);
+    st["repos"] = json!([{"name": "app", "github": "acme/nixer-app", "mode": "direct",
+                          "enabled": true, "label": "atr:mini"}]);
+    let mut f = Fix::new("")
+        .snap("mini", up(st, 2))
+        .snap("m1", up(status(vec![]), 2));
+    // Not acked by the hub yet (no task key recorded).
+    f.lanes = vec![lane(502, "", "mini", "assigned", "2026-12-03T10:59:30Z")];
+    let v = f.build();
+    let w = rows(&v, "waiting");
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0]["what"], "app #502");
+}
+
+#[test]
+fn only_resting_machines_is_not_down() {
+    // 15:05 in Dubai is outside both windows.
+    let mut f = Fix::new("");
+    for w in &mut f.cfg.workers {
+        w.daytime_only = true;
+        w.window = Some((20 * 60, 23 * 60));
+        w.window_raw = "20:00-23:00".into();
+    }
+    let v = f
+        .snap("mini", silent(None))
+        .snap("m1", silent(None))
+        .build();
+    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+    assert_eq!(
+        v["overall"]["summary"],
+        "No machine is due to be up right now (all resting or turned off)."
+    );
+}
