@@ -40,6 +40,8 @@ broken. Each non-ok line prints a `fix:` hint.
 | `repo_path`, `listen`, `system_prompt` | — | path missing / port busy | Fix the path, or stop whatever holds the port |
 | `telegram reachability` | 3+ failed polls | unreachable 15+ min | network/DNS/proxy to api.telegram.org |
 | `telegram`, `telegram token`, `telegram chat` | config incomplete | token set but unusable / no chat | `atr telegram setup`, then `atr telegram test` |
+| `telegram alerts` | `events` and `alerts = "failures"` have nothing in common, so no task alert can be sent (`ok` lines name what is delivered and what the `events` filter drops) | — | Add `failed`, `needs_attention`, `held` to `telegram.events`, or empty the list |
+| `telegram digest` | `daily_summary` is not `HH:MM` or `HH:MM <timezone>`, so no digest is sent (`ok` shows the time and the last day sent, or `off`) | — | `atr config set telegram.daily_summary "04:00 UTC"` |
 | `tincan` | — | enabled but `tincan` binary missing | install Agent Tincan or set `notify.tincan.bin` |
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
 | `tincan ping <agent>` | `slow`: ping exceeded the doctor budget (at least 20s, or `notify.tincan.timeout` if longer). `failed`: the ping exited non-zero or could not start | — | `tincan ping <agent>` by hand. `slow` is a long pong, not a dead relay |
