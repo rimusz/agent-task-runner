@@ -117,6 +117,19 @@ impl Node {
         for t in self.tasks {
             let _ = t.await;
         }
+        // Aborting the loop does not stop a pass that is already running on
+        // the blocking pool, and such a pass could still read the worker and
+        // send a wake. A killed process cannot. Wait until nothing but this
+        // handle holds the node's state.
+        let shared = self.shared;
+        let start = Instant::now();
+        while Arc::strong_count(&shared) > 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the stopped node still has work running"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 
@@ -390,6 +403,7 @@ status_url = "http://{m1_addr}/status"
     assert_eq!(hub.shared.db.hub_lanes_for(REPO, 5).unwrap().len(), 1);
 
     reporter.abort();
+    let _ = reporter.await;
     hub.kill().await;
     m1.kill().await;
 }
