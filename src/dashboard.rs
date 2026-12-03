@@ -281,6 +281,7 @@ pub fn snapshot_period(
             "prompt": red_title,
             "result_url": format!("tasks/{}/result", t.key),
             "title": red_title,
+            "route_reason": t.route_reason,
             "cache_class": Value::Null,
             "cache_reason": Value::Null,
         }));
@@ -423,6 +424,7 @@ pub fn snapshot_period(
         "queued": queued,
         "host": host,
         "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
+        "hub_routing": cfg.hub.enabled.then(crate::hub::router::status_json),
         "finished": finished,
         "providers": providers,
         "plan_usage": crate::plan_usage::cached_rows(),
@@ -474,6 +476,7 @@ fn task_json(
         "check_only": t.check_only,
         "loop_flows": t.loop_flows,
         "loop_flows_note": t.loop_flows_note,
+        "route_reason": t.route_reason,
     })
 }
 
@@ -512,6 +515,7 @@ fn task_json_run(
         "parent": task.and_then(|t| t.parent_key.clone()),
         "role": task.map(|t| t.role.as_str()).unwrap_or("worker"),
         "title": task.map(|t| t.title.as_str()).unwrap_or(""),
+        "route_reason": task.map(|t| t.route_reason.as_str()).unwrap_or(""),
         "cache_class": r.cache_class,
         "cache_reason": r.cache_reason,
     })
@@ -1688,6 +1692,49 @@ kind = "claude"
         );
         assert_eq!(extra_bind("[::1]:4100", "::1"), None);
         assert_eq!(extra_bind("[fd7a::1]:4100", "fd7a::1"), None);
+    }
+
+    #[test]
+    fn route_reason_shown_in_atr_tasks_and_dashboard_json() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        crate::plan_usage::cache_clear();
+        let (shared, _dir) = harness();
+        let reason =
+            "tier=easy -> spark (windows: spark unknown; host: mini (load 0.25/0.85, mem 24576 MiB))";
+        shared.db.upsert_task("demo-rt1", "/repo", Some(1)).unwrap();
+        shared.db.set_task_route_reason("demo-rt1", reason).unwrap();
+
+        // `atr tasks <key>` (both default and --verbose) shows the routing reason.
+        let short = crate::app::task_detail_text(&shared, "demo-rt1", false).unwrap();
+        assert!(short.contains(&format!("route\t{reason}")), "{short}");
+        let verbose = crate::app::task_verbose_text(&shared, "demo-rt1").unwrap();
+        assert!(verbose.contains(&format!("route\t{reason}")), "{verbose}");
+
+        // Dashboard JSON exposes `route_reason` on queued tasks.
+        let dash = snapshot(&shared);
+        let q = dash["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "demo-rt1")
+            .expect("queued task in dashboard JSON");
+        assert_eq!(q["route_reason"], reason);
+
+        // Finished runs also carry the task's `route_reason`.
+        let run = shared
+            .db
+            .start_run("demo-rt1", "spark", "deepseek")
+            .unwrap();
+        shared.db.finish_run(run, "success", Some(0)).unwrap();
+        shared.db.set_status("demo-rt1", "done").unwrap();
+        let dash2 = snapshot(&shared);
+        let fin = dash2["finished"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "demo-rt1")
+            .expect("finished task in dashboard JSON");
+        assert_eq!(fin["route_reason"], reason);
     }
 
     #[test]

@@ -127,6 +127,7 @@ pub fn cycles(db: &Db, include_all: bool) -> Result<Vec<Value>> {
                     "misses": l.misses,
                     "task_key": l.task_key,
                     "detail": l.detail,
+                    "route_reason": l.route_reason,
                     "created": l.created,
                 })
             })
@@ -200,8 +201,12 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
                     "" => String::new(),
                     d => format!(" — {d}"),
                 };
+                let route = match g("route_reason") {
+                    "" => String::new(),
+                    r => format!(" [{r}]"),
+                };
                 out.push_str(&format!(
-                    "  {} -> {}: {}{key}{moved}{detail}\n",
+                    "  {} -> {}: {}{key}{moved}{detail}{route}\n",
                     g("lane"),
                     g("worker"),
                     g("state")
