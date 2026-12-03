@@ -319,6 +319,13 @@ owner's env var, ok/warn/fail and days left without printing values.
   If `events` is set, only those task kinds are sent (`failed`,
   `needs_attention`, `stalled`, …). Token-expiry, health, daily summary and
   command replies are never filtered.
+- No morning digest, or success pings still arrive: `atr doctor` →
+  `telegram digest` and `telegram alerts`. `off (daily_summary is empty)`
+  means the digest is not scheduled; a warning means the time does not parse.
+  `all: every task event` means `alerts = "failures"` is not set. Set them
+  with `atr config set telegram.daily_summary "04:00 UTC"` and
+  `atr config set telegram.alerts failures` ([CONFIG.md](CONFIG.md#telegram)).
+  `atr logs` shows `telegram daily digest: sending` once a day.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
