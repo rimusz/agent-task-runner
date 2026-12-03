@@ -68,6 +68,8 @@ Known flaky: none. Root-caused and fixed (do not reintroduce):
 - Tests use their own temp dir for every path (no shared `/tmp/...` files), `127.0.0.1:0` ports, and wait on conditions (`Harness::wait_until`) rather than fixed sleeps.
 - `runnerlock` test cleanup must not `SIGKILL` a pid it stored earlier unless `owner::owner_alive` still matches the start token captured when that process was spawned. Parallel tests reuse pids quickly; a bare kill made `probe::tests::probe_cases` die with "killed by signal" and `heartbeat_reaps_setsid_orphan_after_lock_dir_is_gone` return `failed` (signal exit) instead of `stalled`.
 
+- A test that "kills" an in-process atr by aborting its tokio tasks must also wait for work already on the blocking pool (`spawn_blocking` is not cancelled by an abort): wait until `Arc::strong_count` of that node's `Shared` is back to the test's own handle before changing what the dead node could still read. `tests/hub_heartbeat.rs` failed on macOS CI because a hub pass that outlived the abort sent the end-wake while the hub was meant to be down.
+
 If a test fails intermittently, find the cause; do not add sleeps, bump timeouts or `#[ignore]` it.
 
 CI (`.github/workflows/ci.yml`): docs-only diffs (`docs/`, `*.md`, LICENSE) skip the Rust jobs and run just the readme test; code diffs run fmt, clippy, tests on Linux + macOS, deny, coverage, cross builds. gitleaks and release-rule always run.
