@@ -46,6 +46,10 @@ pub struct Shared {
     /// Queued tasks the dispatcher found blocked on worktree pool slots:
     /// when to look again, and the reason already logged (#212).
     pub slot_wait: Mutex<HashMap<String, SlotWait>>,
+    /// `atr serve --role`, set once by [`serve`]. Unset (tests, CLI, TUI) reads as `Both`.
+    pub role: std::sync::OnceLock<Role>,
+    /// Last `/status` the hub read from each worker (hub dashboard, heartbeats).
+    pub hub_view: crate::hub::dash::Cache,
     /// Shared config: this worker's pull result, and what the hub last saw of
     /// each worker's applied version.
     pub shared_cfg: crate::shared_config::Runtime,
@@ -198,8 +202,15 @@ impl Shared {
             http_bound: AtomicBool::new(false),
             swarm: Arc::new(crate::swarm::SwarmTracker::new()),
             slot_wait: Mutex::new(HashMap::new()),
+            role: std::sync::OnceLock::new(),
+            hub_view: crate::hub::dash::Cache::default(),
             shared_cfg: crate::shared_config::Runtime::default(),
         }))
+    }
+
+    /// The role this process serves with (`Both` outside `atr serve`).
+    pub fn role(&self) -> Role {
+        self.role.get().copied().unwrap_or_default()
     }
 
     pub fn reload(&self) -> Result<Config> {
@@ -1142,29 +1153,56 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     tracing::info!(%addr, "atr listening");
     // A previous serve may have been SIGKILLed after the lock dir was removed.
     crate::runnerlock::maintain(&cfg, &shared.db);
-    if cfg.dashboard.enabled {
-        let port = addr.port();
-        tracing::info!(
+    let _ = shared.role.set(role);
+    let port = addr.port();
+    match crate::dashboard::surface(&cfg, role) {
+        crate::dashboard::Surface::Hub => tracing::info!(
+            "hub dashboard http://{}:{port}/ (this machine's own page: /machine, local only)",
+            cfg.dashboard.bind
+        ),
+        crate::dashboard::Surface::Machine => tracing::info!(
             bind = %cfg.dashboard.bind,
             "dashboard http://{}:{}/",
             cfg.dashboard.bind,
             port
-        );
-        if let Some(extra) = crate::dashboard::extra_bind(&cfg.listen, &cfg.dashboard.bind) {
-            match TcpListener::bind(&extra).await {
-                Ok(extra_l) => {
-                    let dash = shared.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            axum::serve(extra_l, crate::http::dashboard_only(dash)).await
-                        {
-                            tracing::warn!("dashboard bind: {e:#}");
-                        }
-                    });
-                    tracing::info!(%extra, "dashboard extra bind");
-                }
-                Err(e) => tracing::warn!(%extra, "dashboard bind failed: {e}"),
+        ),
+        crate::dashboard::Surface::MachineLocal => {
+            tracing::info!("worker page http://127.0.0.1:{port}/ (local only)")
+        }
+        crate::dashboard::Surface::Off if role == Role::Worker => tracing::info!(
+            "no dashboard in the worker role; /status stays for the hub ([dashboard] worker_page = true keeps a local page)"
+        ),
+        crate::dashboard::Surface::Off => {}
+    }
+    // A worker never opens the extra (non-loopback) dashboard listener.
+    let extra_bind = match crate::dashboard::surface(&cfg, role) {
+        crate::dashboard::Surface::Hub | crate::dashboard::Surface::Machine => {
+            crate::dashboard::extra_bind(&cfg.listen, &cfg.dashboard.bind)
+        }
+        _ => {
+            if crate::dashboard::extra_bind(&cfg.listen, &cfg.dashboard.bind).is_some()
+                && cfg.dashboard.enabled
+            {
+                tracing::warn!(
+                    bind = %cfg.dashboard.bind,
+                    "[dashboard] bind is ignored in the worker role: the page is local only"
+                );
             }
+            None
+        }
+    };
+    if let Some(extra) = extra_bind {
+        match TcpListener::bind(&extra).await {
+            Ok(extra_l) => {
+                let dash = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(extra_l, crate::http::dashboard_only(dash)).await {
+                        tracing::warn!("dashboard bind: {e:#}");
+                    }
+                });
+                tracing::info!(%extra, "dashboard extra bind");
+            }
+            Err(e) => tracing::warn!(%extra, "dashboard bind failed: {e}"),
         }
     }
 

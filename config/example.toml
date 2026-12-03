@@ -208,9 +208,13 @@ timeout = "10m"
 # Open http://<bind>:7420/ — no buttons, auto-refresh ~5s. Secrets are redacted.
 # Default bind is loopback. To view from a phone on Tailscale, set bind to that
 # IP (`tailscale ip -4`) and set listen = "<that-ip>:7420".
+# On a hub ([hub] enabled) this page is one dashboard for every worker, and
+# `atr serve --role worker` serves no page (only /status, for the hub).
+# worker_page = true keeps a worker's own page, on the machine itself only.
 [dashboard]
 enabled = true
 bind = "127.0.0.1"
+# worker_page = false
 
 [log]
 # Rotated by size and count. `atr logs` reads this path.

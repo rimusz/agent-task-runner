@@ -171,6 +171,8 @@ It shows running, queued, and finished tasks, and usage: tokens, cost, and [toke
 
 From another device on your tailnet, reach it with a Tailscale bind. See [docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md).
 
+With several machines, [hub mode](docs/hub-and-workers.md) gives one dashboard for all of them: a plain "All good / Needs attention / Down" line, a card per machine, every task grouped by state with the reason, and provider usage. Workers serve no page of their own. See [docs/hub-and-workers.md](docs/hub-and-workers.md#hub-dashboard).
+
 ![atr dashboard: running, queued and finished tasks, with an amber GitHub token banner](docs/images/dashboard.png)
 
 ## Prompt caching and token savings

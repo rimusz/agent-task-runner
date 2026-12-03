@@ -708,6 +708,31 @@ async fn config_reload_changes_provider_order() {
     );
 }
 
+/// A worker with no page open still reports plan meters to the hub: `/status`
+/// starts the refresh the machine page used to do, and does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_refreshes_plan_meters_in_the_background() {
+    let h = Harness::with_providers(&[("claude", true, "success")], "127.0.0.1:0").await;
+    atr::plan_usage::cache_clear();
+    let get = || -> serde_json::Value {
+        ureq::get(&format!("http://{}/status", h.addr))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap()
+    };
+    let _ = get();
+    h.wait_until("plan-usage", 8000, |_| {
+        !atr::plan_usage::cached_rows().is_empty()
+    })
+    .await;
+    let st = get();
+    assert!(
+        st["plan_usage"].as_array().is_some_and(|a| !a.is_empty()),
+        "{st}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_submit_uses_exit_contract_codes() {
     let h = Harness::with_providers(

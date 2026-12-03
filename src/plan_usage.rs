@@ -218,6 +218,33 @@ fn local_reason(t: &Target) -> Option<&'static str> {
     None
 }
 
+/// Start [`refresh`] in the background when the cached meters are stale, and
+/// return at once. `/status` and the hub dashboard call this, so a worker
+/// with no page open still reports plan meters to the hub (the machine page
+/// used to be the only thing that kept them fresh). At most one refresh runs,
+/// at most once per cache lifetime; `ATR_PLAN_USAGE=off` still turns reads off.
+pub fn refresh_in_background(shared: std::sync::Arc<crate::app::Shared>) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Unit tests share one process-global cache; a background write would
+    // change another test's status table (see `TEST_CACHE_LOCK`).
+    if cfg!(test) || cache_get().is_some() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    rt.spawn(async move {
+        let providers = crate::util::read_or_recover(&shared.config)
+            .providers
+            .clone();
+        let _ = refresh(&providers, &shared.db).await;
+        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 static REFRESH_SINGLEFLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 

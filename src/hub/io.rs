@@ -214,15 +214,33 @@ pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
     Ok(resp.into_json()?)
 }
 
+/// Read one worker's `/status` (the local worker: this process) and record the
+/// result as that worker's last read for the hub dashboard. Blocking.
+pub fn fetch_worker(
+    shared: &crate::app::Shared,
+    w: &WorkerEntry,
+    timeout: Duration,
+) -> Result<Value> {
+    let res = if w.local {
+        Ok(shared.status_json())
+    } else {
+        let got = http_status(&w.status_url, timeout);
+        // Which shared-config version this worker applied (drift on the dashboard).
+        shared.shared_cfg.observe(&w.name, got.as_ref().ok());
+        got
+    };
+    let noted = res.as_ref().map_err(|e| format!("{e:#}"));
+    shared.hub_view.note(
+        &w.name,
+        noted.as_ref().map(|v| *v).map_err(String::as_str),
+        jiff::Timestamp::now(),
+    );
+    res
+}
+
 impl StatusApi for RealStatus {
     fn fetch(&self, w: &WorkerEntry) -> Result<Value> {
-        if w.local {
-            return Ok(self.shared.status_json());
-        }
-        let got = http_status(&w.status_url, Duration::from_secs(10));
-        // Which shared-config version this worker applied (drift on the dashboard).
-        self.shared.shared_cfg.observe(&w.name, got.as_ref().ok());
-        got
+        fetch_worker(&self.shared, w, Duration::from_secs(10))
     }
 }
 
