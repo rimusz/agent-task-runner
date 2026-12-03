@@ -1236,7 +1236,7 @@ placement = true              # project load/memory before assigning; false = sl
 placement_max_load = 0.85     # per-core limit when a worker does not report its own [host] max_load
 
 [hub.allowed_workers]         # absent key = every worker; repo and class lists combine (both must allow)
-"acme/app" = ["mini", "m1"]   # GitHub slug
+"acme/app" = ["mini", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
 coding = ["mini", "m1"]       # class: coding | proof | research
 
 [hub.cost.coding]             # estimated cost of one task; defaults shown
@@ -1252,6 +1252,14 @@ memory_mb = 512
 
 `[hub.cost]` keys other than `coding`, `proof`, and `research`, a negative
 `cores`, or a negative `placement_max_load` are config errors.
+
+`[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
+of that repo is only ever assigned or moved to a worker in its list, and it
+waits when none of them can take it. A key that matches no `[[repo]]` and no
+class, a repo that is not in `[hub] repos`, a name that is not a `[[worker]]`,
+or a list with no enabled worker still loads; `atr doctor` (`hub
+allowed_workers`) and `atr worker list` (`allowed: warning: …`) say what is
+wrong. Recipe: [hub-and-workers.md](hub-and-workers.md#keep-a-repo-on-named-workers).
 
 Smart router inside the hub (all optional; see [hub-and-workers.md](hub-and-workers.md#smart-router)):
 
@@ -1397,9 +1405,11 @@ transition, branch/SHA when known, dashboard URL, UTC) with secrets redacted.
 probe).
 
 `atr doctor` checks the binary and `tincan ping <agent>` when this sink is
-enabled. The ping waits at least 20s, or `notify.tincan.timeout` when that
-is longer (a real pong often takes 10–12s). A timeout is warn `slow`; a
-non-zero exit is warn `failed`. See
+enabled. The ping passes `--wait` of at least 20s, or `notify.tincan.timeout`
+when that is longer (a real pong often takes 10–12s): reachable is `ok`,
+a ping accepted/queued by the relay that has not ponged within the budget is
+`ok` (`slow`, not a warning), and an unreachable relay, refused/unknown peer,
+or non-zero failure without acceptance is warn `failed`. See
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#7b-tincan-notify).
 
 ### GitHub token

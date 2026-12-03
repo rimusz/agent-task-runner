@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub const LANES: [&str; 2] = ["ios", "android"];
+/// Task classes; also the non-repo keys of `[hub.allowed_workers]`.
+pub const CLASSES: [&str; 3] = ["coding", "proof", "research"];
 pub const DEFAULT_INTAKE_LABEL: &str = "atr:go";
 const DEFAULT_WINDOW: &str = "08:00-20:00";
 
@@ -99,8 +101,9 @@ pub struct RawHub {
     /// does not report its own `[host] max_load`. Default `0.85`.
     #[serde(default = "default_placement_max_load")]
     pub placement_max_load: f64,
-    /// Worker names allowed per repo slug (`owner/repo`) or per class
-    /// (`coding`, `proof`, `research`). A key that is absent allows every worker.
+    /// Worker names allowed per repo (GitHub slug `owner/repo`, or the
+    /// `[[repo]]` name) or per class (`coding`, `proof`, `research`). A key
+    /// that is absent allows every worker.
     #[serde(default)]
     pub allowed_workers: BTreeMap<String, Vec<String>>,
     /// Estimated cost of one task per class: `coding`, `proof`, `research`.
@@ -385,7 +388,9 @@ pub struct HubConfig {
     pub placement: bool,
     /// Fallback per-core load limit for projection.
     pub placement_max_load: f64,
-    /// Allowed worker names per repo slug or class name (lowercase keys).
+    /// Allowed worker names per repo slug or class name (lowercase keys). A
+    /// key written as a `[[repo]]` name is re-keyed to that repo's slug at
+    /// load ([`HubConfig::resolve_allowed_repo_names`]).
     pub allowed_workers: BTreeMap<String, Vec<String>>,
     pub costs: TaskCosts,
     /// Smart router config (`[hub.router]`).
@@ -451,6 +456,130 @@ impl HubConfig {
             (Some(a), None) | (None, Some(a)) => Some(a.clone()),
             (Some(a), Some(b)) => Some(a.iter().filter(|w| b.contains(w)).cloned().collect()),
         }
+    }
+
+    /// Re-key `[hub.allowed_workers]` entries written with a `[[repo]]` name
+    /// to that repo's GitHub slug, which is what [`Self::allowed_for`] looks
+    /// up. `repos` is `(name, slug)`. A class name is never read as a repo
+    /// name. A name key and a slug key for the same repo combine the way repo
+    /// and class lists do: a worker must be in both.
+    pub fn resolve_allowed_repo_names(&mut self, repos: &[(String, String)]) {
+        let names: Vec<String> = self
+            .allowed_workers
+            .keys()
+            .filter(|k| !k.contains('/') && !CLASSES.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        for key in names {
+            let Some(slug) = repos
+                .iter()
+                .find(|(name, slug)| name.eq_ignore_ascii_case(&key) && !slug.trim().is_empty())
+                .map(|(_, slug)| slug.trim().to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let Some(list) = self.allowed_workers.remove(&key) else {
+                continue;
+            };
+            match self.allowed_workers.get_mut(&slug) {
+                Some(have) => have.retain(|w| list.contains(w)),
+                None => {
+                    self.allowed_workers.insert(slug, list);
+                }
+            }
+        }
+    }
+}
+
+impl crate::config::Config {
+    /// True when the hub routes this repo: the hub is on, the repo has a
+    /// GitHub slug, and `[hub] repos` is empty or names it.
+    pub fn hub_watches(&self, r: &crate::config::RepoEntry) -> bool {
+        self.hub.enabled
+            && !r.github.trim().is_empty()
+            && (self.hub.repos.is_empty() || self.hub.repos.contains(&r.name))
+    }
+
+    /// The labels this host's own GitHub poller watches on `r`: its
+    /// `[[repo]] label` list, minus the hub's intake labels when the hub
+    /// routes that repo. Intake belongs to the hub there; the poller taking
+    /// the same label would start the task on this host whatever the hub
+    /// decided (and a kept class label would start it a second time).
+    pub fn poll_labels(&self, r: &crate::config::RepoEntry) -> Vec<String> {
+        let mut labels = r.labels();
+        if self.hub_watches(r) {
+            labels.retain(|l| {
+                !self
+                    .hub
+                    .intake_labels
+                    .iter()
+                    .any(|i| i.eq_ignore_ascii_case(l))
+            });
+        }
+        labels
+    }
+
+    /// `[hub.allowed_workers]` as `(key, workers)` for display: repo keys show
+    /// the slug as `[[repo]] github` spells it, class keys as they are.
+    pub fn hub_allowed_lines(&self) -> Vec<(String, Vec<String>)> {
+        let repos = self.effective_repos();
+        self.hub
+            .allowed_workers
+            .iter()
+            .map(|(k, v)| {
+                let shown = repos
+                    .iter()
+                    .find(|r| r.github.eq_ignore_ascii_case(k))
+                    .map(|r| r.github.clone())
+                    .unwrap_or_else(|| k.clone());
+                (shown, v.clone())
+            })
+            .collect()
+    }
+
+    /// What in `[hub.allowed_workers]` cannot work as written, one line each.
+    /// Empty when the hub is off. A wrong key or name is not a load error (the
+    /// service still starts), but it either leaves a repo open to every worker
+    /// or makes its issues wait for ever, so `atr doctor` and `atr worker
+    /// list` show these lines.
+    pub fn hub_allowed_problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.hub.enabled {
+            return out;
+        }
+        let repos = self.enabled_watch_repos();
+        for (key, list) in &self.hub.allowed_workers {
+            if !CLASSES.contains(&key.as_str()) {
+                match repos.iter().find(|r| r.github.eq_ignore_ascii_case(key)) {
+                    None => {
+                        out.push(format!(
+                            "{key:?} is no enabled [[repo]] name or GitHub slug, and no class ({}); the list is ignored",
+                            CLASSES.join(", ")
+                        ));
+                        continue;
+                    }
+                    Some(r) if !self.hub_watches(r) => out.push(format!(
+                        "{} is not in [hub] repos, so the hub does not route it and the list has no effect",
+                        r.github
+                    )),
+                    Some(_) => {}
+                }
+            }
+            for w in list {
+                if !self.workers.iter().any(|x| &x.name == w) {
+                    out.push(format!("{key}: {w:?} is not a [[worker]] name"));
+                }
+            }
+            if !list
+                .iter()
+                .any(|w| self.workers.iter().any(|x| &x.name == w && x.enabled))
+            {
+                out.push(format!(
+                    "{key}: no enabled worker in the list, so its issues wait until one is added"
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -1069,6 +1198,144 @@ daytime_only = true
         ))
         .unwrap();
         assert_eq!(c.workers.len(), 1);
+    }
+
+    const FLEET: &str = r#"
+[[repo]]
+name = "nixer-app"
+path = "/tmp/nixer-app"
+github = "NixerTechnologies/nixer-app"
+label = "atr:mini,atr:mini:ios,atr:mini:android,atr:go"
+[[repo]]
+name = "atr"
+path = "/tmp/atr"
+github = "rimusz/agent-task-runner"
+label = "atr:code"
+[[repo]]
+name = "notes"
+path = "/tmp/notes"
+github = "rimusz/notes"
+label = "atr:code"
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+[[worker]]
+name = "rsmbp"
+status_url = "https://rsmbp.example.ts.net/status"
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+"#;
+
+    #[test]
+    fn allowed_workers_take_repo_names_and_slugs() {
+        let c = cfg(&format!(
+            "{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n\"NixerTechnologies/nixer-app\" = [\"mini\", \"m1\"]\ncoding = [\"rsmbp\", \"m1\"]\n"
+        ))
+        .unwrap();
+        // The `[[repo]]` name is re-keyed to the slug the hub looks up.
+        assert_eq!(
+            c.hub.allowed_for("rimusz/agent-task-runner", "coding"),
+            Some(vec!["rsmbp".to_string()])
+        );
+        assert_eq!(
+            c.hub.allowed_for("NixerTechnologies/nixer-app", "proof"),
+            Some(vec!["mini".to_string(), "m1".to_string()])
+        );
+        // Repo and class lists combine: both must allow.
+        assert_eq!(
+            c.hub.allowed_for("nixertechnologies/nixer-app", "coding"),
+            Some(vec!["m1".to_string()])
+        );
+        assert!(c.hub_allowed_problems().is_empty());
+        assert_eq!(
+            c.hub_allowed_lines(),
+            vec![
+                (
+                    "coding".to_string(),
+                    vec!["rsmbp".to_string(), "m1".to_string()]
+                ),
+                (
+                    "NixerTechnologies/nixer-app".to_string(),
+                    vec!["mini".to_string(), "m1".to_string()]
+                ),
+                (
+                    "rimusz/agent-task-runner".to_string(),
+                    vec!["rsmbp".to_string()]
+                ),
+            ]
+        );
+        // A name key and a slug key for one repo: a worker must be in both.
+        let both = cfg(&format!(
+            "{BASE}{FLEET}[hub.allowed_workers]\natr = [\"rsmbp\", \"m1\"]\n\"rimusz/agent-task-runner\" = [\"rsmbp\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            both.hub.allowed_for("rimusz/agent-task-runner", "coding"),
+            Some(vec!["rsmbp".to_string()])
+        );
+    }
+
+    #[test]
+    fn allowed_workers_problems_name_what_cannot_work() {
+        let c = cfg(&format!(
+            "{BASE}{FLEET}repos = [\"nixer-app\"]\n[hub.allowed_workers]\natr = [\"rsmbp\"]\nnixerapp = [\"mini\"]\nnixer-app = [\"mini\", \"m2\"]\nresearch = []\n"
+        ))
+        .unwrap();
+        let p = c.hub_allowed_problems();
+        // A typo in the key still loads, but is reported: it leaves the repo open.
+        assert!(
+            p.iter()
+                .any(|l| l.contains("\"nixerapp\"") && l.contains("ignored")),
+            "{p:?}"
+        );
+        // The #216 live state: a list for a repo the hub does not route.
+        assert!(
+            p.iter()
+                .any(|l| l.contains("rimusz/agent-task-runner is not in [hub] repos")),
+            "{p:?}"
+        );
+        assert!(
+            p.iter()
+                .any(|l| l.contains("\"m2\" is not a [[worker]] name")),
+            "{p:?}"
+        );
+        assert!(
+            p.iter()
+                .any(|l| l.starts_with("research: no enabled worker")),
+            "{p:?}"
+        );
+        assert_eq!(p.len(), 4, "{p:?}");
+        // Hub off: nothing to report.
+        let mut off = c.clone();
+        off.hub.enabled = false;
+        assert!(off.hub_allowed_problems().is_empty());
+    }
+
+    #[test]
+    fn the_local_poller_leaves_hub_intake_labels_of_a_hub_routed_repo_alone() {
+        let c = cfg(&format!("{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n")).unwrap();
+        let repo = |n: &str| c.repo_by_name(n).unwrap();
+        // Hub-routed: only this host's worker labels are polled.
+        assert_eq!(
+            c.poll_labels(&repo("nixer-app")),
+            vec!["atr:mini", "atr:mini:ios", "atr:mini:android"]
+        );
+        // The Mini's direct `atr:code` poll of the atr repo is off once the
+        // hub routes that repo.
+        assert!(c.poll_labels(&repo("atr")).is_empty());
+        // Not in [hub] repos: polled as before.
+        assert!(!c.hub_watches(&repo("notes")));
+        assert_eq!(c.poll_labels(&repo("notes")), vec!["atr:code"]);
+        // Hub off: the label list is used as written.
+        let mut off = c.clone();
+        off.hub.enabled = false;
+        assert_eq!(off.poll_labels(&repo("atr")), vec!["atr:code"]);
+        assert_eq!(off.poll_labels(&repo("nixer-app")).len(), 4);
     }
 
     #[test]

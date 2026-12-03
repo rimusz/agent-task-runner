@@ -21,6 +21,12 @@ pub fn parse_config_toml(text: &str) -> Result<Config> {
     }
     let mut cfg = Config::from_raw(raw)?;
     cfg.unknown_keys = unknown;
+    let repo_slugs: Vec<(String, String)> = cfg
+        .effective_repos()
+        .into_iter()
+        .map(|r| (r.name, r.github))
+        .collect();
+    cfg.hub.resolve_allowed_repo_names(&repo_slugs);
     validate_provider_names(
         &cfg,
         "telegram.assistant.providers",

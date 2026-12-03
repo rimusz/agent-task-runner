@@ -317,6 +317,19 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
             "off".to_string()
         }
     );
+    for (key, workers) in cfg.hub_allowed_lines() {
+        out.push_str(&format!(
+            "allowed: {key} -> {}\n",
+            if workers.is_empty() {
+                "(nobody)".to_string()
+            } else {
+                workers.join(", ")
+            }
+        ));
+    }
+    for p in cfg.hub_allowed_problems() {
+        out.push_str(&format!("allowed: warning: {p}\n"));
+    }
     if rows.is_empty() {
         out.push_str("no [[worker]] entries; add one with `atr worker add`\n");
         return out;
@@ -546,6 +559,29 @@ local = true
             .to_string()
             .contains("--status-url"));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), BASE);
+    }
+
+    #[test]
+    fn list_shows_the_allowed_worker_lists_and_what_is_wrong_with_them() {
+        let cfg = crate::config::parse_config_toml(&format!(
+            "{BASE}\n[[repo]]\nname = \"atr\"\npath = \"/tmp/atr\"\ngithub = \"rimusz/agent-task-runner\"\nlabel = \"atr:mini\"\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n"
+        ))
+        .unwrap();
+        let text = list_text(&cfg, &list(&cfg, &|_| panic!("not checked"), false));
+        assert!(
+            text.contains("allowed: rimusz/agent-task-runner -> rsmbp\n"),
+            "{text}"
+        );
+        // rsmbp is not a [[worker]] here: the list would hold the repo for ever.
+        assert!(
+            text.contains(
+                "allowed: warning: rimusz/agent-task-runner: \"rsmbp\" is not a [[worker]] name"
+            ),
+            "{text}"
+        );
+        // No lists: no extra lines.
+        let plain = crate::config::parse_config_toml(BASE).unwrap();
+        assert!(!list_text(&plain, &[]).contains("allowed:"));
     }
 
     #[test]
