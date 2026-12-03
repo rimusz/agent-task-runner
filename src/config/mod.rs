@@ -187,8 +187,13 @@ pub struct TelegramAgentMemory {
     pub enabled: bool,
     pub dir: PathBuf,
     pub max_inject_chars: usize,
+    pub facts_inject_chars: Option<usize>,
+    pub log_inject_chars: Option<usize>,
+    pub context_inject_chars: Option<usize>,
+    pub context_digest_chars: Option<usize>,
     pub log_days: u32,
     pub context_files: Vec<PathBuf>,
+    pub context_digest_files: Vec<PathBuf>,
 }
 
 impl Default for TelegramAgentMemory {
@@ -197,8 +202,13 @@ impl Default for TelegramAgentMemory {
             enabled: false,
             dir: PathBuf::from("_src/assistant/memory"),
             max_inject_chars: default_memory_inject_chars(),
+            facts_inject_chars: None,
+            log_inject_chars: None,
+            context_inject_chars: None,
+            context_digest_chars: None,
             log_days: default_memory_log_days(),
             context_files: Vec::new(),
+            context_digest_files: Vec::new(),
         }
     }
 }

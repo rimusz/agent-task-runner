@@ -6,6 +6,7 @@ use crate::github_auth::{looks_like_secret, redact_secrets};
 use anyhow::{bail, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -341,50 +342,683 @@ fn clip(s: &str, n: usize) -> String {
     flat.chars().take(n).collect()
 }
 
-/// `## Memory (atr)` block. Newest facts and log lines first. Truncated from
-/// the end so a short cap keeps the newest text. Empty when memory is off.
+/// `## Memory (atr)` block with separate budgets for facts, logs, context
+/// files, and optional compact context digest. Newest facts and log lines go
+/// first; context always goes last and never steals the facts budget. Empty
+/// when memory is off or all budgets are zero.
 pub fn inject_block(cfg: &Config) -> String {
-    if !cfg.telegram.agent.memory.enabled {
+    let mem = &cfg.telegram.agent.memory;
+    if !mem.enabled {
         return String::new();
     }
-    let cap = cfg.telegram.agent.memory.max_inject_chars;
-    if cap == 0 {
+    let any_explicit = mem.facts_inject_chars.is_some()
+        || mem.log_inject_chars.is_some()
+        || mem.context_inject_chars.is_some()
+        || mem.context_digest_chars.is_some();
+    if !any_explicit && mem.max_inject_chars == 0 {
         return String::new();
     }
-    let facts: Vec<String> = bullets(&read_memory(cfg)).into_iter().rev().collect();
-    let logs = newest_log_lines(cfg);
+
+    let facts_lines: Vec<String> = bullets(&read_memory(cfg)).into_iter().rev().collect();
+    let facts_raw = if facts_lines.is_empty() {
+        "(no facts)".to_string()
+    } else {
+        redact_secrets(&facts_lines.join("\n"))
+    };
+
+    let log_lines = newest_log_lines(cfg);
+    let logs_raw = if log_lines.is_empty() {
+        "(none)".to_string()
+    } else {
+        redact_secrets(&log_lines.join("\n"))
+    };
+
+    let ctx_raw = read_context_files(&mem.context_files);
+    let digest_docs = read_digest_docs(&mem.context_digest_files);
+
+    let has_facts = mem.facts_inject_chars != Some(0);
+    let has_logs = mem.log_inject_chars != Some(0);
+    let has_context = !ctx_raw.is_empty() && mem.context_inject_chars != Some(0);
+    let has_digest = !digest_docs.is_empty() && mem.context_digest_chars != Some(0);
+
+    let digest_full = if has_digest {
+        format_digest_tier(&digest_docs, DigestTier::Standard)
+    } else {
+        String::new()
+    };
+
+    let framing = section_framing_chars(has_facts, has_logs, has_context, has_digest);
+    let budgets = resolve_budgets(
+        mem,
+        [has_facts, has_logs, has_context, has_digest],
+        [
+            facts_raw.chars().count(),
+            logs_raw.chars().count(),
+            ctx_raw.chars().count(),
+            digest_full.chars().count(),
+        ],
+        framing,
+    );
+
+    let mut sections: Vec<String> = Vec::new();
+    if has_facts && budgets.facts > 0 {
+        sections.push(truncate_end(&facts_raw, budgets.facts));
+    }
+    if has_logs && budgets.logs > 0 {
+        sections.push(format!(
+            "### Log\n{}",
+            truncate_end(&logs_raw, budgets.logs)
+        ));
+    }
+    if has_context && budgets.context > 0 {
+        sections.push(format!(
+            "### Context\n{}",
+            truncate_end(&ctx_raw, budgets.context)
+        ));
+    }
+    if has_digest && budgets.digest > 0 {
+        let digest = compact_digest_from_docs(&digest_docs, budgets.digest);
+        if !digest.is_empty() {
+            sections.push(format!("### Context digest\n{digest}"));
+        }
+    }
+
+    if sections.is_empty() {
+        return String::new();
+    }
+
+    let mut body = String::from("## Memory (atr)\n");
+    body.push_str(&sections.join("\n\n"));
+    body.push('\n');
+
+    let body = redact_secrets(&body);
+    if budgets.bounded_total {
+        truncate_end(&body, mem.max_inject_chars)
+    } else {
+        body
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SectionBudgets {
+    facts: usize,
+    logs: usize,
+    context: usize,
+    digest: usize,
+    bounded_total: bool,
+}
+
+fn section_framing_chars(
+    has_facts: bool,
+    has_logs: bool,
+    has_context: bool,
+    has_digest: bool,
+) -> usize {
+    let mut count = 0usize;
+    let mut chars = "## Memory (atr)\n".chars().count() + 1; // outer header + trailing '\n'
+    if has_facts {
+        count += 1;
+    }
+    if has_logs {
+        count += 1;
+        chars += "### Log\n".chars().count();
+    }
+    if has_context {
+        count += 1;
+        chars += "### Context\n".chars().count();
+    }
+    if has_digest {
+        count += 1;
+        chars += "### Context digest\n".chars().count();
+    }
+    if count == 0 {
+        return 0;
+    }
+    chars + count.saturating_sub(1) * 2 // "\n\n" between sections
+}
+
+fn section_weights(has_context: bool, has_digest: bool) -> [usize; 4] {
+    match (has_context, has_digest) {
+        (false, false) => [50, 50, 0, 0],
+        (true, false) => [30, 20, 50, 0],
+        (false, true) => [30, 20, 0, 50],
+        (true, true) => [25, 15, 40, 20],
+    }
+}
+
+/// Resolve per-section char budgets for `[facts, logs, context, digest]`.
+///
+/// When no explicit per-section budget is configured, `max_inject_chars` is
+/// split into reserved shares so neither logs nor context can starve facts.
+/// Unused reserve flows to sections with unmet demand in priority order:
+/// facts -> context -> digest -> logs.
+///
+/// When one or more per-section budgets are configured explicitly, each
+/// explicit section gets its exact budget and any remaining unset sections
+/// draw from their reserved shares of `max_inject_chars`.
+fn resolve_budgets(
+    mem: &crate::config::TelegramAgentMemory,
+    active: [bool; 4],
+    needs: [usize; 4],
+    framing: usize,
+) -> SectionBudgets {
+    let explicit = [
+        mem.facts_inject_chars,
+        mem.log_inject_chars,
+        mem.context_inject_chars,
+        mem.context_digest_chars,
+    ];
+    let bounded_total = explicit.iter().all(Option::is_none);
+    let weights = section_weights(active[2], active[3]);
+
+    let pool = if bounded_total {
+        mem.max_inject_chars.saturating_sub(framing)
+    } else {
+        mem.max_inject_chars
+    };
+
+    let mut active_unset = [false; 4];
+    for i in 0..4 {
+        active_unset[i] = active[i] && explicit[i].is_none();
+    }
+
+    let mut reserved = [0usize; 4];
+    for i in 0..4 {
+        if active_unset[i] {
+            reserved[i] = pool * weights[i] / 100;
+        }
+    }
+    // Give any integer-division remainder to the first active unset section
+    // when all active sections share the total pool.
+    if bounded_total {
+        let sum_reserved: usize = reserved.iter().sum();
+        let rem = pool.saturating_sub(sum_reserved);
+        if rem > 0 {
+            if let Some(first) = active_unset.iter().position(|&u| u) {
+                reserved[first] += rem;
+            }
+        }
+    }
+
+    let mut granted = [0usize; 4];
+    let mut unset_pool = 0usize;
+    let mut unset_used = 0usize;
+    for i in 0..4 {
+        if !active[i] {
+            continue;
+        }
+        if let Some(cap) = explicit[i] {
+            granted[i] = cap;
+        } else {
+            unset_pool += reserved[i];
+            let base = needs[i].min(reserved[i]);
+            granted[i] = base;
+            unset_used += base;
+        }
+    }
+
+    let mut surplus = unset_pool.saturating_sub(unset_used);
+    // Priority for spare budget: facts first, then context, digest, logs.
+    for idx in [0usize, 2, 3, 1] {
+        if !active_unset[idx] || surplus == 0 {
+            continue;
+        }
+        let want = needs[idx].saturating_sub(granted[idx]);
+        let add = want.min(surplus);
+        granted[idx] += add;
+        surplus -= add;
+    }
+
+    SectionBudgets {
+        facts: granted[0],
+        logs: granted[1],
+        context: granted[2],
+        digest: granted[3],
+        bounded_total,
+    }
+}
+
+/// Resolve read-only context entries: plain files, directories (sorted `*.md`),
+/// or filename wildcards (`*` / `?`, e.g. `rulings/*.md`). Never writes.
+pub fn resolve_context_paths(entries: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let pattern_opt = entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.contains('*') || n.contains('?'));
+        if let Some(pattern) = pattern_opt {
+            let parent = entry
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let Ok(rd) = fs::read_dir(parent) else {
+                continue;
+            };
+            let include_hidden = pattern.starts_with('.');
+            let mut matched: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        (include_hidden || !name.starts_with('.')) && wildcard_match(pattern, name)
+                    })
+                })
+                .collect();
+            matched.sort();
+            for p in matched {
+                if seen.insert(p.clone()) {
+                    out.push(p);
+                }
+            }
+            continue;
+        }
+        if entry.is_dir() {
+            let Ok(rd) = fs::read_dir(entry) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .filter(|p| {
+                    let hidden = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'));
+                    let is_md = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+                    !hidden && is_md
+                })
+                .collect();
+            files.sort();
+            for p in files {
+                if seen.insert(p.clone()) {
+                    out.push(p);
+                }
+            }
+            continue;
+        }
+        if entry.is_file() && seen.insert(entry.clone()) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn read_context_files(entries: &[PathBuf]) -> String {
     let mut ctx = String::new();
-    for p in &cfg.telegram.agent.memory.context_files {
-        let Ok(text) = fs::read_to_string(p) else {
+    for p in resolve_context_paths(entries) {
+        let Ok(text) = fs::read_to_string(&p) else {
             continue;
         };
         let text = redact_secrets(&text);
         ctx.push_str(&format!("\n### {}\n{text}\n", p.display()));
     }
-    let mut body = String::from("## Memory (atr)\n");
-    if facts.is_empty() {
-        body.push_str("(no facts)\n");
-    } else {
-        for line in &facts {
-            body.push_str(line);
-            body.push('\n');
+    ctx.trim().to_string()
+}
+
+struct DigestDoc {
+    label: String,
+    text: String,
+}
+
+fn short_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("context");
+    if let Some(parent) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        if !parent.is_empty() {
+            return format!("{parent}/{name}");
         }
     }
-    body.push_str("\n### Log\n");
-    if logs.is_empty() {
-        body.push_str("(none)\n");
+    name.to_string()
+}
+
+fn read_digest_docs(entries: &[PathBuf]) -> Vec<DigestDoc> {
+    let mut docs = Vec::new();
+    for p in resolve_context_paths(entries) {
+        let Ok(text) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let text = redact_secrets(&text);
+        if text.trim().is_empty() {
+            continue;
+        }
+        docs.push(DigestDoc {
+            label: short_label(&p),
+            text,
+        });
+    }
+    docs
+}
+
+#[derive(Clone, Copy)]
+enum DigestTier {
+    Standard,
+    Tight,
+    Headings,
+    Index,
+}
+
+/// Produce a compact digest of read-only markdown files (plain files,
+/// directories, or `*.md` globs) that strictly fits inside `budget` chars.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn compact_digest(entries: &[PathBuf], budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let docs = read_digest_docs(entries);
+    compact_digest_from_docs(&docs, budget)
+}
+
+fn compact_digest_from_docs(docs: &[DigestDoc], budget: usize) -> String {
+    if docs.is_empty() || budget == 0 {
+        return String::new();
+    }
+    let tiers: &[DigestTier] = if docs.len() > 1 {
+        &[
+            DigestTier::Standard,
+            DigestTier::Tight,
+            DigestTier::Headings,
+            DigestTier::Index,
+        ]
     } else {
-        for line in &logs {
-            body.push_str(line);
-            body.push('\n');
+        &[
+            DigestTier::Standard,
+            DigestTier::Tight,
+            DigestTier::Headings,
+        ]
+    };
+    let mut last = String::new();
+    for &tier in tiers {
+        let candidate = format_digest_tier(docs, tier);
+        if candidate.chars().count() <= budget {
+            return candidate;
+        }
+        last = candidate;
+    }
+    truncate_end(&last, budget)
+}
+
+fn format_digest_tier(docs: &[DigestDoc], tier: DigestTier) -> String {
+    match tier {
+        DigestTier::Index => docs
+            .iter()
+            .map(|doc| {
+                let title = first_summary_line(&doc.text, 100);
+                if title.is_empty() {
+                    format!("- {}", doc.label)
+                } else {
+                    format!("- {}: {title}", doc.label)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        DigestTier::Standard | DigestTier::Tight | DigestTier::Headings => {
+            let mut parts = Vec::new();
+            for doc in docs {
+                let body = match tier {
+                    DigestTier::Standard => compact_markdown(&doc.text),
+                    DigestTier::Tight => compact_markdown_tight(&doc.text),
+                    DigestTier::Headings => compact_markdown_headings(&doc.text),
+                    DigestTier::Index => unreachable!(),
+                };
+                if body.is_empty() {
+                    continue;
+                }
+                parts.push(format!("#### {}\n{body}", doc.label));
+            }
+            parts.join("\n\n")
         }
     }
-    if !ctx.is_empty() {
-        body.push_str("\n### Context\n");
-        body.push_str(ctx.trim());
-        body.push('\n');
+}
+
+fn is_heading(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn is_bullet(line: &str) -> bool {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        return true;
     }
-    truncate_end(&redact_secrets(&body), cap)
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && line.as_bytes().get(digits) == Some(&b'.')
+        && line.as_bytes().get(digits + 1) == Some(&b' ')
+}
+
+fn is_ruling_key_line(line: &str) -> bool {
+    let lower = line.trim_start_matches('*').to_ascii_lowercase();
+    [
+        "rule:",
+        "ruling:",
+        "decision:",
+        "status:",
+        "summary:",
+        "tl;dr:",
+        "rule**:",
+        "ruling**:",
+        "decision**:",
+        "status**:",
+        "summary**:",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*')
+            || compact.chars().all(|c| c == '_'))
+}
+
+fn is_table_separator(line: &str) -> bool {
+    line.starts_with('|')
+        && line
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn first_summary_line(text: &str, max_chars: usize) -> String {
+    let mut in_fence = false;
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() || t.starts_with("<!--") || is_horizontal_rule(t) {
+            continue;
+        }
+        let cleaned = t.trim_start_matches('#').trim();
+        if !cleaned.is_empty() {
+            return clip(cleaned, max_chars);
+        }
+    }
+    String::new()
+}
+
+/// Compact a markdown document into headings, ruling/decision lines, key
+/// bullets, and one summary line per section (skipping fenced code blocks).
+pub fn compact_markdown(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut in_comment = false;
+    let mut saw_prose = false;
+    let mut bullets_seen = 0usize;
+    let mut table_rows = 0usize;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if in_comment {
+            if trimmed.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            if !trimmed.contains("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || is_horizontal_rule(trimmed) {
+            continue;
+        }
+        if is_heading(trimmed) {
+            out.push(clip(trimmed, 120));
+            saw_prose = false;
+            bullets_seen = 0;
+            table_rows = 0;
+            continue;
+        }
+        if is_ruling_key_line(trimmed) {
+            out.push(clip(trimmed, 180));
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            if is_table_separator(trimmed) {
+                continue;
+            }
+            if table_rows < 4 {
+                out.push(clip(trimmed, 160));
+                table_rows += 1;
+            }
+            continue;
+        }
+        if is_bullet(trimmed) {
+            if bullets_seen < 8 {
+                out.push(clip(trimmed, 160));
+                bullets_seen += 1;
+            }
+            continue;
+        }
+        if !saw_prose {
+            out.push(clip(trimmed, 180));
+            saw_prose = true;
+        }
+    }
+    out.join("\n")
+}
+
+fn compact_markdown_tight(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut in_comment = false;
+    let mut saw_body = false;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if in_comment {
+            if trimmed.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            if !trimmed.contains("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || is_horizontal_rule(trimmed) || is_table_separator(trimmed) {
+            continue;
+        }
+        if is_heading(trimmed) {
+            out.push(clip(trimmed, 100));
+            saw_body = false;
+            continue;
+        }
+        if is_ruling_key_line(trimmed) {
+            out.push(clip(trimmed, 120));
+            continue;
+        }
+        if !saw_body {
+            out.push(clip(trimmed, 120));
+            saw_body = true;
+        }
+    }
+    out.join("\n")
+}
+
+fn compact_markdown_headings(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if is_heading(trimmed) {
+            out.push(clip(trimmed, 100));
+        }
+    }
+    if out.is_empty() {
+        let first = first_summary_line(text, 120);
+        if !first.is_empty() {
+            out.push(first);
+        }
+    }
+    out.join("\n")
 }
 
 fn newest_log_lines(cfg: &Config) -> Vec<String> {
@@ -415,7 +1049,10 @@ pub fn truncate_end(s: &str, cap: usize) -> String {
     if s.chars().count() <= cap {
         return s.to_string();
     }
-    let keep = cap.saturating_sub(12);
+    if cap < 12 {
+        return s.chars().take(cap).collect();
+    }
+    let keep = cap - 12;
     let mut out: String = s.chars().take(keep).collect();
     out.push_str("…[truncated]");
     out
@@ -475,4 +1112,351 @@ pub fn settle(cfg: &Config, db: &crate::db::Db) -> Result<()> {
         write_queued(cfg, &rows)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config_toml;
+
+    fn test_cfg(root: &Path, extra_mem: &str) -> Config {
+        let toml = format!(
+            r#"
+repo_path = "{r}"
+worktree_root = "{r}"
+display_timezone = "UTC"
+[telegram]
+enabled = true
+bot_token_env = "ATR_TEST_TG_TOKEN"
+allowed_chat_ids = [42]
+[telegram.agent]
+enabled = true
+name = "Termo"
+[telegram.agent.memory]
+enabled = true
+dir = "{r}/mem"
+{extra_mem}
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+            r = root.display(),
+        );
+        let cfg = parse_config_toml(&toml).unwrap();
+        assert!(
+            cfg.unknown_keys.is_empty(),
+            "unexpected unknown keys: {:?}",
+            cfg.unknown_keys
+        );
+        cfg
+    }
+
+    fn section_body<'a>(block: &'a str, heading: &str) -> Option<&'a str> {
+        let start = block.find(heading)? + heading.len();
+        let rest = &block[start..];
+        let end = rest.find("\n\n### ").unwrap_or(rest.len());
+        Some(rest[..end].trim_end_matches('\n'))
+    }
+
+    fn seed_today_log(cfg: &Config, lines: &[String]) {
+        let dir = ensure(cfg).unwrap();
+        let day = Timestamp::now().strftime("%Y-%m-%d").to_string();
+        let mut body = format!("# {day}\n");
+        for line in lines {
+            body.push_str(&format!("- 00:00:00Z {line}\n"));
+        }
+        fs::write(dir.join("log").join(format!("{day}.md")), body).unwrap();
+    }
+
+    #[test]
+    fn large_context_file_cannot_drop_a_new_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.md");
+        fs::write(&huge, format!("# Huge\n{}\n", "C".repeat(50_000))).unwrap();
+
+        let cfg = test_cfg(
+            dir.path(),
+            &format!(
+                "max_inject_chars = 1200\ncontext_files = [\"{}\"]\n",
+                huge.display()
+            ),
+        );
+        remember(&cfg, "OLD-FACT-ONE").unwrap();
+        remember(&cfg, "NEWFACT-SURVIVES-CONTEXT").unwrap();
+        let log_lines: Vec<String> = (0..20)
+            .map(|i| format!("log entry {i} {}", "L".repeat(80)))
+            .collect();
+        seed_today_log(&cfg, &log_lines);
+
+        let block = inject_block(&cfg);
+        assert!(
+            block.chars().count() <= 1200,
+            "total {} > 1200:\n{block}",
+            block.chars().count()
+        );
+        assert!(block.contains("NEWFACT-SURVIVES-CONTEXT"), "{block}");
+        let fact_pos = block.find("NEWFACT-SURVIVES-CONTEXT").unwrap();
+        let log_pos = block.find("### Log").unwrap();
+        let ctx_pos = block.find("### Context").unwrap();
+        assert!(fact_pos < log_pos && log_pos < ctx_pos, "{block}");
+    }
+
+    #[test]
+    fn explicit_budgets_keep_rulings_untruncated_and_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let rulings = dir.path().join("rulings.md");
+        let rulings_text = format!(
+            "# Rulings\n{}\n## Final Ruling\nTAIL-RULING-UNTRUNCATED\n",
+            "R".repeat(21_500)
+        );
+        fs::write(&rulings, &rulings_text).unwrap();
+        fs::set_permissions(&rulings, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let cfg = test_cfg(
+            dir.path(),
+            &format!(
+                "max_inject_chars = 12000\n\
+                 facts_inject_chars = 1000\n\
+                 log_inject_chars = 1000\n\
+                 context_inject_chars = 24000\n\
+                 context_files = [\"{}\"]\n",
+                rulings.display()
+            ),
+        );
+        let mem_dir = ensure(&cfg).unwrap();
+        let mut mem_body = String::from("# Memory\n");
+        for i in 0..30 {
+            mem_body.push_str(&format!(
+                "- 2026-12-01T00:00:00Z fact-{i:02} {}\n",
+                "F".repeat(80)
+            ));
+        }
+        fs::write(mem_dir.join("MEMORY.md"), mem_body).unwrap();
+        remember(&cfg, "NEWEST-FACT-MARKER").unwrap();
+
+        let mut log_lines: Vec<String> = (0..30)
+            .map(|i| format!("turn-{i:02} {}", "L".repeat(120)))
+            .collect();
+        log_lines.push("NEWEST-LOG-MARKER".to_string());
+        seed_today_log(&cfg, &log_lines);
+
+        let block = inject_block(&cfg);
+        assert!(block.contains("NEWEST-FACT-MARKER"), "{block}");
+        assert!(block.contains("NEWEST-LOG-MARKER"), "{block}");
+        assert!(
+            block.contains("TAIL-RULING-UNTRUNCATED"),
+            "rulings tail was cut"
+        );
+        let ctx = section_body(&block, "### Context\n").unwrap();
+        assert!(
+            ctx.chars().count() <= 24_000,
+            "context {} > 24000",
+            ctx.chars().count()
+        );
+        let log = section_body(&block, "### Log\n").unwrap();
+        assert!(
+            log.chars().count() <= 1000,
+            "log {} > 1000",
+            log.chars().count()
+        );
+        assert_eq!(fs::read_to_string(&rulings).unwrap(), rulings_text);
+        // Restore write permission so tempdir cleanup succeeds on all platforms.
+        let _ = fs::set_permissions(&rulings, fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn unused_facts_budget_helps_context_before_noisy_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rulings = dir.path().join("rulings.md");
+        fs::write(
+            &rulings,
+            format!("# Rulings\n{}\nEND-OF-RULINGS\n", "A".repeat(21_000)),
+        )
+        .unwrap();
+
+        // Mini-hub default shape: 24k total, 0 facts, small logs, 21k rulings.md.
+        let cfg = test_cfg(
+            dir.path(),
+            &format!(
+                "max_inject_chars = 24000\ncontext_files = [\"{}\"]\n",
+                rulings.display()
+            ),
+        );
+        append_log(&cfg, "recent turn ok").unwrap();
+        let block = inject_block(&cfg);
+        assert!(block.chars().count() <= 24_000);
+        assert!(
+            block.contains("END-OF-RULINGS"),
+            "unused facts/log budget should let 21k rulings fit in 24k"
+        );
+
+        // Even with 15k of noisy logs, logs stay within their reserved slice so
+        // context gets its 50% reserve plus unused facts space (~18k+ chars).
+        let noisy: Vec<String> = (0..100)
+            .map(|i| format!("noisy-{i:03} {}", "N".repeat(150)))
+            .collect();
+        seed_today_log(&cfg, &noisy);
+        let busy = inject_block(&cfg);
+        assert!(busy.chars().count() <= 24_000);
+        let ctx = section_body(&busy, "### Context\n").unwrap();
+        assert!(
+            ctx.chars().count() >= 17_000,
+            "noisy logs starved context down to {} chars",
+            ctx.chars().count()
+        );
+    }
+
+    #[test]
+    fn compact_rulings_digest_stays_inside_budget_and_covers_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rulings_dir = dir.path().join("rulings");
+        fs::create_dir_all(&rulings_dir).unwrap();
+
+        // Create 20 ruling files totaling ~60k chars (like rulings/*.md on Mini hub).
+        let fake_secret = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz");
+        for i in 1..=20 {
+            let content = format!(
+                "# Ruling {i:02}: Topic {i:02}\n\n\
+                 Status: Active\n\n\
+                 ## Decision\n\
+                 Ruling: Always enforce policy {i:02} before deploy.\n\
+                 {}\n\n\
+                 ```sh\n\
+                 echo verbose code block {i:02} {}\n\
+                 ```\n\n\
+                 ## Details\n\
+                 - Rule item A for topic {i:02}\n\
+                 - Secret leak check {fake_secret}\n\
+                 {}\n",
+                "Verbose rationale paragraph. ".repeat(40),
+                "X".repeat(800),
+                "Extra historical discussion. ".repeat(40),
+            );
+            fs::write(rulings_dir.join(format!("{i:02}-topic.md")), content).unwrap();
+        }
+
+        let glob = format!("{}/*.md", rulings_dir.display());
+        let cfg = test_cfg(
+            dir.path(),
+            &format!(
+                "max_inject_chars = 12000\n\
+                 context_digest_chars = 3000\n\
+                 context_digest_files = [\"{glob}\"]\n"
+            ),
+        );
+        remember(&cfg, "FACT-STAYS-SAFE").unwrap();
+
+        let block = inject_block(&cfg);
+        assert!(block.contains("FACT-STAYS-SAFE"), "{block}");
+        assert!(!block.contains("ghp_"), "secret leaked into digest");
+        assert!(
+            !block.contains("echo verbose code block"),
+            "fenced code block should be stripped from digest"
+        );
+
+        let digest = section_body(&block, "### Context digest\n").unwrap();
+        assert!(
+            digest.chars().count() <= 3000,
+            "digest {} > 3000:\n{digest}",
+            digest.chars().count()
+        );
+        assert!(
+            digest.contains("Ruling 01"),
+            "missing first ruling:\n{digest}"
+        );
+        assert!(
+            digest.contains("Ruling 20"),
+            "missing last ruling:\n{digest}"
+        );
+
+        // Tighter budget degrades to per-file index while still staying inside cap.
+        let tight = compact_digest(std::slice::from_ref(&rulings_dir), 1200);
+        assert!(
+            tight.chars().count() <= 1200,
+            "tight digest {} > 1200:\n{tight}",
+            tight.chars().count()
+        );
+        assert!(tight.contains("01-topic.md"), "{tight}");
+        assert!(tight.contains("20-topic.md"), "{tight}");
+    }
+
+    #[test]
+    fn compact_single_rulings_file_fits_budget_and_keeps_tail_headings() {
+        let dir = tempfile::tempdir().unwrap();
+        let rulings = dir.path().join("rulings.md");
+        let mut text = String::from("# Shared Rulings\n\n");
+        for i in 1..=25 {
+            text.push_str(&format!(
+                "## Ruling {i:02}: Policy {i:02}\n\
+                 Summary: Keep invariant {i:02} intact.\n\
+                 {}\n\n\
+                 ```toml\nkey = \"{}\"\n```\n\n",
+                "Long explanation text. ".repeat(35),
+                "V".repeat(200),
+            ));
+        }
+        assert!(text.chars().count() > 20_000);
+        fs::write(&rulings, &text).unwrap();
+
+        let digest = compact_digest(&[rulings], 1500);
+        assert!(
+            digest.chars().count() <= 1500,
+            "single-file digest {} > 1500:\n{digest}",
+            digest.chars().count()
+        );
+        assert!(digest.contains("Ruling 01"), "{digest}");
+        assert!(digest.contains("Ruling 25"), "{digest}");
+    }
+
+    #[test]
+    fn zero_explicit_section_budget_omits_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = dir.path().join("ctx.md");
+        fs::write(&ctx, "context text\n").unwrap();
+        let cfg = test_cfg(
+            dir.path(),
+            &format!(
+                "facts_inject_chars = 500\n\
+                 log_inject_chars = 0\n\
+                 context_inject_chars = 0\n\
+                 context_files = [\"{}\"]\n",
+                ctx.display()
+            ),
+        );
+        remember(&cfg, "ONLY-FACTS").unwrap();
+        append_log(&cfg, "hidden log").unwrap();
+        let block = inject_block(&cfg);
+        assert!(block.contains("ONLY-FACTS"), "{block}");
+        assert!(!block.contains("### Log"), "{block}");
+        assert!(!block.contains("### Context"), "{block}");
+    }
+
+    #[test]
+    fn resolve_context_paths_and_small_truncate_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("rulings");
+        fs::create_dir_all(&sub).unwrap();
+        let a = sub.join("01-a.md");
+        let b = sub.join("02-b.md");
+        let hidden = sub.join(".secret.md");
+        let txt = sub.join("notes.txt");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&b, "# B\n").unwrap();
+        fs::write(&hidden, "# Hidden\n").unwrap();
+        fs::write(&txt, "plain\n").unwrap();
+
+        let from_dir = resolve_context_paths(std::slice::from_ref(&sub));
+        assert_eq!(from_dir, vec![a.clone(), b.clone()]);
+
+        let glob = sub.join("0?-*.md");
+        let from_glob = resolve_context_paths(&[glob, a.clone()]);
+        assert_eq!(from_glob, vec![a, b]);
+
+        assert_eq!(truncate_end("abcdefghijklmno", 0), "");
+        assert_eq!(truncate_end("abcdefghijklmno", 5), "abcde");
+        assert_eq!(truncate_end("abcdefghijklmno", 11), "abcdefghijk");
+        assert_eq!(truncate_end("abcdefghijklmno", 12), "…[truncated]");
+        assert_eq!(truncate_end("abcdefghijklmno", 14), "ab…[truncated]");
+    }
 }

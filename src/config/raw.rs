@@ -496,11 +496,26 @@ pub struct RawTelegramAgentMemory {
     pub dir: String,
     #[serde(default = "default_memory_inject_chars")]
     pub max_inject_chars: usize,
+    /// Optional reserved char budget for `MEMORY.md` facts. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub facts_inject_chars: Option<usize>,
+    /// Optional reserved char budget for recent log lines. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub log_inject_chars: Option<usize>,
+    /// Optional reserved char budget for `context_files`. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub context_inject_chars: Option<usize>,
+    /// Optional reserved char budget for `context_digest_files`. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub context_digest_chars: Option<usize>,
     #[serde(default = "default_memory_log_days")]
     pub log_days: u32,
-    /// Extra read-only files injected after the log. Never written.
+    /// Extra read-only files (or directories / `*.md` globs) injected after the log. Never written.
     #[serde(default)]
     pub context_files: Vec<String>,
+    /// Extra read-only files (or directories / `*.md` globs) injected as a compact digest. Never written.
+    #[serde(default)]
+    pub context_digest_files: Vec<String>,
 }
 
 impl Default for RawTelegramAgentMemory {
@@ -509,8 +524,13 @@ impl Default for RawTelegramAgentMemory {
             enabled: false,
             dir: String::new(),
             max_inject_chars: default_memory_inject_chars(),
+            facts_inject_chars: None,
+            log_inject_chars: None,
+            context_inject_chars: None,
+            context_digest_chars: None,
             log_days: default_memory_log_days(),
             context_files: Vec::new(),
+            context_digest_files: Vec::new(),
         }
     }
 }
@@ -576,10 +596,21 @@ pub(super) fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) 
                 expand_path(raw.memory.dir.trim())
             },
             max_inject_chars: raw.memory.max_inject_chars,
+            facts_inject_chars: raw.memory.facts_inject_chars,
+            log_inject_chars: raw.memory.log_inject_chars,
+            context_inject_chars: raw.memory.context_inject_chars,
+            context_digest_chars: raw.memory.context_digest_chars,
             log_days: raw.memory.log_days,
             context_files: raw
                 .memory
                 .context_files
+                .into_iter()
+                .map(|p| expand_path(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+            context_digest_files: raw
+                .memory
+                .context_digest_files
                 .into_iter()
                 .map(|p| expand_path(p.trim()))
                 .filter(|p| !p.as_os_str().is_empty())
