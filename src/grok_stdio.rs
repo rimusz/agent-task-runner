@@ -29,6 +29,7 @@ pub async fn run(
     test_command: &str,
     inflight_pid: Arc<Mutex<Option<u32>>>,
     run_timeout: Duration,
+    swarm: Option<&crate::swarm::SwarmTracker>,
 ) -> Result<RunResult> {
     let mut args = vec![
         "agent".into(),
@@ -124,6 +125,9 @@ pub async fn run(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if let Some(sw) = swarm {
+            sw.observe_json(task_key, &provider.kind, &v, worktree);
+        }
         if let Some(id) = crate::providers::session_id(&v) {
             session_id = Some(id.clone());
             let _ = db.set_run_session(run_id, &id);
@@ -254,6 +258,7 @@ plugin = true
             "true",
             Arc::new(Mutex::new(None)),
             Duration::from_secs(60),
+            None,
         )
         .await
         .unwrap()

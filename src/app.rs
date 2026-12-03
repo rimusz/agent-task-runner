@@ -41,6 +41,8 @@ pub struct Shared {
     pub host_gate_tripped_at: Mutex<Option<std::time::Instant>>,
     /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
     pub http_bound: AtomicBool,
+    /// Same-host swarm awareness tracker (read paths, overlap dedupe, rate limit).
+    pub swarm: Arc<crate::swarm::SwarmTracker>,
 }
 
 /// Result of [`Shared::interrupt_live`].
@@ -180,6 +182,7 @@ impl Shared {
             last_host_start: Mutex::new(None),
             host_gate_tripped_at: Mutex::new(None),
             http_bound: AtomicBool::new(false),
+            swarm: Arc::new(crate::swarm::SwarmTracker::new()),
         }))
     }
 
@@ -619,6 +622,7 @@ impl Shared {
             self.db.set_status(key, "failed")?;
             let _ = self.db.release_pool_slots(key);
             crate::util::lock_or_recover(&self.inflight).remove(key);
+            self.swarm.prune_if_settled(&self.db, key);
             let _ = crate::deps::hold_dependents(&self.db, key);
             {
                 let cfg = crate::util::read_or_recover(&self.config).clone();
@@ -1145,6 +1149,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let heal = shared.clone();
     let hub = shared.clone();
     let check = shared.clone();
+    let swarm = shared.clone();
 
     // Dropped on every exit, including an HTTP error. Main already selects on
     // SIGTERM and Ctrl-C (`shutdown_signal`); this guard reaps in-flight
@@ -1165,6 +1170,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = crate::selfcheck::run_loop(check) => {}
         _ = sighup_loop(hup) => {}
         _ = gated(role.runs_tasks(), crate::keepwarm::keepwarm_loop(kw)) => {}
+        _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
         _ = shutdown_signal() => {
@@ -1258,6 +1264,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let hub = shared.clone();
     tokio::spawn(async move {
         crate::hub::run_loop(hub).await;
+    });
+    let swarm = shared.clone();
+    tokio::spawn(async move {
+        crate::swarm::awareness_loop(swarm).await;
     });
     Ok(addr)
 }

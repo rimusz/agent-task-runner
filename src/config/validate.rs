@@ -140,6 +140,7 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawVerifyRepo>(),
         introspect::fields::<RawChecklist>(),
         introspect::fields::<RawLessons>(),
+        introspect::fields::<RawSwarmAwareness>(),
     ] {
         for f in fields {
             if !out.iter().any(|o| o == f) {

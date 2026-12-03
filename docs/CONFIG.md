@@ -707,6 +707,44 @@ show up in diffs. Manage them with `atr lessons list|add|pin|unpin|clear|export`
 Lessons only apply to tasks in a configured repo (`[[repo]]`, or the
 `repo_path` shorthand, whose name is `task_key_prefix`).
 
+### Swarm awareness
+
+Same repo, same host. Off by default. While two or more git tasks run, atr
+records file paths each task reads from the provider stream (tool-use events).
+When another running task's worktree changes a path this task already read
+(diff against the common base, at turn boundaries and on a short timer, not
+per write), atr queues one note: path, which task changed it, a one-line diff
+stat, and the command to see the diff. The note waits for the next turn on the
+same queue as `steer_task`. It never interrupts a live turn. One note per
+(file, task) pair, and at most `max_notes` per task inside `rate_limit`.
+
+A running task can message one running task on the same repo, or all of them.
+Same queue, same owner-only MCP and CLI access as `steer_task`. Both tasks log
+the message. A key that is not running, or not on that repo, is refused.
+
+Providers whose stream has no file-read events (codex, cursor, and any other
+kind, or claude/grok/agy/opencode/gemini when `--output-format` is not a JSON
+stream) are `unsupported`: atr records that on the run and does not track
+their reads. `atr doctor` prints one line (`disabled`, or `enabled` with which
+providers are supported). Cross-host hub delivery is not in this switch. This
+does not change one-writer-per-branch.
+
+```toml
+[swarm_awareness]
+enabled = false           # default
+opt_out_label = "atr:no-swarm"  # a task with this label is left out
+check_interval = "15s"
+rate_limit = "5m"
+max_notes = 5
+```
+
+```bash
+atr message <task-key> --body "look at src/lib.rs"   # from inside a run, sender is $ATR_TASK_KEY
+atr message --all --body "rebasing on main"
+```
+
+MCP tool `message_task` takes `from`, `message`, and either `to` or `broadcast`.
+
 ### CLI versions
 
 atr does not pin CLI versions. `atr doctor` shows `ok cli <name> <path>
