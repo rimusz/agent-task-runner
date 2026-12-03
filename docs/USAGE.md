@@ -181,6 +181,12 @@ atr telegram setup
 atr telegram test
 ```
 
+**Slack.** The same bot over Slack DMs, plus an alerts channel (`[slack]`, off by default; setup in [CONFIG.md](CONFIG.md#slack-slack)). `atr slack test` checks the bot token, posts one test message to the alerts channel, and checks the app-level token for Socket Mode. It exits 1 on any failure and never prints a token.
+
+```bash
+atr slack test
+```
+
 ```
 /status
 /tasks

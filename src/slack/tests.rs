@@ -868,9 +868,12 @@ channel = "C_ALERTS"
 "#
     ));
     let cfg = shared.config.read().unwrap().clone();
+    // The running service has connected (see `doctor_reports_what_the_running_service_sees`).
+    write_health(&shared.config_path, 0, None);
     let check_ok = doctor_check(&cfg, &shared.config_path);
     let _ = h_ok.join();
     assert_eq!(check_ok.status, crate::doctor::Status::Ok, "{check_ok:?}");
+    assert!(check_ok.detail.contains("socket ok"), "{}", check_ok.detail);
     assert!(
         check_ok.detail.contains("ATR_SLACK")
             || check_ok.detail.contains("ATR_TEST_REDACT_SLACK_BOT"),
@@ -913,6 +916,7 @@ channel = "C_ALERTS"
     }
 
     // 4. Health log file, status_json(), and dashboard::snapshot() never leak tokens!
+    let _ = std::fs::remove_file(health::state_path(&shared.config_path));
     health::observe_socket(
         &shared.config_path,
         Some(&format!("auth failed with {bot_tok} and {app_tok}")),
@@ -1094,4 +1098,383 @@ fn telegram_html_converts_cleanly_to_slack_mrkdwn() {
     assert!(out.contains("*Bold*"), "{out}");
     assert!(out.contains("_Italic_"), "{out}");
     assert!(out.contains("`cmd`"), "{out}");
+}
+
+/// Write `slack-health.json` the way `atr serve` leaves it: `failures` in a
+/// row (0 = connected) and the last error.
+fn write_health(config_path: &std::path::Path, failures: u32, last_error: Option<&str>) {
+    let now = crate::rfc3339::auto(Timestamp::now());
+    let body = json!({
+        "consecutive_failures": failures,
+        "failing_since": (failures > 0).then(|| now.clone()),
+        "last_ok": (failures == 0).then(|| now.clone()),
+        "last_error": last_error,
+    });
+    std::fs::write(health::state_path(config_path), body.to_string()).unwrap();
+}
+
+/// Tokens for one test, in `shadow.env` next to the config (no process env,
+/// so no `ENV_LOCK`). Returns `(bot, app)`.
+fn write_shadow_tokens(
+    config_path: &std::path::Path,
+    bot_env: &str,
+    app_env: &str,
+    suffix: &str,
+) -> (String, String) {
+    let bot = fake_bot_token(&format!("{suffix}bot"));
+    let app = fake_app_token(&format!("{suffix}app"));
+    let shadow = crate::telegram_setup::shadow_env_path(config_path);
+    std::fs::write(&shadow, format!("{bot_env}={bot}\n{app_env}={app}\n")).unwrap();
+    (bot, app)
+}
+
+/// #213: `atr doctor` reads shadow.env itself, but `atr serve` only has the
+/// tokens it was started with. The Slack line must say what the service sees.
+#[test]
+fn doctor_reports_what_the_running_service_sees() {
+    let (base, _rec, _h) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"team":"Acme","user":"atrbot"}"#.to_string(),
+        5,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SVC_SLACK_BOT"
+app_token_env = "ATR_TEST_SVC_SLACK_APP"
+allowed_user_ids = ["U_OWNER"]
+api_base = "{base}"
+[slack.alerts]
+channel = "C_ALERTS"
+"#
+    ));
+    let path = shared.config_path.clone();
+    let (bot, app) = write_shadow_tokens(
+        &path,
+        "ATR_TEST_SVC_SLACK_BOT",
+        "ATR_TEST_SVC_SLACK_APP",
+        "svc",
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    let no_secret = |c: &crate::doctor::Check| {
+        let all = format!("{} {}", c.detail, c.hint.clone().unwrap_or_default());
+        assert!(!all.contains(&bot) && !all.contains(&app), "{all}");
+    };
+
+    // 1. Tokens in shadow.env and Slack accepts them, but the service has
+    //    recorded nothing: not ok.
+    let c = doctor_check(&cfg, &path);
+    assert_eq!(c.status, crate::doctor::Status::Warn, "{c:?}");
+    assert!(c.detail.contains("in shadow.env"), "{}", c.detail);
+    assert!(c.detail.contains("reachable (Acme/atrbot)"), "{}", c.detail);
+    assert!(
+        c.detail
+            .contains("service: no Slack state recorded by atr serve yet"),
+        "{}",
+        c.detail
+    );
+    assert!(
+        c.hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("atr service restart"),
+        "{:?}",
+        c.hint
+    );
+    no_secret(&c);
+
+    // 2. The service was started before the token went into shadow.env.
+    write_health(
+        &path,
+        1,
+        Some(&health::missing_env_error("ATR_TEST_SVC_SLACK_APP")),
+    );
+    let c = doctor_check(&cfg, &path);
+    assert_eq!(c.status, crate::doctor::Status::Fail, "{c:?}");
+    assert!(
+        c.detail
+            .contains("service: ATR_TEST_SVC_SLACK_APP is not set in the atr serve environment"),
+        "{}",
+        c.detail
+    );
+    assert!(
+        c.hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("atr service restart"),
+        "{:?}",
+        c.hint
+    );
+    no_secret(&c);
+
+    // 3. Socket Mode keeps failing for a network or app reason: a warning
+    //    that points at the logs, not at a restart.
+    write_health(
+        &path,
+        3,
+        Some("connect wss://wss-primary.slack.com/link: timed out"),
+    );
+    let c = doctor_check(&cfg, &path);
+    assert_eq!(c.status, crate::doctor::Status::Warn, "{c:?}");
+    assert!(
+        c.detail
+            .contains("service: Slack Socket Mode failing (3 in a row"),
+        "{}",
+        c.detail
+    );
+    assert!(
+        c.hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("slack socket failing"),
+        "{:?}",
+        c.hint
+    );
+
+    // 4. Connected: ok.
+    write_health(&path, 0, None);
+    let c = doctor_check(&cfg, &path);
+    assert_eq!(c.status, crate::doctor::Status::Ok, "{c:?}");
+    assert!(
+        c.detail.ends_with("alerts=C_ALERTS, socket ok"),
+        "{}",
+        c.detail
+    );
+    assert!(c.hint.is_none());
+
+    // 5. Alerts-only: no socket, the line says the service is ok.
+    let mut alerts_only = cfg.clone();
+    alerts_only.slack.allowed_user_ids.clear();
+    let c = doctor_check(&alerts_only, &path);
+    assert_eq!(c.status, crate::doctor::Status::Ok, "{c:?}");
+    assert!(c.detail.ends_with("service ok"), "{}", c.detail);
+    let st = health::status_json(&alerts_only, &path, Timestamp::now());
+    assert_eq!(st["level"], "ok");
+    assert_eq!(
+        st["message"],
+        "alerts-only: bot token loaded (no Socket Mode)"
+    );
+}
+
+/// Swapped tokens are named by variable; neither value is printed.
+#[test]
+fn doctor_flags_swapped_tokens_without_printing_them() {
+    let (base, _rec, _h) = start_mock_slack_http(
+        200,
+        r#"{"ok":false,"error":"not_allowed_token_type"}"#.to_string(),
+        1,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SWAP_SLACK_BOT"
+app_token_env = "ATR_TEST_SWAP_SLACK_APP"
+allowed_user_ids = ["U_OWNER"]
+api_base = "{base}"
+"#
+    ));
+    let path = shared.config_path.clone();
+    let bot = fake_bot_token("swapbot");
+    let app = fake_app_token("swapapp");
+    // Each token is in the other one's variable.
+    std::fs::write(
+        crate::telegram_setup::shadow_env_path(&path),
+        format!("ATR_TEST_SWAP_SLACK_BOT={app}\nATR_TEST_SWAP_SLACK_APP={bot}\n"),
+    )
+    .unwrap();
+    let cfg = shared.config.read().unwrap().clone();
+    let c = doctor_check(&cfg, &path);
+    assert_eq!(c.status, crate::doctor::Status::Fail, "{c:?}");
+    let hint = c.hint.clone().unwrap_or_default();
+    assert!(
+        hint.contains("ATR_TEST_SWAP_SLACK_BOT holds an app-level token"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("ATR_TEST_SWAP_SLACK_APP must be the app-level token"),
+        "{hint}"
+    );
+    let all = format!("{} {hint}", c.detail);
+    assert!(!all.contains(&bot) && !all.contains(&app), "{all}");
+}
+
+#[test]
+fn health_fails_at_once_for_a_token_missing_from_the_service() {
+    let now = Timestamp::now();
+    let since = crate::rfc3339::auto(now);
+    // One failed attempt is normally "transient"…
+    let transient = json!({"consecutive_failures": 1, "failing_since": since,
+        "last_error": "connect: timed out"});
+    assert_eq!(health::summarize(&transient, now)["level"], "ok");
+    // …but a token the service does not have is a fault from the first one.
+    let err = health::missing_env_error("ATR_SLACK_BOT_TOKEN");
+    assert!(err.len() < 160, "must survive the 160-char cut: {err}");
+    let missing = json!({"consecutive_failures": 1, "failing_since": since, "last_error": err});
+    let out = health::summarize(&missing, now);
+    assert_eq!(out["level"], "fail");
+    assert_eq!(
+        out["message"],
+        "ATR_SLACK_BOT_TOKEN is not set in the atr serve environment; restart atr serve after editing shadow.env"
+    );
+}
+
+/// `atr serve` started without the tokens records that, so status and
+/// doctor can say so. The env names here are never set.
+#[tokio::test(flavor = "multi_thread")]
+async fn bot_loop_records_a_token_missing_from_its_environment() {
+    for (extra, var) in [
+        ("allowed_user_ids = [\"U_OWNER\"]\n", "ATR_TEST_LOOP_NO_APP"),
+        (
+            "[slack.alerts]\nchannel = \"C_ALERTS\"\n",
+            "ATR_TEST_LOOP_NO_BOT",
+        ),
+    ] {
+        let (shared, _dir) = shared_with(&format!(
+            "[slack]\nenabled = true\nbot_token_env = \"ATR_TEST_LOOP_NO_BOT\"\napp_token_env = \"ATR_TEST_LOOP_NO_APP\"\n{extra}"
+        ));
+        let path = health::state_path(&shared.config_path);
+        let task = tokio::spawn(bot_loop(Arc::clone(&shared)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !path.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        let cfg = shared.config.read().unwrap().clone();
+        let st = health::status_json(&cfg, &shared.config_path, Timestamp::now());
+        assert_eq!(st["level"], "fail", "{var}: {st}");
+        assert!(
+            st["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with(&format!("{var} is not set in the atr serve environment")),
+            "{st}"
+        );
+    }
+}
+
+/// `atr slack test`: one auth check, one message to the alerts channel, one
+/// app-level token check. Tokens come from shadow.env and are never printed.
+#[test]
+fn slack_test_command_posts_one_alert_and_checks_socket_mode() {
+    let (base, rec, h) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"team":"Acme","user":"atrbot","ts":"1.2","url":"wss://example.invalid/link"}"#
+            .to_string(),
+        3,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_CMD_SLACK_BOT"
+app_token_env = "ATR_TEST_CMD_SLACK_APP"
+allowed_user_ids = ["U_OWNER"]
+api_base = "{base}"
+[slack.alerts]
+channel = "C_ALERTS"
+"#
+    ));
+    let path = shared.config_path.clone();
+    let (bot, app) = write_shadow_tokens(
+        &path,
+        "ATR_TEST_CMD_SLACK_BOT",
+        "ATR_TEST_CMD_SLACK_APP",
+        "cmd",
+    );
+    let (text, ok) = check::test(&path).unwrap();
+    let _ = h.join();
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("ok    bot token: accepted (Acme/atrbot)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ok    alerts: posted one test message to C_ALERTS"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ok    socket mode: app-level token accepted"),
+        "{text}"
+    );
+    assert!(text.contains("atr service restart"), "{text}");
+    assert!(text.ends_with("slack test passed\n"), "{text}");
+    assert!(!text.contains(&bot) && !text.contains(&app), "{text}");
+    let reqs = rec.lock().unwrap().clone();
+    let paths: Vec<&str> = reqs
+        .iter()
+        .map(|(line, _)| line.split_whitespace().nth(1).unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        ["/auth.test", "/chat.postMessage", "/apps.connections.open"]
+    );
+    let posted: Value = serde_json::from_str(&reqs[1].1).unwrap();
+    assert_eq!(posted["channel"], "C_ALERTS");
+    let body = posted["text"].as_str().unwrap();
+    assert!(
+        body.starts_with("atr: test alert from `atr slack test` on "),
+        "{body}"
+    );
+}
+
+#[test]
+fn slack_test_command_names_the_fix_and_fails() {
+    // The bot is not in the channel; alerts-only, so no Socket Mode call.
+    let (base, _rec, h) = start_mock_slack_http(
+        200,
+        r#"{"ok":false,"error":"not_in_channel"}"#.to_string(),
+        2,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = false
+bot_token_env = "ATR_TEST_CMDF_SLACK_BOT"
+app_token_env = "ATR_TEST_CMDF_SLACK_APP"
+api_base = "{base}"
+[slack.alerts]
+channel = "C_ALERTS"
+"#
+    ));
+    let path = shared.config_path.clone();
+    let (bot, _app) = write_shadow_tokens(
+        &path,
+        "ATR_TEST_CMDF_SLACK_BOT",
+        "ATR_TEST_CMDF_SLACK_APP",
+        "cmdf",
+    );
+    let (text, ok) = check::test(&path).unwrap();
+    let _ = h.join();
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("FAIL  alerts: slack api error: not_in_channel"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fix: invite the bot to the alerts channel"),
+        "{text}"
+    );
+    assert!(
+        text.contains("socket mode: not used (allowed_user_ids is empty, alerts-only)"),
+        "{text}"
+    );
+    // It may run before go-live, and says the service is not using Slack yet.
+    assert!(text.contains("[slack] enabled = false"), "{text}");
+    assert!(text.ends_with("slack test FAILED\n"), "{text}");
+    assert!(!text.contains(&bot), "{text}");
+
+    // Nothing configured to test, or no token: a plain error, no request.
+    let (empty, _d2) = shared_with("[slack]\nenabled = true\n");
+    let err = check::test(&empty.config_path).unwrap_err().to_string();
+    assert!(err.contains("nothing to test"), "{err}");
+    let (no_tok, _d3) = shared_with(
+        "[slack]\nenabled = true\nbot_token_env = \"ATR_TEST_CMDN_SLACK_BOT\"\n[slack.alerts]\nchannel = \"C_ALERTS\"\n",
+    );
+    let err = check::test(&no_tok.config_path).unwrap_err().to_string();
+    assert!(
+        err.contains("no bot token: put ATR_TEST_CMDN_SLACK_BOT"),
+        "{err}"
+    );
 }
