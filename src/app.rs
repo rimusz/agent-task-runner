@@ -46,6 +46,9 @@ pub struct Shared {
     /// Queued tasks the dispatcher found blocked on worktree pool slots:
     /// when to look again, and the reason already logged (#212).
     pub slot_wait: Mutex<HashMap<String, SlotWait>>,
+    /// Shared config: this worker's pull result, and what the hub last saw of
+    /// each worker's applied version.
+    pub shared_cfg: crate::shared_config::Runtime,
 }
 
 /// One queued task waiting for a worktree pool slot.
@@ -195,6 +198,7 @@ impl Shared {
             http_bound: AtomicBool::new(false),
             swarm: Arc::new(crate::swarm::SwarmTracker::new()),
             slot_wait: Mutex::new(HashMap::new()),
+            shared_cfg: crate::shared_config::Runtime::default(),
         }))
     }
 
@@ -1016,6 +1020,12 @@ impl Shared {
             "host": host,
             "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
             "hub_routing": cfg.hub.enabled.then(crate::hub::router::status_json),
+            "shared_config": crate::shared_config::status_json(
+                &cfg,
+                &self.db,
+                &self.shared_cfg,
+                self.http_bound.load(Ordering::Relaxed),
+            ),
             "plan_usage": crate::plan_usage::cached_rows(),
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
@@ -1196,6 +1206,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
+        _ = crate::shared_config::pull_loop(shared.clone()) => {}
         _ = shutdown_signal() => {
             tracing::info!("shutdown signal received; stopping atr serve");
         }
@@ -1291,6 +1302,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let swarm = shared.clone();
     tokio::spawn(async move {
         crate::swarm::awareness_loop(swarm).await;
+    });
+    let follow = shared.clone();
+    tokio::spawn(async move {
+        crate::shared_config::pull_loop(follow).await;
     });
     Ok(addr)
 }
@@ -1901,6 +1916,13 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
             out.push_str(&line);
             out.push('\n');
         }
+    }
+    if let Some(line) = v
+        .get("shared_config")
+        .and_then(crate::shared_config::status_line)
+    {
+        out.push_str(&line);
+        out.push('\n');
     }
     if let Some(line) = crate::selfheal::status_line(&cfg.selfheal) {
         out.push_str(&format!("selfheal: {line}\n"));

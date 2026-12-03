@@ -415,6 +415,11 @@ pub struct Config {
     pub hub: crate::hub_config::HubConfig,
     /// `[[worker]]` entries (used only when the hub is enabled).
     pub workers: Vec<crate::hub_config::WorkerEntry>,
+    /// `[shared_config]`: publish (hub) or follow (worker) the shared class
+    /// lists and repo list. Off by default.
+    pub shared_config: crate::shared_config::Settings,
+    /// Set by `load_config` on a worker that applied the hub's lists.
+    pub shared_applied: Option<crate::shared_config::Applied>,
     /// Automatic reaper, sealed-summary settle, cleanup, and health file.
     pub selfheal: SelfhealConfig,
     /// `[selfcheck]`: periodic stuck-work sweep (detect, safe fix, alert once).
@@ -1596,6 +1601,8 @@ impl Config {
             host: parse_host(raw.host)?,
             workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
             hub,
+            shared_config: crate::shared_config::parse_settings(raw.shared_config)?,
+            shared_applied: None,
             selfheal: parse_selfheal(raw.selfheal)?,
             selfcheck: parse_selfcheck(raw.selfcheck)?,
             repos: {

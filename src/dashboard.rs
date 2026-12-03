@@ -436,6 +436,12 @@ pub fn snapshot_period(
         "host": host,
         "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
         "hub_routing": cfg.hub.enabled.then(crate::hub::router::status_json),
+        "shared_config": crate::shared_config::status_json(
+            &cfg,
+            &shared.db,
+            &shared.shared_cfg,
+            shared.http_bound.load(std::sync::atomic::Ordering::Relaxed),
+        ),
         "finished": finished,
         "providers": providers,
         "plan_usage": crate::plan_usage::cached_rows(),
