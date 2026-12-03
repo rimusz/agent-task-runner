@@ -42,7 +42,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `telegram`, `telegram token`, `telegram chat` | config incomplete | token set but unusable / no chat | `atr telegram setup`, then `atr telegram test` |
 | `tincan` | — | enabled but `tincan` binary missing | install Agent Tincan or set `notify.tincan.bin` |
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
-| `tincan ping <agent>` | `slow`: ping exceeded the doctor budget (at least 20s, or `notify.tincan.timeout` if longer). `failed`: the ping exited non-zero or could not start | — | `tincan ping <agent>` by hand. `slow` is a long pong, not a dead relay |
+| `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
 | `mcp token`, `mcp http` | — | MCP on but no token | create `~/.config/atr/mcp.token` (0600) |
 | `atr on PATH` | `atr` not on PATH | — | re-run `install.sh` or add `~/.local/bin` to PATH |
 | `probe <name>` (`--probe` only) | replied, but the provider has no resume flag, so follow-ups start fresh | could not start, signed out / limit / error, timed out, no session id in the output, or the resumed turn did not recall the code word | Run the CLI by hand and sign in; a recall FAIL means follow-ups and retries lose context |
@@ -453,7 +453,9 @@ teammate via `tincan ask <agent> --notify`.
   joined a relay. Run `tincan join <code> --relay <url>` with
   `TINCAN_CONFIG` set to the same file, then `tincan ping <agent>`.
 - `atr doctor` → `tincan` (binary) and `tincan ping <agent>`. Missing binary
-  is FAIL; a failed ping is warn. Disabled is `ok disabled`.
+  is FAIL; an unreachable, refused, or unknown peer is warn (`failed`); a
+  ping accepted/queued by the relay that has not ponged within the budget is
+  `ok` (`slow`, not a warning). Disabled is `ok disabled`.
 - No pings: `default_agent` or `[labels.<name>] notify_agent` must be set;
   `events` defaults to finished/failed/needs_attention/stalled/cap_reached/
   review/held/cancelled (not every Telegram kind). Logs: `tincan event filtered`,
@@ -465,10 +467,12 @@ teammate via `tincan ask <agent> --notify`.
   kill is the whole process group, then the process is reaped, so a child
   of `tincan` does not stay running and the CLI does not stay a zombie.
   `atr doctor` pings run off the async worker (self-heal and `/doctor`
-  await doctor). Doctor does not use the 5s cap anymore: each ping waits
-  at least 20s, or `notify.tincan.timeout` if that is longer. The warn
-  line says `slow` when that budget elapses and `failed` when `tincan ping`
-  exits non-zero.
+  await doctor). Doctor does not use the 5s cap anymore: each ping passes
+  `--wait` of at least 20s, or `notify.tincan.timeout` if that is longer.
+  Reachable is `ok reachable`, an accepted/queued ping whose pong does not
+  arrive within the budget is `ok slow (...)` (not a warn), and an
+  unreachable relay, unknown/refused peer, or non-zero exit without
+  acceptance is warn `failed`.
 - Duplicate `finished` pings: Telegram reply delivery is Telegram-only;
   Tincan is notified once from the scheduler after output delivery (`pr=`
   included when atr opened a PR).

@@ -8,9 +8,10 @@ use crate::github_auth::redact_secrets;
 use crate::notify::Event;
 use crate::util::{git_capture, retry_exec_busy};
 use anyhow::{bail, Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -393,6 +394,36 @@ pub fn ping_args(agent: &str) -> Vec<String> {
     vec!["ping".into(), agent.to_string()]
 }
 
+pub fn ping_args_with_wait(agent: &str, wait: Duration) -> Vec<String> {
+    vec![
+        "ping".into(),
+        agent.to_string(),
+        "--wait".into(),
+        format_wait_duration(wait),
+    ]
+}
+
+fn format_wait_duration(d: Duration) -> String {
+    let clamped = d.max(Duration::from_millis(100));
+    if clamped.subsec_nanos() != 0 || clamped.as_secs() == 0 {
+        format!("{}ms", clamped.as_millis())
+    } else {
+        format!("{}s", clamped.as_secs())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PingOutcome {
+    Reachable,
+    Slow {
+        request_id: Option<String>,
+        detail: String,
+    },
+    Failed {
+        detail: String,
+    },
+}
+
 /// Resolve `[notify.tincan] bin` (PATH name or absolute/relative path).
 pub fn resolve_bin(bin: &str) -> Option<PathBuf> {
     let bin = bin.trim();
@@ -426,6 +457,302 @@ pub fn run_tincan(bin: &str, args: &[String], timeout: Duration, scrub: &[String
             Ok(st.code().unwrap_or(0))
         }
         Err(e) => bail!("{bin} {e}"),
+    }
+}
+
+const MAX_CAPTURE_BYTES: usize = 8 * 1024;
+
+enum CaptureResult {
+    SpawnErr(String),
+    Exited { status: ExitStatus, output: String },
+    TimedOut { limit: Duration, output: String },
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let buf_clone = Arc::clone(&buf);
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("tincan-pipe".into())
+        .spawn(move || {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.len() < MAX_CAPTURE_BYTES {
+                            let avail = MAX_CAPTURE_BYTES - guard.len();
+                            let take = n.min(avail);
+                            guard.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+    (buf, rx)
+}
+
+fn collect_output(
+    stdout_buf: &Arc<Mutex<Vec<u8>>>,
+    stdout_done: &mpsc::Receiver<()>,
+    stderr_buf: &Arc<Mutex<Vec<u8>>>,
+    stderr_done: &mpsc::Receiver<()>,
+) -> String {
+    let _ = stdout_done.recv_timeout(Duration::from_millis(200));
+    let _ = stderr_done.recv_timeout(Duration::from_millis(200));
+    let out = {
+        let g = stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&g).trim().to_string()
+    };
+    let err = {
+        let g = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&g).trim().to_string()
+    };
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => out,
+        (true, false) => err,
+        (false, false) => format!("{out}\n{err}"),
+    }
+}
+
+fn run_tincan_capture(
+    bin: &str,
+    args: &[String],
+    timeout: Duration,
+    scrub: &[String],
+) -> CaptureResult {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_group(&mut cmd);
+    for k in scrub {
+        cmd.env_remove(k);
+    }
+    let mut child = match retry_exec_busy(|| cmd.spawn()) {
+        Ok(c) => c,
+        Err(e) => return CaptureResult::SpawnErr(format!("spawn {bin}: {e}")),
+    };
+    let (out_buf, out_done) = match child.stdout.take() {
+        Some(r) => spawn_pipe_reader(r),
+        None => {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(());
+            (Arc::new(Mutex::new(Vec::new())), rx)
+        }
+    };
+    let (err_buf, err_done) = match child.stderr.take() {
+        Some(r) => spawn_pipe_reader(r),
+        None => {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(());
+            (Arc::new(Mutex::new(Vec::new())), rx)
+        }
+    };
+    let limit = timeout.max(Duration::from_millis(100));
+    match wait_child(child, limit) {
+        Ok((_child, status)) => CaptureResult::Exited {
+            status,
+            output: collect_output(&out_buf, &out_done, &err_buf, &err_done),
+        },
+        Err(_) => CaptureResult::TimedOut {
+            limit,
+            output: collect_output(&out_buf, &out_done, &err_buf, &err_done),
+        },
+    }
+}
+
+fn is_unknown_wait_flag(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("--wait")
+        && (lower.contains("unknown flag") || lower.contains("flag provided but not defined"))
+}
+
+/// Run `tincan ping <agent> --wait <wait>` and classify whether the peer
+/// replied, was accepted/queued by the relay without a pong in budget, or failed.
+pub fn ping_peer(bin: &str, agent: &str, wait: Duration, scrub: &[String]) -> PingOutcome {
+    let wait = wait.max(Duration::from_millis(100));
+    let grace = (wait / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+    let outer_timeout = wait.saturating_add(grace);
+    let mut res = run_tincan_capture(bin, &ping_args_with_wait(agent, wait), outer_timeout, scrub);
+    if let CaptureResult::Exited { status, ref output } = res {
+        if !status.success() && is_unknown_wait_flag(output) {
+            res = run_tincan_capture(bin, &ping_args(agent), wait, scrub);
+        }
+    }
+    match res {
+        CaptureResult::SpawnErr(e) => PingOutcome::Failed {
+            detail: redact_secrets(&e),
+        },
+        CaptureResult::Exited { status, output } => {
+            if status.success() {
+                PingOutcome::Reachable
+            } else {
+                classify_ping_failure(&output, false, format!("{bin} exited {status}"))
+            }
+        }
+        CaptureResult::TimedOut { limit, output } => classify_ping_failure(
+            &output,
+            true,
+            format!(
+                "{bin} timed out after {}",
+                format_wait_duration(wait.min(limit))
+            ),
+        ),
+    }
+}
+
+fn first_nonempty_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.chars().take(200).collect()
+}
+
+fn is_req_id_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn take_req_id(s: &str) -> Option<String> {
+    let end = s
+        .as_bytes()
+        .iter()
+        .position(|&b| !is_req_id_char(b))
+        .unwrap_or(s.len());
+    let id = &s[..end];
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn extract_request_id(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("(request ") {
+        let rest = &text[pos + "(request ".len()..];
+        if let Some(id) = take_req_id(rest.trim_start()) {
+            return Some(id);
+        }
+    }
+    if let Some(pos) = lower.find("\"request_id\"") {
+        let after_key = &text[pos + "\"request_id\"".len()..];
+        if let Some(colon) = after_key.find(':') {
+            let after_colon = after_key[colon + 1..].trim_start();
+            if let Some(inner) = after_colon.strip_prefix('"') {
+                if let Some(id) = take_req_id(inner) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    for prefix in ["request_id=", "request="] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = &text[pos + prefix.len()..];
+            if let Some(id) = take_req_id(rest) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(pos) = lower.find("/v1/requests/") {
+        let rest = &text[pos + "/v1/requests/".len()..];
+        if let Some(id) = take_req_id(rest) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn has_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(word) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + wlen;
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + wlen;
+    }
+    false
+}
+
+fn has_hard_failure(lower: &str) -> bool {
+    const HARD_FAILURES: &[&str] = &[
+        "no such agent",
+        "unknown agent",
+        "unknown peer",
+        "not found",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 500",
+        "http 502",
+        "http 503",
+        "unauthorized",
+        "forbidden",
+        "connection refused",
+        "refused",
+        "rejected",
+        "no relay configured",
+        "not accepted",
+        "not queued",
+        "/v1/send",
+    ];
+    HARD_FAILURES.iter().any(|pat| lower.contains(pat))
+}
+
+fn has_timeout_signal(lower: &str, timed_out_by_atr: bool) -> bool {
+    if timed_out_by_atr {
+        return true;
+    }
+    const TIMEOUT_PATTERNS: &[&str] = &[
+        "context deadline exceeded",
+        "deadline exceeded",
+        "timed out",
+        "timeout",
+        "no pong",
+    ];
+    TIMEOUT_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+pub(crate) fn classify_ping_failure(
+    output: &str,
+    timed_out_by_atr: bool,
+    fallback_detail: String,
+) -> PingOutcome {
+    let redacted = redact_secrets(output);
+    let fallback_redacted = redact_secrets(&fallback_detail);
+    let summary = first_nonempty_line(&redacted);
+    let lower = redacted.to_ascii_lowercase();
+    let request_id = extract_request_id(&redacted);
+    let accepted =
+        request_id.is_some() || has_word(&lower, "queued") || has_word(&lower, "accepted");
+    if accepted && !has_hard_failure(&lower) && has_timeout_signal(&lower, timed_out_by_atr) {
+        let detail = if summary.is_empty() {
+            fallback_redacted
+        } else {
+            summary
+        };
+        PingOutcome::Slow { request_id, detail }
+    } else {
+        let detail = if summary.is_empty() {
+            fallback_redacted
+        } else {
+            format!("{fallback_redacted}: {summary}")
+        };
+        PingOutcome::Failed { detail }
     }
 }
 
@@ -954,5 +1281,112 @@ default_agent = "nixer"
         assert!(ctx.about.is_empty());
         assert_eq!(ctx.status, "failed");
         assert_eq!(ctx.key, "k");
+    }
+
+    #[test]
+    fn ping_args_with_wait_formats_go_durations() {
+        assert_eq!(
+            ping_args_with_wait("nixer", Duration::from_secs(20)),
+            vec!["ping", "nixer", "--wait", "20s"]
+        );
+        assert_eq!(
+            ping_args_with_wait("nixer", Duration::from_secs(60)),
+            vec!["ping", "nixer", "--wait", "60s"]
+        );
+        assert_eq!(
+            ping_args_with_wait("nixer", Duration::from_millis(200)),
+            vec!["ping", "nixer", "--wait", "200ms"]
+        );
+        assert_eq!(
+            ping_args_with_wait("nixer", Duration::from_millis(50)),
+            vec!["ping", "nixer", "--wait", "100ms"]
+        );
+        assert_eq!(
+            ping_args_with_wait("nixer", Duration::from_secs(86400)),
+            vec!["ping", "nixer", "--wait", "86400s"]
+        );
+    }
+
+    #[test]
+    fn classify_ping_failure_splits_queued_slow_from_errors() {
+        let queued = classify_ping_failure(
+            r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
+            false,
+            "tincan exited exit status: 1".into(),
+        );
+        assert_eq!(
+            queued,
+            PingOutcome::Slow {
+                request_id: Some("900722e81e91cdc4b714".into()),
+                detail: r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
+            }
+        );
+
+        let atr_timeout = classify_ping_failure(
+            "request queued for nixer\n",
+            true,
+            "tincan timed out after 200ms".into(),
+        );
+        assert!(matches!(
+            atr_timeout,
+            PingOutcome::Slow {
+                request_id: None,
+                ..
+            }
+        ));
+
+        let unknown = classify_ping_failure(
+            "tincan: relay: no such agent: ghost (HTTP 404)\n",
+            false,
+            "tincan exited exit status: 1".into(),
+        );
+        assert!(matches!(unknown, PingOutcome::Failed { .. }), "{unknown:?}");
+
+        let refused = classify_ping_failure(
+            r#"tincan: Post "http://100.117.255.7:8077/v1/send": dial tcp 100.117.255.7:8077: connect: connection refused"#,
+            false,
+            "tincan exited exit status: 1".into(),
+        );
+        assert!(matches!(refused, PingOutcome::Failed { .. }), "{refused:?}");
+
+        let send_timeout = classify_ping_failure(
+            r#"tincan: Post "http://100.117.255.7:8077/v1/send": context deadline exceeded"#,
+            false,
+            "tincan exited exit status: 1".into(),
+        );
+        assert!(
+            matches!(send_timeout, PingOutcome::Failed { .. }),
+            "{send_timeout:?}"
+        );
+
+        let hard_after_accept = classify_ping_failure(
+            "tincan: ping nixer (request req_abc): relay HTTP 500 peer refused",
+            false,
+            "tincan exited exit status: 1".into(),
+        );
+        assert!(
+            matches!(hard_after_accept, PingOutcome::Failed { .. }),
+            "{hard_after_accept:?}"
+        );
+
+        let silent = classify_ping_failure("", true, "tincan timed out after 20s".into());
+        assert_eq!(
+            silent,
+            PingOutcome::Failed {
+                detail: "tincan timed out after 20s".into(),
+            }
+        );
+
+        let redacted = classify_ping_failure(
+            "tincan: failed ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            false,
+            "tincan exited exit status: 1".into(),
+        );
+        match redacted {
+            PingOutcome::Failed { detail } => {
+                assert!(!detail.contains("ghp_"), "{detail}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

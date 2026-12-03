@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- `atr doctor` `tincan ping <agent>` now passes `--wait` and captures stderr so
+  a live peer whose relay request was accepted/queued (timed out waiting for
+  the pong) reports `ok` (`slow (...)`) instead of `warn`; refused, unknown,
+  or unreachable peers still report `warn` (`failed: ...`) (#217).
+
 - Runner-lock sweep killed a live CLI (#181). A host script that took `[host] runner_lock_path` with an owner that is not a task key (`atr-proof`) and wrote the live CLI pid as `task_pid` was swept as `terminal-owner`, and the CLI's process group got SIGTERM. The sweep now treats a lock as held when any listed pid is a live atr run's CLI or a descendant, whatever the owner, and also drops live-run pids from every sweep kill set. A spared lock logs `runner lock not reaped: a listed pid belongs to a live run` and alerts once (Telegram and `[notify] command`, kind `runner_lock_live_block`). Every reap logs `runner lock reap` with owner, reason, and pids. The CLI now gets `ATR_TASK_KEY` so host lock scripts can write the real task key as owner.
 
 - Schema v4 migration. DBs already at `user_version` 3 never got `tasks.liveness_paths` (and other late `tasks` columns), because their `ALTER`s only ran inside the v1 step, so `atr serve` exited with `no such column: liveness_paths` after upgrading to 0.1.72. A new idempotent v4 step adds any of those columns that `PRAGMA table_info` does not list.
