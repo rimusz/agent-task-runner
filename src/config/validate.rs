@@ -6,7 +6,11 @@ pub fn load_config(path: &Path) -> Result<Config> {
     }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
-    parse_config_toml(&text)
+    let mut cfg = parse_config_toml(&text)?;
+    // A worker that follows a hub: lay the hub's last pulled lists over this
+    // file's own (no-op everywhere else).
+    crate::shared_config::apply_cached(&mut cfg);
+    Ok(cfg)
 }
 
 /// Parse config text. Unknown keys are ignored with an info line (and listed
@@ -21,6 +25,12 @@ pub fn parse_config_toml(text: &str) -> Result<Config> {
     }
     let mut cfg = Config::from_raw(raw)?;
     cfg.unknown_keys = unknown;
+    let repo_slugs: Vec<(String, String)> = cfg
+        .effective_repos()
+        .into_iter()
+        .map(|r| (r.name, r.github))
+        .collect();
+    cfg.hub.resolve_allowed_repo_names(&repo_slugs);
     validate_provider_names(
         &cfg,
         "telegram.assistant.providers",
@@ -141,6 +151,7 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawChecklist>(),
         introspect::fields::<RawLessons>(),
         introspect::fields::<RawSwarmAwareness>(),
+        introspect::fields::<crate::shared_config::RawSharedConfig>(),
     ] {
         for f in fields {
             if !out.iter().any(|o| o == f) {

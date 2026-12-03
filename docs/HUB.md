@@ -77,7 +77,7 @@ From a worker's `/status` (no token) plus the hub's own unfinished lanes on it (
 | free | nothing running, no hub lane pending | anything |
 | coding-busy | running or holding a non-proof task | a proof lane, only when no worker is free |
 | proof-busy | a `-ios`/`-android` task running or a hub proof lane pending | nothing |
-| blocked | unreachable, disabled, outside its `daytime_only` window, GitHub auth failing, intake paused, host gate (load/memory) active, or `runner_lock` held | nothing |
+| blocked | unreachable, disabled, outside its `daytime_only` window, GitHub auth failing, GitHub intake off, intake paused, host gate (load/memory) active, or `runner_lock` held | nothing |
 
 Task-type slots come from that same `/status` (`host.slots`: testing, coding, research, total). The hub only hands a worker a task when that type still has room:
 
@@ -102,9 +102,11 @@ testing runs, live external heavy-job markers), and `host.limits` (its own
 
 Before an assignment (and before moving a lane) the hub, for each candidate:
 
-1. drops a worker not in `[hub.allowed_workers]` for the issue's repo slug or
-   class (`coding` / `proof` / `research`; absent keys allow everyone, and
-   when both a repo and a class list exist the worker must be in both);
+1. drops a worker not in `[hub.allowed_workers]` for the issue's repo (GitHub
+   slug or `[[repo]]` name) or class (`coding` / `proof` / `research`; absent
+   keys allow everyone, and when both a repo and a class list exist the worker
+   must be in both), and a worker that would never start the task (see
+   [Which worker can take a repo](#which-worker-can-take-a-repo));
 2. projects its 1-minute load plus the estimated cost of this task
    (`[hub.cost.<class>]`, default coding 4 cores / 4096 MiB, proof 3 cores /
    6144 MiB, research 0.5 core / 512 MiB) plus every hub lane it was handed
@@ -133,6 +135,39 @@ if the host got busy between assignment and start, instead of overloading it.
 laptop that only works 09:00-18:00).
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
+
+## Which worker can take a repo
+
+Two rules decide which workers are candidates for an issue of one repo. Both
+apply to a first assignment, an ack-timeout reassign, a failure move and
+`/hub reassign`.
+
+**The worker must be able to pick the label up.** The hub hands work over by
+label and the worker's own poller starts the task, so the hub reads each
+worker's `/status` and skips one that would never start it:
+
+| `/status` shows | Reason recorded |
+|---|---|
+| `github_auth.level` is `off` (GitHub intake and shadow both off) | `GitHub intake off` (the worker is blocked for every repo) |
+| no `repos` row with this GitHub slug | `has no [[repo]] for owner/repo` |
+| that row is disabled | `its [[repo]] for owner/repo is disabled` |
+| its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
+
+A proof worker that watches only one lane label gets only that lane. A worker
+whose `/status` has no `repos` list (older atr) is trusted as configured. The
+reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
+limits (rsmbp: GitHub intake off; …)`) and in `hub_placement`. Before this
+check such a lane was assigned, never acknowledged, and moved or released
+after `ack_timeout`.
+
+**`[hub.allowed_workers]` is the policy on top.** A repo with a list is only
+ever placed on the workers in it, and waits when none can take it. A worker
+label added by hand during an open cycle that names a worker outside the list
+is removed again (`worker_not_allowed` in `hub_events`); the cycle goes on
+unchanged. Lanes already running on a worker stay there when a list changes.
+The hub cannot stop a worker's own poller from starting an issue that someone
+labels `atr:<worker>` directly with no hub cycle open; what a worker may run
+at all is its own `[[repo]]` list.
 
 `runner_lock` (per worker, `runner_lock = true`): the hub treats a held lock as busy. The lock is read from the worker's own `/status` (`[host] runner_lock_path` on that host), never over SSH. The worker keeps honouring its lock locally whatever the hub does.
 
@@ -211,7 +246,7 @@ runner_lock = true
 # window = "08:00-20:00"          # display timezone; this is the default
 ```
 
-On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mini,atr:mini:ios,atr:mini:android`), never an intake label; `atr doctor` warns if it does.
+On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mini,atr:mini:ios,atr:mini:android`), never an intake label. Intake of a hub-routed repo is the hub's alone: when the config has `[hub] enabled = true` and the repo is one the hub watches, that host's GitHub poller leaves the intake labels alone even if the `[[repo]] label` lists them, so a task cannot start on the hub host behind the hub's back (or a second time, off a kept class label). `atr doctor` warns about the leftover label. A repo outside `[hub] repos` is polled as written. A separate worker service on the same host has its own config without `[hub]`; remove the intake label from its `[[repo]] label` by hand.
 
 ## Adding a worker
 
@@ -229,6 +264,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
+- `shared_config`: `null` unless `[shared_config]` is on. On a worker `{mode: "worker", hub_url, worker, version, revision, pulled, error, problems}` (the version of the hub's lists it applied); on the hub `{mode: "hub", version, revision, updated, classes, repos, workers, flagged}` with each worker's `state` (`local`, `in sync`, `drift`, `not following`, `unreachable`, `not checked`). See [hub-and-workers.md](hub-and-workers.md#shared-config).
 
 ## Security
 
@@ -239,7 +275,7 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Pushed worker events.** `src/tincan.rs` is send-only (`ask`/`ping`); atr has no Tincan receive path, and a hub-side listener would be a new mesh member, so `[hub] listen_agent` is parsed but unused. Outcomes come from polling `/status` only. Latency is `status_poll_interval`.
 - **Lane never started.** A hub-claimed lane whose worker never shows a task times out after `[hub] ack_timeout` (default 3m, checked at the status poll), is reassigned once with a `hub_events` record and `notify_agent` notice, or is released (`no ack`, label removed, urgent end-wake). Check `atr worker list` and the worker's `[[repo]] label`.
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
-- **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
+- **Repo-name matching.** The hub finds a lane's task by repo and issue number. The repo is the hub's `[[repo]] name`, the GitHub slug, or the name the worker's own `/status` `repos` row gives that slug, so the hub and a worker may name one GitHub repo differently (`atr` on the hub, `agent-task-runner` on the worker). A worker that reports no `repos` list (older atr) still needs the same name as the hub.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
 - **Read-only peers view** (`atr status --all`, dashboard) is not built; `atr worker list` is the view for now.
 - Class labels may be the intake labels themselves (`proof_class_label = "atr:test"`, `coding_class_label = "atr:code"`). The claim keeps that label until the cycle ends, then removes it. The worker's `[labels.<name>]` is what picks the provider list. An issue with more than one class or intake label is not claimed.

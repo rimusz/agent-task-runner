@@ -35,6 +35,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
 | `shadow token` | — | shadow on, no token | Any of `ATR_GH_TOKEN` / `ATR_SHADOW_GH_TOKEN` in `shadow.env` |
 | `shadow.env mode` | group/other can read it | — | `chmod 600 ~/.config/atr/shadow.env` |
+| `shared config`, `shared config drift` (only with `[shared_config]`) | worker: nothing pulled yet from the hub, the saved copy is old (the hub has not answered), or this host cannot follow part of the lists (no `[[provider]]` / no `[[repo]]` checkout for a shared entry, a local-only list). Hub: `serve` is on but `[hub]` is off | — | `atr config pull` on the worker prints why a pull fails; `atr config shared` lists what differs. See [hub-and-workers.md](hub-and-workers.md#shared-config) |
 | `cli <name>` | `--version` failed or needs login | CLI path missing | Sign in to the CLI / check it runs; install it or set `cli`. `ok` lines just show path and version. |
 | `expected_version` | — (info only) | — | Old config key, ignored since CLI version pins were removed; delete it from `[[provider]]` |
 | `repo_path`, `listen`, `system_prompt` | — | path missing / port busy | Fix the path, or stop whatever holds the port |
@@ -44,7 +45,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `telegram digest` | `daily_summary` is not `HH:MM` or `HH:MM <timezone>`, so no digest is sent (`ok` shows the time and the last day sent, or `off`) | — | `atr config set telegram.daily_summary "04:00 UTC"` |
 | `tincan` | — | enabled but `tincan` binary missing | install Agent Tincan or set `notify.tincan.bin` |
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
-| `tincan ping <agent>` | `slow`: ping exceeded the doctor budget (at least 20s, or `notify.tincan.timeout` if longer). `failed`: the ping exited non-zero or could not start | — | `tincan ping <agent>` by hand. `slow` is a long pong, not a dead relay |
+| `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
 | `mcp token`, `mcp http` | — | MCP on but no token | create `~/.config/atr/mcp.token` (0600) |
 | `atr on PATH` | `atr` not on PATH | — | re-run `install.sh` or add `~/.local/bin` to PATH |
 | `probe <name>` (`--probe` only) | replied, but the provider has no resume flag, so follow-ups start fresh | could not start, signed out / limit / error, timed out, no session id in the output, or the resumed turn did not recall the code word | Run the CLI by hand and sign in; a recall FAIL means follow-ups and retries lose context |
@@ -116,7 +117,7 @@ the ones a check needs in `[verify] pass_env` (CONFIG.md).
 
 **Task stays `queued` and `atr status` `why` says `waiting on class …` or `no provider left in class … (strict)`.** The task's label matches a `[labels.<name>]` with `strict = true`. atr will not use a provider outside that list. A listed provider is busy, cooling, or limited (`waiting on`), or every listed provider is disabled or missing its CLI (`no provider left`). `atr providers` and `atr doctor` show the list (`class atr:code (strict): claude > agy > grok > spark`). Doctor warns when a listed provider is disabled. Enable one, wait out the cooldown, or change the list with `atr config set labels.<name>.providers` / `.strict`. A non-strict list with nothing usable falls through to the global `[[provider]]` order instead of waiting.
 
-**Task stays `queued` and `why` says `waiting: heavy runs full (…)`, `waiting: CPU load …`, or `waiting: … slot full`.** The host is at a limit from `[host]`: heavy runs (`max_heavy`, counting live markers in `external_jobs_dir`), the load/memory gate, or a slot cap. The task starts by itself once there is room. `/status` `host.heavy.external_names` lists the markers that count; a marker whose pid has exited stops counting on its own. In hub mode, an issue that stays unclaimed with `hub waiting: … no worker under limits (…)` in `atr status` means every allowed worker would go over its load or memory limits with that task; the reason names each worker. Tune `[hub.cost]`, `[hub.allowed_workers]`, or the workers' `[host]` limits ([HUB.md](HUB.md#compute-aware-placement)).
+**Task stays `queued` and `why` says `waiting: heavy runs full (…)`, `waiting: CPU load …`, or `waiting: … slot full`.** The host is at a limit from `[host]`: heavy runs (`max_heavy`, counting live markers in `external_jobs_dir`), the load/memory gate, or a slot cap. The task starts by itself once there is room. `/status` `host.heavy.external_names` lists the markers that count; a marker whose pid has exited stops counting on its own. In hub mode, an issue that stays unclaimed with `hub waiting: … no worker under limits (…)` in `atr status` means every allowed worker would go over its load or memory limits with that task; the reason names each worker. Tune `[hub.cost]`, `[hub.allowed_workers]`, or the workers' `[host]` limits ([HUB.md](HUB.md#compute-aware-placement)). The same line names a worker the hub will not use for that repo at all: `GitHub intake off`, `has no [[repo]] for owner/repo`, `does not watch atr:<name> on owner/repo` (that worker's poller would never pick the label up; fix its `[github]` / `[[repo]] label`) or `not allowed for owner/repo <class>` (`[hub.allowed_workers]`). See [HUB.md](HUB.md#which-worker-can-take-a-repo).
 
 **Task stays `queued` with a retry time.** A transient provider error
 (overloaded, 429 without a parsed reset, 5xx, 408 / request timeout,
@@ -462,7 +463,9 @@ teammate via `tincan ask <agent> --notify`.
   joined a relay. Run `tincan join <code> --relay <url>` with
   `TINCAN_CONFIG` set to the same file, then `tincan ping <agent>`.
 - `atr doctor` → `tincan` (binary) and `tincan ping <agent>`. Missing binary
-  is FAIL; a failed ping is warn. Disabled is `ok disabled`.
+  is FAIL; an unreachable, refused, or unknown peer is warn (`failed`); a
+  ping accepted/queued by the relay that has not ponged within the budget is
+  `ok` (`slow`, not a warning). Disabled is `ok disabled`.
 - No pings: `default_agent` or `[labels.<name>] notify_agent` must be set;
   `events` defaults to finished/failed/needs_attention/stalled/cap_reached/
   review/held/cancelled (not every Telegram kind). Logs: `tincan event filtered`,
@@ -474,10 +477,12 @@ teammate via `tincan ask <agent> --notify`.
   kill is the whole process group, then the process is reaped, so a child
   of `tincan` does not stay running and the CLI does not stay a zombie.
   `atr doctor` pings run off the async worker (self-heal and `/doctor`
-  await doctor). Doctor does not use the 5s cap anymore: each ping waits
-  at least 20s, or `notify.tincan.timeout` if that is longer. The warn
-  line says `slow` when that budget elapses and `failed` when `tincan ping`
-  exits non-zero.
+  await doctor). Doctor does not use the 5s cap anymore: each ping passes
+  `--wait` of at least 20s, or `notify.tincan.timeout` if that is longer.
+  Reachable is `ok reachable`, an accepted/queued ping whose pong does not
+  arrive within the budget is `ok slow (...)` (not a warn), and an
+  unreachable relay, unknown/refused peer, or non-zero exit without
+  acceptance is warn `failed`.
 - Duplicate `finished` pings: Telegram reply delivery is Telegram-only;
   Tincan is notified once from the scheduler after output delivery (`pr=`
   included when atr opened a PR).

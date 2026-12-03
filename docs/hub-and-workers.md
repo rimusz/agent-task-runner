@@ -12,10 +12,12 @@ flowchart LR
   GH -->|worker label| W2[Worker m1]
   Hub -->|GET /status| W1
   Hub -->|GET /status| W2
+  W1 -.->|GET /shared-config, opt-in| Hub
+  W2 -.->|GET /shared-config, opt-in| Hub
   Hub -->|one end-wake| Tincan
 ```
 
-- **Hub**: one atr process. Reads intake labels, picks a named worker, writes its label, then follows that worker's `/status`. It has no LLM, runs no tasks and holds no worker token.
+- **Hub**: one atr process. Reads intake labels, picks a named worker, writes its label, then follows that worker's `/status`. It has no LLM, runs no tasks and holds no worker token. It can also own the provider class lists and the repo list for every machine ([Shared config](#shared-config)).
 - **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub.
 - **Single host (default)**: one `atr serve` is both (`--role both`). Nothing to change; it behaves as before.
 - **Split**: run the hub as its own service with `atr serve --role hub` (no scheduler, no GitHub polling of its own, no task runner), and each worker with `--role worker` (or the default `both`). A hub fix or restart then never waits for a runner to go idle.
@@ -91,6 +93,45 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
+## Keep a repo on named workers
+
+Example: all code work on the atr repo runs on the MacBook (`rsmbp`), and the
+Mini and M1 stay free for nixer-app.
+
+On the hub:
+
+```toml
+[hub]
+repos = ["nixer-app", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
+
+[hub.allowed_workers]
+atr = ["rsmbp"]                     # [[repo]] name or GitHub slug
+nixer-app = ["mini", "m1"]
+```
+
+On each worker, the `[[repo]] label` of a repo it should work on lists that
+worker's own labels (`atr:rsmbp` for coding; add `atr:<name>:ios,atr:<name>:android`
+for proof lanes), and GitHub intake is on. A worker that should not work on a
+repo simply has no `[[repo]]` for it, or no worker label on it. The worker
+never watches an intake label, so polling its own label does not bypass the
+hub.
+
+Then check:
+
+```sh
+atr doctor            # no `hub allowed_workers` or `hub repo …` warning
+atr worker list       # allowed: rimusz/agent-task-runner -> rsmbp
+atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reason per worker>
+atr hub cycles        # which worker each lane is on
+```
+
+What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
+
+- an issue of a listed repo is assigned, reassigned and moved only to workers in its list; with none available it waits, it does not spill over;
+- a worker whose `/status` shows GitHub intake off, no `[[repo]]` for that GitHub repo, or a label list without its hand-over label is never chosen, with or without a list;
+- on the hub host, the poller ignores hub intake labels on a hub-routed repo, so a leftover `label = "atr:code"` cannot start the task there;
+- the hub and a worker may use different `[[repo]] name`s for the same GitHub repo.
+
 ## Smart router
 
 When `[hub] enabled = true` (or `[hub.router] enabled = true`), the hub chooses provider, model, and worker per task from three local/read-only inputs (no new vendor API calls beyond the existing `plan_usage` meters):
@@ -127,13 +168,16 @@ hard = ["claude", "agy", "grok", "spark"]
 ## Operate
 
 ```sh
-atr worker list                 # live check: up/down, [draining], slots, auth
+atr worker list                 # live check: up/down, [draining], slots, auth; `allowed:` lines for [hub.allowed_workers]
 atr worker add --name m1 --status-url https://m1.example.ts.net/status
 atr worker drain --name m1      # no new lanes; in-flight lanes finish
 atr worker undrain --name m1
 atr worker remove --name m1     # entry only; host, token and tasks untouched
 atr hub cycles [--all] [--json] # list open (or all) hub cycles
 atr hub reset <repo>#<n>        # close a cycle and drop its rows
+atr config shared [--json]      # shared class lists and repo list: version, and which workers differ
+atr config class set atr:code claude grok --strict   # edit a shared class list (hub only)
+atr config pull                 # on a worker: pull the hub's lists now
 ```
 
 Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
@@ -152,6 +196,10 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | `/hub cycles` | lanes the hub follows, with worker, state and detail | no |
 | `/hub reassign <owner/repo> <issue>` | move the issue's still-assigned remote lanes to another worker on the next poll | yes |
 | `/hub reset <owner/repo> <issue>` | drop the hub's rows for the issue (labels stay; re-apply an intake label to restart) | yes |
+| `/config shared` (bare `/config` on a hub or a following worker) | shared config: version, class lists, repos, each worker's state | no |
+| `/config class set <label> <providers> [strict\|loose]` / `class remove <label>` | edit a shared class list on the hub | yes |
+| `/config repo add <owner/repo> <path> [name]` / `repo remove <name>` / `repo notify <name> <agent\|none>` | edit the shared repo list on the hub | yes |
+| `/config pull` | on a worker: pull the hub's lists now | no |
 
 ### Upgrade order
 
@@ -165,6 +213,7 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | Symptom | Cause and fix |
 |---|---|
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
+| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding` | No allowed worker can take it; the reason names each worker. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
@@ -172,6 +221,76 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | Reassign did nothing | Only lanes the hub claimed (not observed ones) and not on the local worker move; `/hub reassign` replies "no assigned lane". |
 | Drained worker still shows tasks | Intended: drain stops new lanes only. Cancel tasks on that host if you must stop them. |
 | No end-wake | `[notify.tincan] enabled = true` is required; `atr doctor`. |
+| `atr worker list` shows `config DRIFT: has <old> (hub <new>)` | The worker has not applied the hub's current lists. It clears by itself within the worker's `poll_interval`. If it stays, the line names why (`last pull failed: …`): run `atr config pull` on that worker; check `hub_url`, that the hub answers `curl <hub_url>/shared-config`, and that the hub name is in the hub's `allowed_hosts` when it is not a `.ts.net` name. |
+| `config NOT FOLLOWING: keeps its own lists` | That worker has no `[shared_config] hub_url` (or runs an atr older than this feature). Set it and restart or SIGHUP the worker. |
+| `GET …/shared-config: 404` on a worker | The hub does not serve: set `[shared_config] serve = true` in the **hub's** config. |
+| Worker in sync but `no [[provider]] here for: spark` / `no [[repo]] checkout here for: …` | The lists are applied, but this host cannot run that provider or has no checkout. Add the provider (`atr providers add`) or the checkout (`atr repos add <owner/repo> --path …`) on that worker. |
+
+## Shared config
+
+One copy of the provider class lists and the repo list for every machine. The hub owns it; workers pull it. Off by default.
+
+**What is shared** (taken from the hub's own config, nothing else is ever sent):
+
+- class lists: every `[labels.<name>]` that has `providers`, with its `strict` and `priority` (`atr:code`, `atr:test`, …);
+- repos: every enabled `[[repo]]` with a GitHub slug that the hub routes (`[hub] repos`, or all when that is empty): `name`, `github`, `notify_agent`, and the repo's `[hub.allowed_workers]` list when it has one;
+- each `[[worker]]` name and label, so a worker knows its own labels (`atr:<name>`, `:ios`, `:android`).
+
+**What stays on each machine:** slots (`[host]`), platforms, every path (`[[repo]] path`, worktrees), `[[provider]]` blocks (CLI, model, limits), tokens and all other settings. Tokens never leave their host.
+
+### Turn it on
+
+Hub config:
+
+```toml
+[shared_config]
+serve = true          # publish this config's class lists and repo list at GET /shared-config
+```
+
+Each worker's config:
+
+```toml
+[shared_config]
+hub_url = "https://hub.example.ts.net"   # the hub's atr (its listen address behind Tailscale Serve, or http://127.0.0.1:7421 on the same host)
+worker = "m1"                            # this host's [[worker]] name on the hub
+poll_interval = "60s"                    # default; minimum 1s
+```
+
+Restart (or SIGHUP) both. `GET /shared-config` is read-only JSON, served like `/status` (tailnet only, no token) and holds no secret. Keep the hub's `listen` on loopback: a worker on another host reaches it through Tailscale Serve on the hub host, the same way the hub reaches a worker's `/status` (for a hub on `127.0.0.1:7421` beside a worker that already uses port 443: `tailscale serve --bg --https=8443 http://127.0.0.1:7421`, then `hub_url = "https://<hub-host>.<tailnet>.ts.net:8443"`; see [REMOTE-ACCESS.md](REMOTE-ACCESS.md)).
+
+### How it rolls out
+
+1. Edit the lists **on the hub**: `atr config class set <label> <providers…> [--strict|--loose]`, `atr config class remove <label>`, `atr repos add|rm`, `atr config set repo.<name>.notify_agent <agent>`, or the same from Telegram (`/config class …`, `/config repo …`). Editing `[labels.<name>]` or `[[repo]]` in the hub's file by hand and sending SIGHUP works too.
+2. The hub's **version** is a hash of the lists (12 hex characters); the same lists always give the same version. A revision number counts each change (`rev 7 a1b2c3d4e5f6`); the hub keeps it in its state db (`meta` keys `shared_config_version`, `shared_config_revision`, `shared_config_updated`).
+3. Each worker asks the hub on start and every `poll_interval`. A new version is saved next to the worker's state db (`<state db name>.shared-config.json`) and the worker reloads its config. No restart.
+4. A worker that restarts while the hub is down uses that saved copy.
+5. The worker reports the version it applied in its `/status`. The hub compares: `atr worker list`, `atr status`, the dashboard banner and `/config shared` name every worker that differs.
+
+### What a worker does with it
+
+- Class lists replace the worker's own `[labels.<name>] providers`, `strict` and `priority`. Other keys of that label (`run_timeout`, `liveness_paths`, …) stay local. The worker's config file is not rewritten.
+- A class list the worker has but the hub does not is kept and reported (`local-only class list: …`); remove it from the worker's file, or add it on the hub.
+- A provider in a shared list that the worker has no `[[provider]]` for is skipped when a task starts, and reported (`no [[provider]] here for: spark`).
+- A repo is matched by its GitHub slug. The worker takes `notify_agent` from the hub and, when `worker` is set, its own label list (`atr:m1,atr:m1:ios,atr:m1:android`), which replaces that `[[repo]] label`. Name and path stay local.
+- A shared repo with no `[[repo]]` on the worker is reported (`no [[repo]] checkout here for: …`). The worker does not clone it; run `atr repos add <owner/repo> --path <dir>` there. A repo the hub keeps on other workers (`[hub.allowed_workers]`) is not reported on a worker that set `worker` and is not in that list. A local repo the hub does not list is kept and reported.
+- Editing the lists on a worker is refused (`edit the lists on the hub`).
+
+### Check it
+
+```sh
+atr config shared        # hub: version, lists, every worker's state. Worker: the copy it applied and what it cannot follow
+atr worker list          # hub: `config in sync` / `config DRIFT: has <v> (hub <v>)` / `config NOT FOLLOWING` per worker
+atr doctor               # `shared config` line on both sides; warnings for drift, a stale copy, or nothing pulled yet
+atr config pull          # worker: pull now
+curl -s <hub_url>/shared-config
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `[shared_config] serve` | `false` | Hub: publish the lists at `/shared-config`. |
+| `[shared_config] hub_url` | empty | Worker: base URL of the hub. Empty = keep local lists. Cannot be set together with `serve`. |
+| `[shared_config] worker` | empty | Worker: its `[[worker]] name` on the hub. Empty = repo labels stay local. |
+| `[shared_config] poll_interval` | `60s` | Worker: how often to ask the hub. |
 
 ## Hub database tables
 
@@ -182,8 +301,8 @@ SQLite `state_db` of the hub process:
 | `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`/`expired`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here), `head_sha`, `labels_sig`, `route_reason` |
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
-| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`) |
+| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
 
 ## Not built yet
 
-Tracked in issue #177 and its scope comments: one hub dashboard for all workers (health cards, task groups, usage bars) replacing the per-machine pages; a hub-owned shared config (provider lists, repo list) pushed to workers with drift flags; `/config` in Telegram for those lists. Today each machine keeps its own dashboard and its own provider/repo lists; keep them identical by hand.
+Tracked in issue #177 and its scope comments: one hub dashboard for all workers (health cards, task groups, usage bars) replacing the per-machine pages. Each machine still serves its own dashboard. For the shared config: workers do not clone a repo the hub adds (they report the missing checkout), and the version reaches a worker by its own poll, not by a push.

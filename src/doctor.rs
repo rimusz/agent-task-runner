@@ -450,6 +450,7 @@ pub async fn run_with_listen(
     }
     mcp_check(&mut checks, cfg);
     path_check(&mut checks);
+    shared_config_check(&mut checks, cfg);
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -1696,6 +1697,99 @@ pub(crate) fn cache_miss_checks_with_db(
     }
 }
 
+/// `[shared_config]`: what the hub publishes, or what this worker applied.
+/// Silent when the feature is off. Reads the config and the cache file only.
+fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let sc = &cfg.shared_config;
+    if sc.serve {
+        let doc = crate::shared_config::Published::from_config(cfg);
+        push(
+            checks,
+            "shared config",
+            Status::Ok,
+            format!(
+                "hub: version {} ({} class list(s), {} repo(s)) served at {}",
+                doc.version,
+                doc.classes.len(),
+                doc.repos.len(),
+                crate::shared_config::ROUTE
+            ),
+            Some("`atr worker list` shows which workers differ".into()),
+        );
+        if !cfg.hub.enabled {
+            push(
+                checks,
+                "shared config hub",
+                Status::Warn,
+                "[shared_config] serve is on but [hub] is off, so nothing tracks worker drift"
+                    .into(),
+                Some("set hub.enabled = true, or drop [shared_config] serve".into()),
+            );
+        }
+        return;
+    }
+    if !sc.follows() {
+        return;
+    }
+    let Some(a) = &cfg.shared_applied else {
+        push(
+            checks,
+            "shared config",
+            Status::Warn,
+            format!(
+                "nothing pulled yet from {}; this host still uses its own lists",
+                sc.hub_url
+            ),
+            Some("run `atr config pull` to see why".into()),
+        );
+        return;
+    };
+    let age = crate::rfc3339::parse(&a.fetched)
+        .map(|t| jiff::Timestamp::now().duration_since(t).as_secs().max(0) as u64);
+    let stale = age.is_some_and(|s| s > sc.poll_interval.as_secs().saturating_mul(10).max(600));
+    push(
+        checks,
+        "shared config",
+        if stale { Status::Warn } else { Status::Ok },
+        format!(
+            "{} from {} ({} class list(s), {} repo(s)); pulled {}",
+            crate::shared_config::version_label(&a.version, a.revision),
+            sc.hub_url,
+            a.classes,
+            a.repos,
+            match age {
+                Some(s) => format!(
+                    "{} ago",
+                    crate::duration::format_duration(std::time::Duration::from_secs(s))
+                ),
+                None => "at an unknown time".into(),
+            }
+        ),
+        stale.then(|| "the hub has not answered for a while; run `atr config pull`".into()),
+    );
+    if !a.overridden_classes.is_empty() {
+        push(
+            checks,
+            "shared config lists",
+            Status::Ok,
+            format!(
+                "the hub's list replaces this file's [labels.<name>] providers for: {}",
+                a.overridden_classes.join(", ")
+            ),
+            None,
+        );
+    }
+    for p in a.problems() {
+        push(
+            checks,
+            "shared config drift",
+            Status::Warn,
+            p,
+            Some("see docs/hub-and-workers.md, Shared config".into()),
+        );
+    }
+}
+
 /// `[hub]` / `[[worker]]` health. Remote workers are read from their
 /// `/status` through `fetch` (injected for tests). A `daytime_only` worker
 /// that is off outside its window is a warning, never a failure.
@@ -1735,21 +1829,31 @@ fn hub_check(
             Some("set notify.tincan.enabled = true".into()),
         );
     }
-    // The hub's own poller must not also take the intake label.
+    // Intake of a hub-routed repo is the hub's: the local poller leaves the
+    // intake labels alone, so one in the [[repo]] label list does nothing.
     for r in cfg.enabled_watch_repos() {
-        let hub_repo = cfg.hub.repos.is_empty() || cfg.hub.repos.contains(&r.name);
-        if hub_repo && r.labels().iter().any(|l| cfg.hub.intake_labels.contains(l)) {
+        if cfg.poll_labels(&r).len() < r.labels().len() {
             push(
                 checks,
                 &format!("hub repo {}", r.name),
                 Status::Warn,
                 format!(
-                    "[[repo]] label {:?} contains a hub intake label; the local poller would start the task itself",
+                    "[[repo]] label {:?} contains a hub intake label; the hub routes this repo, so the local poller ignores that label",
                     r.label
                 ),
                 Some("the [[repo]] label list should hold only this worker's atr:<name> labels".into()),
             );
         }
+    }
+    let problems = cfg.hub_allowed_problems();
+    if !problems.is_empty() {
+        push(
+            checks,
+            "hub allowed_workers",
+            Status::Warn,
+            problems.join("; "),
+            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research; values are [[worker]] names".into()),
+        );
     }
     let hm = cfg.display_timezone.now_local_hm();
     for w in cfg.workers.iter().filter(|w| w.enabled) {
@@ -1879,6 +1983,14 @@ fn doctor_tincan_ping_timeout(configured: std::time::Duration) -> std::time::Dur
     configured.max(std::time::Duration::from_secs(20))
 }
 
+fn format_ping_waited(timeout: std::time::Duration) -> String {
+    if timeout < std::time::Duration::from_secs(1) {
+        format!("{}ms", timeout.as_millis())
+    } else {
+        crate::duration::format_duration(timeout)
+    }
+}
+
 fn push_tincan_ping(
     checks: &mut Vec<Check>,
     bin: &str,
@@ -1887,30 +1999,27 @@ fn push_tincan_ping(
     scrub: &[String],
 ) {
     let name = format!("tincan ping {agent}");
-    match crate::tincan::run_tincan(bin, &crate::tincan::ping_args(agent), timeout, scrub) {
-        Ok(_) => push(checks, &name, Status::Ok, "reachable".into(), None),
-        Err(e) => {
-            let msg = e.to_string();
-            // `run_tincan` says "timed out after …" when the budget elapses,
-            // and "exited …" / "spawn …" when the ping itself failed.
-            let slow = msg.contains("timed out");
-            let kind = if slow { "slow" } else { "failed" };
-            let hint = if slow {
-                let waited = crate::duration::format_duration(timeout);
-                format!(
-                    "tincan ping {agent} was slow (over {waited}); a pong often takes 10–12s. Retry `tincan ping {agent}`, or raise notify.tincan.timeout if it is already above 20s"
-                )
-            } else {
-                format!(
-                    "tincan ping {agent} failed; check Agent Tincan login and that this host can reach {agent}"
-                )
+    match crate::tincan::ping_peer(bin, agent, timeout, scrub) {
+        crate::tincan::PingOutcome::Reachable => {
+            push(checks, &name, Status::Ok, "reachable".into(), None);
+        }
+        crate::tincan::PingOutcome::Slow { request_id, .. } => {
+            let waited = format_ping_waited(timeout);
+            let detail = match request_id {
+                Some(id) => format!("slow (request {id} queued; no pong within {waited})"),
+                None => format!("slow (accepted/queued; no pong within {waited})"),
             };
+            push(checks, &name, Status::Ok, detail, None);
+        }
+        crate::tincan::PingOutcome::Failed { detail } => {
             push(
                 checks,
                 &name,
                 Status::Warn,
-                format!("{kind}: {msg}"),
-                Some(hint),
+                format!("failed: {detail}"),
+                Some(format!(
+                    "tincan ping {agent} failed; check Agent Tincan login and that this host can reach {agent}"
+                )),
             );
         }
     }
@@ -2396,6 +2505,25 @@ window = "00:00-00:01"
     }
 
     #[test]
+    fn hub_check_warns_on_an_allowed_workers_list_that_cannot_work() {
+        let mut cfg = hub_cfg("");
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
+        assert!(checks.iter().all(|c| c.name != "hub allowed_workers"));
+        cfg.hub
+            .allowed_workers
+            .insert("nope/missing".into(), vec!["ghost".into()]);
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
+        let c = checks
+            .iter()
+            .find(|c| c.name == "hub allowed_workers")
+            .expect("a warn line");
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.contains("nope/missing"), "{}", c.detail);
+    }
+
+    #[test]
     fn invalid_timezone_warns_in_doctor() {
         let (_dir, cfg, _path) = mini_cfg("[ui]\ntimezone = \"Nope/Zone\"\n");
         let mut checks = Vec::new();
@@ -2582,52 +2710,180 @@ default_agent = "nixer"
         );
     }
 
-    #[test]
-    fn tincan_ping_slow_warns_slow_and_failure_says_failed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let slow = tmp.path().join("slow-tincan");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\nexit 0\n").unwrap();
+    fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&slow).unwrap().permissions();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(&slow, perms).unwrap();
+            std::fs::set_permissions(&p, perms).unwrap();
         }
+        p.display().to_string()
+    }
+
+    #[test]
+    fn tincan_ping_queued_slow_is_ok_and_refused_or_unknown_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Accepted/queued timeout matching real `tincan 0.31.0` stderr.
+        let queued_slow = write_exec_script(
+            tmp.path(),
+            "queued-slow",
+            r#"#!/bin/sh
+echo 'tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
+exit 1
+"#,
+        );
         let mut checks = Vec::new();
         push_tincan_ping(
             &mut checks,
-            &slow.display().to_string(),
+            &queued_slow,
+            "nixer",
+            std::time::Duration::from_secs(20),
+            &[],
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
+        assert!(checks[0].detail.starts_with("slow"), "{}", checks[0].detail);
+        assert!(
+            checks[0].detail.contains("900722e81e91cdc4b714"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(checks[0].hint.is_none(), "{:?}", checks[0].hint);
+        let report = Report {
+            problems: checks.iter().filter(|c| c.status != Status::Ok).count(),
+            checks,
+        };
+        assert_eq!(report.problems(), 0);
+
+        // 2. Accepted/queued message printed before outer kill timeout.
+        let slow_killed = write_exec_script(
+            tmp.path(),
+            "slow-killed",
+            "#!/bin/sh\necho 'request queued' >&2\nsleep 30\nexit 0\n",
+        );
+        let mut checks = Vec::new();
+        push_tincan_ping(
+            &mut checks,
+            &slow_killed,
             "nixer",
             std::time::Duration::from_millis(200),
             &[],
         );
-        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
+        assert!(checks[0].detail.starts_with("slow"), "{}", checks[0].detail);
+        assert!(checks[0].hint.is_none(), "{:?}", checks[0].hint);
+
+        // 3. Unknown peer still warns.
+        let unknown = write_exec_script(
+            tmp.path(),
+            "unknown-peer",
+            "#!/bin/sh\necho 'tincan: relay: no such agent: nixer (HTTP 404)' >&2\nexit 1\n",
+        );
+        let mut checks = Vec::new();
+        push_tincan_ping(
+            &mut checks,
+            &unknown,
+            "nixer",
+            std::time::Duration::from_secs(2),
+            &[],
+        );
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
-            checks[0].detail.starts_with("slow:"),
+            checks[0].detail.starts_with("failed:"),
             "{}",
             checks[0].detail
         );
         assert!(
-            checks[0].hint.as_deref().unwrap_or("").contains("slow"),
+            checks[0].detail.contains("no such agent"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0]
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("Agent Tincan login"),
             "{:?}",
             checks[0].hint
         );
 
-        let bad = tmp.path().join("bad-tincan");
-        std::fs::write(&bad, "#!/bin/sh\nexit 2\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&bad).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&bad, perms).unwrap();
-        }
+        // 4. Connection refused still warns.
+        let refused = write_exec_script(
+            tmp.path(),
+            "refused-tincan",
+            r#"#!/bin/sh
+echo 'tincan: Post "http://100.117.255.7:8077/v1/send": dial tcp 100.117.255.7:8077: connect: connection refused' >&2
+exit 1
+"#,
+        );
         let mut checks = Vec::new();
         push_tincan_ping(
             &mut checks,
-            &bad.display().to_string(),
+            &refused,
+            "nixer",
+            std::time::Duration::from_secs(2),
+            &[],
+        );
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(
+            checks[0].detail.starts_with("failed:"),
+            "{}",
+            checks[0].detail
+        );
+
+        // 5. Relay `/v1/send` timeout (never queued) still warns.
+        let send_timeout = write_exec_script(
+            tmp.path(),
+            "send-timeout",
+            r#"#!/bin/sh
+echo 'tincan: Post "http://100.117.255.7:8077/v1/send": context deadline exceeded' >&2
+exit 1
+"#,
+        );
+        let mut checks = Vec::new();
+        push_tincan_ping(
+            &mut checks,
+            &send_timeout,
+            "nixer",
+            std::time::Duration::from_secs(2),
+            &[],
+        );
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(
+            checks[0].detail.starts_with("failed:"),
+            "{}",
+            checks[0].detail
+        );
+
+        // 6. Silent hang still warns.
+        let silent_hang =
+            write_exec_script(tmp.path(), "silent-hang", "#!/bin/sh\nsleep 30\nexit 0\n");
+        let mut checks = Vec::new();
+        push_tincan_ping(
+            &mut checks,
+            &silent_hang,
+            "nixer",
+            std::time::Duration::from_millis(200),
+            &[],
+        );
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(
+            checks[0].detail.starts_with("failed:"),
+            "{}",
+            checks[0].detail
+        );
+
+        // 7. Plain non-zero exit still warns.
+        let bad = write_exec_script(tmp.path(), "bad-tincan", "#!/bin/sh\nexit 2\n");
+        let mut checks = Vec::new();
+        push_tincan_ping(
+            &mut checks,
+            &bad,
             "nixer",
             std::time::Duration::from_secs(2),
             &[],
@@ -2647,6 +2903,31 @@ default_agent = "nixer"
             "{:?}",
             checks[0].hint
         );
+
+        // 8. Legacy `tincan` without `--wait` falls back to `tincan ping <agent>`.
+        let legacy = write_exec_script(
+            tmp.path(),
+            "legacy-tincan",
+            r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "--wait" ]; then
+        echo "Error: unknown flag: --wait" >&2
+        exit 1
+    fi
+done
+exit 0
+"#,
+        );
+        let mut checks = Vec::new();
+        push_tincan_ping(
+            &mut checks,
+            &legacy,
+            "nixer",
+            std::time::Duration::from_secs(2),
+            &[],
+        );
+        assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
+        assert_eq!(checks[0].detail, "reachable");
     }
 
     #[tokio::test]
@@ -3430,5 +3711,80 @@ kind = "cursor"
         assert_eq!(cursor.status, Status::Ok, "{}", cursor.detail);
         assert!(cursor.detail.contains("unknown"), "{}", cursor.detail);
         assert!(!cursor.detail.contains("avoidable"), "{}", cursor.detail);
+    }
+
+    #[test]
+    fn shared_config_check_is_silent_off_and_warns_until_a_worker_follows() {
+        const P: &str = "[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+        let cfg = |body: &str| crate::config::parse_config_toml(&format!("{P}{body}")).unwrap();
+        let run = |c: &Config| {
+            let mut checks = Vec::new();
+            shared_config_check(&mut checks, c);
+            checks
+        };
+        assert!(run(&cfg("")).is_empty(), "off: no line at all");
+
+        // Hub: one line; a second, warning one when [hub] is off.
+        let checks = run(&cfg(
+            "[shared_config]\nserve = true\n[labels.x]\nproviders = [\"claude\"]\n",
+        ));
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(
+            checks[0]
+                .detail
+                .contains("(1 class list(s), 0 repo(s)) served at /shared-config"),
+            "{}",
+            checks[0].detail
+        );
+        assert_eq!(checks[1].status, Status::Warn);
+        assert!(checks[1].detail.contains("[hub] is off"));
+        let on = run(&cfg(
+            "[shared_config]\nserve = true\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n",
+        ));
+        assert_eq!(on.len(), 1);
+
+        // Worker: nothing pulled yet is a warning, not a failure.
+        let mut w = cfg("[shared_config]\nhub_url = \"http://127.0.0.1:9\"\n[labels.x]\nproviders = [\"claude\"]\n");
+        let checks = run(&w);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(checks[0]
+            .detail
+            .contains("nothing pulled yet from http://127.0.0.1:9"));
+
+        // Applied a moment ago, with one thing this host cannot follow.
+        w.shared_applied = Some(crate::shared_config::Applied {
+            version: "a1b2c3d4e5f6".into(),
+            revision: 3,
+            fetched: crate::rfc3339::secs(jiff::Timestamp::now()),
+            classes: 2,
+            repos: 1,
+            missing_providers: vec!["spark".into()],
+            overridden_classes: vec!["x".into()],
+            ..Default::default()
+        });
+        let checks = run(&w);
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(
+            checks[0].detail.starts_with(
+                "rev 3 a1b2c3d4e5f6 from http://127.0.0.1:9 (2 class list(s), 1 repo(s)); pulled "
+            ),
+            "{}",
+            checks[0].detail
+        );
+        assert!(checks[1]
+            .detail
+            .contains("replaces this file's [labels.<name>] providers for: x"));
+        assert_eq!(checks[2].status, Status::Warn);
+        assert_eq!(checks[2].detail, "no [[provider]] here for: spark");
+
+        // The hub has not answered for a long time: the copy is stale.
+        w.shared_applied.as_mut().unwrap().fetched = "2026-01-01T00:00:00Z".into();
+        let checks = run(&w);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(checks[0]
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("atr config pull"));
     }
 }

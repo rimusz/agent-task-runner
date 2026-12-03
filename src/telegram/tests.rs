@@ -3942,3 +3942,159 @@ github = "acme/app"
     assert!(text.contains("Providers"), "{text}");
     assert!(!text.contains("idle="), "{text}");
 }
+
+const SHARED_HUB_EXTRA: &str = r#"
+[shared_config]
+serve = true
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+[labels."atr:code"]
+providers = ["claude"]
+[[repo]]
+name = "app"
+path = "{root}"
+github = "acme/app"
+label = "atr:mini"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#;
+
+#[test]
+fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(SHARED_HUB_EXTRA);
+    let version = |s: &Shared| {
+        crate::shared_config::Published::from_config(&s.config.read().unwrap()).version
+    };
+    let v1 = version(&shared);
+    for cmd in ["/config shared", "/config"] {
+        let o = handle_update(&shared, &tg_msg(cmd)).unwrap().remove(0);
+        assert!(
+            o.text
+                .contains(&format!("shared config {v1} (this host is the hub)")),
+            "{cmd}: {}",
+            o.text
+        );
+        assert!(o.text.contains("class atr:code: claude"), "{}", o.text);
+        assert!(o.text.contains("app  acme/app"), "{}", o.text);
+        assert!(o.text.contains("mini  local"), "{}", o.text);
+        assert!(o.markup.is_none(), "showing needs no confirm");
+    }
+
+    let o = handle_update(
+        &shared,
+        &tg_msg("/config class set atr:code grok,claude strict"),
+    )
+    .unwrap()
+    .remove(0);
+    assert!(
+        o.text
+            .contains("Set class atr:code?\nclaude → grok > claude (strict)"),
+        "{}",
+        o.text
+    );
+    assert_eq!(version(&shared), v1, "nothing changes before Confirm");
+    let out = tap(&shared, &confirm_id(&o)).text;
+    let v2 = version(&shared);
+    assert_ne!(v1, v2);
+    assert!(out.contains(&format!("shared config is now {v2}")), "{out}");
+    assert_eq!(
+        shared.config.read().unwrap().class_lists()[0].line(),
+        "class atr:code (strict): grok > claude"
+    );
+
+    // A name that is no [[provider]] never reaches a Confirm card.
+    let o = handle_update(&shared, &tg_msg("/config class set atr:code nope"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.markup.is_none() && o.text.contains("is not a [[provider]]"),
+        "{}",
+        o.text
+    );
+
+    let o = handle_update(&shared, &tg_msg("/config repo notify app termo"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("Set repo.app.notify_agent?"), "{}", o.text);
+    tap(&shared, &confirm_id(&o));
+    assert_eq!(shared.config.read().unwrap().repos[0].notify_agent, "termo");
+    assert_ne!(version(&shared), v2, "the repo list is versioned too");
+
+    let o = handle_update(&shared, &tg_msg("/config class remove atr:code"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("Remove class atr:code?"), "{}", o.text);
+    tap(&shared, &confirm_id(&o));
+    assert!(shared.config.read().unwrap().class_lists().is_empty());
+
+    let o = handle_update(&shared, &tg_msg("/config repo remove ghost"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("unknown repo ghost"), "{}", o.text);
+    let o = handle_update(&shared, &tg_msg("/config repo remove app"))
+        .unwrap()
+        .remove(0);
+    tap(&shared, &confirm_id(&o));
+    assert!(shared.config.read().unwrap().repos.is_empty());
+
+    let o = handle_update(&shared, &tg_msg("/config class"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.starts_with("usage: /config shared"), "{}", o.text);
+}
+
+#[test]
+fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    // Plain host: bare /config is still the usage line.
+    let plain = harness_shared();
+    let o = handle_update(&plain, &tg_msg("/config")).unwrap().remove(0);
+    assert!(o.text.starts_with("usage:"), "{}", o.text);
+    let o = handle_update(&plain, &tg_msg("/config shared"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.starts_with("shared config: off"), "{}", o.text);
+
+    let shared = harness_shared_with(
+        "[shared_config]\nhub_url = \"http://127.0.0.1:9\"\n[labels.\"atr:code\"]\nproviders = [\"claude\"]\n",
+    );
+    for cmd in [
+        "/config class set atr:code claude",
+        "/config class remove atr:code",
+        "/config repo add acme/app /tmp/app",
+        "/config repo remove app",
+        "/config repo notify app termo",
+    ] {
+        let o = handle_update(&shared, &tg_msg(cmd)).unwrap().remove(0);
+        assert!(
+            o.markup.is_none() && o.text.contains("edit the lists on the hub"),
+            "{cmd}: {}",
+            o.text
+        );
+    }
+    let o = handle_update(&shared, &tg_msg("/config shared"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text
+            .contains("nothing pulled yet from http://127.0.0.1:9"),
+        "{}",
+        o.text
+    );
+    // Nothing listens there: the pull reports the failure, it does not hang or panic.
+    let o = handle_update(&shared, &tg_msg("/config pull"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text
+            .starts_with("pull failed: GET http://127.0.0.1:9/shared-config"),
+        "{}",
+        o.text
+    );
+}
