@@ -27,6 +27,34 @@ impl Db {
             Self::migrate_v5(&conn)?;
             conn.pragma_update(None, "user_version", 5i64)?;
         }
+        if version < 6 {
+            Self::migrate_v6(&conn)?;
+            conn.pragma_update(None, "user_version", 6i64)?;
+        }
+        Ok(())
+    }
+
+    /// Add `route_reason` to `tasks` and `hub_lanes` (#197 smart router).
+    /// Idempotent via `PRAGMA table_info`.
+    fn migrate_v6(conn: &Connection) -> Result<()> {
+        for table in ["tasks", "hub_lanes"] {
+            let mut have = std::collections::HashSet::new();
+            {
+                let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+                for name in rows {
+                    have.insert(name?);
+                }
+            }
+            if !have.contains("route_reason") {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE {table} ADD COLUMN route_reason TEXT NOT NULL DEFAULT ''"
+                    ),
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -497,6 +525,10 @@ impl Db {
             [],
         );
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN liveness_paths TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN route_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS owners (
@@ -545,6 +577,7 @@ impl Db {
                 updated TEXT NOT NULL,
                 head_sha TEXT NOT NULL DEFAULT '',
                 labels_sig TEXT NOT NULL DEFAULT '',
+                route_reason TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (repo, issue, lane)
             );
             CREATE TABLE IF NOT EXISTS hub_wakes (

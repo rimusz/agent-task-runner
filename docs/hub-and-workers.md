@@ -82,10 +82,47 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 | `[hub] cycle_max_age` | `6h` | Open cycles older than this close as `expired` and release labels. `0` = off. |
 | `[hub] poll_interval` / `status_poll_interval` | `60s` / `2m` | Intake poll and worker `/status` poll. The ack is checked at the status poll, so the effective wait is `ack_timeout` rounded up to the next poll. |
 | `[hub] retry_once` | `true` | One retry (local) or move (remote) per lane. |
+| `[hub.router] enabled` | follows `[hub] enabled` | Smart router (difficulty tiers, multi-window quota, host load). |
+| `[hub.router] spark_provider` | `"spark"` | Free Spark DeepSeek provider promoted first for `easy` / monitoring tasks. |
+| `[hub.router] quota_threshold` | `0.90` | Fallback per-window quota skip threshold (`0..=1`) when a provider does not set `skip_at`. |
+| `[hub.router.tiers]` | `easy = ["spark"]` | Optional `easy` / `normal` / `hard` preferred provider lists (reorders only within the class list). |
 | `[[worker]] drain` | `false` | No new lanes; in-flight lanes still finish. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
+
+## Smart router
+
+When `[hub] enabled = true` (or `[hub.router] enabled = true`), the hub chooses provider, model, and worker per task from three local/read-only inputs (no new vendor API calls beyond the existing `plan_usage` meters):
+
+1. **Task difficulty tier (`easy` / `normal` / `hard`).**
+   - Explicit `difficulty:<tier>` or `tier:<tier>` labels override classification.
+   - Otherwise monitoring/research/easy work (`research_labels`, or labels such as `easy`, `monitoring`, `digest`, `status`, `chore`, `trivial`, `mechanical`, `docs`, plus `[hub.router] easy_labels`) classifies as `easy`; `proof` classifies as `normal`; `coding` classifies as `hard`.
+   - `easy` promotes `[hub.router] spark_provider` (default `spark`, the free Spark DeepSeek endpoint) first **within what the task's class list allows**. `hard` keeps the class provider list verbatim. The router never adds a provider outside the class list.
+   - **Retry escalation:** each retry or move escalates one tier (`easy` -> `normal` -> `hard`), moving failed easy work off Spark onto paid providers automatically.
+2. **Quota left in every window.**
+   - Checks every active quota window a provider reports (`plan_usage` meters, stored `provider_usage`, and `[[provider.quota]]`), including both the 5-hour rolling window and the weekly / 7-day window (Claude `5h`/`7d`, agy `gemini_5h`/`gemini_7d` & `claude_gpt_5h`/`claude_gpt_7d`, Grok Build `weekly`).
+   - Any active window at or above its threshold (`skip_at`, else `[hub.router] quota_threshold`, default `0.90`) skips that provider for new tasks and records which window tripped.
+   - Providers with `unknown` usage (such as Spark or unprobed meters) are never skipped on that basis. Already-reset windows (`resets_at <= now`) are not skipped.
+   - **`agy` model chain stays unchanged:** primary model id `gemini-pro-orchestrator-neon` (Gemini family, not the display label "Orchestrator (Neon)") -> `agy`'s Claude fallback models (`claude-sonnet-5-5-medium`, `claude-opus-5-5-medium`) -> next provider. `agy` has no OpenAI models and any OpenAI id is excluded.
+3. **Host load (#185 compute-aware admission).**
+   - Reuses #185 projection (`load_per_core`, free memory, heavy-run cap, `[hub.allowed_workers]`). A worker over its limits is skipped; when every eligible worker is over its limits the issue stays queued/unclaimed with a visible reason naming each worker.
+
+**Strict pins always win:** `provider:` / `model:` labels, `--provider`, `--model`, and compare-arm pins bypass the router completely and record `strict pin: ... (router bypassed; host: ...)`. One writer per branch is unchanged.
+
+**Visibility:** every decision stores a one-line reason (tier, windows checked / skipped, host load) in SQLite (`tasks.route_reason` and `hub_lanes.route_reason`) and surfaces it in `atr tasks <key>`, `atr hub cycles`, `/status`, and `dashboard.json` (`route_reason` on tasks and top-level `hub_routing`).
+
+```toml
+[hub.router]
+spark_provider = "spark"
+quota_threshold = 0.90
+easy_labels = ["digest", "status-check"]
+
+[hub.router.tiers]
+easy = ["spark", "grok", "agy", "claude"]
+normal = ["claude", "grok", "agy", "spark"]
+hard = ["claude", "agy", "grok", "spark"]
+```
 
 ## Operate
 
@@ -140,11 +177,11 @@ SQLite `state_db` of the hub process:
 
 | Table | Holds |
 |---|---|
-| `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`/`expired`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here), `head_sha`, `labels_sig` |
+| `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`/`expired`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here), `head_sha`, `labels_sig`, `route_reason` |
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
 | `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`) |
 
 ## Not built yet
 
-Tracked in issue #177 and its scope comments: one hub dashboard for all workers (health cards, task groups, usage bars) replacing the per-machine pages; a hub-owned shared config (provider lists, repo list) pushed to workers with drift flags; difficulty-based provider routing with a Spark (DeepSeek) first tier; `/config` in Telegram for those lists. Today each machine keeps its own dashboard and its own provider/repo lists; keep them identical by hand.
+Tracked in issue #177 and its scope comments: one hub dashboard for all workers (health cards, task groups, usage bars) replacing the per-machine pages; a hub-owned shared config (provider lists, repo list) pushed to workers with drift flags; `/config` in Telegram for those lists. Today each machine keeps its own dashboard and its own provider/repo lists; keep them identical by hand.

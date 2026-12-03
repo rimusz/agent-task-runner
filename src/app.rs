@@ -870,6 +870,7 @@ impl Shared {
                     "retry_next_at": t.retry_next_at,
                     "retry_reason": t.retry_reason,
                     "hold_reason": t.hold_reason,
+                    "route_reason": t.route_reason,
                     "updated": t.updated,
                 }),
                 t,
@@ -982,6 +983,8 @@ impl Shared {
             "groups": groups,
             "host": host,
             "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
+            "hub_routing": cfg.hub.enabled.then(crate::hub::router::status_json),
+            "plan_usage": crate::plan_usage::cached_rows(),
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "retry": {
@@ -1434,6 +1437,9 @@ pub fn print_tasks(
             tz.format_str(&t.updated)
         );
         if verbose {
+            if !t.route_reason.is_empty() {
+                println!("route\t{}\t{}", t.key, t.route_reason);
+            }
             if let Some(h) = t.handoff.as_deref().filter(|s| !s.is_empty()) {
                 println!("pending_handoff\t{}\n{h}", t.key);
             }
@@ -1464,6 +1470,9 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     ));
     if !t.model_override.is_empty() {
         buf.push_str(&format!("model\t{}\n", t.model_override));
+    }
+    if !t.route_reason.is_empty() {
+        buf.push_str(&format!("route\t{}\n", t.route_reason));
     }
     if let Some(h) = t.handoff.as_deref().filter(|s| !s.is_empty()) {
         buf.push_str("\n--- pending handoff ---\n");
@@ -1534,17 +1543,16 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     Ok(buf)
 }
 
-fn print_task_detail(shared: &Shared, key: &str, verbose: bool) -> Result<()> {
+pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<String> {
     if verbose {
-        print!("{}", task_verbose_text(shared, key)?);
-        return Ok(());
+        return task_verbose_text(shared, key);
     }
     let Some(t) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
     };
     let tz = &crate::util::read_or_recover(&shared.config).display_timezone;
-    println!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+    let mut out = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         t.key,
         status::display_status(&t.status),
         t.provider.as_deref().unwrap_or("-"),
@@ -1553,6 +1561,14 @@ fn print_task_detail(shared: &Shared, key: &str, verbose: bool) -> Result<()> {
         if t.shadow { "shadow" } else { "-" },
         tz.format_str(&t.updated)
     );
+    if !t.route_reason.is_empty() {
+        out.push_str(&format!("route\t{}\n", t.route_reason));
+    }
+    Ok(out)
+}
+
+fn print_task_detail(shared: &Shared, key: &str, verbose: bool) -> Result<()> {
+    print!("{}", task_detail_text(shared, key, verbose)?);
     Ok(())
 }
 

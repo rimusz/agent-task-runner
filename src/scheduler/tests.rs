@@ -2905,3 +2905,153 @@ fn done_or_clean_parked_task_frees_its_pool_slot() {
     assert!(!shared.db.pool_slot_holds_work("gh-3", &wt).unwrap());
     assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-4"), Some(0));
 }
+
+#[test]
+fn smart_router_scheduler_tier_quota_agy_and_strict_pin() {
+    let _plan_cache = crate::plan_usage::test_cache_lock();
+    crate::plan_usage::cache_clear();
+
+    let dir = tempfile::tempdir().unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let cfg = crate::config::parse_config_toml(&format!(
+        r#"
+state_db = "{db}"
+worktree_root = "{wt}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+[[provider]]
+name = "agy"
+kind = "agy"
+cli = "{cli}"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+[[provider]]
+name = "spark"
+kind = "opencode"
+preset = "spark"
+cli = "{cli}"
+[labels."atr:code"]
+providers = ["claude", "agy", "grok", "spark"]
+strict = true
+[hub]
+coding_labels = ["atr:code"]
+coding_class_label = "atr:code"
+intake_labels = ["atr:code"]
+[hub.router]
+enabled = true
+"#,
+        db = dir.path().join("s.db").display(),
+        wt = dir.path().join("wt").display(),
+        cli = cli,
+    ))
+    .unwrap();
+    let db = Db::open(&cfg.state_db).unwrap();
+    let inflight = HashMap::new();
+    let clock = Clock::frozen(crate::clock::utc(2026, 12, 3, 12, 0, 0));
+
+    // 1) Easy tier picks spark first within the class list.
+    let easy_task = crate::db::Task {
+        key: "t-easy".into(),
+        labels: "atr:code,difficulty:easy".into(),
+        ..Default::default()
+    };
+    let p_easy = pick_detail(&cfg, &db, &inflight, &easy_task, &clock).unwrap();
+    assert_eq!(p_easy.provider.as_ref().unwrap().name, "spark");
+    assert!(
+        p_easy
+            .route_reason
+            .as_deref()
+            .unwrap()
+            .contains("tier=easy -> spark"),
+        "{:?}",
+        p_easy.route_reason
+    );
+
+    // 2) Retry escalates easy -> normal, moving off spark to claude.
+    let mut easy_retry = easy_task.clone();
+    easy_retry.retry_attempt = 1;
+    let p_retry = pick_detail(&cfg, &db, &inflight, &easy_retry, &clock).unwrap();
+    assert_eq!(p_retry.provider.as_ref().unwrap().name, "claude");
+    assert!(
+        p_retry
+            .route_reason
+            .as_deref()
+            .unwrap()
+            .contains("escalated from easy"),
+        "{:?}",
+        p_retry.route_reason
+    );
+
+    // 3) Claude 5h over threshold -> skipped; agy Gemini 5h exhausted -> falls back to agy Claude.
+    let row = |provider: &str, metric: &str, pct: f64| crate::plan_usage::PlanRow {
+        provider: provider.into(),
+        metric: metric.into(),
+        used: Some(pct),
+        limit: Some(100.0),
+        pct: Some(pct),
+        resets_at: Some("2026-12-03T17:00:00Z".into()),
+        source: "test".into(),
+        read_at: "2026-12-03T12:00:00Z".into(),
+        error: None,
+        status: "ok".into(),
+        reason: None,
+    };
+    crate::plan_usage::cache_put(vec![
+        row("claude", "five_hour", 95.0),
+        row("claude", "seven_day", 15.0),
+        row("agy", "gemini_5h", 96.0),
+        row("agy", "gemini_7d", 20.0),
+        row("agy", "claude_gpt_5h", 10.0),
+        row("agy", "claude_gpt_7d", 15.0),
+    ]);
+    let hard_task = crate::db::Task {
+        key: "t-hard".into(),
+        labels: "atr:code".into(),
+        ..Default::default()
+    };
+    let p_agy_fb = pick_detail(&cfg, &db, &inflight, &hard_task, &clock).unwrap();
+    assert_eq!(p_agy_fb.provider.as_ref().unwrap().name, "agy");
+    assert_eq!(
+        p_agy_fb.routed_model.as_deref(),
+        Some("claude-sonnet-5-5-medium")
+    );
+    assert!(
+        p_agy_fb
+            .route_reason
+            .as_deref()
+            .unwrap()
+            .contains("agy fallback"),
+        "{:?}",
+        p_agy_fb.route_reason
+    );
+
+    // 4) Strict provider+model pin bypasses router even when easy + over quota.
+    let pinned_task = crate::db::Task {
+        key: "t-pin".into(),
+        labels: "atr:code,difficulty:easy,provider:claude,model:claude-opus-5-5".into(),
+        provider_hint: "claude".into(),
+        model_override: "claude-opus-5-5".into(),
+        ..Default::default()
+    };
+    let p_pin = pick_detail(&cfg, &db, &inflight, &pinned_task, &clock).unwrap();
+    assert_eq!(p_pin.provider.as_ref().unwrap().name, "claude");
+    assert!(
+        p_pin
+            .route_reason
+            .as_deref()
+            .unwrap()
+            .contains("strict pin: provider=claude model=claude-opus-5-5 (router bypassed"),
+        "{:?}",
+        p_pin.route_reason
+    );
+
+    crate::plan_usage::cache_clear();
+}

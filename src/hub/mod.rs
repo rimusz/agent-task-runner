@@ -7,6 +7,7 @@
 mod io;
 pub mod placement;
 mod policy;
+pub mod router;
 
 #[cfg(test)]
 mod tests;
@@ -101,6 +102,7 @@ pub struct Hub<'a> {
     pub db: &'a Db,
     pub env: Env<'a>,
     pub memo: &'a placement::Memo,
+    pub router_memo: &'a router::Memo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +344,58 @@ impl Hub<'_> {
             "research" => self.cfg.hub.research_class_label.as_str(),
             _ => self.cfg.hub.proof_class_label.as_str(),
         }
+    }
+
+    fn class_list_for(&self, labels: &[String], kind: &IntakeKind) -> Vec<String> {
+        let mut combined: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let kind_s = placement::kind_str(kind);
+        let cls = self.class_for_kind(kind_s);
+        if !cls.is_empty() && !combined.iter().any(|l| l.eq_ignore_ascii_case(cls)) {
+            combined.push(cls);
+        }
+        if let Some(list) = self
+            .cfg
+            .label_policy(&combined.join(","))
+            .providers
+            .filter(|v| !v.is_empty())
+        {
+            return list;
+        }
+        self.cfg.providers.iter().map(|p| p.name.clone()).collect()
+    }
+
+    fn strict_pin_for(labels: &[String]) -> Option<router::StrictPin> {
+        let (p, m) = crate::task::overrides_from_labels(labels);
+        p.map(|provider| router::StrictPin { provider, model: m })
+    }
+
+    fn route_for_worker(
+        &self,
+        worker_name: &str,
+        view: &WorkerView,
+        status: Option<&Value>,
+        tier: router::TierResult,
+        class_list: &[String],
+        pin: Option<&router::StrictPin>,
+    ) -> router::RouteDecision {
+        let host = router::HostSummary::from_compute(
+            Some(worker_name),
+            view.compute,
+            self.cfg.hub.placement_max_load,
+        );
+        let states = match status {
+            Some(st) => router::states_from_status(self.cfg, st, &[]),
+            None => Vec::new(),
+        };
+        router::route(
+            tier,
+            class_list,
+            &states,
+            &self.cfg.hub.router,
+            pin,
+            &host,
+            jiff::Timestamp::now(),
+        )
     }
 
     fn class_is_intake(&self, class: &str) -> bool {
@@ -783,10 +837,39 @@ impl Hub<'_> {
         let (ws, mut views) = self.views(statuses)?;
         let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
         placement::constrain(&mut views, &names, repo, &kind, hub);
+        let mut worker_decisions: Vec<Option<router::RouteDecision>> = vec![None; ws.len()];
+        let tier = if hub.router_active() {
+            let class_list = self.class_list_for(&issue.labels, &kind);
+            let pin = Self::strict_pin_for(&issue.labels);
+            let tier = router::classify_tier(&issue.labels, Some(&kind), &hub.router, 0);
+            for (i, w) in ws.iter().enumerate() {
+                if matches!(views[i].avail, Avail::Blocked(_)) {
+                    continue;
+                }
+                let st = statuses.get(&w.name).and_then(|s| s.as_ref());
+                let d =
+                    self.route_for_worker(&w.name, &views[i], st, tier, &class_list, pin.as_ref());
+                if d.provider.is_none() {
+                    views[i].avail = Avail::Blocked(d.reason.clone());
+                }
+                worker_decisions[i] = Some(d);
+            }
+            Some(tier)
+        } else {
+            None
+        };
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
                 let why = placement::wait_reason(&views, &names);
                 self.memo.note_wait(repo, issue.number, &why);
+                if let Some(t) = tier {
+                    self.router_memo.note_wait(
+                        repo,
+                        issue.number,
+                        t,
+                        &format!("wait: {}; {why}", t.label()),
+                    );
+                }
                 if let Some((old_lanes, _)) = &superseded_from {
                     let remove: Vec<String> = old_lanes
                         .iter()
@@ -832,6 +915,14 @@ impl Hub<'_> {
             if !add.contains(&label) {
                 add.push(label.clone());
             }
+            let route_reason =
+                if let Some(d) = worker_decisions.get(p.worker).and_then(|d| d.as_ref()) {
+                    self.router_memo
+                        .note_decision(repo, issue.number, Some(&w.name), d);
+                    d.reason.clone()
+                } else {
+                    String::new()
+                };
             lanes.push(HubLane {
                 repo: repo.into(),
                 issue: issue.number,
@@ -842,6 +933,7 @@ impl Hub<'_> {
                 label,
                 state: "assigned".into(),
                 head_sha: issue.head_sha.clone(),
+                route_reason,
                 ..HubLane::default()
             });
         }
@@ -1253,7 +1345,7 @@ impl Hub<'_> {
             let prev_worker = lane.worker.clone();
             let prev_label = lane.label.clone();
             if !observed && self.cfg.hub.retry_once && lane.tries == 0 {
-                if let Some((to, to_label)) = self.move_target(&lane, statuses)? {
+                if let Some((to, to_label, route_reason)) = self.move_target(&lane, statuses)? {
                     let add = vec![to_label.clone()];
                     let remove = vec![prev_label.clone()];
                     match self.edit_labels_if_any(&lane.repo, lane.issue, &add, &remove) {
@@ -1273,6 +1365,9 @@ impl Hub<'_> {
                             lane.misses = 0;
                             lane.task_key.clear();
                             lane.created = crate::db::now_rfc3339();
+                            if !route_reason.is_empty() {
+                                lane.route_reason = route_reason;
+                            }
                             self.db.hub_update_lane(&lane)?;
                             self.update_sig_after_move(
                                 &lane.repo,
@@ -1361,7 +1456,7 @@ impl Hub<'_> {
                     Err(e) => tracing::warn!(task = %lane.task_key, "hub retry failed: {e:#}"),
                 }
             } else if !local {
-                if let Some((to, to_label)) = self.move_target(&lane, statuses)? {
+                if let Some((to, to_label, route_reason)) = self.move_target(&lane, statuses)? {
                     let prev_worker = lane.worker.clone();
                     let prev_label = lane.label.clone();
                     let add = vec![to_label.clone()];
@@ -1376,6 +1471,9 @@ impl Hub<'_> {
                             lane.misses = 0;
                             lane.task_key.clear();
                             lane.created = crate::db::now_rfc3339();
+                            if !route_reason.is_empty() {
+                                lane.route_reason = route_reason;
+                            }
                             self.db.hub_update_lane(&lane)?;
                             self.update_sig_after_move(
                                 &lane.repo,
@@ -1413,17 +1511,43 @@ impl Hub<'_> {
         self.db.hub_update_lane(&lane)
     }
 
-    /// Another healthy worker for this lane, and the label to put on the issue.
-    fn move_target(&self, lane: &HubLane, statuses: &Statuses) -> Result<Option<(String, String)>> {
+    /// Another healthy worker for this lane, the label to put on the issue,
+    /// and the escalated routing reason (when smart routing is active).
+    fn move_target(
+        &self,
+        lane: &HubLane,
+        statuses: &Statuses,
+    ) -> Result<Option<(String, String, String)>> {
         let (ws, mut views) = self.views(statuses)?;
         let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
-        placement::constrain(
-            &mut views,
-            &names,
-            &lane.repo,
-            &placement::kind_from_lane(&lane.kind),
-            &self.cfg.hub,
-        );
+        let kind = placement::kind_from_lane(&lane.kind);
+        placement::constrain(&mut views, &names, &lane.repo, &kind, &self.cfg.hub);
+        let mut worker_decisions: Vec<Option<router::RouteDecision>> = vec![None; ws.len()];
+        if self.cfg.hub.router_active() {
+            let sig_labels: Vec<String> = lane
+                .labels_sig
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let class_list = self.class_list_for(&sig_labels, &kind);
+            let pin = Self::strict_pin_for(&sig_labels);
+            let retries = (lane.tries.max(0) + 1) as u32;
+            let tier =
+                router::classify_tier(&sig_labels, Some(&kind), &self.cfg.hub.router, retries);
+            for (i, w) in ws.iter().enumerate() {
+                if matches!(views[i].avail, Avail::Blocked(_)) {
+                    continue;
+                }
+                let st = statuses.get(&w.name).and_then(|s| s.as_ref());
+                let d =
+                    self.route_for_worker(&w.name, &views[i], st, tier, &class_list, pin.as_ref());
+                if d.provider.is_none() {
+                    views[i].avail = Avail::Blocked(d.reason.clone());
+                }
+                worker_decisions[i] = Some(d);
+            }
+        }
         let l = (!lane.lane.is_empty()).then(|| {
             crate::hub_config::LANES
                 .iter()
@@ -1446,7 +1570,14 @@ impl Hub<'_> {
                 Some(x) => w.lane_label(x),
                 None => w.label.clone(),
             };
-            (w.name.clone(), label)
+            let route_reason = if let Some(d) = worker_decisions.get(i).and_then(|d| d.as_ref()) {
+                self.router_memo
+                    .note_decision(&lane.repo, lane.issue, Some(&w.name), d);
+                d.reason.clone()
+            } else {
+                String::new()
+            };
+            (w.name.clone(), label, route_reason)
         }))
     }
 
@@ -1539,6 +1670,7 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                         act: &act,
                     },
                     memo: placement::global(),
+                    router_memo: router::global(),
                 };
                 if outcome {
                     hub.outcome_tick()?;

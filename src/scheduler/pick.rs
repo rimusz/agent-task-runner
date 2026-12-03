@@ -8,6 +8,11 @@ pub(super) struct Pick {
     pub(super) strict_reason: Option<String>,
     /// Every name on the strict list has been tried, or none of them can run.
     pub(super) strict_exhausted: bool,
+    /// One-line smart-router decision reason (when `[hub.router]` is active).
+    pub(super) route_reason: Option<String>,
+    /// Specific model picked by the smart router (e.g. `agy` Claude fallback
+    /// when Gemini quota is over threshold).
+    pub(super) routed_model: Option<String>,
 }
 
 pub fn pick_provider(
@@ -82,7 +87,15 @@ pub(super) fn pick_detail(
         // mark it just set, exactly like a soft-pinned task.
         let resuming = task.stall_retries > 0 || (task.pin_strict && task.session_id.is_some());
         return Ok(match unavailable(cfg, p, db, inflight, resuming, clock)? {
-            None => Pick::use_provider(p.clone()),
+            None => {
+                let mut pick = Pick::use_provider(p.clone());
+                if cfg.hub.router_active() {
+                    let model =
+                        (!task.model_override.is_empty()).then_some(task.model_override.as_str());
+                    pick.route_reason = Some(strict_pin_reason(cfg, &p.name, model));
+                }
+                pick
+            }
             Some(_) => Pick::none(),
         });
     }
@@ -154,9 +167,26 @@ pub(super) fn pick_detail(
                     return Ok(Pick::none());
                 }
             } else {
-                return Ok(Pick::use_provider(p.clone()));
+                let mut pick = Pick::use_provider(p.clone());
+                if cfg.hub.router_active()
+                    && !task.provider_hint.is_empty()
+                    && pref == &task.provider_hint
+                {
+                    pick.route_reason = Some(strict_pin_reason(cfg, &p.name, None));
+                }
+                return Ok(pick);
             }
         }
+    }
+
+    // Smart router (#197): when active, reorder within the class list (or
+    // provider pool) by difficulty tier, check every quota window (5h, 7d,
+    // weekly, agy Gemini -> Claude), and record the one-line decision reason.
+    if cfg.hub.router_active()
+        && !crate::telegram::is_assistant_key(&task.key)
+        && !crate::tui::is_tui_key(&task.key)
+    {
+        return router_pick(cfg, db, inflight, task, &tried, &needs, &class, clock);
     }
 
     if let Some(names) = class.providers.as_ref().filter(|n| !n.is_empty()) {
@@ -201,6 +231,8 @@ impl Pick {
             provider: None,
             strict_reason: None,
             strict_exhausted: false,
+            route_reason: None,
+            routed_model: None,
         }
     }
 
@@ -209,6 +241,8 @@ impl Pick {
             provider: Some(provider),
             strict_reason: None,
             strict_exhausted: false,
+            route_reason: None,
+            routed_model: None,
         }
     }
 }
@@ -226,7 +260,142 @@ pub(super) fn class_block(class: &crate::config::LabelPolicy, exhausted: bool) -
         provider: None,
         strict_reason,
         strict_exhausted: exhausted,
+        route_reason: None,
+        routed_model: None,
     }
+}
+
+fn strict_pin_reason(cfg: &Config, provider: &str, model: Option<&str>) -> String {
+    let host = crate::hub::router::HostSummary::from_local(cfg);
+    let pin = crate::hub::router::StrictPin {
+        provider: provider.to_string(),
+        model: model.map(str::to_string),
+    };
+    let tier = crate::hub::router::TierResult {
+        base: crate::hub::router::DifficultyTier::Normal,
+        effective: crate::hub::router::DifficultyTier::Normal,
+        retries: 0,
+    };
+    crate::hub::router::route(
+        tier,
+        &[],
+        &[],
+        &cfg.hub.router,
+        Some(&pin),
+        &host,
+        jiff::Timestamp::now(),
+    )
+    .reason
+}
+
+fn task_intake_kind(cfg: &Config, labels: &[&str]) -> Option<crate::hub_config::IntakeKind> {
+    let has =
+        |needle: &str| !needle.is_empty() && labels.iter().any(|l| l.eq_ignore_ascii_case(needle));
+    if cfg.hub.research_labels.iter().any(|l| has(l)) || has(&cfg.hub.research_class_label) {
+        Some(crate::hub_config::IntakeKind::Research)
+    } else if cfg.hub.coding_labels.iter().any(|l| has(l))
+        || has(&cfg.hub.coding_class_label)
+        || cfg.github.coding_labels.iter().any(|l| has(l))
+    {
+        Some(crate::hub_config::IntakeKind::Coding)
+    } else if cfg.hub.proof_labels.iter().any(|l| has(l)) || has(&cfg.hub.proof_class_label) {
+        Some(crate::hub_config::IntakeKind::Proof)
+    } else {
+        None
+    }
+}
+
+fn task_retry_count(db: &Db, task: &crate::db::Task, tried: &[&str]) -> u32 {
+    let failed_runs = db
+        .list_runs(Some(&task.key))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.ended.is_some() && r.outcome.as_deref() != Some("success"))
+        .count() as u32;
+    let counters =
+        (task.retry_attempt.max(0) + task.stall_retries.max(0) + task.verify_retries.max(0)) as u32;
+    failed_runs.max(counters).max(tried.len() as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn router_pick(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    tried: &[&str],
+    needs: &[String],
+    class: &crate::config::LabelPolicy,
+    clock: &Clock,
+) -> Result<Pick> {
+    let labels: Vec<&str> = task
+        .labels
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let kind = task_intake_kind(cfg, &labels);
+    let retries = task_retry_count(db, task, tried);
+    let tier = crate::hub::router::classify_tier(&labels, kind.as_ref(), &cfg.hub.router, retries);
+    let class_list: Vec<String> = class
+        .providers
+        .as_ref()
+        .filter(|n| !n.is_empty())
+        .cloned()
+        .unwrap_or_else(|| cfg.providers.iter().map(|p| p.name.clone()).collect());
+    let plan_rows = crate::plan_usage::cached_rows();
+    let mut states = crate::hub::router::states_from_local(cfg, db, &plan_rows, clock);
+    let mut can_wait = false;
+    for st in &mut states {
+        if tried.contains(&st.name.as_str()) {
+            st.available = false;
+            st.unavailable_reason = Some("tried".into());
+            continue;
+        }
+        let Some(p) = cfg.provider(&st.name) else {
+            continue;
+        };
+        if !provider_has(p, needs) {
+            st.available = false;
+            st.unavailable_reason = Some("missing capability".into());
+            continue;
+        }
+        if let Some(why) = unavailable(cfg, p, db, inflight, false, clock)? {
+            st.available = false;
+            st.unavailable_reason = Some(why.into());
+            if why != "disabled" && why != "missing-cli" {
+                can_wait = true;
+            }
+        }
+    }
+    let host = crate::hub::router::HostSummary::from_local(cfg);
+    let decision = crate::hub::router::route(
+        tier,
+        &class_list,
+        &states,
+        &cfg.hub.router,
+        None,
+        &host,
+        clock.now(),
+    );
+    if let Some(name) = decision.provider.as_deref() {
+        if let Some(p) = cfg.provider(name) {
+            let mut pick = Pick::use_provider(p.clone());
+            pick.route_reason = Some(decision.reason);
+            if decision.agy_fallback {
+                pick.routed_model = decision.model;
+            }
+            return Ok(pick);
+        }
+    }
+    if class.is_strict_list() {
+        let mut blk = class_block(class, !can_wait && decision.skipped.is_empty());
+        blk.route_reason = Some(decision.reason);
+        return Ok(blk);
+    }
+    let mut none = Pick::none();
+    none.route_reason = Some(decision.reason);
+    Ok(none)
 }
 
 pub(super) enum ListPick {

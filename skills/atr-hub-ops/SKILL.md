@@ -41,12 +41,21 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 ## Diagnose
 
 1. `atr worker list` — down/unreachable/auth fail/draining/slots.
-2. `/hub cycles` (Telegram) — each lane's worker, state and detail (`no ack`, `moved from …`, `worker … unreachable`).
-3. Lane stuck `assigned`: wait `ack_timeout`, else check the worker's `[[repo]] label`, the GitHub labels exist, and `curl <status_url>`.
-4. Stuck cycle (issue never re-claimed): `atr hub reset <repo>#<n>` or `/hub reset <owner/repo> <issue>`, then re-apply the intake label.
-5. Move a running lane: `/hub reassign <owner/repo> <issue>`; the old task keeps running until cancelled on its host.
-6. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
+2. `/hub cycles` (Telegram) or `atr hub cycles` — each lane's worker, state, detail (`no ack`, `moved from …`, `worker … unreachable`) and `[route_reason]`.
+3. `atr tasks <key>` and `dashboard.json` (`route_reason`, `hub_routing`, `hub_placement`) — inspect the one-line smart-router decision (tier, quota windows checked, host load, or wait reason when all workers are over limits).
+4. Lane stuck `assigned`: wait `ack_timeout`, else check the worker's `[[repo]] label`, the GitHub labels exist, and `curl <status_url>`.
+5. Stuck cycle (issue never re-claimed): `atr hub reset <repo>#<n>` or `/hub reset <owner/repo> <issue>`, then re-apply the intake label.
+6. Move a running lane: `/hub reassign <owner/repo> <issue>`; the old task keeps running until cancelled on its host.
+7. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
+
+## Smart router
+
+- Built into the hub (`[hub.router]`, on by default when `[hub] enabled = true`; optional `[hub.router.tiers]` overrides): chooses provider, model, and worker from **difficulty tier** (`easy` / `normal` / `hard`), **quota left in every window** (`5h`, `7d` / `weekly`; `unknown` is never skipped), and **host load** (#185 `load_per_core`, free memory, heavy cap).
+- **Spark first for easy work:** `easy` / monitoring / `research` tasks promote `spark` (DeepSeek) first within what the class list allows; `hard` / coding keeps the class list order; retries escalate one tier (`easy` -> `normal` -> `hard`).
+- **`agy` chain:** `gemini-pro-orchestrator-neon` (Gemini) -> `claude-sonnet-5-5-medium` -> `claude-opus-5-5-medium` -> next provider; no OpenAI models.
+- **Strict pins win:** `provider:`/`model:` labels, `--provider`, and `--model` bypass the router and record `strict pin: ... (router bypassed; ...)`.
+- Every decision records a one-line reason in `atr tasks <key>`, `atr hub cycles`, `/status`, and `dashboard.json` (`route_reason` and `hub_routing`).
 
 ## Not built yet
 
-One hub dashboard, hub-owned shared config (provider/repo lists) with drift flags, difficulty routing and the Spark tier (issue #177 scope). Until then keep provider and repo lists identical on each machine by hand.
+One hub dashboard and hub-owned shared config push with drift flags (issue #177 scope). Until then keep provider and repo lists identical on each machine by hand.

@@ -1602,3 +1602,64 @@ fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
     // Idempotent on reopen.
     Db::open(&path).unwrap();
 }
+
+#[test]
+fn migrate_v6_adds_route_reason_to_tasks_and_hub_lanes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let db = Db::open(&path).unwrap();
+    db.upsert_task("acme-99", "/repo", Some(99)).unwrap();
+    let seed_lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 99,
+        lane: "".into(),
+        intake: "atr:code".into(),
+        kind: "coding".into(),
+        worker: "mini".into(),
+        label: "atr:mini".into(),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 99, &[seed_lane]).unwrap();
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("ALTER TABLE tasks DROP COLUMN route_reason", [])
+            .unwrap();
+        conn.execute("ALTER TABLE hub_lanes DROP COLUMN route_reason", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 5i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "route_reason"));
+    assert!(!sqlite_columns(&path, "hub_lanes")
+        .iter()
+        .any(|c| c == "route_reason"));
+
+    let db = Db::open(&path).unwrap();
+    assert!(sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "route_reason"));
+    assert!(sqlite_columns(&path, "hub_lanes")
+        .iter()
+        .any(|c| c == "route_reason"));
+
+    db.set_task_route_reason("acme-99", "tier=easy -> spark (windows: spark unknown)")
+        .unwrap();
+    let t = db.get_task("acme-99").unwrap().unwrap();
+    assert_eq!(
+        t.route_reason,
+        "tier=easy -> spark (windows: spark unknown)"
+    );
+
+    let mut lane = db.hub_lanes_for("acme/app", 99).unwrap().remove(0);
+    assert!(lane.route_reason.is_empty());
+    lane.route_reason = "tier=hard -> claude (windows: claude 5h=10% 7d=20%)".into();
+    db.hub_update_lane(&lane).unwrap();
+    let reloaded = db.hub_lanes_for("acme/app", 99).unwrap();
+    assert_eq!(
+        reloaded[0].route_reason,
+        "tier=hard -> claude (windows: claude 5h=10% 7d=20%)"
+    );
+}

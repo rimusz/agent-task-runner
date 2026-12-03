@@ -702,6 +702,7 @@ struct Rig {
     st: MockStatus,
     act: MockAct,
     memo: placement::Memo,
+    router_memo: router::Memo,
 }
 
 const REPO: &str = "acme/nixer-app";
@@ -744,6 +745,7 @@ runner_lock = true
         st: MockStatus::default(),
         act: MockAct::default(),
         memo: placement::Memo::new(),
+        router_memo: router::Memo::new(),
     };
     r.st.set("mini", Some(status(&[], vec![])));
     r.st.set("m1", Some(status(&[], vec![])));
@@ -761,6 +763,7 @@ impl Rig {
                 act: &self.act,
             },
             memo: &self.memo,
+            router_memo: &self.router_memo,
         }
     }
 
@@ -1974,6 +1977,7 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
             act: &r.act,
         },
         memo: &r.memo,
+        router_memo: &r.router_memo,
     };
     hub.outcome_tick().unwrap();
     assert!(db2
@@ -2024,6 +2028,7 @@ fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
             act: &r.act,
         },
         memo: &r.memo,
+        router_memo: &r.router_memo,
     };
     hub.outcome_tick().unwrap();
     let a = r
@@ -2744,4 +2749,244 @@ fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
         lines.iter().any(|l| l.starts_with("hub waiting: ")),
         "{lines:?}"
     );
+}
+
+fn router_rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::parse_config_toml(&format!(
+        r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[provider]]
+name = "agy"
+kind = "agy"
+cli = "/bin/true"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+[[provider]]
+name = "spark"
+kind = "opencode"
+preset = "spark"
+cli = "/bin/true"
+
+[labels."atr:code"]
+providers = ["claude", "agy", "grok", "spark"]
+strict = true
+
+[labels."atr:test"]
+providers = ["claude", "grok", "agy", "spark"]
+strict = true
+
+[[repo]]
+name = "nixer-app"
+path = "{p}"
+github = "{REPO}"
+label = "atr:mini,atr:mini:ios,atr:mini:android"
+
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:code", "atr:research"]
+coding_labels = ["atr:code"]
+research_labels = ["atr:research"]
+coding_class_label = "atr:code"
+
+[[worker]]
+name = "mini"
+local = true
+
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+"#,
+        p = dir.path().display()
+    ))
+    .unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let r = Rig {
+        _dir: dir,
+        cfg,
+        db,
+        gh: MockGh::default(),
+        st: MockStatus::default(),
+        act: MockAct::default(),
+        memo: placement::Memo::new(),
+        router_memo: router::Memo::new(),
+    };
+    r.st.set("mini", Some(status_compute(1.0, 10, 20_000)));
+    r.st.set("m1", Some(status_compute(1.0, 10, 20_000)));
+    r
+}
+
+#[test]
+fn smart_router_avoids_overloaded_worker_and_waits_when_all_over_limit() {
+    let r = router_rig();
+    // mini is over its #185 load limit; m1 is well under limits.
+    r.st.set("mini", Some(status_compute(30.0, 14, 20_000)));
+    r.st.set("m1", Some(status_compute(1.0, 10, 20_000)));
+    r.gh.issue(REPO, 101, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(101);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].worker, "m1", "overloaded mini must not be chosen");
+    assert!(
+        lanes[0].route_reason.contains("tier=hard")
+            && lanes[0].route_reason.contains("claude")
+            && lanes[0].route_reason.contains("m1"),
+        "{}",
+        lanes[0].route_reason
+    );
+
+    // Now BOTH workers are over their #185 load/memory limits: issue stays
+    // queued (unclaimed) with a visible reason in both memos.
+    // Give m1 plenty of cores so load passes and the memory limit is what trips.
+    r.st.set("mini", Some(status_compute(30.0, 14, 20_000)));
+    r.st.set("m1", Some(status_compute(1.0, 20, 1000))); // under 4096 MiB coding cost + min_memory
+    r.gh.issue(REPO, 102, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(102).is_empty(), "must remain queued/unclaimed");
+    assert!(
+        r.gh.labels(102).contains(&"atr:code".to_string()),
+        "intake label must remain"
+    );
+    let wait_st = r.memo.status_json();
+    let w = wait_st["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#102"))
+        .expect("placement wait reason");
+    let why = w["reason"].as_str().unwrap();
+    assert!(why.contains("mini: projected load"), "{why}");
+    assert!(why.contains("m1: projected memory"), "{why}");
+
+    let r_st = r.router_memo.status_json();
+    let rd = r_st["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["issue"] == format!("{REPO}#102"))
+        .expect("router wait decision");
+    assert!(rd["worker"].is_null());
+    assert!(
+        rd["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no worker under limits"),
+        "{rd}"
+    );
+}
+
+#[test]
+fn smart_router_easy_picks_spark_quota_skips_windows_and_retry_escalates() {
+    let r = router_rig();
+
+    // 1) Easy task picks spark first within the class list.
+    r.gh.issue(REPO, 110, &["atr:code", "difficulty:easy"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(110);
+    assert_eq!(lanes.len(), 1);
+    assert!(
+        lanes[0].route_reason.contains("tier=easy -> spark"),
+        "{}",
+        lanes[0].route_reason
+    );
+
+    // 2) Hard task when claude 5h is over threshold skips claude and picks agy (Gemini id).
+    let mut st_quota = status_compute(1.0, 10, 20_000);
+    st_quota["plan_usage"] = json!([
+        {"provider": "claude", "metric": "five_hour", "pct": 95.0, "status": "ok", "resets_at": "2099-01-01T00:00:00Z"},
+        {"provider": "claude", "metric": "seven_day", "pct": 20.0, "status": "ok", "resets_at": "2099-01-01T00:00:00Z"},
+        {"provider": "agy", "metric": "gemini_5h", "pct": 10.0, "status": "ok", "resets_at": "2099-01-01T00:00:00Z"},
+        {"provider": "agy", "metric": "gemini_7d", "pct": 12.0, "status": "ok", "resets_at": "2099-01-01T00:00:00Z"}
+    ]);
+    r.st.set("mini", Some(st_quota.clone()));
+    r.st.set("m1", Some(st_quota));
+    r.gh.issue(REPO, 111, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes111 = r.lanes(111);
+    assert_eq!(lanes111.len(), 1);
+    assert!(
+        lanes111[0]
+            .route_reason
+            .contains("agy/gemini-pro-orchestrator-neon")
+            && lanes111[0].route_reason.contains("claude: 5h 95%>=90%"),
+        "{}",
+        lanes111[0].route_reason
+    );
+
+    // 3) Remote failure moves the lane and escalates difficulty one tier (easy -> normal).
+    let r2 = router_rig();
+    r2.st.set("mini", Some(status_compute(12.0, 14, 20_000))); // busy/less headroom -> picks m1 first
+    r2.st.set("m1", Some(status_compute(1.0, 10, 20_000)));
+    r2.gh.issue(REPO, 112, &["atr:research", "difficulty:easy"]);
+    assert_eq!(r2.hub().intake_tick().unwrap(), 1);
+    let initial = r2.lanes(112);
+    assert_eq!(initial[0].worker, "m1");
+    assert!(
+        initial[0].route_reason.contains("tier=easy -> spark"),
+        "{}",
+        initial[0].route_reason
+    );
+    // Now m1 fails the task and mini is free -> move escalates tier to normal (off spark -> claude).
+    let mut m1_fail = status_compute(1.0, 10, 20_000);
+    m1_fail["tasks"] = json!([task("nixer-app-112", 112, "failed", "error")]);
+    r2.st.set("m1", Some(m1_fail));
+    r2.st.set("mini", Some(status_compute(1.0, 14, 20_000)));
+    r2.hub().outcome_tick().unwrap();
+    let moved = r2.lanes(112);
+    assert_eq!(moved[0].worker, "mini");
+    assert_eq!(moved[0].tries, 1);
+    assert!(
+        moved[0]
+            .route_reason
+            .contains("tier=normal (escalated from easy, retry 1) -> claude"),
+        "{}",
+        moved[0].route_reason
+    );
+}
+
+#[test]
+fn smart_router_strict_provider_model_pin_bypasses_router() {
+    let r = router_rig();
+    let mut st = status_compute(1.0, 10, 20_000);
+    // Even with claude 5h at 99% and difficulty:easy, strict pin wins!
+    st["plan_usage"] = json!([
+        {"provider": "claude", "metric": "five_hour", "pct": 99.0, "status": "ok", "resets_at": "2099-01-01T00:00:00Z"}
+    ]);
+    r.st.set("mini", Some(st.clone()));
+    r.st.set("m1", Some(st));
+    r.gh.issue(
+        REPO,
+        120,
+        &[
+            "atr:code",
+            "difficulty:easy",
+            "provider:claude",
+            "model:claude-opus-5-5",
+        ],
+    );
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(120);
+    assert_eq!(lanes.len(), 1);
+    assert!(
+        lanes[0]
+            .route_reason
+            .contains("strict pin: provider=claude model=claude-opus-5-5 (router bypassed"),
+        "{}",
+        lanes[0].route_reason
+    );
+    let r_st = r.router_memo.status_json();
+    let d = r_st["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["issue"] == format!("{REPO}#120"))
+        .expect("router decision");
+    assert_eq!(d["bypassed"], true);
+    assert_eq!(d["provider"], "claude");
+    assert_eq!(d["model"], "claude-opus-5-5");
 }

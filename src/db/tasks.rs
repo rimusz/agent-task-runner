@@ -685,6 +685,15 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_task_route_reason(&self, key: &str, reason: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET route_reason = ?1, updated = ?2 WHERE key = ?3",
+            params![reason, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
     pub fn set_run_checklist(&self, run_id: i64, text: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
