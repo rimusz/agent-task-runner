@@ -338,6 +338,8 @@ pub struct Reporter {
     booted: bool,
     last_attempt: Option<Instant>,
     last_ok: Option<Instant>,
+    /// RFC 3339 of the last delivered report; empty = none yet.
+    last_ok_at: String,
     failures: u32,
 }
 
@@ -405,6 +407,7 @@ impl Reporter {
                 self.queue.drain(..sent.min(self.queue.len()));
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
+                self.last_ok_at = crate::db::now_rfc3339();
                 self.failures = 0;
                 if was_failing {
                     tracing::info!("hub report: the hub answers again");
@@ -428,10 +431,7 @@ impl Reporter {
                 .as_ref()
                 .map(|t| t.worker().to_string())
                 .unwrap_or_default(),
-            last_ok: match result {
-                Ok(_) => crate::db::now_rfc3339(),
-                Err(_) => shared.hub_link.link().last_ok,
-            },
+            last_ok: self.last_ok_at.clone(),
             last_error: match result {
                 Ok(_) => String::new(),
                 Err(e) => crate::util::truncate_utf8(&format!("{e:#}"), 300).to_string(),
@@ -439,10 +439,11 @@ impl Reporter {
             failures: self.failures,
             pending_events: self.queue.len(),
         };
+        // In the state db, not in memory: `atr status` and `atr doctor` are
+        // other processes and must see the same delivery state as `/status`.
         if let Ok(text) = serde_json::to_string(&link) {
             let _ = shared.db.meta_set(META_STATE, &text);
         }
-        shared.hub_link.set_link(link);
     }
 }
 
@@ -528,14 +529,17 @@ fn deliver(shared: &Shared, target: &Target, report: Report) -> Result<Value> {
 
 /// The worker's background loop. Idle unless this host reports to a hub
 /// (`[hub_report] hub_url`) or is a hub with a `local = true` worker.
-pub async fn report_loop(shared: Arc<Shared>) {
+/// `hub_here` is whether this process also runs the hub loop: a
+/// `--role worker` process never reports in process, even when its config
+/// still carries a `[hub]` table, because no hub loop would hear it.
+pub async fn report_loop(shared: Arc<Shared>, hub_here: bool) {
     let mut rep = Reporter::default();
     loop {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
-        let Some(tgt) = target(&cfg) else {
+        let tgt = target(&cfg).filter(|t| hub_here || matches!(t, Target::Http { .. }));
+        let Some(tgt) = tgt else {
             if rep.target.is_some() {
                 rep = Reporter::default();
-                shared.hub_link.set_link(Link::default());
                 let _ = shared.db.meta_set(META_STATE, "");
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -584,13 +588,33 @@ pub struct Link {
     pub pending_events: usize,
 }
 
-/// Per-process state: on a hub, the "a worker reported" flag the hub loop
-/// waits on; on a worker, how its last report went.
+/// How this host's reports to its hub are going, from the state db (the
+/// reporter in `atr serve` writes it after every attempt). `None` when this
+/// host does not report. A record left by another target is ignored.
+pub fn delivery(cfg: &Config, db: &crate::db::Db) -> Option<Link> {
+    let tgt = target(cfg)?;
+    let stored: Option<Link> = db
+        .meta_get(META_STATE)
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    Some(
+        stored
+            .filter(|l| l.target == describe(&tgt) && l.worker == tgt.worker())
+            .unwrap_or_else(|| Link {
+                target: describe(&tgt),
+                worker: tgt.worker().to_string(),
+                ..Link::default()
+            }),
+    )
+}
+
+/// Per-process state on a hub: the "a worker reported" flag the hub loop
+/// waits on.
 #[derive(Default)]
 pub struct Runtime {
     pushed: AtomicBool,
     wake: tokio::sync::Notify,
-    link: std::sync::Mutex<Link>,
 }
 
 impl Runtime {
@@ -613,14 +637,6 @@ impl Runtime {
     /// Resolves at the next [`Self::push`] (or at once if one is pending).
     pub async fn pushed(&self) {
         self.wake.notified().await
-    }
-
-    pub fn link(&self) -> Link {
-        crate::util::lock_or_recover(&self.link).clone()
-    }
-
-    fn set_link(&self, link: Link) {
-        *crate::util::lock_or_recover(&self.link) = link;
     }
 }
 
@@ -818,13 +834,12 @@ pub fn hub_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
 
 /// `/status` on a worker: `hub_report`, where it reports and how the last
 /// report went. `None` when this host does not report.
-pub fn worker_status_json(cfg: &Config, rt: &Runtime) -> Option<Value> {
-    let tgt = target(cfg)?;
-    let link = rt.link();
+pub fn worker_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
+    let link = delivery(cfg, db)?;
     let now = Timestamp::now();
     Some(json!({
-        "target": describe(&tgt),
-        "worker": tgt.worker(),
+        "target": link.target,
+        "worker": link.worker,
         "interval_secs": cfg.hub_report.heartbeat_interval.as_secs(),
         "last_ok": link.last_ok,
         "last_ok_age_secs": age_secs(&link.last_ok, now),
@@ -881,12 +896,7 @@ pub type Finding = (String, bool, String, Option<String>);
 pub fn doctor_findings(cfg: &Config, db: &crate::db::Db, now: Timestamp) -> Vec<Finding> {
     let mut out = Vec::new();
     if let Some(Target::Http { url, worker }) = target(cfg) {
-        let link: Link = db
-            .meta_get(META_STATE)
-            .ok()
-            .flatten()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let link = delivery(cfg, db).unwrap_or_default();
         let name = "hub report".to_string();
         let limit = stale_after(cfg.hub_report.heartbeat_interval.as_secs() as i64);
         let age = age_secs(&link.last_ok, now);

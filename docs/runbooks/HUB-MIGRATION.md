@@ -48,7 +48,7 @@ Issues **#213**, **#214**, and **#215** are live host-config gaps (Slack not ena
 All of these are required before `launchctl bootout` of `dev.atr.serve`.
 
 1. **Nixer hub pause is over.** The pause is `E-ATR-NIXER-PAUSE`. Rimas must say, in this change window, that the pause is over. There is no atr command in this repo that reports that pause. TODO(verify): the place Rimas records "pause over" if it is not this runbook's approval thread.
-2. **Mini is idle.** No running atr task and no live Nixer proof run.
+2. **Mini is idle.** No running atr task and no live Nixer proof run. **No open hub cycle** either: `atr hub cycles` on the current config prints `no open hub cycles`. The new hub starts with an empty `hub-state.db`, so a cycle that is open in the old combined `state.db` would not be followed by it. (A hub *restart* on the same `state_db` does resume open lanes; this switch moves the hub to a new one.)
 3. **Versions.** The Mini binary already contains `atr serve --role` (PR #184). Record `atr --version` on each host you touch. TODO(verify): the installed version string on ai-stack, rs-mbp-m1, and Rs-MBP at switch time (this repo cannot see the hosts).
 4. **Backups** of the plist and state (commands below) exist on the Mini before any bootout.
 5. **Desktop session.** Run `launchctl` from a Terminal in the Aqua session on the Mini, not over SSH. The plist sets `LimitLoadToSessionType` to `Aqua`, and [INSTALL.md](../INSTALL.md) says the same. Cursor needs the login keychain.
@@ -134,7 +134,7 @@ hub_url = "http://127.0.0.1:7421"   # the hub's listen on this host
 worker = "mini"                     # this worker's [[worker]] name in hub.toml
 ```
 
-`worker` must equal the `[[worker]] name` in `hub.toml`, or the hub answers `404 unknown worker`. The table can be written before the switch: until a hub listens on 7421 the worker logs one `hub report failed` warning and keeps working. A remote worker (`rs-mbp-m1`, `Rs-MBP`) needs the hub's listener on the tailnet first, the same way a worker's `/status` is exposed ([REMOTE-ACCESS.md](../REMOTE-ACCESS.md)), then `hub_url = "https://<mini>.<tailnet>.ts.net[:port]"` and its own `worker` name. TODO(verify): which Tailscale Serve port on the Mini maps to the hub's `127.0.0.1:7421` (443 already maps to the worker's 7420 if `/status` is served there today). Until a remote worker has the table, the hub follows it by polling and shows `no heartbeat yet`.
+`worker` must equal the `[[worker]] name` in `hub.toml`, or the hub answers `404 unknown worker`. In this worker file also set `[hub] enabled = false` (or delete `[hub]` and its `[[worker]]` tables) in the idle window: the hub tables now live in `hub.toml` only. The table can be written before the switch: until a hub listens on 7421 the worker logs one `hub report failed` warning and keeps working. A remote worker (`rs-mbp-m1`, `Rs-MBP`) needs the hub's listener on the tailnet first, the same way a worker's `/status` is exposed ([REMOTE-ACCESS.md](../REMOTE-ACCESS.md)), then `hub_url = "https://<mini>.<tailnet>.ts.net[:port]"` and its own `worker` name. TODO(verify): which Tailscale Serve port on the Mini maps to the hub's `127.0.0.1:7421` (443 already maps to the worker's 7420 if `/status` is served there today). Until a remote worker has the table, the hub follows it by polling and shows `no heartbeat yet`.
 
 4. Draft the hub plist (next section) but do not bootstrap it yet.
 

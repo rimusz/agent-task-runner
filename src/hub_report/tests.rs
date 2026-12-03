@@ -537,8 +537,9 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     assert_eq!(first.heartbeat.queued, 1);
     assert!(first.heartbeat.slots.is_some());
     rep.settle(&s, 0, &Ok(Value::Null));
-    assert!(s.hub_link.link().last_error.is_empty());
-    assert!(!s.hub_link.link().last_ok.is_empty());
+    let link = || delivery(&cfg, &s.db).unwrap();
+    assert!(link().last_error.is_empty());
+    assert!(!link().last_ok.is_empty());
 
     // Nothing changed and the interval has not passed: nothing to send.
     assert!(rep.step(&s, &cfg, &tgt).is_none());
@@ -557,9 +558,10 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
         r.events.len(),
         &Err(anyhow::anyhow!("connection refused")),
     );
-    let link = s.hub_link.link();
-    assert_eq!((link.failures, link.pending_events), (1, 1));
-    assert!(link.last_error.contains("connection refused"));
+    assert_eq!((link().failures, link().pending_events), (1, 1));
+    assert!(link().last_error.contains("connection refused"));
+    // The time of the last good report survives a failure.
+    assert!(!link().last_ok.is_empty());
     s.db.set_status("nixer-app-7", "done").unwrap();
     assert!(rep.step(&s, &cfg, &tgt).is_none(), "waits before the retry");
 
@@ -571,12 +573,24 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
         vec![pair("start", "nixer-app-7"), pair("finish", "nixer-app-7")]
     );
     rep.settle(&s, r.events.len(), &Ok(Value::Null));
-    let link = s.hub_link.link();
-    assert_eq!((link.failures, link.pending_events), (0, 0));
-    assert!(link.last_error.is_empty());
-    // The delivery state is in the state db for `atr doctor`.
-    let stored: Link = serde_json::from_str(&s.db.meta_get(META_STATE).unwrap().unwrap()).unwrap();
-    assert_eq!(stored, link);
+    assert_eq!((link().failures, link().pending_events), (0, 0));
+    assert!(link().last_error.is_empty());
+    // The delivery state is in the state db, so `atr status` and `atr doctor`
+    // (other processes) see what the serve process sees.
+    let other = Shared::from_config(s.config_path.clone(), cfg.clone()).unwrap();
+    let st = other.status_json();
+    assert_eq!(st["hub_report"]["worker"], "mini");
+    assert_eq!(st["hub_report"]["failures"], 0);
+    assert!(
+        st["hub_report"]["last_ok_age_secs"].is_u64(),
+        "{}",
+        st["hub_report"]
+    );
+    assert!(
+        status_lines(&st)[0].contains("last ok "),
+        "{:?}",
+        status_lines(&st)
+    );
 
     // Quiet again until the heartbeat interval passes.
     assert!(rep.step(&s, &cfg, &tgt).is_none());

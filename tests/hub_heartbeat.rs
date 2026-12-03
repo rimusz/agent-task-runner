@@ -263,7 +263,7 @@ status_url = "http://{m1_addr}/status"
     );
 
     // The worker starts reporting: the hub shows its heartbeat.
-    let reporter = tokio::spawn(atr::hub_report::report_loop(m1.shared.clone()));
+    let reporter = tokio::spawn(atr::hub_report::report_loop(m1.shared.clone(), false));
     wait_until("the first heartbeat", || heartbeat(&hub.shared).is_some()).await;
     let hub_view = |shared: &Shared| {
         let cfg = shared.config.read().unwrap().clone();
@@ -324,8 +324,10 @@ status_url = "http://{m1_addr}/status"
     // The task finishes while the hub is down. The worker keeps the report.
     m1.shared.db.finish_run(run, "success", Some(0)).unwrap();
     m1.shared.db.set_status("nixer-app-5", "done").unwrap();
+    let m1_conf = m1.shared.config.read().unwrap().clone();
+    let delivery = || atr::hub_report::delivery(&m1_conf, &m1.shared.db).unwrap();
     wait_until("the worker notices the hub is down", || {
-        let l = m1.shared.hub_link.link();
+        let l = delivery();
         l.failures > 0 && l.pending_events > 0
     })
     .await;
@@ -368,7 +370,7 @@ status_url = "http://{m1_addr}/status"
     })
     .await;
     wait_until("the worker sees the hub again", || {
-        let l = m1.shared.hub_link.link();
+        let l = delivery();
         l.failures == 0 && l.pending_events == 0
     })
     .await;

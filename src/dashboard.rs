@@ -444,10 +444,7 @@ pub fn snapshot_period(
     }
     // Hub: each worker's last pushed heartbeat. Worker: where it reports.
     v["hub_heartbeats"] = json!(crate::hub_report::hub_status_json(&cfg, &shared.db));
-    v["hub_report"] = json!(crate::hub_report::worker_status_json(
-        &cfg,
-        &shared.hub_link
-    ));
+    v["hub_report"] = json!(crate::hub_report::worker_status_json(&cfg, &shared.db));
     v
 }
 

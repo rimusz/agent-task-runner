@@ -40,7 +40,7 @@ pub struct Shared {
     /// Last time the host gate blocked a start. Drives `gate_cooldown`.
     pub host_gate_tripped_at: Mutex<Option<std::time::Instant>>,
     /// Worker -> hub reports: on a hub, the "a worker reported" signal the hub
-    /// loop waits on; on a worker, how its last report went.
+    /// loop waits on.
     pub hub_link: crate::hub_report::Runtime,
     /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
     pub http_bound: AtomicBool,
@@ -1014,7 +1014,7 @@ impl Shared {
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "hub_heartbeats": crate::hub_report::hub_status_json(&cfg, &self.db),
-            "hub_report": crate::hub_report::worker_status_json(&cfg, &self.hub_link),
+            "hub_report": crate::hub_report::worker_status_json(&cfg, &self.db),
             "retry": {
                 "enabled": cfg.retry.enabled,
                 "max_attempts": cfg.retry.max_attempts,
@@ -1190,7 +1190,10 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = crate::selfcheck::run_loop(check) => {}
         _ = sighup_loop(hup) => {}
         _ = gated(role.runs_tasks(), crate::keepwarm::keepwarm_loop(kw)) => {}
-        _ = gated(role.runs_tasks(), crate::hub_report::report_loop(report)) => {}
+        _ = gated(
+            role.runs_tasks(),
+            crate::hub_report::report_loop(report, role.runs_hub()),
+        ) => {}
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
@@ -1285,7 +1288,7 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     });
     let report = shared.clone();
     tokio::spawn(async move {
-        crate::hub_report::report_loop(report).await;
+        crate::hub_report::report_loop(report, true).await;
     });
     let hub = shared.clone();
     tokio::spawn(async move {
