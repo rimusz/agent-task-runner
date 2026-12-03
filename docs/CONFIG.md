@@ -89,11 +89,14 @@ timezone = "Asia/Dubai"        # optional IANA override; wins over display_timez
 [cache]
 worktree_pool = true
 headline_min_input = 40000
+avoidable_miss_warn_rate = 0.25
 ```
 
 Per provider: `cache_window` (Claude default `5m`, others `60m`),
-`system_prompt_flag`, `keep_alive` (Ollama default `24h`). See
-[HOW-IT-WORKS.md](HOW-IT-WORKS.md#token-caching).
+`system_prompt_flag`, `keep_alive` (Ollama default `24h`). `avoidable_miss_warn_rate`
+sets the 24 h avoidable prompt-cache miss rate above which `atr doctor` warns
+(providers reporting no cache numbers show `unknown`, not a miss). See
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#token-caching) and [USAGE.md](USAGE.md#prompt-cache).
 
 **Codex instructions.** For `kind = "codex"` providers atr passes its stable
 prefix (system prompt, repo `AGENTS.md`, provider contract) as
@@ -361,7 +364,8 @@ host_dir = "~/atr-ops"
 `events` filters task-lifecycle Telegram notifies (`start`, `finished`,
 `verify_retry`, `failed`, `needs_attention`, `stalled`, `cap_reached`,
 `fallback`, `cancelled`, `retry`, `held`, `planned`, `review`, `quota_skip`,
-`compare`, `hook`). Empty keeps current behaviour (send all). A filter that
+`compare`, `hook`, plus opt-in `cache_miss`). Empty sends every standard event
+(excluding opt-in `cache_miss`, which only fires when listed explicitly). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
 never stall / CLI hang / heartbeat). GitHub token-expiry
 alerts, Telegram health alerts, the daily summary, and replies to
@@ -1234,7 +1238,8 @@ enabled = true                 # default is false; true turns the sink on
 bin = "tincan"                 # PATH name or absolute path
 default_agent = "nixer"        # one lowercase name (no spaces or commas)
 # Empty = finished, failed, needs_attention, stalled, cap_reached,
-# review, held, cancelled. Unknown names fail at load.
+# review, held, cancelled (opt-in `cache_miss` is excluded by default).
+# Unknown names fail at load.
 # events = ["failed", "needs_attention", "cap_reached"]
 timeout = "10s"                # at least 100ms; kills the process group
 urgent = false                 # --urgent on failed / needs_attention / cap_reached

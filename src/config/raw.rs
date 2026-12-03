@@ -146,6 +146,9 @@ pub struct RawCache {
     /// Headline hit% ignores runs below this prompt-token count.
     #[serde(default = "default_headline_min_input")]
     pub headline_min_input: i64,
+    /// `atr doctor` warns when a provider's 24h avoidable-miss rate exceeds this.
+    #[serde(default = "default_avoidable_miss_warn_rate")]
+    pub avoidable_miss_warn_rate: f64,
 }
 
 impl Default for RawCache {
@@ -153,6 +156,7 @@ impl Default for RawCache {
         Self {
             worktree_pool: true,
             headline_min_input: default_headline_min_input(),
+            avoidable_miss_warn_rate: default_avoidable_miss_warn_rate(),
         }
     }
 }

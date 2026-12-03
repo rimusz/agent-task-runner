@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use defaults::{
-    default_agent_name, default_assistant_timeout, default_at, default_branch,
-    default_branch_prefix, default_cache_warn, default_checklist_bytes, default_cooldown,
-    default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
-    default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
+    default_agent_name, default_assistant_timeout, default_at, default_avoidable_miss_warn_rate,
+    default_branch, default_branch_prefix, default_cache_warn, default_checklist_bytes,
+    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_events,
+    default_gc_runs, default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
     default_gh_coding_output, default_gh_label, default_handoff_bytes, default_headline_min_input,
     default_heartbeat, default_host_build_jobs_load, default_host_cooldown, default_host_dir,
     default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
@@ -371,6 +371,7 @@ impl std::fmt::Display for UnknownKey {
 pub struct CacheConfig {
     pub worktree_pool: bool,
     pub headline_min_input: i64,
+    pub avoidable_miss_warn_rate: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1534,6 +1535,7 @@ impl Config {
             cache: CacheConfig {
                 worktree_pool: raw.cache.worktree_pool,
                 headline_min_input: raw.cache.headline_min_input.max(0),
+                avoidable_miss_warn_rate: raw.cache.avoidable_miss_warn_rate.clamp(0.0, 1.0),
             },
             tui: TuiConfig {
                 providers: {

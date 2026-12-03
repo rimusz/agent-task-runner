@@ -281,6 +281,8 @@ pub fn snapshot_period(
             "prompt": red_title,
             "result_url": format!("tasks/{}/result", t.key),
             "title": red_title,
+            "cache_class": Value::Null,
+            "cache_reason": Value::Null,
         }));
     }
 
@@ -509,6 +511,8 @@ fn task_json_run(
         "parent": task.and_then(|t| t.parent_key.clone()),
         "role": task.map(|t| t.role.as_str()).unwrap_or("worker"),
         "title": task.map(|t| t.title.as_str()).unwrap_or(""),
+        "cache_class": r.cache_class,
+        "cache_reason": r.cache_reason,
     })
 }
 
@@ -1673,5 +1677,38 @@ kind = "claude"
         );
         assert_eq!(extra_bind("[::1]:4100", "::1"), None);
         assert_eq!(extra_bind("[fd7a::1]:4100", "fd7a::1"), None);
+    }
+
+    #[test]
+    fn dashboard_json_includes_run_cache_class_reason_and_savings_summary() {
+        let _guard = crate::plan_usage::TEST_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::plan_usage::cache_clear();
+        let (shared, _dir) = harness();
+        shared.db.upsert_task("cache-dash", "/repo", None).unwrap();
+        let run = shared
+            .db
+            .start_run("cache-dash", "claude", "claude-opus-5-5")
+            .unwrap();
+        shared
+            .db
+            .set_run_cache_classification(run, "avoidable", "idle 1h5m > 1h", Some(3900))
+            .unwrap();
+        shared.db.finish_run(run, "success", Some(0)).unwrap();
+
+        let snap = snapshot(&shared);
+        let fin = snap["finished"].as_array().unwrap();
+        let row = fin
+            .iter()
+            .find(|r| r["key"].as_str() == Some("cache-dash"))
+            .unwrap();
+        assert_eq!(row["cache_class"].as_str(), Some("avoidable"));
+        assert_eq!(row["cache_reason"].as_str(), Some("idle 1h5m > 1h"));
+        let cm = &snap["savings"]["cache_misses"];
+        assert_eq!(cm["avoidable"].as_i64(), Some(1));
+        assert_eq!(cm["avoidable_idle"].as_i64(), Some(1));
+        assert_eq!(cm["idle_gaps"][0]["label"].as_str(), Some("1h-2h"));
+        assert_eq!(cm["idle_gaps"][0]["count"].as_i64(), Some(1));
     }
 }

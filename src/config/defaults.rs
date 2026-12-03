@@ -232,6 +232,10 @@ pub(super) fn default_headline_min_input() -> i64 {
     40_000
 }
 
+pub(super) fn default_avoidable_miss_warn_rate() -> f64 {
+    0.25
+}
+
 pub fn is_ollama_model(preset: &str, model: &str) -> bool {
     preset.eq_ignore_ascii_case("ollama")
         || model.to_ascii_lowercase().starts_with("ollama/")

@@ -292,6 +292,23 @@ atr lessons export --repo R  # markdown, to copy into AGENTS.md by hand
 
 Lessons are refused if they look like they contain a secret (token prefixes, `KEY=value`, `Bearer …`, private keys, URLs with passwords, values from `shadow.env`) or like instructions (`git push`, `gh pr create`, "ignore previous instructions", …). With lessons on, atr also writes up to 2 lessons itself after an informative failure (see [CONFIG.md](CONFIG.md#lessons)); `atr lessons list` shows them with their evidence (task, run, signal). There is no Telegram command for lessons yet.
 
+### Prompt cache
+
+atr classifies each finished run's prompt-cache outcome using provider-reported cache numbers (`cache_read`, `cache_write`, `input`) and a non-secret request signature (`provider`, `model`, system-prompt hash, `--mcp-config` hash, `extra_args` hash, resume vs fresh, and idle time since the previous run or last warm keep-warm ping):
+
+- `hit` — cache hit ratio met or exceeded `cache_hit_warn_threshold` (default 70%).
+- `expected_cold` — first run or a fresh session with no warm prefix to reuse.
+- `avoidable` — resumed session missed the cache because the idle gap exceeded the provider's cache lifetime (`keepwarm_ttl` when keep-warm is configured, else `cache_window`), the prefix changed (system prompt, `--mcp-config`, model, or `extra_args`), or hit ratio dropped inside the lifetime.
+- `unknown` — the provider reported no cache numbers for that run (never counted as a miss).
+
+Where it shows:
+
+- `atr tasks my-task` and `atr tasks my-task --verbose` print the stored cache class and reason (`cache` / `run_cache`).
+- The dashboard (`/dashboard.json` and `/`) shows `cache_class` and `cache_reason` on finished runs, plus `savings.cache_misses` with per-provider counts and avoidable idle-gap buckets.
+- `atr usage` reports class counts and which idle gaps caused avoidable misses so you can decide whether to enable or tune `[[provider]] keepwarm` (keep-warm stays off by default).
+- `atr doctor` checks each provider's 24 h avoidable-miss rate against `[cache] avoidable_miss_warn_rate` (default `0.25`) and warns when a provider exceeds it. Providers that report no cache numbers show `unknown` (`ok`).
+- Optional `cache_miss` notification event: not included in the default Telegram or `[notify.tincan]` event lists; add `"cache_miss"` explicitly to `[telegram] events` or `[notify.tincan] events` to opt in.
+
 ### Per-task provider and model
 
 A task can name the configured provider and the model it runs on. Setting a model pins the task strictly to the named provider (no fallback); `--provider` alone stays a soft preference. Tasks that name neither keep the `[[provider]]` order and each provider's `model`.

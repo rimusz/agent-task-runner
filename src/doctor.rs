@@ -525,6 +525,8 @@ pub async fn run_with_listen(
         }
     }
 
+    cache_miss_checks(&mut checks, cfg);
+
     if let Some(opts) = probe {
         for c in crate::probe::run(cfg, opts).await {
             push(&mut checks, &c.name, c.status, c.detail, c.hint);
@@ -1488,6 +1490,123 @@ fn skip_at_check(checks: &mut Vec<Check>, cfg: &Config) {
             bad.join(", "),
             Some("set skip_at between 0 and 1".into()),
         );
+    }
+}
+
+/// 24 h per-provider avoidable prompt-cache miss rate.
+/// Warns when a provider's avoidable-miss rate exceeds `[cache] avoidable_miss_warn_rate`.
+/// Providers that report no cache numbers show `unknown` (ok, never a miss).
+fn cache_miss_checks(checks: &mut Vec<Check>, cfg: &Config) {
+    if !cfg.state_db.exists() {
+        return;
+    }
+    let Ok(db) = crate::db::Db::open(&cfg.state_db) else {
+        return;
+    };
+    cache_miss_checks_with_db(checks, cfg, &db, Timestamp::now());
+}
+
+pub(crate) fn cache_miss_checks_with_db(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    db: &crate::db::Db,
+    now: Timestamp,
+) {
+    let since = crate::rfc3339::secs(now - jiff::SignedDuration::from_hours(24));
+    let Ok(rows) = db.cache_miss_runs_since(&since) else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let summary = crate::cache_miss::summarize_runs(&rows);
+    let threshold = cfg.cache.avoidable_miss_warn_rate;
+    for p in &summary.by_provider {
+        let name = format!("cache {}", p.provider);
+        let classified = p.hit + p.expected_cold + p.avoidable;
+        if classified == 0 {
+            let plural = if p.unknown == 1 { "" } else { "s" };
+            push(
+                checks,
+                &name,
+                Status::Ok,
+                format!(
+                    "unknown ({} run{plural} in 24h; no cache numbers reported)",
+                    p.unknown
+                ),
+                None,
+            );
+            continue;
+        }
+        let rate = p.avoidable as f64 / classified as f64;
+        if rate > threshold {
+            let mut causes = Vec::new();
+            if p.avoidable_idle > 0 {
+                let gap = match (p.min_idle_secs, p.max_idle_secs) {
+                    (Some(lo), Some(hi)) if lo != hi => format!(
+                        " {}..{}",
+                        crate::cache_miss::format_duration_short(std::time::Duration::from_secs(
+                            lo as u64
+                        )),
+                        crate::cache_miss::format_duration_short(std::time::Duration::from_secs(
+                            hi as u64
+                        ))
+                    ),
+                    (Some(lo), _) => format!(
+                        " {}",
+                        crate::cache_miss::format_duration_short(std::time::Duration::from_secs(
+                            lo as u64
+                        ))
+                    ),
+                    _ => String::new(),
+                };
+                causes.push(format!("idle {}{}", p.avoidable_idle, gap));
+            }
+            if p.avoidable_prefix > 0 {
+                causes.push(format!("prefix changed {}", p.avoidable_prefix));
+            }
+            if p.avoidable_other > 0 {
+                causes.push(format!("other {}", p.avoidable_other));
+            }
+            let cause_text = if causes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", causes.join(", "))
+            };
+            let hint = if p.avoidable_idle >= p.avoidable_prefix && p.avoidable_idle > 0 {
+                "enable [[provider]] keepwarm or shorten idle gaps between resumes"
+            } else if p.avoidable_prefix > 0 {
+                "keep system prompt, --mcp-config, model, and extra_args stable across resumes"
+            } else {
+                "inspect `atr tasks <key>` and `atr usage` for cache-miss reasons"
+            };
+            push(
+                checks,
+                &name,
+                Status::Warn,
+                format!(
+                    "{:.0}% avoidable misses in 24h ({}/{classified}, threshold {:.0}%{cause_text})",
+                    rate * 100.0,
+                    p.avoidable,
+                    threshold * 100.0
+                ),
+                Some(hint.into()),
+            );
+        } else {
+            push(
+                checks,
+                &name,
+                Status::Ok,
+                format!(
+                    "{:.0}% avoidable in 24h ({}/{classified}; {} hit, {} cold)",
+                    rate * 100.0,
+                    p.avoidable,
+                    p.hit,
+                    p.expected_cold
+                ),
+                None,
+            );
+        }
     }
 }
 
@@ -2863,5 +2982,90 @@ priority = 10
             .unwrap();
         assert!(matches!(code.status, Status::Ok), "{}", code.detail);
         assert!(code.detail.contains("(strict)"), "{}", code.detail);
+    }
+
+    #[test]
+    fn cache_miss_doctor_warns_above_threshold_ok_below_and_unknown_without_cache_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s.db");
+        let cfg = crate::config::parse_config_toml(&format!(
+            r#"
+state_db = "{}"
+[cache]
+avoidable_miss_warn_rate = 0.25
+[[provider]]
+name = "claude"
+kind = "claude"
+[[provider]]
+name = "grok"
+kind = "grok"
+[[provider]]
+name = "cursor"
+kind = "cursor"
+"#,
+            db_path.display()
+        ))
+        .unwrap();
+        let db = crate::db::Db::open(&db_path).unwrap();
+        db.upsert_task("doc-cache", "/repo", None).unwrap();
+        let now = crate::clock::utc(2026, 12, 3, 12, 0, 0);
+        let recent = crate::rfc3339::secs(now - jiff::SignedDuration::from_hours(1));
+        let old = crate::rfc3339::secs(now - jiff::SignedDuration::from_hours(30));
+
+        // claude: 2 avoidable + 2 hit in 24h -> 50% > 25% -> Warn
+        for (class, reason, idle) in [
+            ("hit", "hit 95%", Some(120)),
+            ("hit", "hit 90%", Some(240)),
+            ("avoidable", "idle 1h10m > 1h", Some(4200)),
+            ("avoidable", "idle 1h30m > 1h", Some(5400)),
+        ] {
+            let r = db
+                .start_run("doc-cache", "claude", "claude-opus-5-5")
+                .unwrap();
+            db.set_run_times(r, &recent, &recent).unwrap();
+            db.set_run_cache_classification(r, class, reason, idle)
+                .unwrap();
+        }
+        // grok: 1 avoidable + 4 hit in 24h -> 20% <= 25% -> Ok
+        // plus 5 avoidable runs older than 24h (must be ignored)
+        for (class, reason, ts) in [
+            ("hit", "hit 90%", &recent),
+            ("hit", "hit 90%", &recent),
+            ("hit", "hit 90%", &recent),
+            ("hit", "hit 90%", &recent),
+            ("avoidable", "prefix changed (model)", &recent),
+            ("avoidable", "idle 2h > 1h", &old),
+            ("avoidable", "idle 2h > 1h", &old),
+            ("avoidable", "idle 2h > 1h", &old),
+        ] {
+            let r = db.start_run("doc-cache", "grok", "grok-4").unwrap();
+            db.set_run_times(r, ts, ts).unwrap();
+            db.set_run_cache_classification(r, class, reason, None)
+                .unwrap();
+        }
+        // cursor: 2 unknown runs (no cache numbers reported) -> Ok, detail says "unknown"
+        for _ in 0..2 {
+            let r = db.start_run("doc-cache", "cursor", "composer").unwrap();
+            db.set_run_times(r, &recent, &recent).unwrap();
+            db.set_run_cache_classification(r, "unknown", "no cache numbers reported", None)
+                .unwrap();
+        }
+
+        let mut checks = Vec::new();
+        cache_miss_checks_with_db(&mut checks, &cfg, &db, now);
+
+        let claude = checks.iter().find(|c| c.name == "cache claude").unwrap();
+        assert_eq!(claude.status, Status::Warn, "{}", claude.detail);
+        assert!(claude.detail.contains("50% avoidable"), "{}", claude.detail);
+        assert!(claude.hint.as_deref().unwrap_or("").contains("keepwarm"));
+
+        let grok = checks.iter().find(|c| c.name == "cache grok").unwrap();
+        assert_eq!(grok.status, Status::Ok, "{}", grok.detail);
+        assert!(grok.detail.contains("20% avoidable"), "{}", grok.detail);
+
+        let cursor = checks.iter().find(|c| c.name == "cache cursor").unwrap();
+        assert_eq!(cursor.status, Status::Ok, "{}", cursor.detail);
+        assert!(cursor.detail.contains("unknown"), "{}", cursor.detail);
+        assert!(!cursor.detail.contains("avoidable"), "{}", cursor.detail);
     }
 }

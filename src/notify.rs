@@ -22,6 +22,8 @@ pub enum Event {
     Hook,
     /// Run wall-clock cap (`run_timeout`). Never a stall / CLI hang.
     CapReached,
+    /// Avoidable prompt-cache miss on a resumed session (opt-in; off by default).
+    CacheMiss,
 }
 
 impl Event {
@@ -42,7 +44,13 @@ impl Event {
         Event::Compare,
         Event::Hook,
         Event::CapReached,
+        Event::CacheMiss,
     ];
+
+    /// True for opt-in events excluded from Telegram's default empty list.
+    pub fn is_opt_in(self) -> bool {
+        matches!(self, Event::CacheMiss)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -62,6 +70,7 @@ impl Event {
             Event::Compare => "compare",
             Event::Hook => "hook",
             Event::CapReached => "cap_reached",
+            Event::CacheMiss => "cache_miss",
         }
     }
 
@@ -87,6 +96,7 @@ impl Event {
             "compare" => Ok(Event::Compare),
             "hook" => Ok(Event::Hook),
             "cap_reached" => Ok(Event::CapReached),
+            "cache_miss" => Ok(Event::CacheMiss),
             other => bail!(
                 "unknown {field} value {other:?}; expected one of: {}",
                 Event::ALL
@@ -140,8 +150,11 @@ pub fn parse_event_names_in(raw: &[String], field: &str) -> Result<Vec<String>> 
 }
 
 pub fn names_allow(events: &[String], event: Event) -> bool {
-    if events.is_empty() || events.iter().any(|e| e == event.as_str()) {
+    if events.iter().any(|e| e == event.as_str()) {
         return true;
+    }
+    if events.is_empty() {
+        return !event.is_opt_in();
     }
     // Existing configs that list `stalled` (Mini) still receive cap alerts.
     // The Telegram text is never stall / CLI hang / heartbeat.
@@ -285,7 +298,8 @@ mod tests {
             Event::NeedsAttention
         );
         assert_eq!(Event::parse("verify_retry").unwrap(), Event::VerifyRetry);
-        assert_eq!(Event::ALL.len(), 16);
+        assert_eq!(Event::parse("cache_miss").unwrap(), Event::CacheMiss);
+        assert_eq!(Event::ALL.len(), 17);
         let err = Event::parse("boom").unwrap_err().to_string();
         assert!(err.contains("unknown telegram.events"), "{err}");
         assert!(err.contains("failed"), "{err}");
@@ -296,8 +310,32 @@ mod tests {
         let cfg = TelegramConfig::default();
         assert!(cfg.events.is_empty());
         for e in Event::ALL {
-            assert!(allows_event(&cfg, *e), "{}", e.as_str());
+            assert_eq!(allows_event(&cfg, *e), !e.is_opt_in(), "{}", e.as_str());
         }
+        assert!(!allows_event(&cfg, Event::CacheMiss));
+    }
+
+    #[test]
+    fn cache_miss_event_is_opt_in_for_telegram_and_tincan() {
+        let tg_default = TelegramConfig::default();
+        assert!(!allows_event(&tg_default, Event::CacheMiss));
+        let tg_opt_in = TelegramConfig {
+            events: parse_event_names(&["failed".into(), "cache_miss".into()]).unwrap(),
+            ..TelegramConfig::default()
+        };
+        assert!(allows_event(&tg_opt_in, Event::CacheMiss));
+
+        let tc_default = TincanConfig::default();
+        assert!(!tincan_allows(&tc_default, Event::CacheMiss));
+        let tc_opt_in = TincanConfig {
+            events: parse_event_names_in(
+                &["failed".into(), "cache_miss".into()],
+                "notify.tincan.events",
+            )
+            .unwrap(),
+            ..TincanConfig::default()
+        };
+        assert!(tincan_allows(&tc_opt_in, Event::CacheMiss));
     }
 
     #[test]

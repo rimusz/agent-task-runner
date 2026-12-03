@@ -170,6 +170,7 @@ fn example_config_parses() {
     assert_eq!(grok.reported_usage, "grok_billing");
     assert!(cfg.cache.worktree_pool);
     assert_eq!(cfg.cache.headline_min_input, 40_000);
+    assert!((cfg.cache.avoidable_miss_warn_rate - 0.25).abs() < 1e-9);
     let claude = cfg.provider("claude").unwrap();
     assert_eq!(claude.permission_mode, "bypassPermissions");
     assert_eq!(claude.permission_mode_flag, "--permission-mode");
