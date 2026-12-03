@@ -377,66 +377,100 @@ pub fn status_lines(v: &Value) -> Vec<String> {
 }
 
 #[derive(Default)]
-struct Memo {
+struct MemoState {
     workers: Vec<Value>,
     /// `owner/repo#N` → reason.
     waiting: BTreeMap<String, String>,
 }
 
-static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
-
-fn with_memo<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
-    let mut g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Memo::default))
+/// Process-local (or per-test) memo of the hub's last placement pass, read by
+/// `/status` and the dashboard.
+pub struct Memo {
+    inner: Mutex<MemoState>,
 }
 
-pub fn note_workers(workers: Vec<Value>) {
-    with_memo(|m| m.workers = workers);
+impl Default for Memo {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-pub fn note_wait(repo: &str, issue: i64, reason: &str) {
-    with_memo(|m| {
-        m.waiting
-            .insert(format!("{repo}#{issue}"), reason.to_string());
-    });
-}
+impl Memo {
+    pub const fn new() -> Self {
+        Self {
+            inner: Mutex::new(MemoState {
+                workers: Vec::new(),
+                waiting: BTreeMap::new(),
+            }),
+        }
+    }
 
-pub fn clear_wait(repo: &str, issue: i64) {
-    with_memo(|m| {
-        m.waiting.remove(&format!("{repo}#{issue}"));
-    });
-}
+    fn with_state<R>(&self, f: impl FnOnce(&mut MemoState) -> R) -> R {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g)
+    }
 
-/// Drop waits for issues of a `watched` repo that the last intake pass no
-/// longer saw (claimed elsewhere, label removed, closed).
-pub fn retain_waits(
-    watched: &std::collections::HashSet<String>,
-    seen: &std::collections::HashSet<(String, i64)>,
-) {
-    with_memo(|m| {
-        m.waiting.retain(|k, _| {
-            let Some((repo, n)) = k.rsplit_once('#') else {
-                return false;
-            };
-            if !watched.contains(repo) {
-                return true;
-            }
-            n.parse::<i64>()
-                .is_ok_and(|n| seen.contains(&(repo.to_string(), n)))
+    pub fn note_workers(&self, workers: Vec<Value>) {
+        self.with_state(|m| m.workers = workers);
+    }
+
+    pub fn note_wait(&self, repo: &str, issue: i64, reason: &str) {
+        self.with_state(|m| {
+            m.waiting
+                .insert(format!("{repo}#{issue}"), reason.to_string());
+        });
+    }
+
+    pub fn clear_wait(&self, repo: &str, issue: i64) {
+        self.with_state(|m| {
+            m.waiting.remove(&format!("{repo}#{issue}"));
+        });
+    }
+
+    /// Drop waits for issues of a `watched` repo that the last intake pass no
+    /// longer saw (claimed elsewhere, label removed, closed).
+    pub fn retain_waits(
+        &self,
+        watched: &std::collections::HashSet<String>,
+        seen: &std::collections::HashSet<(String, i64)>,
+    ) {
+        self.with_state(|m| {
+            m.waiting.retain(|k, _| {
+                let Some((repo, n)) = k.rsplit_once('#') else {
+                    return false;
+                };
+                if !watched.contains(repo) {
+                    return true;
+                }
+                n.parse::<i64>()
+                    .is_ok_and(|n| seen.contains(&(repo.to_string(), n)))
+            })
+        });
+    }
+
+    /// `/status` `hub_placement`: per-worker headroom and issues held by placement.
+    pub fn status_json(&self) -> Value {
+        self.with_state(|m| {
+            json!({
+                "workers": m.workers,
+                "waiting": m
+                    .waiting
+                    .iter()
+                    .map(|(k, v)| json!({"issue": k, "reason": v}))
+                    .collect::<Vec<_>>(),
+            })
         })
-    });
+    }
+}
+
+static GLOBAL_MEMO: Memo = Memo::new();
+
+/// Process-wide placement memo read by `/status` and the dashboard.
+pub fn global() -> &'static Memo {
+    &GLOBAL_MEMO
 }
 
 /// `/status` `hub_placement`: per-worker headroom and issues held by placement.
 pub fn status_json() -> Value {
-    with_memo(|m| {
-        json!({
-            "workers": m.workers,
-            "waiting": m
-                .waiting
-                .iter()
-                .map(|(k, v)| json!({"issue": k, "reason": v}))
-                .collect::<Vec<_>>(),
-        })
-    })
+    global().status_json()
 }
