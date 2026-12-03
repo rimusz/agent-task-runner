@@ -20,9 +20,12 @@ pub use status::{
     with_worker_cache_for_test,
 };
 
-/// Confirmed by the existing Telegram Confirm button. No other side effect.
+/// Confirmed by the existing Telegram/Slack Confirm button. No other side effect.
 #[derive(Clone, Debug)]
 pub enum AgentAction {
+    Remember {
+        text: String,
+    },
     Forget {
         n: usize,
     },
@@ -274,10 +277,26 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
                 .split_once(char::is_whitespace)
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
-            Some(one(
-                chat,
-                memory::remember(&cfg, rest).unwrap_or_else(|e| e),
-            ))
+            if crate::telegram::is_slack_transport() {
+                if !cfg.telegram.agent.memory.enabled {
+                    return Some(one(chat, "memory is off".into()));
+                }
+                match memory::accept_text(rest) {
+                    Ok(clean) => Some(vec![crate::telegram::confirm_agent(
+                        chat,
+                        AgentAction::Remember {
+                            text: clean.clone(),
+                        },
+                        &format!("Remember this fact?\n{clean}"),
+                    )]),
+                    Err(e) => Some(one(chat, e.to_string())),
+                }
+            } else {
+                Some(one(
+                    chat,
+                    memory::remember(&cfg, rest).unwrap_or_else(|e| e),
+                ))
+            }
         }
         "/forget" => {
             let n = parts.next().unwrap_or("");
@@ -381,6 +400,7 @@ pub fn proof_label_confirm(
 pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let text = match action {
+        AgentAction::Remember { text } => memory::remember(&cfg, &text).unwrap_or_else(|e| e),
         AgentAction::Forget { n } => memory::forget(&cfg, n).unwrap_or_else(|e| e),
         AgentAction::Label { repo, issue, label } => {
             label::apply(&cfg, &shared.config_path, &repo, issue, &label).unwrap_or_else(|e| e)

@@ -1,0 +1,654 @@
+//! Slack Socket Mode transport and alert sink for Atr Bot.
+//!
+//! Uses the same agent, commands, host-local memory, and Confirm gates as
+//! Telegram (`src/telegram/`, `src/tgagent/`). Default off (`[slack] enabled = false`).
+
+pub mod alert;
+pub mod client;
+pub mod format;
+pub mod health;
+pub mod ws;
+
+#[cfg(test)]
+mod tests;
+
+use crate::app::Shared;
+use crate::config::{Config, SlackConfig};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use alert::{
+    allows_event, deliver_task_reply, maybe_daily, notify_alert, notify_event, post_alert_sync,
+    send_unfiltered_alert, should_deliver,
+};
+pub use health::status_json as health_status_json;
+
+pub const MAX_TEXT: usize = 3500;
+const ASSISTANT_PREFIX: &str = "sl_";
+const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackOutgoing {
+    pub channel: String,
+    pub text: String,
+    pub blocks: Option<Value>,
+    /// When set, `chat.update` edits this message in place instead of posting a new one.
+    pub update_ts: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inbound {
+    Message {
+        channel: String,
+        user: String,
+        text: String,
+    },
+    Action {
+        channel: String,
+        user: String,
+        data: String,
+        message_ts: Option<String>,
+    },
+}
+
+/// Assistant session task key for a Slack DM channel (`sl_<channel>`).
+pub fn assistant_task_key(channel: &str) -> String {
+    format!("{ASSISTANT_PREFIX}{channel}")
+}
+
+/// Extract Slack DM channel ID from a `sl_<channel>` assistant task key.
+pub fn channel_from_assistant_key(key: &str) -> Option<String> {
+    let rest = key.strip_prefix(ASSISTANT_PREFIX)?;
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Deterministic negative `i64` chat ID for a Slack DM channel so Pending
+/// Confirm entries and per-chat prefs never collide with Telegram private chat
+/// IDs (which are positive `i64`).
+pub fn slack_chat_id(channel: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in channel.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mag = (hash & 0x7fff_ffff_ffff_ffff).max(1) as i64;
+    -mag
+}
+
+pub fn bot_token(cfg: &SlackConfig) -> Option<String> {
+    read_env_nonempty(&cfg.bot_token_env)
+}
+
+pub fn app_token(cfg: &SlackConfig) -> Option<String> {
+    read_env_nonempty(&cfg.app_token_env)
+}
+
+pub fn bot_token_from(cfg: &SlackConfig, config_path: Option<&Path>) -> Option<String> {
+    bot_token(cfg).or_else(|| {
+        let shadow = crate::telegram_setup::shadow_env_path(config_path?);
+        crate::telegram_setup::read_shadow_env_var(&shadow, &cfg.bot_token_env)
+    })
+}
+
+pub fn app_token_from(cfg: &SlackConfig, config_path: Option<&Path>) -> Option<String> {
+    app_token(cfg).or_else(|| {
+        let shadow = crate::telegram_setup::shadow_env_path(config_path?);
+        crate::telegram_setup::read_shadow_env_var(&shadow, &cfg.app_token_env)
+    })
+}
+
+fn read_env_nonempty(var: &str) -> Option<String> {
+    let var = var.trim();
+    if var.is_empty() {
+        return None;
+    }
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn secrets_for(cfg: &SlackConfig) -> Vec<String> {
+    let mut s = Vec::new();
+    if let Some(t) = bot_token(cfg) {
+        s.push(t);
+    }
+    if let Some(t) = app_token(cfg) {
+        s.push(t);
+    }
+    s
+}
+
+pub fn api_base(cfg: &SlackConfig) -> String {
+    let b = cfg.api_base.trim();
+    if b.is_empty() {
+        "https://slack.com/api".into()
+    } else {
+        b.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn redact(text: &str, secrets: &[&str]) -> String {
+    let mut s = text.to_string();
+    for sec in secrets {
+        if !sec.is_empty() {
+            s = s.replace(*sec, "***");
+        }
+    }
+    crate::github_auth::redact_secrets(&s)
+}
+
+pub fn sanitize_full(text: &str, secrets: &[&str]) -> String {
+    crate::telegram::sanitize_full(text, secrets)
+}
+
+pub fn sanitize(text: &str, secrets: &[&str]) -> String {
+    let mut s = sanitize_full(text, secrets);
+    if s.len() > MAX_TEXT {
+        let keep = MAX_TEXT.saturating_sub(14);
+        let mut end = keep;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str("…[truncated]");
+    }
+    s
+}
+
+fn user_allowed(cfg: &SlackConfig, user_id: &str) -> bool {
+    !user_id.is_empty() && cfg.allowed_user_ids.iter().any(|u| u == user_id)
+}
+
+/// Validate a Slack Socket Mode envelope against owner-only allow-list and
+/// DM-only rules. Ignores non-listed users, public/private channels, group DMs
+/// (`mpim`), bot messages, edits, and unsupported envelope types.
+pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
+    let kind = envelope.get("type").and_then(|v| v.as_str())?;
+    let payload = envelope.get("payload")?;
+    match kind {
+        "events_api" => {
+            let event = payload.get("event")?;
+            if event.get("type").and_then(|v| v.as_str()) != Some("message") {
+                return None;
+            }
+            // Ignore bot messages, edits, deletes, joins, etc.
+            if event.get("bot_id").is_some() {
+                return None;
+            }
+            if event
+                .get("subtype")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            // DM only: ignore "channel", "group", "mpim", etc.
+            let channel_type = event
+                .get("channel_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if channel_type != "im" {
+                tracing::debug!(channel_type, "slack: drop non-DM message");
+                return None;
+            }
+            let user = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
+            if !user_allowed(cfg, user) {
+                tracing::debug!(user, "slack: drop message from non-allowed user");
+                return None;
+            }
+            let channel = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+            if channel.is_empty() {
+                return None;
+            }
+            let raw_text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let text = format::unescape_slack_text(raw_text).trim().to_string();
+            if text.is_empty() {
+                return None;
+            }
+            Some(Inbound::Message {
+                channel: channel.to_string(),
+                user: user.to_string(),
+                text,
+            })
+        }
+        "interactive" => {
+            if payload.get("type").and_then(|v| v.as_str()) != Some("block_actions") {
+                return None;
+            }
+            let user = payload
+                .pointer("/user/id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !user_allowed(cfg, user) {
+                tracing::debug!(user, "slack: drop interactive action from non-allowed user");
+                return None;
+            }
+            let channel = payload
+                .pointer("/channel/id")
+                .or_else(|| payload.pointer("/container/channel_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if channel.is_empty() {
+                return None;
+            }
+            let is_im = payload.pointer("/channel/is_im").and_then(|v| v.as_bool());
+            let dm_ok = match is_im {
+                Some(b) => b,
+                None => channel.starts_with('D'),
+            };
+            if !dm_ok {
+                tracing::debug!(channel, "slack: drop non-DM interactive action");
+                return None;
+            }
+            let action = payload.get("actions")?.as_array()?.first()?;
+            let data = action
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if data.is_empty() {
+                return None;
+            }
+            let message_ts = payload
+                .pointer("/message/ts")
+                .or_else(|| payload.pointer("/container/message_ts"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            Some(Inbound::Action {
+                channel: channel.to_string(),
+                user: user.to_string(),
+                data: data.to_string(),
+                message_ts,
+            })
+        }
+        "slash_commands" => {
+            let user = payload
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !user_allowed(cfg, user) {
+                tracing::debug!(user, "slack: drop slash command from non-allowed user");
+                return None;
+            }
+            let channel = payload
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !channel.starts_with('D') {
+                tracing::debug!(channel, "slack: drop non-DM slash command");
+                return None;
+            }
+            let command = payload
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let raw_text = payload
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let text = if command == "/atr" {
+                let inner = format::unescape_slack_text(raw_text).trim().to_string();
+                if inner.is_empty() {
+                    "/help".to_string()
+                } else if inner.starts_with('/') {
+                    inner
+                } else {
+                    format!("/{inner}")
+                }
+            } else if command.starts_with('/') {
+                if raw_text.is_empty() {
+                    command.to_string()
+                } else {
+                    format!("{command} {}", format::unescape_slack_text(raw_text).trim())
+                }
+            } else {
+                return None;
+            };
+            Some(Inbound::Message {
+                channel: channel.to_string(),
+                user: user.to_string(),
+                text,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Process one Socket Mode envelope through the shared Telegram/tgagent core.
+/// Public for unit tests.
+pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> {
+    let cfg = shared.config.read().unwrap().slack.clone();
+    let Some(inbound) = parse_inbound(&cfg, envelope) else {
+        return Vec::new();
+    };
+    let secrets = secrets_for(&cfg);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    match inbound {
+        Inbound::Message { channel, text, .. } => {
+            let outs =
+                crate::telegram::handle_slack_message(shared, &channel, &text).unwrap_or_default();
+            outs.iter()
+                .map(|o| format::outgoing_to_slack(o, &channel, None, &refs))
+                .collect()
+        }
+        Inbound::Action {
+            channel,
+            data,
+            message_ts,
+            ..
+        } => {
+            let outs = crate::telegram::handle_slack_callback(
+                shared,
+                &channel,
+                &data,
+                message_ts.is_some(),
+            )
+            .unwrap_or_default();
+            outs.iter()
+                .map(|o| format::outgoing_to_slack(o, &channel, message_ts.clone(), &refs))
+                .collect()
+        }
+    }
+}
+
+/// Deliver a completed assistant turn (`sl_<channel>`) back to Slack,
+/// including any Confirm cards for `ATR:` commands, and log the turn to
+/// the shared host-local memory.
+pub fn deliver_assistant_result(
+    shared: &Shared,
+    channel: &str,
+    key: &str,
+    run_id: i64,
+    outcome: &str,
+) {
+    let cfg = shared.config.read().unwrap().slack.clone();
+    let secrets = secrets_for(&cfg);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let outs = crate::telegram::assistant_reply_for_slack(shared, channel, key, run_id, outcome);
+    if let Some(token) = bot_token(&cfg) {
+        for o in &outs {
+            let slack_out = format::outgoing_to_slack(o, channel, None, &refs);
+            client::send_outgoing(&cfg, &token, &slack_out);
+        }
+    }
+    crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+}
+
+fn backoff_delay(err_streak: u32) -> Duration {
+    let shift = err_streak.saturating_sub(1).min(5);
+    Duration::from_secs((2u64 << shift).min(60))
+}
+
+/// Run one Socket Mode session until disconnect, error, or `[slack] enabled` turns false.
+pub(crate) fn run_socket_session(
+    shared: &Arc<Shared>,
+    ws_url: &str,
+) -> std::result::Result<(), String> {
+    let cfg = shared.config.read().unwrap().slack.clone();
+    let secrets = secrets_for(&cfg);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    let mut client = ws::WsClient::connect(ws_url, SOCKET_CONNECT_TIMEOUT, SOCKET_READ_TIMEOUT)
+        .map_err(|e| {
+            redact(
+                &format!("connect {}: {e:#}", ws::redact_ws_url(ws_url)),
+                &refs,
+            )
+        })?;
+
+    loop {
+        if !shared.config.read().unwrap().slack.enabled {
+            let _ = client.send_close();
+            return Ok(());
+        }
+        maybe_daily(shared);
+        match client.read_message() {
+            Ok(ws::WsMessage::Timeout) => {
+                if let Err(e) = client.send_ping(b"atr") {
+                    return Err(redact(&format!("ping failed: {e:#}"), &refs));
+                }
+            }
+            Ok(ws::WsMessage::Ping(p)) => {
+                if let Err(e) = client.send_pong(&p) {
+                    return Err(redact(&format!("pong failed: {e:#}"), &refs));
+                }
+            }
+            Ok(ws::WsMessage::Pong(_)) => {}
+            Ok(ws::WsMessage::Close) => {
+                return Ok(());
+            }
+            Ok(ws::WsMessage::Text(text)) => {
+                let Ok(env) = serde_json::from_str::<Value>(&text) else {
+                    tracing::debug!("slack: ignoring non-json socket frame");
+                    continue;
+                };
+                // Ack immediately per Slack Socket Mode spec (must be within 3s).
+                if let Some(eid) = env.get("envelope_id").and_then(|v| v.as_str()) {
+                    let ack = json!({"envelope_id": eid}).to_string();
+                    if let Err(e) = client.send_text(&ack) {
+                        return Err(redact(&format!("ack failed: {e:#}"), &refs));
+                    }
+                }
+                match env.get("type").and_then(|v| v.as_str()) {
+                    Some("hello") => {
+                        health::observe_socket(&shared.config_path, None);
+                    }
+                    Some("disconnect") => {
+                        tracing::info!("slack socket disconnect requested; reconnecting");
+                        return Ok(());
+                    }
+                    Some("events_api" | "interactive" | "slash_commands") => {
+                        let shared2 = Arc::clone(shared);
+                        spawn_off_socket(move || {
+                            let slack_cfg = shared2.config.read().unwrap().slack.clone();
+                            let outs = handle_envelope(&shared2, &env);
+                            if let Some(token) = bot_token(&slack_cfg) {
+                                for o in outs {
+                                    client::send_outgoing(&slack_cfg, &token, &o);
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                return Err(redact(&format!("{e:#}"), &refs));
+            }
+        }
+    }
+}
+
+fn spawn_off_socket(work: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(work);
+        }
+        Err(_) => {
+            std::thread::spawn(work);
+        }
+    }
+}
+
+pub async fn bot_loop(shared: Arc<Shared>) {
+    let mut err_streak = 0u32;
+    loop {
+        let cfg = shared.config.read().unwrap().slack.clone();
+        if !cfg.enabled {
+            err_streak = 0;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        // Alerts-only mode (no allowed_user_ids) still ticks daily summary.
+        if cfg.allowed_user_ids.is_empty() {
+            let s2 = Arc::clone(&shared);
+            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            continue;
+        }
+        let Some(atoken) = app_token(&cfg) else {
+            tracing::warn!(
+                env = %cfg.app_token_env,
+                "slack enabled with allowed_user_ids but app token env var is unset"
+            );
+            let s2 = Arc::clone(&shared);
+            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        };
+        if bot_token(&cfg).is_none() {
+            tracing::warn!(
+                env = %cfg.bot_token_env,
+                "slack enabled but bot token env var is unset"
+            );
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+
+        let s2 = Arc::clone(&shared);
+        let cfg_clone = cfg.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let url = client::apps_connections_open(&cfg_clone, &atoken)?;
+            run_socket_session(&s2, &url)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("slack socket task failed: {e}")));
+
+        match res {
+            Ok(()) => {
+                err_streak = 0;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => {
+                health::observe_socket(&shared.config_path, Some(&err));
+                err_streak = err_streak.saturating_add(1);
+                tokio::time::sleep(backoff_delay(err_streak)).await;
+            }
+        }
+    }
+}
+
+/// One `atr doctor` check line for Slack: token present, reachable, allow-list set.
+/// Never prints any token.
+pub fn doctor_check(cfg: &Config, config_path: &Path) -> crate::doctor::Check {
+    use crate::doctor::{Check, Status};
+    if !cfg.slack.enabled {
+        return Check {
+            name: "slack".into(),
+            status: Status::Ok,
+            detail: "disabled".into(),
+            hint: None,
+        };
+    }
+    let sc = &cfg.slack;
+    let bot_key = sc.bot_token_env.as_str();
+    let app_key = sc.app_token_env.as_str();
+    let bot_env = read_env_nonempty(bot_key);
+    let app_env = read_env_nonempty(app_key);
+    let shadow = crate::telegram_setup::shadow_env_path(config_path);
+    let bot_shadow = crate::telegram_setup::read_shadow_env_var(&shadow, bot_key);
+    let app_shadow = crate::telegram_setup::read_shadow_env_var(&shadow, app_key);
+    let bot_val = bot_env.clone().or(bot_shadow.clone());
+    let app_val = app_env.clone().or(app_shadow.clone());
+
+    let mut raw_secrets: Vec<&str> = Vec::new();
+    if let Some(ref v) = bot_val {
+        raw_secrets.push(v.as_str());
+    }
+    if let Some(ref v) = app_val {
+        raw_secrets.push(v.as_str());
+    }
+
+    let bot_part = if bot_env.is_some() {
+        format!("{bot_key} set")
+    } else if bot_shadow.is_some() {
+        format!("{bot_key} in shadow.env")
+    } else {
+        format!("{bot_key} unset")
+    };
+
+    let chat_on = !sc.allowed_user_ids.is_empty();
+    let alerts_on = !sc.alerts.channel.trim().is_empty();
+
+    let app_part = if app_env.is_some() {
+        format!("{app_key} set")
+    } else if app_shadow.is_some() {
+        format!("{app_key} in shadow.env")
+    } else if chat_on {
+        format!("{app_key} unset")
+    } else {
+        format!("{app_key} unset (alerts-only)")
+    };
+
+    let allow_part = if chat_on {
+        format!("allow-list={} user(s)", sc.allowed_user_ids.len())
+    } else if alerts_on {
+        "allow-list=empty (alerts-only)".into()
+    } else {
+        "allow-list=empty".into()
+    };
+
+    let mut status = Status::Ok;
+    let mut hints: Vec<String> = Vec::new();
+    let reach_part = if let Some(ref tok) = bot_val {
+        match client::auth_test(sc, tok) {
+            Ok(info) => {
+                let who = match (info.team.is_empty(), info.user.is_empty()) {
+                    (false, false) => format!("reachable ({}/{})", info.team, info.user),
+                    (false, true) => format!("reachable ({})", info.team),
+                    (true, false) => format!("reachable ({})", info.user),
+                    (true, true) => "reachable".into(),
+                };
+                who
+            }
+            Err(e) => {
+                status = Status::Fail;
+                hints.push("check Slack bot token and network access to slack.com/api".into());
+                format!("unreachable ({})", redact(&e, &raw_secrets))
+            }
+        }
+    } else {
+        status = Status::Fail;
+        hints.push(format!(
+            "put {bot_key} in ~/.config/atr/shadow.env (mode 0600), never in config.toml"
+        ));
+        "not checked (no bot token)".into()
+    };
+
+    if chat_on && app_val.is_none() {
+        status = Status::Fail;
+        hints.push(format!(
+            "put {app_key} (xapp-...) in ~/.config/atr/shadow.env (mode 0600) for Socket Mode"
+        ));
+    }
+    if !chat_on && !alerts_on {
+        status = Status::Fail;
+        hints.push("set [slack] allowed_user_ids and/or [slack.alerts] channel".into());
+    }
+
+    let mut parts = vec![bot_part, app_part, reach_part, allow_part];
+    if alerts_on {
+        parts.push(format!("alerts={}", sc.alerts.channel.trim()));
+    }
+    let detail = redact(&parts.join(", "), &raw_secrets);
+    let hint = (!hints.is_empty()).then(|| redact(&hints.join("; "), &raw_secrets));
+    Check {
+        name: "slack".into(),
+        status,
+        detail,
+        hint,
+    }
+}

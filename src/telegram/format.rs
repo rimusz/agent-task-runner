@@ -1438,7 +1438,7 @@ pub fn daily_summary_text(shared: &Shared) -> String {
     daily_summary_text_for(shared, &tz)
 }
 
-pub(super) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz) -> String {
+pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz) -> String {
     let cfg = shared.config.read().unwrap().clone();
     let day = tz.today();
     let tasks = shared.db.list_tasks().unwrap_or_default();

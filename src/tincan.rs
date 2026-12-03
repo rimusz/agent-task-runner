@@ -502,6 +502,8 @@ pub fn scrub_keys(cfg: &Config) -> Vec<String> {
                 || crate::gh_token::is_token_var(k)
                 || *k == cfg.shadow.gh_token_env
                 || *k == cfg.telegram.bot_token_env
+                || *k == cfg.slack.bot_token_env
+                || *k == cfg.slack.app_token_env
                 || *k == cfg.mcp.token_env
         })
         .collect()

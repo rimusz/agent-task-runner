@@ -525,6 +525,53 @@ only that run. The chat is told it timed out. The provider is not marked
 degraded and other tasks are not retried or failed over. Normal tasks keep
 today's stall degrade / resume / failover behaviour.
 
+### Slack (`[slack]`)
+
+Optional Slack transport for the same Atr Bot agent (`[telegram.agent]` / `[telegram.assistant]`) plus a Slack alert sink beside Telegram and `[notify.tincan]`. Off by default (`enabled = false`).
+
+```toml
+[slack]
+enabled = false
+bot_token_env = "ATR_SLACK_BOT_TOKEN"   # xoxb-... bot token (value in shadow.env, never in config.toml)
+app_token_env = "ATR_SLACK_APP_TOKEN"   # xapp-... app-level token for Socket Mode (in shadow.env)
+allowed_user_ids = []                   # Slack user IDs allowed to DM Atr Bot, e.g. ["U01234567"]
+events = []                             # empty = all task events; same names & filter semantics as [telegram] events
+prefix = "atr:"                         # prefix on Slack alerts
+daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
+
+[slack.alerts]
+channel = ""                            # Slack channel ID (e.g. "C01234567") for atr alerts
+mode = "all"                            # "all" (default) or "failures" (same semantics as [telegram] alerts)
+```
+
+Setup:
+
+1. **Create a Slack app** in your workspace (`api.slack.com/apps` → **Create New App** → *From scratch*).
+2. **Enable Socket Mode** (*Settings → Socket Mode* → turn on). Generate an **App-Level Token** with the `connections:write` scope (`xapp-...`). Socket Mode uses an outbound WebSocket, so no inbound public URL or webhook is required (works behind a tailnet).
+3. **Bot Token Scopes** (*Features → OAuth & Permissions → Bot Token Scopes*):
+   - `chat:write` — post DM replies, Confirm cards, and channel alerts
+   - `im:history` — receive incoming DM messages
+   - `im:read` — read DM metadata
+   - `im:write` — open/reply in DMs
+4. **Event Subscriptions** (*Features → Event Subscriptions* → turn on): under *Subscribe to bot events*, add `message.im`.
+5. **Interactivity & Shortcuts** (*Features → Interactivity & Shortcuts* → turn on) so Block Kit **Confirm / Cancel** buttons deliver `block_actions` over Socket Mode.
+6. **App Home** (*Features → App Home*): enable *Messages Tab* and *Allow users to send Slash commands and messages from the messages tab* so you can DM the bot.
+7. **Install the app** to your workspace, copy the **Bot User OAuth Token** (`xoxb-...`), and invite the bot to your alerts channel (`/invite @AtrBot`) if using `[slack.alerts] channel`.
+8. **Store tokens on the host only** in `~/.config/atr/shadow.env` (mode `0600`), never in `config.toml`, chat, git, or logs:
+   ```sh
+   ATR_SLACK_BOT_TOKEN=xoxb-...
+   ATR_SLACK_APP_TOKEN=xapp-...
+   ```
+   Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
+9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Only allow-listed users in direct messages (`channel_type = "im"`) are served; non-listed users, public/private channels, group DMs (`mpim`), and bot messages are ignored.
+10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, and alerts channel without printing either token.
+
+Behaviour:
+- **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
+- **Same Confirm gates:** Every side-effect command (`/add`, `/code`, `/test`, `/label`, `/remember`, `/forget`, `/retry`, `/cancel`, `/pause`, `/resume`, `/approve`, `/pr`, `/enable`, `/disable`, `/config set`, `/providers ...`, `/worker`, `/hub`) posts Block Kit **Confirm / Cancel** buttons and does nothing until the owner confirms. Stale or cancelled confirms expire like Telegram's (or on restart).
+- **Alerts:** One event is one message to `[slack.alerts] channel`. Task-lifecycle events use the same `[slack] events` and `[slack.alerts] mode` filters as Telegram; token-expiry, health, selfcheck, runner-lock, and daily summary stay unfiltered. Delivery runs on a background worker and never blocks or fails a task run.
+- **Redaction:** Outbound Slack text, doctor output, health state (`slack-health.json`), logs, and `status` JSON redact Slack tokens (`xoxb-`, `xapp-`, `xoxp-`, …), GitHub tokens, `sk-` keys, Telegram tokens, `Bearer` headers, and `KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=` assignments.
+
 ### Repos
 
 **One repo** — top-level shorthand (what `atr init` writes):

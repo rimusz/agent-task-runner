@@ -414,6 +414,7 @@ pub fn snapshot_period(
         "selfheal": crate::selfheal::status_json(shared),
         "github_auth": crate::gh_token::status_json(&cfg, &shared.config_path, Timestamp::now()),
         "telegram_health": crate::telegram_health::status_json(&cfg, &shared.config_path, Timestamp::now()),
+        "slack_health": crate::slack::health_status_json(&cfg, &shared.config_path, Timestamp::now()),
         "repos": repos,
         "telegram_assistant": telegram_assistant_from(&cfg, &tasks, &runs),
         "running": running,
@@ -976,14 +977,24 @@ pub(crate) fn collect_secrets_with_path(
     if let Some(t) = crate::telegram::bot_token(&cfg.telegram) {
         push(t);
     }
+    if let Some(t) = crate::slack::bot_token_from(&cfg.slack, config_path) {
+        push(t);
+    }
+    if let Some(t) = crate::slack::app_token_from(&cfg.slack, config_path) {
+        push(t);
+    }
     if let Some(t) = crate::mcp::read_token(&cfg.mcp) {
         push(t);
     }
     let mut names: Vec<&str> = vec![
         cfg.telegram.bot_token_env.as_str(),
+        cfg.slack.bot_token_env.as_str(),
+        cfg.slack.app_token_env.as_str(),
         cfg.mcp.token_env.as_str(),
         cfg.shadow.gh_token_env.as_str(),
         "ATR_TELEGRAM_TOKEN",
+        "ATR_SLACK_BOT_TOKEN",
+        "ATR_SLACK_APP_TOKEN",
         "ATR_MCP_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",

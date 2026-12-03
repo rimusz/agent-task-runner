@@ -21,6 +21,98 @@ pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
         .filter(|t| *t > 0)
 }
 
+/// Handle one Slack DM message through the shared Telegram/agent core.
+pub(crate) fn handle_slack_message(
+    shared: &Shared,
+    channel: &str,
+    text: &str,
+) -> Result<Vec<Outgoing>> {
+    let chat = crate::slack::slack_chat_id(channel);
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(with_transport(
+        Transport::Slack {
+            channel: channel.to_string(),
+        },
+        || dispatch_message(shared, chat, text, None),
+    ))
+}
+
+/// Handle one Slack Block Kit button click through the shared Confirm/callback core.
+pub(crate) fn handle_slack_callback(
+    shared: &Shared,
+    channel: &str,
+    data: &str,
+    has_message: bool,
+) -> Result<Vec<Outgoing>> {
+    let chat = crate::slack::slack_chat_id(channel);
+    Ok(with_transport(
+        Transport::Slack {
+            channel: channel.to_string(),
+        },
+        || dispatch_callback(shared, chat, data, has_message.then_some(1)),
+    ))
+}
+
+fn dispatch_callback(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    message_id: Option<i64>,
+) -> Vec<Outgoing> {
+    if ["st:", "ts:", "ti:", "us:", "ho:", "hp:"]
+        .iter()
+        .any(|p| data.starts_with(p))
+    {
+        return nav_outgoing(shared, chat, data, message_id);
+    }
+    vec![handle_callback(shared, chat, data, message_id)]
+}
+
+fn dispatch_message(
+    shared: &Shared,
+    chat: i64,
+    text: &str,
+    reply_to_message_id: Option<i64>,
+) -> Vec<Outgoing> {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let assistant_on = cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
+    if let Some(mid) = reply_to_message_id {
+        if !text.starts_with('/') {
+            if let Some(key) = lookup_task_message(shared, chat, mid) {
+                return vec![queue_task_followup(shared, chat, &key, text)];
+            }
+        }
+    }
+    if text.starts_with('/') {
+        // telegram agent: extra typed commands exist only while the agent is on.
+        if let Some(pages) = crate::tgagent::try_pages(shared, chat, text) {
+            return pages;
+        }
+        let cmd = strip_bot_mention(text);
+        if cmd == "/status" || cmd.starts_with("/status ") {
+            status_messages(shared, chat, &cmd)
+        } else {
+            vec![handle_command(shared, chat, text)]
+        }
+    } else if let Some((name, rest)) = parse_at_provider(text) {
+        let known = shared.config.read().unwrap().provider(name).is_some();
+        if known {
+            vec![handle_at_provider(shared, chat, name, rest)]
+        } else if assistant_on {
+            vec![handle_assistant(shared, chat, text, None)]
+        } else {
+            vec![assistant_off_outgoing(chat)]
+        }
+    } else if assistant_on {
+        vec![handle_assistant(shared, chat, text, None)]
+    } else {
+        vec![assistant_off_outgoing(chat)]
+    }
+}
+
 fn handle_update_inner(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !update_allowed(&cfg, update) {
@@ -33,13 +125,7 @@ fn handle_update_inner(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>>
             .unwrap_or(0);
         let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let message_id = cb.pointer("/message/message_id").and_then(|v| v.as_i64());
-        if ["st:", "ts:", "ti:", "us:", "ho:", "hp:"]
-            .iter()
-            .any(|p| data.starts_with(p))
-        {
-            return Ok(nav_outgoing(shared, chat, data, message_id));
-        }
-        return Ok(vec![handle_callback(shared, chat, data, message_id)]);
+        return Ok(dispatch_callback(shared, chat, data, message_id));
     }
     let msg = match update.get("message") {
         Some(m) => m,
@@ -57,41 +143,10 @@ fn handle_update_inner(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>>
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(mid) = msg
+    let reply_mid = msg
         .pointer("/reply_to_message/message_id")
-        .and_then(|v| v.as_i64())
-    {
-        if !text.starts_with('/') {
-            if let Some(key) = lookup_task_message(shared, chat, mid) {
-                return Ok(vec![queue_task_followup(shared, chat, &key, text)]);
-            }
-        }
-    }
-    if text.starts_with('/') {
-        // telegram agent: extra typed commands exist only while the agent is on.
-        if let Some(pages) = crate::tgagent::try_pages(shared, chat, text) {
-            return Ok(pages);
-        }
-        let cmd = strip_bot_mention(text);
-        if cmd == "/status" || cmd.starts_with("/status ") {
-            Ok(status_messages(shared, chat, &cmd))
-        } else {
-            Ok(vec![handle_command(shared, chat, text)])
-        }
-    } else if let Some((name, rest)) = parse_at_provider(text) {
-        let known = shared.config.read().unwrap().provider(name).is_some();
-        if known {
-            Ok(vec![handle_at_provider(shared, chat, name, rest)])
-        } else if cfg.assistant.enabled {
-            Ok(vec![handle_assistant(shared, chat, text, None)])
-        } else {
-            Ok(vec![assistant_off_outgoing(chat)])
-        }
-    } else if cfg.assistant.enabled {
-        Ok(vec![handle_assistant(shared, chat, text, None)])
-    } else {
-        Ok(vec![assistant_off_outgoing(chat)])
-    }
+        .and_then(|v| v.as_i64());
+    Ok(dispatch_message(shared, chat, text, reply_mid))
 }
 
 pub(super) fn task_msg_meta(chat: i64, message_id: i64) -> String {
@@ -164,10 +219,15 @@ pub(super) fn queue_task_followup(shared: &Shared, chat: i64, key: &str, text: &
     }
     let repo = task.repo.clone();
     let was_running = task_is_running(shared, key);
+    let source = if is_slack_transport() {
+        "slack"
+    } else {
+        "telegram"
+    };
     match shared.submit(
         key,
         text,
-        "telegram",
+        source,
         repo.as_deref(),
         task.issue,
         task.shadow,
@@ -772,10 +832,16 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
 
 pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
-    if !cfg.intake_allows(crate::task::SourceKind::Telegram) {
+    let slack_channel = current_slack_channel();
+    let source_kind = if slack_channel.is_some() {
+        crate::task::SourceKind::Slack
+    } else {
+        crate::task::SourceKind::Telegram
+    };
+    if !cfg.intake_allows(source_kind) {
         return Outgoing {
             chat_id: chat,
-            text: "telegram intake is disabled".into(),
+            text: format!("{} intake is disabled", source_kind.as_str()),
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -875,10 +941,12 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let provider_hint = spec.provider.clone();
     let agent = spec.agent.clone();
     drop(cfg);
+    let output_spec = slack_channel.unwrap_or_else(|| chat.to_string());
+    let source_name = source_kind.as_str();
     match shared.submit_with_model(
         &key,
         &prompt,
-        "telegram",
+        source_name,
         repo_path.as_deref(),
         None,
         false,
@@ -886,8 +954,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         crate::app::SubmitOpts {
             workspace_kind: Some(workspace_kind.into()),
             output_kind: Some(if spec.pr { "pr" } else { "reply" }.into()),
-            output_spec: Some(chat.to_string()),
-            source_kind: Some("telegram".into()),
+            output_spec: Some(output_spec),
+            source_kind: Some(source_name.into()),
             title: Some(title),
             allow_empty_repo: allow_empty,
             provider_hint: provider_hint.clone(),

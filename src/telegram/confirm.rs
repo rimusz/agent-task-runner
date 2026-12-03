@@ -35,6 +35,17 @@ pub(super) fn take_pending(id: u64, chat_id: i64) -> Option<Pending> {
     (p.chat_id == chat_id && p.expires >= now).then_some(p)
 }
 
+#[cfg(test)]
+pub(crate) fn expire_pending_for_test(id: u64) {
+    if let Some(p) = pending()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&id)
+    {
+        p.expires = Instant::now() - Duration::from_secs(5);
+    }
+}
+
 pub(super) fn next_id() -> u64 {
     let cell = NEXT_ID.get_or_init(|| Mutex::new(1));
     let mut n = cell.lock().unwrap();
@@ -693,10 +704,15 @@ pub(super) fn approve_task(shared: &Shared, key: &str) -> Result<()> {
     shared.db.set_protect_tests_skip(key, true)?;
     shared.db.restart_task_clock(key)?;
     shared.db.clear_retry(key)?;
+    let source = if is_slack_transport() {
+        "slack"
+    } else {
+        "telegram"
+    };
     shared.db.enqueue_message(
         key,
         "The operator approved your test-file edits (/approve). Keep the test changes, verify all checks pass, and finish the task.",
-        "telegram",
+        source,
     )?;
     shared.db.set_status(key, "queued")?;
     let _ = crate::deps::release_dependents(&shared.db, key);

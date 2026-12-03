@@ -526,6 +526,7 @@ impl Config {
         match kind {
             crate::task::SourceKind::Github => self.github.enabled,
             crate::task::SourceKind::Telegram => self.telegram.enabled,
+            crate::task::SourceKind::Slack => self.slack.enabled,
             crate::task::SourceKind::Inbox => false,
             crate::task::SourceKind::Mcp
             | crate::task::SourceKind::Cli
