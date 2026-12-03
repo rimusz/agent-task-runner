@@ -701,6 +701,7 @@ struct Rig {
     gh: MockGh,
     st: MockStatus,
     act: MockAct,
+    memo: placement::Memo,
 }
 
 const REPO: &str = "acme/nixer-app";
@@ -742,6 +743,7 @@ runner_lock = true
         gh: MockGh::default(),
         st: MockStatus::default(),
         act: MockAct::default(),
+        memo: placement::Memo::new(),
     };
     r.st.set("mini", Some(status(&[], vec![])));
     r.st.set("m1", Some(status(&[], vec![])));
@@ -758,6 +760,7 @@ impl Rig {
                 status: &self.st,
                 act: &self.act,
             },
+            memo: &self.memo,
         }
     }
 
@@ -1970,6 +1973,7 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
             status: &r.st,
             act: &r.act,
         },
+        memo: &r.memo,
     };
     hub.outcome_tick().unwrap();
     assert!(db2
@@ -2019,6 +2023,7 @@ fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
             status: &r.st,
             act: &r.act,
         },
+        memo: &r.memo,
     };
     hub.outcome_tick().unwrap();
     let a = r
@@ -2722,7 +2727,10 @@ fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
     r.gh.issue(REPO, 42, &["atr:code"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert!(r.lanes(42).is_empty());
-    let st = placement::status_json();
+    // Another hub's intake pass on the same repo must not wipe this hub's wait memo.
+    let other = rig("");
+    assert_eq!(other.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
     let waits = st["waiting"].as_array().unwrap();
     let mine = waits
         .iter()

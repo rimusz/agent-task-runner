@@ -100,6 +100,7 @@ pub struct Hub<'a> {
     pub cfg: &'a Config,
     pub db: &'a Db,
     pub env: Env<'a>,
+    pub memo: &'a placement::Memo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +185,7 @@ impl Hub<'_> {
         }
         let statuses = self.fetch_all();
         if let Ok((ws, views)) = self.views(&statuses) {
-            placement::note_workers(
+            self.memo.note_workers(
                 ws.iter()
                     .zip(&views)
                     .map(|(w, v)| placement::worker_json(&w.name, v, &self.cfg.hub))
@@ -294,7 +295,7 @@ impl Hub<'_> {
                 }
             }
         }
-        placement::retain_waits(&watched_slugs, &seen);
+        self.memo.retain_waits(&watched_slugs, &seen);
         Ok(claimed)
     }
 
@@ -785,7 +786,7 @@ impl Hub<'_> {
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
                 let why = placement::wait_reason(&views, &names);
-                placement::note_wait(repo, issue.number, &why);
+                self.memo.note_wait(repo, issue.number, &why);
                 if let Some((old_lanes, _)) = &superseded_from {
                     let remove: Vec<String> = old_lanes
                         .iter()
@@ -811,7 +812,7 @@ impl Hub<'_> {
                 return Ok(false);
             }
             Decision::Assign(p) => {
-                placement::clear_wait(repo, issue.number);
+                self.memo.clear_wait(repo, issue.number);
                 p
             }
         };
@@ -1537,6 +1538,7 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                         status: &status,
                         act: &act,
                     },
+                    memo: placement::global(),
                 };
                 if outcome {
                     hub.outcome_tick()?;
