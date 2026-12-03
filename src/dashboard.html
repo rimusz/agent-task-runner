@@ -529,12 +529,12 @@ function paint(d) {
   const run = (d.running || []).filter(t => keep(t, "running", t.started_utc));
   $("running").innerHTML = rows("running", ["key","repo","role","provider / model","elapsed","progress"], run, t => [
     taskKey(t.key), esc(t.repo), esc(t.role || "worker"), provModel(t.provider, t.model),
-    '<span class="live" data-since="' + esc(t.started_utc) + '">' + elapsedSince(t.started_utc) + '</span>', esc(t.progress || "-") + (t.loop_flows ? ' <span class="meta">loops ' + esc(t.loop_flows) + "</span>" : "")
+    '<span class="live" data-since="' + esc(t.started_utc) + '">' + elapsedSince(t.started_utc) + '</span>', esc(t.progress || "-") + (t.loop_flows ? ' <span class="meta">loops ' + esc(t.loop_flows) + "</span>" : "") + (t.route_reason ? ' <span class="meta">' + esc(t.route_reason) + "</span>" : "")
   ], null, ["","","","","","wrap"], true);
   const q = (d.queued || []).filter(t => keep(t, t.state || "queued", t.started_utc));
   $("queued").innerHTML = rows("queued", ["key","repo","role","parent","provider","model","waiting"], q, t => [
     taskKey(t.key), esc(t.repo), esc(t.role || "worker"), esc(t.parent || "-"), esc(t.provider), esc(t.model),
-    esc(t.reason || (t.state === "held" ? "held" : t.elapsed) || "-")
+    esc(t.reason || (t.state === "held" ? "held" : t.elapsed) || "-") + (t.route_reason ? ' <span class="meta">' + esc(t.route_reason) + "</span>" : "")
   ], null, null, true);
   const finRows = (d.finished || []).filter(t => keep(t, t.result, t.ended_utc));
   const cacheCell = t => {
@@ -549,7 +549,7 @@ function paint(d) {
   $("finished").innerHTML = rows("finished", [{t:"finished",tip:"local time; hover for the full date"},"key","prompt","repo","provider / model",{t:"elapsed",num:true},{t:"tokens",num:true},{t:"cost",num:true,tip:"as reported by the CLI"},{t:"cache",tip:"prompt-cache class and reason"},"result"], finRows, t => [
     shortTime(t.finished_at, d.now), '<a href="' + esc(t.result_url) + '" title="result / diff">' + taskKey(t.key) + '</a>', esc(t.prompt || t.title || "-"),
     esc(t.repo), provModel(t.provider, t.model), esc(t.elapsed), t.tokens ? num(t.tokens) : "-", usd(t.cost_usd), cacheCell(t),
-    '<span class="'+cls(t.result)+'">'+esc(t.result)+"</span>" + (t.reason && t.reason !== t.result ? ' <span class="meta">' + esc(t.reason) + "</span>" : "")
+    '<span class="'+cls(t.result)+'">'+esc(t.result)+"</span>" + (t.reason && t.reason !== t.result ? ' <span class="meta">' + esc(t.reason) + "</span>" : "") + (t.route_reason ? ' <span class="meta">' + esc(t.route_reason) + "</span>" : "")
   ], null, ["nowrap","nowrap","wide","nowrap","nowrap","nowrap","nowrap","nowrap","nowrap","wide"], true);
   const max5 = Math.max(1, ...(d.providers || []).map(p => Number(p.tokens_5h) || 0));
   const max7 = Math.max(1, ...(d.providers || []).map(p => Number(p.tokens_7d) || 0));

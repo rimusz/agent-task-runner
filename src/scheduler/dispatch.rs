@@ -167,10 +167,20 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 }
             }
         }
-        let Some(provider) = pick_provider(&cfg, &shared.db, &inflight, &task, &Clock::system())?
-        else {
+        let pick = pick_detail(&cfg, &shared.db, &inflight, &task, &Clock::system())?;
+        if let Some(reason) = pick.route_reason.as_deref() {
+            if task.route_reason != reason {
+                let _ = shared.db.set_task_route_reason(&key, reason);
+            }
+        }
+        let Some(mut provider) = pick.provider else {
             continue;
         };
+        if let Some(m) = pick.routed_model {
+            if task.model_override.is_empty() && !m.is_empty() {
+                provider.model = m;
+            }
+        }
         log_skips(
             shared,
             &cfg,

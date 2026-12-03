@@ -111,6 +111,8 @@ pub struct Task {
     pub loop_flows_note: String,
     /// Per-task extra heartbeat liveness directories. `None` = inherit.
     pub liveness_paths: Option<Vec<String>>,
+    /// One-line smart-router decision reason (tier, windows checked, host load).
+    pub route_reason: String,
 }
 
 impl Default for Task {
@@ -162,6 +164,7 @@ impl Default for Task {
             loop_flows: String::new(),
             loop_flows_note: String::new(),
             liveness_paths: None,
+            route_reason: String::new(),
         }
     }
 }
@@ -176,7 +179,7 @@ pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, sessio
                           retry_attempt, retry_next_at, retry_reason,
                           hold_reason, hold_notified, model_override, check_only,
                           run_timeout, stall_resumes, overflow_on_cap,
-                          loop_flows, loop_flows_note, liveness_paths";
+                          loop_flows, loop_flows_note, liveness_paths, route_reason";
 
 pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
@@ -327,6 +330,8 @@ pub struct HubLane {
     pub head_sha: String,
     /// Canonical sorted comma-separated hub-relevant labels left on the issue.
     pub labels_sig: String,
+    /// One-line smart-router decision reason (tier, windows checked, host load).
+    pub route_reason: String,
 }
 
 /// One lifecycle event recorded by the hub (ack timeout, expiry, supersede, reset).
@@ -344,7 +349,7 @@ pub struct HubEvent {
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 
@@ -443,6 +448,7 @@ pub(super) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         liveness_paths: r
             .get::<_, Option<String>>(45)?
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()),
+        route_reason: r.get::<_, Option<String>>(46)?.unwrap_or_default(),
     })
 }
 
