@@ -7,6 +7,7 @@ mod format;
 mod hub_cmds;
 mod markdown;
 mod notify_batch;
+mod shared_cmds;
 mod task_card;
 
 #[cfg(test)]
@@ -245,6 +246,8 @@ pub(super) enum Action {
     ResetAssistant,
     /// Hub operations (`/worker ...`, `/hub reassign|reset`).
     Hub(hub_cmds::HubAction),
+    /// Shared config edits (`/config class ...`, `/config repo ...`).
+    Shared(shared_cmds::SharedAction),
     /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
     Agent(crate::tgagent::AgentAction),
 }

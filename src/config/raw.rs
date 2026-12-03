@@ -128,6 +128,10 @@ pub struct RawConfig {
     /// Hub worker list (`[[worker]]`).
     #[serde(rename = "worker", default)]
     pub workers: Vec<crate::hub_config::RawWorker>,
+    /// Hub-owned shared class lists and repo list (`docs/hub-and-workers.md`).
+    /// Off unless `serve` (hub) or `hub_url` (worker) is set.
+    #[serde(default)]
+    pub shared_config: crate::shared_config::RawSharedConfig,
     /// When a run hits the wall-clock cap and same-session resumes are
     /// exhausted: `true` always overflow, `false` never overflow. Omit =
     /// overflow only if the task did not pin a provider.

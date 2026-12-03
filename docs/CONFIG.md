@@ -1306,6 +1306,32 @@ On every atr (hub or not), a `[[repo]] label` like `atr:m1:ios` makes a
 lane-scoped task: key `<repo>-<issue>-ios`, plus one prompt line telling the
 agent to run only that lane. See [GITHUB.md](GITHUB.md).
 
+### Shared config (`[shared_config]`)
+
+Opt-in. One copy of the provider class lists and the repo list for all
+machines: the hub publishes it, workers pull it. Full guide:
+[hub-and-workers.md](hub-and-workers.md#shared-config).
+
+```toml
+[shared_config]
+serve = false          # hub: publish [labels.<name>] class lists and the hub-routed [[repo]] list at GET /shared-config
+hub_url = ""           # worker: base URL of the hub's atr; empty = keep this file's own lists
+worker = ""            # worker: its [[worker]] name on the hub; empty = [[repo]] label stays local
+poll_interval = "60s"  # worker: how often to ask the hub (>= 1s)
+```
+
+`serve` and `hub_url` together are a config error (a host is the hub or a
+worker). `hub_url` must be `http://` or `https://` with no user, query or
+fragment. On a worker the hub's lists replace `[labels.<name>] providers`,
+`strict` and `priority`, and set `notify_agent` (and, with `worker`, the label
+list) on each `[[repo]]` with the same GitHub slug. Slots, platforms, paths,
+`[[provider]]` blocks and tokens are never shared. The last pulled copy is
+kept beside the state db as `<state db name>.shared-config.json` and applied
+at every config load, so a restart with the hub down keeps the hub's lists.
+Show it with `atr config shared`; edit the lists on the hub with `atr config
+class set|remove`, `atr repos add|rm` or Telegram `/config class|repo`.
+`atr doctor` adds a `shared config` line and warns on drift.
+
 ### Task `after` (dependencies)
 
 A task can wait for one or more others to succeed (`done` or `waiting`):
