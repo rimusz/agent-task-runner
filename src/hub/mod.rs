@@ -4,6 +4,7 @@
 //! I/O sits behind three small traits (`GhApi`, `StatusApi`, `Actions`), so the
 //! tests run with no network. See `docs/HUB.md`.
 
+pub mod dash;
 mod io;
 pub mod placement;
 mod policy;

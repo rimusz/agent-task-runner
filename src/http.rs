@@ -14,6 +14,8 @@ const MAX_HTTP_BODY: usize = 12 * 1024 * 1024;
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))
+        .route("/machine", get(machine_page))
+        .route("/hub.json", get(hub_json))
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/status", get(status))
@@ -252,15 +254,30 @@ fn auth_failure(cfg: &crate::config::Config, headers: &HeaderMap) -> Option<Resp
     None
 }
 
-async fn dashboard_page(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    crate::dashboard::page(&shared).await
+async fn dashboard_page(
+    State(shared): State<Arc<Shared>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    crate::dashboard::page(&shared, &headers).await
+}
+
+async fn machine_page(
+    State(shared): State<Arc<Shared>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    crate::dashboard::machine(&shared, &headers).await
+}
+
+async fn hub_json(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
+    crate::dashboard::hub_json(shared).await
 }
 
 async fn dashboard_json(
     State(shared): State<Arc<Shared>>,
     uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    crate::dashboard::json(shared, uri.query()).await
+    crate::dashboard::json(shared, uri.query(), &headers).await
 }
 
 async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
@@ -273,6 +290,8 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
 }
 
 async fn status(State(shared): State<Arc<Shared>>) -> Response {
+    // Keeps `plan_usage` fresh for a hub that reads this; never waits for it.
+    crate::plan_usage::refresh_in_background(shared.clone());
     // Blocking DB/host work runs on the blocking pool, not the async workers.
     let built = tokio::task::spawn_blocking(move || {
         let raw = shared.status_json();
@@ -801,6 +820,7 @@ async fn mcp_post(State(shared): State<Arc<Shared>>, req: axum::extract::Request
 pub fn dashboard_only(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))
+        .route("/hub.json", get(hub_json))
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/tasks/:key/result", get(get_result))
@@ -1048,6 +1068,185 @@ token_file = "{token}"
             body.contains("token file") || body.contains("mcp.token"),
             "{body}"
         );
+    }
+
+    /// A stand-in worker: answers `/status` with `body`.
+    async fn fake_worker(body: serde_json::Value) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/status",
+            get(move || {
+                let b = body.clone();
+                async move { Json(b) }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        format!("http://{addr}/status")
+    }
+
+    fn get_text(url: &str) -> String {
+        ureq::get(url).call().unwrap().into_string().unwrap()
+    }
+
+    /// Status code of the same GET as it arrives through Tailscale Serve or any proxy.
+    fn proxied(url: &str) -> u16 {
+        match ureq::get(url).set("X-Forwarded-For", "100.64.0.9").call() {
+            Ok(r) => r.status(),
+            Err(e) => status(e),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hub_serves_one_dashboard_built_from_worker_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = fake_worker(json!({
+            "version": "9.9.9",
+            "github_auth": {"level": "ok"},
+            "intake_paused": false,
+            "running": ["acme-7"],
+            "providers": [{"name": "claude", "kind": "claude", "enabled": true, "inflight": 1}],
+            "host": {
+                "waiting": null,
+                "slots": {"testing": {"inflight": 0, "max": 1}, "coding": {"inflight": 1, "max": 3},
+                          "research": {"inflight": 0, "max": 3}, "total": {"inflight": 1, "max": 3}},
+                "compute": {"cores": 8, "load1": 2.0, "available_memory_mb": 16384, "total_memory_mb": 32768},
+            },
+            "runner_lock": {"held": false},
+            "capabilities": {"ios": true, "android": false},
+            "plan_usage": [{"provider": "claude", "metric": "five_hour", "pct": 33.0,
+                            "resets_at": "2999-01-01T00:00:00Z", "status": "ok", "source": "t", "read_at": ""}],
+            "tasks": [{"key": "acme-7", "status": "running", "title": "Add the widget", "repo": "acme",
+                       "issue": 7, "provider": "claude", "updated": "2026-12-03T10:00:00Z",
+                       "issue_url": "https://github.com/acme/acme/issues/7"}],
+        }))
+        .await;
+        // A port nothing listens on: bind, read the address, drop.
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/status", l.local_addr().unwrap())
+        };
+        let extra = format!(
+            "[hub]\nenabled = true\n[[worker]]\nname = \"up\"\nstatus_url = \"{up}\"\n[[worker]]\nname = \"gone\"\nstatus_url = \"{gone}\"\n"
+        );
+        let s = shared(dir.path(), &extra);
+        let base = listen(s.clone()).await;
+        let (page, hub, machine_local, machine_far, dash) = tokio::task::spawn_blocking({
+            let base = base.clone();
+            move || {
+                let page = get_text(&format!("{base}/"));
+                let hub: serde_json::Value = ureq::get(&format!("{base}/hub.json"))
+                    .call()
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+                let machine_local = get_text(&format!("{base}/machine"));
+                let machine_far = proxied(&format!("{base}/machine"));
+                let dash = ureq::get(&format!("{base}/dashboard.json"))
+                    .call()
+                    .unwrap()
+                    .status();
+                (page, hub, machine_local, machine_far, dash)
+            }
+        })
+        .await
+        .unwrap();
+        // `/` is the hub dashboard, not this machine's page.
+        assert!(page.contains("<title>atr hub</title>"), "{page}");
+        assert!(page.contains("hub.json") && !page.contains("Token savings"));
+        let card = |name: &str| {
+            hub["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(card("up")["word"], "Up", "{hub}");
+        assert_eq!(card("up")["slots"]["text"], "2 of 3 slots free");
+        assert_eq!(card("up")["running"][0]["title"], "Add the widget");
+        assert!(card("up")["heartbeat"]["text"].is_string());
+        assert_eq!(card("gone")["word"], "Down");
+        assert!(card("gone")["heartbeat"].is_null());
+        assert_eq!(hub["overall"]["level"], "attention");
+        assert_eq!(
+            hub["overall"]["problems"][0]["text"],
+            "gone has not answered the hub yet"
+        );
+        assert_eq!(hub["tasks"]["running"]["rows"][0]["machine"], "up");
+        assert_eq!(hub["usage"]["rows"][0]["provider"], "claude");
+        assert_eq!(hub["usage"]["rows"][0]["bars"][0]["pct"], 33);
+        assert_eq!(hub["version"], crate::VERSION);
+        assert!(hub["logs"].is_array());
+        // This machine's own page moved to /machine and stays on the machine.
+        assert!(machine_local.contains("Token savings"), "{machine_local}");
+        assert_eq!(machine_far, 404);
+        assert_eq!(dash, 200);
+        // The read was cached as the worker's heartbeat.
+        assert!(s.hub_view.snapshot()["up"].ok_at.is_some());
+        assert!(s.hub_view.snapshot()["gone"].error.contains("GET http://"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_role_serves_status_and_no_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        s.role.set(crate::app::Role::Worker).unwrap();
+        let base = listen(s.clone()).await;
+        for path in ["", "machine", "dashboard.json", "hub.json"] {
+            let (code, body) =
+                status_body(ureq::get(&format!("{base}/{path}")).call().unwrap_err());
+            assert_eq!(code, 404, "{path}");
+            if path.is_empty() {
+                assert!(body.contains("open the hub dashboard"), "{body}");
+            }
+        }
+        // What the hub reads stays: version, tasks, compute, slots.
+        let st: serde_json::Value = ureq::get(&format!("{base}/status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(st["version"], crate::VERSION);
+        assert!(st["tasks"].is_array() && st["running"].is_array());
+        assert!(st["host"]["compute"]["load1"].is_number(), "{}", st["host"]);
+        assert!(st["host"]["slots"]["total"]["max"].is_number());
+        assert_eq!(proxied(&format!("{base}/status")), 200);
+        assert_eq!(
+            ureq::get(&format!("{base}/health"))
+                .call()
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // Opt in: the page comes back, on the machine itself only.
+        s.config.write().unwrap().dashboard.worker_page = true;
+        for path in ["", "machine", "dashboard.json"] {
+            let r = ureq::get(&format!("{base}/{path}")).call().unwrap();
+            assert_eq!(r.status(), 200, "{path}");
+            assert_eq!(proxied(&format!("{base}/{path}")), 404, "proxied {path}");
+        }
+        let err = ureq::get(&format!("{base}/hub.json")).call().unwrap_err();
+        assert_eq!(status(err), 404);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plain_atr_keeps_its_page_and_has_no_hub_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s).await;
+        for path in ["", "machine"] {
+            let page = get_text(&format!("{base}/{path}"));
+            assert!(page.contains("Token savings"), "{path}");
+            // Unchanged for a single host: still readable through a proxy.
+            assert_eq!(proxied(&format!("{base}/{path}")), 200);
+        }
+        let err = ureq::get(&format!("{base}/hub.json")).call().unwrap_err();
+        assert_eq!(status(err), 404);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -458,6 +458,9 @@ pub struct CacheConfig {
     pub worktree_pool: bool,
     pub headline_min_input: i64,
     pub avoidable_miss_warn_rate: f64,
+    /// Untracked paths (relative to the worktree root) that never count as
+    /// undelivered work in a pool slot. Default `.boost`, `.boostgraph`.
+    pub slot_ignore_untracked: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -794,6 +797,9 @@ pub struct DashboardConfig {
     pub enabled: bool,
     pub bind: String,
     pub public_url: String,
+    /// `atr serve --role worker` serves no page unless this is set; with it
+    /// the machine page answers on loopback only. See `dashboard::Access`.
+    pub worker_page: bool,
 }
 
 impl Default for DashboardConfig {
@@ -802,6 +808,7 @@ impl Default for DashboardConfig {
             enabled: true,
             bind: default_dashboard_bind(),
             public_url: String::new(),
+            worker_page: false,
         }
     }
 }
@@ -1339,6 +1346,7 @@ impl Config {
                     raw.dashboard.bind.trim().to_string()
                 },
                 public_url: raw.dashboard.public_url.trim().to_string(),
+                worker_page: raw.dashboard.worker_page,
             },
             telegram: {
                 let t = raw.telegram;
@@ -1718,6 +1726,25 @@ impl Config {
                 worktree_pool: raw.cache.worktree_pool,
                 headline_min_input: raw.cache.headline_min_input.max(0),
                 avoidable_miss_warn_rate: raw.cache.avoidable_miss_warn_rate.clamp(0.0, 1.0),
+                slot_ignore_untracked: match &raw.cache.slot_ignore_untracked {
+                    None => crate::worktree::DEFAULT_SLOT_IGNORE_UNTRACKED
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    Some(list) => list
+                        .iter()
+                        .filter_map(|e| {
+                            let ok = crate::worktree::normalize_slot_ignore(e);
+                            if ok.is_none() {
+                                tracing::warn!(
+                                    entry = %e,
+                                    "[cache] slot_ignore_untracked: ignoring entry (want a plain path relative to the worktree root)"
+                                );
+                            }
+                            ok
+                        })
+                        .collect(),
+                },
             },
             tui: TuiConfig {
                 providers: {

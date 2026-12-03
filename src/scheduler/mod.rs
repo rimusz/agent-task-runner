@@ -34,7 +34,7 @@ pub use dispatch::{
 pub(crate) use pick::pick_driver_fallback;
 pub use pick::{
     apply_task_model, assistant_provider_now, listed_provider_now, pick_provider, provider_has,
-    provider_skip_reason, strict_wait_reason,
+    provider_skip_reason, slot_wait_reason, strict_wait_reason,
 };
 pub use reconcile::{
     reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,
@@ -44,7 +44,7 @@ pub use reconcile::{
 use dispatch::{fail_strict, live_ollama_same_model, live_provider_count};
 use execute::{git_diff, run_claimed};
 use failover::{handle_failover, try_transient_retry};
-use pick::{apply_task_agent, log_skips, pick_detail, waiting_for_desktop};
+use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_for_desktop};
 use review::{maybe_review, ReviewAfter};
 
 #[cfg(test)]

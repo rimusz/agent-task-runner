@@ -157,6 +157,10 @@ pub struct RawCache {
     /// `atr doctor` warns when a provider's 24h avoidable-miss rate exceeds this.
     #[serde(default = "default_avoidable_miss_warn_rate")]
     pub avoidable_miss_warn_rate: f64,
+    /// Untracked paths that are tool caches, not task work: they neither
+    /// hold a pool slot nor get saved as leftovers. Unset = built-in list.
+    #[serde(default)]
+    pub slot_ignore_untracked: Option<Vec<String>>,
 }
 
 impl Default for RawCache {
@@ -165,6 +169,7 @@ impl Default for RawCache {
             worktree_pool: true,
             headline_min_input: default_headline_min_input(),
             avoidable_miss_warn_rate: default_avoidable_miss_warn_rate(),
+            slot_ignore_untracked: None,
         }
     }
 }
@@ -1062,6 +1067,9 @@ pub struct RawDashboard {
     /// Link Telegram `/ui` sends, e.g. a Tailscale Serve `https://…ts.net/`.
     #[serde(default)]
     pub public_url: String,
+    /// Keep this machine's page in `atr serve --role worker` (loopback only).
+    #[serde(default)]
+    pub worker_page: bool,
 }
 
 impl Default for RawDashboard {
@@ -1070,6 +1078,7 @@ impl Default for RawDashboard {
             enabled: true,
             bind: default_dashboard_bind(),
             public_url: String::new(),
+            worker_page: false,
         }
     }
 }
