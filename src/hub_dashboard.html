@@ -257,6 +257,7 @@ function machine(w) {
     (w.slots ? "<dt>Free slots</dt><dd>" + esc(w.slots.text) + "</dd>" : "") +
     (w.cpu ? "<dt>CPU load</dt><dd>" + esc(w.cpu) + "</dd>" : "") +
     (w.memory ? "<dt>Memory</dt><dd>" + esc(w.memory) + "</dd>" : "") +
+    (w.lists ? "<dt>Shared lists</dt><dd>" + (w.lists.level === "warn" ? '<span class="state">' + mark("warn") + "</span> " : "") + esc(w.lists.text) + "</dd>" : "") +
     "</dl>" + now +
     details("machine/" + w.name, "Details",
       kv((hb ? [["Last heartbeat at", hb.at]] : []).concat(

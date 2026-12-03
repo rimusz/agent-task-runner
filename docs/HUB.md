@@ -265,6 +265,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - The hub's page at `/` is the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (`GET /hub.json` is its data, hubs only). It is built from these same `/status` reads; a worker needs to expose nothing else, and in `--role worker` it serves no page.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
+- `shared_config`: `null` unless `[shared_config]` is on. On a worker `{mode: "worker", hub_url, worker, version, revision, pulled, error, problems}` (the version of the hub's lists it applied); on the hub `{mode: "hub", version, revision, updated, classes, repos, workers, flagged}` with each worker's `state` (`local`, `in sync`, `drift`, `not following`, `unreachable`, `not checked`). See [hub-and-workers.md](hub-and-workers.md#shared-config).
 
 ## Security
 

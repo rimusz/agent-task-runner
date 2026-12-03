@@ -446,6 +446,12 @@ pub fn build(i: &Input<'_>) -> Value {
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut cards = Vec::new();
     let (mut up, mut expected) = (0usize, 0usize);
+    // The hub's own version of the shared lists, when it publishes them.
+    let lists_version = i
+        .cfg
+        .shared_config
+        .serve
+        .then(|| crate::shared_config::Published::from_config(i.cfg).version);
 
     for w in &i.cfg.workers {
         let snap = i.snaps.get(&w.name).cloned().unwrap_or_default();
@@ -454,7 +460,15 @@ pub fn build(i: &Input<'_>) -> Value {
             worker_rows(i, &when, &w.name, st, &mut groups, &mut seen);
         }
         let mine = &groups.running[first..];
-        let card = worker_card(&when, w, &snap, &active, mine, &mut problems);
+        let card = worker_card(
+            &when,
+            w,
+            &snap,
+            &active,
+            mine,
+            lists_version.as_deref(),
+            &mut problems,
+        );
         match card.get("state").and_then(Value::as_str) {
             Some("off") | Some("resting") => {}
             Some("down") => expected += 1,
@@ -598,6 +612,7 @@ fn worker_card(
     snap: &Snap,
     active: &[HubLane],
     running: &[Value],
+    lists_version: Option<&str>,
     problems: &mut Vec<Problem>,
 ) -> Value {
     let hm = when.tz.hm(when.now);
@@ -687,6 +702,35 @@ fn worker_card(
         }
     };
 
+    // Shared provider and repo lists: does this machine have the hub's version?
+    let mut lists = Value::Null;
+    let mut lists_detail = String::new();
+    if let (Some(version), Some(_)) = (lists_version, st.filter(|_| w.enabled)) {
+        use crate::shared_config::DriftState;
+        let d = crate::worker_cmd::shared_drift(w, st, version);
+        let (text, warn) = match d.state {
+            DriftState::Drift => ("older than the hub's", true),
+            DriftState::NotFollowing => ("its own (does not follow the hub)", true),
+            _ => ("same as the hub", false),
+        };
+        if warn {
+            problems.push(Problem {
+                fail: false,
+                text: match d.state {
+                    DriftState::Drift => format!(
+                        "{} has not taken the hub's current provider and repo lists yet",
+                        w.name
+                    ),
+                    _ => format!(
+                        "{} keeps its own provider and repo lists (it does not follow the hub)",
+                        w.name
+                    ),
+                },
+            });
+            lists_detail = d.text(version);
+        }
+        lists = json!({"text": text, "level": if warn { "warn" } else { "ok" }});
+    }
     let slots = st.map(slots_json).unwrap_or(Value::Null);
     let (cpu, memory) = st.map(compute_texts).unwrap_or((None, None));
     let now_running: Vec<Value> = running
@@ -725,6 +769,7 @@ fn worker_card(
             None => Value::Null,
         },
         "slots": slots,
+        "lists": lists,
         "running": now_running,
         "running_total": running.len(),
         "cpu": cpu,
@@ -737,6 +782,7 @@ fn worker_card(
             ("Ready to test right now", live_caps),
             ("Tasks handed over, not finished", if lanes_here == 0 { String::new() } else { lanes_here.to_string() }),
             ("GitHub sign-in", st.and_then(|v| v.pointer("/github_auth/level")).and_then(Value::as_str).unwrap_or("").to_string()),
+            ("Shared lists", lists_detail),
             ("Why the last check failed", snap.error.clone()),
         ]),
     })

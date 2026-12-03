@@ -883,3 +883,60 @@ fn only_resting_machines_is_not_down() {
         "No machine is due to be up right now (all resting or turned off)."
     );
 }
+
+#[test]
+fn shared_lists_that_differ_from_the_hub_need_attention() {
+    let f = Fix::new(
+        r#"
+[shared_config]
+serve = true
+[labels."atr:code"]
+providers = ["claude"]
+"#,
+    );
+    let version = crate::shared_config::Published::from_config(&f.cfg).version;
+    let mut same = status(vec![]);
+    same["shared_config"] = json!({"mode": "worker", "version": version});
+    let mut old = status(vec![]);
+    old["shared_config"] =
+        json!({"mode": "worker", "version": "0000000000aa", "error": "hub not reachable"});
+    let v = f
+        .snap("mini", up(same.clone(), 1))
+        .snap("m1", up(old, 1))
+        .build();
+    assert_eq!(card(&v, "mini")["lists"]["text"], "same as the hub");
+    assert_eq!(card(&v, "m1")["lists"]["text"], "older than the hub's");
+    assert_eq!(card(&v, "m1")["lists"]["level"], "warn");
+    assert_eq!(v["overall"]["level"], "attention");
+    assert_eq!(
+        v["overall"]["problems"][0]["text"],
+        "m1 has not taken the hub's current provider and repo lists yet"
+    );
+    let d = card(&v, "m1")["details"].to_string();
+    assert!(d.contains("last pull failed: hub not reachable"), "{d}");
+
+    // A worker that reports no shared config keeps its own lists.
+    let f = Fix::new(
+        "[shared_config]\nserve = true\n[labels.\"atr:code\"]\nproviders = [\"claude\"]\n",
+    );
+    let v = f
+        .snap("mini", up(same, 1))
+        .snap("m1", up(status(vec![]), 1))
+        .build();
+    assert_eq!(
+        card(&v, "m1")["lists"]["text"],
+        "its own (does not follow the hub)"
+    );
+    assert_eq!(
+        v["overall"]["problems"][0]["text"],
+        "m1 keeps its own provider and repo lists (it does not follow the hub)"
+    );
+
+    // No shared config on the hub: nothing about lists on any card.
+    let v = Fix::new("")
+        .snap("mini", up(status(vec![]), 1))
+        .snap("m1", up(status(vec![]), 1))
+        .build();
+    assert!(card(&v, "m1")["lists"].is_null());
+    assert_eq!(v["overall"]["level"], "ok");
+}

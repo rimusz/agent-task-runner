@@ -224,7 +224,10 @@ pub fn fetch_worker(
     let res = if w.local {
         Ok(shared.status_json())
     } else {
-        http_status(&w.status_url, timeout)
+        let got = http_status(&w.status_url, timeout);
+        // Which shared-config version this worker applied (drift on the dashboard).
+        shared.shared_cfg.observe(&w.name, got.as_ref().ok());
+        got
     };
     let noted = res.as_ref().map_err(|e| format!("{e:#}"));
     shared.hub_view.note(

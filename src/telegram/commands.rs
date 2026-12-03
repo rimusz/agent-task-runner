@@ -1022,6 +1022,7 @@ const HELP_CARD: &str = "\
 • /status — today's overview · /tasks — task list
 • /usage — quotas &amp; spend · /hosts — hub &amp; workers
 • /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
+• /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
 • /doctor — health checks";
 
 fn help_keyboard(public_url: &str, admin: bool) -> Value {
