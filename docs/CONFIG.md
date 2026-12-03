@@ -462,9 +462,15 @@ status_inject_chars = 4000   # cap on the live status block
 [telegram.agent.memory]
 enabled = false
 dir = ""                     # empty = <worktree_root>/_src/assistant/memory
-max_inject_chars = 12000
+max_inject_chars = 12000     # total cap when per-section budgets below are unset
+# Optional separate per-section budgets (unset = reserved shares of max_inject_chars):
+# facts_inject_chars = 4000
+# log_inject_chars = 4000
+# context_inject_chars = 24000
+# context_digest_chars = 4000
 log_days = 7
-context_files = []           # read-only extras, never written
+context_files = []           # read-only extras (files, dirs, or *.md globs), never written
+context_digest_files = []    # read-only extras compacted into a digest (e.g. rulings/*.md)
 ```
 
 When it is on, the assistant has a name and persona in the stable prompt
@@ -472,7 +478,13 @@ When it is on, the assistant has a name and persona in the stable prompt
 (atr)` block plus a `## atr status (live)` block. Memory is `MEMORY.md`
 (one UTC-dated bullet per fact) and `log/YYYY-MM-DD.md` on the host. The
 directory is mode 0700, files 0600, and a local git repo with no remote
-(committed after each write, never pushed). `/remember` and `ATR: /remember`
+(committed after each write, never pushed). Facts, logs, `context_files`, and
+optional `context_digest_files` each get separate reserved budgets, with
+context injected last so large context files never drop remembered facts.
+When per-section budgets (`facts_inject_chars`, `log_inject_chars`,
+`context_inject_chars`, `context_digest_chars`) are unset, `max_inject_chars`
+is split across active sections with spare budget flowing to facts and context
+ahead of noisy logs. `/remember` and `ATR: /remember`
 save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
