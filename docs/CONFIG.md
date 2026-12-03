@@ -551,7 +551,7 @@ enabled = false
 bot_token_env = "ATR_SLACK_BOT_TOKEN"   # xoxb-... bot token (value in shadow.env, never in config.toml)
 app_token_env = "ATR_SLACK_APP_TOKEN"   # xapp-... app-level token for Socket Mode (in shadow.env)
 allowed_user_ids = []                   # Slack user IDs allowed to DM Atr Bot, e.g. ["U01234567"]
-events = []                             # empty = all task events; same names & filter semantics as [telegram] events
+events = []                             # empty = all standard task events except opt-in cache_miss; same names & filter as [telegram] events
 prefix = "atr:"                         # prefix on Slack alerts
 daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
 

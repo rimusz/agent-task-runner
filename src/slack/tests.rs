@@ -705,7 +705,7 @@ fn alert_sink_filters_like_telegram_and_failure_does_not_block() {
         fake_bot_token("testalerttoken12345"),
     );
 
-    // 1. Empty events allows every non-opt-in task-lifecycle event (matching Telegram).
+    // 1. Empty events matches Telegram: every standard event, not opt-in cache_miss.
     let mut sc = SlackConfig {
         enabled: true,
         bot_token_env: "ATR_TEST_SLACK_ALERT_BOT".into(),
@@ -725,6 +725,11 @@ fn alert_sink_filters_like_telegram_and_failure_does_not_block() {
         );
         assert!(!should_deliver(&sc, *e, false, true), "shadow must skip");
     }
+    assert!(!allows_event(&sc, Event::CacheMiss));
+    sc.events = notify::parse_event_names_in(&["cache_miss".into()], "slack.events").unwrap();
+    assert!(allows_event(&sc, Event::CacheMiss));
+    assert!(should_deliver(&sc, Event::CacheMiss, false, false));
+    sc.events.clear();
 
     // 2. Non-empty events matches Telegram semantics (stalled admits cap_reached).
     sc.events =
@@ -746,6 +751,7 @@ fn alert_sink_filters_like_telegram_and_failure_does_not_block() {
     assert!(!should_deliver(&sc, Event::CapReached, false, false));
     assert!(!should_deliver(&sc, Event::Finished, false, false));
     assert!(!should_deliver(&sc, Event::Start, false, false));
+    assert!(!should_deliver(&sc, Event::CacheMiss, false, false));
 
     // 4. End-to-end post to mock HTTP server: one event = one message, unfiltered alerts bypass events.
     let (base, received, handle) = start_mock_slack_http(

@@ -38,7 +38,8 @@ fn alert_sender() -> &'static std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Sen
     })
 }
 
-/// Same `events` filter semantics as Telegram (`empty = all`; `stalled` admits `cap_reached`).
+/// Same `events` filter semantics as Telegram (`empty` = every standard event
+/// except opt-in `cache_miss`; `stalled` admits `cap_reached`).
 pub fn allows_event(cfg: &SlackConfig, event: Event) -> bool {
     crate::notify::names_allow(&cfg.events, event)
 }
