@@ -252,6 +252,111 @@ pub fn current_branch(dest: &Path) -> Option<String> {
     }
 }
 
+/// Untracked paths that are tool caches, not task work, when
+/// `[cache] slot_ignore_untracked` is unset.
+pub const DEFAULT_SLOT_IGNORE_UNTRACKED: &[&str] = &[".boost", ".boostgraph"];
+
+static SLOT_IGNORE_UNTRACKED: std::sync::RwLock<Option<Vec<String>>> = std::sync::RwLock::new(None);
+
+/// Apply `[cache] slot_ignore_untracked` for this process (serve start,
+/// config reload, CLI commands that open the state).
+pub fn set_slot_ignore_untracked(list: &[String]) {
+    let mut cur = SLOT_IGNORE_UNTRACKED
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if cur.as_deref() != Some(list) {
+        *cur = Some(list.to_vec());
+    }
+}
+
+/// Untracked paths that never count as undelivered work (#212).
+pub fn slot_ignore_untracked() -> Vec<String> {
+    SLOT_IGNORE_UNTRACKED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| {
+            DEFAULT_SLOT_IGNORE_UNTRACKED
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
+}
+
+/// A usable `slot_ignore_untracked` entry: a plain path relative to the
+/// worktree root (`.boost`, `tools/cache`), trailing `/` dropped. Absolute
+/// paths, `..`, and empty entries are refused so nothing odd reaches git.
+pub fn normalize_slot_ignore(entry: &str) -> Option<String> {
+    let t = entry.trim().trim_end_matches('/');
+    if t.is_empty() || t.starts_with('/') || t.chars().any(char::is_control) {
+        return None;
+    }
+    let plain = Path::new(t)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    plain.then(|| t.to_string())
+}
+
+fn ignored_untracked(path: &str, ignore: &[String]) -> bool {
+    ignore.iter().any(|i| {
+        path == i
+            || path
+                .strip_prefix(i.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Changed paths from `git status --porcelain -z`, without untracked files
+/// under an `ignore` entry. Tracked changes always count.
+fn changed_paths(porcelain_z: &str, ignore: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut fields = porcelain_z.split('\0');
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&entry[..2], &entry[3..]);
+        // A rename or copy is followed by its source path.
+        if xy.contains('R') || xy.contains('C') {
+            fields.next();
+        }
+        if xy == "??" && ignored_untracked(path, ignore) {
+            continue;
+        }
+        out.push(path.to_string());
+    }
+    out
+}
+
+/// Work a task left in its tree and has not delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Undelivered {
+    /// Changed files: tracked edits plus untracked files that are not ignored.
+    pub changed: usize,
+    /// Commits on HEAD that no remote-tracking ref and no other local branch has.
+    pub unpushed: u64,
+}
+
+impl Undelivered {
+    /// `27 uncommitted files`, `1 unpushed commit`, or both.
+    pub fn describe(&self) -> String {
+        let plural =
+            |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if self.changed > 0 {
+            parts.push(plural(
+                self.changed as u64,
+                "uncommitted file",
+                "uncommitted files",
+            ));
+        }
+        if self.unpushed > 0 {
+            parts.push(plural(self.unpushed, "unpushed commit", "unpushed commits"));
+        }
+        parts.join(", ")
+    }
+}
+
 /// True when `wt` still holds work task `key` has not delivered (#183):
 /// uncommitted edits, or commits on HEAD that no remote-tracking ref and no
 /// other local branch contains (unpushed, never merged).
@@ -259,13 +364,24 @@ pub fn current_branch(dest: &Path) -> Option<String> {
 /// Only counts while the tree is still this task's: HEAD on a branch named
 /// `<key>` or `<prefix>/<key>`, or detached. A slot another task has since
 /// checked out is not held for `key`. No git tree = nothing to hold.
+/// Untracked files under `[cache] slot_ignore_untracked` do not count (#212).
 pub fn undelivered_work(wt: &Path, key: &str) -> bool {
+    undelivered(wt, key).is_some()
+}
+
+/// What [`undelivered_work`] found, for the operator-facing reason.
+pub fn undelivered(wt: &Path, key: &str) -> Option<Undelivered> {
+    undelivered_ignoring(wt, key, &slot_ignore_untracked())
+}
+
+/// [`undelivered`] with an explicit ignore list.
+pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<Undelivered> {
     if key.is_empty() || !dest_is_git(wt) {
-        return false;
+        return None;
     }
     if let Some(b) = current_branch(wt) {
         if b != key && !b.ends_with(&format!("/{key}")) {
-            return false;
+            return None;
         }
     }
     let out = |args: &[&str]| -> Option<String> {
@@ -277,12 +393,14 @@ pub fn undelivered_work(wt: &Path, key: &str) -> bool {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     };
-    let Some(status) = out(&["status", "--porcelain", "--untracked-files=all"]) else {
-        return false;
-    };
-    if !status.trim().is_empty() {
-        return true;
-    }
+    let status = out(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
+    let changed = changed_paths(&status, ignore).len();
+    let unpushed = unpushed_commits(wt, key);
+    (changed > 0 || unpushed > 0).then_some(Undelivered { changed, unpushed })
+}
+
+/// Commits on HEAD that no remote-tracking ref and no other local branch has.
+fn unpushed_commits(wt: &Path, key: &str) -> u64 {
     let mut args: Vec<String> = vec![
         "rev-list".into(),
         "--count".into(),
@@ -302,10 +420,19 @@ pub fn undelivered_work(wt: &Path, key: &str) -> bool {
     args.push(format!("--exclude={glob}"));
     args.push(format!("--exclude=*/{glob}"));
     args.push("--branches".into());
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    out(&argv)
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .is_some_and(|n| n > 0)
+    capture_git()
+        .args(&args)
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 fn dest_is_git(dest: &Path) -> bool {
@@ -553,16 +680,7 @@ pub fn is_dirty(dest: &Path) -> bool {
 pub fn clean_idle_slot(dest: &Path) -> Result<Option<String>> {
     let branch = current_branch(dest).unwrap_or_else(|| "HEAD".into());
     let saved = save_leftovers(dest, &branch)?;
-    for args in [&["reset", "--hard"][..], &["clean", "-fd"][..]] {
-        let st = quiet_git()
-            .args(args)
-            .current_dir(dest)
-            .status()
-            .with_context(|| format!("git {}", args.join(" ")))?;
-        if !st.success() {
-            bail!("git {} failed in {}", args.join(" "), dest.display());
-        }
-    }
+    clean_slot_tree(dest)?;
     Ok(saved)
 }
 
@@ -571,12 +689,25 @@ pub fn clean_idle_slot(dest: &Path) -> Result<Option<String>> {
 /// shared stash stack or the worktree's real index. Returns the ref name, or
 /// `None` when the worktree is clean.
 pub fn save_leftovers(dest: &Path, branch: &str) -> Result<Option<String>> {
+    save_leftovers_ignoring(dest, branch, &slot_ignore_untracked())
+}
+
+/// [`save_leftovers`] with an explicit ignore list. Untracked files under an
+/// `ignore` entry are tool caches: they are left out of the snapshot, and a
+/// tree with nothing else changed saves nothing.
+pub fn save_leftovers_ignoring(
+    dest: &Path,
+    branch: &str,
+    ignore: &[String],
+) -> Result<Option<String>> {
     let st = capture_git()
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "-z", "--untracked-files=all"])
         .current_dir(dest)
         .output()
         .context("git status")?;
-    if !st.status.success() || st.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+    if !st.status.success()
+        || changed_paths(&String::from_utf8_lossy(&st.stdout), ignore).is_empty()
+    {
         return Ok(None);
     }
     let idx_path = capture_git()
@@ -613,24 +744,93 @@ pub fn save_leftovers(dest: &Path, branch: &str) -> Result<Option<String>> {
     };
     let res = (|| {
         run(&["read-tree", "HEAD"])?;
-        run(&["add", "-A"])?;
+        // Tracked changes everywhere, then untracked files outside the
+        // ignored tool dirs. If the pathspec is refused, save everything.
+        let mut add: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
+        add.extend(ignore.iter().map(|i| format!(":(exclude,literal){i}")));
+        let add: Vec<&str> = add.iter().map(String::as_str).collect();
+        if ignore.is_empty() || run(&["add", "-u"]).and_then(|_| run(&add)).is_err() {
+            run(&["add", "-A"])?;
+        }
         let tree = run(&["write-tree"])?;
         let msg = format!("atr leftovers from {branch}");
         let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", &msg])?;
-        let slot = dest
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "slot".into());
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let name = format!("refs/atr/leftover/{slot}-{ts}");
+        let name = leftover_ref_name(dest);
         run(&["update-ref", &name, &commit])?;
         Ok(name)
     })();
     let _ = std::fs::remove_file(&idx);
     res.map(Some)
+}
+
+/// Save everything a parked task left in its pool tree, without changing
+/// the tree (`atr slots release`, #212). Uncommitted work is saved the way
+/// slot reuse saves it ([`save_leftovers`]); a clean tree whose commits are
+/// not delivered gets the same kind of ref pointing at HEAD. Returns the
+/// ref, or `None` when there was nothing to save.
+pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
+    if !dest_is_git(dest) {
+        return Ok(None);
+    }
+    let branch = current_branch(dest).unwrap_or_else(|| "HEAD".into());
+    if let Some(saved) = save_leftovers(dest, &branch)? {
+        return Ok(Some(saved));
+    }
+    if unpushed_commits(dest, key) == 0 {
+        return Ok(None);
+    }
+    let name = leftover_ref_name(dest);
+    let out = capture_git()
+        .args(["update-ref", &name, "HEAD"])
+        .current_dir(dest)
+        .output()
+        .context("git update-ref")?;
+    if !out.status.success() {
+        bail!(
+            "git update-ref {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(Some(name))
+}
+
+/// `reset --hard` and `clean -fd`. The branch is not switched. Call only
+/// after the work was saved ([`save_slot_work`] / [`save_leftovers`]).
+pub fn clean_slot_tree(dest: &Path) -> Result<()> {
+    if !dest_is_git(dest) {
+        return Ok(());
+    }
+    for args in [&["reset", "--hard"][..], &["clean", "-fd"][..]] {
+        let st = quiet_git()
+            .args(args)
+            .current_dir(dest)
+            .status()
+            .with_context(|| format!("git {}", args.join(" ")))?;
+        if !st.success() {
+            bail!("git {} failed in {}", args.join(" "), dest.display());
+        }
+    }
+    Ok(())
+}
+
+/// [`save_slot_work`], then [`clean_slot_tree`]. Returns the saved ref.
+pub fn release_slot_tree(dest: &Path, key: &str) -> Result<Option<String>> {
+    let saved = save_slot_work(dest, key)?;
+    clean_slot_tree(dest)?;
+    Ok(saved)
+}
+
+/// `refs/atr/leftover/<slot>-<unix-ts>` for the slot directory `dest`.
+fn leftover_ref_name(dest: &Path) -> String {
+    let slot = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "slot".into());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("refs/atr/leftover/{slot}-{ts}")
 }
 
 /// Ignore runner files in this worktree only (`.git/info/exclude`).
@@ -855,6 +1055,184 @@ mod tests {
         assert!(undelivered_work(&wt, "k"), "detached HEAD still holds");
         git(&["branch", "-q", "merged"]);
         assert!(!undelivered_work(&wt, "k"), "commit is on another branch");
+    }
+
+    fn task_tree(dir: &Path) -> PathBuf {
+        let wt = dir.join("claude-0");
+        init_sample_repo(&wt).unwrap();
+        git_in(&wt, &["checkout", "-q", "-b", "atr/k"]);
+        wt
+    }
+
+    fn git_in(wt: &Path, args: &[&str]) {
+        assert!(
+            quiet_git()
+                .args(args)
+                .current_dir(wt)
+                .status()
+                .unwrap()
+                .success(),
+            "git {args:?}"
+        );
+    }
+
+    fn git_out(wt: &Path, args: &[&str]) -> String {
+        let out = capture_git().args(args).current_dir(wt).output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// #212: an untracked tool dir such as `.boost/` is not task work.
+    #[test]
+    fn ignored_untracked_tool_dirs_are_not_undelivered_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        let ignore = vec![".boost".to_string()];
+        std::fs::create_dir_all(wt.join(".boost/cache")).unwrap();
+        std::fs::write(wt.join(".boost/cache/index.json"), "{}\n").unwrap();
+        assert_eq!(undelivered_ignoring(&wt, "k", &ignore), None);
+        assert_eq!(
+            undelivered_ignoring(&wt, "k", &[]),
+            Some(Undelivered {
+                changed: 1,
+                unpushed: 0
+            }),
+            "with the rule off the same file holds the slot"
+        );
+        // The built-in list covers it, so the default rule frees the slot.
+        assert!(!undelivered_work(&wt, "k"));
+
+        // A name that only starts the same is not ignored.
+        std::fs::create_dir_all(wt.join(".boostrap")).unwrap();
+        std::fs::write(wt.join(".boostrap/x"), "x\n").unwrap();
+        let found = undelivered_ignoring(&wt, "k", &ignore).unwrap();
+        assert_eq!(found.changed, 1);
+        assert_eq!(found.describe(), "1 uncommitted file");
+        std::fs::remove_dir_all(wt.join(".boostrap")).unwrap();
+
+        // A tracked file under an ignored dir still counts once it changes.
+        git_in(&wt, &["add", "-f", ".boost/cache/index.json"]);
+        git_in(&wt, &["commit", "-qm", "track it"]);
+        git_in(&wt, &["branch", "-q", "elsewhere"]);
+        assert_eq!(undelivered_ignoring(&wt, "k", &ignore), None, "clean");
+        std::fs::write(wt.join(".boost/cache/index.json"), "{\"a\":1}\n").unwrap();
+        assert_eq!(
+            undelivered_ignoring(&wt, "k", &ignore).map(|u| u.changed),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn undelivered_describes_files_and_commits() {
+        let u = |changed, unpushed| Undelivered { changed, unpushed }.describe();
+        assert_eq!(u(27, 0), "27 uncommitted files");
+        assert_eq!(u(0, 1), "1 unpushed commit");
+        assert_eq!(u(1, 3), "1 uncommitted file, 3 unpushed commits");
+    }
+
+    #[test]
+    fn changed_paths_reads_porcelain_z() {
+        let z = "?? .boost/a\0 M src/lib.rs\0R  new.rs\0old.rs\0?? notes.txt\0";
+        assert_eq!(
+            changed_paths(z, &[".boost".to_string()]),
+            vec!["src/lib.rs", "new.rs", "notes.txt"]
+        );
+        assert_eq!(changed_paths(z, &[]).len(), 4);
+        assert!(changed_paths("", &[]).is_empty());
+    }
+
+    #[test]
+    fn slot_ignore_entries_are_plain_relative_paths() {
+        assert_eq!(normalize_slot_ignore(".boost/").as_deref(), Some(".boost"));
+        assert_eq!(
+            normalize_slot_ignore(" tools/cache ").as_deref(),
+            Some("tools/cache")
+        );
+        for bad in ["", "/", "/abs", "../up", "a/../b", "./x"] {
+            assert_eq!(normalize_slot_ignore(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Ignored tool dirs are left out of the leftover snapshot, and a tree
+    /// with nothing else changed saves nothing.
+    #[test]
+    fn save_leftovers_leaves_ignored_tool_dirs_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        let ignore = vec![".boost".to_string()];
+        std::fs::create_dir_all(wt.join(".boost")).unwrap();
+        std::fs::write(wt.join(".boost/big.bin"), "cache\n").unwrap();
+        assert_eq!(
+            save_leftovers_ignoring(&wt, "atr/k", &ignore).unwrap(),
+            None
+        );
+
+        std::fs::write(wt.join("README.md"), "edited\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "new\n").unwrap();
+        let saved = save_leftovers_ignoring(&wt, "atr/k", &ignore)
+            .unwrap()
+            .expect("real work is saved");
+        assert!(saved.starts_with("refs/atr/leftover/claude-0-"), "{saved}");
+        let files = git_out(&wt, &["ls-tree", "-r", "--name-only", &saved]);
+        assert_eq!(files, "README.md\nnew.txt");
+        assert_eq!(
+            git_out(&wt, &["show", &format!("{saved}:README.md")]),
+            "edited"
+        );
+        // The snapshot never touches the worktree or its real index.
+        assert!(wt.join(".boost/big.bin").exists());
+        assert_eq!(git_out(&wt, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    /// `atr slots release`: uncommitted work and unpushed commits both end
+    /// up under a leftover ref before the tree is cleaned.
+    #[test]
+    fn release_slot_tree_saves_work_then_cleans() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+        let head = git_out(&wt, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("README.md"), "half done\n").unwrap();
+        std::fs::write(wt.join("draft.txt"), "draft\n").unwrap();
+
+        let saved = release_slot_tree(&wt, "k").unwrap().expect("saved ref");
+        assert_eq!(
+            git_out(&wt, &["show", &format!("{saved}:draft.txt")]),
+            "draft"
+        );
+        assert_eq!(
+            git_out(&wt, &["rev-parse", &format!("{saved}^")]),
+            head,
+            "the snapshot sits on top of the unpushed commit"
+        );
+        assert_eq!(
+            git_out(&wt, &["status", "--porcelain"]),
+            "",
+            "tree is clean"
+        );
+        assert!(!wt.join("draft.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md")).unwrap(),
+            "test repo\n"
+        );
+        assert_eq!(current_branch(&wt).as_deref(), Some("atr/k"));
+    }
+
+    #[test]
+    fn release_slot_tree_keeps_unpushed_commits_of_a_clean_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        assert_eq!(
+            release_slot_tree(&wt, "k").unwrap(),
+            None,
+            "nothing to save"
+        );
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+        git_in(&wt, &["checkout", "-q", "--detach"]);
+        git_in(&wt, &["branch", "-q", "-D", "atr/k"]);
+        let head = git_out(&wt, &["rev-parse", "HEAD"]);
+        let saved = release_slot_tree(&wt, "k").unwrap().expect("saved ref");
+        assert_eq!(git_out(&wt, &["rev-parse", &saved]), head);
     }
 
     #[test]

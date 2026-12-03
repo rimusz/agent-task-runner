@@ -43,6 +43,16 @@ pub struct Shared {
     pub http_bound: AtomicBool,
     /// Same-host swarm awareness tracker (read paths, overlap dedupe, rate limit).
     pub swarm: Arc<crate::swarm::SwarmTracker>,
+    /// Queued tasks the dispatcher found blocked on worktree pool slots:
+    /// when to look again, and the reason already logged (#212).
+    pub slot_wait: Mutex<HashMap<String, SlotWait>>,
+}
+
+/// One queued task waiting for a worktree pool slot.
+#[derive(Debug, Clone)]
+pub struct SlotWait {
+    pub next_check: std::time::Instant,
+    pub reason: String,
 }
 
 /// Result of [`Shared::interrupt_live`].
@@ -170,6 +180,7 @@ impl Shared {
 
     pub fn from_config(config_path: PathBuf, config: Config) -> Result<Arc<Self>> {
         crate::dashboard::mark_started();
+        crate::worktree::set_slot_ignore_untracked(&config.cache.slot_ignore_untracked);
         let db = Db::open(&config.state_db)?;
         let paused = db.meta_get("intake_paused").ok().flatten().as_deref() == Some("1");
         Ok(Arc::new(Shared {
@@ -183,11 +194,13 @@ impl Shared {
             host_gate_tripped_at: Mutex::new(None),
             http_bound: AtomicBool::new(false),
             swarm: Arc::new(crate::swarm::SwarmTracker::new()),
+            slot_wait: Mutex::new(HashMap::new()),
         }))
     }
 
     pub fn reload(&self) -> Result<Config> {
         let cfg = load_config(&self.config_path)?;
+        crate::worktree::set_slot_ignore_untracked(&cfg.cache.slot_ignore_untracked);
         *crate::util::write_or_recover(&self.config) = cfg.clone();
         self.kick.notify_waiters();
         tracing::info!("config reloaded from {}", self.config_path.display());
@@ -917,6 +930,13 @@ impl Shared {
                     why = reason;
                 }
             }
+            if why.is_empty() {
+                if let Some(reason) =
+                    crate::scheduler::slot_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
+                    why = reason;
+                }
+            }
             if why.is_empty() && !t.loop_flows_note.is_empty() {
                 why = t.loop_flows_note.clone();
             }
@@ -1460,6 +1480,9 @@ pub fn print_tasks(
             if t.shadow { "shadow" } else { "-" },
             tz.format_str(&t.updated)
         );
+        if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+            println!("wait\t{}\t{wait}", t.key);
+        }
         if verbose {
             if !t.route_reason.is_empty() {
                 println!("route\t{}\t{}", t.key, t.route_reason);
@@ -1470,6 +1493,22 @@ pub fn print_tasks(
         }
     }
     Ok(())
+}
+
+/// Why a queued task is waiting for a worktree pool slot, if that is the
+/// reason it has not started (#212).
+fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<String> {
+    if t.status != "queued" {
+        return None;
+    }
+    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    crate::scheduler::slot_wait_reason(
+        cfg,
+        &shared.db,
+        &inflight,
+        t,
+        &crate::clock::Clock::system(),
+    )
 }
 
 pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
@@ -1494,6 +1533,9 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     ));
     if !t.model_override.is_empty() {
         buf.push_str(&format!("model\t{}\n", t.model_override));
+    }
+    if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+        buf.push_str(&format!("wait\t{wait}\n"));
     }
     if !t.route_reason.is_empty() {
         buf.push_str(&format!("route\t{}\n", t.route_reason));
@@ -1578,7 +1620,8 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
     let Some(t) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
     };
-    let tz = &crate::util::read_or_recover(&shared.config).display_timezone;
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let tz = &cfg.display_timezone;
     let mut out = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         t.key,
@@ -1589,6 +1632,9 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
         if t.shadow { "shadow" } else { "-" },
         tz.format_str(&t.updated)
     );
+    if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+        out.push_str(&format!("wait\t{wait}\n"));
+    }
     if !t.route_reason.is_empty() {
         out.push_str(&format!("route\t{}\n", t.route_reason));
     }

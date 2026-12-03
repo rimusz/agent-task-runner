@@ -177,6 +177,17 @@ pub fn snapshot_period(
                     j["reason"] = json!(why);
                 }
             }
+            if j["reason"].is_null() {
+                if let Some(why) = crate::scheduler::slot_wait_reason(
+                    &cfg,
+                    &shared.db,
+                    &inflight,
+                    t,
+                    &crate::clock::Clock::system(),
+                ) {
+                    j["reason"] = json!(redact(&why, &secret_refs));
+                }
+            }
             if j["reason"].is_null() && !t.loop_flows_note.is_empty() {
                 j["reason"] = json!(redact(&t.loop_flows_note, &secret_refs));
             }

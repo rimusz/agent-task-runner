@@ -45,6 +45,7 @@ pub mod owner;
 pub mod plan;
 pub mod plan_usage;
 pub mod plugin;
+pub mod poolslots;
 pub mod presets;
 pub mod probe;
 pub mod prompt;

@@ -175,10 +175,20 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &inflight_keys,
                 )?
                 else {
+                    // The dispatcher checks slots before the claim (#212), so
+                    // this is a slot taken in between, or a shadow task. Same
+                    // short pause before the next look.
                     tracing::info!(
                         task = %key,
                         provider = %provider.name,
                         "worktree slots full; waiting"
+                    );
+                    crate::util::lock_or_recover(&shared.slot_wait).insert(
+                        key.clone(),
+                        crate::app::SlotWait {
+                            next_check: std::time::Instant::now() + super::dispatch::SLOT_RECHECK,
+                            reason: "worktree slots full".into(),
+                        },
                     );
                     let _ = shared.db.set_status(&key, "queued");
                     return Ok(());

@@ -186,17 +186,54 @@ pub fn accept_model(kind: &str, model: &str) -> bool {
     proxy::accept_model_name(kind, model)
 }
 
-/// Drop catalog-junk / alias `--model` values before CLI argv is built.
-pub fn sanitize_spawn_model(provider: &mut crate::config::Provider) {
-    if proxy::accept_model_name(&provider.kind, &provider.model) {
-        return;
+/// Why a configured `model` never reaches the CLI as `--model`, in plain
+/// words (log line and `atr doctor`). `None` when the model is usable.
+pub fn unusable_model_reason(kind: &str, model: &str) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() || proxy::accept_model_name(kind, model) {
+        return None;
     }
-    if !provider.model.trim().is_empty() {
+    let alias = |list: &[&str]| list.iter().any(|a| a.eq_ignore_ascii_case(model));
+    Some(match kind {
+        "claude" if alias(proxy::CLAUDE_ALIASES) => {
+            format!("`{model}` is a Claude alias and atr only passes full model ids (claude-…)")
+        }
+        "claude" => format!("`{model}` is not a full Claude model id (claude-…)"),
+        "gemini" if alias(proxy::GEMINI_ALIASES) => {
+            format!("`{model}` is a Gemini alias and atr only passes full model ids (gemini-…)")
+        }
+        "gemini" => format!("`{model}` is not a full Gemini model id (gemini-…)"),
+        _ => format!("`{model}` is not a usable model id for kind {kind}"),
+    })
+}
+
+/// True the first time this process sees `(provider, model)`.
+fn first_unusable_model_warning(provider: &str, model: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    SEEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert((provider.to_string(), model.to_string()))
+}
+
+/// Drop catalog-junk / alias `--model` values before CLI argv is built.
+/// The run then uses the CLI's own default model. Warned once per provider
+/// and model for the life of the process (#212), not on every spawn.
+pub fn sanitize_spawn_model(provider: &mut crate::config::Provider) {
+    let Some(why) = unusable_model_reason(&provider.kind, &provider.model) else {
+        if !proxy::accept_model_name(&provider.kind, &provider.model) {
+            provider.model.clear();
+        }
+        return;
+    };
+    if first_unusable_model_warning(&provider.name, &provider.model) {
         tracing::warn!(
             provider = %provider.name,
             kind = %provider.kind,
             model = %provider.model,
-            "ignoring unusable --model"
+            "ignoring unusable --model: {why}; no --model is passed, so the CLI picks its default. Fix: atr providers model {} <full id> (logged once)",
+            provider.name
         );
     }
     provider.model.clear();

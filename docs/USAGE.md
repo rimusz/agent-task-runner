@@ -461,9 +461,21 @@ atr service restart
 atr reset --dry-run
 atr tasks rm my-task --dry-run
 atr gc --tasks --dry-run
+atr slots
+atr slots release my-task
 atr selfheal status
 atr selfheal status --json
 ```
+
+`atr slots` lists the worktree pool slots that are owned right now: `in use by`
+a live task, or `held by` a finished one whose tree still has undelivered work
+(`--json` for scripts). A queued task that waits on those shows
+`waiting for a worktree slot: held by <task> (<reason>)` in `atr status` and as
+a `wait` line in `atr tasks`. `atr slots release <task>` frees a held slot: the
+uncommitted and unpushed work is saved under
+`refs/atr/leftover/<slot>-<unix-ts>` first, then the tree is cleaned. The task
+keeps its status. A slot a live task is using is refused. See
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 `atr selfheal status` shows whether the reaper / settle / cleanup / health
 loop is on, the last `{health_dir}/health.json` line, and recent actions
