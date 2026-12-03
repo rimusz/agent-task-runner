@@ -178,6 +178,10 @@ pub struct SharedRepo {
     pub github: String,
     #[serde(default)]
     pub notify_agent: String,
+    /// `[hub.allowed_workers]` for this repo. Empty = every worker may take
+    /// it. A worker outside the list is not expected to have a checkout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +233,12 @@ fn published_repos(cfg: &Config) -> Vec<SharedRepo> {
         .filter(|r| !r.github.trim().is_empty())
         .filter(|r| cfg.hub.repos.is_empty() || cfg.hub.repos.contains(&r.name))
         .map(|r| SharedRepo {
+            workers: cfg
+                .hub
+                .allowed_workers
+                .get(&r.github.trim().to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default(),
             name: r.name,
             github: r.github.trim().to_string(),
             notify_agent: r.notify_agent,
@@ -342,6 +352,14 @@ impl Published {
                 crate::tincan::validate_agent("shared config notify_agent", &r.notify_agent)?;
             if agent != r.notify_agent {
                 bail!("shared config repo {} notify_agent is not valid", r.name);
+            }
+            if r.workers.len() > MAX_ITEMS
+                || r.workers.iter().any(|w| !crate::config::valid_repo_name(w))
+            {
+                bail!(
+                    "shared config repo {} has a worker list that is not valid",
+                    r.name
+                );
             }
         }
         for w in &self.workers {
@@ -665,7 +683,11 @@ pub fn overlay(cfg: &mut Config, doc: &Published, fetched: &str) -> Applied {
                     .push(format!("{} ({}, disabled here)", r.name, r.github));
             }
         } else if !local.iter().any(|l| l.shorthand && same_repo(&l.github)) {
-            a.missing_repos.push(format!("{} ({})", r.name, r.github));
+            // The hub keeps this repo on other workers: no checkout expected here.
+            let not_for_me = !me.is_empty() && !r.workers.is_empty() && !r.workers.contains(&me);
+            if !not_for_me {
+                a.missing_repos.push(format!("{} ({})", r.name, r.github));
+            }
         }
     }
     for l in &local {
@@ -1016,13 +1038,18 @@ fn lists_text(out: &mut String, doc: &Published) {
     }
     for r in &doc.repos {
         out.push_str(&format!(
-            "  {}  {}{}\n",
+            "  {}  {}{}{}\n",
             r.name,
             r.github,
             if r.notify_agent.is_empty() {
                 String::new()
             } else {
                 format!("  notify {}", r.notify_agent)
+            },
+            if r.workers.is_empty() {
+                String::new()
+            } else {
+                format!("  workers {}", r.workers.join(","))
             }
         ));
     }

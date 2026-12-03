@@ -74,7 +74,7 @@ Off unless `[shared_config]` is set. Full guide: `docs/hub-and-workers.md#shared
 - **Where to edit:** only on the hub. `atr config class set|remove`, `atr repos add|rm`, `atr config set repo.<name>.notify_agent <agent>`, or Telegram `/config class set|remove …`, `/config repo add|remove|notify …` (Confirm). A worker refuses with `edit the lists on the hub`.
 - **Check:** `atr config shared` (hub: every worker's state; worker: what it applied and cannot follow), `atr worker list` (`config in sync` / `config DRIFT: has <v> (hub <v>)` / `config NOT FOLLOWING`), `atr doctor`, the dashboard banner, Telegram `/config shared`.
 - **Fix drift:** it clears within the worker's poll. If not: `atr config pull` on the worker shows the error; check `hub_url`, `curl <hub_url>/shared-config` (404 = `serve` is off on the hub), and the hub's `allowed_hosts`. `NOT FOLLOWING` = that worker has no `hub_url` or an older atr.
-- **In sync but flagged** (`no [[provider]] here for: X`, `no [[repo]] checkout here for: Y`): add that provider or checkout (`atr repos add <owner/repo> --path <dir>`) on the worker; workers do not clone by themselves.
+- **In sync but flagged** (`no [[provider]] here for: X`, `no [[repo]] checkout here for: Y`): add that provider or checkout (`atr repos add <owner/repo> --path <dir>`) on the worker; workers do not clone by themselves. A repo that `[hub.allowed_workers]` keeps on other workers is not reported on a worker that set `worker` and is outside the list.
 
 ## Not built yet
 

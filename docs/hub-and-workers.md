@@ -233,7 +233,7 @@ One copy of the provider class lists and the repo list for every machine. The hu
 **What is shared** (taken from the hub's own config, nothing else is ever sent):
 
 - class lists: every `[labels.<name>]` that has `providers`, with its `strict` and `priority` (`atr:code`, `atr:test`, …);
-- repos: every enabled `[[repo]]` with a GitHub slug that the hub routes (`[hub] repos`, or all when that is empty): `name`, `github`, `notify_agent`;
+- repos: every enabled `[[repo]]` with a GitHub slug that the hub routes (`[hub] repos`, or all when that is empty): `name`, `github`, `notify_agent`, and the repo's `[hub.allowed_workers]` list when it has one;
 - each `[[worker]]` name and label, so a worker knows its own labels (`atr:<name>`, `:ios`, `:android`).
 
 **What stays on each machine:** slots (`[host]`), platforms, every path (`[[repo]] path`, worktrees), `[[provider]]` blocks (CLI, model, limits), tokens and all other settings. Tokens never leave their host.
@@ -272,7 +272,7 @@ Restart (or SIGHUP) both. `GET /shared-config` is read-only JSON, served like `/
 - A class list the worker has but the hub does not is kept and reported (`local-only class list: …`); remove it from the worker's file, or add it on the hub.
 - A provider in a shared list that the worker has no `[[provider]]` for is skipped when a task starts, and reported (`no [[provider]] here for: spark`).
 - A repo is matched by its GitHub slug. The worker takes `notify_agent` from the hub and, when `worker` is set, its own label list (`atr:m1,atr:m1:ios,atr:m1:android`), which replaces that `[[repo]] label`. Name and path stay local.
-- A shared repo with no `[[repo]]` on the worker is reported (`no [[repo]] checkout here for: …`). The worker does not clone it; run `atr repos add <owner/repo> --path <dir>` there. A local repo the hub does not list is kept and reported.
+- A shared repo with no `[[repo]]` on the worker is reported (`no [[repo]] checkout here for: …`). The worker does not clone it; run `atr repos add <owner/repo> --path <dir>` there. A repo the hub keeps on other workers (`[hub.allowed_workers]`) is not reported on a worker that set `worker` and is not in that list. A local repo the hub does not list is kept and reported.
 - Editing the lists on a worker is refused (`edit the lists on the hub`).
 
 ### Check it

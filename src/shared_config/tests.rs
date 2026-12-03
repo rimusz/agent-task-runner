@@ -116,12 +116,14 @@ fn the_hub_publishes_class_lists_repos_and_worker_labels_and_nothing_local() {
             SharedRepo {
                 name: "app".into(),
                 github: "acme/app".into(),
-                notify_agent: "nixer".into()
+                notify_agent: "nixer".into(),
+                workers: vec![],
             },
             SharedRepo {
                 name: "atr".into(),
                 github: "acme/agent-task-runner".into(),
-                notify_agent: String::new()
+                notify_agent: String::new(),
+                workers: vec![],
             },
         ]
     );
@@ -195,6 +197,35 @@ fn the_repo_list_is_the_hub_routed_enabled_repos_with_a_slug() {
     );
     let doc = Published::from_config(&parse_config_toml(&disabled).unwrap());
     assert_eq!(doc.repos.len(), 1);
+}
+
+#[test]
+fn a_repo_kept_on_other_workers_is_not_missing_here() {
+    // [hub.allowed_workers] keeps the atr repo on rsmbp (by [[repo]] name).
+    let text = format!("{PROVIDERS}{HUB}\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n");
+    let doc = Published::from_config(&parse_config_toml(&text).unwrap());
+    assert!(doc.repos[0].workers.is_empty(), "app: every worker");
+    assert_eq!(doc.repos[1].workers, vec!["rsmbp"]);
+    assert_ne!(doc.version, Published::from_config(&hub()).version);
+    doc.validate().unwrap();
+
+    // m1 has no checkout of it and is not in its list: nothing to fix on m1.
+    let mut c = cfg(WORKER);
+    let a = overlay(&mut c, &doc, "");
+    assert!(a.missing_repos.is_empty(), "{:?}", a.missing_repos);
+    // A worker in the list, or one that did not say who it is, still hears about it.
+    for who in ["worker = \"rsmbp\"", ""] {
+        let mut c = cfg(&WORKER.replace("worker = \"m1\"", who));
+        let a = overlay(&mut c, &doc, "");
+        assert_eq!(
+            a.missing_repos,
+            vec!["atr (acme/agent-task-runner)"],
+            "{who}"
+        );
+    }
+    let mut v = serde_json::to_value(&doc).unwrap();
+    v["repos"][1]["workers"] = json!(["a b"]);
+    assert!(parse_payload(v.to_string().as_bytes()).is_err());
 }
 
 #[test]

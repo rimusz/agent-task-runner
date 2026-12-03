@@ -467,7 +467,7 @@ and [HUB.md](HUB.md#compute-aware-placement).
 Off unless `[shared_config]` is set. The hub (`serve = true`) answers
 `GET /shared-config` with its `[labels.<name>]` class lists (`providers`,
 `strict`, `priority`), its hub-routed `[[repo]]` list (`name`, `github`,
-`notify_agent`) and each `[[worker]]` name and label, plus a version that is a
+`notify_agent`, the repo's `[hub.allowed_workers]` list) and each `[[worker]]` name and label, plus a version that is a
 hash of those lists. A worker (`hub_url`) pulls it on start and every
 `poll_interval`, saves it beside its state db, and lays it over its own config
 at every load: the hub's lists win for those fields, and slots, platforms,
