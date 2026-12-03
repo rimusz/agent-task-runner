@@ -82,7 +82,8 @@ pub(super) fn notify_run(
         snap.key = task.key.clone();
     }
     snap.shadow = task.shadow;
-    notify::emit(cfg, event, body, snap.shadow, Some(&snap));
+    let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
+    notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
 }
 
 pub(super) fn notify_run_key(
@@ -271,13 +272,6 @@ pub(super) fn record_cap_hit(
     } else {
         cap_exhausted_next_action(overflow, pinned, &provider.name)
     };
-    notify_run(
-        shared,
-        cfg,
-        notify::Event::CapReached,
-        &cap_exhausted_text(key, n, max, &next),
-        &task,
-    );
     tracing::info!(
         task = %key,
         provider = %provider.name,
@@ -288,6 +282,13 @@ pub(super) fn record_cap_hit(
         "run wall-clock cap retries exhausted"
     );
     if overflow || strictly_pinned(&task) {
+        notify_run(
+            shared,
+            cfg,
+            notify::Event::CapReached,
+            &cap_exhausted_text(key, n, max, &next),
+            &task,
+        );
         Ok(StallFollowup::Failover)
     } else {
         let msg = format!(
@@ -296,6 +297,13 @@ pub(super) fn record_cap_hit(
         );
         let _ = shared.db.set_task_result(key, &msg, "", None);
         shared.db.set_status(key, "needs_attention")?;
+        notify_run(
+            shared,
+            cfg,
+            notify::Event::CapReached,
+            &cap_exhausted_text(key, n, max, &next),
+            &task,
+        );
         Ok(StallFollowup::Done)
     }
 }

@@ -337,6 +337,10 @@ allowed_chat_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
 # Live Mini: only problems.
 events = ["failed", "needs_attention", "stalled"]
+# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted).
+# alerts = "failures"
+# Daily morning digest time ("HH:MM" in display_timezone, or "HH:MM <TZ>"). Empty = off.
+# daily_summary = "04:00 UTC"
 # Default false. true streams the assistant's partial reply into a Telegram
 # `sendMessageDraft` while a turn runs (Bot API 9.3+, private chats, at most
 # one update per second). If Telegram rejects it (400/404) atr stops trying and
@@ -361,9 +365,13 @@ host_dir = "~/atr-ops"
 `events` filters task-lifecycle Telegram notifies (`start`, `finished`,
 `verify_retry`, `failed`, `needs_attention`, `stalled`, `cap_reached`,
 `fallback`, `cancelled`, `retry`, `held`, `planned`, `review`, `quota_skip`,
-`compare`, `hook`). Empty keeps current behaviour (send all). A filter that
+`compare`, `hook`). Empty keeps current behaviour (send all). `alerts = "failures"`
+keeps only `failed`, `needs_attention`, `held`, and run-time cap alerts with
+no resumes left (`all` is the default). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
-never stall / CLI hang / heartbeat). GitHub token-expiry
+never stall / CLI hang / heartbeat). `daily_summary = "04:00 UTC"` sends a daily
+digest once a day at that time (lists Needs you, Still open, Done with links,
+plus provider usage). GitHub token-expiry
 alerts, Telegram health alerts, the daily summary, and replies to
 interactive commands are never filtered.
 

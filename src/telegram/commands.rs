@@ -405,6 +405,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 &format!("Retry {key}?"),
             )
         }
+        "/approve" => propose_approve(shared, chat, parts.next().unwrap_or("")),
         "/pause" => confirm(
             chat,
             Action::Pause,
@@ -1184,6 +1185,60 @@ pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         markup: Some(json!({"inline_keyboard": [row, [cancel]]})),
         ..plain(chat, text)
     }
+}
+
+/// `/approve <key>`: Confirm-gated approval to keep test-file edits on a
+/// `needs_attention` task and re-run with `protect_tests` skipped.
+pub(super) fn propose_approve(shared: &Shared, chat: i64, key: &str) -> Outgoing {
+    if key.is_empty() {
+        return plain(chat, "usage: /approve <key>".into());
+    }
+    let Some(t) = shared.db.get_task(key).ok().flatten() else {
+        return plain(chat, format!("unknown task {key}"));
+    };
+    if is_assistant_key(key) && key != assistant_task_key(chat) {
+        return plain(chat, format!("unknown task {key}"));
+    }
+    if t.status != "needs_attention" {
+        return plain(
+            chat,
+            format!("task {key} is {}, not needs_attention", t.status),
+        );
+    }
+    let test_files: Vec<String> = shared
+        .db
+        .list_runs(Some(key))
+        .ok()
+        .and_then(|rs| rs.into_iter().last())
+        .and_then(|r| shared.db.verify_checks_for_run(r.id).ok())
+        .into_iter()
+        .flatten()
+        .filter(|c| c.command == "(protect_tests)" || c.output.contains("reason=tests_modified"))
+        .flat_map(|c| crate::verify::parse_protect_tests_files(&c.output))
+        .map(|(path, stats)| match stats {
+            Some((a, d)) => format!("{path} +{a}/-{d}"),
+            None => path,
+        })
+        .collect();
+    let mut prompt = format!(
+        "Approve test-file edits for {key}? This keeps the agent's test changes, skips protect_tests for {key}, queues a short note, and runs it again (1 more agent run)."
+    );
+    if !test_files.is_empty() {
+        prompt.push_str("\n\nTests changed:\n");
+        for line in test_files.iter().take(10) {
+            prompt.push_str(&format!("• {line}\n"));
+        }
+        if test_files.len() > 10 {
+            prompt.push_str(&format!("… +{} more\n", test_files.len() - 10));
+        }
+    }
+    confirm(
+        chat,
+        Action::Approve {
+            key: key.to_string(),
+        },
+        prompt.trim_end(),
+    )
 }
 
 /// `/pr <key>`: Confirm-gated PR for a finished git task.

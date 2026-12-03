@@ -1140,7 +1140,8 @@ pub(crate) async fn run_cli_with_options(
                         "heartbeat silence; liveness signal active"
                     );
                     let _ = db.touch_run(run_id);
-                    let mut next = check_now + heartbeat;
+                    let sample_done = Instant::now();
+                    let mut next = sample_done + heartbeat;
                     if !grew && !files {
                         if let Some(dl) = wakeup_deadline {
                             next = next.min(dl);

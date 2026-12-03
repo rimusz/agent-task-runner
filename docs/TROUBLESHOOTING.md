@@ -369,7 +369,16 @@ owner's env var, ok/warn/fail and days left without printing values.
   DNS, proxy or VPN path to `api.telegram.org`. Single timeouts are normal and
   only logged at debug. State file: `~/.config/atr/telegram-health.json`.
 - From the chat: `/doctor` (warn/FAIL only), `/tokens` (GitHub token state, no
-  values), `/status` (today, UTC), `/tasks` (paged). Alerts have a **Run doctor** button.
+  values), `/status` (today, UTC; includes **Other hosts** on a hub, showing
+  `unreachable` if a worker misses the 3s `/status` check), `/tasks` (paged).
+  Alerts have a **Run doctor** button.
+- Task stopped with "Waiting for your OK: the agent changed existing tests"
+  (`tests_modified`): inspect the changed test files with `/diff <key>`, then
+  run `/approve <key>` (Confirm-gated) to keep those test edits, skip
+  `protect_tests` for that task, and re-run, or `/cancel <key>` to discard.
+- Too many Telegram pings: set `[telegram] alerts = "failures"` to receive only
+  `failed`, `needs_attention`, `held`, and cap-exhausted alerts, and optionally
+  `daily_summary = "04:00 UTC"` for a morning digest.
 - Commands missing from the `/` menu: atr registers them with setMyCommands at
   start; restart atr (`atr service restart`) and reopen the chat.
 - Very long replies arrive as `reply.md` (more than 4 message parts).
