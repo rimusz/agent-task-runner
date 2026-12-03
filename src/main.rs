@@ -711,6 +711,40 @@ enum ConfigCmd {
         #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
         value: Vec<String>,
     },
+    /// Show the shared config: the class lists and repo list the hub publishes (hub), or the copy this worker applied.
+    Shared {
+        #[arg(long)]
+        json: bool,
+        /// Hub: do not contact the workers.
+        #[arg(long)]
+        no_check: bool,
+    },
+    /// Worker: pull the hub's shared config now and reload the service.
+    Pull,
+    /// Set or remove one class list ([labels.<name>] providers). On a hub that serves the shared config, workers pull the change.
+    Class {
+        #[command(subcommand)]
+        cmd: ClassCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ClassCmd {
+    /// Set the ordered provider list of a class label (`atr config class set atr:code claude grok --strict`).
+    Set {
+        label: String,
+        /// Provider names in order (separate words, or `claude,grok`).
+        #[arg(required = true, num_args = 1..)]
+        providers: Vec<String>,
+        /// Never leave the list.
+        #[arg(long, conflicts_with = "loose")]
+        strict: bool,
+        /// May fall back to the global provider order.
+        #[arg(long)]
+        loose: bool,
+    },
+    /// Remove a class list (other keys of that [labels.<name>] stay).
+    Remove { label: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1384,6 +1418,66 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             ConfigCmd::Set { key, value } => {
                 let c = atr::config_edit::apply_set(&path, &key, &value.join(" "))?;
                 println!("set {} {} → {}", c.key, c.old, c.new);
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCmd::Shared { json, no_check } => {
+                let cfg = load_config(&path)?;
+                let db = atr::db::Db::open(&cfg.state_db).ok();
+                let drifts = if cfg.shared_config.serve {
+                    atr::worker_cmd::shared_drifts(
+                        &cfg,
+                        &|w| {
+                            atr::hub::http_status(&w.status_url, std::time::Duration::from_secs(8))
+                        },
+                        !no_check,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if json {
+                    let v = atr::shared_config::cli_json(&cfg, db.as_ref(), &drifts);
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", atr::shared_config::text(&cfg, db.as_ref(), &drifts));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCmd::Pull => {
+                print!("{}", atr::shared_config::pull_cli(&path)?);
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCmd::Class { cmd } => {
+                let c = match cmd {
+                    ClassCmd::Set {
+                        label,
+                        providers,
+                        strict,
+                        loose,
+                    } => {
+                        let words: Vec<&str> = providers.iter().map(String::as_str).collect();
+                        let list = atr::shared_config::parse_provider_list(&words);
+                        if list.is_empty() {
+                            anyhow::bail!("give at least one provider name");
+                        }
+                        let strict = match (strict, loose) {
+                            (true, _) => Some(true),
+                            (_, true) => Some(false),
+                            _ => None,
+                        };
+                        atr::shared_config::set_class(&path, &label, &list, strict)?
+                    }
+                    ClassCmd::Remove { label } => {
+                        atr::shared_config::set_class(&path, &label, &[], None)?
+                    }
+                };
+                println!("{} {} → {}", c.key, c.old, c.new);
+                let cfg = load_config(&path)?;
+                if cfg.shared_config.serve {
+                    println!(
+                        "shared config is now {}; workers pull it on their next poll",
+                        atr::shared_config::Published::from_config(&cfg).version
+                    );
+                }
                 Ok(ExitCode::SUCCESS)
             }
         },

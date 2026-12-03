@@ -219,7 +219,10 @@ impl StatusApi for RealStatus {
         if w.local {
             return Ok(self.shared.status_json());
         }
-        http_status(&w.status_url, Duration::from_secs(10))
+        let got = http_status(&w.status_url, Duration::from_secs(10));
+        // Which shared-config version this worker applied (drift on the dashboard).
+        self.shared.shared_cfg.observe(&w.name, got.as_ref().ok());
+        got
     }
 }
 

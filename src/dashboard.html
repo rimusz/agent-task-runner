@@ -209,6 +209,7 @@ a { color: inherit; }
 <div class="badges" id="health"></div>
 <div id="ghauth" class="banner" hidden></div>
 <div id="tghealth" class="banner" hidden></div>
+<div id="sharedcfg" class="banner" hidden></div>
 <div class="kpis" id="kpis"></div>
 <div class="filters">
   <label>repo <select id="repoFilter"><option value="">all</option></select></label>
@@ -433,6 +434,26 @@ function hubPlacementText(hp) {
   const waits = (hp.waiting || []).map(x => x.issue + ": " + x.reason);
   return (ws.length ? " · hub " + ws.join(", ") : "") + (waits.length ? " · hub waiting " + waits.join("; ") : "");
 }
+// Shared config: header text, and the banner text when something differs.
+function sharedConfigText(sc) {
+  if (!sc || !sc.mode) return "";
+  if (sc.mode === "hub") return " · shared config " + (sc.label || sc.version || "");
+  return " · shared config " + (sc.label || "not pulled yet") + " (from hub)";
+}
+function sharedConfigProblem(sc) {
+  if (!sc || !sc.mode) return "";
+  if (sc.mode === "hub") {
+    const bad = (sc.workers || []).filter(w => w.flagged);
+    if (!bad.length) return "";
+    return "Shared config drift (hub has " + (sc.version || "?") + "): " +
+      bad.map(w => w.name + " " + (w.line || w.state)).join(" · ");
+  }
+  const parts = [];
+  if (!sc.version) parts.push("nothing pulled yet from " + (sc.hub_url || "the hub"));
+  if (sc.error) parts.push("last pull failed: " + sc.error);
+  (sc.problems || []).forEach(p => parts.push(p));
+  return parts.length ? "Shared config: " + parts.join(" · ") : "";
+}
 // GitHub is shown only when it is configured and has a real ok/warn/fail.
 // `off` (not configured) and `unknown` (not connected yet) are omitted and
 // must not mark overall/host health degraded.
@@ -459,6 +480,15 @@ function paint(d) {
     tb.textContent = "Telegram: " + (th.message || "");
     tb.hidden = false;
   } else { tb.hidden = true; }
+  // Shared config (hub-owned class lists and repo list): flag workers that differ.
+  const sc = d.shared_config || null;
+  const sb = $("sharedcfg");
+  const scBad = sharedConfigProblem(sc);
+  if (scBad) {
+    sb.className = "banner warn";
+    sb.textContent = scBad;
+    sb.hidden = false;
+  } else { sb.hidden = true; }
   if (d.version) $("ver").textContent = "v" + d.version;
   const now = d.now || "";
   const tzPrefix = d.timezone && !now.includes(d.timezone) ? d.timezone + " · " : "";
@@ -466,7 +496,8 @@ function paint(d) {
     " · " + (d.listen || "") + (d.intake_paused ? " · intake paused" : "") +
     (d.driver ? " · driver " + d.driver : "") +
     ((d.class_lists && d.class_lists.length) ? " · " + d.class_lists.map(c => c.line).join(" · ") : "") +
-    (d.host && d.host.line ? " · " + d.host.line : "") + hubPlacementText(d.hub_placement) + " · refresh 5s";
+    (d.host && d.host.line ? " · " + d.host.line : "") + hubPlacementText(d.hub_placement) +
+    sharedConfigText(sc) + " · refresh 5s";
   const st = d.stats_today || {};
   const todayRows = d.today || [];
   const sumToday = k => todayRows.reduce((a, r) => a + (Number(r[k]) || 0), 0);

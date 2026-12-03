@@ -68,6 +68,7 @@ pub mod selfcheck;
 pub mod selfheal;
 pub mod service;
 pub mod shadow;
+pub mod shared_config;
 pub mod skill;
 pub mod slack;
 pub mod slots;

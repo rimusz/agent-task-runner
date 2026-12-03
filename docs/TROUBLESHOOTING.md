@@ -37,6 +37,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `hub heartbeat <worker>` (a hub) | a worker that reported before has missed three heartbeat intervals | — | Is that worker's `atr serve` up, and can it reach the hub's URL? `atr status` on the worker prints `hub report: …` |
 | `shadow token` | — | shadow on, no token | Any of `ATR_GH_TOKEN` / `ATR_SHADOW_GH_TOKEN` in `shadow.env` |
 | `shadow.env mode` | group/other can read it | — | `chmod 600 ~/.config/atr/shadow.env` |
+| `shared config`, `shared config drift` (only with `[shared_config]`) | worker: nothing pulled yet from the hub, the saved copy is old (the hub has not answered), or this host cannot follow part of the lists (no `[[provider]]` / no `[[repo]]` checkout for a shared entry, a local-only list). Hub: `serve` is on but `[hub]` is off | — | `atr config pull` on the worker prints why a pull fails; `atr config shared` lists what differs. See [hub-and-workers.md](hub-and-workers.md#shared-config) |
 | `cli <name>` | `--version` failed or needs login | CLI path missing | Sign in to the CLI / check it runs; install it or set `cli`. `ok` lines just show path and version. |
 | `expected_version` | — (info only) | — | Old config key, ignored since CLI version pins were removed; delete it from `[[provider]]` |
 | `repo_path`, `listen`, `system_prompt` | — | path missing / port busy | Fix the path, or stop whatever holds the port |

@@ -161,6 +161,19 @@ atr hub reset <repo>#<n>
 
 `add` first fetches the worker's `/status`: it must answer, `github_auth.level` must be `ok`, and the capabilities (`--capabilities ios,android`, default what the worker reports) must be reported live. On a failed check it exits non-zero and writes nothing; `--disabled` writes the entry with `enabled = false` instead. `--local` registers this atr itself and needs no URL.
 
+### Shared config (one class and repo list for all machines)
+
+Opt-in (`[shared_config]`, [hub-and-workers.md](hub-and-workers.md#shared-config)). The hub publishes its class lists and repo list; workers pull them and report the version they applied.
+
+```bash
+atr config shared [--json] [--no-check]   # hub: version, lists, each worker's state; worker: the copy it applied
+atr config class set atr:code claude grok --strict   # hub: set a class list (workers pull the new version)
+atr config class remove atr:test          # hub: remove a class list
+atr config pull                           # worker: pull the hub's lists now and reload the service
+```
+
+`atr worker list` adds `config in sync`, `config DRIFT: has <v> (hub <v>)` or `config NOT FOLLOWING` per worker when the hub serves the shared config. A worker refuses `atr config class …` (`edit the lists on the hub`).
+
 ### Watching and steering
 
 **Interrupt and continue.** A message for a running task normally waits for
@@ -271,6 +284,10 @@ Telegram command to CLI:
 | `/resume` | `atr resume` | `POST /intake/resume` |
 | `/config get <key>` | `atr config get <key>` | none |
 | `/config set <key> <value>` | `atr config set <key> <value>` | none |
+| `/config shared` | `atr config shared [--json]` | `GET /shared-config` (hub), `shared_config` in `GET /status` |
+| `/config class set <label> <providers> [strict\|loose]`, `/config class remove <label>` | `atr config class set <label> <providers…> [--strict\|--loose]`, `atr config class remove <label>` | none |
+| `/config repo add <owner/repo> <path> [name]`, `repo remove <name>`, `repo notify <name> <agent\|none>` | `atr repos add <owner/repo> --path <path>`, `atr repos rm <name>`, `atr config set repo.<name>.notify_agent <agent>` | none |
+| `/config pull` | `atr config pull` | none |
 | `/providers …`, `/enable`, `/disable` | `atr providers [add\|enable\|disable\|move\|model]` | none |
 | `/repos` | `atr repos list` | none |
 | `/usage [period] [repo]` | `atr usage [--period P] [--repo R]` or `atr usage --plan [--json]` | none |

@@ -32,6 +32,9 @@ atr worker drain --name <n> | undrain --name <n>
 atr worker remove --name <n>
 atr hub cycles [--all] [--json]
 atr hub reset <repo>#<n>
+atr config shared [--json]                              # shared class lists + repo list, version, worker drift
+atr config class set <label> <providers…> [--strict]    # hub: edit a shared class list
+atr config pull                                         # worker: pull the hub's lists now
 ```
 
 Telegram (owner chats; changes ask Confirm): `/workers`, `/worker add|drain|undrain|remove`, `/hub cycles|reassign <owner/repo> <issue>|reset <owner/repo> <issue>`, `/status` (includes **Other hosts** with each remote worker's active/held/needs-you tasks and links, or `unreachable`), and `/approve <key>` (keeps agent test edits on a `needs_attention` task and re-runs). Alerts are 3–6 line plain-words cards with `Why:` and `Next:` commands (deduped for 6h per task+state; set `[telegram] alerts = "failures"` for fail-only mode and `daily_summary = "04:00 UTC"` for a morning digest).
@@ -63,6 +66,18 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 - **Strict pins win:** `provider:`/`model:` labels, `--provider`, and `--model` bypass the router and record `strict pin: ... (router bypassed; ...)`.
 - Every decision records a one-line reason in `atr tasks <key>`, `atr hub cycles`, `/status`, and `dashboard.json` (`route_reason` and `hub_routing`).
 
+## Shared config (same provider and repo lists everywhere)
+
+Off unless `[shared_config]` is set. Full guide: `docs/hub-and-workers.md#shared-config`.
+
+- **Hub** (`[shared_config] serve = true`): publishes at `GET /shared-config` its `[labels.<name>]` class lists (`providers`, `strict`, `priority`), its hub-routed `[[repo]]` list (`name`, `github`, `notify_agent`) and each `[[worker]]` name and label. The version is a hash of those lists; `rev N` counts changes.
+- **Worker** (`[shared_config] hub_url = "<hub base url>"`, `worker = "<its [[worker]] name>"`): pulls on start and every `poll_interval` (60s), saves the copy beside its state db, reloads on a new version, and reports the applied version in `/status`.
+- **Never shared, always local:** slots, platforms, paths, `[[provider]]` blocks, tokens.
+- **Where to edit:** only on the hub. `atr config class set|remove`, `atr repos add|rm`, `atr config set repo.<name>.notify_agent <agent>`, or Telegram `/config class set|remove …`, `/config repo add|remove|notify …` (Confirm). A worker refuses with `edit the lists on the hub`.
+- **Check:** `atr config shared` (hub: every worker's state; worker: what it applied and cannot follow), `atr worker list` (`config in sync` / `config DRIFT: has <v> (hub <v>)` / `config NOT FOLLOWING`), `atr doctor`, the dashboard banner, Telegram `/config shared`.
+- **Fix drift:** it clears within the worker's poll. If not: `atr config pull` on the worker shows the error; check `hub_url`, `curl <hub_url>/shared-config` (404 = `serve` is off on the hub), and the hub's `allowed_hosts`. `NOT FOLLOWING` = that worker has no `hub_url` or an older atr.
+- **In sync but flagged** (`no [[provider]] here for: X`, `no [[repo]] checkout here for: Y`): add that provider or checkout (`atr repos add <owner/repo> --path <dir>`) on the worker; workers do not clone by themselves. A repo that `[hub.allowed_workers]` keeps on other workers is not reported on a worker that set `worker` and is outside the list.
+
 ## Not built yet
 
-One hub dashboard and hub-owned shared config push with drift flags (issue #177 scope). Until then keep provider and repo lists identical on each machine by hand.
+One hub dashboard for all workers (issue #177 scope); each machine still serves its own. Workers do not clone a repo the hub adds, and a new shared-config version reaches a worker by its poll, not a push.

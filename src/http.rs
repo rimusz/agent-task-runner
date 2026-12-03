@@ -17,6 +17,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/status", get(status))
+        .route(crate::shared_config::ROUTE, get(shared_config))
         .route(
             crate::hub_report::ROUTE,
             // Read a little past the limit so an oversized report gets a
@@ -298,6 +299,33 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("status: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Hub only (`[shared_config] serve = true`): the class lists and repo list
+/// workers follow. Read-only; holds no paths, tokens or other secrets.
+async fn shared_config(State(shared): State<Arc<Shared>>) -> Response {
+    let built = tokio::task::spawn_blocking(move || {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        cfg.shared_config.serve.then(|| {
+            let mut doc = crate::shared_config::Published::from_config(&cfg);
+            crate::shared_config::stamp(&shared.db, &mut doc, true);
+            doc
+        })
+    })
+    .await;
+    match built {
+        Ok(Some(doc)) => (StatusCode::OK, Json(doc)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "this atr does not serve a shared config ([shared_config] serve is off)"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("shared config: {e}")})),
         )
             .into_response(),
     }
