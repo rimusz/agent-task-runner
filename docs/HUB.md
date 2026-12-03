@@ -264,6 +264,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
+- `shared_config`: `null` unless `[shared_config]` is on. On a worker `{mode: "worker", hub_url, worker, version, revision, pulled, error, problems}` (the version of the hub's lists it applied); on the hub `{mode: "hub", version, revision, updated, classes, repos, workers, flagged}` with each worker's `state` (`local`, `in sync`, `drift`, `not following`, `unreachable`, `not checked`). See [hub-and-workers.md](hub-and-workers.md#shared-config).
 
 ## Security
 

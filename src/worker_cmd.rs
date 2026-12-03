@@ -290,18 +290,102 @@ pub fn list(
     fetch: &dyn Fn(&WorkerEntry) -> Result<Value>,
     check: bool,
 ) -> Vec<Value> {
+    // On a hub that serves the shared config: which version each worker applied.
+    let shared = cfg
+        .shared_config
+        .serve
+        .then(|| crate::shared_config::Published::from_config(cfg).version);
     cfg.workers
         .iter()
         .map(|w| {
             if !check || !w.enabled {
                 return row(w, None, None);
             }
-            match fetch(w) {
-                Ok(st) => row(w, Some(&st), None),
-                Err(e) => row(w, None, Some(&format!("{e:#}"))),
+            let (mut r, status) = match fetch(w) {
+                Ok(st) => (row(w, Some(&st), None), Some(st)),
+                Err(e) => (row(w, None, Some(&format!("{e:#}"))), None),
+            };
+            if let Some(version) = &shared {
+                r["shared_config"] = shared_drift(w, status.as_ref(), version).to_json();
             }
+            r
         })
         .collect()
+}
+
+/// A worker's shared-config state against the hub's `version`.
+pub fn shared_drift(
+    w: &WorkerEntry,
+    status: Option<&Value>,
+    version: &str,
+) -> crate::shared_config::Drift {
+    use crate::shared_config::{drift_of, Drift, DriftState};
+    let plain = |state| Drift {
+        state,
+        version: None,
+        notes: Vec::new(),
+    };
+    if w.local {
+        return plain(DriftState::Local);
+    }
+    match status {
+        None => plain(DriftState::Unreachable),
+        Some(st) => drift_of(version, Some(st)),
+    }
+}
+
+/// Every enabled worker's shared-config state, from a live `/status` read
+/// (`fetch` is not called for the local worker). With `check` off nobody is
+/// contacted and remote workers are `not checked`.
+pub fn shared_drifts(
+    cfg: &Config,
+    fetch: &dyn Fn(&WorkerEntry) -> Result<Value>,
+    check: bool,
+) -> Vec<(String, crate::shared_config::Drift)> {
+    let version = crate::shared_config::Published::from_config(cfg).version;
+    cfg.workers
+        .iter()
+        .filter(|w| w.enabled)
+        .map(|w| {
+            if !check && !w.local {
+                return (
+                    w.name.clone(),
+                    crate::shared_config::drift_of(&version, None),
+                );
+            }
+            let status = if w.local { None } else { fetch(w).ok() };
+            (w.name.clone(), shared_drift(w, status.as_ref(), &version))
+        })
+        .collect()
+}
+
+/// `config in sync` / `config DRIFT: …` for one `atr worker list` row.
+fn shared_cell(r: &Value, hub_version: &str) -> String {
+    let Some(sc) = r.get("shared_config") else {
+        return String::new();
+    };
+    let state = sc.get("state").and_then(|s| s.as_str()).unwrap_or("");
+    let notes: Vec<&str> = sc
+        .get("notes")
+        .and_then(|n| n.as_array())
+        .map(|a| a.iter().filter_map(|n| n.as_str()).collect())
+        .unwrap_or_default();
+    let tail = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", notes.join("; "))
+    };
+    match state {
+        "drift" => format!(
+            " config DRIFT: has {} (hub {hub_version}){tail}",
+            sc.get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("nothing yet")
+        ),
+        "not following" => format!(" config NOT FOLLOWING: keeps its own lists{tail}"),
+        "unreachable" | "" => String::new(),
+        other => format!(" config {other}{tail}"),
+    }
 }
 
 pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
@@ -334,6 +418,11 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
         out.push_str("no [[worker]] entries; add one with `atr worker add`\n");
         return out;
     }
+    let shared_version = if cfg.shared_config.serve {
+        crate::shared_config::Published::from_config(cfg).version
+    } else {
+        String::new()
+    };
     for r in rows {
         let g = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let b = |k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -384,12 +473,39 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
             .and_then(crate::slots::format_status_slots)
             .map(|s| format!(" {s}"))
             .unwrap_or_default();
+        let shared = shared_cell(r, &shared_version);
         out.push_str(&format!(
-            "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}\n",
+            "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}{shared}\n",
             g("name"),
             g("label"),
             if b("local") { "local " } else { "remote" },
             caps,
+        ));
+    }
+    if cfg.shared_config.serve {
+        let checked = rows.iter().any(|r| r.get("shared_config").is_some());
+        let flagged: Vec<&str> = rows
+            .iter()
+            .filter(|r| {
+                r.pointer("/shared_config/flagged")
+                    .and_then(|f| f.as_bool())
+                    == Some(true)
+            })
+            .filter_map(|r| r.get("name").and_then(|n| n.as_str()))
+            .collect();
+        out.push_str(&format!(
+            "shared config {shared_version}: {}\n",
+            if !checked {
+                "workers not checked".to_string()
+            } else if flagged.is_empty() {
+                "no worker differs".to_string()
+            } else {
+                format!(
+                    "{} worker(s) differ ({}); see `atr config shared`",
+                    flagged.len(),
+                    flagged.join(", ")
+                )
+            }
         ));
     }
     out
@@ -637,5 +753,97 @@ local = true
         assert!(list_text(&c, &rows).contains("unreachable (nope)"));
         let rows = list(&c, &|_| unreachable!(), false);
         assert!(list_text(&c, &rows).contains("not checked"));
+    }
+
+    #[test]
+    fn list_flags_workers_whose_shared_config_differs() {
+        let text = format!(
+            "{BASE}\n[shared_config]\nserve = true\n[labels.\"atr:code\"]\nproviders = [\"claude\"]\n{}",
+            ["m1", "m2", "m3", "m4"]
+                .map(|n| format!(
+                    "[[worker]]\nname = \"{n}\"\nstatus_url = \"https://{n}.example.ts.net/status\"\n"
+                ))
+                .join("")
+        );
+        let cfg = crate::config::parse_config_toml(&text).unwrap();
+        let version = crate::shared_config::Published::from_config(&cfg).version;
+        let up = |sc: Value| {
+            let mut v = good();
+            v["shared_config"] = sc;
+            v
+        };
+        let rows = list(
+            &cfg,
+            &|w| match w.name.as_str() {
+                "mini" => Ok(good()),
+                "m1" => Ok(up(json!({"mode": "worker", "version": version}))),
+                "m2" => Ok(up(json!({"mode": "worker", "version": "0123456789ab",
+                    "error": "GET https://hub/shared-config: timed out"}))),
+                "m3" => Ok(good()),
+                _ => anyhow::bail!("refused"),
+            },
+            true,
+        );
+        let state = |i: usize| {
+            rows[i]["shared_config"]["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            (0..5).map(state).collect::<Vec<_>>(),
+            vec!["local", "in sync", "drift", "not following", "unreachable"]
+        );
+        let t = list_text(&cfg, &rows);
+        let line = |name: &str| {
+            t.lines()
+                .find(|l| l.starts_with(name))
+                .unwrap_or_else(|| panic!("no {name} line in {t}"))
+                .to_string()
+        };
+        assert!(line("mini").ends_with(" config local"), "{t}");
+        assert!(line("m1").ends_with(" config in sync"), "{t}");
+        assert!(
+            line("m2").ends_with(&format!(
+                " config DRIFT: has 0123456789ab (hub {version}); last pull failed: GET https://hub/shared-config: timed out"
+            )),
+            "{t}"
+        );
+        assert!(
+            line("m3").ends_with(" config NOT FOLLOWING: keeps its own lists"),
+            "{t}"
+        );
+        // An unreachable worker is already shown as such; no config claim about it.
+        assert!(
+            line("m4").contains("unreachable (refused)") && !line("m4").contains("config"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with(&format!(
+                "shared config {version}: 2 worker(s) differ (m2, m3); see `atr config shared`\n"
+            )),
+            "{t}"
+        );
+
+        // Not checked: no per-worker claim, and the footer says so.
+        let rows = list(&cfg, &|_| unreachable!(), false);
+        assert!(rows[1].get("shared_config").is_none());
+        let t = list_text(&cfg, &rows);
+        assert!(
+            t.ends_with(&format!("shared config {version}: workers not checked\n")),
+            "{t}"
+        );
+        let drifts = shared_drifts(&cfg, &|_| unreachable!(), false);
+        assert_eq!(drifts[0].1.state, crate::shared_config::DriftState::Local);
+        assert_eq!(
+            drifts[1].1.state,
+            crate::shared_config::DriftState::NotChecked
+        );
+
+        // A hub that does not serve the shared config: nothing about it at all.
+        let plain = crate::config::parse_config_toml(BASE).unwrap();
+        let rows = list(&plain, &|_| Ok(good()), true);
+        assert!(rows[0].get("shared_config").is_none());
+        assert!(!list_text(&plain, &rows).contains("config"));
     }
 }

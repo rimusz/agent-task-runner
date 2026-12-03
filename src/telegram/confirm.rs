@@ -237,7 +237,17 @@ pub(super) fn handle_config<'a>(
                 Err(e) => fail(chat, e),
             }
         }
-        _ => usage(chat, "/config get <key>  |  /config set <key> <value>"),
+        // Bare `/config` on a host that serves or follows the shared config
+        // shows it; elsewhere it stays the usage line.
+        "" if {
+            let sc = &shared.config.read().unwrap().shared_config;
+            sc.serve || sc.follows()
+        } =>
+        {
+            super::shared_cmds::show(shared, chat)
+        }
+        other => super::shared_cmds::handle(shared, chat, other, parts)
+            .unwrap_or_else(|| usage(chat, super::shared_cmds::USAGE)),
     }
 }
 
@@ -570,6 +580,7 @@ pub(super) fn handle_callback(
             }
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
+        Action::Shared(action) => super::shared_cmds::apply(shared, action),
         Action::Agent(action) => crate::tgagent::apply_confirmed(shared, chat, action).text,
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
