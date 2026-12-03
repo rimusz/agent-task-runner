@@ -1205,6 +1205,26 @@ memory_mb = 512
 `[hub.cost]` keys other than `coding`, `proof`, and `research`, a negative
 `cores`, or a negative `placement_max_load` are config errors.
 
+Smart router inside the hub (all optional; see [hub-and-workers.md](hub-and-workers.md#smart-router)):
+
+```toml
+[hub.router]
+# enabled = true                # omit to follow [hub] enabled; true enables on a single host too
+spark_provider = "spark"        # provider promoted first for easy / monitoring tasks
+quota_threshold = 0.90          # fallback per-window quota skip threshold in (0, 1]
+easy_labels = []                # extra labels treated as easy (added to built-in monitoring/easy hints)
+normal_labels = []
+hard_labels = []
+
+[hub.router.tiers]              # optional tier -> preferred provider order (reorders ONLY within the class list)
+easy = ["spark"]
+normal = []
+hard = []
+```
+
+`[hub.router] quota_threshold` outside `(0, 1]` is a config error. Strict pins
+(`provider:`/`model:` labels, `--provider`, `--model`) always bypass the router.
+
 Validation (a bad value is a config error): worker names and labels are unique;
 labels start with `atr:` and do not already carry `:ios`/`:android`; a worker
 label is never an intake label; `proof_class_label`, `coding_class_label`, and

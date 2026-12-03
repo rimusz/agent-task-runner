@@ -106,6 +106,108 @@ pub struct RawHub {
     /// Estimated cost of one task per class: `coding`, `proof`, `research`.
     #[serde(default)]
     pub cost: BTreeMap<String, RawCost>,
+    /// Smart router inside the hub (#197): difficulty tier, multi-window quota,
+    /// and host load.
+    #[serde(default)]
+    pub router: RawHubRouter,
+}
+
+/// `[hub.router]`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawHubRouter {
+    /// `None` = follow `[hub] enabled` (on in hub mode, off otherwise).
+    /// Explicit `true` enables smart routing even on a single host; `false`
+    /// disables it in hub mode.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Provider name for the free Spark DeepSeek first tier (`easy` / monitoring).
+    /// Default `"spark"`.
+    #[serde(default = "default_spark_provider")]
+    pub spark_provider: String,
+    /// Default per-window quota threshold (`0.0..=1.0`) when a provider does
+    /// not specify its own `skip_at`. Default `0.90`.
+    #[serde(default = "default_router_quota_threshold")]
+    pub quota_threshold: f64,
+    /// Optional tier -> preferred provider order table. The router ONLY
+    /// reorders within what the task's class list allows.
+    #[serde(default)]
+    pub tiers: RawTierTable,
+    /// Extra issue/task labels classified as `easy` (added to built-in hints).
+    #[serde(default)]
+    pub easy_labels: Vec<String>,
+    /// Extra issue/task labels classified as `normal`.
+    #[serde(default)]
+    pub normal_labels: Vec<String>,
+    /// Extra issue/task labels classified as `hard`.
+    #[serde(default)]
+    pub hard_labels: Vec<String>,
+}
+
+/// `[hub.router.tiers]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawTierTable {
+    #[serde(default)]
+    pub easy: Vec<String>,
+    #[serde(default)]
+    pub normal: Vec<String>,
+    #[serde(default)]
+    pub hard: Vec<String>,
+}
+
+fn default_spark_provider() -> String {
+    "spark".into()
+}
+
+fn default_router_quota_threshold() -> f64 {
+    0.90
+}
+
+impl Default for RawHubRouter {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            spark_provider: default_spark_provider(),
+            quota_threshold: default_router_quota_threshold(),
+            tiers: RawTierTable::default(),
+            easy_labels: Vec::new(),
+            normal_labels: Vec::new(),
+            hard_labels: Vec::new(),
+        }
+    }
+}
+
+/// Parsed `[hub.router.tiers]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TierTable {
+    pub easy: Vec<String>,
+    pub normal: Vec<String>,
+    pub hard: Vec<String>,
+}
+
+/// Parsed `[hub.router]` config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HubRouterConfig {
+    pub enabled: Option<bool>,
+    pub spark_provider: String,
+    pub quota_threshold: f64,
+    pub tiers: TierTable,
+    pub easy_labels: Vec<String>,
+    pub normal_labels: Vec<String>,
+    pub hard_labels: Vec<String>,
+}
+
+impl Default for HubRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            spark_provider: default_spark_provider(),
+            quota_threshold: default_router_quota_threshold(),
+            tiers: TierTable::default(),
+            easy_labels: Vec::new(),
+            normal_labels: Vec::new(),
+            hard_labels: Vec::new(),
+        }
+    }
 }
 
 /// `[hub.cost.<class>]`.
@@ -210,6 +312,7 @@ impl Default for RawHub {
             placement_max_load: default_placement_max_load(),
             allowed_workers: BTreeMap::new(),
             cost: BTreeMap::new(),
+            router: RawHubRouter::default(),
         }
     }
 }
@@ -285,6 +388,8 @@ pub struct HubConfig {
     /// Allowed worker names per repo slug or class name (lowercase keys).
     pub allowed_workers: BTreeMap<String, Vec<String>>,
     pub costs: TaskCosts,
+    /// Smart router config (`[hub.router]`).
+    pub router: HubRouterConfig,
 }
 
 impl Default for HubConfig {
@@ -311,6 +416,7 @@ impl Default for HubConfig {
             placement_max_load: default_placement_max_load(),
             allowed_workers: BTreeMap::new(),
             costs: TaskCosts::default(),
+            router: HubRouterConfig::default(),
         }
     }
 }
@@ -326,6 +432,12 @@ impl HubConfig {
         } else {
             IntakeKind::Proof
         }
+    }
+
+    /// True when the smart router should run (explicit `[hub.router] enabled`,
+    /// otherwise follows `[hub] enabled`).
+    pub fn router_active(&self) -> bool {
+        self.router.enabled.unwrap_or(self.enabled)
     }
 
     /// Worker names allowed for `repo` (GitHub slug) and class `kind`
@@ -563,6 +675,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         );
     }
     let costs = parse_costs(&raw.cost)?;
+    let router = parse_router(&raw.router)?;
     let allowed_workers: BTreeMap<String, Vec<String>> = raw
         .allowed_workers
         .iter()
@@ -611,6 +724,44 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         placement_max_load: raw.placement_max_load,
         allowed_workers,
         costs,
+        router,
+    })
+}
+
+fn parse_router(raw: &RawHubRouter) -> Result<HubRouterConfig> {
+    if !raw.quota_threshold.is_finite() || raw.quota_threshold <= 0.0 || raw.quota_threshold > 1.0 {
+        bail!(
+            "[hub.router] quota_threshold {} must be a finite number in (0, 1]",
+            raw.quota_threshold
+        );
+    }
+    let clean = |v: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        for s in v {
+            let s = s.trim().to_string();
+            if !s.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&s)) {
+                out.push(s);
+            }
+        }
+        out
+    };
+    let spark_provider = raw.spark_provider.trim().to_string();
+    Ok(HubRouterConfig {
+        enabled: raw.enabled,
+        spark_provider: if spark_provider.is_empty() {
+            default_spark_provider()
+        } else {
+            spark_provider
+        },
+        quota_threshold: raw.quota_threshold,
+        tiers: TierTable {
+            easy: clean(&raw.tiers.easy),
+            normal: clean(&raw.tiers.normal),
+            hard: clean(&raw.tiers.hard),
+        },
+        easy_labels: clean(&raw.easy_labels),
+        normal_labels: clean(&raw.normal_labels),
+        hard_labels: clean(&raw.hard_labels),
     })
 }
 
@@ -932,5 +1083,59 @@ daytime_only = true
             .unwrap_err()
             .to_string();
         assert!(err.contains("cycle_max_age"), "{err}");
+    }
+
+    #[test]
+    fn router_config_defaults_parses_tiers_and_validates_threshold() {
+        let def = cfg(BASE).unwrap();
+        assert!(!def.hub.router_active());
+        assert_eq!(def.hub.router.spark_provider, "spark");
+        assert!((def.hub.router.quota_threshold - 0.90).abs() < 1e-9);
+        assert!(def.hub.router.tiers.easy.is_empty());
+
+        let custom = cfg(&format!(
+            r#"{BASE}
+[hub]
+enabled = true
+[hub.router]
+spark_provider = "spark"
+quota_threshold = 0.85
+easy_labels = ["digest", "status-check"]
+[hub.router.tiers]
+easy = ["spark", "grok"]
+normal = ["claude", "grok", "agy", "spark"]
+hard = ["claude", "agy", "grok", "spark"]
+[[worker]]
+name = "mini"
+local = true
+"#
+        ))
+        .unwrap();
+        assert!(custom.hub.router_active());
+        assert!((custom.hub.router.quota_threshold - 0.85).abs() < 1e-9);
+        assert_eq!(custom.hub.router.tiers.easy, vec!["spark", "grok"]);
+        assert_eq!(
+            custom.hub.router.easy_labels,
+            vec!["digest", "status-check"]
+        );
+
+        let off = cfg(&format!(
+            r#"{BASE}
+[hub]
+enabled = true
+[hub.router]
+enabled = false
+[[worker]]
+name = "mini"
+local = true
+"#
+        ))
+        .unwrap();
+        assert!(!off.hub.router_active());
+
+        let bad = cfg(&format!("{BASE}\n[hub.router]\nquota_threshold = 1.5\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("quota_threshold"), "{bad}");
     }
 }

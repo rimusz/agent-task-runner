@@ -705,7 +705,7 @@ fn alert_sink_filters_like_telegram_and_failure_does_not_block() {
         fake_bot_token("testalerttoken12345"),
     );
 
-    // 1. Empty events allows every task-lifecycle event.
+    // 1. Empty events allows every non-opt-in task-lifecycle event (matching Telegram).
     let mut sc = SlackConfig {
         enabled: true,
         bot_token_env: "ATR_TEST_SLACK_ALERT_BOT".into(),
@@ -716,8 +716,13 @@ fn alert_sink_filters_like_telegram_and_failure_does_not_block() {
         ..SlackConfig::default()
     };
     for e in Event::ALL {
-        assert!(allows_event(&sc, *e), "{}", e.as_str());
-        assert!(should_deliver(&sc, *e, false, false), "{}", e.as_str());
+        assert_eq!(allows_event(&sc, *e), !e.is_opt_in(), "{}", e.as_str());
+        assert_eq!(
+            should_deliver(&sc, *e, false, false),
+            !e.is_opt_in(),
+            "{}",
+            e.as_str()
+        );
         assert!(!should_deliver(&sc, *e, false, true), "shadow must skip");
     }
 

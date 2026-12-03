@@ -18,8 +18,9 @@ impl Db {
         for l in lanes {
             tx.execute(
                 "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
-                    tries, misses, task_key, detail, created, updated, head_sha, labels_sig)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
+                    tries, misses, task_key, detail, created, updated, head_sha, labels_sig,
+                    route_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
                 params![
                     repo,
                     issue,
@@ -36,6 +37,7 @@ impl Db {
                     now,
                     l.head_sha,
                     l.labels_sig,
+                    l.route_reason,
                 ],
             )?;
         }
@@ -60,11 +62,12 @@ impl Db {
             created: r.get(12)?,
             head_sha: r.get(13)?,
             labels_sig: r.get(14)?,
+            route_reason: r.get(15)?,
         })
     }
 
     const HUB_LANE_COLS: &'static str =
-        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created, head_sha, labels_sig";
+        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created, head_sha, labels_sig, route_reason";
 
     /// Insert one lane when `(repo, issue, lane)` is absent. Does not touch
     /// other lanes or the wake record. `Ok(true)` when a row was inserted.
@@ -83,8 +86,9 @@ impl Db {
         let now = now_rfc3339();
         tx.execute(
             "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
-                tries, misses, task_key, detail, created, updated, head_sha, labels_sig)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
+                tries, misses, task_key, detail, created, updated, head_sha, labels_sig,
+                route_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
             params![
                 l.repo,
                 l.issue,
@@ -101,6 +105,7 @@ impl Db {
                 now,
                 l.head_sha,
                 l.labels_sig,
+                l.route_reason,
             ],
         )?;
         tx.commit()?;
@@ -190,7 +195,7 @@ impl Db {
         conn.execute(
             "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
                  task_key = ?9, detail = ?10, updated = ?11, created = ?12,
-                 head_sha = ?13, labels_sig = ?14
+                 head_sha = ?13, labels_sig = ?14, route_reason = ?15
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
             params![
                 l.repo,
@@ -207,6 +212,7 @@ impl Db {
                 l.created,
                 l.head_sha,
                 l.labels_sig,
+                l.route_reason,
             ],
         )?;
         Ok(())
