@@ -15,13 +15,13 @@ mod tests;
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
-    cycle_age, decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
-    proof_lane_sha_token, verdict, view_for, wake_message, Avail, Decision, LaneOutcome, Pick,
-    ProofLaneKey, WorkerView,
+    cycle_age, decide, lane_outcome, lane_outcome_any, lane_outcome_since, parse_proof_lane_key,
+    pick_other, proof_lane_sha_token, verdict, view_for, wake_message, watch_gap, Avail, Decision,
+    LaneOutcome, Pick, ProofLaneKey, WorkerView,
 };
 use policy::{
-    issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, updated_is_fresh,
-    ObservedTask,
+    issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, status_repo_names,
+    updated_is_fresh, ObservedTask,
 };
 
 use crate::config::Config;
@@ -164,9 +164,47 @@ impl Hub<'_> {
         self.cfg
             .enabled_watch_repos()
             .into_iter()
-            .filter(|r| !r.github.is_empty())
-            .filter(|r| self.cfg.hub.repos.is_empty() || self.cfg.hub.repos.contains(&r.name))
+            .filter(|r| self.cfg.hub_watches(r))
             .collect()
+    }
+
+    /// Take a worker out of the running for a task of `kind` from `repo` when
+    /// its own `/status` shows it would never start it: it does not watch its
+    /// hand-over label on that repo. A proof worker that watches only one lane
+    /// label keeps that lane. `ws[i]` is the worker behind `views[i]`.
+    fn block_unwatched(
+        &self,
+        ws: &[&WorkerEntry],
+        views: &mut [WorkerView],
+        statuses: &Statuses,
+        repo: &str,
+        kind: &IntakeKind,
+    ) {
+        for (w, v) in ws.iter().zip(views.iter_mut()) {
+            if matches!(v.avail, Avail::Blocked(_)) {
+                continue;
+            }
+            let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            if !matches!(kind, IntakeKind::Proof) {
+                if let Some(why) = watch_gap(st, repo, &w.label) {
+                    v.avail = Avail::Blocked(why);
+                }
+                continue;
+            }
+            let gaps = [
+                watch_gap(st, repo, &w.lane_label("ios")),
+                watch_gap(st, repo, &w.lane_label("android")),
+            ];
+            v.ios &= gaps[0].is_none();
+            v.android &= gaps[1].is_none();
+            if !v.ios && !v.android {
+                if let Some(why) = gaps.into_iter().flatten().next() {
+                    v.avail = Avail::Blocked(why);
+                }
+            }
+        }
     }
 
     /// Every label the hub owns on an issue: intake and all worker labels.
@@ -252,6 +290,7 @@ impl Hub<'_> {
                     continue;
                 }
             };
+            let issue = self.drop_disallowed_labels(&repo, &issue, &lanes);
             let Some(reason) = self.detect_cycle_change(&lanes, &issue) else {
                 continue;
             };
@@ -650,6 +689,83 @@ impl Hub<'_> {
             .collect()
     }
 
+    /// Worker labels put on an issue by hand, during an open cycle, that name
+    /// a worker `[hub.allowed_workers]` keeps off this repo. The hub takes them
+    /// off again (one edit, one `worker_not_allowed` event) and carries on as
+    /// if they had never been there: the cycle is neither adopted onto that
+    /// worker nor closed. Labels of lanes already in flight are left alone.
+    /// Returns the issue as it looks without those labels.
+    fn drop_disallowed_labels(
+        &self,
+        repo: &str,
+        issue: &HubIssue,
+        open_lanes: &[HubLane],
+    ) -> HubIssue {
+        let hub = &self.cfg.hub;
+        if hub.allowed_workers.is_empty() || open_lanes.is_empty() || verdict(open_lanes).is_some()
+        {
+            return issue.clone();
+        }
+        let intake_kind = hub
+            .intake_labels
+            .iter()
+            .find(|l| issue.has(l))
+            .map(|l| hub.kind_of(l));
+        let cycle_kind = open_lanes
+            .first()
+            .map(|l| placement::kind_from_lane(&l.kind));
+        let bad: Vec<(String, String)> = self
+            .new_explicit_worker_labels(open_lanes, issue)
+            .into_iter()
+            .filter(|(worker, lane, _)| {
+                // A lane label is a proof lane; a plain label is the whole
+                // issue (coding unless the issue says research).
+                let kind = match lane {
+                    Some(_) => IntakeKind::Proof,
+                    None => intake_kind
+                        .clone()
+                        .or_else(|| cycle_kind.clone())
+                        .filter(|k| *k != IntakeKind::Proof)
+                        .unwrap_or(IntakeKind::Coding),
+                };
+                hub.allowed_for(repo, placement::kind_str(&kind))
+                    .is_some_and(|a| !a.iter().any(|w| w == worker))
+            })
+            .map(|(worker, _, label)| (worker, label))
+            .collect();
+        if bad.is_empty() {
+            return issue.clone();
+        }
+        let labels: Vec<String> = bad.iter().map(|(_, l)| l.clone()).collect();
+        let detail = format!(
+            "removed {}: {} not allowed for {repo}",
+            labels.join(","),
+            bad.iter()
+                .map(|(w, _)| w.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        match self.edit_labels_if_any(repo, issue.number, &[], &labels) {
+            Ok(()) => {
+                let _ =
+                    self.db
+                        .hub_record_event(repo, issue.number, "", "worker_not_allowed", &detail);
+                tracing::info!(repo, issue = issue.number, %detail, "hub: explicit worker label refused");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    repo,
+                    issue = issue.number,
+                    "hub: remove disallowed label failed: {e:#}"
+                )
+            }
+        }
+        let mut out = issue.clone();
+        out.labels
+            .retain(|l| !labels.iter().any(|b| b.eq_ignore_ascii_case(l)));
+        out
+    }
+
     fn adopt_explicit_worker_labels(
         &self,
         repo: &str,
@@ -765,6 +881,8 @@ impl Hub<'_> {
         statuses: &Statuses,
         fallback_intake: Option<(&str, &str)>,
     ) -> Result<bool> {
+        let open_lanes = self.db.hub_lanes_for(repo, issue.number)?;
+        let issue = &self.drop_disallowed_labels(repo, issue, &open_lanes);
         let classes = self.class_labels_on(issue);
         if classes.len() > 1 {
             self.note_multi_class(repo, issue, &classes)?;
@@ -837,6 +955,7 @@ impl Hub<'_> {
         let (ws, mut views) = self.views(statuses)?;
         let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
         placement::constrain(&mut views, &names, repo, &kind, hub);
+        self.block_unwatched(&ws, &mut views, statuses, repo, &kind);
         let mut worker_decisions: Vec<Option<router::RouteDecision>> = vec![None; ws.len()];
         let tier = if hub.router_active() {
             let class_list = self.class_list_for(&issue.labels, &kind);
@@ -1263,7 +1382,12 @@ impl Hub<'_> {
                 // their DB `created` timestamp is newer than the task's `updated`.
                 let since = (!lane.intake.is_empty() && !lane.created.is_empty())
                     .then_some(lane.created.as_str());
-                let (key, o) = lane_outcome_since(st, &repo_name, lane.issue, l, since);
+                // The worker may know this GitHub repo under another
+                // `[[repo]] name` than the hub does; its `/status` says which.
+                let mut names: Vec<String> = vec![repo_name, lane.repo.clone()];
+                names.extend(status_repo_names(st, &lane.repo));
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                let (key, o) = lane_outcome_any(st, &names, lane.issue, l, since);
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
@@ -1522,6 +1646,7 @@ impl Hub<'_> {
         let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
         let kind = placement::kind_from_lane(&lane.kind);
         placement::constrain(&mut views, &names, &lane.repo, &kind, &self.cfg.hub);
+        self.block_unwatched(&ws, &mut views, statuses, &lane.repo, &kind);
         let mut worker_decisions: Vec<Option<router::RouteDecision>> = vec![None; ws.len()];
         if self.cfg.hub.router_active() {
             let sig_labels: Vec<String> = lane

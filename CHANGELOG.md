@@ -64,6 +64,7 @@
   overflows to the next provider. The task is `needs_attention` unless
   `overflow_on_cap` is true. Unpinned tasks still overflow. Real
   usage-limit overflow is unchanged.
+- Hub: keep a repo on named workers (#216). The hub no longer hands a lane to a worker that would never start it: one whose `/status` shows GitHub intake off, no `[[repo]]` for that GitHub repo, or a label list without its hand-over label (`atr:<name>`, `:ios`, `:android`). Such a lane used to be assigned, never acknowledged, and moved or released after `ack_timeout`; now the issue waits with the reason per worker (`hub waiting: … rsmbp: GitHub intake off`). The hub finds a lane's task under the worker's own `[[repo]] name` for that GitHub repo, so hub and worker may name it differently. `[hub.allowed_workers]` also takes a `[[repo]]` name as key; a key or worker name that cannot work is reported by `atr doctor` (`hub allowed_workers`) and `atr worker list` (`allowed: …`) instead of silently leaving the repo open; a worker label added by hand for a worker outside the list is removed (`worker_not_allowed`). With `[hub] enabled`, a host's own poller ignores hub intake labels on a hub-routed repo, so a leftover `label = "atr:code"` no longer starts the task on the hub host. See HUB.md "Which worker can take a repo".
 
 ### Added
 

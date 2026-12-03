@@ -2751,6 +2751,338 @@ fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
     );
 }
 
+// ------------------------------------------- repo -> worker routing (#216)
+
+/// The fleet of #216: the hub host (`mini`) and `m1` work on nixer-app,
+/// `rsmbp` works on the atr repo, which it calls `agent-task-runner` while the
+/// hub calls it `atr`. The hub host's own `[[repo]] atr` still lists the
+/// intake label, as the live Mini did.
+const ATR_REPO: &str = "acme/agent-task-runner";
+
+fn fleet_rig(hub_extra: &str) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::parse_config_toml(&format!(
+        r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "nixer-app"
+path = "{p}"
+github = "{REPO}"
+label = "atr:mini,atr:mini:ios,atr:mini:android"
+[[repo]]
+name = "atr"
+path = "{p}"
+github = "{ATR_REPO}"
+label = "atr:code"
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+{hub_extra}
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+[[worker]]
+name = "rsmbp"
+status_url = "https://rsmbp.example.ts.net/status"
+"#,
+        p = dir.path().display()
+    ))
+    .unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let r = Rig {
+        _dir: dir,
+        cfg,
+        db,
+        gh: MockGh::default(),
+        st: MockStatus::default(),
+        act: MockAct::default(),
+        memo: placement::Memo::new(),
+        router_memo: router::Memo::new(),
+    };
+    r.st.set("mini", Some(fleet_status("mini", vec![])));
+    r.st.set("m1", Some(fleet_status("m1", vec![])));
+    r.st.set("rsmbp", Some(fleet_status("rsmbp", vec![])));
+    r
+}
+
+/// `/status` of one fleet host, with the `repos` rows it really reports.
+fn fleet_status(worker: &str, tasks: Vec<Value>) -> Value {
+    let mut st = status(&[], tasks);
+    let lanes = |w: &str| format!("atr:{w},atr:{w}:ios,atr:{w}:android");
+    st["repos"] = match worker {
+        "mini" => json!([
+            {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": lanes("mini")},
+            {"name": "atr", "enabled": true, "mode": "direct", "github": ATR_REPO, "label": "atr:code"},
+        ]),
+        "m1" => json!([
+            {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": lanes("m1")},
+        ]),
+        _ => json!([
+            {"name": "agent-task-runner", "enabled": true, "mode": "direct", "github": ATR_REPO, "label": "atr:rsmbp"},
+        ]),
+    };
+    st
+}
+
+fn backdate_in(r: &Rig, repo: &str, n: i64, lane: &str, secs: i64) {
+    let mut l =
+        r.db.hub_lanes_for(repo, n)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.lane == lane)
+            .expect("lane");
+    let t = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(secs))
+        .unwrap();
+    l.created = crate::rfc3339::millis(t);
+    r.db.hub_update_lane(&l).unwrap();
+}
+
+const FLEET_ALLOWED: &str =
+    "[hub.allowed_workers]\natr = [\"rsmbp\"]\nnixer-app = [\"mini\", \"m1\"]\n";
+
+#[test]
+fn view_blocks_a_worker_whose_github_intake_is_off() {
+    let w = worker("rsmbp", "");
+    let mut st = status(&[], vec![]);
+    st["github_auth"] = json!({"level": "off", "configured": false});
+    // Hand-over is a label its poller picks up: with GitHub intake off it
+    // would never start, so it must not look free.
+    assert_eq!(
+        view_for(&w, Some(&st), &[], (12, 0)).avail,
+        Avail::Blocked("GitHub intake off".into())
+    );
+    st["github_auth"] = json!({"level": "unknown", "configured": true});
+    assert_eq!(view_for(&w, Some(&st), &[], (12, 0)).avail, Avail::Free);
+}
+
+#[test]
+fn watch_gap_reads_the_workers_own_repo_rows() {
+    let st = fleet_status("rsmbp", vec![]);
+    assert_eq!(watch_gap(&st, ATR_REPO, "atr:rsmbp"), None);
+    // Slug and label compare without case.
+    assert_eq!(watch_gap(&st, "ACME/Agent-Task-Runner", "ATR:RSMBP"), None);
+    assert_eq!(
+        watch_gap(&st, REPO, "atr:rsmbp:android").as_deref(),
+        Some("has no [[repo]] for acme/nixer-app")
+    );
+    assert_eq!(
+        watch_gap(&st, ATR_REPO, "atr:rsmbp:ios").as_deref(),
+        Some("does not watch atr:rsmbp:ios on acme/agent-task-runner")
+    );
+    let mut off = st.clone();
+    off["repos"][0]["enabled"] = json!(false);
+    assert_eq!(
+        watch_gap(&off, ATR_REPO, "atr:rsmbp").as_deref(),
+        Some("its [[repo]] for acme/agent-task-runner is disabled")
+    );
+    // A shadow row is not the poller's.
+    let mut shadow = st.clone();
+    shadow["repos"][0]["mode"] = json!("shadow");
+    assert!(watch_gap(&shadow, ATR_REPO, "atr:rsmbp").is_some());
+    // An older worker reports no `repos`: trusted as configured.
+    assert_eq!(watch_gap(&status(&[], vec![]), REPO, "atr:m1"), None);
+}
+
+#[test]
+fn atr_code_lands_on_rsmbp_and_its_task_is_found_under_the_workers_repo_name() {
+    let r = fleet_rig(FLEET_ALLOWED);
+    r.gh.issue(ATR_REPO, 9, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.db.hub_lanes_for(ATR_REPO, 9).unwrap();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(
+        (lanes[0].worker.as_str(), lanes[0].label.as_str()),
+        ("rsmbp", "atr:rsmbp")
+    );
+    assert_eq!(r.gh.labels(9), vec!["atr:rsmbp"]);
+
+    // rsmbp calls the repo `agent-task-runner`, the hub `atr`. The task is
+    // still the lane's: it acks (no ack timeout) and then passes.
+    let on_rsmbp = |st: &str| {
+        json!({"key": "agent-task-runner-9", "issue": 9, "repo": "agent-task-runner",
+               "role": "worker", "parent": null, "status": st, "last_outcome": "", "why": ""})
+    };
+    r.st.set(
+        "rsmbp",
+        Some(fleet_status("rsmbp", vec![on_rsmbp("running")])),
+    );
+    // Past the 3m ack timeout: without the name match this lane is released.
+    backdate_in(&r, ATR_REPO, 9, "", 600);
+    r.hub().outcome_tick().unwrap();
+    let lane = &r.db.hub_lanes_for(ATR_REPO, 9).unwrap()[0];
+    assert_eq!(
+        (lane.state.as_str(), lane.task_key.as_str()),
+        ("assigned", "agent-task-runner-9")
+    );
+    r.st.set("rsmbp", Some(fleet_status("rsmbp", vec![on_rsmbp("done")])));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.db.hub_lanes_for(ATR_REPO, 9).unwrap()[0].state, "passed");
+    assert!(r.db.hub_events_for(ATR_REPO, 9).unwrap().is_empty());
+}
+
+#[test]
+fn nixer_proof_lanes_never_land_on_rsmbp() {
+    let r = fleet_rig(FLEET_ALLOWED);
+    r.gh.issue(REPO, 21, &["atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let mut on: Vec<String> = r.lanes(21).iter().map(|l| l.worker.clone()).collect();
+    on.sort();
+    assert_eq!(on, vec!["m1", "mini"]);
+
+    // Mini and M1 both down: the issue waits. rsmbp is idle and stays unused.
+    r.gh.issue(REPO, 22, &["atr:go"]);
+    r.st.set("mini", None);
+    r.st.set("m1", None);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(22).is_empty());
+    assert_eq!(r.gh.labels(22), vec!["atr:go"]);
+    let memo = r.memo.status_json().to_string();
+    assert!(
+        memo.contains("rsmbp: not allowed for acme/nixer-app proof"),
+        "{memo}"
+    );
+
+    // An unacked lane is not moved there either: it is released.
+    r.st.set("mini", Some(fleet_status("mini", vec![])));
+    r.st.set("m1", Some(fleet_status("m1", vec![])));
+    for lane in ["ios", "android"] {
+        backdate_in(&r, REPO, 21, lane, 600);
+    }
+    r.hub().outcome_tick().unwrap();
+    assert!(
+        r.lanes(21).iter().all(|l| l.worker != "rsmbp"),
+        "{:?}",
+        r.lanes(21)
+    );
+    assert!(r.gh.labels(21).iter().all(|l| !l.starts_with("atr:rsmbp")));
+    let events = r.db.hub_events_for(REPO, 21).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "ack_timeout_released"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_worker_that_does_not_watch_the_repo_is_skipped_without_any_allow_list() {
+    // No [hub.allowed_workers] at all. What each worker really polls decides.
+    let r = fleet_rig("");
+    r.gh.issue(REPO, 31, &["atr:code"]);
+    r.gh.issue(ATR_REPO, 32, &["atr:code"]);
+    // The first coding issue takes mini or m1; rsmbp has no nixer-app repo.
+    // The atr one can only go to rsmbp: mini watches `atr:code` there, not
+    // `atr:mini`, and m1 has no atr repo.
+    assert_eq!(r.hub().intake_tick().unwrap(), 2);
+    assert_ne!(r.lanes(31)[0].worker, "rsmbp");
+    assert_eq!(r.db.hub_lanes_for(ATR_REPO, 32).unwrap()[0].worker, "rsmbp");
+
+    // rsmbp busy: the next atr issue waits and says why per worker.
+    r.gh.issue(ATR_REPO, 33, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let memo = r.memo.status_json().to_string();
+    assert!(
+        memo.contains("does not watch atr:mini on acme/agent-task-runner")
+            && memo.contains("m1: has no [[repo]] for acme/agent-task-runner"),
+        "{memo}"
+    );
+}
+
+#[test]
+fn a_worker_with_github_intake_off_is_not_handed_a_lane() {
+    let r = fleet_rig(FLEET_ALLOWED);
+    let mut st = fleet_status("rsmbp", vec![]);
+    st["github_auth"] = json!({"level": "off", "configured": false});
+    r.st.set("rsmbp", Some(st));
+    r.gh.issue(ATR_REPO, 41, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.gh.edits.lock().unwrap().is_empty());
+    assert_eq!(r.gh.labels(41), vec!["atr:code"]);
+    let memo = r.memo.status_json().to_string();
+    assert!(memo.contains("rsmbp: GitHub intake off"), "{memo}");
+}
+
+#[test]
+fn a_proof_worker_that_watches_one_lane_label_only_gets_that_lane() {
+    let r = fleet_rig("");
+    // Config order alone would put iOS on mini and Android on m1.
+    let mut mini = fleet_status("mini", vec![]);
+    mini["repos"][0]["label"] = json!("atr:mini,atr:mini:android");
+    r.st.set("mini", Some(mini));
+    let mut m1 = fleet_status("m1", vec![]);
+    m1["repos"][0]["label"] = json!("atr:m1,atr:m1:ios");
+    r.st.set("m1", Some(m1));
+    r.gh.issue(REPO, 51, &["atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let mut got: Vec<(String, String)> = r
+        .lanes(51)
+        .iter()
+        .map(|l| (l.lane.clone(), l.worker.clone()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("android".to_string(), "mini".to_string()),
+            ("ios".to_string(), "m1".to_string())
+        ]
+    );
+}
+
+#[test]
+fn a_hand_applied_label_of_a_disallowed_worker_is_removed_and_the_cycle_kept() {
+    let r = fleet_rig(FLEET_ALLOWED);
+    r.gh.issue(REPO, 61, &["atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let before = r.lanes(61);
+    let mut labels: Vec<String> = r.gh.labels(61);
+    labels.push("atr:rsmbp:android".into());
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    r.gh.set_labels(61, &refs);
+
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(
+        !r.gh.labels(61).contains(&"atr:rsmbp:android".to_string()),
+        "{:?}",
+        r.gh.labels(61)
+    );
+    let after = r.lanes(61);
+    assert_eq!(after.len(), 2);
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(
+            (&a.worker, &a.label, &a.state),
+            (&b.worker, &b.label, &b.state)
+        );
+    }
+    let events = r.db.hub_events_for(REPO, 61).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, "worker_not_allowed");
+    assert!(events[0].detail.contains("atr:rsmbp:android"), "{events:?}");
+    // Nothing left to remove on the next poll.
+    let edits = r.gh.edits.lock().unwrap().len();
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert_eq!(r.gh.edits.lock().unwrap().len(), edits);
+
+    // An allowed worker's label is still adopted as before.
+    let mut labels: Vec<String> = r.gh.labels(61);
+    labels.retain(|l| l != "atr:m1:android" && l != "atr:m1:ios");
+    for l in ["atr:mini:ios", "atr:mini:android"] {
+        if !labels.iter().any(|x| x == l) {
+            labels.push(l.into());
+        }
+    }
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    r.gh.set_labels(61, &refs);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert!(r.lanes(61).iter().all(|l| l.worker == "mini"));
+}
+
 fn router_rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::parse_config_toml(&format!(

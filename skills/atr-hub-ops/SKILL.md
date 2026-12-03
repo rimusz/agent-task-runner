@@ -44,9 +44,14 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 2. `/hub cycles` (Telegram) or `atr hub cycles` — each lane's worker, state, detail (`no ack`, `moved from …`, `worker … unreachable`) and `[route_reason]`.
 3. `atr tasks <key>` and `dashboard.json` (`route_reason`, `hub_routing`, `hub_placement`) — inspect the one-line smart-router decision (tier, quota windows checked, host load, or wait reason when all workers are over limits).
 4. Lane stuck `assigned`: wait `ack_timeout`, else check the worker's `[[repo]] label`, the GitHub labels exist, and `curl <status_url>`.
+   Issue never claimed: `atr status` prints `hub waiting: owner/repo#N — …` with one reason per worker. `GitHub intake off`, `has no [[repo]] for owner/repo` and `does not watch atr:<name> on owner/repo` mean that worker's own poller would never start the task (fix its `[github]` / `[[repo]] label`); `not allowed for owner/repo <class>` is `[hub.allowed_workers]`.
 5. Stuck cycle (issue never re-claimed): `atr hub reset <repo>#<n>` or `/hub reset <owner/repo> <issue>`, then re-apply the intake label.
 6. Move a running lane: `/hub reassign <owner/repo> <issue>`; the old task keeps running until cancelled on its host.
 7. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
+
+## Keep a repo on named workers
+
+`[hub.allowed_workers]` on the hub, keyed by `[[repo]]` name or GitHub slug (or a class: `coding`, `proof`, `research`), value = worker names. The repo must also be in `[hub] repos` (or `repos` empty). Example: `atr = ["rsmbp"]`, `nixer-app = ["mini", "m1"]`. An issue of a listed repo waits rather than spill onto another worker. `atr worker list` prints `allowed: <repo> -> <workers>` and `allowed: warning: …` for a key or name that cannot work; `atr doctor` warns the same (`hub allowed_workers`). On the hub host the poller ignores hub intake labels of a hub-routed repo. Recipe: `docs/hub-and-workers.md#keep-a-repo-on-named-workers`.
 
 ## Smart router
 

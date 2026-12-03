@@ -350,6 +350,66 @@ pub fn pick_other(
     idx.into_iter().find(|i| *i != exclude)
 }
 
+const GITHUB_INTAKE_OFF: &str = "GitHub intake off";
+
+/// The `[[repo]]` rows a worker reports on `/status` for the GitHub slug
+/// `repo`. `None` when it reports no `repos` list at all (older atr).
+fn status_repo_rows<'a>(st: &'a Value, repo: &str) -> Option<Vec<&'a Value>> {
+    let rows = st.get("repos")?.as_array()?;
+    let s = |r: &'a Value, k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    Some(
+        rows.iter()
+            .filter(|r| {
+                s(r, "mode") != "shadow" && s(r, "github").eq_ignore_ascii_case(repo.trim())
+            })
+            .collect(),
+    )
+}
+
+/// Why a worker would never start a task for `label` on the GitHub repo
+/// `repo`, read from its own `/status`. The hub hands work over by label, and
+/// the worker's poller is what picks it up, so a worker that does not watch
+/// that label on that repo must not be given the lane. `None` = it watches
+/// it, or it does not report enough to tell (older atr: trusted as before).
+/// A worker with GitHub intake off altogether is blocked in [`view_for`].
+pub fn watch_gap(st: &Value, repo: &str, label: &str) -> Option<String> {
+    let rows = status_repo_rows(st, repo)?;
+    if rows.is_empty() {
+        return Some(format!("has no [[repo]] for {repo}"));
+    }
+    let live: Vec<&&Value> = rows
+        .iter()
+        .filter(|r| r.get("enabled").and_then(|v| v.as_bool()) != Some(false))
+        .collect();
+    if live.is_empty() {
+        return Some(format!("its [[repo]] for {repo} is disabled"));
+    }
+    let watches = live.iter().any(|r| {
+        let raw = r.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        crate::config::parse_labels(raw)
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(label))
+    });
+    if watches {
+        None
+    } else {
+        Some(format!("does not watch {label} on {repo}"))
+    }
+}
+
+/// The names a worker's `/status` may put on a task of the GitHub repo
+/// `repo`: its own `[[repo]]` names for that slug. The hub's and a worker's
+/// `[[repo]] name` for one GitHub repo need not be the same.
+pub(super) fn status_repo_names(st: &Value, repo: &str) -> Vec<String> {
+    status_repo_rows(st, repo)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r.get("name").and_then(|v| v.as_str()))
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 /// Availability of one worker from its `/status` (None = unreachable), the
 /// hub's own unfinished lanes on it, and the clock. Pure.
 pub fn view_for(
@@ -378,6 +438,11 @@ pub fn view_for(
     };
     if st.pointer("/github_auth/level").and_then(|v| v.as_str()) == Some("fail") {
         return blocked("GitHub auth failing");
+    }
+    // Hand-over is a GitHub label the worker's own poller picks up. With its
+    // GitHub intake off nothing would ever start, so it is not a candidate.
+    if st.pointer("/github_auth/level").and_then(|v| v.as_str()) == Some("off") {
+        return blocked(GITHUB_INTAKE_OFF);
     }
     if st.get("intake_paused").and_then(|v| v.as_bool()) == Some(true) {
         return blocked("intake paused");
@@ -519,12 +584,25 @@ pub fn lane_outcome_since(
     lane: Option<&str>,
     since: Option<&str>,
 ) -> (Option<String>, LaneOutcome) {
+    lane_outcome_any(status, &[repo_name], issue, lane, since)
+}
+
+/// Like [`lane_outcome_since`], for a repo the worker may list under any of
+/// `repo_names` (the hub's `[[repo]]` name, the worker's own name for the same
+/// GitHub slug, the slug itself).
+pub fn lane_outcome_any(
+    status: &Value,
+    repo_names: &[&str],
+    issue: i64,
+    lane: Option<&str>,
+    since: Option<&str>,
+) -> (Option<String>, LaneOutcome) {
     let Some(tasks) = status.get("tasks").and_then(|v| v.as_array()) else {
         return (None, LaneOutcome::Pending);
     };
     let since_ts = since.and_then(crate::rfc3339::parse);
     let found = tasks.iter().find(|t| {
-        if !task_matches_lane(t, repo_name, issue, lane) {
+        if !task_matches_lane(t, repo_names, issue, lane) {
             return false;
         }
         if let Some(cutoff) = since_ts {
@@ -576,7 +654,7 @@ pub fn lane_outcome_since(
 
 pub(super) fn task_matches_lane(
     t: &Value,
-    repo_name: &str,
+    repo_names: &[&str],
     issue: i64,
     lane: Option<&str>,
 ) -> bool {
@@ -587,7 +665,7 @@ pub(super) fn task_matches_lane(
     }
     let parsed = parse_proof_lane_key(key);
     let status_repo = t.get("repo").and_then(|r| r.as_str()).unwrap_or("");
-    let repo_ok = repo_names_match(status_repo, repo_name)
+    let repo_ok = repo_names.iter().any(|n| repo_names_match(status_repo, n))
         || (status_repo.is_empty()
             && parsed
                 .as_ref()

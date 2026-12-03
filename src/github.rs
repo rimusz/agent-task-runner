@@ -107,13 +107,20 @@ async fn poll_repo(
     // A failed label does not hold back what the others found.
     let mut issues: Vec<Issue> = Vec::new();
     let mut failed = None;
-    for label in repo.labels() {
-        match list_issues(shared, cfg, gh, github, &label).await {
+    // On a hub the intake labels of a hub-routed repo are the hub's alone.
+    let watched = cfg.poll_labels(repo);
+    if watched.len() < repo.labels().len() {
+        tracing::debug!(
+            repo = %github,
+            "github poll: hub intake labels in [[repo]] label are left to the hub"
+        );
+    }
+    for label in &watched {
+        match list_issues(shared, cfg, gh, github, label).await {
             Ok(found) => issues = merge_issues(issues, found),
             Err(e) => failed = Some(e),
         }
     }
-    let watched = repo.labels();
     for issue in issues {
         let base = cfg.issue_task_key(repo, issue.number);
         let labels: Vec<&str> = issue.labels.iter().map(|l| l.name.as_str()).collect();

@@ -1735,21 +1735,31 @@ fn hub_check(
             Some("set notify.tincan.enabled = true".into()),
         );
     }
-    // The hub's own poller must not also take the intake label.
+    // Intake of a hub-routed repo is the hub's: the local poller leaves the
+    // intake labels alone, so one in the [[repo]] label list does nothing.
     for r in cfg.enabled_watch_repos() {
-        let hub_repo = cfg.hub.repos.is_empty() || cfg.hub.repos.contains(&r.name);
-        if hub_repo && r.labels().iter().any(|l| cfg.hub.intake_labels.contains(l)) {
+        if cfg.poll_labels(&r).len() < r.labels().len() {
             push(
                 checks,
                 &format!("hub repo {}", r.name),
                 Status::Warn,
                 format!(
-                    "[[repo]] label {:?} contains a hub intake label; the local poller would start the task itself",
+                    "[[repo]] label {:?} contains a hub intake label; the hub routes this repo, so the local poller ignores that label",
                     r.label
                 ),
                 Some("the [[repo]] label list should hold only this worker's atr:<name> labels".into()),
             );
         }
+    }
+    let problems = cfg.hub_allowed_problems();
+    if !problems.is_empty() {
+        push(
+            checks,
+            "hub allowed_workers",
+            Status::Warn,
+            problems.join("; "),
+            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research; values are [[worker]] names".into()),
+        );
     }
     let hm = cfg.display_timezone.now_local_hm();
     for w in cfg.workers.iter().filter(|w| w.enabled) {
@@ -2290,6 +2300,25 @@ window = "00:00-00:01"
         hub_check(&mut checks, &cfg, &|_| panic!("hub off: no fetch"));
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, Status::Ok);
+    }
+
+    #[test]
+    fn hub_check_warns_on_an_allowed_workers_list_that_cannot_work() {
+        let mut cfg = hub_cfg("");
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
+        assert!(checks.iter().all(|c| c.name != "hub allowed_workers"));
+        cfg.hub
+            .allowed_workers
+            .insert("nope/missing".into(), vec!["ghost".into()]);
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
+        let c = checks
+            .iter()
+            .find(|c| c.name == "hub allowed_workers")
+            .expect("a warn line");
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.contains("nope/missing"), "{}", c.detail);
     }
 
     #[test]

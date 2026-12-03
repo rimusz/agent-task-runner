@@ -91,6 +91,45 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
+## Keep a repo on named workers
+
+Example: all code work on the atr repo runs on the MacBook (`rsmbp`), and the
+Mini and M1 stay free for nixer-app.
+
+On the hub:
+
+```toml
+[hub]
+repos = ["nixer-app", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
+
+[hub.allowed_workers]
+atr = ["rsmbp"]                     # [[repo]] name or GitHub slug
+nixer-app = ["mini", "m1"]
+```
+
+On each worker, the `[[repo]] label` of a repo it should work on lists that
+worker's own labels (`atr:rsmbp` for coding; add `atr:<name>:ios,atr:<name>:android`
+for proof lanes), and GitHub intake is on. A worker that should not work on a
+repo simply has no `[[repo]]` for it, or no worker label on it. The worker
+never watches an intake label, so polling its own label does not bypass the
+hub.
+
+Then check:
+
+```sh
+atr doctor            # no `hub allowed_workers` or `hub repo …` warning
+atr worker list       # allowed: rimusz/agent-task-runner -> rsmbp
+atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reason per worker>
+atr hub cycles        # which worker each lane is on
+```
+
+What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
+
+- an issue of a listed repo is assigned, reassigned and moved only to workers in its list; with none available it waits, it does not spill over;
+- a worker whose `/status` shows GitHub intake off, no `[[repo]]` for that GitHub repo, or a label list without its hand-over label is never chosen, with or without a list;
+- on the hub host, the poller ignores hub intake labels on a hub-routed repo, so a leftover `label = "atr:code"` cannot start the task there;
+- the hub and a worker may use different `[[repo]] name`s for the same GitHub repo.
+
 ## Smart router
 
 When `[hub] enabled = true` (or `[hub.router] enabled = true`), the hub chooses provider, model, and worker per task from three local/read-only inputs (no new vendor API calls beyond the existing `plan_usage` meters):
@@ -127,7 +166,7 @@ hard = ["claude", "agy", "grok", "spark"]
 ## Operate
 
 ```sh
-atr worker list                 # live check: up/down, [draining], slots, auth
+atr worker list                 # live check: up/down, [draining], slots, auth; `allowed:` lines for [hub.allowed_workers]
 atr worker add --name m1 --status-url https://m1.example.ts.net/status
 atr worker drain --name m1      # no new lanes; in-flight lanes finish
 atr worker undrain --name m1
@@ -165,6 +204,7 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | Symptom | Cause and fix |
 |---|---|
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
+| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding` | No allowed worker can take it; the reason names each worker. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
@@ -182,7 +222,7 @@ SQLite `state_db` of the hub process:
 | `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`/`expired`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here), `head_sha`, `labels_sig`, `route_reason` |
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
-| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`) |
+| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
 
 ## Not built yet
 
