@@ -210,6 +210,7 @@ The goal is high prompt-cache hit rates on first runs and resumes.
 | Provider affinity | Retries and follow-ups stay on the same provider and session. Work still inside `cache_window` (Claude ~5m, others 60m) is scheduled first; remaining queued tasks for that provider are batched next. |
 | Ollama | OpenCode `keepAlive` default `24h`. At most one inflight task per model. |
 | Metrics | Headline hit% is only runs with ≥ 40k prompt tokens (`[cache] headline_min_input`). First-run and resume rates are shown separately. Short runs are listed but excluded from the headline. Same split in `atr usage`, `atr status`, and the dashboard. |
+| Miss classification | Each finished run is classified as `hit`, `expected_cold`, `avoidable` (idle gap > cache lifetime or changed system prompt / `--mcp-config` / model / `extra_args`), or `unknown` (no cache numbers reported). Stored on `runs`, surfaced in `atr tasks <key>`, `atr usage` (with avoidable idle-gap buckets for keep-warm tuning), dashboard JSON/UI, `atr doctor` (24 h rate check), and opt-in `cache_miss` notifications. |
 
 **What you control**
 

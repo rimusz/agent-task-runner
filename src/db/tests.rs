@@ -1602,3 +1602,64 @@ fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
     // Idempotent on reopen.
     Db::open(&path).unwrap();
 }
+
+#[test]
+fn migrate_v6_adds_cache_classification_columns_to_v5_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let db = Db::open(&path).unwrap();
+    db.upsert_task("c-1", "/repo", None).unwrap();
+    let run = db.start_run("c-1", "claude", "claude-opus-5-5").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for col in [
+            "cache_class",
+            "cache_reason",
+            "cache_sig",
+            "cache_idle_secs",
+        ] {
+            conn.execute(&format!("ALTER TABLE runs DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.execute("DROP INDEX IF EXISTS idx_runs_session_id", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 5i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "runs")
+        .iter()
+        .any(|c| c == "cache_class"));
+    let db = Db::open(&path).unwrap();
+    let cols = sqlite_columns(&path, "runs");
+    for col in [
+        "cache_class",
+        "cache_reason",
+        "cache_sig",
+        "cache_idle_secs",
+    ] {
+        assert!(cols.iter().any(|c| c == col), "missing {col}: {cols:?}");
+    }
+    db.set_run_session(run, "sid-c1").unwrap();
+    db.set_run_cache_sig(run, r#"{"provider":"claude"}"#)
+        .unwrap();
+    db.set_run_cache_classification(run, "avoidable", "idle 65m > 60m", Some(3900))
+        .unwrap();
+    let loaded = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(loaded.cache_class.as_deref(), Some("avoidable"));
+    assert_eq!(loaded.cache_reason.as_deref(), Some("idle 65m > 60m"));
+    assert_eq!(
+        loaded.cache_sig.as_deref(),
+        Some(r#"{"provider":"claude"}"#)
+    );
+    assert_eq!(loaded.cache_idle_secs, Some(3900));
+    let prior = db
+        .last_session_run("sid-c1", "claude", run + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.id, run);
+    assert_eq!(prior.cache_sig.as_deref(), Some(r#"{"provider":"claude"}"#));
+    drop(db);
+    // Idempotent on reopen.
+    Db::open(&path).unwrap();
+}

@@ -2472,6 +2472,10 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
         prefix_hash: None,
         owner_pid: None,
         owner_started: None,
+        cache_class: None,
+        cache_reason: None,
+        cache_sig: None,
+        cache_idle_secs: None,
     };
     assert!(is_cap_same_session_retry(
         true,

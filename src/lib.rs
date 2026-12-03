@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod auth_probe;
+pub mod cache_miss;
 pub mod checklist;
 pub mod clock;
 pub mod compare;

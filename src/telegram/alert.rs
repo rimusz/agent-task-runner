@@ -348,6 +348,10 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         ),
         Event::Compare => ("compare".to_string(), format!("⚖️ {key}: Compare finished")),
         Event::Hook => ("hook".to_string(), format!("🔔 {key}: Event")),
+        Event::CacheMiss => (
+            "cache_miss".to_string(),
+            format!("🧊 {key}: Avoidable prompt-cache miss"),
+        ),
     };
 
     let mut lines = vec![header];
@@ -495,7 +499,12 @@ fn render_why(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Optio
             return Some(truncate_chars(&ctx.raw_body, 110));
         }
         Event::Cancelled => return Some("Stopped by cancel request.".into()),
-        Event::Review | Event::Planned | Event::QuotaSkip | Event::Compare | Event::Hook => {
+        Event::Review
+        | Event::Planned
+        | Event::QuotaSkip
+        | Event::Compare
+        | Event::Hook
+        | Event::CacheMiss => {
             return first_nonempty_line(&ctx.raw_body);
         }
     }
@@ -554,7 +563,7 @@ fn render_next(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Stri
                 format!("/task {key}")
             }
         }
-        Event::Cancelled | Event::Compare | Event::QuotaSkip | Event::Hook => {
+        Event::Cancelled | Event::Compare | Event::QuotaSkip | Event::Hook | Event::CacheMiss => {
             format!("/task {key}")
         }
         Event::Stalled

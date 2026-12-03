@@ -235,6 +235,181 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_run_cache_sig(&self, run_id: i64, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET cache_sig = ?1 WHERE id = ?2",
+            params![sig, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_cache_classification(
+        &self,
+        run_id: i64,
+        class: &str,
+        reason: &str,
+        idle_secs: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET cache_class = ?1, cache_reason = ?2, cache_idle_secs = ?3 WHERE id = ?4",
+            params![class, reason, idle_secs, run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent finished run for `(session, provider)` before `except_run`.
+    pub fn last_session_run(
+        &self,
+        session: &str,
+        provider: &str,
+        except_run: i64,
+    ) -> Result<Option<PriorSessionRun>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                r#"SELECT id, ended, model, prefix_hash, cache_sig, outcome
+                   FROM runs
+                   WHERE session_id = ?1 AND provider = ?2 AND id != ?3
+                     AND ended IS NOT NULL
+                   ORDER BY id DESC LIMIT 1"#,
+                params![session, provider, except_run],
+                |r| {
+                    Ok(PriorSessionRun {
+                        id: r.get(0)?,
+                        ended: r.get(1)?,
+                        model: r.get(2)?,
+                        prefix_hash: r.get(3)?,
+                        cache_sig: r.get(4)?,
+                        outcome: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Latest warm keep-warm ping timestamp at or after `since` for `(task, provider, session)`.
+    pub fn last_warm_keepwarm_ping(
+        &self,
+        key: &str,
+        provider: &str,
+        session: &str,
+        since: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT at FROM keepwarm_pings
+             WHERE task_key = ?1 AND provider = ?2 AND session_id = ?3
+               AND ok = 1 AND warm = 1
+             ORDER BY id DESC",
+        )?;
+        let since_ts = crate::rfc3339::parse(since);
+        let rows = stmt.query_map(params![key, provider, session], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let at = row?;
+            let after = match (crate::rfc3339::parse(&at), since_ts) {
+                (Some(a), Some(s)) => a >= s,
+                _ => at.as_str() >= since,
+            };
+            if after {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Finished runs started at or after `since` (RFC 3339 UTC) for 24h doctor cache checks.
+    pub fn cache_miss_runs_since(
+        &self,
+        since: &str,
+    ) -> Result<Vec<crate::cache_miss::CacheRunRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT provider, cache_class, cache_reason, cache_idle_secs
+               FROM runs
+               WHERE ended IS NOT NULL AND started >= ?1
+               ORDER BY id"#,
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(crate::cache_miss::CacheRunRow {
+                provider: r.get(0)?,
+                cache_class: r.get(1)?,
+                cache_reason: r.get(2)?,
+                cache_idle_secs: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Finished runs within calendar-day range `from_day..=to_day` in `tz`, optionally filtered by repo.
+    pub fn cache_miss_runs_range(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+        repo_paths: Option<&[String]>,
+    ) -> Result<Vec<crate::cache_miss::CacheRunRow>> {
+        let since = format!("{from_day}T00:00:00Z");
+        let until = format!("{to_day}T00:00:00Z");
+        let since = crate::tz::DisplayTz::parse_utc(&since)
+            .map(|t| t - SignedDuration::from_hours(24))
+            .map(crate::rfc3339::secs)
+            .unwrap_or(since);
+        let until = crate::tz::DisplayTz::parse_utc(&until)
+            .map(|t| t + SignedDuration::from_hours(48))
+            .map(crate::rfc3339::secs)
+            .unwrap_or(until);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT r.provider, r.started, r.cache_class, r.cache_reason, r.cache_idle_secs, t.repo
+               FROM runs r
+               LEFT JOIN tasks t ON t.key = r.task_key
+               WHERE r.ended IS NOT NULL AND r.started >= ?1 AND r.started < ?2
+               ORDER BY r.id"#,
+        )?;
+        let rows = stmt.query_map(params![since, until], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (provider, started, cache_class, cache_reason, cache_idle_secs, task_repo) = row?;
+            if let Some(want) = repo_paths {
+                let keep = task_repo.as_deref().is_some_and(|p| {
+                    want.iter().any(|w| {
+                        p == w
+                            || std::path::Path::new(p).file_name()
+                                == std::path::Path::new(w).file_name()
+                    })
+                });
+                if !keep {
+                    continue;
+                }
+            }
+            let day = crate::tz::DisplayTz::parse_utc(&started)
+                .map(|t| tz.day(t))
+                .unwrap_or_else(|| started.chars().take(10).collect());
+            if day.as_str() < from_day || day.as_str() > to_day {
+                continue;
+            }
+            out.push(crate::cache_miss::CacheRunRow {
+                provider,
+                cache_class,
+                cache_reason,
+                cache_idle_secs,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn last_prefix_hash(
         &self,
         session: &str,
