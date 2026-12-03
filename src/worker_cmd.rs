@@ -379,11 +379,14 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
         } else {
             String::new()
         };
-        let slots = r
-            .get("slots")
-            .and_then(crate::slots::format_status_slots)
-            .map(|s| format!(" {s}"))
-            .unwrap_or_default();
+        // A reachable worker that reports slots but has every cap at 0 says
+        // so, instead of printing nothing.
+        let slots = match r.get("slots").filter(|v| !v.is_null()) {
+            Some(v) => crate::slots::format_status_slots(v)
+                .map(|s| format!(" {s}"))
+                .unwrap_or_else(|| " slots: no caps set".into()),
+            None => String::new(),
+        };
         out.push_str(&format!(
             "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}\n",
             g("name"),
@@ -633,9 +636,42 @@ local = true
             t.contains("mini") && t.contains("up, running 1, auth ok, lock held"),
             "{t}"
         );
+        // That status had no `host.slots`: nothing is claimed about caps.
+        assert!(!t.contains("slots"), "{t}");
         let rows = list(&c, &|_| Err(anyhow::anyhow!("nope")), true);
         assert!(list_text(&c, &rows).contains("unreachable (nope)"));
+        assert!(!list_text(&c, &rows).contains("slots"));
         let rows = list(&c, &|_| unreachable!(), false);
         assert!(list_text(&c, &rows).contains("not checked"));
+    }
+
+    #[test]
+    fn list_shows_slot_caps_or_says_none_are_set() {
+        let (_d, p) =
+            cfg_file("[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n");
+        let mut o = opts("mini", "");
+        o.status_url = None;
+        o.local = true;
+        add(&p, o, &|_| panic!("local worker is not fetched")).unwrap();
+        let c = crate::config::load_config(&p).unwrap();
+        let status = |max: u64| {
+            json!({"running": [], "github_auth": {"level": "ok"}, "host": {"slots": {
+                "testing": {"inflight": 0, "max": max.min(1)},
+                "coding": {"inflight": 2, "max": max},
+                "research": {"inflight": 0, "max": max},
+                "total": {"inflight": 2, "max": max},
+            }}})
+        };
+        let t = list_text(&c, &list(&c, &|_| Ok(status(0)), true));
+        assert!(
+            t.contains("[up, running 0, auth ok] slots: no caps set"),
+            "{t}"
+        );
+        let t = list_text(&c, &list(&c, &|_| Ok(status(3)), true));
+        assert!(
+            t.contains("slots testing 0/1, coding 2/3, research 0/3, total 2/3"),
+            "{t}"
+        );
+        assert!(!t.contains("no caps set"), "{t}");
     }
 }

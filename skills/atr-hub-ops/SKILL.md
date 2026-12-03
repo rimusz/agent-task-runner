@@ -19,7 +19,7 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 
 1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install`, expose `/status` on the tailnet (Tailscale Serve, loopback `listen`).
 2. Hub host: second config (own `state_db`, `listen`), `[hub] enabled = true`, one `[[worker]]` per runner with `status_url` (all remote is fine), `[notify.tincan] enabled = true`. Service env `ATR_ROLE=hub`, `ATR_CONFIG=<hub config>`. Details and plist/unit notes: `docs/hub-and-workers.md#install`.
-3. Verify: `atr worker list` (each worker up, auth ok), `atr doctor`.
+3. Verify: `atr worker list` (each worker up, auth ok, `slots testing x/y, coding x/y, …`), `atr doctor` (`host slots` and one `hub slots <worker>` per remote worker; `no caps set` means that host's `[host] max_*` caps are all 0, set them there with `atr config set host.max_coding <n>` and the other keys).
 
 ## Daily commands
 

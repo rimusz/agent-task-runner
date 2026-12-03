@@ -196,7 +196,7 @@ pub fn sample_extras(disk_path: &Path) -> Extras {
     }
 }
 
-fn total_memory_mb() -> Option<u64> {
+pub(crate) fn total_memory_mb() -> Option<u64> {
     static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *TOTAL.get_or_init(|| {
         let mut sys = sysinfo::System::new();

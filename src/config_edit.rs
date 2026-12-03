@@ -607,4 +607,47 @@ model = "opus"
         apply_set(&path, "provider.claude.skip_at", "0.85").unwrap();
         assert_eq!(get_value(&path, "provider.claude.skip_at").unwrap(), "0.85");
     }
+
+    /// The five `[host]` task caps are settable one key at a time, on a
+    /// config that has no `[host]` table yet (#214).
+    #[test]
+    fn set_host_slot_caps_on_a_config_without_a_host_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Own state_db: the SIGHUP after a set looks for the pid file there.
+        std::fs::write(
+            &path,
+            format!(
+                "# keep me\nrepo_path = \"{root}\"\nstate_db = \"{root}/state.db\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+                root = dir.path().display()
+            ),
+        )
+        .unwrap();
+        for (key, value) in [
+            ("host.max_testing", "1"),
+            ("host.max_coding", "3"),
+            ("host.max_total", "3"),
+            ("host.max_research", "3"),
+            ("host.max_heavy", "2"),
+        ] {
+            assert_eq!(get_value(&path, key).unwrap(), "(unset)");
+            apply_set(&path, key, value).unwrap();
+            assert_eq!(get_value(&path, key).unwrap(), value);
+        }
+        let cfg = crate::config::load_config(&path).unwrap();
+        let caps = crate::slots::Caps::of(&cfg.host);
+        assert_eq!(
+            caps.summary(),
+            "testing 1, coding 3, research 3, total 3, heavy 2"
+        );
+        // The gate defaults are untouched and the comment survives.
+        assert!(cfg.host.enabled);
+        assert!((cfg.host.max_load - 0.85).abs() < f64::EPSILON);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("# keep me"));
+        // A negative cap is refused and leaves the file as it was.
+        assert!(apply_set(&path, "host.max_coding", "-1").is_err());
+        assert_eq!(get_value(&path, "host.max_coding").unwrap(), "3");
+    }
 }

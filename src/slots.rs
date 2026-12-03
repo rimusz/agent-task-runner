@@ -342,6 +342,67 @@ fn pair_fmt((inflight, max): (u32, u32)) -> String {
     pair(inflight, max)
 }
 
+/// The five `[host]` caps on how many tasks run at once. `0` is "no cap".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub testing: u32,
+    pub coding: u32,
+    pub research: u32,
+    pub total: u32,
+    pub heavy: u32,
+}
+
+impl Caps {
+    pub fn of(host: &HostConfig) -> Self {
+        Self {
+            testing: host.max_testing,
+            coding: host.max_coding,
+            research: host.max_research,
+            total: host.max_total,
+            heavy: host.max_heavy,
+        }
+    }
+
+    /// From a worker `/status` `host` object (`slots.<kind>.max`,
+    /// `heavy.max`). `None` when the worker does not report `slots`.
+    pub fn from_status_host(host: &serde_json::Value) -> Option<Self> {
+        let slots = host.get("slots")?;
+        let max = |v: Option<&serde_json::Value>| v.and_then(|m| m.as_u64()).unwrap_or(0) as u32;
+        let slot = |key: &str| max(slots.get(key).and_then(|o| o.get("max")));
+        Some(Self {
+            testing: slot("testing"),
+            coding: slot("coding"),
+            research: slot("research"),
+            total: slot("total"),
+            heavy: max(host.pointer("/heavy/max")),
+        })
+    }
+
+    /// No cap is set: only the load/memory gate limits the host.
+    pub fn none_set(self) -> bool {
+        self == Self::default()
+    }
+
+    /// `testing 1, coding 3, research 3, total 3, heavy off`.
+    pub fn summary(self) -> String {
+        let one = |name: &str, max: u32| {
+            if max == 0 {
+                format!("{name} off")
+            } else {
+                format!("{name} {max}")
+            }
+        };
+        [
+            one("testing", self.testing),
+            one("coding", self.coding),
+            one("research", self.research),
+            one("total", self.total),
+            one("heavy", self.heavy),
+        ]
+        .join(", ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +626,61 @@ kind = "claude"
         let suffix = counts.status_suffix(&cfg.host).unwrap();
         assert!(suffix.contains("coding 3/3"), "{suffix}");
         assert!(suffix.contains("research 0/3"), "{suffix}");
+    }
+
+    #[test]
+    fn caps_read_config_and_worker_status_and_name_what_is_off() {
+        assert!(Caps::of(&HostConfig::default()).none_set());
+        let mut h = host(3, 1, 3, 3);
+        let caps = Caps::of(&h);
+        assert!(!caps.none_set());
+        assert_eq!(
+            caps.summary(),
+            "testing 1, coding 3, research 3, total 3, heavy off"
+        );
+        h.max_heavy = 2;
+        assert!(Caps::of(&h).summary().ends_with("heavy 2"));
+        // Only the heavy cap set still counts as "a cap is set".
+        let only_heavy = HostConfig {
+            max_heavy: 2,
+            ..HostConfig::default()
+        };
+        assert!(!Caps::of(&only_heavy).none_set());
+
+        // A worker that does not report `slots` is unknown, not "no caps".
+        assert_eq!(
+            Caps::from_status_host(&serde_json::json!({"waiting": false})),
+            None
+        );
+        let unset = serde_json::json!({
+            "slots": {
+                "testing": {"inflight": 0, "max": 0},
+                "coding": {"inflight": 2, "max": 0},
+                "research": {"inflight": 0, "max": 0},
+                "total": {"inflight": 2, "max": 0},
+            },
+            "heavy": {"atr": 2, "external": 0, "max": 0},
+        });
+        assert!(Caps::from_status_host(&unset).unwrap().none_set());
+        let set = serde_json::json!({
+            "slots": {
+                "testing": {"inflight": 0, "max": 1},
+                "coding": {"inflight": 2, "max": 3},
+                "research": {"inflight": 0, "max": 3},
+                "total": {"inflight": 2, "max": 3},
+            },
+            "heavy": {"atr": 2, "external": 0, "max": 3},
+        });
+        assert_eq!(
+            Caps::from_status_host(&set).unwrap(),
+            Caps {
+                testing: 1,
+                coding: 3,
+                research: 3,
+                total: 3,
+                heavy: 3
+            }
+        );
     }
 
     #[test]
