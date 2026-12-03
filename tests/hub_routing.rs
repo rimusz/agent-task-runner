@@ -1,0 +1,365 @@
+//! Repo -> worker routing end to end (#216), in process: one hub host and
+//! three workers hand work over through a stateful fake `gh`. Every worker
+//! serves its real `/status` and runs its real GitHub poller; only the hub and
+//! poller ticks are driven by hand, so nothing waits on a timer.
+//!
+//! The fleet is the one from the issue: the hub host (`mini`) and `m1` work on
+//! nixer-app; `rsmbp` works on the atr repo, which it calls
+//! `agent-task-runner` while the hub calls it `atr`; `laptop` is allowed for
+//! the atr repo too but has GitHub intake off. The hub host's own
+//! `[[repo]] atr` still lists the intake label `atr:code`.
+
+use atr::hub::{placement, router, Env, Hub, RealActions, RealGh, RealStatus};
+use atr::Shared;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+const ATR: &str = "acme/agent-task-runner";
+const NIXER: &str = "acme/nixer-app";
+
+struct Node {
+    shared: Arc<Shared>,
+    status_url: String,
+}
+
+struct Gh(PathBuf);
+
+impl Gh {
+    fn run(&self, args: &[&str]) -> String {
+        let out = Command::new(&self.0).args(args).output().expect("fake gh");
+        assert!(
+            out.status.success(),
+            "gh {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn seed(&self, repo: &str, n: i64, labels: &str) {
+        self.run(&["seed", repo, &n.to_string(), labels]);
+    }
+
+    fn labels(&self, repo: &str, n: i64) -> Vec<String> {
+        let raw = self.run(&[
+            "issue",
+            "view",
+            &n.to_string(),
+            "--repo",
+            repo,
+            "--json",
+            "labels",
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut out: Vec<String> = v["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].as_str().unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+fn install_gh(root: &Path) -> Gh {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh-hub.sh");
+    let dest = root.join("gh");
+    std::fs::copy(src, &dest).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Gh(dest)
+}
+
+/// One atr with its own config, state db and port. `body` holds its
+/// `[[repo]]`, `[hub]` and `[[worker]]` tables; `{dir}` in it is this node's
+/// directory. Only HTTP is served: no scheduler and no poll loops.
+async fn node(root: &Path, name: &str, gh: &Gh, github: bool, body: &str) -> Node {
+    let dir = root.join(name);
+    for repo in ["nixer-app", "atr"] {
+        atr::worktree::init_sample_repo(&dir.join(repo)).unwrap();
+    }
+    std::fs::write(dir.join("prompt.md"), "system\n").unwrap();
+    let cfg_path = dir.join("config.toml");
+    let d = dir.display().to_string();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+system_prompt_file = "{d}/prompt.md"
+[github]
+enabled = {github}
+cli = "{gh}"
+[host]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+{body}
+"#,
+            gh = gh.0.display(),
+            body = body.replace("{dir}", &d),
+        ),
+    )
+    .unwrap();
+    let cfg = atr::load_config(&cfg_path).unwrap();
+    let shared = Shared::from_config(cfg_path, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http = shared.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, atr::http::router(http)).await;
+    });
+    Node {
+        shared,
+        status_url: format!("http://{addr}/status"),
+    }
+}
+
+struct Memos {
+    placement: placement::Memo,
+    router: router::Memo,
+}
+
+/// One hub pass with the real `gh` and `/status` clients, as `hub::run_loop`
+/// builds it.
+async fn hub_tick(hub: &Node, memos: &Arc<Memos>, gh: &Gh, intake: bool) {
+    let s = hub.shared.clone();
+    let memos = memos.clone();
+    let gh = gh.0.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let c = s.config.read().unwrap().clone();
+        let real_gh = RealGh {
+            cfg: &c,
+            config_path: &s.config_path,
+            gh,
+        };
+        let status = RealStatus { shared: s.clone() };
+        let act = RealActions {
+            shared: s.clone(),
+            cfg: c.clone(),
+        };
+        let h = Hub {
+            cfg: &c,
+            db: &s.db,
+            env: Env {
+                gh: &real_gh,
+                status: &status,
+                act: &act,
+            },
+            memo: &memos.placement,
+            router_memo: &memos.router,
+        };
+        if intake {
+            h.intake_tick().unwrap();
+        } else {
+            h.outcome_tick().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Task keys this node holds for `issue`.
+fn task_keys(n: &Node, issue: i64) -> Vec<String> {
+    let mut keys: Vec<String> = n
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.issue == Some(issue))
+        .map(|t| t.key)
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn atr_code_goes_to_rsmbp_and_nixer_lanes_stay_on_mini_and_m1() {
+    std::env::set_var("ATR_PLAN_USAGE", "off");
+    let root = tempfile::tempdir().unwrap();
+    let gh = install_gh(root.path());
+
+    let m1 = node(
+        root.path(),
+        "m1",
+        &gh,
+        true,
+        &format!(
+            "[[repo]]\nname = \"nixer-app\"\npath = \"{{dir}}/nixer-app\"\ngithub = \"{NIXER}\"\nlabel = \"atr:m1,atr:m1:ios,atr:m1:android\"\n"
+        ),
+    )
+    .await;
+    let rsmbp = node(
+        root.path(),
+        "rsmbp",
+        &gh,
+        true,
+        &format!(
+            "[[repo]]\nname = \"agent-task-runner\"\npath = \"{{dir}}/atr\"\ngithub = \"{ATR}\"\nlabel = \"atr:rsmbp\"\n"
+        ),
+    )
+    .await;
+    // Allowed for the atr repo and first in line, but its GitHub intake is off.
+    let laptop = node(
+        root.path(),
+        "laptop",
+        &gh,
+        false,
+        &format!(
+            "[[repo]]\nname = \"agent-task-runner\"\npath = \"{{dir}}/atr\"\ngithub = \"{ATR}\"\nlabel = \"atr:laptop\"\n"
+        ),
+    )
+    .await;
+    let hub = node(
+        root.path(),
+        "mini",
+        &gh,
+        true,
+        &format!(
+            r#"[[repo]]
+name = "nixer-app"
+path = "{{dir}}/nixer-app"
+github = "{NIXER}"
+label = "atr:mini,atr:mini:ios,atr:mini:android"
+[[repo]]
+name = "atr"
+path = "{{dir}}/atr"
+github = "{ATR}"
+label = "atr:code"
+[hub]
+enabled = true
+repos = ["nixer-app", "atr"]
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+coding_class_label = "atr:code"
+placement = false
+[hub.router]
+enabled = false
+[hub.allowed_workers]
+atr = ["laptop", "rsmbp"]
+nixer-app = ["mini", "m1"]
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "{m1}"
+[[worker]]
+name = "laptop"
+status_url = "{laptop}"
+[[worker]]
+name = "rsmbp"
+status_url = "{rsmbp}"
+"#,
+            m1 = m1.status_url,
+            laptop = laptop.status_url,
+            rsmbp = rsmbp.status_url,
+        ),
+    )
+    .await;
+    let memos = Arc::new(Memos {
+        placement: placement::Memo::new(),
+        router: router::Memo::new(),
+    });
+
+    gh.seed(ATR, 9, "atr:code");
+    gh.seed(NIXER, 21, "atr:go");
+    hub_tick(&hub, &memos, &gh, true).await;
+
+    // The atr issue is on rsmbp. Not on laptop (GitHub intake off, read from
+    // its real /status), and not on the hub host or m1 (not allowed).
+    assert_eq!(gh.labels(ATR, 9), vec!["atr:code", "atr:rsmbp"]);
+    let atr_lanes = hub.shared.db.hub_lanes_for(ATR, 9).unwrap();
+    assert_eq!(atr_lanes.len(), 1);
+    assert_eq!(atr_lanes[0].worker, "rsmbp");
+    let placed = memos.placement.status_json().to_string();
+    assert!(placed.contains("GitHub intake off"), "{placed}");
+
+    // The proof lanes are split over mini and m1, never rsmbp or laptop.
+    let mut on: Vec<String> = hub
+        .shared
+        .db
+        .hub_lanes_for(NIXER, 21)
+        .unwrap()
+        .into_iter()
+        .map(|l| l.worker)
+        .collect();
+    on.sort();
+    assert_eq!(on, vec!["m1", "mini"]);
+    let nixer_labels = gh.labels(NIXER, 21);
+    assert_eq!(nixer_labels.len(), 2, "{nixer_labels:?}");
+    assert!(
+        nixer_labels
+            .iter()
+            .all(|l| l.starts_with("atr:mini:") || l.starts_with("atr:m1:")),
+        "{nixer_labels:?}"
+    );
+
+    // Every host polls GitHub with its own label list.
+    for n in [&hub, &m1, &laptop, &rsmbp] {
+        atr::github::poll_once(&n.shared).await.unwrap();
+    }
+    assert_eq!(task_keys(&rsmbp, 9), vec!["agent-task-runner-9"]);
+    assert!(task_keys(&laptop, 9).is_empty());
+    // The hub host's `[[repo]] atr` lists `atr:code`, which is still on the
+    // issue as the kept class label. The hub routes that repo, so the local
+    // poller leaves it alone: no second run of the task on the hub host.
+    assert!(
+        task_keys(&hub, 9).is_empty(),
+        "hub host started the atr task itself: {:?}",
+        task_keys(&hub, 9)
+    );
+    assert_eq!(task_keys(&hub, 21).len(), 1);
+    assert_eq!(task_keys(&m1, 21).len(), 1);
+    assert!(task_keys(&rsmbp, 21).is_empty());
+
+    // The ack: rsmbp lists the task under its own repo name
+    // (`agent-task-runner`), the hub knows the repo as `atr`.
+    hub_tick(&hub, &memos, &gh, false).await;
+    let lane = &hub.shared.db.hub_lanes_for(ATR, 9).unwrap()[0];
+    assert_eq!(
+        (lane.state.as_str(), lane.task_key.as_str()),
+        ("assigned", "agent-task-runner-9")
+    );
+    for l in hub.shared.db.hub_lanes_for(NIXER, 21).unwrap() {
+        assert!(!l.task_key.is_empty(), "{l:?}");
+    }
+
+    // A label for rsmbp put on the nixer issue by hand is taken off again and
+    // the cycle stays where it is.
+    gh.run(&[
+        "issue",
+        "edit",
+        "21",
+        "--repo",
+        NIXER,
+        "--add-label",
+        "atr:rsmbp:android",
+    ]);
+    hub_tick(&hub, &memos, &gh, true).await;
+    assert_eq!(gh.labels(NIXER, 21), nixer_labels);
+    let events = hub.shared.db.hub_events_for(NIXER, 21).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "worker_not_allowed"),
+        "{events:?}"
+    );
+    let mut still: Vec<String> = hub
+        .shared
+        .db
+        .hub_lanes_for(NIXER, 21)
+        .unwrap()
+        .into_iter()
+        .map(|l| l.worker)
+        .collect();
+    still.sort();
+    assert_eq!(still, vec!["m1", "mini"]);
+}

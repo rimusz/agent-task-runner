@@ -303,7 +303,7 @@ Opt-in (`[hub] enabled = true`, off by default). One atr (the hub) assigns GitHu
 | `atr worker add --name N --local` | the hub's own process as a worker |
 | `atr worker remove --name N` | delete the entry only |
 
-`atr doctor` adds hub lines (workers reachable, end-wake needs `[notify.tincan]`, a hub `[[repo]] label` must not hold an intake label). Pushed worker events are not built; outcomes come from polling `/status`. Settings: `docs/CONFIG.md#hub-mode-hub-and-worker`. Design and follow-ups: `docs/HUB.md`.
+`atr doctor` adds hub lines (workers reachable, end-wake needs `[notify.tincan]`, a hub `[[repo]] label` must not hold an intake label, `[hub.allowed_workers]` entries that cannot work). `[hub.allowed_workers]` keeps a repo on named workers (key: `[[repo]]` name, GitHub slug, or `coding`/`proof`/`research`; `atr worker list` prints `allowed: <repo> -> <workers>`). The hub also skips a worker whose `/status` shows GitHub intake off or no `[[repo]]`/label for that repo, and an issue nobody can take waits with `hub waiting: owner/repo#N — <reason per worker>` in `atr status`. On the hub host the poller ignores hub intake labels of a hub-routed repo. Pushed worker events are not built; outcomes come from polling `/status`. Settings: `docs/CONFIG.md#hub-mode-hub-and-worker`. Design and follow-ups: `docs/HUB.md`.
 
 ## Troubleshooting
 
