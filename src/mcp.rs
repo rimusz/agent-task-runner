@@ -31,6 +31,10 @@ const TOOLS: &[(&str, &str)] = &[
         "steer_task",
         "Send a follow-up message to a running or idle (stored waiting) task. interrupt=true stops the live turn and resumes the same session with the message (then the unfinished task).",
     ),
+    (
+        "message_task",
+        "Swarm awareness ([swarm_awareness] enabled): from a running task (from = its key; inside a run use $ATR_TASK_KEY) send a message to one running task on the same repo (to) or to all of them (broadcast=true). Queued for the recipient's next turn (never interrupts a live turn) and logged on both tasks.",
+    ),
     ("cancel_task", "Cancel a task. force=true kills a live run."),
     (
         "wait_task",
@@ -478,6 +482,16 @@ fn tool_schema(name: &str) -> Value {
             },
             "required": ["key", "message"]
         }),
+        "message_task" => json!({
+            "type": "object",
+            "properties": {
+                "from": {"type": "string", "description": "Sender task key (a running task on the repo)"},
+                "to": {"type": "string", "description": "Recipient task key (running, same repo); omit with broadcast=true"},
+                "broadcast": {"type": "boolean", "description": "Send to every running task on the sender's repo"},
+                "message": {"type": "string"}
+            },
+            "required": ["from", "message"]
+        }),
         "cancel_task" => json!({
             "type": "object",
             "properties": {
@@ -547,6 +561,7 @@ async fn call_tool(shared: &Shared, params: &Value) -> Result<Value, (i64, Strin
         "list_tasks" => list_tasks(shared, &args),
         "task_status" => task_status(shared, &args),
         "steer_task" => steer_task(shared, &args),
+        "message_task" => message_task(shared, &args),
         "cancel_task" => cancel_task(shared, &args),
         "list_repos" => list_repos(shared),
         "list_providers" => list_providers(shared),
@@ -931,6 +946,25 @@ fn steer_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+fn message_task(shared: &Shared, args: &Value) -> Result<Value, String> {
+    let from = arg_str(args, &["from", "from_key", "sender"]).ok_or("missing from")?;
+    let message = arg_str(args, &["message", "body", "text"]).ok_or("missing message")?;
+    let receipt = crate::swarm::send_task_message(
+        shared,
+        crate::swarm::TaskMessageRequest {
+            from_key: from,
+            to_key: arg_str(args, &["to", "key", "to_key"]),
+            broadcast: args
+                .get("broadcast")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            message,
+        },
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    serde_json::to_value(receipt).map_err(|e| e.to_string())
+}
+
 fn cancel_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1237,6 +1271,7 @@ cli = "/bin/true"
             "list_tasks",
             "task_status",
             "steer_task",
+            "message_task",
             "cancel_task",
             "list_repos",
             "list_providers",

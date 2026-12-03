@@ -402,6 +402,22 @@ pub(super) fn default_lessons_bytes() -> String {
     "4k".into()
 }
 
+pub(super) fn default_swarm_opt_out_label() -> String {
+    "atr:no-swarm".into()
+}
+
+pub(super) fn default_swarm_check_interval() -> String {
+    "15s".into()
+}
+
+pub(super) fn default_swarm_rate_limit() -> String {
+    "5m".into()
+}
+
+pub(super) fn default_swarm_max_notes() -> u32 {
+    5
+}
+
 /// Always `~/.config/atr` on every OS. `dirs::config_dir()` is not used:
 /// on macOS it would be `~/Library/Application Support`.
 pub fn default_atr_dir() -> PathBuf {

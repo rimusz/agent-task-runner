@@ -292,6 +292,17 @@ atr lessons export --repo R  # markdown, to copy into AGENTS.md by hand
 
 Lessons are refused if they look like they contain a secret (token prefixes, `KEY=value`, `Bearer …`, private keys, URLs with passwords, values from `shadow.env`) or like instructions (`git push`, `gh pr create`, "ignore previous instructions", …). With lessons on, atr also writes up to 2 lessons itself after an informative failure (see [CONFIG.md](CONFIG.md#lessons)); `atr lessons list` shows them with their evidence (task, run, signal). There is no Telegram command for lessons yet.
 
+### Swarm awareness
+
+Off unless `[swarm_awareness] enabled = true` (see [CONFIG.md](CONFIG.md#swarm-awareness)). On the same repo and the same host, a running task is told when another running task changes a file it already read. The note is queued for the next turn. A task can also message one running peer, or every running peer on that repo:
+
+```bash
+atr message <task-key> --body "src/lib.rs changed under you"
+atr message --all --from <sender-key> --body "holding the API change"
+```
+
+Inside a run the sender defaults to `$ATR_TASK_KEY`. A task labelled `atr:no-swarm` (or `[swarm_awareness] opt_out_label`) is left out. `atr doctor` reports the switch and which providers can supply read paths. Codex and cursor streams cannot; those runs log `unsupported` and skip read tracking.
+
 ### Prompt cache
 
 atr classifies each finished run's prompt-cache outcome using provider-reported cache numbers (`cache_read`, `cache_write`, `input`) and a non-secret request signature (`provider`, `model`, system-prompt hash, `--mcp-config` hash, `extra_args` hash, resume vs fresh, and idle time since the previous run or last warm keep-warm ping):

@@ -569,6 +569,11 @@ pub(super) async fn run_claimed_with_proof_timings(
     } else {
         None
     };
+    if crate::swarm::eligible_for_swarm(&cfg, &task, ws_kind) {
+        shared
+            .swarm
+            .register_run(&shared.db, &key, &repo, &wt, run_id, &provider);
+    }
     let result = runner::run_cli_with_options(
         &shared.db,
         &cfg,
@@ -594,6 +599,11 @@ pub(super) async fn run_claimed_with_proof_timings(
         Duration::from_secs(120),
         proof_stop_grace,
         proof_poll_interval,
+        if crate::swarm::eligible_for_swarm(&cfg, &task, ws_kind) {
+            Some(shared.swarm.clone())
+        } else {
+            None
+        },
     )
     .await;
 
@@ -801,6 +811,9 @@ pub(super) async fn run_claimed_with_proof_timings(
         .db
         .finish_run(run_id, &result.outcome, result.exit_code)?;
     shared.db.finish_turn(turn_id, &result.outcome)?;
+    if cfg.swarm_awareness.enabled && ws_kind == crate::task::WorkspaceKind::Git {
+        let _ = crate::swarm::check_overlaps_for_repo(&shared, &repo).await;
+    }
 
     // Drop scratch files the agent left (test_*.py, run_tests.py, verify_*.md
     // at the root, …) and restore tracked docs it rewrote unasked (README.md

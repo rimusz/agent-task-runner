@@ -6,6 +6,8 @@ mod reconcile;
 mod review;
 
 #[cfg(test)]
+mod swarm_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::app::{InFlight, Shared};
@@ -116,6 +118,9 @@ impl Drop for InflightSlot {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
+        self.shared
+            .swarm
+            .prune_if_settled(&self.shared.db, &self.key);
         self.shared.kick.notify_waiters();
     }
 }

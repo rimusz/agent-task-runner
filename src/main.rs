@@ -100,6 +100,23 @@ enum Cmd {
         #[arg(long = "liveness-path", value_name = "PATH")]
         liveness_paths: Vec<String>,
     },
+    /// Swarm awareness: message one running task on the same repo (or all of
+    /// them with --all) from a running task. Queued for the recipient's next
+    /// turn; never interrupts. Needs `[swarm_awareness] enabled = true`.
+    Message {
+        /// Recipient task key (omit with --all).
+        to: Option<String>,
+        /// Send to every running task on the sender's repo.
+        #[arg(long)]
+        all: bool,
+        /// Sender task key (default: $ATR_TASK_KEY, set inside every run).
+        #[arg(long, env = "ATR_TASK_KEY")]
+        from: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
     /// Enqueue a generic task (prompt + optional workspace). No issue number.
     Add {
         /// Prompt text (or use --body / --body-file / stdin).
@@ -972,6 +989,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     Ok(ExitCode::from(EX_TEMPFAIL as u8))
                 }
             }
+        }
+        Cmd::Message {
+            to,
+            all,
+            from,
+            body,
+            body_file,
+        } => {
+            let text = read_body(body, body_file)?;
+            let shared = Shared::open(path)?;
+            let receipt = atr::swarm::send_task_message(
+                &shared,
+                atr::swarm::TaskMessageRequest {
+                    from_key: from.unwrap_or_default(),
+                    to_key: to,
+                    broadcast: all,
+                    message: text,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Add {
             prompt,

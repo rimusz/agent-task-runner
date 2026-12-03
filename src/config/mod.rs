@@ -38,10 +38,12 @@ use defaults::{
     default_selfheal_stuck, default_selfheal_summaries, default_shadow_parallel,
     default_shadow_token_env, default_shadow_verify_mode, default_shell_timeout, default_skip_at,
     default_slack_app_token_env, default_slack_bot_token_env, default_state_db,
-    default_status_inject_chars, default_system_prompt, default_task_prefix, default_task_timeout,
-    default_tg_notify, default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true,
-    default_update_repo, default_verify_output, default_verify_retries, default_verify_timeout,
-    default_version_args, default_worktree_root, resolve_host_dir,
+    default_status_inject_chars, default_swarm_check_interval, default_swarm_max_notes,
+    default_swarm_opt_out_label, default_swarm_rate_limit, default_system_prompt,
+    default_task_prefix, default_task_timeout, default_tg_notify, default_tg_prefix,
+    default_tg_token_env, default_tincan_bin, default_true, default_update_repo,
+    default_verify_output, default_verify_retries, default_verify_timeout, default_version_args,
+    default_worktree_root, resolve_host_dir,
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
@@ -61,9 +63,9 @@ pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
     RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
     RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
-    RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource, RawTelegram,
-    RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny, RawTincan,
-    RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo,
+    RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource, RawSwarmAwareness,
+    RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny,
+    RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -383,6 +385,8 @@ pub struct Config {
     pub checklist: ChecklistConfig,
     pub scratch: ScratchConfig,
     pub lessons: LessonsConfig,
+    /// `[swarm_awareness]`: same-repo parallel-task overlap notes & messaging (off by default).
+    pub swarm_awareness: SwarmAwarenessConfig,
     pub log: LogConfig,
     pub gc: GcConfig,
     pub update: UpdateConfig,
@@ -931,6 +935,33 @@ impl Default for LessonsConfig {
             provider: String::new(),
             ttl: Duration::from_secs(30 * 86_400),
             on: default_lessons_on(),
+        }
+    }
+}
+
+/// `[swarm_awareness]`: overlap notes when another parallel task edits a file
+/// this task already read, plus same-repo task-to-task messages. Off by default.
+#[derive(Debug, Clone)]
+pub struct SwarmAwarenessConfig {
+    pub enabled: bool,
+    /// Per-task label that opts a task out of swarm awareness.
+    pub opt_out_label: String,
+    /// Periodic worktree diff check interval while parallel tasks run.
+    pub check_interval: Duration,
+    /// Rate-limit window for overlap notes delivered to one task.
+    pub rate_limit: Duration,
+    /// Maximum overlap notes queued to one task within `rate_limit`.
+    pub max_notes: u32,
+}
+
+impl Default for SwarmAwarenessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opt_out_label: default_swarm_opt_out_label(),
+            check_interval: Duration::from_secs(15),
+            rate_limit: Duration::from_secs(300),
+            max_notes: default_swarm_max_notes(),
         }
     }
 }
@@ -1494,6 +1525,36 @@ impl Config {
                     }
                     on
                 },
+            },
+            swarm_awareness: SwarmAwarenessConfig {
+                enabled: raw.swarm_awareness.enabled,
+                opt_out_label: raw.swarm_awareness.opt_out_label.trim().to_string(),
+                check_interval: {
+                    let d =
+                        parse_duration(if raw.swarm_awareness.check_interval.trim().is_empty() {
+                            "15s"
+                        } else {
+                            &raw.swarm_awareness.check_interval
+                        })
+                        .context("[swarm_awareness] check_interval")?;
+                    if d < Duration::from_millis(100) {
+                        bail!("[swarm_awareness] check_interval must be at least 100ms");
+                    }
+                    d
+                },
+                rate_limit: {
+                    let d = parse_duration(if raw.swarm_awareness.rate_limit.trim().is_empty() {
+                        "5m"
+                    } else {
+                        &raw.swarm_awareness.rate_limit
+                    })
+                    .context("[swarm_awareness] rate_limit")?;
+                    if d < Duration::from_secs(1) {
+                        bail!("[swarm_awareness] rate_limit must be at least 1s");
+                    }
+                    d
+                },
+                max_notes: raw.swarm_awareness.max_notes.clamp(1, 100),
             },
             log: LogConfig {
                 path: if raw.log.path.trim().is_empty() {

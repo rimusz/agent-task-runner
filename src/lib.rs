@@ -71,6 +71,7 @@ pub mod skill;
 pub mod slack;
 pub mod slots;
 pub mod status;
+pub mod swarm;
 pub mod task;
 pub mod telegram;
 pub mod telegram_health;

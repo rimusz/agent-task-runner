@@ -562,6 +562,7 @@ pub async fn run_cli(
         WAKEUP_GRACE,
         crate::proof_evidence::DEFAULT_STOP_GRACE,
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
+        None,
     )
     .await
 }
@@ -609,6 +610,7 @@ async fn run_cli_with_wakeup_grace(
         wakeup_grace,
         crate::proof_evidence::DEFAULT_STOP_GRACE,
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
+        None,
     )
     .await
 }
@@ -635,6 +637,7 @@ pub(crate) async fn run_cli_with_options(
     wakeup_grace: Duration,
     proof_stop_grace: Duration,
     proof_poll_interval: Duration,
+    swarm: Option<Arc<crate::swarm::SwarmTracker>>,
 ) -> Result<RunResult> {
     if provider.kind == "grok"
         && provider.plugin
@@ -661,6 +664,7 @@ pub(crate) async fn run_cli_with_options(
             &cfg.plugin.test_command,
             inflight_pid,
             provider.run_timeout,
+            swarm.as_deref(),
         )
         .await;
     }
@@ -1037,6 +1041,9 @@ pub(crate) async fn run_cli_with_options(
                             &crate::clock::Clock::system(),
                         );
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if let Some(sw) = swarm.as_ref() {
+                                sw.observe_json(task_key, &provider.kind, &v, worktree);
+                            }
                             update_pending_wakeup(
                                 &provider.kind,
                                 &mut pending_wakeup,
@@ -2495,6 +2502,7 @@ done
             Duration::from_secs(120),
             Duration::from_millis(120),
             Duration::from_millis(40),
+            None,
         )
         .await
         .unwrap();
@@ -2561,6 +2569,7 @@ echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tok
             Duration::from_secs(120),
             Duration::from_millis(30),
             Duration::from_millis(20),
+            None,
         )
         .await
         .unwrap();
@@ -2618,6 +2627,7 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
             Duration::from_secs(120),
             Duration::from_millis(600),
             Duration::from_millis(30),
+            None,
         )
         .await
         .unwrap();

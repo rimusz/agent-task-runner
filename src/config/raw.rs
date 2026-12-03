@@ -59,6 +59,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub lessons: RawLessons,
     #[serde(default)]
+    pub swarm_awareness: RawSwarmAwareness,
+    #[serde(default)]
     pub log: RawLog,
     #[serde(default)]
     pub gc: RawGc,
@@ -1591,6 +1593,32 @@ impl Default for RawLessons {
             provider: String::new(),
             ttl: default_lessons_ttl(),
             on: default_lessons_on(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawSwarmAwareness {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_swarm_opt_out_label")]
+    pub opt_out_label: String,
+    #[serde(default = "default_swarm_check_interval")]
+    pub check_interval: String,
+    #[serde(default = "default_swarm_rate_limit")]
+    pub rate_limit: String,
+    #[serde(default = "default_swarm_max_notes")]
+    pub max_notes: u32,
+}
+
+impl Default for RawSwarmAwareness {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opt_out_label: default_swarm_opt_out_label(),
+            check_interval: default_swarm_check_interval(),
+            rate_limit: default_swarm_rate_limit(),
+            max_notes: default_swarm_max_notes(),
         }
     }
 }

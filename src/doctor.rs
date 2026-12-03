@@ -225,6 +225,71 @@ fn lessons_check(checks: &mut Vec<Check>, cfg: &Config) {
     }
 }
 
+fn swarm_awareness_check(checks: &mut Vec<Check>, cfg: &Config) {
+    if !cfg.swarm_awareness.enabled {
+        push(
+            checks,
+            "swarm awareness",
+            Status::Ok,
+            "disabled".into(),
+            None,
+        );
+        return;
+    }
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for p in cfg.providers.iter().filter(|p| p.enabled) {
+        if crate::swarm::read_path_support(p).is_supported() {
+            supported.push(p.name.clone());
+        } else {
+            unsupported.push(format!("{} ({})", p.name, p.kind));
+        }
+    }
+    if supported.is_empty() && unsupported.is_empty() {
+        push(
+            checks,
+            "swarm awareness",
+            Status::Warn,
+            "enabled, but no enabled providers".into(),
+            Some("enable a provider with read-path stream events (claude, grok, agy, opencode, gemini)".into()),
+        );
+    } else if supported.is_empty() {
+        push(
+            checks,
+            "swarm awareness",
+            Status::Warn,
+            format!(
+                "enabled; read-path events unsupported on all enabled providers ({})",
+                unsupported.join(", ")
+            ),
+            Some("overlap notes require a provider with read-path stream events (claude, grok, agy, opencode, gemini)".into()),
+        );
+    } else if !unsupported.is_empty() {
+        push(
+            checks,
+            "swarm awareness",
+            Status::Ok,
+            format!(
+                "enabled; read-path events supported ({}); unsupported ({})",
+                supported.join(", "),
+                unsupported.join(", ")
+            ),
+            None,
+        );
+    } else {
+        push(
+            checks,
+            "swarm awareness",
+            Status::Ok,
+            format!(
+                "enabled; read-path events supported ({})",
+                supported.join(", ")
+            ),
+            None,
+        );
+    }
+}
+
 fn timezone_check(checks: &mut Vec<Check>, cfg: &Config) {
     match &cfg.timezone_error {
         Some(err) => push(
@@ -326,6 +391,7 @@ pub async fn run_with_listen(
     unknown_keys_check(&mut checks, cfg);
     timezone_check(&mut checks, cfg);
     lessons_check(&mut checks, cfg);
+    swarm_awareness_check(&mut checks, cfg);
     compare_check(&mut checks, cfg);
     assistant_providers_check(&mut checks, cfg);
     class_list_checks(&mut checks, cfg);
@@ -2020,6 +2086,39 @@ cli = "/bin/true"
         // a developer's shell may have it.
         cfg.shadow.gh_token_env = "ATR_SHADOW_GH_TOKEN_DOCTOR_TEST_UNSET".into();
         (dir, cfg, path)
+    }
+
+    #[test]
+    fn swarm_awareness_doctor_line() {
+        let (_dir, cfg, _path) = mini_cfg("");
+        let mut checks = Vec::new();
+        swarm_awareness_check(&mut checks, &cfg);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "swarm awareness");
+        assert_eq!(checks[0].status, Status::Ok);
+        assert_eq!(checks[0].detail, "disabled");
+
+        let (_dir, cfg, _path) = mini_cfg("[swarm_awareness]\nenabled = true\n");
+        let mut checks = Vec::new();
+        swarm_awareness_check(&mut checks, &cfg);
+        assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
+        assert!(
+            checks[0].detail.contains("supported"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(checks[0].detail.contains("claude"), "{}", checks[0].detail);
+
+        let (_dir, cfg, _path) = mini_cfg(
+            "[swarm_awareness]\nenabled = true\n[[provider]]\nname = \"codex\"\nkind = \"codex\"\ncli = \"/bin/true\"\n",
+        );
+        let mut checks = Vec::new();
+        swarm_awareness_check(&mut checks, &cfg);
+        assert!(
+            checks[0].detail.contains("unsupported"),
+            "{}",
+            checks[0].detail
+        );
     }
 
     #[test]
