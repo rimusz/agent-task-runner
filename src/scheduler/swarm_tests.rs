@@ -92,7 +92,7 @@ poll_interval = "60s"
 [swarm_awareness]
 enabled = {enabled}
 check_interval = "1h"
-rate_limit = "1s"
+rate_limit = "1h"
 max_notes = 1
 [[provider]]
 name = "claude"
@@ -218,8 +218,11 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, Some(&repo)), 0);
     assert_eq!(overlap_notes(&shared, t1).len(), 1, "rate-limited");
-    // After the window, the other read file gets its own (single) note.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // After the window, the other read file gets its own (single) note. The
+    // window is closed by shrinking it in the live config, not by sleeping
+    // past it: starting T2 again takes longer than a short window on a slow
+    // host, which let the held-back note through before the checks above.
+    shared.config.write().unwrap().swarm_awareness.rate_limit = Duration::ZERO;
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 1);
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     let notes = overlap_notes(&shared, t1);
