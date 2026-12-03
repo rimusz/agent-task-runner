@@ -29,6 +29,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use alert::AlertCard;
+pub(crate) use assistant::assistant_reply_for_slack;
 #[cfg(test)]
 use assistant::is_driveable_command;
 pub use assistant::{
@@ -53,18 +54,21 @@ use client::{
     send_outgoing, with_thread,
 };
 pub use commands::handle_update;
-pub(crate) use commands::strip_bot_mention;
 use commands::{
     assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
     propose_add,
 };
+pub(crate) use commands::{handle_slack_callback, handle_slack_message, strip_bot_mention};
 #[cfg(test)]
 use commands::{parse_add_command, AddWorkspace};
 pub(crate) use confirm::confirm_agent;
+#[cfg(test)]
+pub(crate) use confirm::expire_pending_for_test;
 use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 #[cfg(test)]
 use confirm::{insert_pending, next_id, pending, take_pending};
 pub use format::daily_summary_text;
+pub(crate) use format::daily_summary_text_for;
 use format::{
     format_providers, format_repos, format_shadow, format_status, format_usage_card, nav_outgoing,
     parse_status_args, status_messages, status_outgoing, tasks_command_outgoing,
@@ -74,6 +78,7 @@ use format::{format_status_body, human_reset_date, nonempty, repo_bullet};
 use markdown::html_escape;
 pub(crate) use markdown::markdown_to_telegram_html;
 use notify_batch::maybe_daily;
+pub(crate) use notify_batch::parse_daily_spec;
 #[cfg(test)]
 pub(crate) use notify_batch::pending_notify_lines;
 pub use notify_batch::{
@@ -107,7 +112,42 @@ Prefix with / (e.g. /status).
 Plain text or @provider talks to the assistant; reply to a task card to steer. Queued tasks need Confirm.";
 
 /// Marks an `Outgoing` text as Telegram HTML; stripped before sending.
-pub(super) const HTML_MARK: &str = "\u{2063}html\u{2063}";
+pub(crate) const HTML_MARK: &str = "\u{2063}html\u{2063}";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Transport {
+    #[default]
+    Telegram,
+    Slack {
+        channel: String,
+    },
+}
+
+thread_local! {
+    static CURRENT_TRANSPORT: std::cell::RefCell<Transport> = const { std::cell::RefCell::new(Transport::Telegram) };
+}
+
+pub(crate) fn with_transport<T>(transport: Transport, f: impl FnOnce() -> T) -> T {
+    let prev = CURRENT_TRANSPORT.with(|t| t.replace(transport));
+    let out = f();
+    CURRENT_TRANSPORT.with(|t| t.replace(prev));
+    out
+}
+
+pub(crate) fn current_transport() -> Transport {
+    CURRENT_TRANSPORT.with(|t| t.borrow().clone())
+}
+
+pub(crate) fn is_slack_transport() -> bool {
+    matches!(current_transport(), Transport::Slack { .. })
+}
+
+pub(crate) fn current_slack_channel() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { channel } => Some(channel),
+        Transport::Telegram => None,
+    }
+}
 
 pub(super) fn ui_reply(public_url: &str, listen: &str) -> String {
     let (url, local) = crate::ui::shareable_url(public_url, listen);
@@ -348,6 +388,8 @@ pub fn sanitize_full(text: &str, secrets: &[&str]) -> String {
     }
     for needle in [
         "ATR_TELEGRAM_TOKEN",
+        "ATR_SLACK_BOT_TOKEN",
+        "ATR_SLACK_APP_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
         "ATR_SHADOW_GH_TOKEN",

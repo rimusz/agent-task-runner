@@ -271,7 +271,7 @@ pub(super) fn maybe_daily(shared: &Shared) {
     }
 }
 
-pub(super) fn parse_daily_spec(
+pub(crate) fn parse_daily_spec(
     spec: &str,
     fallback: &crate::tz::DisplayTz,
 ) -> Option<(u32, u32, crate::tz::DisplayTz)> {

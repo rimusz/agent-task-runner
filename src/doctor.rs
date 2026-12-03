@@ -343,6 +343,26 @@ pub async fn run_with_listen(
     if let Some(c) = crate::tgagent::doctor_check(cfg) {
         checks.push(c);
     }
+    if cfg.slack.enabled {
+        let slack_cfg = cfg.clone();
+        let slack_path = config_path.to_path_buf();
+        match tokio::task::spawn_blocking(move || {
+            crate::slack::doctor_check(&slack_cfg, &slack_path)
+        })
+        .await
+        {
+            Ok(c) => checks.push(c),
+            Err(_) => push(
+                &mut checks,
+                "slack",
+                Status::Warn,
+                "check task failed".into(),
+                None,
+            ),
+        }
+    } else {
+        checks.push(crate::slack::doctor_check(cfg, config_path));
+    }
     // Pings block for up to a few seconds. Self-heal, MCP, and `/doctor`
     // await this function on the runtime; keep that wait off the worker.
     let tincan_cfg = cfg.clone();

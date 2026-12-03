@@ -124,6 +124,8 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawShadow>(),
         introspect::fields::<GithubConfig>(),
         introspect::fields::<RawTelegram>(),
+        introspect::fields::<RawSlack>(),
+        introspect::fields::<RawSlackAlerts>(),
         introspect::fields::<RawTelegramAssistant>(),
         introspect::fields::<RawTelegramDeny>(),
         introspect::fields::<RawTelegramAgent>(),

@@ -3,8 +3,12 @@ use anyhow::bail;
 
 /// Session key for `chat`. Inside a private-chat topic (see [`with_thread`])
 /// each topic gets its own session: `tg<chat>_t<thread>`; the main thread
-/// stays `tg<chat>`.
+/// stays `tg<chat>`. Inside a Slack DM (see [`with_transport`]) it is
+/// `sl_<channel>`.
 pub fn assistant_task_key(chat: i64) -> String {
+    if let Some(channel) = current_slack_channel() {
+        return crate::slack::assistant_task_key(&channel);
+    }
     match current_thread() {
         Some(t) => format!("{ASSISTANT_PREFIX}{chat}_t{t}"),
         None => format!("{ASSISTANT_PREFIX}{chat}"),
@@ -13,6 +17,7 @@ pub fn assistant_task_key(chat: i64) -> String {
 
 pub fn is_assistant_key(key: &str) -> bool {
     chat_from_assistant_key(key).is_some()
+        || crate::slack::channel_from_assistant_key(key).is_some()
 }
 
 pub fn chat_from_assistant_key(key: &str) -> Option<i64> {
@@ -126,7 +131,7 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
             thread_id: None,
         };
     }
-    if !cfg.telegram.assistant.enabled {
+    if !cfg.telegram.assistant.enabled && !(is_slack_transport() && cfg.telegram.agent.enabled) {
         return assistant_off_outgoing(chat);
     }
     handle_assistant(shared, chat, rest, Some(name))
@@ -389,7 +394,7 @@ pub(super) fn handle_assistant(
 ) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let ast = &cfg.telegram.assistant;
-    if !ast.enabled {
+    if !ast.enabled && !(is_slack_transport() && cfg.telegram.agent.enabled) {
         return help_outgoing(shared, chat);
     }
     let key = assistant_task_key(chat);
@@ -422,10 +427,15 @@ pub(super) fn handle_assistant(
     let hint = provider_override
         .map(str::to_string)
         .or_else(|| chat_assistant_provider(shared, chat));
+    let source = if is_slack_transport() {
+        "slack"
+    } else {
+        "telegram"
+    };
     match shared.submit_with(
         &key,
         text,
-        "telegram",
+        source,
         Some(&repo.display().to_string()),
         None,
         false,
@@ -543,8 +553,26 @@ pub fn assistant_reply(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
     outs
 }
 
+/// Build the outgoing assistant reply for a Slack DM turn (prose + Confirm cards).
+pub(crate) fn assistant_reply_for_slack(
+    shared: &Shared,
+    channel: &str,
+    key: &str,
+    run_id: i64,
+    outcome: &str,
+) -> Vec<Outgoing> {
+    with_transport(
+        Transport::Slack {
+            channel: channel.to_string(),
+        },
+        || assistant_reply_inner(shared, key, run_id, outcome),
+    )
+}
+
 fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) -> Vec<Outgoing> {
-    let Some(chat) = chat_from_assistant_key(key) else {
+    let Some(chat) = chat_from_assistant_key(key).or_else(|| {
+        crate::slack::channel_from_assistant_key(key).map(|ch| crate::slack::slack_chat_id(&ch))
+    }) else {
         return Vec::new();
     };
     if outcome != "success" {
@@ -613,6 +641,10 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
 }
 
 pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
+    if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
+        crate::slack::deliver_assistant_result(shared, &channel, key, run_id, outcome);
+        return;
+    }
     with_thread(thread_from_assistant_key(key), || {
         deliver_assistant_result_inner(shared, key, run_id, outcome)
     });
@@ -662,19 +694,29 @@ pub async fn assistant_snapshot(shared: &Shared) -> String {
     out.push_str(&doctor);
     out.push_str("\n### config\n");
     out.push_str(&config);
-    let secrets = snapshot_secrets(&cfg.telegram);
+    let secrets = snapshot_secrets(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     sanitize(&out, &refs)
 }
 
-pub(super) fn snapshot_secrets(cfg: &TelegramConfig) -> Vec<String> {
+pub(super) fn snapshot_secrets(cfg: &Config) -> Vec<String> {
     let mut s = Vec::new();
-    if let Some(t) = bot_token(cfg) {
+    if let Some(t) = bot_token(&cfg.telegram) {
+        s.push(t);
+    }
+    if let Some(t) = crate::slack::bot_token(&cfg.slack) {
+        s.push(t);
+    }
+    if let Some(t) = crate::slack::app_token(&cfg.slack) {
         s.push(t);
     }
     for name in [
-        &cfg.bot_token_env,
+        cfg.telegram.bot_token_env.as_str(),
+        cfg.slack.bot_token_env.as_str(),
+        cfg.slack.app_token_env.as_str(),
         "ATR_TELEGRAM_TOKEN",
+        "ATR_SLACK_BOT_TOKEN",
+        "ATR_SLACK_APP_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
         "ATR_SHADOW_GH_TOKEN",
@@ -703,8 +745,9 @@ pub(super) fn redacted_config_view(cfg: &Config, path: &Path) -> String {
         cfg.display_timezone.label
     );
     out.push_str(&format!(
-        "telegram.enabled = {}\ntelegram.assistant.enabled = {}\ntelegram.assistant.provider = {}\ntelegram.assistant.timeout = {:?}\n",
+        "telegram.enabled = {}\nslack.enabled = {}\ntelegram.assistant.enabled = {}\ntelegram.assistant.provider = {}\ntelegram.assistant.timeout = {:?}\n",
         cfg.telegram.enabled,
+        cfg.slack.enabled,
         cfg.telegram.assistant.enabled,
         if cfg.telegram.assistant.providers.is_empty() && cfg.telegram.assistant.provider.is_empty() {
             "(first in order)".to_string()

@@ -165,6 +165,14 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
                         crate::telegram::deliver_task_reply(shared, &fresh, text);
                     }
                 }
+                Ok(Some(url)) if source == SourceKind::Slack && !task.shadow => {
+                    let cfg = shared.config.read().unwrap().clone();
+                    let ch = task.output_spec.trim();
+                    if !ch.is_empty() {
+                        let body = format!("{}: PR opened\n{url}", task.key);
+                        crate::slack::deliver_task_reply(&cfg, ch, &body);
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(task = %task.key, "open pr: {e:#}"),
             }
@@ -511,6 +519,25 @@ fn deliver_reply(shared: &Shared, task: &Task, source: SourceKind, payload: &Val
                 &body,
                 task.shadow,
             );
+            Ok(())
+        }
+        SourceKind::Slack => {
+            if crate::telegram::is_assistant_key(&task.key) {
+                return Ok(());
+            }
+            let cfg = shared.config.read().unwrap().clone();
+            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if !task.shadow {
+                let ch = task.output_spec.trim();
+                if !ch.is_empty() {
+                    let body = if text.trim().is_empty() {
+                        format!("finished {}", task.key)
+                    } else {
+                        format!("{}: {text}", task.key)
+                    };
+                    crate::slack::deliver_task_reply(&cfg, ch, &body);
+                }
+            }
             Ok(())
         }
         SourceKind::Inbox => {

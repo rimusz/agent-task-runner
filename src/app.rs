@@ -976,6 +976,7 @@ impl Shared {
             "intake_paused": self.intake_paused.load(Ordering::Relaxed),
             "github_auth": crate::gh_token::status_json(&cfg, &self.config_path, Timestamp::now()),
             "telegram_health": crate::telegram_health::status_json(&cfg, &self.config_path, Timestamp::now()),
+            "slack_health": crate::slack::health_status_json(&cfg, &self.config_path, Timestamp::now()),
             "running": inflight.keys().cloned().collect::<Vec<_>>(),
             "providers": providers,
             "shadow": {
@@ -1135,6 +1136,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let gh = shared.clone();
     let shadow = shared.clone();
     let tg = shared.clone();
+    let sl = shared.clone();
     let inbox = shared.clone();
     let gc = shared.clone();
     let hup = shared.clone();
@@ -1156,6 +1158,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = gated(role.runs_tasks(), crate::github::poll_loop(gh)) => {}
         _ = gated(role.runs_tasks(), crate::shadow::poll_loop(shadow)) => {}
         _ = crate::telegram::bot_loop(tg) => {}
+        _ = crate::slack::bot_loop(sl) => {}
         _ = crate::inbox::poll_loop(inbox) => {}
         _ = crate::gc::daily_loop(gc) => {}
         _ = crate::selfheal::selfheal_loop(heal) => {}
@@ -1223,6 +1226,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let tg = shared.clone();
     tokio::spawn(async move {
         crate::telegram::bot_loop(tg).await;
+    });
+    let sl = shared.clone();
+    tokio::spawn(async move {
+        crate::slack::bot_loop(sl).await;
     });
     let inbox = shared.clone();
     tokio::spawn(async move {

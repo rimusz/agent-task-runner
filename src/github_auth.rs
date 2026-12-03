@@ -550,8 +550,10 @@ pub fn redact_secrets(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        let maybe = matches!(b, b'g' | b'G' | b's' | b'S' | b'b' | b'B' | b'0'..=b'9')
-            || (i > 0 && bytes[i - 1] == b'=');
+        let maybe = matches!(
+            b,
+            b'g' | b'G' | b's' | b'S' | b'b' | b'B' | b'x' | b'X' | b'0'..=b'9'
+        ) || (i > 0 && bytes[i - 1] == b'=');
         if maybe {
             if let Some(len) = token_len_at(text, i) {
                 out.push_str(&text[copy_from..i]);
@@ -581,6 +583,7 @@ fn token_len_at(text: &str, i: usize) -> Option<usize> {
     let matched = match b {
         b'g' | b'G' => github_token_len(rest),
         b's' | b'S' => sk_key_len(text, i, rest),
+        b'x' | b'X' => slack_token_len(text, i, rest),
         b'0'..=b'9' => telegram_bot_token_len(rest),
         b'b' | b'B' => bearer_len(text, i, rest),
         _ => None,
@@ -641,6 +644,42 @@ fn sk_key_len(text: &str, i: usize, rest: &[u8]) -> Option<usize> {
         n += 1;
     }
     (n >= 23).then_some(n)
+}
+
+fn slack_token_len(text: &str, i: usize, rest: &[u8]) -> Option<usize> {
+    if i > 0 {
+        let prev = text[..i].chars().next_back()?;
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    const PREFIXES: &[&[u8]] = &[
+        b"xoxb-", b"xapp-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxs-", b"xoxe-", b"xoxe.",
+    ];
+    for p in PREFIXES {
+        if rest
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p))
+        {
+            let mut n = p.len();
+            while n < rest.len()
+                && (rest[n].is_ascii_alphanumeric()
+                    || rest[n] == b'-'
+                    || rest[n] == b'_'
+                    || rest[n] == b'.')
+            {
+                n += 1;
+            }
+            // Strip trailing sentence punctuation like `.`.
+            while n > p.len() && rest[n - 1] == b'.' {
+                n -= 1;
+            }
+            if n >= p.len() + 10 {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 fn telegram_bot_token_len(rest: &[u8]) -> Option<usize> {

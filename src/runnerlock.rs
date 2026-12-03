@@ -494,6 +494,7 @@ fn report_blocked(cfg: &Config, db: &Db, lock: &RunnerLock, hit: &LiveHit) {
 
 fn alert(cfg: &Config, kind: &str, msg: &str) {
     crate::notify::notify(&cfg.telegram, msg);
+    crate::slack::send_unfiltered_alert(cfg, msg);
     if cfg.notify.command.is_empty() {
         return;
     }

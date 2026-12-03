@@ -43,6 +43,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub telegram: RawTelegram,
     #[serde(default)]
+    pub slack: RawSlack,
+    #[serde(default)]
     pub dashboard: RawDashboard,
     #[serde(default)]
     pub handoff: RawHandoff,
@@ -459,6 +461,61 @@ pub struct RawTelegram {
     /// Optional conversational agent. Absent = off (today's bot).
     #[serde(default)]
     pub agent: RawTelegramAgent,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSlackAlerts {
+    /// Slack channel ID (e.g. `C01234567`) where atr posts alerts.
+    #[serde(default)]
+    pub channel: String,
+    /// Alert filter: `"all"` (default) or `"failures"`.
+    #[serde(default)]
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawSlack {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Env var holding the Slack bot token (`xoxb-...`). Never put the token in config.toml.
+    #[serde(default = "default_slack_bot_token_env")]
+    pub bot_token_env: String,
+    /// Env var holding the Slack app-level token (`xapp-...`) for Socket Mode.
+    #[serde(default = "default_slack_app_token_env")]
+    pub app_token_env: String,
+    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
+    /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Prefix prepended to Slack alert messages.
+    #[serde(default = "default_tg_prefix")]
+    pub prefix: String,
+    /// Local `HH:MM [TZ]` for the daily summary posted to `[slack.alerts] channel`. Empty disables it.
+    #[serde(default)]
+    pub daily_summary: String,
+    /// Override Slack Web API base URL (tests). Empty = `https://slack.com/api`.
+    #[serde(default)]
+    pub api_base: String,
+    #[serde(default)]
+    pub alerts: RawSlackAlerts,
+}
+
+impl Default for RawSlack {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token_env: default_slack_bot_token_env(),
+            app_token_env: default_slack_app_token_env(),
+            allowed_user_ids: Vec::new(),
+            events: Vec::new(),
+            prefix: default_tg_prefix(),
+            daily_summary: String::new(),
+            api_base: String::new(),
+            alerts: RawSlackAlerts::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

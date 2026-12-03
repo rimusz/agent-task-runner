@@ -77,6 +77,12 @@ pub(super) fn default_tg_prefix() -> String {
 pub(super) fn default_tg_token_env() -> String {
     "ATR_TELEGRAM_TOKEN".into()
 }
+pub(super) fn default_slack_bot_token_env() -> String {
+    "ATR_SLACK_BOT_TOKEN".into()
+}
+pub(super) fn default_slack_app_token_env() -> String {
+    "ATR_SLACK_APP_TOKEN".into()
+}
 pub(super) fn default_tg_notify() -> String {
     "20s".into()
 }
