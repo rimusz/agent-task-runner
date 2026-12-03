@@ -8,9 +8,7 @@ fn v(avail: Avail, load: usize) -> WorkerView {
     WorkerView {
         avail,
         load,
-        ios: true,
-        android: true,
-        slots: crate::slots::SlotRoom::unlimited(),
+        ..WorkerView::default()
     }
 }
 
@@ -548,8 +546,37 @@ impl MockGh {
                 number: n,
                 title: format!("issue {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
+                head_sha: String::new(),
             },
         ));
+    }
+
+    fn pr(&self, repo: &str, n: i64, labels: &[&str], head_sha: &str) {
+        self.issues.lock().unwrap().push((
+            repo.into(),
+            HubIssue {
+                number: n,
+                title: format!("pr {n}"),
+                labels: labels.iter().map(|s| s.to_string()).collect(),
+                head_sha: head_sha.into(),
+            },
+        ));
+    }
+
+    fn set_head_sha(&self, n: i64, sha: &str) {
+        for (_, i) in self.issues.lock().unwrap().iter_mut() {
+            if i.number == n {
+                i.head_sha = sha.into();
+            }
+        }
+    }
+
+    fn set_labels(&self, n: i64, labels: &[&str]) {
+        for (_, i) in self.issues.lock().unwrap().iter_mut() {
+            if i.number == n {
+                i.labels = labels.iter().map(|s| s.to_string()).collect();
+            }
+        }
     }
 
     fn labels(&self, n: i64) -> Vec<String> {
@@ -580,6 +607,16 @@ impl GhApi for MockGh {
             .collect())
     }
 
+    fn inspect(&self, repo: &str, issue: i64) -> Result<Option<HubIssue>> {
+        Ok(self
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, i)| r == repo && i.number == issue)
+            .map(|(_, i)| i.clone()))
+    }
+
     fn edit(&self, repo: &str, n: i64, add: &[String], remove: &[String]) -> Result<()> {
         if *self.fail_edit.lock().unwrap() {
             anyhow::bail!("boom");
@@ -590,9 +627,10 @@ impl GhApi for MockGh {
             .push((n, add.to_vec(), remove.to_vec()));
         for (r, i) in self.issues.lock().unwrap().iter_mut() {
             if r == repo && i.number == n {
-                i.labels.retain(|l| !remove.contains(l));
+                i.labels
+                    .retain(|l| !remove.iter().any(|rem| rem.eq_ignore_ascii_case(l)));
                 for a in add {
-                    if !i.labels.contains(a) {
+                    if !i.labels.iter().any(|l| l.eq_ignore_ascii_case(a)) {
                         i.labels.push(a.clone());
                     }
                 }
@@ -663,6 +701,7 @@ struct Rig {
     gh: MockGh,
     st: MockStatus,
     act: MockAct,
+    memo: placement::Memo,
 }
 
 const REPO: &str = "acme/nixer-app";
@@ -704,6 +743,7 @@ runner_lock = true
         gh: MockGh::default(),
         st: MockStatus::default(),
         act: MockAct::default(),
+        memo: placement::Memo::new(),
     };
     r.st.set("mini", Some(status(&[], vec![])));
     r.st.set("m1", Some(status(&[], vec![])));
@@ -720,6 +760,7 @@ impl Rig {
                 status: &self.st,
                 act: &self.act,
             },
+            memo: &self.memo,
         }
     }
 
@@ -1344,17 +1385,20 @@ fn labelled_list_unions_issues_and_pull_requests() {
         number: 10,
         title: "issue".into(),
         labels: vec!["atr:test".into()],
+        ..HubIssue::default()
     }];
     let prs = vec![
         HubIssue {
             number: 347,
             title: "pr".into(),
             labels: vec!["atr:test".into(), "owner:nixer".into()],
+            head_sha: "abc1234def5678".into(),
         },
         HubIssue {
             number: 10,
             title: "same".into(),
             labels: vec!["extra".into()],
+            ..HubIssue::default()
         },
     ];
     let merged = super::io::merge_hub_issues(issues, prs);
@@ -1929,6 +1973,7 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
             status: &r.st,
             act: &r.act,
         },
+        memo: &r.memo,
     };
     hub.outcome_tick().unwrap();
     assert!(db2
@@ -1978,6 +2023,7 @@ fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
             status: &r.st,
             act: &r.act,
         },
+        memo: &r.memo,
     };
     hub.outcome_tick().unwrap();
     let a = r
@@ -2018,4 +2064,684 @@ fn owner_reassign_moves_a_running_remote_lane_and_reset_forgets_the_cycle() {
 
     assert!(r.db.hub_reset_issue(REPO, 27).unwrap() >= 2);
     assert!(r.lanes(27).is_empty());
+}
+
+#[test]
+fn lane_outcome_treats_proof_hard_fail_as_failed() {
+    let mut t1 = task(
+        "nixer-app-356-android",
+        356,
+        "failed",
+        crate::config::PROOF_HARD_FAIL_OUTCOME,
+    );
+    t1["why"] = json!("proof hard flow failure: android stopped on customer.smoke smoke FAIL rc=1");
+    let st1 = status(&[], vec![t1]);
+    let (k1, o1) = lane_outcome(&st1, "nixer-app", 356, Some("android"));
+    assert_eq!(k1.as_deref(), Some("nixer-app-356-android"));
+    assert!(
+        matches!(o1, LaneOutcome::Failed(ref msg) if msg.contains("stopped on customer.smoke")),
+        "{o1:?}"
+    );
+
+    let t2 = task(
+        "nixer-app-356-android",
+        356,
+        "waiting",
+        crate::config::PROOF_HARD_FAIL_OUTCOME,
+    );
+    let st2 = status(&[], vec![t2]);
+    let (_, o2) = lane_outcome(&st2, "nixer-app", 356, Some("android"));
+    assert_eq!(
+        o2,
+        LaneOutcome::Failed(crate::config::PROOF_HARD_FAIL_OUTCOME.into())
+    );
+}
+
+#[test]
+fn ack_timeout_reassign_records_event_notifies_repo_agent_and_keeps_sig_stable() {
+    let mut r = rig("");
+    r.cfg.repos[0].notify_agent = "termo".into();
+    two_lane_issue(&r, 350);
+    // mini finishes ios; m1 never claims android.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-350-ios", 350, "waiting", "success")],
+        )),
+    );
+    backdate(&r, 350, "android", 400);
+    r.hub().outcome_tick().unwrap();
+
+    let a = r
+        .lanes(350)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(
+        (a.worker.as_str(), a.tries, a.state.as_str()),
+        ("mini", 1, "assigned")
+    );
+    assert!(
+        a.labels_sig.contains("atr:mini:android"),
+        "{}",
+        a.labels_sig
+    );
+    assert!(!a.labels_sig.contains("atr:m1:android"), "{}", a.labels_sig);
+
+    let events = r.db.hub_events_for(REPO, 350).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "ack_timeout_reassigned" && e.detail.contains("m1 -> mini")),
+        "{events:?}"
+    );
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].0, "termo");
+    assert!(!wakes[0].2, "reassign notice is non-urgent");
+    assert!(
+        wakes[0].1.contains("ack timeout; reassigned m1 -> mini"),
+        "{}",
+        wakes[0].1
+    );
+
+    // Next intake_tick must NOT treat the updated label as a manual relabel.
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert_eq!(
+        r.lanes(350)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+            .worker,
+        "mini"
+    );
+
+    // Final completion still delivers the end-wake.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                task("nixer-app-350-ios", 350, "waiting", "success"),
+                task("nixer-app-350-android", 350, "done", "success"),
+            ],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn ack_timeout_releases_unclaimed_lane_when_nowhere_to_move_and_notifies_agent() {
+    let mut r = rig("");
+    with_live_classes(&mut r);
+    r.cfg.repos[0].notify_agent = "termo".into();
+    r.gh.issue(REPO, 351, &["atr:test"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    // mini is busy running ios; m1 never acks android.
+    r.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-351-ios"],
+            vec![task("nixer-app-351-ios", 351, "running", "")],
+        )),
+    );
+    backdate(&r, 351, "android", 400);
+    r.hub().outcome_tick().unwrap();
+
+    let a = r
+        .lanes(351)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(a.state, "failed");
+    assert!(a.detail.contains("released:"), "{}", a.detail);
+    assert!(!r.gh.labels(351).contains(&"atr:m1:android".to_string()));
+    assert!(!r.gh.labels(351).contains(&"atr:test".to_string()));
+
+    let events = r.db.hub_events_for(REPO, 351).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "ack_timeout_released"),
+        "{events:?}"
+    );
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].0, "termo");
+    assert!(wakes[0].2, "release end-wake is urgent");
+    assert!(wakes[0].1.contains("released:"), "{}", wakes[0].1);
+}
+
+#[test]
+fn local_unacked_lane_also_times_out_and_moves_to_remote() {
+    let r = rig("");
+    two_lane_issue(&r, 352);
+    // m1 finished android; mini never started ios.
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-352-android", 352, "waiting", "success")],
+        )),
+    );
+    backdate(&r, 352, "ios", 400);
+    r.hub().outcome_tick().unwrap();
+    let ios = r.lanes(352).into_iter().find(|l| l.lane == "ios").unwrap();
+    assert_eq!(
+        (ios.worker.as_str(), ios.tries, ios.state.as_str()),
+        ("m1", 1, "assigned")
+    );
+    assert!(r.gh.labels(352).contains(&"atr:m1:ios".to_string()));
+}
+
+#[test]
+fn open_cycle_past_max_age_expires_releases_labels_and_wakes() {
+    let mut r = rig("cycle_max_age = \"1h\"");
+    with_live_classes(&mut r);
+    r.cfg.repos[0].notify_agent = "termo".into();
+    r.gh.issue(REPO, 353, &["atr:test"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    // Both workers acked and running, so ack_timeout does not fire, but cycle_max_age does.
+    r.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-353-ios"],
+            vec![task("nixer-app-353-ios", 353, "running", "")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-353-android"],
+            vec![task("nixer-app-353-android", 353, "running", "")],
+        )),
+    );
+    backdate(&r, 353, "ios", 3700);
+    backdate(&r, 353, "android", 3700);
+
+    r.hub().outcome_tick().unwrap();
+
+    let lanes = r.lanes(353);
+    assert!(lanes.iter().all(|l| l.state == "expired"), "{lanes:?}");
+    assert_eq!(verdict(&lanes), Some("expired"));
+    assert!(r.gh.labels(353).is_empty(), "{:?}", r.gh.labels(353));
+
+    let events = r.db.hub_events_for(REPO, 353).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "cycle_expired"),
+        "{events:?}"
+    );
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].0, "termo");
+    assert!(wakes[0].2, "expired wake is urgent");
+    assert!(wakes[0].1.contains("#353 expired"), "{}", wakes[0].1);
+
+    // cycle_max_age = "0" disables expiry.
+    let r2 = rig("cycle_max_age = \"0\"");
+    two_lane_issue(&r2, 354);
+    r2.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-354-ios"],
+            vec![task("nixer-app-354-ios", 354, "running", "")],
+        )),
+    );
+    r2.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-354-android"],
+            vec![task("nixer-app-354-android", 354, "running", "")],
+        )),
+    );
+    backdate(&r2, 354, "ios", 99_999);
+    backdate(&r2, 354, "android", 99_999);
+    r2.hub().outcome_tick().unwrap();
+    assert!(r2.lanes(354).iter().all(|l| l.state == "assigned"));
+
+    // intake_tick also closes an untouched stale cycle instead of spinning forever.
+    let r3 = rig("cycle_max_age = \"1h\"");
+    two_lane_issue(&r3, 355);
+    r3.gh
+        .set_labels(355, &["atr:go", "atr:mini:ios", "atr:m1:android"]);
+    // Give it atr:test-like kept intake by re-seeding with intake label matching sig:
+    let mut r4 = rig("cycle_max_age = \"1h\"");
+    with_live_classes(&mut r4);
+    r4.gh.issue(REPO, 356, &["atr:test"]);
+    assert_eq!(r4.hub().intake_tick().unwrap(), 1);
+    backdate(&r4, 356, "ios", 3700);
+    backdate(&r4, 356, "android", 3700);
+    assert_eq!(r4.hub().intake_tick().unwrap(), 0);
+    assert!(r4.lanes(356).iter().all(|l| l.state == "expired"));
+    let _ = r3;
+}
+
+#[test]
+fn label_change_closes_open_cycle_and_starts_fresh_including_relabels() {
+    let mut r = rig("");
+    with_live_classes(&mut r);
+    r.gh.pr(REPO, 350, &["atr:test"], "1111111aaaaaaaa");
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.lanes(350).len(), 2);
+
+    // Non-hub label ("bug") does NOT supersede the open cycle.
+    r.gh.set_labels(350, &["atr:test", "atr:mini:ios", "atr:m1:android", "bug"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.db.hub_events_for(REPO, 350).unwrap().is_empty());
+
+    // Exact #350 case 1: operator removes worker labels and leaves atr:test.
+    r.gh.set_labels(350, &["atr:test"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let events = r.db.hub_events_for(REPO, 350).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "cycle_superseded"),
+        "{events:?}"
+    );
+    assert_eq!(r.lanes(350).len(), 2);
+    assert!(r.gh.labels(350).contains(&"atr:m1:android".to_string()));
+
+    // Exact #350 / #174 case 2: operator adds atr:mini:ios & atr:mini:android while open.
+    r.gh.set_labels(
+        350,
+        &[
+            "atr:test",
+            "atr:mini:ios",
+            "atr:mini:android",
+            "atr:m1:android",
+        ],
+    );
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(350);
+    assert_eq!(lanes.len(), 2);
+    assert!(
+        lanes
+            .iter()
+            .all(|l| l.worker == "mini" && l.state == "assigned"),
+        "{lanes:?}"
+    );
+    assert!(!r.gh.labels(350).contains(&"atr:m1:android".to_string()));
+    // Subsequent tick sees stable labels_sig and does not supersede again.
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+
+    // Case 3: consumed intake label (atr:go), operator relabels with atr:m1:ios + atr:m1:android.
+    let r2 = rig("");
+    r2.gh.pr(REPO, 357, &["atr:go"], "2222222bbbbbbbb");
+    assert_eq!(r2.hub().intake_tick().unwrap(), 1);
+    assert!(!r2.gh.labels(357).contains(&"atr:go".to_string()));
+    r2.gh
+        .set_labels(357, &["atr:m1:ios", "atr:m1:android", "atr:mini:ios"]);
+    assert_eq!(r2.hub().intake_tick().unwrap(), 1);
+    let lanes2 = r2.lanes(357);
+    assert_eq!(lanes2.len(), 2);
+    assert!(
+        lanes2
+            .iter()
+            .all(|l| l.worker == "m1" && l.intake == "atr:go"),
+        "{lanes2:?}"
+    );
+    assert!(!r2.gh.labels(357).contains(&"atr:mini:ios".to_string()));
+
+    // Case 4: stripping all hub labels closes the open cycle cleanly without re-claiming.
+    r2.gh.set_labels(357, &["bug"]);
+    assert_eq!(r2.hub().intake_tick().unwrap(), 0);
+    assert!(r2.lanes(357).is_empty());
+    assert!(r2
+        .db
+        .hub_events_for(REPO, 357)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == "cycle_superseded"));
+}
+
+#[test]
+fn new_head_sha_closes_open_cycle_and_starts_fresh_cycle() {
+    // With kept class label (atr:test)
+    let mut r = rig("");
+    with_live_classes(&mut r);
+    r.gh.pr(REPO, 360, &["atr:test"], "1111111aaaaaaaa");
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.lanes(360)[0].head_sha, "1111111aaaaaaaa");
+
+    // Push a new commit: old cycle closes with cycle_superseded and fresh cycle starts.
+    r.gh.set_head_sha(360, "2222222bbbbbbbb");
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(360);
+    assert_eq!(lanes.len(), 2);
+    assert!(lanes
+        .iter()
+        .all(|l| l.head_sha == "2222222bbbbbbbb" && l.state == "assigned"));
+    let events = r.db.hub_events_for(REPO, 360).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "cycle_superseded" && e.detail.contains("new head sha")),
+        "{events:?}"
+    );
+
+    // With consumed intake label (atr:go removed on claim): inspect detects new head SHA.
+    let r2 = rig("");
+    r2.gh.pr(REPO, 361, &["atr:go"], "aaaaaaa11111111");
+    assert_eq!(r2.hub().intake_tick().unwrap(), 1);
+    assert!(!r2.gh.labels(361).contains(&"atr:go".to_string()));
+    r2.gh.set_head_sha(361, "bbbbbbb22222222");
+    assert_eq!(r2.hub().intake_tick().unwrap(), 1);
+    assert!(r2
+        .lanes(361)
+        .iter()
+        .all(|l| l.head_sha == "bbbbbbb22222222" && l.intake == "atr:go"));
+}
+
+#[test]
+fn real_gh_parses_head_sha_and_inspects_pr_or_issue_and_closed_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+  "issue list "*) printf '%s\n' '[]' ;;
+  "pr list "*) printf '%s\n' '[{"number":350,"title":"pr","labels":[{"name":"atr:test"}],"headRefOid":"deadbeef1234"}]' ;;
+  "pr view 350") printf '%s\n' '{"number":350,"title":"pr","labels":[{"name":"atr:test"}],"headRefOid":"cafe00001111","state":"OPEN"}' ;;
+  "pr view 351") printf '%s\n' '{"number":351,"title":"merged","labels":[],"headRefOid":"cafe00001111","state":"MERGED"}' ;;
+  "pr view 12") exit 1 ;;
+  "issue view 12") printf '%s\n' '{"number":12,"title":"issue","labels":[{"name":"atr:go"}],"state":"OPEN"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&gh).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&gh, p).unwrap();
+    }
+    let cfg = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"claude\"\nkind=\"claude\"\ncli=\"/bin/true\"\n",
+    )
+    .unwrap();
+    let api = RealGh {
+        cfg: &cfg,
+        config_path: &dir.path().join("config.toml"),
+        gh: gh.display().to_string(),
+    };
+    let listed = api.list("NixerTechnologies/nixer-app", "atr:test").unwrap();
+    assert_eq!(listed[0].head_sha, "deadbeef1234");
+    let pr = api
+        .inspect("NixerTechnologies/nixer-app", 350)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.head_sha, "cafe00001111");
+    assert!(api
+        .inspect("NixerTechnologies/nixer-app", 351)
+        .unwrap()
+        .is_none());
+    let issue = api
+        .inspect("NixerTechnologies/nixer-app", 12)
+        .unwrap()
+        .unwrap();
+    assert_eq!(issue.number, 12);
+    assert_eq!(issue.head_sha, "");
+}
+
+// ---- compute-aware placement (#185) ----------------------------------
+
+/// A worker `/status` that reports live compute and its own limits.
+fn status_compute(load: f64, cores: u32, avail_mb: u64) -> Value {
+    let mut st = status(&[], vec![]);
+    st["host"] = json!({
+        "waiting": null,
+        "load": load,
+        "cores": cores,
+        "compute": {
+            "cores": cores,
+            "load1": load,
+            "available_memory_mb": avail_mb,
+            "total_memory_mb": 32768,
+        },
+        "limits": {"enabled": true, "max_load": 0.85, "min_memory_mb": 2048,
+                   "min_memory_free_pct": 0, "max_heavy": 0},
+        "heavy": {"atr": 0, "external": 0},
+    });
+    st
+}
+
+fn hub_cfg(extra: &str) -> crate::hub_config::HubConfig {
+    crate::config::parse_config_toml(&format!(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[hub]\nenabled = true\n{extra}\n[[worker]]\nname=\"a\"\nlocal=true\n"
+    ))
+    .unwrap()
+    .hub
+}
+
+fn placed_views(statuses: &[Value]) -> Vec<WorkerView> {
+    let w = worker("a", "");
+    statuses
+        .iter()
+        .map(|st| view_for(&w, Some(st), &[], (12, 0)))
+        .collect()
+}
+
+#[test]
+fn placement_picks_the_worker_with_the_most_headroom() {
+    let hub = hub_cfg("");
+    // 14-core hosts: busy (6.0), idle (1.0), medium (3.5). Coding adds 4 cores.
+    let mut views = placed_views(&[
+        status_compute(6.0, 14, 20_000),
+        status_compute(1.0, 14, 20_000),
+        status_compute(3.5, 14, 20_000),
+    ]);
+    let names = ["busy", "idle", "medium"];
+    placement::constrain(&mut views, &names, REPO, &IntakeKind::Coding, &hub);
+    assert!(views.iter().all(|v| v.avail == Avail::Free), "{views:?}");
+    assert!(views[1].headroom > views[2].headroom && views[2].headroom > views[0].headroom);
+    let d = decide(&IntakeKind::Coding, &views);
+    assert_eq!(lanes_of(&d), vec![(None, 1)]);
+    // Memory headroom counts too: the idle host is short on RAM.
+    let mut views = placed_views(&[
+        status_compute(3.0, 14, 30_000),
+        status_compute(1.0, 14, 7_000),
+    ]);
+    placement::constrain(
+        &mut views,
+        &["roomy", "tight"],
+        REPO,
+        &IntakeKind::Coding,
+        &hub,
+    );
+    assert_eq!(
+        lanes_of(&decide(&IntakeKind::Coding, &views)),
+        vec![(None, 0)]
+    );
+}
+
+#[test]
+fn placement_holds_when_every_worker_would_go_over_its_limits() {
+    let hub = hub_cfg("");
+    // The 2026-12-02 Mini: load 31 on 14 cores. The other host is short on RAM.
+    let mut views = placed_views(&[
+        status_compute(31.0, 14, 20_000),
+        status_compute(1.0, 10, 5_000),
+    ]);
+    let names = ["mini", "m1"];
+    placement::constrain(&mut views, &names, REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(decide(&IntakeKind::Coding, &views), Decision::Wait);
+    let why = placement::wait_reason(&views, &names);
+    assert!(why.starts_with("no worker under limits ("), "{why}");
+    assert!(
+        why.contains("mini: projected load 2.50/core > 0.85"),
+        "{why}"
+    );
+    assert!(
+        why.contains("m1: projected memory 904 MiB < 2048 MiB"),
+        "{why}"
+    );
+    // Light research (0.5 core / 512 MiB) still fits the second host.
+    let mut views = placed_views(&[
+        status_compute(31.0, 14, 20_000),
+        status_compute(1.0, 10, 5_000),
+    ]);
+    placement::constrain(&mut views, &names, REPO, &IntakeKind::Research, &hub);
+    assert_eq!(
+        lanes_of(&decide(&IntakeKind::Research, &views)),
+        vec![(None, 1)]
+    );
+}
+
+#[test]
+fn placement_counts_unstarted_hub_lanes_and_heavy_caps() {
+    let hub = hub_cfg("");
+    let w = worker("a", "");
+    // 0.5/core now; two handed-over coding lanes (+8 cores) push it over.
+    let lane = |n: i64| HubLane {
+        repo: REPO.into(),
+        issue: n,
+        kind: "coding".into(),
+        worker: "a".into(),
+        state: "assigned".into(),
+        ..HubLane::default()
+    };
+    let st = status_compute(7.0, 14, 30_000);
+    let mut v = vec![view_for(&w, Some(&st), &[lane(1), lane(2)], (12, 0))];
+    assert_eq!(v[0].pending.coding, 2);
+    // CodingBusy because of its own lanes; projection blocks it outright.
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        matches!(&v[0].avail, Avail::Blocked(r) if r.contains("projected load")),
+        "{v:?}"
+    );
+    // Heavy cap: external markers fill max_heavy on an idle host.
+    let mut st = status_compute(0.5, 14, 30_000);
+    st["host"]["limits"]["max_heavy"] = json!(2);
+    st["host"]["heavy"] = json!({"atr": 0, "external": 2});
+    let mut v = vec![view_for(&w, Some(&st), &[], (12, 0))];
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        matches!(&v[0].avail, Avail::Blocked(r) if r.contains("heavy runs full (2/2)")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn placement_respects_allowed_workers_and_time_windows() {
+    let hub = hub_cfg(
+        "[hub.allowed_workers]\n\"acme/nixer-app\" = [\"mini\", \"laptop\"]\ncoding = [\"laptop\", \"m1\"]\n",
+    );
+    assert_eq!(
+        hub.allowed_for(REPO, "coding"),
+        Some(vec!["laptop".to_string()])
+    );
+    assert_eq!(
+        hub.allowed_for("acme/other", "proof"),
+        None,
+        "absent keys allow every worker"
+    );
+    let laptop = worker("laptop", "daytime_only = true\nwindow = \"09:00-17:00\"");
+    let st = status_compute(0.5, 10, 20_000);
+    let names = ["mini", "laptop", "m1"];
+    let views_at = |hm: (u32, u32)| {
+        vec![
+            view_for(&worker("mini", ""), Some(&st), &[], hm),
+            view_for(&laptop, Some(&st), &[], hm),
+            view_for(&worker("m1", ""), Some(&st), &[], hm),
+        ]
+    };
+    // Daytime: only the laptop is allowed for this repo's coding work.
+    let mut v = views_at((12, 0));
+    placement::constrain(&mut v, &names, REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(lanes_of(&decide(&IntakeKind::Coding, &v)), vec![(None, 1)]);
+    // Night: the laptop is outside its window and nobody else is allowed.
+    let mut v = views_at((22, 0));
+    placement::constrain(&mut v, &names, REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(decide(&IntakeKind::Coding, &v), Decision::Wait);
+    let why = placement::wait_reason(&v, &names);
+    assert!(
+        why.contains("mini: not allowed for acme/nixer-app coding"),
+        "{why}"
+    );
+    assert!(why.contains("laptop: outside its daytime window"), "{why}");
+}
+
+#[test]
+fn placement_keeps_both_proof_lanes_off_a_host_without_room_for_two() {
+    let hub = hub_cfg("");
+    // One iOS+Android host: 3 cores per lane on 10 cores at load 2.0 → one
+    // lane is 0.5/core, both would be 0.8/core (fits); at load 3.0 both = 0.9.
+    let mut v = placed_views(&[status_compute(3.0, 10, 30_000)]);
+    placement::constrain(&mut v, &["solo"], REPO, &IntakeKind::Proof, &hub);
+    assert!(!v[0].fits_two);
+    assert_eq!(decide(&IntakeKind::Proof, &v), Decision::Wait);
+    let mut v = placed_views(&[status_compute(2.0, 10, 30_000)]);
+    placement::constrain(&mut v, &["solo"], REPO, &IntakeKind::Proof, &hub);
+    assert!(v[0].fits_two);
+    assert_eq!(
+        lanes_of(&decide(&IntakeKind::Proof, &v)),
+        vec![(Some("ios"), 0), (Some("android"), 0)]
+    );
+}
+
+#[test]
+fn placement_off_or_old_workers_keep_todays_choice() {
+    // No compute on /status (older worker): nothing is projected.
+    let hub = hub_cfg("");
+    let mut v = vec![v(Avail::Free, 2), v(Avail::Free, 0)];
+    placement::constrain(&mut v, &["a", "b"], REPO, &IntakeKind::Coding, &hub);
+    assert_eq!(lanes_of(&decide(&IntakeKind::Coding, &v)), vec![(None, 1)]);
+    // placement = false: an overloaded worker is not blocked by projection.
+    let off = hub_cfg("placement = false");
+    let mut v = placed_views(&[status_compute(31.0, 14, 20_000)]);
+    placement::constrain(&mut v, &["mini"], REPO, &IntakeKind::Coding, &off);
+    assert_eq!(v[0].avail, Avail::Free);
+}
+
+#[test]
+fn hub_cost_config_overrides_defaults_and_rejects_bad_keys() {
+    let hub = hub_cfg("[hub.cost.coding]\ncores = 1.5\nmemory_mb = 2048\n");
+    assert_eq!(hub.costs.coding.cores, 1.5);
+    assert_eq!(hub.costs.coding.memory_mb, 2048);
+    assert_eq!(
+        hub.costs.proof.memory_mb, 6144,
+        "unset classes keep defaults"
+    );
+    let bad = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[hub]\nenabled = true\n[hub.cost.gpu]\ncores = 1\n",
+    );
+    assert!(bad.is_err());
+}
+
+#[test]
+fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
+    let r = rig("");
+    // mini is the local worker and listed first; m1 has far more headroom.
+    r.st.set("mini", Some(status_compute(10.0, 14, 20_000)));
+    r.st.set("m1", Some(status_compute(1.0, 10, 20_000)));
+    r.gh.issue(REPO, 41, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(41);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].worker, "m1");
+    // Both overloaded now: the next issue stays unclaimed with a reason.
+    r.st.set("mini", Some(status_compute(31.0, 14, 20_000)));
+    r.st.set("m1", Some(status_compute(9.0, 10, 20_000)));
+    r.gh.issue(REPO, 42, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(42).is_empty());
+    // Another hub's intake pass on the same repo must not wipe this hub's wait memo.
+    let other = rig("");
+    assert_eq!(other.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
+    let waits = st["waiting"].as_array().unwrap();
+    let mine = waits
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#42"))
+        .expect("wait recorded");
+    let why = mine["reason"].as_str().unwrap();
+    assert!(why.contains("no worker under limits"), "{why}");
+    assert!(why.contains("mini: projected load"), "{why}");
+    let lines = placement::status_lines(&st);
+    assert!(
+        lines.iter().any(|l| l.starts_with("hub waiting: ")),
+        "{lines:?}"
+    );
 }

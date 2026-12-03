@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::db::{now_rfc3339, Db, Task, VerifyCheck};
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -146,6 +147,95 @@ pub fn workspace_repo<'a>(task: &Task, repo: &'a Path, worktree: &'a Path) -> &'
     }
 }
 
+/// Snapshot of protected test files before a resumed run so `protect_tests`
+/// only blames edits made during that run (not pre-existing branch/base
+/// divergence on a same-session retry after a wall-clock cap).
+#[derive(Debug, Clone)]
+pub struct PreRunTestSnapshot {
+    head: Option<String>,
+    dirty_files: HashMap<String, Option<Vec<u8>>>,
+}
+
+impl PreRunTestSnapshot {
+    pub fn capture(worktree: &Path, globs: &[String]) -> Self {
+        let head = crate::worktree::resolve_commit(worktree, "HEAD");
+        let mut dirty_files = HashMap::new();
+        if head.is_some() {
+            if let Ok(out) = crate::util::git_capture()
+                .current_dir(worktree)
+                .args(["diff", "--name-status", "--no-renames", "HEAD", "--"])
+                .output()
+            {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let Some((_, raw_path)) = line.split_once('\t') else {
+                            continue;
+                        };
+                        let path = raw_path.trim().replace('\\', "/");
+                        if globs.iter().any(|g| glob_match(g, &path)) {
+                            let bytes = std::fs::read(worktree.join(&path)).ok();
+                            dirty_files.insert(path, bytes);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(out) = crate::util::git_capture()
+            .current_dir(worktree)
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let path = line.trim().replace('\\', "/");
+                    if !path.is_empty() && globs.iter().any(|g| glob_match(g, &path)) {
+                        let bytes = std::fs::read(worktree.join(&path)).ok();
+                        dirty_files.entry(path).or_insert(bytes);
+                    }
+                }
+            }
+        }
+        Self { head, dirty_files }
+    }
+
+    fn filter_edited_in_run(
+        &self,
+        worktree: &Path,
+        changed: Vec<String>,
+    ) -> (Vec<String>, HashMap<String, Option<Vec<u8>>>) {
+        let mut edited = Vec::new();
+        let mut restore_overrides = HashMap::new();
+        for rel in changed {
+            let current = std::fs::read(worktree.join(&rel)).ok();
+            let pre = if let Some(b) = self.dirty_files.get(&rel) {
+                Some(b.clone())
+            } else {
+                self.head
+                    .as_deref()
+                    .map(|head| git_blob_at(worktree, head, &rel))
+            };
+            if pre.as_ref() == Some(&current) {
+                continue;
+            }
+            if let Some(pre_bytes) = pre {
+                restore_overrides.insert(rel.clone(), pre_bytes);
+            }
+            edited.push(rel);
+        }
+        (edited, restore_overrides)
+    }
+}
+
+fn git_blob_at(worktree: &Path, rev: &str, rel: &str) -> Option<Vec<u8>> {
+    let spec = format!("{rev}:{rel}");
+    let out = crate::util::git_capture()
+        .current_dir(worktree)
+        .args(["cat-file", "blob", &spec])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 pub async fn run(
     cfg: &Config,
     db: &Db,
@@ -154,6 +244,19 @@ pub async fn run(
     worktree: &Path,
     run_id: i64,
     task: &Task,
+) -> Result<VerifyRun> {
+    run_with_pre_run(cfg, db, key, repo, worktree, run_id, task, None).await
+}
+
+pub async fn run_with_pre_run(
+    cfg: &Config,
+    db: &Db,
+    key: &str,
+    repo: &Path,
+    worktree: &Path,
+    run_id: i64,
+    task: &Task,
+    pre_run: Option<&PreRunTestSnapshot>,
 ) -> Result<VerifyRun> {
     if !cfg.verify.enabled || cfg.dry_run {
         return Ok(VerifyRun::default());
@@ -182,15 +285,20 @@ pub async fn run(
     // test file the branch has not caught up with is a false tests_modified.
     let base =
         crate::worktree::start_rev(worktree, &task.key, &crate::output::base_branch(cfg, task));
-    let changed = if skip {
+    let raw_changed = if skip {
         Vec::new()
     } else {
         changed_protected_tests(worktree, &base, globs)
+    };
+    let (changed, restore_overrides) = match pre_run {
+        Some(snap) if !raw_changed.is_empty() => snap.filter_edited_in_run(worktree, raw_changed),
+        _ => (raw_changed, HashMap::new()),
     };
     let scrub = scrubbed_env(
         cfg,
         std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
     );
+    let child = admit_verify(cfg, db, key).await;
     let (passed, checks, tests_modified, reason) = if changed.is_empty() {
         let (p, c) = run_cmds(
             &cmds,
@@ -198,17 +306,19 @@ pub async fn run(
             cfg.verify.timeout,
             cfg.verify.max_output_bytes,
             &scrub,
+            &child,
         )
         .await;
         (p, c, Vec::new(), None)
     } else {
-        let guard = TestRestore::apply(worktree, &base, &changed);
+        let guard = TestRestore::apply_with(worktree, &base, &changed, &restore_overrides);
         let (base_ok, base_checks) = run_cmds(
             &cmds,
             worktree,
             cfg.verify.timeout,
             cfg.verify.max_output_bytes,
             &scrub,
+            &child,
         )
         .await;
         drop(guard);
@@ -221,6 +331,7 @@ pub async fn run(
                 cfg.verify.timeout,
                 cfg.verify.max_output_bytes,
                 &scrub,
+                &child,
             )
             .await;
             if agent_ok {
@@ -261,17 +372,57 @@ pub async fn run(
     })
 }
 
+/// Extra env and priority for verify children on a busy host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildOpts {
+    pub env: Vec<(String, String)>,
+    pub nice: i32,
+}
+
+/// Wait (bounded by `[host] verify_wait`) while the host gate would hold a
+/// new start, so heavy verify commands do not pile onto an overloaded host.
+/// Then cap build/test parallelism if the host is still busy.
+async fn admit_verify(cfg: &Config, db: &Db, key: &str) -> ChildOpts {
+    let host = &cfg.host;
+    let started = Instant::now();
+    let mut snap = crate::host::sample();
+    if host.enabled && !host.verify_wait.is_zero() {
+        let mut logged = false;
+        while let Some(wait) = crate::host::decide(host, &snap) {
+            let spent = started.elapsed();
+            if spent >= host.verify_wait {
+                tracing::warn!(task = %key, reason = %wait.reason, "verify: host still busy after verify_wait; running with capped parallelism");
+                break;
+            }
+            if !logged {
+                tracing::info!(task = %key, reason = %wait.reason, "verify: waiting for host headroom");
+                logged = true;
+            }
+            tokio::time::sleep(Duration::from_secs(10).min(host.verify_wait - spent)).await;
+            snap = crate::host::sample();
+        }
+    }
+    let heavy = crate::slots::live_counts(cfg, db, std::iter::empty::<&str>())
+        .coding
+        .max(1);
+    ChildOpts {
+        env: crate::compute::build_env(host, &snap, heavy, &[]),
+        nice: host.nice,
+    }
+}
+
 async fn run_cmds(
     cmds: &[String],
     cwd: &Path,
     limit: Duration,
     max_output: usize,
     scrub: &[String],
+    child: &ChildOpts,
 ) -> (bool, Vec<VerifyCheck>) {
     let mut checks = Vec::with_capacity(cmds.len());
     let mut passed = true;
     for cmd in cmds {
-        let check = run_one(cmd, cwd, limit, max_output, scrub).await;
+        let check = run_one(cmd, cwd, limit, max_output, scrub, child).await;
         if !check.passed {
             passed = false;
         }
@@ -470,22 +621,50 @@ pub fn parse_protect_tests_files(output: &str) -> Vec<(String, Option<(u64, u64)
     out
 }
 
+fn write_or_remove(path: &Path, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(b) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, b);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct TestRestore {
     worktree: std::path::PathBuf,
     saved: Vec<(String, Option<Vec<u8>>)>,
 }
 
 impl TestRestore {
+    #[cfg(test)]
     fn apply(worktree: &Path, base: &str, files: &[String]) -> Self {
+        Self::apply_with(worktree, base, files, &HashMap::new())
+    }
+
+    fn apply_with(
+        worktree: &Path,
+        base: &str,
+        files: &[String],
+        overrides: &HashMap<String, Option<Vec<u8>>>,
+    ) -> Self {
         let mut saved = Vec::new();
         for rel in files {
             let p = worktree.join(rel);
             let bytes = std::fs::read(&p).ok();
             saved.push((rel.clone(), bytes));
-            let _ = crate::util::git_command()
-                .current_dir(worktree)
-                .args(["checkout", base, "--", rel])
-                .status();
+            if let Some(pre) = overrides.get(rel) {
+                write_or_remove(&p, pre.as_deref());
+            } else {
+                let _ = crate::util::git_command()
+                    .current_dir(worktree)
+                    .args(["checkout", base, "--", rel])
+                    .status();
+            }
         }
         Self {
             worktree: worktree.to_path_buf(),
@@ -495,18 +674,7 @@ impl TestRestore {
 
     fn restore(&self) {
         for (rel, bytes) in &self.saved {
-            let p = self.worktree.join(rel);
-            match bytes {
-                Some(b) => {
-                    if let Some(dir) = p.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let _ = std::fs::write(&p, b);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
+            write_or_remove(&self.worktree.join(rel), bytes.as_deref());
         }
     }
 }
@@ -538,6 +706,7 @@ async fn run_one(
     limit: Duration,
     max_output: usize,
     scrub: &[String],
+    child_opts: &ChildOpts,
 ) -> VerifyCheck {
     let started = Instant::now();
     let mut cmd = Command::new("sh");
@@ -551,6 +720,10 @@ async fn run_one(
     for k in scrub {
         cmd.env_remove(k);
     }
+    for (k, v) in &child_opts.env {
+        cmd.env(k, v);
+    }
+    crate::compute::apply_nice(&mut cmd, child_opts.nice);
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -698,6 +871,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -740,6 +915,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -780,6 +957,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -821,6 +1000,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -855,6 +1036,8 @@ state_db = "{db}"
 worktree_root = "{root}"
 repo_path = "{repo}"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -1074,9 +1257,30 @@ cli = "/bin/true"
             Duration::from_secs(10),
             4000,
             &scrub,
+            &ChildOpts::default(),
         )
         .await;
         assert_eq!(check.output, "unset kept");
+    }
+
+    #[tokio::test]
+    async fn busy_host_env_and_nice_reach_verify_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = ChildOpts {
+            env: vec![("CARGO_BUILD_JOBS".into(), "3".into())],
+            nice: 5,
+        };
+        let check = run_one(
+            "echo \"$CARGO_BUILD_JOBS $(ps -o nice= -p $$ | tr -d ' ')\"",
+            dir.path(),
+            Duration::from_secs(10),
+            4000,
+            &[],
+            &opts,
+        )
+        .await;
+        let base = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(check.output.trim(), format!("3 {}", (base + 5).min(19)));
     }
 
     #[test]
@@ -1187,6 +1391,8 @@ worktree_root = "{root}"
 repo_path = "{repo}"
 repo_default_branch = "main"
 system_prompt_file = "{root}/p.md"
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 [verify]
@@ -1388,5 +1594,131 @@ cli = "/bin/true"
             parse_protect_tests_files("- tests/legacy.rs\n"),
             vec![("tests/legacy.rs".to_string(), None)]
         );
+    }
+
+    #[tokio::test]
+    async fn cap_retry_does_not_flag_unedited_diverging_tests_as_tests_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        git(&repo, &["checkout", "--detach", "main"]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
+            "MAIN\n"
+        );
+
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q '^MAIN$' tests/check.sh"]);
+        let globs = test_globs_for(&cfg, &repo, &repo);
+        let pre = PreRunTestSnapshot::capture(&repo, globs);
+
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let key = "nixer-app-356-android";
+        db.upsert_task(key, &repo.to_string_lossy(), Some(356))
+            .unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.into();
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run_with_pre_run(&cfg, &db, key, &repo, &repo, run_id, &task, Some(&pre))
+            .await
+            .unwrap();
+        assert!(v.passed, "{v:?}");
+        assert!(v.tests_modified.is_empty(), "{v:?}");
+        assert!(v.reason.is_none(), "{v:?}");
+    }
+
+    #[tokio::test]
+    async fn cap_retry_still_catches_test_edited_during_retry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("app");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/check.sh"), "MAIN\n").unwrap();
+        std::fs::write(repo.join("tests/other.sh"), "MAIN_OTHER\n").unwrap();
+        git(&repo, &["add", "tests/check.sh", "tests/other.sh"]);
+        git(&repo, &["commit", "-m", "tests on main"]);
+        git(&repo, &["checkout", "-b", "develop"]);
+        std::fs::write(repo.join("tests/check.sh"), "DEVELOP\n").unwrap();
+        std::fs::write(repo.join("tests/other.sh"), "DEVELOP_OTHER\n").unwrap();
+        git(&repo, &["add", "tests/check.sh", "tests/other.sh"]);
+        git(&repo, &["commit", "-m", "tests on develop"]);
+        git(&repo, &["checkout", "--detach", "main"]);
+
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q '^AGENT$' tests/check.sh"]);
+        let globs = test_globs_for(&cfg, &repo, &repo);
+        let pre = PreRunTestSnapshot::capture(&repo, globs);
+
+        // Retry edits only tests/check.sh; tests/other.sh remains untouched from PR head.
+        std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
+
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let key = "nixer-app-356-android";
+        db.upsert_task(key, &repo.to_string_lossy(), Some(356))
+            .unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.into();
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run_with_pre_run(&cfg, &db, key, &repo, &repo, run_id, &task, Some(&pre))
+            .await
+            .unwrap();
+        assert!(!v.passed, "{v:?}");
+        assert_eq!(v.reason.as_deref(), Some("tests_modified"));
+        assert_eq!(v.tests_modified, vec!["tests/check.sh".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
+            "AGENT\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cap_retry_catches_committed_test_edit_during_retry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        git(&repo, &["checkout", "--detach", "main"]);
+
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q '^AGENT$' tests/check.sh"]);
+        let globs = test_globs_for(&cfg, &repo, &repo);
+        let pre = PreRunTestSnapshot::capture(&repo, globs);
+
+        std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
+        git(&repo, &["add", "tests/check.sh"]);
+        git(&repo, &["commit", "-m", "agent edited test"]);
+
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let key = "nixer-app-356-android";
+        db.upsert_task(key, &repo.to_string_lossy(), Some(356))
+            .unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.into();
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run_with_pre_run(&cfg, &db, key, &repo, &repo, run_id, &task, Some(&pre))
+            .await
+            .unwrap();
+        assert!(!v.passed, "{v:?}");
+        assert_eq!(v.reason.as_deref(), Some("tests_modified"));
+        assert_eq!(v.tests_modified, vec!["tests/check.sh".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cap_retry_returns_verify_failed_when_verify_script_fails_without_test_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        git(&repo, &["checkout", "--detach", "main"]);
+
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q '^MISSING$' tests/check.sh"]);
+        let globs = test_globs_for(&cfg, &repo, &repo);
+        let pre = PreRunTestSnapshot::capture(&repo, globs);
+
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let key = "nixer-app-356-android";
+        db.upsert_task(key, &repo.to_string_lossy(), Some(356))
+            .unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.into();
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run_with_pre_run(&cfg, &db, key, &repo, &repo, run_id, &task, Some(&pre))
+            .await
+            .unwrap();
+        assert!(!v.passed, "{v:?}");
+        assert!(v.reason.is_none(), "{v:?}");
+        assert!(v.tests_modified.is_empty(), "{v:?}");
     }
 }

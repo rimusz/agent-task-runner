@@ -1544,3 +1544,61 @@ fn migrate_v4_adds_liveness_paths_to_v3_db_missing_it() {
     // Idempotent on reopen.
     Db::open(&path).unwrap();
 }
+
+#[test]
+fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    let db = Db::open(&path).unwrap();
+    let seed_lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 42,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "mini".into(),
+        label: "atr:mini:ios".into(),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 42, &[seed_lane]).unwrap();
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("ALTER TABLE hub_lanes DROP COLUMN head_sha", [])
+            .unwrap();
+        conn.execute("ALTER TABLE hub_lanes DROP COLUMN labels_sig", [])
+            .unwrap();
+        conn.execute("DROP TABLE hub_events", []).unwrap();
+        conn.pragma_update(None, "user_version", 4i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "hub_lanes")
+        .iter()
+        .any(|c| c == "head_sha"));
+    let db = Db::open(&path).unwrap();
+    let cols = sqlite_columns(&path, "hub_lanes");
+    assert!(cols.iter().any(|c| c == "head_sha"));
+    assert!(cols.iter().any(|c| c == "labels_sig"));
+    let lanes = db.hub_lanes_for("acme/app", 42).unwrap();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].worker, "mini");
+    assert_eq!(lanes[0].head_sha, "");
+    assert_eq!(lanes[0].labels_sig, "");
+
+    db.hub_record_event(
+        "acme/app",
+        42,
+        "ios",
+        "ack_timeout_reassigned",
+        "mini -> m1",
+    )
+    .unwrap();
+    let events = db.hub_events_for("acme/app", 42).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "ack_timeout_reassigned");
+    assert_eq!(events[0].detail, "mini -> m1");
+    assert_eq!(db.hub_recent_events(10).unwrap().len(), 1);
+    drop(db);
+    // Idempotent on reopen.
+    Db::open(&path).unwrap();
+}

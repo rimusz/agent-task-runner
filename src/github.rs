@@ -1,5 +1,5 @@
 use crate::app::Shared;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -106,11 +106,10 @@ async fn poll_repo(
     // One list per label: gh ANDs repeated --label, and the label set means any.
     // A failed label does not hold back what the others found.
     let mut issues: Vec<Issue> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let mut failed = None;
     for label in repo.labels() {
         match list_issues(shared, cfg, gh, github, &label).await {
-            Ok(found) => issues.extend(found.into_iter().filter(|i| seen.insert(i.number))),
+            Ok(found) => issues = merge_issues(issues, found),
             Err(e) => failed = Some(e),
         }
     }
@@ -147,7 +146,7 @@ async fn poll_repo(
                     false,
                     crate::app::SubmitOpts {
                         workspace_kind: Some("git".into()),
-                        output_kind: Some("reply".into()),
+                        output_kind: Some(intake_output_kind(cfg, &labels, lane).into()),
                         output_spec: None,
                         source_kind: Some("github".into()),
                         title: Some(issue.title.clone()),
@@ -184,20 +183,58 @@ async fn poll_repo(
     }
 }
 
-async fn list_issues(
-    shared: &Shared,
+/// Output for a GitHub intake task (#183).
+///
+/// A lane-scoped proof task (`atr:<worker>:ios|android`) always replies.
+/// Otherwise the first `[labels.<name>] output` on the issue wins; then a
+/// proof label (`[hub] proof_labels` / `proof_class_label`) keeps `reply`;
+/// then a coding label (`[github] coding_labels`, `[hub] coding_labels`,
+/// `[hub] coding_class_label`) gets `[github] coding_output` (default `pr`),
+/// so a green coding run commits, pushes, and opens a PR instead of going
+/// idle. Everything else replies, as before.
+pub(crate) fn intake_output_kind(
     cfg: &crate::config::Config,
-    gh: &str,
-    github: &str,
-    label: &str,
-) -> Result<Vec<Issue>> {
-    let mut cmd = Command::new(gh);
-    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(github));
-    cmd.args([
-        "issue",
+    labels: &[&str],
+    lane: Option<&str>,
+) -> &'static str {
+    const REPLY: &str = "reply";
+    if lane.is_some() {
+        return REPLY;
+    }
+    let norm = |raw: &str| {
+        crate::task::OutputKind::parse(raw)
+            .map(|k| k.as_str())
+            .unwrap_or(REPLY)
+    };
+    if let Some(out) = cfg.label_policy(&labels.join(",")).output {
+        return norm(&out);
+    }
+    let has = |l: &str| {
+        let l = l.trim();
+        !l.is_empty() && labels.iter().any(|x| x.trim().eq_ignore_ascii_case(l))
+    };
+    let hub = &cfg.hub;
+    if hub.proof_labels.iter().any(|l| has(l)) || has(&hub.proof_class_label) {
+        return REPLY;
+    }
+    let coding = cfg.github.coding_labels.iter().any(|l| has(l))
+        || hub.coding_labels.iter().any(|l| has(l))
+        || has(&hub.coding_class_label);
+    if coding {
+        norm(&cfg.github.coding_output)
+    } else {
+        REPLY
+    }
+}
+
+/// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
+/// not return pull requests (gh 2.103+), so worker polling asks both and merges.
+fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
+    [
+        kind,
         "list",
         "--repo",
-        github,
+        repo,
         "--label",
         label,
         "--state",
@@ -206,24 +243,77 @@ async fn list_issues(
         "50",
         "--json",
         "number,title,body,labels",
-    ]);
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+/// Issues first, then PRs. Same number (shared GitHub number space) keeps
+/// the first title, fills an empty body, and takes the union of labels.
+fn merge_issues(issues: Vec<Issue>, prs: Vec<Issue>) -> Vec<Issue> {
+    let mut out = issues;
+    for pr in prs {
+        if let Some(existing) = out.iter_mut().find(|i| i.number == pr.number) {
+            for label in pr.labels {
+                if !existing.labels.iter().any(|l| l.name == label.name) {
+                    existing.labels.push(label);
+                }
+            }
+            if existing.body.as_deref().unwrap_or("").is_empty()
+                && pr.body.as_deref().is_some_and(|b| !b.is_empty())
+            {
+                existing.body = pr.body;
+            }
+        } else {
+            out.push(pr);
+        }
+    }
+    out.sort_by_key(|i| i.number);
+    out
+}
+
+async fn list_kind(
+    shared: &Shared,
+    cfg: &crate::config::Config,
+    gh: &str,
+    github: &str,
+    kind: &str,
+    label: &str,
+) -> Result<Vec<Issue>> {
+    let mut cmd = Command::new(gh);
+    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(github));
+    cmd.args(gh_labelled_list_args(kind, github, label));
     let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
         .await?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
     crate::gh_token::observe_gh(
         cfg,
         Some(&shared.config_path),
         Some(github),
         out.status.success(),
-        &String::from_utf8_lossy(&out.stderr),
-        &format!("issue list {github}"),
+        &stderr,
+        &format!("{kind} list {github}"),
     );
     if !out.status.success() {
         anyhow::bail!(
-            "gh issue list failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "gh {kind} list failed: {}",
+            crate::github_auth::redact_secrets(stderr.trim())
         );
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
+    serde_json::from_slice(&out.stdout).with_context(|| format!("parse gh {kind} list"))
+}
+
+async fn list_issues(
+    shared: &Shared,
+    cfg: &crate::config::Config,
+    gh: &str,
+    github: &str,
+    label: &str,
+) -> Result<Vec<Issue>> {
+    let issues = list_kind(shared, cfg, gh, github, "issue", label).await?;
+    let prs = list_kind(shared, cfg, gh, github, "pr", label).await?;
+    Ok(merge_issues(issues, prs))
 }
 
 pub(crate) fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
@@ -318,7 +408,12 @@ async fn ingest_comments(
         "gh api comments",
     );
     if !out.status.success() {
-        tracing::warn!(repo, number, "gh api comments failed: {}", stderr.trim());
+        tracing::warn!(
+            repo,
+            number,
+            "gh api comments failed: {}",
+            crate::github_auth::redact_secrets(stderr.trim())
+        );
         return Ok(());
     }
     let comments = parse_slurped_comments(&out.stdout)?;
@@ -799,5 +894,385 @@ cli = "/bin/true"
         let flat = parse_slurped_comments(slurped).unwrap();
         assert_eq!(flat.len(), 3);
         assert_eq!(flat[2].id, 3);
+    }
+
+    fn issue(dir: &std::path::Path, number: i64, labels: &str) {
+        let fake = dir.join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-issues.json"),
+            format!(r#"[{{"number":{number},"title":"T","body":"b","labels":[{labels}]}}]"#),
+        )
+        .unwrap();
+    }
+
+    const CODE_EXTRA: &str = r#"
+[[repo]]
+name = "acme"
+path = "/tmp/acme-output-test"
+github = "owner/acme"
+label = "atr:go,atr:code,atr:test,atr:m1:ios"
+"#;
+
+    #[tokio::test]
+    async fn coding_label_issue_gets_pr_output_not_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        issue(dir.path(), 7, r#"{"name":"atr:code"}"#);
+        let s = shared(dir.path(), CODE_EXTRA);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-7").unwrap().expect("coding task");
+        assert_eq!(t.output_kind, "pr", "atr:code must deliver a PR (#183)");
+        assert_eq!(t.workspace_kind, "git");
+    }
+
+    #[tokio::test]
+    async fn coding_output_branch_is_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        issue(dir.path(), 8, r#"{"name":"atr:code"}"#);
+        let extra = format!("coding_output = \"branch\"\n{CODE_EXTRA}");
+        let s = shared(dir.path(), &extra);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-8").unwrap().expect("coding task");
+        assert_eq!(t.output_kind, "branch");
+    }
+
+    #[tokio::test]
+    async fn proof_labels_keep_reply_output() {
+        for (n, labels, key) in [
+            (9, r#"{"name":"atr:go"}"#, "acme-9"),
+            (10, r#"{"name":"atr:test"}"#, "acme-10"),
+            (
+                11,
+                r#"{"name":"atr:m1:ios"},{"name":"atr:code"}"#,
+                "acme-11-ios",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            issue(dir.path(), n, labels);
+            let s = shared(dir.path(), CODE_EXTRA);
+            poll_once(&s).await.unwrap();
+            let t = s.db.get_task(key).unwrap().expect(key);
+            assert_eq!(t.output_kind, "reply", "{key} must not open a PR");
+        }
+    }
+
+    fn cfg_with(extra: &str) -> crate::config::Config {
+        crate::config::parse_config_toml(&format!(
+            r#"
+repo_path = "/tmp/r"
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn intake_output_kind_picks_by_label_class() {
+        let cfg = cfg_with("");
+        assert_eq!(intake_output_kind(&cfg, &["atr:code"], None), "pr");
+        assert_eq!(intake_output_kind(&cfg, &["ATR:Code"], None), "pr");
+        assert_eq!(intake_output_kind(&cfg, &["atr:go"], None), "reply");
+        assert_eq!(intake_output_kind(&cfg, &["atr:test"], None), "reply");
+        assert_eq!(intake_output_kind(&cfg, &[], None), "reply");
+        // A proof lane never opens a PR, even with a coding label.
+        assert_eq!(
+            intake_output_kind(&cfg, &["atr:code", "atr:m1:ios"], Some("ios")),
+            "reply"
+        );
+    }
+
+    #[test]
+    fn intake_output_kind_reads_hub_and_label_config() {
+        let cfg = cfg_with(
+            r#"
+[github]
+coding_labels = ["feature"]
+coding_output = "branch"
+[hub]
+intake_labels = ["atr:go", "atr:build", "atr:proof"]
+coding_labels = ["atr:build"]
+proof_labels = ["atr:proof"]
+coding_class_label = "class:code"
+[labels."atr:test"]
+output = "reply"
+[labels."needs:pr"]
+output = "pull-request"
+"#,
+        );
+        assert_eq!(intake_output_kind(&cfg, &["feature"], None), "branch");
+        assert_eq!(intake_output_kind(&cfg, &["atr:code"], None), "reply");
+        assert_eq!(intake_output_kind(&cfg, &["atr:build"], None), "branch");
+        assert_eq!(intake_output_kind(&cfg, &["class:code"], None), "branch");
+        // A proof label wins over a coding label.
+        assert_eq!(
+            intake_output_kind(&cfg, &["atr:build", "atr:proof"], None),
+            "reply"
+        );
+        // An explicit `[labels.<name>] output` wins over the class.
+        assert_eq!(
+            intake_output_kind(&cfg, &["feature", "atr:test"], None),
+            "reply"
+        );
+        assert_eq!(intake_output_kind(&cfg, &["needs:pr"], None), "pr");
+        assert_eq!(
+            intake_output_kind(&cfg, &["atr:go", "needs:pr"], None),
+            "pr"
+        );
+    }
+
+    #[test]
+    fn bad_intake_output_config_is_rejected() {
+        for extra in [
+            "[github]\ncoding_output = \"webhook\"\n",
+            "[github]\ncoding_output = \"nope\"\n",
+            "[labels.x]\noutput = \"triage\"\n",
+        ] {
+            let err = crate::config::parse_config_toml(&format!(
+                "repo_path = \"/tmp/r\"\n{extra}[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n"
+            ));
+            assert!(err.is_err(), "{extra} should fail");
+        }
+    }
+
+    fn make_issue(number: i64, title: &str, body: Option<&str>, labels: &[&str]) -> Issue {
+        Issue {
+            number,
+            title: title.into(),
+            body: body.map(Into::into),
+            labels: labels
+                .iter()
+                .map(|name| Label {
+                    name: (*name).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn merge_issues_unions_labels_keeps_first_title_and_sorts_by_number() {
+        let issues = vec![
+            make_issue(20, "issue 20", Some("ibody"), &["a", "b"]),
+            make_issue(10, "issue 10", None, &["x"]),
+        ];
+        let prs = vec![
+            make_issue(10, "pr 10", Some("pbody"), &["x", "y"]),
+            make_issue(15, "pr 15", Some("pr15"), &["z"]),
+        ];
+        let merged = merge_issues(issues, prs);
+        assert_eq!(
+            merged.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![10, 15, 20]
+        );
+        assert_eq!(merged[0].title, "issue 10");
+        assert_eq!(merged[0].body.as_deref(), Some("pbody"));
+        let labels: Vec<&str> = merged[0].labels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(labels, vec!["x", "y"]);
+
+        let issue_args = gh_labelled_list_args("issue", "o/r", "atr:m1:ios");
+        let pr_args = gh_labelled_list_args("pr", "o/r", "atr:m1:ios");
+        assert!(issue_args.starts_with(&["issue".into(), "list".into()]));
+        assert!(pr_args.starts_with(&["pr".into(), "list".into()]));
+        for args in [&issue_args, &pr_args] {
+            assert_eq!(
+                &args[2..],
+                &[
+                    "--repo",
+                    "o/r",
+                    "--label",
+                    "atr:m1:ios",
+                    "--state",
+                    "open",
+                    "--limit",
+                    "50",
+                    "--json",
+                    "number,title,body,labels",
+                ]
+            );
+        }
+    }
+
+    fn shared_with_pr_gh(dir: &std::path::Path, extra: &str) -> Arc<Shared> {
+        let s = shared(dir, extra);
+        let gh = dir.join("bin/gh");
+        let fake = dir.join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        let fake_s = fake.display().to_string().replace('\'', "'\\''");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+set -eu
+DIR='{fake}'
+printf '%s\n' "$*" >> "$DIR/gh-invocations.log"
+cmd="${{1:-}}"
+sub="${{2:-}}"
+if [ "$cmd" = "issue" ] && [ "$sub" = "list" ]; then
+  if [ -f "$DIR/gh-issues.json" ]; then cat "$DIR/gh-issues.json"; else echo '[]'; fi
+  exit 0
+fi
+if [ "$cmd" = "pr" ] && [ "$sub" = "list" ]; then
+  if [ -d "$DIR/gh-prs-by-label" ]; then
+    label=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--label" ]; then label="$a"; fi
+      prev="$a"
+    done
+    if [ -f "$DIR/gh-prs-by-label/$label.fail" ]; then
+      if [ -s "$DIR/gh-prs-by-label/$label.fail" ]; then
+        cat "$DIR/gh-prs-by-label/$label.fail" >&2
+      else
+        echo "fake-gh: pr list failed for $label" >&2
+      fi
+      exit 1
+    fi
+    if [ -f "$DIR/gh-prs-by-label/$label.json" ]; then
+      cat "$DIR/gh-prs-by-label/$label.json"
+    else
+      echo '[]'
+    fi
+    exit 0
+  fi
+  if [ -f "$DIR/gh-prs.json" ]; then cat "$DIR/gh-prs.json"; else echo '[]'; fi
+  exit 0
+fi
+if [ "$cmd" = "api" ]; then
+  if [ -f "$DIR/gh-comments.json" ]; then cat "$DIR/gh-comments.json"; else echo '[]'; fi
+  exit 0
+fi
+echo '[]'
+"#,
+                fake = fake_s
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        s
+    }
+
+    #[tokio::test]
+    async fn pr_lane_labels_create_lane_tasks_and_ingest_comments_when_issue_list_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("gh-issues.json"), "[]").unwrap();
+        std::fs::write(
+            fake.join("gh-prs.json"),
+            r#"[{"number":347,"title":"Add proof PR","body":"pr body","labels":[{"name":"atr:m1:ios"},{"name":"atr:m1:android"},{"name":"atr:test"}]}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("gh-comments.json"),
+            r#"[{"id":101,"body":"check dark mode","user":{"login":"alice","type":"User"}}]"#,
+        )
+        .unwrap();
+        let s = shared_with_pr_gh(dir.path(), LANE_EXTRA);
+        poll_once(&s).await.unwrap();
+
+        for (key, expected_lane) in [("acme-347-ios", "ios"), ("acme-347-android", "android")] {
+            let t = s.db.get_task(key).unwrap().expect(key);
+            assert_eq!(t.issue, Some(347));
+            let labels: Vec<&str> = t.labels.split(',').map(str::trim).collect();
+            assert!(labels.contains(&"atr:test"), "{key}: {labels:?}");
+            let msgs = s.db.pending_messages(key).unwrap();
+            assert!(
+                msgs[0]
+                    .body
+                    .contains(&format!("only the {expected_lane} proof lane")),
+                "{key}: {:?}",
+                msgs[0].body
+            );
+            assert!(
+                msgs.iter()
+                    .any(|m| m.source == "github-comment" && m.body.contains("check dark mode")),
+                "{key}: {msgs:?}"
+            );
+        }
+
+        let log = gh_log(dir.path());
+        assert!(log.contains("issue list"), "{log}");
+        assert!(log.contains("pr list"), "{log}");
+        assert!(
+            log.contains("api repos/owner/acme/issues/347/comments"),
+            "{log}"
+        );
+
+        poll_once(&s).await.unwrap();
+        assert_eq!(s.db.list_tasks().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn issues_and_prs_merge_without_duplicates_and_preserve_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-issues.json"),
+            r#"[
+                {"number":10,"title":"Issue 10","body":"ibody","labels":[{"name":"atr:m1:ios"},{"name":"atr:test"}]},
+                {"number":20,"title":"Issue 20","body":"i20","labels":[{"name":"atr:m1"}]}
+            ]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("gh-prs.json"),
+            r#"[
+                {"number":10,"title":"PR 10","body":"pbody","labels":[{"name":"atr:m1:ios"},{"name":"atr:m1:android"}]},
+                {"number":15,"title":"PR 15","body":"p15","labels":[{"name":"atr:m1:ios"}]}
+            ]"#,
+        )
+        .unwrap();
+        let s = shared_with_pr_gh(dir.path(), LANE_EXTRA);
+        poll_once(&s).await.unwrap();
+
+        let mut keys = task_keys(&s);
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["acme-10-android", "acme-10-ios", "acme-15-ios", "acme-20"]
+        );
+        for key in ["acme-10-ios", "acme-10-android"] {
+            let t = s.db.get_task(key).unwrap().expect(key);
+            assert_eq!(t.title, "Issue 10");
+            let labels: Vec<&str> = t.labels.split(',').map(str::trim).collect();
+            assert_eq!(
+                labels.iter().filter(|l| **l == "atr:m1:ios").count(),
+                1,
+                "{key}: {labels:?}"
+            );
+            assert!(labels.contains(&"atr:test"), "{key}: {labels:?}");
+            assert!(labels.contains(&"atr:m1:android"), "{key}: {labels:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pr_list_failure_keeps_other_labels_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let by = dir.path().join("fake/gh-prs-by-label");
+        std::fs::create_dir_all(&by).unwrap();
+        std::fs::write(by.join("for:agnt.json"), issue_json(7, &["for:agnt"])).unwrap();
+        let fake_token = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
+        std::fs::write(by.join("for:atr.fail"), format!("bad token {fake_token}\n")).unwrap();
+
+        let s = shared_with_pr_gh(
+            dir.path(),
+            &repo_block("demo", "owner/demo", "for:atr,for:agnt"),
+        );
+        let cfg = s.config.read().unwrap().clone();
+        let gh = cfg.github.cli.clone();
+        let repo = cfg.enabled_watch_repos().remove(0);
+        let err = poll_repo(&s, &cfg, &gh, &repo).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("gh pr list failed"), "{msg}");
+        assert!(!msg.contains(&fake_token), "{msg}");
+        assert_eq!(task_keys(&s), vec!["demo-7"]);
     }
 }

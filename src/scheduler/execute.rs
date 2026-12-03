@@ -3,7 +3,24 @@ use super::*;
 pub(super) async fn run_claimed(
     shared: Arc<Shared>,
     key: String,
+    provider: Provider,
+) -> Result<()> {
+    run_claimed_with_proof_timings(
+        shared,
+        key,
+        provider,
+        crate::proof_evidence::DEFAULT_STOP_GRACE,
+        crate::proof_evidence::DEFAULT_POLL_INTERVAL,
+    )
+    .await
+}
+
+pub(super) async fn run_claimed_with_proof_timings(
+    shared: Arc<Shared>,
+    key: String,
     mut provider: Provider,
+    proof_stop_grace: Duration,
+    proof_poll_interval: Duration,
 ) -> Result<()> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let assistant = crate::telegram::is_assistant_key(&key);
@@ -487,7 +504,26 @@ pub(super) async fn run_claimed(
     } else {
         cfg.liveness_paths_for(&task)
     };
-    let result = runner::run_cli(
+    let pre_run_tests = if !assistant
+        && !task.check_only
+        && ws_kind == crate::task::WorkspaceKind::Git
+        && is_cap_same_session_retry(resume_delta, &prior, &provider.name, session.as_deref())
+    {
+        let vrepo = crate::verify::workspace_repo(&task, &repo, &wt);
+        if cfg.verify.enabled
+            && !cfg.dry_run
+            && !crate::verify::commands_for(&cfg, vrepo, &wt).is_empty()
+            && !crate::verify::skip_protect(&cfg.verify, &task)
+        {
+            let globs = crate::verify::test_globs_for(&cfg, vrepo, &wt);
+            Some(crate::verify::PreRunTestSnapshot::capture(&wt, globs))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let result = runner::run_cli_with_options(
         &shared.db,
         &cfg,
         &provider,
@@ -509,6 +545,9 @@ pub(super) async fn run_claimed(
         dir_workspace,
         &files_dir,
         &liveness_paths,
+        Duration::from_secs(120),
+        proof_stop_grace,
+        proof_poll_interval,
     )
     .await;
 
@@ -787,25 +826,34 @@ pub(super) async fn run_claimed(
     {
         let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
         Some(
-            crate::verify::run(&cfg, &shared.db, &key, &repo, &wt, run_id, &task_now)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(task = %key, "verify: {e:#}");
-                    crate::verify::VerifyRun {
-                        skipped: false,
+            crate::verify::run_with_pre_run(
+                &cfg,
+                &shared.db,
+                &key,
+                &repo,
+                &wt,
+                run_id,
+                &task_now,
+                pre_run_tests.as_ref(),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(task = %key, "verify: {e:#}");
+                crate::verify::VerifyRun {
+                    skipped: false,
+                    passed: false,
+                    checks: vec![crate::db::VerifyCheck {
+                        command: "(verify)".into(),
                         passed: false,
-                        checks: vec![crate::db::VerifyCheck {
-                            command: "(verify)".into(),
-                            passed: false,
-                            exit_code: -1,
-                            duration_ms: 0,
-                            output: format!("{e:#}"),
-                            recorded: crate::db::now_rfc3339(),
-                        }],
-                        tests_modified: Vec::new(),
-                        reason: None,
-                    }
-                }),
+                        exit_code: -1,
+                        duration_ms: 0,
+                        output: format!("{e:#}"),
+                        recorded: crate::db::now_rfc3339(),
+                    }],
+                    tests_modified: Vec::new(),
+                    reason: None,
+                }
+            }),
         )
     } else {
         None
@@ -1161,6 +1209,41 @@ pub(super) async fn run_claimed(
             );
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
         }
+        o if o == crate::config::PROOF_HARD_FAIL_OUTCOME => {
+            shared.db.set_stall_retries(&key, 0)?;
+            shared.db.clear_retry(&key)?;
+            shared.db.set_tried(&key, None)?;
+            let report = if result.snippet.trim().is_empty() {
+                "proof hard flow failure recorded in evidence".to_string()
+            } else {
+                result.snippet.clone()
+            };
+            let deliver_report = matches!(
+                output_kind,
+                crate::task::OutputKind::Reply
+                    | crate::task::OutputKind::Text
+                    | crate::task::OutputKind::Webhook
+                    | crate::task::OutputKind::IssueComment
+            );
+            if deliver_report {
+                if let Err(e) = crate::output::finalize_with_text(&shared, &key, Some(&report)) {
+                    tracing::warn!(task = %key, "proof hard fail output delivery: {e:#}");
+                    let _ = crate::output::capture_with(&shared, &key, Some(&report));
+                }
+            } else {
+                let _ = crate::output::capture_with(&shared, &key, Some(&report));
+            }
+            shared.db.set_status(&key, "failed")?;
+            let summary = crate::status::first_line(&report, 180);
+            notify_run(
+                &shared,
+                &cfg,
+                notify::Event::Failed,
+                &format!("failed {key} provider={} ({summary})", provider.name),
+                &task,
+            );
+            notify_held_dependents(&shared, &cfg, &key, task.shadow);
+        }
         _ => {
             if try_transient_retry(&shared, &cfg, &key, &task, &provider, &result, run_id)? {
                 if result.classified == Some(ErrorClass::Server)
@@ -1193,7 +1276,11 @@ pub(super) async fn run_claimed(
             }
         }
     }
-    if final_outcome != "success" && noop.is_none() && !task.check_only {
+    if final_outcome != "success"
+        && final_outcome != crate::config::PROOF_HARD_FAIL_OUTCOME
+        && noop.is_none()
+        && !task.check_only
+    {
         let _ = crate::output::capture(&shared, &key);
     }
     if assistant {
@@ -1419,6 +1506,29 @@ pub(super) fn record_run_usage(
         &raw,
     )?;
     db.set_usage_resume(run_id, is_resume)
+}
+
+/// True when this run is resuming the same provider session directly after
+/// a `run_timeout` wall-clock cap hit.
+pub(super) fn is_cap_same_session_retry(
+    resume_delta: bool,
+    prior: &[crate::db::RunRow],
+    provider_name: &str,
+    session: Option<&str>,
+) -> bool {
+    if !resume_delta {
+        return false;
+    }
+    let Some(last) = prior.last() else {
+        return false;
+    };
+    last.outcome.as_deref() == Some(crate::config::RUN_TIMEOUT_OUTCOME)
+        && last.provider == provider_name
+        && last
+            .session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_none_or(|sid| Some(sid) == session)
 }
 
 /// Low-cache warning is only meaningful after a session has had a successful

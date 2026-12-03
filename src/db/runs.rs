@@ -448,6 +448,22 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Latest run per `task_key` in a single query (avoids N+1 on `/status` and `/dashboard.json`).
+    pub fn latest_runs_by_task(&self) -> Result<std::collections::HashMap<String, RunRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_SELECT} FROM runs \
+             WHERE id IN (SELECT MAX(id) FROM runs GROUP BY task_key)"
+        ))?;
+        let rows = stmt.query_map([], row_to_run)?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let r = row?;
+            map.insert(r.task_key.clone(), r);
+        }
+        Ok(map)
+    }
+
     pub fn start_turn(&self, run_id: i64, task_key: &str) -> Result<i64> {
         let conn = self.lock();
         conn.execute(

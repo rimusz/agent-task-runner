@@ -7,6 +7,12 @@
 //! recorded pids. A configured lock is stale when its pid is dead or its
 //! `owner` task is terminal or missing; `/status`, self-heal, and the gc tick
 //! then stop those pids and remove the directory.
+//!
+//! The `owner` string is host-written and is not trusted on its own. A lock
+//! whose pid (or any listed pid) belongs to a live atr run, meaning an open
+//! run's CLI pid or one of its descendants, is never reaped, whatever the owner
+//! says (#181). atr exports `ATR_TASK_KEY` to the CLI so host scripts can write
+//! the real task key as the owner.
 
 use crate::config::Config;
 use crate::db::Db;
@@ -181,6 +187,11 @@ pub fn release_for_task(cfg: &Config, key: &str) {
 }
 
 fn release_locked(cfg: &Config, key: &str) {
+    release_locked_with(cfg, key, None);
+}
+
+/// `db` set: skip pids that belong to another task's live run (sweep paths).
+fn release_locked_with(cfg: &Config, key: &str, db: Option<&Db>) {
     let mut attr = load_attr(cfg, key);
     let path = &cfg.host.runner_lock_path;
     let mut owned = false;
@@ -206,7 +217,16 @@ fn release_locked(cfg: &Config, key: &str) {
             }
         }
     }
-    stop_pids(key, &attr, cfg.kill_grace);
+    if let Some(db) = db {
+        let live = live_run_pids(db);
+        drop_live(&mut attr, &live, Some(key), key, "abandoned");
+    }
+    let reason = if db.is_some() {
+        "abandoned"
+    } else {
+        "task-end"
+    };
+    stop_pids(key, reason, &attr, cfg.kill_grace);
     if owned {
         remove_if_owner(path, key);
     }
@@ -217,11 +237,14 @@ fn release_locked(cfg: &Config, key: &str) {
 /// so this answer still reports `stale=true` for the directory that was just cleared.
 pub fn status_snapshot(db: &Db, cfg: &Config) -> RunnerLock {
     let _g = lock_ops();
-    let snap = classify(db, &cfg.host.runner_lock_path);
-    if snap.stale {
+    let verdict = assess(db, &cfg.host.runner_lock_path);
+    if let Some(hit) = &verdict.blocked {
+        report_blocked(cfg, db, &verdict.lock, hit);
+    }
+    if verdict.lock.stale {
         clean_stale_locked(cfg, db);
     }
-    snap
+    verdict.lock
 }
 
 /// Reap persisted pids whose task is no longer in flight, then clear a stale lock.
@@ -229,8 +252,11 @@ pub fn maintain(cfg: &Config, db: &Db) {
     let _g = lock_ops();
     reap_abandoned_locked(cfg, db);
     sweep_releasing_for(cfg);
-    let snap = classify(db, &cfg.host.runner_lock_path);
-    if snap.stale {
+    let verdict = assess(db, &cfg.host.runner_lock_path);
+    if let Some(hit) = &verdict.blocked {
+        report_blocked(cfg, db, &verdict.lock, hit);
+    }
+    if verdict.lock.stale {
         clean_stale_locked(cfg, db);
     }
 }
@@ -283,7 +309,7 @@ fn reap_abandoned_locked(cfg: &Config, db: &Db) {
         if task_run_live(db, &key) {
             continue;
         }
-        release_locked(cfg, &key);
+        release_locked_with(cfg, &key, Some(db));
     }
 }
 
@@ -330,10 +356,31 @@ fn fate(db: &Db, owner: Option<&str>) -> Fate {
     }
 }
 
+/// A lock pid that belongs to a live atr run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveHit {
+    pid: u32,
+    task: String,
+    pids: Vec<u32>,
+}
+
+struct Verdict {
+    lock: RunnerLock,
+    /// Set when the lock looked stale but a listed pid is in a live run.
+    blocked: Option<LiveHit>,
+}
+
 fn classify(db: &Db, path: &Path) -> RunnerLock {
+    assess(db, path).lock
+}
+
+fn assess(db: &Db, path: &Path) -> Verdict {
     let mut lock = crate::hostcaps::runner_lock(path);
     if !lock.configured {
-        return lock;
+        return Verdict {
+            lock,
+            blocked: None,
+        };
     }
     match fate(db, lock.owner.as_deref()) {
         Fate::Terminal | Fate::Missing => {
@@ -342,7 +389,128 @@ fn classify(db: &Db, path: &Path) -> RunnerLock {
         }
         Fate::Live | Fate::Unknown | Fate::None => {}
     }
-    lock
+    let mut blocked = None;
+    if lock.stale {
+        if let Some(hit) = live_hit(db, path) {
+            lock.held = true;
+            lock.stale = false;
+            blocked = Some(hit);
+        }
+    }
+    Verdict { lock, blocked }
+}
+
+/// The first lock pid that is a live run's CLI or one of its descendants.
+fn live_hit(db: &Db, path: &Path) -> Option<LiveHit> {
+    let meta = read_meta(path)?;
+    if meta.pids.is_empty() {
+        return None;
+    }
+    let live = live_run_pids(db);
+    meta.pids.iter().find_map(|pid| {
+        live.get(pid).map(|task| LiveHit {
+            pid: *pid,
+            task: task.clone(),
+            pids: meta.pids.clone(),
+        })
+    })
+}
+
+/// Pid -> task key for every open run whose CLI is alive, plus its descendants.
+fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    let Ok(runs) = db.open_runs() else {
+        return out;
+    };
+    for run in runs {
+        let Some(pid) = run.pid.and_then(|p| u32::try_from(p).ok()) else {
+            continue;
+        };
+        if pid <= 1 || !crate::db::pid_alive(i64::from(pid)) {
+            continue;
+        }
+        out.entry(pid).or_insert_with(|| run.task_key.clone());
+        for child in crate::runner::descendant_pids(pid) {
+            out.entry(child).or_insert_with(|| run.task_key.clone());
+        }
+    }
+    out
+}
+
+/// Remove pids owned by a live run (other than `own`) from a kill set.
+fn drop_live(
+    attr: &mut BTreeMap<u32, Option<String>>,
+    live: &BTreeMap<u32, String>,
+    own: Option<&str>,
+    owner: &str,
+    reason: &str,
+) {
+    let skipped: Vec<(u32, String)> = attr
+        .keys()
+        .filter_map(|pid| {
+            live.get(pid)
+                .filter(|task| own != Some(task.as_str()))
+                .map(|task| (*pid, task.clone()))
+        })
+        .collect();
+    for (pid, task) in skipped {
+        attr.remove(&pid);
+        tracing::warn!(
+            owner = %owner,
+            reason,
+            pid,
+            live_task = %task,
+            "runner lock reap skipped pid of a live run"
+        );
+    }
+}
+
+const BLOCKED_META: &str = "runner_lock_live_block";
+
+/// Log and alert (once per lock state) when a stale-looking lock was spared
+/// because it lists a live run's pid. This is the case that killed the CLI in #181.
+fn report_blocked(cfg: &Config, db: &Db, lock: &RunnerLock, hit: &LiveHit) {
+    let owner = lock.owner.clone().unwrap_or_default();
+    let list = join_pids(&hit.pids);
+    tracing::warn!(
+        owner = %owner,
+        pids = %list,
+        live_pid = hit.pid,
+        live_task = %hit.task,
+        path = %cfg.host.runner_lock_path.display(),
+        "runner lock not reaped: a listed pid belongs to a live run"
+    );
+    let sig = format!("{owner}|{list}|{}", hit.task);
+    if db.meta_get(BLOCKED_META).ok().flatten().as_deref() == Some(sig.as_str()) {
+        return;
+    }
+    let _ = db.meta_set(BLOCKED_META, &sig);
+    let msg = format!(
+        "runner lock reap blocked: owner '{owner}' is not a live task, but pid {} belongs to live run {} (pids {list}). Host lock scripts should write $ATR_TASK_KEY as the owner.",
+        hit.pid, hit.task
+    );
+    alert(cfg, "runner_lock_live_block", &msg);
+}
+
+fn alert(cfg: &Config, kind: &str, msg: &str) {
+    crate::notify::notify(&cfg.telegram, msg);
+    if cfg.notify.command.is_empty() {
+        return;
+    }
+    let hook = cfg.notify.clone();
+    let kind = kind.to_string();
+    let message = msg.to_string();
+    let extra = vec![("ATR_ALERT_SOURCE", "runner_lock".to_string())];
+    std::thread::spawn(move || {
+        crate::gh_token::run_hook(&hook, &kind, &message, &extra);
+    });
+}
+
+fn join_pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn clean_stale_locked(cfg: &Config, db: &Db) {
@@ -363,6 +531,13 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
         "runner lock stale"
     );
     if let Some(meta) = read_meta(path) {
+        tracing::warn!(
+            reason,
+            owner = %owner,
+            pids = %join_pids(&meta.pids),
+            path = %path.display(),
+            "runner lock reap"
+        );
         let protected = protected_pids();
         let mut attr = BTreeMap::new();
         for pid in meta.pids {
@@ -379,7 +554,11 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
                 note(&mut attr, pid, &protected);
             }
         }
-        stop_pids(&owner, &attr, cfg.kill_grace);
+        // Belt and braces: `assess` already spares a lock that lists a live
+        // run's pid, but a listener or descendant can still land in a live run.
+        let live = live_run_pids(db);
+        drop_live(&mut attr, &live, None, &owner, reason);
+        stop_pids(&owner, reason, &attr, cfg.kill_grace);
     }
     let again = classify(db, path);
     if again.stale && again.owner.clone().unwrap_or_default() == owner {
@@ -387,7 +566,7 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
     }
 }
 
-fn stop_pids(key: &str, attr: &BTreeMap<u32, Option<String>>, grace: Duration) {
+fn stop_pids(key: &str, reason: &str, attr: &BTreeMap<u32, Option<String>>, grace: Duration) {
     let protected = protected_pids();
     let mut kill = Vec::new();
     for (pid, ident) in attr {
@@ -412,12 +591,8 @@ fn stop_pids(key: &str, attr: &BTreeMap<u32, Option<String>>, grace: Duration) {
     if kill.is_empty() {
         return;
     }
-    let list = kill
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    tracing::info!(task = %key, pids = %list, "stopped task dev server");
+    let list = join_pids(&kill);
+    tracing::info!(task = %key, owner = %key, reason, pids = %list, "stopped task dev server");
     crate::runner::reap_leftovers_now(&kill, grace);
 }
 
@@ -1473,6 +1648,88 @@ except Exception:
         assert!(!logs.contains("runner lock stale"), "{logs}");
         assert!(w.lock.is_dir());
         assert!(crate::db::pid_alive(i64::from(pid)));
+    }
+
+    /// #181: a host script took the lock with owner `atr-proof` (not a task)
+    /// and wrote the live CLI pid as `task_pid`. The sweep must not reap it.
+    #[test]
+    fn non_task_owner_with_live_run_pid_is_not_reaped() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "running").unwrap();
+        let run_id = w.shared.db.start_run(&w.key, "claude", "").unwrap();
+        let cli = spawn_sleeper(&w.kills);
+        w.shared.db.set_run_pid(run_id, cli).unwrap();
+        let metro = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", cli, &[metro]);
+        let logs = capture_logs(|| {
+            let snap = status_snapshot(&w.shared.db, &w.cfg);
+            assert!(snap.held && !snap.stale, "{snap:?}");
+            maintain(&w.cfg, &w.shared.db);
+            maintain(&w.cfg, &w.shared.db);
+        });
+        assert!(crate::db::pid_alive(i64::from(cli)), "live CLI was killed");
+        assert!(crate::db::pid_alive(i64::from(metro)));
+        assert!(w.lock.is_dir());
+        assert!(!logs.contains("stopped task dev server"), "{logs}");
+        assert!(
+            logs.contains("runner lock not reaped: a listed pid belongs to a live run"),
+            "{logs}"
+        );
+        assert!(logs.contains("atr-proof"), "{logs}");
+        assert_eq!(
+            w.shared.db.meta_get(BLOCKED_META).unwrap().as_deref(),
+            Some(
+                format!(
+                    "atr-proof|{}|{}",
+                    join_pids(&{
+                        let mut v = vec![cli, metro];
+                        v.sort_unstable();
+                        v
+                    }),
+                    w.key
+                )
+                .as_str()
+            )
+        );
+
+        // Once the run ends the same lock is stale and is reaped, with a log line.
+        w.shared.db.finish_run(run_id, "success", Some(0)).unwrap();
+        let logs = capture_logs(|| maintain(&w.cfg, &w.shared.db));
+        assert!(logs.contains("runner lock reap"), "{logs}");
+        assert!(logs.contains("terminal-owner"), "{logs}");
+        wait_dead(cli);
+        wait_dead(metro);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn stale_sweep_skips_listener_of_a_live_run() {
+        let w = world("exit0", true, fast());
+        w.shared
+            .db
+            .upsert_task("other-task", "not-a-configured-repo", None)
+            .unwrap();
+        let run_id = w.shared.db.start_run("other-task", "claude", "").unwrap();
+        let cli = spawn_sleeper(&w.kills);
+        w.shared.db.set_run_pid(run_id, cli).unwrap();
+        let live = live_run_pids(&w.shared.db);
+        assert_eq!(live.get(&cli).map(String::as_str), Some("other-task"));
+        let mut attr = BTreeMap::new();
+        attr.insert(cli, pid_identity(cli));
+        attr.insert(4_000_000, None);
+        drop_live(&mut attr, &live, None, "atr-proof", "terminal-owner");
+        assert!(!attr.contains_key(&cli));
+        assert!(attr.contains_key(&4_000_000));
+        let mut own = BTreeMap::new();
+        own.insert(cli, None);
+        drop_live(
+            &mut own,
+            &live,
+            Some("other-task"),
+            "other-task",
+            "task-end",
+        );
+        assert!(own.contains_key(&cli), "a task may still reap its own pids");
     }
 
     #[test]

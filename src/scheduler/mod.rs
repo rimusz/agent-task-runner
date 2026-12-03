@@ -49,8 +49,8 @@ use review::{maybe_review, ReviewAfter};
 use dispatch::{order_runnable, repo_inflight_count};
 #[cfg(test)]
 use execute::{
-    ensure_session, interrupted_session_resumable, prepare_pool_slot, record_run_usage,
-    should_warn_low_cache,
+    ensure_session, interrupted_session_resumable, is_cap_same_session_retry, prepare_pool_slot,
+    record_run_usage, run_claimed_with_proof_timings, should_warn_low_cache,
 };
 #[cfg(test)]
 use failover::{settle_no_provider, waiting_on_cooldown};

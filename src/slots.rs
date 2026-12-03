@@ -121,6 +121,10 @@ fn exempt(task: &Task) -> bool {
         || task.role == "plan"
 }
 
+pub(crate) fn is_proof_lane(cfg: &Config, task: &Task) -> bool {
+    !exempt(task) && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
+}
+
 fn is_testing(cfg: &Config, task: &Task) -> bool {
     if proof_label(cfg, task) || crate::hub::is_proof_key(&task.key) {
         return true;

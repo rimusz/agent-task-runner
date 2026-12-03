@@ -5,6 +5,7 @@
 //! tests run with no network. See `docs/HUB.md`.
 
 mod io;
+pub mod placement;
 mod policy;
 
 #[cfg(test)]
@@ -13,7 +14,7 @@ mod tests;
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
-    decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
+    cycle_age, decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
     proof_lane_sha_token, verdict, view_for, wake_message, Avail, Decision, LaneOutcome, Pick,
     ProofLaneKey, WorkerView,
 };
@@ -45,11 +46,13 @@ pub(super) const OBSERVED_LIVE: [&str; 4] = ["needs_attention", "running", "queu
 /// the hub might have missed while the task was in flight.
 pub(super) const OBSERVED_FRESH_HOURS: i64 = 24;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HubIssue {
     pub number: i64,
     pub title: String,
     pub labels: Vec<String>,
+    /// Head commit SHA for pull requests; empty for plain issues.
+    pub head_sha: String,
 }
 
 impl HubIssue {
@@ -61,6 +64,11 @@ impl HubIssue {
 pub trait GhApi {
     /// Open issues of `repo` (`owner/name`) that carry `label`.
     fn list(&self, repo: &str, label: &str) -> Result<Vec<HubIssue>>;
+    /// Current labels and (for PRs) head commit SHA for one open issue/PR.
+    /// Returns `Ok(None)` if closed/merged or unavailable.
+    fn inspect(&self, _repo: &str, _issue: i64) -> Result<Option<HubIssue>> {
+        Ok(None)
+    }
     /// One edit: add and remove labels together.
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()>;
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()>;
@@ -92,8 +100,22 @@ pub struct Hub<'a> {
     pub cfg: &'a Config,
     pub db: &'a Db,
     pub env: Env<'a>,
+    pub memo: &'a placement::Memo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailKind {
+    TaskOrWorker,
+    AckTimeout,
+    ReassignRequested,
+}
+
+fn short_sha(sha: &str) -> &str {
+    let s = sha.trim();
+    &s[..s.len().min(7)]
+}
+
+type WakeRecord = (String, String, i64);
 type Statuses = HashMap<String, Option<Value>>;
 
 impl Hub<'_> {
@@ -162,6 +184,16 @@ impl Hub<'_> {
             return Ok(0);
         }
         let statuses = self.fetch_all();
+        if let Ok((ws, views)) = self.views(&statuses) {
+            self.memo.note_workers(
+                ws.iter()
+                    .zip(&views)
+                    .map(|(w, v)| placement::worker_json(&w.name, v, &self.cfg.hub))
+                    .collect(),
+            );
+        }
+        let watched_slugs: HashSet<String> = repos.iter().map(|r| r.github.clone()).collect();
+        let mut seen: HashSet<(String, i64)> = HashSet::new();
         for repo in repos {
             let mut issues: Vec<HubIssue> = Vec::new();
             for label in &self.cfg.hub.intake_labels {
@@ -180,6 +212,7 @@ impl Hub<'_> {
             }
             issues.sort_by_key(|i| i.number);
             for issue in issues {
+                seen.insert((repo.github.clone(), issue.number));
                 match self.claim(&repo.github, &issue, &statuses) {
                     Ok(true) => claimed += 1,
                     Ok(false) => {}
@@ -189,6 +222,80 @@ impl Hub<'_> {
                 }
             }
         }
+        // Pass 2: inspect open hub-claimed cycles not returned by intake_labels
+        // (e.g., intake label removed on claim, per-host worker labels added,
+        // or new head SHA pushed to a PR).
+        let mut open_cycles: Vec<(String, i64)> = Vec::new();
+        for l in self.db.hub_active_lanes()? {
+            if watched_slugs.contains(&l.repo)
+                && !seen.contains(&(l.repo.clone(), l.issue))
+                && !open_cycles.iter().any(|x| x.0 == l.repo && x.1 == l.issue)
+            {
+                open_cycles.push((l.repo, l.issue));
+            }
+        }
+        for (repo, issue_num) in open_cycles {
+            let lanes = self.db.hub_lanes_for(&repo, issue_num)?;
+            if lanes.is_empty()
+                || verdict(&lanes).is_some()
+                || lanes.iter().all(|l| l.intake.is_empty())
+            {
+                continue;
+            }
+            let issue = match self.env.gh.inspect(&repo, issue_num) {
+                Ok(Some(i)) => i,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::debug!(%repo, issue = issue_num, "hub inspect failed: {e:#}");
+                    continue;
+                }
+            };
+            let Some(reason) = self.detect_cycle_change(&lanes, &issue) else {
+                continue;
+            };
+            let old_intake = lanes[0].intake.clone();
+            let old_kind = lanes[0].kind.clone();
+            if reason.starts_with("new head sha")
+                || !self.new_explicit_worker_labels(&lanes, &issue).is_empty()
+            {
+                match self.claim_with_intake(
+                    &repo,
+                    &issue,
+                    &statuses,
+                    Some((&old_intake, &old_kind)),
+                ) {
+                    Ok(true) => claimed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(%repo, issue = issue_num, "hub re-claim failed: {e:#}");
+                    }
+                }
+            } else if self.cfg.hub.intake_labels.iter().any(|l| issue.has(l)) {
+                match self.claim(&repo, &issue, &statuses) {
+                    Ok(true) => claimed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(%repo, issue = issue_num, "hub re-claim failed: {e:#}");
+                    }
+                }
+            } else {
+                // Hub labels were stripped and nothing asks for work: close the old cycle.
+                let _ = self
+                    .db
+                    .hub_record_event(&repo, issue_num, "", "cycle_superseded", &reason);
+                tracing::info!(%repo, issue = issue_num, %reason, "hub: labels removed; closing open cycle");
+                let stale_labels: Vec<String> = lanes
+                    .iter()
+                    .map(|l| l.label.clone())
+                    .filter(|l| !l.is_empty() && issue.has(l))
+                    .collect();
+                let _ = self.db.hub_reset_issue(&repo, issue_num);
+                if let Err(e) = self.edit_labels_if_any(&repo, issue_num, &[], &stale_labels) {
+                    tracing::warn!(%repo, issue = issue_num, "hub: remove stale labels failed: {e:#}");
+                }
+            }
+        }
+        self.memo.retain_waits(&watched_slugs, &seen);
         Ok(claimed)
     }
 
@@ -314,7 +421,7 @@ impl Hub<'_> {
             .find(|l| l.eq_ignore_ascii_case(class))
             .cloned()
             .unwrap_or_else(|| class.to_string());
-        self.env.gh.edit(repo, issue, &[], &[shown])?;
+        self.edit_labels_if_any(repo, issue, &[], &[shown])?;
         self.db.hub_note(repo, issue, "class_release", &cycle)?;
         tracing::info!(
             repo,
@@ -325,20 +432,330 @@ impl Hub<'_> {
         Ok(())
     }
 
+    fn edit_labels_if_any(
+        &self,
+        repo: &str,
+        issue: i64,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<()> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        self.env.gh.edit(repo, issue, add, remove)
+    }
+
+    fn is_sig_label(&self, label: &str) -> bool {
+        label.trim().to_ascii_lowercase().starts_with("atr:") || self.is_hub_class_label(label)
+    }
+
+    fn hub_label_sig(&self, labels: &[String]) -> String {
+        let mut out: Vec<String> = labels
+            .iter()
+            .filter(|l| self.is_sig_label(l))
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out.join(",")
+    }
+
+    fn expected_labels_sig(&self, lanes: &[HubLane]) -> String {
+        if let Some(sig) = lanes.iter().find_map(|l| {
+            let s = l.labels_sig.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }) {
+            return sig;
+        }
+        if lanes.iter().all(|l| l.intake.is_empty()) {
+            return String::new();
+        }
+        let mut labels: Vec<String> = lanes
+            .iter()
+            .map(|l| l.label.clone())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if let Some(first) = lanes.first() {
+            let class = self.class_for_kind(&first.kind);
+            if !class.is_empty() {
+                labels.push(class.to_string());
+            }
+        }
+        self.hub_label_sig(&labels)
+    }
+
+    fn post_edit_labels(current: &[String], add: &[String], remove: &[String]) -> Vec<String> {
+        let mut labels: Vec<String> = current
+            .iter()
+            .filter(|l| !remove.iter().any(|r| r.eq_ignore_ascii_case(l)))
+            .cloned()
+            .collect();
+        for a in add {
+            if !labels.iter().any(|l| l.eq_ignore_ascii_case(a)) {
+                labels.push(a.clone());
+            }
+        }
+        labels
+    }
+
+    fn update_sig_after_move(
+        &self,
+        repo: &str,
+        issue: i64,
+        old_label: &str,
+        new_label: &str,
+    ) -> Result<()> {
+        let lanes = self.db.hub_lanes_for(repo, issue)?;
+        let expected = self.expected_labels_sig(&lanes);
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let mut labels: Vec<String> = expected
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.eq_ignore_ascii_case(old_label) {
+                    new_label.to_string()
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect();
+        if new_label.is_empty() {
+            labels.retain(|s| !s.eq_ignore_ascii_case(old_label));
+        } else if !labels.iter().any(|s| s.eq_ignore_ascii_case(new_label)) {
+            labels.push(new_label.to_string());
+        }
+        let sig = self.hub_label_sig(&labels);
+        self.db.hub_set_labels_sig(repo, issue, &sig)
+    }
+
+    fn detect_cycle_change(&self, lanes: &[HubLane], issue: &HubIssue) -> Option<String> {
+        let old_sha = lanes
+            .iter()
+            .find_map(|l| (!l.head_sha.is_empty()).then_some(l.head_sha.as_str()))
+            .unwrap_or("");
+        if !old_sha.is_empty()
+            && !issue.head_sha.is_empty()
+            && !old_sha.eq_ignore_ascii_case(&issue.head_sha)
+        {
+            return Some(format!(
+                "new head sha {} -> {}",
+                short_sha(old_sha),
+                short_sha(&issue.head_sha)
+            ));
+        }
+        let expected = self.expected_labels_sig(lanes);
+        let current = self.hub_label_sig(&issue.labels);
+        if !expected.is_empty() && current != expected {
+            return Some(format!("label change ({expected} -> {current})"));
+        }
+        None
+    }
+
+    fn explicit_worker_labels(
+        &self,
+        issue: &HubIssue,
+    ) -> Vec<(String, Option<&'static str>, String)> {
+        let mut out = Vec::new();
+        for w in self.workers() {
+            if issue.has(&w.label) {
+                let shown = issue
+                    .labels
+                    .iter()
+                    .find(|l| l.eq_ignore_ascii_case(&w.label))
+                    .cloned()
+                    .unwrap_or_else(|| w.label.clone());
+                out.push((w.name.clone(), None, shown));
+            }
+            for lane in crate::hub_config::LANES {
+                let lbl = w.lane_label(lane);
+                if issue.has(&lbl) {
+                    let shown = issue
+                        .labels
+                        .iter()
+                        .find(|l| l.eq_ignore_ascii_case(&lbl))
+                        .cloned()
+                        .unwrap_or(lbl);
+                    out.push((w.name.clone(), Some(lane), shown));
+                }
+            }
+        }
+        out
+    }
+
+    fn new_explicit_worker_labels(
+        &self,
+        old_lanes: &[HubLane],
+        issue: &HubIssue,
+    ) -> Vec<(String, Option<&'static str>, String)> {
+        self.explicit_worker_labels(issue)
+            .into_iter()
+            .filter(|(_, _, lbl)| !old_lanes.iter().any(|o| o.label.eq_ignore_ascii_case(lbl)))
+            .collect()
+    }
+
+    fn adopt_explicit_worker_labels(
+        &self,
+        repo: &str,
+        issue: &HubIssue,
+        old_lanes: &[HubLane],
+        fallback_intake: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        let new_wlabels = self.new_explicit_worker_labels(old_lanes, issue);
+        if new_wlabels.is_empty() {
+            return Ok(false);
+        }
+        let hub = &self.cfg.hub;
+        let issue_intake = hub.intake_labels.iter().find(|l| issue.has(l)).cloned();
+        let (intake, kind_s) = if let Some(ref lbl) = issue_intake {
+            let k = match hub.kind_of(lbl) {
+                IntakeKind::Coding => "coding",
+                IntakeKind::Research => "research",
+                IntakeKind::Proof => "proof",
+            };
+            (lbl.clone(), k.to_string())
+        } else if let Some((i, k)) = fallback_intake {
+            (i.to_string(), k.to_string())
+        } else if let Some(first) = old_lanes.first() {
+            (first.intake.clone(), first.kind.clone())
+        } else {
+            (String::new(), "proof".to_string())
+        };
+
+        let mut chosen: Vec<(String, &'static str, String)> = Vec::new();
+        let mut kind_final = kind_s;
+        if let Some((worker, None, lbl)) = new_wlabels.iter().find(|(_, l, _)| l.is_none()) {
+            chosen.push((worker.clone(), "", lbl.clone()));
+            if kind_final == "proof" && issue_intake.is_none() {
+                kind_final = "coding".into();
+            }
+        } else {
+            kind_final = "proof".into();
+            for lane_name in crate::hub_config::LANES {
+                if let Some((worker, Some(_), lbl)) =
+                    new_wlabels.iter().find(|(_, l, _)| *l == Some(lane_name))
+                {
+                    chosen.push((worker.clone(), lane_name, lbl.clone()));
+                } else if let Some(old) = old_lanes.iter().find(|o| {
+                    o.lane == lane_name
+                        && issue.has(&o.label)
+                        && self.workers().iter().any(|w| w.name == o.worker)
+                }) {
+                    chosen.push((old.worker.clone(), lane_name, old.label.clone()));
+                }
+            }
+        }
+        if chosen.is_empty() {
+            return Ok(false);
+        }
+
+        let class = self.class_for_kind(&kind_final);
+        let mut add: Vec<String> = Vec::new();
+        if !class.is_empty() && !issue.has(class) {
+            add.push(class.to_string());
+        }
+        let chosen_labels: Vec<String> = chosen.iter().map(|(_, _, l)| l.clone()).collect();
+        let remove: Vec<String> = self
+            .managed_labels()
+            .into_iter()
+            .filter(|l| {
+                issue.has(l)
+                    && !chosen_labels.iter().any(|c| c.eq_ignore_ascii_case(l))
+                    && (class.is_empty() || !l.eq_ignore_ascii_case(class))
+            })
+            .collect();
+        let labels_sig = self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove));
+        let lanes: Vec<HubLane> = chosen
+            .iter()
+            .map(|(worker, lane, lbl)| HubLane {
+                repo: repo.into(),
+                issue: issue.number,
+                lane: (*lane).into(),
+                intake: intake.clone(),
+                kind: kind_final.clone(),
+                worker: worker.clone(),
+                label: lbl.clone(),
+                state: "assigned".into(),
+                head_sha: issue.head_sha.clone(),
+                labels_sig: labels_sig.clone(),
+                ..HubLane::default()
+            })
+            .collect();
+
+        let previous_wake = self.db.hub_wake_record(repo, issue.number)?;
+        self.db.hub_replace_issue(repo, issue.number, &lanes)?;
+        if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
+            let _ = self.restore_replaced(repo, issue.number, old_lanes, previous_wake.as_ref());
+            return Err(e.context("gh issue edit"));
+        }
+        tracing::info!(
+            repo,
+            issue = issue.number,
+            labels = %chosen_labels.join(","),
+            "hub: adopted explicit worker labels"
+        );
+        Ok(true)
+    }
+
     /// Decide and claim one issue. `Ok(false)` = waiting, or not claimed.
     fn claim(&self, repo: &str, issue: &HubIssue, statuses: &Statuses) -> Result<bool> {
+        self.claim_with_intake(repo, issue, statuses, None)
+    }
+
+    fn claim_with_intake(
+        &self,
+        repo: &str,
+        issue: &HubIssue,
+        statuses: &Statuses,
+        fallback_intake: Option<(&str, &str)>,
+    ) -> Result<bool> {
         let classes = self.class_labels_on(issue);
         if classes.len() > 1 {
             self.note_multi_class(repo, issue, &classes)?;
             return Ok(false);
         }
+        let mut superseded_from: Option<(Vec<HubLane>, Option<WakeRecord>)> = None;
         if self.cycle_open(repo, issue.number)? {
-            tracing::info!(
-                repo,
-                issue = issue.number,
-                "hub: cycle still open; not claiming again"
-            );
-            return Ok(false);
+            let old_lanes = self.db.hub_lanes_for(repo, issue.number)?;
+            if let Some(reason) = self.detect_cycle_change(&old_lanes, issue) {
+                let _ =
+                    self.db
+                        .hub_record_event(repo, issue.number, "", "cycle_superseded", &reason);
+                tracing::info!(
+                    repo,
+                    issue = issue.number,
+                    %reason,
+                    "hub: cycle superseded; starting fresh"
+                );
+                if !reason.starts_with("new head sha")
+                    && !self
+                        .new_explicit_worker_labels(&old_lanes, issue)
+                        .is_empty()
+                {
+                    return self.adopt_explicit_worker_labels(
+                        repo,
+                        issue,
+                        &old_lanes,
+                        fallback_intake,
+                    );
+                }
+                let old_wake = self.db.hub_wake_record(repo, issue.number)?;
+                self.db.hub_reset_issue(repo, issue.number)?;
+                superseded_from = Some((old_lanes, old_wake));
+            } else {
+                if self.expire_cycle_if_stale(repo, issue.number, jiff::Timestamp::now())? {
+                    let _ = self.maybe_wake(repo, issue.number);
+                    return Ok(false);
+                }
+                tracing::info!(
+                    repo,
+                    issue = issue.number,
+                    "hub: cycle still open; not claiming again"
+                );
+                return Ok(false);
+            }
         }
         if self.release_due(repo, issue)? {
             if let Err(e) = self.release_kept_class(repo, issue.number) {
@@ -351,17 +768,53 @@ impl Hub<'_> {
             return Ok(false);
         }
         let hub = &self.cfg.hub;
-        let Some(intake) = hub.intake_labels.iter().find(|l| issue.has(l)).cloned() else {
+        let (intake, kind) = if let Some(found) = hub.intake_labels.iter().find(|l| issue.has(l)) {
+            (found.clone(), hub.kind_of(found))
+        } else if let Some((i, k)) = fallback_intake {
+            let kind = match k {
+                "coding" => IntakeKind::Coding,
+                "research" => IntakeKind::Research,
+                _ => IntakeKind::Proof,
+            };
+            (i.to_string(), kind)
+        } else {
             return Ok(false);
         };
-        let kind = hub.kind_of(&intake);
-        let (ws, views) = self.views(statuses)?;
+        let (ws, mut views) = self.views(statuses)?;
+        let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
+        placement::constrain(&mut views, &names, repo, &kind, hub);
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
-                tracing::info!(repo, issue = issue.number, "hub: no free worker; waiting");
+                let why = placement::wait_reason(&views, &names);
+                self.memo.note_wait(repo, issue.number, &why);
+                if let Some((old_lanes, _)) = &superseded_from {
+                    let remove: Vec<String> = old_lanes
+                        .iter()
+                        .map(|l| l.label.clone())
+                        .filter(|l| !l.is_empty() && issue.has(l))
+                        .collect();
+                    let mut add: Vec<String> = Vec::new();
+                    if let Some((fb_intake, _)) = fallback_intake {
+                        if !fb_intake.is_empty() && !hub.intake_labels.iter().any(|l| issue.has(l))
+                        {
+                            add.push(fb_intake.to_string());
+                        }
+                    }
+                    if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
+                        tracing::warn!(
+                            repo,
+                            issue = issue.number,
+                            "hub supersede wait edit failed: {e:#}"
+                        );
+                    }
+                }
+                tracing::info!(repo, issue = issue.number, reason = %why, "hub: waiting");
                 return Ok(false);
             }
-            Decision::Assign(p) => p,
+            Decision::Assign(p) => {
+                self.memo.clear_wait(repo, issue.number);
+                p
+            }
         };
         let kind_s = match kind {
             IntakeKind::Coding => "coding",
@@ -388,6 +841,7 @@ impl Hub<'_> {
                 worker: w.name.clone(),
                 label,
                 state: "assigned".into(),
+                head_sha: issue.head_sha.clone(),
                 ..HubLane::default()
             });
         }
@@ -415,13 +869,22 @@ impl Hub<'_> {
                     && (class.is_empty() || !l.eq_ignore_ascii_case(class))
             })
             .collect();
+        let labels_sig = self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove));
+        for l in &mut lanes {
+            l.labels_sig = labels_sig.clone();
+        }
         // Rows first: a crash after the edit must still be tracked. If the
         // edit fails, put back whatever this claim replaced (an observed
         // cycle and its wake) instead of forgetting a wake already sent.
-        let previous = self.db.hub_lanes_for(repo, issue.number)?;
-        let previous_wake = self.db.hub_wake_record(repo, issue.number)?;
+        let (previous, previous_wake) = match superseded_from {
+            Some((old_lanes, old_wake)) => (old_lanes, old_wake),
+            None => (
+                self.db.hub_lanes_for(repo, issue.number)?,
+                self.db.hub_wake_record(repo, issue.number)?,
+            ),
+        };
         self.db.hub_replace_issue(repo, issue.number, &lanes)?;
-        if let Err(e) = self.env.gh.edit(repo, issue.number, &add, &remove) {
+        if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
             let _ = self.restore_replaced(repo, issue.number, &previous, previous_wake.as_ref());
             return Err(e.context("gh issue edit"));
         }
@@ -443,19 +906,79 @@ impl Hub<'_> {
         Ok(true)
     }
 
-    /// One outcome pass: adopt unclaimed proof lanes, read worker `/status`,
-    /// update lanes, retry or move failures the hub itself assigned, send
-    /// due end-wakes.
+    fn expire_cycle_if_stale(&self, repo: &str, issue: i64, now: jiff::Timestamp) -> Result<bool> {
+        let limit = self.cfg.hub.cycle_max_age;
+        if limit.is_zero() {
+            return Ok(false);
+        }
+        let lanes = self.db.hub_lanes_for(repo, issue)?;
+        if lanes.is_empty() || verdict(&lanes).is_some() {
+            return Ok(false);
+        }
+        let Some(age) = cycle_age(&lanes, now) else {
+            return Ok(false);
+        };
+        if age < limit {
+            return Ok(false);
+        }
+        let reason = format!("cycle expired: open longer than {}s", limit.as_secs());
+        let remove: Vec<String> = lanes
+            .iter()
+            .filter(|l| l.state == "assigned" && !l.intake.is_empty() && !l.label.is_empty())
+            .map(|l| l.label.clone())
+            .collect();
+        if let Err(e) = self.edit_labels_if_any(repo, issue, &[], &remove) {
+            tracing::warn!(repo, issue, "hub expiry label removal failed: {e:#}");
+        }
+        for mut l in lanes {
+            if l.state == "assigned" {
+                l.state = "expired".into();
+                l.detail = reason.clone();
+                self.db.hub_update_lane(&l)?;
+            }
+        }
+        let _ = self
+            .db
+            .hub_record_event(repo, issue, "", "cycle_expired", &reason);
+        tracing::warn!(repo, issue, %reason, "hub: closed stale cycle");
+        Ok(true)
+    }
+
+    fn expire_stale_cycles(&self) -> Result<()> {
+        if self.cfg.hub.cycle_max_age.is_zero() {
+            return Ok(());
+        }
+        let now = jiff::Timestamp::now();
+        let mut issues: Vec<(String, i64)> = Vec::new();
+        for l in self.db.hub_active_lanes()? {
+            if !issues.iter().any(|x| x.0 == l.repo && x.1 == l.issue) {
+                issues.push((l.repo, l.issue));
+            }
+        }
+        for (repo, issue) in issues {
+            if let Err(e) = self.expire_cycle_if_stale(&repo, issue, now) {
+                tracing::warn!(%repo, issue, "hub cycle expiry failed: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// One outcome pass: adopt unclaimed proof lanes, expire stale cycles, read
+    /// worker `/status`, update lanes, retry or move failures the hub itself
+    /// assigned, send due end-wakes.
     pub fn outcome_tick(&self) -> Result<()> {
         let statuses = self.fetch_all();
         if let Err(e) = self.adopt_observed(&statuses) {
             tracing::warn!("hub observe failed: {e:#}");
         }
+        if let Err(e) = self.expire_stale_cycles() {
+            tracing::warn!("hub expiry pass failed: {e:#}");
+        }
         let active = self.db.hub_active_lanes()?;
         if !active.is_empty() {
             // Pass 1 records progress and passes, so pass 2 (retry/move) sees
             // the freed workers. Order of lanes must not decide a move.
-            let mut failed: Vec<(HubLane, String)> = Vec::new();
+            let mut failed: Vec<(HubLane, String, FailKind)> = Vec::new();
             for lane in active {
                 match self.advance(lane.clone(), &statuses) {
                     Ok(Some(f)) => failed.push(f),
@@ -465,8 +988,8 @@ impl Hub<'_> {
                     }
                 }
             }
-            for (lane, why) in failed {
-                if let Err(e) = self.on_failure(lane.clone(), &why, &statuses) {
+            for (lane, why, fail_kind) in failed {
+                if let Err(e) = self.on_failure(lane.clone(), &why, fail_kind, &statuses) {
                     tracing::warn!(repo = %lane.repo, issue = lane.issue, "hub lane failure handling failed: {e:#}");
                 }
             }
@@ -533,7 +1056,7 @@ impl Hub<'_> {
                 misses: 0,
                 task_key: o.key.clone(),
                 detail: format!("observed {}", o.key),
-                created: String::new(),
+                ..HubLane::default()
             };
             if self.db.hub_insert_lane_if_absent(&lane)? {
                 tracing::info!(
@@ -615,7 +1138,11 @@ impl Hub<'_> {
 
     /// Record what the worker shows for one lane. A failure is returned (not
     /// handled) so every lane is updated before any is retried or moved.
-    fn advance(&self, mut lane: HubLane, statuses: &Statuses) -> Result<Option<(HubLane, String)>> {
+    fn advance(
+        &self,
+        mut lane: HubLane,
+        statuses: &Statuses,
+    ) -> Result<Option<(HubLane, String, FailKind)>> {
         let repo_name = self
             .cfg
             .enabled_watch_repos()
@@ -625,11 +1152,14 @@ impl Hub<'_> {
             .unwrap_or_default();
         let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
         let status = statuses.get(&lane.worker).and_then(|s| s.as_ref());
-        let outcome = match status {
+        let (outcome, fail_kind) = match status {
             None => {
                 lane.misses += 1;
                 if lane.misses >= MISS_LIMIT {
-                    LaneOutcome::Failed(format!("worker {} unreachable", lane.worker))
+                    (
+                        LaneOutcome::Failed(format!("worker {} unreachable", lane.worker)),
+                        FailKind::TaskOrWorker,
+                    )
                 } else {
                     self.db.hub_update_lane(&lane)?;
                     return Ok(None);
@@ -645,7 +1175,11 @@ impl Hub<'_> {
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
-                self.ack_deadline(&lane, o)
+                if let Some((kind, why)) = self.ack_deadline(&lane, &o) {
+                    (LaneOutcome::Failed(why), kind)
+                } else {
+                    (o, FailKind::TaskOrWorker)
+                }
             }
         };
         match outcome {
@@ -656,54 +1190,159 @@ impl Hub<'_> {
             }
             LaneOutcome::Failed(why) => {
                 self.db.hub_update_lane(&lane)?;
-                return Ok(Some((lane, why)));
+                return Ok(Some((lane, why, fail_kind)));
             }
         }
         self.db.hub_update_lane(&lane)?;
         Ok(None)
     }
 
-    /// A claimed lane on a remote worker must show a task (the ack) within
-    /// `[hub] ack_timeout`; otherwise it counts as failed so it is moved.
-    /// `created` is the claim time (reset on a move). Local lanes need no ack.
-    fn ack_deadline(&self, lane: &HubLane, o: LaneOutcome) -> LaneOutcome {
-        let limit = self.cfg.hub.ack_timeout;
-        let asked = lane.detail == crate::db::HUB_REASSIGN_MARK;
+    /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
+    /// otherwise it times out so it is reassigned or released. `created` is the
+    /// claim time (reset on a move).
+    fn ack_deadline(&self, lane: &HubLane, o: &LaneOutcome) -> Option<(FailKind, String)> {
+        if !matches!(o, LaneOutcome::Pending) || lane.intake.is_empty() {
+            return None;
+        }
         let remote = self
             .cfg
             .workers
             .iter()
             .find(|w| w.name == lane.worker)
             .is_some_and(|w| !w.local);
-        if !matches!(o, LaneOutcome::Pending) || !remote || lane.intake.is_empty() {
-            return o;
+        if lane.detail == crate::db::HUB_REASSIGN_MARK && remote {
+            return Some((
+                FailKind::ReassignRequested,
+                "reassign requested by the owner".into(),
+            ));
         }
-        if asked {
-            return LaneOutcome::Failed("reassign requested by the owner".into());
-        }
+        let limit = self.cfg.hub.ack_timeout;
         if limit.is_zero() || !lane.task_key.is_empty() {
-            return o;
+            return None;
         }
-        let Some(at) = crate::rfc3339::parse(&lane.created) else {
-            return o;
-        };
+        let at = crate::rfc3339::parse(&lane.created)?;
         let age = jiff::Timestamp::now().duration_since(at);
         if age.as_secs_f64() >= limit.as_secs_f64() {
-            LaneOutcome::Failed(format!(
-                "no ack: {} showed no task within {}s",
-                lane.worker,
-                limit.as_secs()
+            Some((
+                FailKind::AckTimeout,
+                format!(
+                    "no ack: {} showed no task within {}s",
+                    lane.worker,
+                    limit.as_secs()
+                ),
             ))
         } else {
-            o
+            None
         }
     }
 
     /// Retry once on the local worker, move once off a remote one, else final.
+    /// Ack timeouts reassign to another worker or release the label, recording
+    /// a hub event and notifying the repo's `notify_agent`.
     /// An observed lane (`intake` empty) was dispatched outside the hub. Do
     /// not retry it and do not edit GitHub; the terminal state wakes as-is.
-    fn on_failure(&self, mut lane: HubLane, why: &str, statuses: &Statuses) -> Result<()> {
+    fn on_failure(
+        &self,
+        mut lane: HubLane,
+        why: &str,
+        fail_kind: FailKind,
+        statuses: &Statuses,
+    ) -> Result<()> {
         let observed = lane.intake.is_empty();
+        if fail_kind == FailKind::AckTimeout {
+            let prev_worker = lane.worker.clone();
+            let prev_label = lane.label.clone();
+            if !observed && self.cfg.hub.retry_once && lane.tries == 0 {
+                if let Some((to, to_label)) = self.move_target(&lane, statuses)? {
+                    let add = vec![to_label.clone()];
+                    let remove = vec![prev_label.clone()];
+                    match self.edit_labels_if_any(&lane.repo, lane.issue, &add, &remove) {
+                        Ok(()) => {
+                            let detail = format!("moved from {prev_worker}: {why}");
+                            tracing::info!(
+                                repo = %lane.repo,
+                                issue = lane.issue,
+                                from = %prev_worker,
+                                to = %to,
+                                "hub: reassigned unacked lane"
+                            );
+                            lane.detail = detail;
+                            lane.worker = to;
+                            lane.label = to_label;
+                            lane.tries = 1;
+                            lane.misses = 0;
+                            lane.task_key.clear();
+                            lane.created = crate::db::now_rfc3339();
+                            self.db.hub_update_lane(&lane)?;
+                            self.update_sig_after_move(
+                                &lane.repo,
+                                lane.issue,
+                                &prev_label,
+                                &lane.label,
+                            )?;
+                            let ev_detail = format!("{prev_worker} -> {}: {why}", lane.worker);
+                            let _ = self.db.hub_record_event(
+                                &lane.repo,
+                                lane.issue,
+                                &lane.lane,
+                                "ack_timeout_reassigned",
+                                &ev_detail,
+                            );
+                            let agent = self.cfg.hub_notify_agent(&lane.repo);
+                            let msg = format!(
+                                "atr-hub: {}#{} {} ack timeout; reassigned {prev_worker} -> {} ({why})\nissue: https://github.com/{}/issues/{}",
+                                lane.repo,
+                                lane.issue,
+                                lane_name(&lane),
+                                lane.worker,
+                                lane.repo,
+                                lane.issue,
+                            );
+                            if let Err(e) = self.env.act.wake(&agent, &msg, false) {
+                                tracing::warn!(
+                                    repo = %lane.repo,
+                                    issue = lane.issue,
+                                    "hub ack-timeout notify failed: {e:#}"
+                                );
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => tracing::warn!("hub ack-timeout move failed: {e:#}"),
+                    }
+                }
+            }
+            if !observed && !prev_label.is_empty() {
+                if let Err(e) = self.edit_labels_if_any(
+                    &lane.repo,
+                    lane.issue,
+                    &[],
+                    std::slice::from_ref(&prev_label),
+                ) {
+                    tracing::warn!(
+                        repo = %lane.repo,
+                        issue = lane.issue,
+                        "hub ack-timeout label release failed: {e:#}"
+                    );
+                }
+                let _ = self.update_sig_after_move(&lane.repo, lane.issue, &prev_label, "");
+            }
+            lane.state = "failed".into();
+            lane.detail = if lane.tries > 0 {
+                format!("released after move: {why}")
+            } else {
+                format!("released: {why}")
+            };
+            self.db.hub_update_lane(&lane)?;
+            let _ = self.db.hub_record_event(
+                &lane.repo,
+                lane.issue,
+                &lane.lane,
+                "ack_timeout_released",
+                &lane.detail,
+            );
+            return Ok(());
+        }
+
         let local = self
             .cfg
             .workers
@@ -723,19 +1362,40 @@ impl Hub<'_> {
                 }
             } else if !local {
                 if let Some((to, to_label)) = self.move_target(&lane, statuses)? {
+                    let prev_worker = lane.worker.clone();
+                    let prev_label = lane.label.clone();
                     let add = vec![to_label.clone()];
-                    let remove = vec![lane.label.clone()];
-                    match self.env.gh.edit(&lane.repo, lane.issue, &add, &remove) {
+                    let remove = vec![prev_label.clone()];
+                    match self.edit_labels_if_any(&lane.repo, lane.issue, &add, &remove) {
                         Ok(()) => {
-                            tracing::info!(repo = %lane.repo, issue = lane.issue, from = %lane.worker, to = %to, "hub: moved failed lane");
-                            lane.detail = format!("moved from {}: {why}", lane.worker);
+                            tracing::info!(repo = %lane.repo, issue = lane.issue, from = %prev_worker, to = %to, "hub: moved failed lane");
+                            lane.detail = format!("moved from {prev_worker}: {why}");
                             lane.worker = to;
                             lane.label = to_label;
                             lane.tries = 1;
                             lane.misses = 0;
                             lane.task_key.clear();
                             lane.created = crate::db::now_rfc3339();
-                            return self.db.hub_update_lane(&lane);
+                            self.db.hub_update_lane(&lane)?;
+                            self.update_sig_after_move(
+                                &lane.repo,
+                                lane.issue,
+                                &prev_label,
+                                &lane.label,
+                            )?;
+                            let kind = if fail_kind == FailKind::ReassignRequested {
+                                "lane_reassigned"
+                            } else {
+                                "lane_moved"
+                            };
+                            let _ = self.db.hub_record_event(
+                                &lane.repo,
+                                lane.issue,
+                                &lane.lane,
+                                kind,
+                                &format!("{prev_worker} -> {}: {why}", lane.worker),
+                            );
+                            return Ok(());
                         }
                         Err(e) => tracing::warn!("hub move failed: {e:#}"),
                     }
@@ -755,7 +1415,15 @@ impl Hub<'_> {
 
     /// Another healthy worker for this lane, and the label to put on the issue.
     fn move_target(&self, lane: &HubLane, statuses: &Statuses) -> Result<Option<(String, String)>> {
-        let (ws, views) = self.views(statuses)?;
+        let (ws, mut views) = self.views(statuses)?;
+        let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
+        placement::constrain(
+            &mut views,
+            &names,
+            &lane.repo,
+            &placement::kind_from_lane(&lane.kind),
+            &self.cfg.hub,
+        );
         let l = (!lane.lane.is_empty()).then(|| {
             crate::hub_config::LANES
                 .iter()
@@ -799,7 +1467,7 @@ impl Hub<'_> {
         };
         let msg = wake_message(repo, issue, v, &lanes);
         let agent = self.cfg.hub_notify_agent(repo);
-        match self.env.act.wake(&agent, &msg, v == "failed") {
+        match self.env.act.wake(&agent, &msg, v != "passed") {
             Ok(()) => {
                 self.db.hub_set_wake(repo, issue, v, "sent", attempts + 1)?;
                 tracing::info!(%repo, issue, verdict = v, "hub: end-wake sent");
@@ -870,6 +1538,7 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                         status: &status,
                         act: &act,
                     },
+                    memo: placement::global(),
                 };
                 if outcome {
                     hub.outcome_tick()?;

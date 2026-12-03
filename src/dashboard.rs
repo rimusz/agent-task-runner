@@ -78,18 +78,27 @@ pub async fn page(shared: &Shared) -> Response {
         .into_response()
 }
 
-pub async fn json(shared: &Shared, query: Option<&str>) -> Response {
+pub async fn json(shared: std::sync::Arc<Shared>, query: Option<&str>) -> Response {
     if !shared.config.read().unwrap().dashboard.enabled {
         return (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response();
     }
     let cfg = shared.config.read().unwrap().clone();
     let _ = crate::plan_usage::refresh(&cfg.providers, &shared.db).await;
-    Json(snapshot_period(
-        shared,
-        &crate::usage::period_from_query(query),
-        crate::usage::repo_from_query(query).as_deref(),
-    ))
-    .into_response()
+    let period = crate::usage::period_from_query(query);
+    let repo = crate::usage::repo_from_query(query);
+    // DB reads, host sampling, and git/progress lookups are blocking work:
+    // keep them off the async workers so `/`, `/health`, and `/status` stay
+    // responsive while the host is busy.
+    match tokio::task::spawn_blocking(move || snapshot_period(&shared, &period, repo.as_deref()))
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("dashboard snapshot: {e}")})),
+        )
+            .into_response(),
+    }
 }
 
 pub fn snapshot(shared: &Shared) -> Value {
@@ -109,19 +118,21 @@ pub fn snapshot_period(
     let secrets = collect_secrets_with_path(&cfg, Some(&shared.config_path));
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let now = crate::clock::Clock::system().now();
+    let host_tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+    let (host, slot_counts, external_heavy) =
+        crate::compute::host_status(crate::compute::HostStatusIn {
+            cfg: &cfg,
+            db: &shared.db,
+            inflight_keys: inflight.keys().map(String::as_str).collect(),
+            tripped_at: host_tripped,
+            disk_path: &cfg.worktree_root,
+        });
+    let host_wait = host
+        .get("waiting")
+        .and_then(|w| w.as_str())
+        .map(str::to_string);
 
-    let mut latest_run_by_task: std::collections::HashMap<&str, &crate::db::RunRow> =
-        std::collections::HashMap::new();
-    for r in &runs {
-        latest_run_by_task
-            .entry(r.task_key.as_str())
-            .and_modify(|cur| {
-                if r.id > cur.id {
-                    *cur = r;
-                }
-            })
-            .or_insert(r);
-    }
+    let latest_run_by_task = shared.db.latest_runs_by_task().unwrap_or_default();
 
     let mut running = Vec::new();
     let mut queued = Vec::new();
@@ -131,15 +142,15 @@ pub fn snapshot_period(
                 continue;
             }
         }
-        let cached_last = latest_run_by_task.get(t.key.as_str()).copied();
+        let cached_last = latest_run_by_task.get(t.key.as_str());
         let live = inflight.contains_key(&t.key) || t.status == "running";
         if live {
-            let mut j = task_json(shared, &cfg, t, "running", cached_last);
+            let mut j = task_json(&cfg, t, "running", cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
             j["progress"] = json!(progress_for(shared, t, &secrets));
             running.push(j);
         } else if t.status == "queued" || t.status == "held" {
-            let mut j = task_json(shared, &cfg, t, t.status.as_str(), cached_last);
+            let mut j = task_json(&cfg, t, t.status.as_str(), cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
             j["hold_reason"] = json!(redact(&t.hold_reason, &secret_refs));
             j["retry_reason"] = json!(redact(&t.retry_reason, &secret_refs));
@@ -154,6 +165,17 @@ pub fn snapshot_period(
                 j["reason"] = json!(why);
             } else if !t.deps.is_empty() {
                 j["reason"] = json!(format!("after {}", t.deps));
+            }
+            if j["reason"].is_null() && t.status == "queued" {
+                if let Some(why) = crate::compute::queued_wait_reason(
+                    &cfg,
+                    t,
+                    host_wait.as_deref(),
+                    &slot_counts,
+                    external_heavy,
+                ) {
+                    j["reason"] = json!(why);
+                }
             }
             if j["reason"].is_null() && !t.loop_flows_note.is_empty() {
                 j["reason"] = json!(redact(&t.loop_flows_note, &secret_refs));
@@ -377,23 +399,6 @@ pub fn snapshot_period(
         .map(|r| r.to_json())
         .unwrap_or_else(|_| json!({"period": period.label(), "by_provider": [], "by_day": []}));
     let repos = repo_rows(&cfg, &shared.config_path);
-    let host_snap = crate::host::sample();
-    let host_tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
-    let slot_counts =
-        crate::slots::live_counts(&cfg, &shared.db, inflight.keys().map(String::as_str));
-    let mut host = crate::host::status_value(
-        &cfg.host,
-        &host_snap,
-        host_tripped,
-        std::time::Instant::now(),
-    );
-    host["slots"] = slot_counts.to_json(&cfg.host);
-    if let Some(suffix) = slot_counts.status_suffix(&cfg.host) {
-        if let Some(line) = host.get("line").and_then(|v| v.as_str()) {
-            host["line"] = serde_json::json!(format!("{line} · {suffix}"));
-        }
-    }
-
     let mut v = json!({
         "ok": true,
         "version": crate::VERSION,
@@ -414,6 +419,7 @@ pub fn snapshot_period(
         "running": running,
         "queued": queued,
         "host": host,
+        "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
         "finished": finished,
         "providers": providers,
         "plan_usage": crate::plan_usage::cached_rows(),
@@ -429,24 +435,11 @@ pub fn snapshot_period(
 }
 
 fn task_json(
-    shared: &Shared,
     cfg: &Config,
     t: &crate::db::Task,
     state: &str,
-    cached_last: Option<&crate::db::RunRow>,
+    last: Option<&crate::db::RunRow>,
 ) -> Value {
-    let fetched;
-    let last = match cached_last {
-        Some(r) => Some(r),
-        None => {
-            fetched = shared
-                .db
-                .list_runs(Some(&t.key))
-                .ok()
-                .and_then(|rs| rs.into_iter().last());
-            fetched.as_ref()
-        }
-    };
     let model = last
         .and_then(|r| r.model.clone())
         .filter(|s| !s.is_empty())
@@ -847,7 +840,11 @@ pub(crate) fn progress_for(shared: &Shared, t: &crate::db::Task, secrets: &[Stri
     else {
         return String::new();
     };
-    let Some(ev) = shared.db.last_event_for_run(run.id).ok().flatten() else {
+    progress_for_run(shared, run.id, secrets)
+}
+
+pub(crate) fn progress_for_run(shared: &Shared, run_id: i64, secrets: &[String]) -> String {
+    let Some(ev) = shared.db.last_event_for_run(run_id).ok().flatten() else {
         return String::new();
     };
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -1416,7 +1413,7 @@ kind = "claude"
         shared.config.write().unwrap().dashboard.enabled = false;
         let resp = page(&shared).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = json(&shared, None).await;
+        let resp = json(shared.clone(), None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 

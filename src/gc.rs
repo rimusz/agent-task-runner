@@ -266,7 +266,7 @@ pub(crate) fn prune_worktrees(
             report.skipped_shadow.push(dest.display().to_string());
             continue;
         }
-        if !force && is_dirty(&dest) {
+        if !force && (is_dirty(&dest) || db.pool_slot_holds_work(&t.key, &dest)?) {
             report.skipped_dirty.push(dest.display().to_string());
             continue;
         }

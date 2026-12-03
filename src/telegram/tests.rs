@@ -3590,8 +3590,12 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         task_key: String::new(),
         detail: String::new(),
         created: String::new(),
+        ..crate::db::HubLane::default()
     };
-    shared.db.hub_replace_issue("acme/app", 5, &[lane]).unwrap();
+    shared
+        .db
+        .hub_replace_issue("acme/app", 5, std::slice::from_ref(&lane))
+        .unwrap();
     let o = handle_update(&shared, &tg_msg("/hub cycles"))
         .unwrap()
         .remove(0);
@@ -3614,6 +3618,16 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
     let out = tap(&shared, &confirm_id(&o)).text;
     assert!(out.contains("dropped 1"), "{out}");
     assert!(shared.db.hub_lanes_for("acme/app", 5).unwrap().is_empty());
+    let events = shared.db.hub_events_for("acme/app", 5).unwrap();
+    assert!(events.iter().any(|e| e.kind == "cycle_reset"));
+
+    shared.db.hub_replace_issue("acme/app", 6, &[lane]).unwrap();
+    let o = handle_update(&shared, &tg_msg("/hub reset acme/app#6"))
+        .unwrap()
+        .remove(0);
+    let out = tap(&shared, &confirm_id(&o)).text;
+    assert!(out.contains("dropped 1"), "{out}");
+
     let o = handle_update(&shared, &tg_msg("/hub bogus"))
         .unwrap()
         .remove(0);

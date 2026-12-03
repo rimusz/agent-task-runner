@@ -30,7 +30,7 @@ sequenceDiagram
 
 **Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
-**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller. It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
+**Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller (lists both issues and pull requests via `gh issue list` and `gh pr list`). It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label.
 
 ## Labels
 
@@ -63,7 +63,7 @@ Per intake issue, once per `poll_interval`:
 1. Read each enabled worker's `/status`; compute free/busy (below).
 2. `decide` (a pure function) picks workers: proof = two free workers → iOS on one, Android on the other, whoever is lighter (no fixed host per platform); only one usable worker → both lanes to it when that host has two free testing slots; coding → one free worker with a free coding slot, never one running a proof; research → one worker with a free research slot (a busy host is fine); nobody, or no free slot of that type → wait.
 3. Write the lane rows to the hub's SQLite DB (`hub_lanes`), then make **one** `gh issue edit`: add the chosen worker or lane labels, and when `[hub] proof_class_label` (proof intake), `coding_class_label` (coding intake), or `research_class_label` (research intake) is set and not already on the issue, add that class label too. Remove the triggering intake label unless it equals that class label (then it stays). Also remove any stale worker/lane label of an earlier cycle. A class label that is already present is left in place. Still exactly one edit. Examples: intake `atr:go` (proof) removes `atr:go` and adds `atr:test`; intake `atr:test` keeps `atr:test`; intake `atr:code` keeps `atr:code`.
-4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again, unless that label is the class label of a cycle that is still open (lane rows with no verdict yet): that issue is not claimed again. Once the cycle ends, the kept class label is removed and the issue drops out of intake until someone labels it again.
+4. If the edit fails the rows are dropped and the intake label drives a retry on the next poll. If it half-applied, the next poll sees the intake label still there and assigns again, unless that label is the class label of a cycle that is still open (lane rows with no verdict yet): that issue is not claimed again **unless** the issue's hub/worker labels changed or a PR's head commit SHA changed. A label change (such as removing worker labels or adding `atr:<worker>[:ios|android]`) or a new PR head SHA supersedes the open cycle (`cycle_superseded` event in `hub_events`) and starts a fresh one. Once the cycle ends, the kept class label is removed and the issue drops out of intake until someone labels it again.
 5. An issue that carries more than one class label is not claimed. On a hub a class label is any `[labels.<name>]` with a non-empty `providers` list, any `intake_labels` entry, and either class-label key. The hub posts at most one comment per issue and label set, `atr hub: more than one class label (atr:code, atr:test); keep exactly one`, and does not change labels or send a Tincan wake.
 
 An optional audit comment `atr-hub: assigned ios -> a, android -> b` is posted when `[hub] audit_comment = true` (default off). Workers skip comments starting `atr-hub:` so the line never becomes agent input.
@@ -90,6 +90,47 @@ Task-type slots come from that same `/status` (`host.slots`: testing, coding, re
 Research does not count against `max_total` (testing + coding only). A max of `0`, or a worker that does not report `host.slots`, means that cap is off. A lane already assigned by the hub but not yet running on the worker counts as used, so a second claim in the same poll cannot overfill. `atr worker list` shows `slots testing 0/1, coding 1/3, research 0/3, total 1/3` when any cap is set. The dashboard host line shows the same counts for this process.
 
 On the measured Mini (M4 Pro, 48 GiB) and M1 Pro (32 GiB) a safe worker config is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, `max_research = 3`. See [CONFIG.md](CONFIG.md#host-resource-gate).
+
+## Compute-aware placement
+
+Every worker reports live compute on `/status`: `host.compute` (cores,
+1-/5-minute load, load per core, available and total memory, free percent,
+free disk, `ac`/`battery` power on laptops), `host.heavy` (atr coding runs,
+testing runs, live external heavy-job markers), and `host.limits` (its own
+`[host] max_load`, `min_memory_mb`, `min_memory_free_pct`, `max_heavy`). See
+[CONFIG.md](CONFIG.md#heavy-runs-external-jobs-and-build-parallelism).
+
+Before an assignment (and before moving a lane) the hub, for each candidate:
+
+1. drops a worker not in `[hub.allowed_workers]` for the issue's repo slug or
+   class (`coding` / `proof` / `research`; absent keys allow everyone, and
+   when both a repo and a class list exist the worker must be in both);
+2. projects its 1-minute load plus the estimated cost of this task
+   (`[hub.cost.<class>]`, default coding 4 cores / 4096 MiB, proof 3 cores /
+   6144 MiB, research 0.5 core / 512 MiB) plus every hub lane it was handed
+   but has not started, and the same for memory;
+3. blocks it when the projection goes over the worker's own limits (load per
+   core > `max_load`, or `[hub] placement_max_load` when it reports none;
+   memory below `min_memory_mb` or `min_memory_free_pct`; coding over
+   `max_heavy`);
+4. ranks the rest by headroom (the smaller of CPU and memory headroom, in 5%
+   steps), then by fewer running tasks, then config order. A proof issue puts
+   both lanes on one host only when that host has room for two.
+
+If nobody fits, the issue stays unclaimed (its intake label stays) and the
+hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
+m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
+`hub waiting: owner/repo#N — …` lines, and `/status` / `dashboard.json` carry
+`hub_placement` (`workers` with state, reason, load, coding headroom;
+`waiting` issues with reasons). A worker that reports no compute (older atr)
+is not projected. `placement = false` turns projection off; allowed-worker
+lists still apply.
+
+The worker re-checks at start: its own host gate, slot caps, and
+`max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
+if the host got busy between assignment and start, instead of overloading it.
+`daytime_only` + `window` is the per-worker active time window (for example a
+laptop that only works 09:00-18:00).
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
@@ -122,6 +163,8 @@ When `retry_once = true` (default) and the lane has not been retried or moved:
 
 - **Local worker**: `atr retry` in process (same code as `atr retry <key>`).
 - **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit`. The hub never calls a worker's `/mcp` and never copies a token.
+- **Unclaimed timeout (`ack_timeout`)**: if a hub-claimed lane never shows a task on its worker within `[hub] ack_timeout` (default `3m`, `0` = off), it is reassigned once to another healthy worker (with a `ack_timeout_reassigned` event in `hub_events` and a notify to the repo's `notify_agent`), or released (worker label removed, lane failed, `ack_timeout_released` event, urgent end-wake + kept class label removed) if no other worker can take it or it was already moved.
+- **Open cycle max age (`cycle_max_age`)**: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale worker/class labels, records `cycle_expired` in `hub_events`, and sends an urgent end-wake. Use `atr hub cycles [--all] [--json]` to list cycles and `atr hub reset <repo>#<n>` to close one manually.
 - No healthy worker to move to, or already retried/moved once: **final fail**.
 
 All lanes are recorded before any failure is handled, so one lane passing in the same poll frees its worker for the move.
@@ -183,6 +226,8 @@ On the hub the `[[repo]] label` must list only that host's own worker labels (`a
 Read-only, no secrets (also shown to anyone who can already read `/status`):
 
 - `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
+- `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
+- `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
 
 ## Security
@@ -192,7 +237,7 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 ## Open follow-ups
 
 - **Pushed worker events.** `src/tincan.rs` is send-only (`ask`/`ping`); atr has no Tincan receive path, and a hub-side listener would be a new mesh member, so `[hub] listen_agent` is parsed but unused. Outcomes come from polling `/status` only. Latency is `status_poll_interval`.
-- **Lane never started.** A remote lane whose worker never shows a task is moved after `[hub] ack_timeout` (default 3m, checked at the status poll) and, after the one move, failed as `no ack`. Check `atr worker list` and the worker's `[[repo]] label`.
+- **Lane never started.** A hub-claimed lane whose worker never shows a task times out after `[hub] ack_timeout` (default 3m, checked at the status poll), is reassigned once with a `hub_events` record and `notify_agent` notice, or is released (`no ack`, label removed, urgent end-wake). Check `atr worker list` and the worker's `[[repo]] label`.
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
 - **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.

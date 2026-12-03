@@ -62,6 +62,12 @@ pub(super) fn default_gh() -> String {
 pub(super) fn default_gh_label() -> String {
     DEFAULT_GITHUB_LABEL.into()
 }
+pub(super) fn default_gh_coding_labels() -> Vec<String> {
+    vec!["atr:code".into()]
+}
+pub(super) fn default_gh_coding_output() -> String {
+    "pr".into()
+}
 pub(super) fn default_poll() -> String {
     "60s".into()
 }
@@ -111,6 +117,18 @@ pub(super) fn default_retry_backoff() -> Vec<String> {
 
 pub(super) fn default_host_load() -> f64 {
     0.85
+}
+
+pub(super) fn default_host_external_ttl() -> String {
+    "6h".into()
+}
+
+pub(super) fn default_host_build_jobs_load() -> f64 {
+    0.7
+}
+
+pub(super) fn default_host_verify_wait() -> String {
+    "5m".into()
 }
 
 pub(super) fn default_host_mem() -> u64 {

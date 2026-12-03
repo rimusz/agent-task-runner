@@ -252,6 +252,62 @@ pub fn current_branch(dest: &Path) -> Option<String> {
     }
 }
 
+/// True when `wt` still holds work task `key` has not delivered (#183):
+/// uncommitted edits, or commits on HEAD that no remote-tracking ref and no
+/// other local branch contains (unpushed, never merged).
+///
+/// Only counts while the tree is still this task's: HEAD on a branch named
+/// `<key>` or `<prefix>/<key>`, or detached. A slot another task has since
+/// checked out is not held for `key`. No git tree = nothing to hold.
+pub fn undelivered_work(wt: &Path, key: &str) -> bool {
+    if key.is_empty() || !dest_is_git(wt) {
+        return false;
+    }
+    if let Some(b) = current_branch(wt) {
+        if b != key && !b.ends_with(&format!("/{key}")) {
+            return false;
+        }
+    }
+    let out = |args: &[&str]| -> Option<String> {
+        capture_git()
+            .args(args)
+            .current_dir(wt)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let Some(status) = out(&["status", "--porcelain", "--untracked-files=all"]) else {
+        return false;
+    };
+    if !status.trim().is_empty() {
+        return true;
+    }
+    let mut args: Vec<String> = vec![
+        "rev-list".into(),
+        "--count".into(),
+        "HEAD".into(),
+        "--not".into(),
+        "--remotes".into(),
+    ];
+    // The task's own branch (`<key>` or `<prefix>/<key>`) does not count as
+    // delivered, even when HEAD is detached on top of it.
+    let glob: String = key
+        .chars()
+        .flat_map(|c| {
+            let esc = matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\');
+            esc.into_iter().chain(std::iter::once(c))
+        })
+        .collect();
+    args.push(format!("--exclude={glob}"));
+    args.push(format!("--exclude=*/{glob}"));
+    args.push("--branches".into());
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    out(&argv)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+}
+
 fn dest_is_git(dest: &Path) -> bool {
     let git = dest.join(".git");
     git.exists() || git.is_file()
@@ -772,6 +828,34 @@ pub fn init_sample_repo(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undelivered_work_needs_this_tasks_tree_and_unpushed_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        assert!(!undelivered_work(&wt, "k"), "no tree, nothing to hold");
+        init_sample_repo(&wt).unwrap();
+        let git = |args: &[&str]| {
+            assert!(quiet_git()
+                .args(args)
+                .current_dir(&wt)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["checkout", "-q", "-b", "atr/k"]);
+        assert!(!undelivered_work(&wt, "k"), "clean at main");
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        assert!(undelivered_work(&wt, "k"), "untracked edit");
+        assert!(!undelivered_work(&wt, "other"), "another task's branch");
+        git(&["add", "new.txt"]);
+        git(&["commit", "-qm", "c"]);
+        assert!(undelivered_work(&wt, "k"), "unpushed commit");
+        git(&["checkout", "-q", "--detach"]);
+        assert!(undelivered_work(&wt, "k"), "detached HEAD still holds");
+        git(&["branch", "-q", "merged"]);
+        assert!(!undelivered_work(&wt, "k"), "commit is on another branch");
+    }
 
     #[test]
     fn none_workspace_is_the_scratch_folder() {

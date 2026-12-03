@@ -740,6 +740,10 @@ pub struct RawLabelPolicy {
     /// Lower runs first. Missing stays unset (a task with none counts as 0).
     #[serde(default)]
     pub priority: Option<i32>,
+    /// GitHub intake output for issues with this label: `pr`, `branch`, or
+    /// `reply`. Empty = not set (coding labels give `[github] coding_output`).
+    #[serde(default)]
+    pub output: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -897,6 +901,30 @@ pub struct RawHost {
     /// Light research tasks at once. `0` (default) does not cap. Not part of `max_total`.
     #[serde(default)]
     pub max_research: u32,
+    /// Heavy runs at once: atr coding runs plus live external heavy-job
+    /// markers. `0` (default) does not cap. Proof lanes use `max_testing`.
+    #[serde(default)]
+    pub max_heavy: u32,
+    /// Directory where outside tools drop heavy-job marker files (first
+    /// token = pid). Empty (default) = off.
+    #[serde(default)]
+    pub external_jobs_dir: String,
+    /// A marker without a readable pid counts for this long after its mtime.
+    #[serde(default = "default_host_external_ttl")]
+    pub external_job_ttl: String,
+    /// `CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` for agent and verify children
+    /// when the host is busy. `0` (default) = auto from cores and heavy runs.
+    #[serde(default)]
+    pub build_jobs: u32,
+    /// Load per core at or above which `build_jobs` applies. `0` = never cap.
+    #[serde(default = "default_host_build_jobs_load")]
+    pub build_jobs_load: f64,
+    /// `nice` increment for agent and verify children (`0..=19`). `0` = off.
+    #[serde(default)]
+    pub nice: i32,
+    /// Longest wait for the host gate before verify commands run. `0s` = no wait.
+    #[serde(default = "default_host_verify_wait")]
+    pub verify_wait: String,
 }
 
 impl Default for RawHost {
@@ -916,6 +944,13 @@ impl Default for RawHost {
             max_testing: 0,
             max_coding: 0,
             max_research: 0,
+            max_heavy: 0,
+            external_jobs_dir: String::new(),
+            external_job_ttl: default_host_external_ttl(),
+            build_jobs: 0,
+            build_jobs_load: default_host_build_jobs_load(),
+            nice: 0,
+            verify_wait: default_host_verify_wait(),
         }
     }
 }
@@ -1080,6 +1115,25 @@ pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
             raw.min_memory_free_pct
         );
     }
+    if !raw.build_jobs_load.is_finite() || raw.build_jobs_load < 0.0 {
+        bail!(
+            "[host] build_jobs_load {} must be a finite number >= 0",
+            raw.build_jobs_load
+        );
+    }
+    if !(0..=19).contains(&raw.nice) {
+        bail!("[host] nice {} must be 0..=19", raw.nice);
+    }
+    let external_job_ttl = if raw.external_job_ttl.trim().is_empty() {
+        default_host_external_ttl()
+    } else {
+        raw.external_job_ttl.clone()
+    };
+    let verify_wait = if raw.verify_wait.trim().is_empty() {
+        default_host_verify_wait()
+    } else {
+        raw.verify_wait.clone()
+    };
     let max_memory_pressure = match raw.max_memory_pressure.trim().to_ascii_lowercase().as_str() {
         "" | "off" => MemoryPressureCap::Off,
         "normal" => MemoryPressureCap::Normal,
@@ -1117,6 +1171,17 @@ pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
         max_testing: raw.max_testing,
         max_coding: raw.max_coding,
         max_research: raw.max_research,
+        max_heavy: raw.max_heavy,
+        external_jobs_dir: if raw.external_jobs_dir.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_path(raw.external_jobs_dir.trim())
+        },
+        external_job_ttl: parse_duration(&external_job_ttl).context("[host] external_job_ttl")?,
+        build_jobs: raw.build_jobs,
+        build_jobs_load: raw.build_jobs_load,
+        nice: raw.nice,
+        verify_wait: parse_duration(&verify_wait).context("[host] verify_wait")?,
     })
 }
 
@@ -1151,6 +1216,15 @@ pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<Lab
         bail!("[labels.{name}] strict = true needs a non-empty providers list");
     }
     let liveness_paths = raw.liveness_paths.as_deref().map(expand_paths);
+    let output = if raw.output.trim().is_empty() {
+        None
+    } else {
+        Some(
+            intake_output(&raw.output)
+                .with_context(|| format!("[labels.{name}] output"))?
+                .to_string(),
+        )
+    };
     Ok(LabelPolicy {
         run_timeout,
         stall_resumes: raw.stall_resumes,
@@ -1165,7 +1239,42 @@ pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<Lab
         strict: raw.strict,
         priority: raw.priority,
         providers_from: None,
+        output,
     })
+}
+
+/// GitHub intake output names: `pr`, `branch`, or `reply` (normalised).
+pub(super) fn intake_output(raw: &str) -> Result<&'static str> {
+    let kind = crate::task::OutputKind::parse(raw)?;
+    match kind {
+        crate::task::OutputKind::PullRequest
+        | crate::task::OutputKind::Branch
+        | crate::task::OutputKind::Reply => Ok(kind.as_str()),
+        other => bail!(
+            "output {:?} is not allowed for GitHub intake (use pr, branch, or reply)",
+            other.as_str()
+        ),
+    }
+}
+
+/// Normalise `[github] coding_labels` / `coding_output`.
+pub(super) fn validate_github(mut raw: GithubConfig) -> Result<GithubConfig> {
+    let mut labels: Vec<String> = Vec::new();
+    for l in &raw.coding_labels {
+        let l = l.trim();
+        if !l.is_empty() && !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+            labels.push(l.to_string());
+        }
+    }
+    raw.coding_labels = labels;
+    raw.coding_output = if raw.coding_output.trim().is_empty() {
+        "pr".into()
+    } else {
+        intake_output(&raw.coding_output)
+            .context("[github] coding_output")?
+            .to_string()
+    };
+    Ok(raw)
 }
 
 pub(super) fn parse_tincan(raw: RawTincan) -> Result<TincanConfig> {

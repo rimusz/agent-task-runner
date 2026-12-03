@@ -367,6 +367,12 @@ fn cleanup_slots(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Resu
         if !Db::removable_status(&t.status) {
             continue;
         }
+        // A parked task with undelivered work keeps its slot (#183): the
+        // next task would otherwise reset/clean that tree.
+        if shared.db.pool_slot_holds_work(&key, Path::new(&path))? {
+            tracing::debug!(task = %key, slot = %path, "selfheal keep slot: undelivered work");
+            continue;
+        }
         shared.db.release_pool_slots(&key)?;
         record(shared, "cleanup_slot", &key, &path);
         tracing::info!(task = %key, reason = %path, "selfheal cleanup slot");
@@ -1661,5 +1667,51 @@ cli = "/bin/true"
             !owns_slot(&shared, "done-pass"),
             "aged finished task must drop the slot"
         );
+    }
+
+    /// #183: self-heal must not drop the slot row of a parked task whose
+    /// tree still has undelivered work; once delivered it may.
+    #[test]
+    fn cleanup_keeps_slot_of_parked_task_with_undelivered_work() {
+        let (dir, shared) = harness();
+        let slot = dir.path().join("work/repo/.atr/wt/claude-0");
+        crate::worktree::init_sample_repo(&slot).unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&slot)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["checkout", "-q", "-b", "atr/gh-183"]);
+        fs::write(slot.join("README.md"), "work\n").unwrap();
+        for status in ["waiting", "needs_attention"] {
+            shared.db.upsert_task("gh-183", "/repo", None).unwrap();
+            shared.db.set_status("gh-183", status).unwrap();
+            shared
+                .db
+                .set_provider_session("gh-183", Some("claude"), Some("sid"))
+                .unwrap();
+            shared
+                .db
+                .set_worktree("gh-183", &slot.display().to_string())
+                .unwrap();
+            assert!(shared.db.hold_pool_slot("gh-183", 0, &slot, &[]).unwrap());
+            let old = ago(30);
+            shared.db.set_timestamps("gh-183", &old, &old).unwrap();
+            tick(&shared).unwrap();
+            assert!(
+                owns_slot(&shared, "gh-183"),
+                "{status} task with a dirty tree must keep its slot"
+            );
+        }
+        // Delivered (nothing left past the other branches): slot is freed.
+        git(&["commit", "-qam", "work"]);
+        git(&["branch", "-q", "delivered"]);
+        let old = ago(30);
+        shared.db.set_timestamps("gh-183", &old, &old).unwrap();
+        tick(&shared).unwrap();
+        assert!(!owns_slot(&shared, "gh-183"));
     }
 }

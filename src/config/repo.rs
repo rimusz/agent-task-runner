@@ -67,6 +67,8 @@ pub struct LabelPolicy {
     pub priority: Option<i32>,
     /// Config key of the label that supplied `providers`.
     pub providers_from: Option<String>,
+    /// GitHub intake output (`pr`, `branch`, `reply`). `None` = not set.
+    pub output: Option<String>,
 }
 
 /// One `[labels.<name>]` that names a provider list.
@@ -226,6 +228,9 @@ impl Config {
             }
             if out.priority.is_none() {
                 out.priority = p.priority;
+            }
+            if out.output.is_none() {
+                out.output = p.output.clone();
             }
         }
         out

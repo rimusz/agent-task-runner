@@ -298,7 +298,7 @@ pub struct HubLane {
     pub kind: String,
     pub worker: String,
     pub label: String,
-    /// `assigned`, `passed`, or `failed`.
+    /// `assigned`, `passed`, `failed`, or `expired`.
     pub state: String,
     /// Retries/moves used (0 or 1).
     pub tries: i64,
@@ -307,12 +307,28 @@ pub struct HubLane {
     pub task_key: String,
     pub detail: String,
     pub created: String,
+    /// PR head commit SHA when the cycle started (empty for plain issues or unknown).
+    pub head_sha: String,
+    /// Canonical sorted comma-separated hub-relevant labels left on the issue.
+    pub labels_sig: String,
+}
+
+/// One lifecycle event recorded by the hub (ack timeout, expiry, supersede, reset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubEvent {
+    pub id: i64,
+    pub repo: String,
+    pub issue: i64,
+    pub lane: String,
+    pub kind: String,
+    pub detail: String,
+    pub at: String,
 }
 
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 

@@ -24,10 +24,11 @@ flowchart LR
 
 1. The hub claims an issue and records one lane row per lane in its database (`hub_lanes`), then writes the worker label (one edit).
 2. The **ack** is the worker showing a task for that lane in its `/status`. The hub waits `[hub] ack_timeout` (default `3m`, `0` = off).
-3. No task in time: the lane counts as failed with `no ack`, and the hub **moves** it to the next eligible worker (swaps the label). A lane is moved or retried once (`retry_once`); a second miss is a final failure and wakes the end-agent.
-4. Worker down: 3 polls in a row without `/status` fail the lane the same way (moved if another worker is healthy).
-5. Hub restart: lane rows, wakes and notes are in SQLite, so a restart resumes following in-flight lanes and never repeats a wake.
-6. The local worker (`local = true`, hub and runner in one process) needs no ack; a failed local lane is retried in process.
+3. No task in time: the lane times out with `no ack`, and the hub **reassigns** it to the next eligible worker (swaps the label, records `ack_timeout_reassigned` in `hub_events`, and notifies the repo's `notify_agent`). If no worker can take it (or it was already moved once), the hub **releases** the worker label, fails the lane (`ack_timeout_released`), removes any kept class label, and sends an urgent end-wake.
+4. Open cycle max age: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale labels, records `cycle_expired`, and sends an urgent end-wake.
+5. Label changes (e.g. re-labelling `atr:test` or adding `atr:<worker>:<lane>`) and new PR head SHAs supersede the open cycle (`cycle_superseded`) and start a fresh one.
+6. Worker down: 3 polls in a row without `/status` fail the lane (moved if another worker is healthy).
+7. Hub restart: lane rows, wakes, notes and events are in SQLite, so a restart resumes following in-flight lanes and never repeats a wake.
 
 ## Install
 
@@ -77,7 +78,8 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 
 | Key | Default | Meaning |
 |---|---|---|
-| `[hub] ack_timeout` | `3m` | A remote lane must show a task within this; else it is moved. `0` = off. |
+| `[hub] ack_timeout` | `3m` | An unclaimed lane must show a task within this; else it is reassigned or released. `0` = off. |
+| `[hub] cycle_max_age` | `6h` | Open cycles older than this close as `expired` and release labels. `0` = off. |
 | `[hub] poll_interval` / `status_poll_interval` | `60s` / `2m` | Intake poll and worker `/status` poll. The ack is checked at the status poll, so the effective wait is `ack_timeout` rounded up to the next poll. |
 | `[hub] retry_once` | `true` | One retry (local) or move (remote) per lane. |
 | `[[worker]] drain` | `false` | No new lanes; in-flight lanes still finish. |
@@ -93,6 +95,8 @@ atr worker add --name m1 --status-url https://m1.example.ts.net/status
 atr worker drain --name m1      # no new lanes; in-flight lanes finish
 atr worker undrain --name m1
 atr worker remove --name m1     # entry only; host, token and tasks untouched
+atr hub cycles [--all] [--json] # list open (or all) hub cycles
+atr hub reset <repo>#<n>        # close a cycle and drop its rows
 ```
 
 Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
@@ -126,7 +130,7 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
-| Stuck cycle (issue never claims again) | An open cycle blocks a kept class label. `/hub reset <owner/repo> <issue>` (or `hub_lanes`/`hub_wakes` rows for it), then re-apply the intake label. |
+| Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
 | Missing heartbeat | The hub reads `/status` over HTTP every `status_poll_interval`; there is no push channel. `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |
 | Reassign did nothing | Only lanes the hub claimed (not observed ones) and not on the local worker move; `/hub reassign` replies "no assigned lane". |
 | Drained worker still shows tasks | Intended: drain stops new lanes only. Cancel tasks on that host if you must stop them. |
@@ -138,9 +142,10 @@ SQLite `state_db` of the hub process:
 
 | Table | Holds |
 |---|---|
-| `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here) |
+| `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`/`expired`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here), `head_sha`, `labels_sig` |
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
+| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`) |
 
 ## Not built yet
 

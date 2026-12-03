@@ -18,14 +18,15 @@ use defaults::{
     default_agent_name, default_assistant_timeout, default_at, default_branch,
     default_branch_prefix, default_cache_warn, default_checklist_bytes, default_cooldown,
     default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
-    default_gc_shadow, default_gc_worktree, default_gh, default_gh_label, default_handoff_bytes,
-    default_headline_min_input, default_heartbeat, default_host_cooldown, default_host_dir,
-    default_host_load, default_host_mem, default_host_pressure, default_host_settle,
-    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
-    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
-    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
-    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
-    default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
+    default_gh_coding_output, default_gh_label, default_handoff_bytes, default_headline_min_input,
+    default_heartbeat, default_host_build_jobs_load, default_host_cooldown, default_host_dir,
+    default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
+    default_host_settle, default_host_verify_wait, default_kill_grace, default_lessons_bytes,
+    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
+    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
+    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
+    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
     default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
@@ -54,7 +55,7 @@ pub use provider::{
 };
 use raw::{
     parse_host, parse_label_policy, parse_retry, parse_selfcheck, parse_selfheal,
-    parse_telegram_agent, parse_tincan,
+    parse_telegram_agent, parse_tincan, validate_github,
 };
 pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
@@ -130,6 +131,14 @@ pub struct GithubConfig {
     /// unmapped owners use the default token chain.
     #[serde(default)]
     pub tokens: std::collections::BTreeMap<String, String>,
+    /// Issue labels that mark coding work: a green run delivers
+    /// `coding_output` instead of a reply. `[hub] coding_labels` and
+    /// `[hub] coding_class_label` count too. Default `["atr:code"]`.
+    #[serde(default = "default_gh_coding_labels")]
+    pub coding_labels: Vec<String>,
+    /// Output for coding issues: `pr` (default), `branch`, or `reply`.
+    #[serde(default = "default_gh_coding_output")]
+    pub coding_output: String,
 }
 
 impl Default for GithubConfig {
@@ -141,6 +150,8 @@ impl Default for GithubConfig {
             label: default_gh_label(),
             poll_interval: default_poll(),
             tokens: Default::default(),
+            coding_labels: default_gh_coding_labels(),
+            coding_output: default_gh_coding_output(),
         }
     }
 }
@@ -614,6 +625,20 @@ pub struct HostConfig {
     pub max_coding: u32,
     /// Concurrent light research tasks. `0` does not cap. Does not count toward `max_total`.
     pub max_research: u32,
+    /// Concurrent heavy runs (atr coding runs + live external markers). `0` does not cap.
+    pub max_heavy: u32,
+    /// External heavy-job marker directory. Empty = off.
+    pub external_jobs_dir: PathBuf,
+    /// How long a marker without a readable pid still counts.
+    pub external_job_ttl: Duration,
+    /// Build/test parallelism for children on a busy host. `0` = auto.
+    pub build_jobs: u32,
+    /// Load per core at which the build-jobs cap applies. `0` = never.
+    pub build_jobs_load: f64,
+    /// `nice` increment for agent and verify children. `0` = off.
+    pub nice: i32,
+    /// Longest wait for the host gate before verify commands. Zero = no wait.
+    pub verify_wait: Duration,
 }
 
 impl Default for HostConfig {
@@ -633,6 +658,13 @@ impl Default for HostConfig {
             max_testing: 0,
             max_coding: 0,
             max_research: 0,
+            max_heavy: 0,
+            external_jobs_dir: PathBuf::new(),
+            external_job_ttl: Duration::from_secs(6 * 3600),
+            build_jobs: 0,
+            build_jobs_load: default_host_build_jobs_load(),
+            nice: 0,
+            verify_wait: Duration::from_secs(300),
         }
     }
 }
@@ -678,6 +710,9 @@ pub const WALL_CLOCK_CAP_REASON: &str = "wall_clock_cap";
 
 /// Run outcome when `run_timeout` fires. Distinct from heartbeat `stalled`.
 pub const RUN_TIMEOUT_OUTCOME: &str = "run_timeout";
+/// Run outcome when a proof lane's evidence records a hard flow failure
+/// (e.g. `lanes.txt` `stopped on <flow>`) and atr stops the run early.
+pub const PROOF_HARD_FAIL_OUTCOME: &str = "proof_hard_fail";
 /// Default `[github] label`. Existing configs keep whatever they already set.
 pub const DEFAULT_GITHUB_LABEL: &str = "for:atr";
 
@@ -1207,7 +1242,7 @@ impl Config {
             } else {
                 &raw.github.poll_interval
             })?,
-            github: raw.github,
+            github: validate_github(raw.github)?,
             dashboard: DashboardConfig {
                 enabled: raw.dashboard.enabled,
                 bind: if raw.dashboard.bind.trim().is_empty() {

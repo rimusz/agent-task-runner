@@ -544,18 +544,30 @@ fn ssh_github() -> (bool, String) {
 
 /// Replace token-shaped strings so doctor/init never print secrets.
 pub fn redact_secrets(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    let mut copy_from = 0;
     let mut i = 0;
-    while i < text.len() {
-        if let Some(len) = token_len_at(text, i) {
-            out.push_str("***");
-            i += len;
-            continue;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let maybe = matches!(b, b'g' | b'G' | b's' | b'S' | b'b' | b'B' | b'0'..=b'9')
+            || (i > 0 && bytes[i - 1] == b'=');
+        if maybe {
+            if let Some(len) = token_len_at(text, i) {
+                out.push_str(&text[copy_from..i]);
+                out.push_str("***");
+                i += len;
+                copy_from = i;
+                continue;
+            }
         }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        i += if b < 0x80 {
+            1
+        } else {
+            text[i..].chars().next().map_or(1, char::len_utf8)
+        };
     }
+    out.push_str(&text[copy_from..]);
     out
 }
 
@@ -563,12 +575,23 @@ fn token_len_at(text: &str, i: usize) -> Option<usize> {
     if !text.is_char_boundary(i) {
         return None;
     }
-    let rest = text.as_bytes().get(i..)?;
-    github_token_len(rest)
-        .or_else(|| sk_key_len(text, i, rest))
-        .or_else(|| telegram_bot_token_len(rest))
-        .or_else(|| bearer_len(text, i, rest))
-        .or_else(|| env_assignment_value_len(text, i))
+    let bytes = text.as_bytes();
+    let rest = bytes.get(i..)?;
+    let b = *rest.first()?;
+    let matched = match b {
+        b'g' | b'G' => github_token_len(rest),
+        b's' | b'S' => sk_key_len(text, i, rest),
+        b'0'..=b'9' => telegram_bot_token_len(rest),
+        b'b' | b'B' => bearer_len(text, i, rest),
+        _ => None,
+    };
+    matched.or_else(|| {
+        if i > 0 && bytes[i - 1] == b'=' {
+            env_assignment_value_len(text, i)
+        } else {
+            None
+        }
+    })
 }
 
 fn github_token_len(rest: &[u8]) -> Option<usize> {

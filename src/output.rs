@@ -981,6 +981,39 @@ cli = "/bin/true"
     }
 
     #[test]
+    fn github_coding_task_with_pr_output_opens_a_pr_not_idle_reply() {
+        // #183: GitHub intake used to hardcode `reply`, which posts nothing
+        // for a GitHub source, so a green coding run went idle with its diff
+        // dirty in the worktree. With `pr` output it is delivered.
+        let e = env();
+        task(&e, "gh-reply", "reply", "", "github", "done");
+        finalize(&e.shared, "gh-reply").unwrap();
+        assert!(gh_calls(&e).is_empty(), "reply on GitHub posts nothing");
+        assert!(has_uncommitted(&e.repo), "reply leaves the diff dirty");
+
+        let out = crate::github::intake_output_kind(
+            &e.shared.config.read().unwrap(),
+            &["atr:code"],
+            None,
+        );
+        assert_eq!(out, "pr");
+        task(&e, "gh-code", out, "", "github", "summary body");
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "-b", "atr/gh-code"])
+            .current_dir(&e.repo)
+            .status()
+            .unwrap()
+            .success());
+        finalize(&e.shared, "gh-code").unwrap();
+        assert!(!has_uncommitted(&e.repo));
+        assert_eq!(commits_ahead(&e.repo, "main"), 1);
+        let calls = gh_calls(&e);
+        assert!(calls.starts_with("pr\ncreate\n"), "{calls}");
+        let t = e.shared.db.get_task("gh-code").unwrap().unwrap();
+        assert_eq!(t.result_pr_url, "https://github.com/o/r/pull/77");
+    }
+
+    #[test]
     fn pr_output_with_nothing_to_deliver_opens_no_pr() {
         let e = env();
         task(&e, "o-pr0", "pr", "", "cli", "I already did it");
