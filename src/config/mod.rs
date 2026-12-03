@@ -794,6 +794,9 @@ pub struct DashboardConfig {
     pub enabled: bool,
     pub bind: String,
     pub public_url: String,
+    /// `atr serve --role worker` serves no page unless this is set; with it
+    /// the machine page answers on loopback only. See `dashboard::Access`.
+    pub worker_page: bool,
 }
 
 impl Default for DashboardConfig {
@@ -802,6 +805,7 @@ impl Default for DashboardConfig {
             enabled: true,
             bind: default_dashboard_bind(),
             public_url: String::new(),
+            worker_page: false,
         }
     }
 }
@@ -1339,6 +1343,7 @@ impl Config {
                     raw.dashboard.bind.trim().to_string()
                 },
                 public_url: raw.dashboard.public_url.trim().to_string(),
+                worker_page: raw.dashboard.worker_page,
             },
             telegram: {
                 let t = raw.telegram;

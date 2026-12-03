@@ -1062,6 +1062,9 @@ pub struct RawDashboard {
     /// Link Telegram `/ui` sends, e.g. a Tailscale Serve `https://…ts.net/`.
     #[serde(default)]
     pub public_url: String,
+    /// Keep this machine's page in `atr serve --role worker` (loopback only).
+    #[serde(default)]
+    pub worker_page: bool,
 }
 
 impl Default for RawDashboard {
@@ -1070,6 +1073,7 @@ impl Default for RawDashboard {
             enabled: true,
             bind: default_dashboard_bind(),
             public_url: String::new(),
+            worker_page: false,
         }
     }
 }
