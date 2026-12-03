@@ -307,7 +307,7 @@ Where it shows:
 - The dashboard (`/dashboard.json` and `/`) shows `cache_class` and `cache_reason` on finished runs, plus `savings.cache_misses` with per-provider counts and avoidable idle-gap buckets.
 - `atr usage` reports class counts and which idle gaps caused avoidable misses so you can decide whether to enable or tune `[[provider]] keepwarm` (keep-warm stays off by default).
 - `atr doctor` checks each provider's 24 h avoidable-miss rate against `[cache] avoidable_miss_warn_rate` (default `0.25`) and warns when a provider exceeds it. Providers that report no cache numbers show `unknown` (`ok`).
-- Optional `cache_miss` notification event: not included in the default Telegram or `[notify.tincan]` event lists; add `"cache_miss"` explicitly to `[telegram] events` or `[notify.tincan] events` to opt in.
+- Optional `cache_miss` notification event: not included when `[telegram] events`, `[slack] events`, or `[notify.tincan] events` is empty or at its default; add `"cache_miss"` explicitly to opt in. Slack uses the same filter as Telegram.
 
 ### Per-task provider and model
 
