@@ -14,12 +14,14 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 - The ack is a task appearing in the worker's `/status`. No ack within `[hub] ack_timeout` (3m) reassigns the lane once (recording `hub_events` and notifying `notify_agent`) or releases its label and fails it; 3 missed polls fail/move it too.
 - Open cycles older than `[hub] cycle_max_age` (6h) close as `expired` and release labels; label changes or new PR head SHAs supersede the open cycle and start a fresh one.
 - Hub state is in its SQLite DB; restarting the hub is safe.
+- One dashboard: the hub's `/` shows every machine (up/down/draining, last heartbeat, free slots, what it runs), every task grouped Running / Waiting / Held / Stuck / Done today with a plain reason, and provider usage. It is built only from each worker's `/status`. `--role worker` serves no page; a hub's own machine page is `/machine` on that host only.
 
 ## Install
 
-1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install`, expose `/status` on the tailnet (Tailscale Serve, loopback `listen`).
+1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install` with service env `ATR_ROLE=worker`, and expose only `/status` on the tailnet: `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status` (loopback `listen`). Nothing else has to be reachable from the hub.
 2. Hub host: second config (own `state_db`, `listen`), `[hub] enabled = true`, one `[[worker]]` per runner with `status_url` (all remote is fine), `[notify.tincan] enabled = true`. Service env `ATR_ROLE=hub`, `ATR_CONFIG=<hub config>`. Details and plist/unit notes: `docs/hub-and-workers.md#install`.
-3. Verify: `atr worker list` (each worker up, auth ok), `atr doctor`.
+3. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host, and `[dashboard] public_url` set to that address (Telegram `/ui` sends it).
+4. Verify: `atr worker list` (each worker up, auth ok), `atr doctor`, and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
 
 ## Daily commands
 
@@ -40,6 +42,7 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 
 ## Diagnose
 
+0. Hub dashboard (`atr ui` on the hub host, or its tailnet address; JSON at `/hub.json`): the top line (`All good` / `Needs attention` / `Down`) lists what is wrong; a `Down` card's **Details** shows why the last `/status` read failed; **Stuck** lists what needs someone. `curl -s http://127.0.0.1:<hub port>/hub.json | jq .overall` gives the same answer to a script.
 1. `atr worker list` — down/unreachable/auth fail/draining/slots.
 2. `/hub cycles` (Telegram) or `atr hub cycles` — each lane's worker, state, detail (`no ack`, `moved from …`, `worker … unreachable`) and `[route_reason]`.
 3. `atr tasks <key>` and `dashboard.json` (`route_reason`, `hub_routing`, `hub_placement`) — inspect the one-line smart-router decision (tier, quota windows checked, host load, or wait reason when all workers are over limits).
@@ -48,6 +51,8 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 5. Stuck cycle (issue never re-claimed): `atr hub reset <repo>#<n>` or `/hub reset <owner/repo> <issue>`, then re-apply the intake label.
 6. Move a running lane: `/hub reassign <owner/repo> <issue>`; the old task keeps running until cancelled on its host.
 7. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
+8. A worker answers 404 at `/`: intended in `--role worker`. `curl http://127.0.0.1:7420/status` on that host must still answer; `[dashboard] worker_page = true` gives a local-only page there.
+9. No usage bars: the worker's plan meters come from its `/status` (refreshed in the background at most every five minutes); an older worker, `ATR_PLAN_USAGE=off`, or a CLI with no plan meter shows none.
 
 ## Keep a repo on named workers
 
@@ -63,4 +68,4 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 
 ## Not built yet
 
-One hub dashboard and hub-owned shared config push with drift flags (issue #177 scope). Until then keep provider and repo lists identical on each machine by hand.
+Worker logs on the hub dashboard and pushed heartbeats (issue #211; the heartbeat is the hub's last `/status` read), and hub-owned shared config push with drift flags (issue #177 scope). Until then keep provider and repo lists identical on each machine by hand, and read a worker's log on that machine (`atr logs`).

@@ -4,7 +4,7 @@ One always-on atr (the **hub**) hands labelled GitHub issues to atr **workers** 
 
 Hub mode is **opt-in**. With `[hub]` absent or `enabled = false`, atr behaves exactly as before: the hub loop is idle, `/status` only gains two read-only fields (below), and nothing is written to GitHub.
 
-Operating it (separate hub and worker services, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
+Operating it (separate hub and worker services, the one hub dashboard, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
 
 ## Who does what
 
@@ -263,11 +263,12 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
+- The hub's page at `/` is the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (`GET /hub.json` is its data, hubs only). It is built from these same `/status` reads; a worker needs to expose nothing else, and in `--role worker` it serves no page.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
 
 ## Security
 
-Tokens stay on the host that holds them. The hub reads only `/status` (unauthenticated, tailnet only, already public to the tailnet) and writes only GitHub labels and an optional comment with its own token, and one Tincan ping. No `/mcp` call to a worker, no Funnel, no `0.0.0.0` bind.
+Tokens stay on the host that holds them. The hub reads only `/status` (unauthenticated, tailnet only, already public to the tailnet; a worker can serve that one path and nothing else, see [hub-and-workers.md](hub-and-workers.md#worker-every-host-that-runs-tasks)) and writes only GitHub labels and an optional comment with its own token, and one Tincan ping. No `/mcp` call to a worker, no Funnel, no `0.0.0.0` bind.
 
 ## Open follow-ups
 
@@ -276,7 +277,6 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
 - **Repo-name matching.** The hub finds a lane's task by repo and issue number. The repo is the hub's `[[repo]] name`, the GitHub slug, or the name the worker's own `/status` `repos` row gives that slug, so the hub and a worker may name one GitHub repo differently (`atr` on the hub, `agent-task-runner` on the worker). A worker that reports no `repos` list (older atr) still needs the same name as the hub.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
-- **Read-only peers view** (`atr status --all`, dashboard) is not built; `atr worker list` is the view for now.
 - Class labels may be the intake labels themselves (`proof_class_label = "atr:test"`, `coding_class_label = "atr:code"`). The claim keeps that label until the cycle ends, then removes it. The worker's `[labels.<name>]` is what picks the provider list. An issue with more than one class or intake label is not claimed.
 - **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
 - **Tests write into the checkout they run in.** Test runs leave a "shadow-edit" line in README.md and create ATR_A.md / ATR_B.md. Fix separately.
