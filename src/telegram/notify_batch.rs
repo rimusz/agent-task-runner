@@ -1,9 +1,17 @@
 use super::*;
 
 pub(super) const MAX_BATCH_LINES: usize = 500;
+pub(super) const DEDUPE_TTL: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchItem {
+    pub(super) chain_key: Option<String>,
+    pub(super) text: String,
+    pub(super) multiline: bool,
+}
 
 pub(super) struct Batch {
-    lines: Vec<String>,
+    items: Vec<BatchItem>,
     dropped: usize,
     last: Instant,
 }
@@ -12,23 +20,93 @@ pub(super) static BATCH: OnceLock<Mutex<Batch>> = OnceLock::new();
 pub(super) fn batch() -> &'static Mutex<Batch> {
     BATCH.get_or_init(|| {
         Mutex::new(Batch {
-            lines: Vec::new(),
+            items: Vec::new(),
             dropped: 0,
             last: Instant::now(),
         })
     })
 }
 
-pub fn enqueue_notify(cfg: &TelegramConfig, body: &str) {
+#[derive(Default)]
+pub(super) struct AlertDedupe {
+    entries: HashMap<String, (String, Instant)>,
+}
+
+impl AlertDedupe {
+    pub(super) fn check(&mut self, task_key: &str, state_key: &str, now: Instant) -> bool {
+        if task_key.is_empty() || state_key.is_empty() {
+            return true;
+        }
+        if let Some((prev_state, at)) = self.entries.get(task_key) {
+            if prev_state == state_key && now.saturating_duration_since(*at) < DEDUPE_TTL {
+                return false;
+            }
+        }
+        self.entries
+            .insert(task_key.to_string(), (state_key.to_string(), now));
+        if self.entries.len() > 2000 {
+            self.entries
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < DEDUPE_TTL);
+        }
+        true
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static DEDUPE: OnceLock<Mutex<AlertDedupe>> = OnceLock::new();
+fn dedupe() -> &'static Mutex<AlertDedupe> {
+    DEDUPE.get_or_init(|| Mutex::new(AlertDedupe::default()))
+}
+
+pub fn should_send_alert(task_key: &str, state_key: &str) -> bool {
+    dedupe()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .check(task_key, state_key, Instant::now())
+}
+
+fn format_with_prefix(cfg: &TelegramConfig, body: &str) -> String {
     let prefix = if cfg.prefix.is_empty() {
         "atr:"
     } else {
         cfg.prefix.as_str()
     };
-    let line = sanitize(&format!("{prefix} {body}"), &[]);
+    sanitize(&format!("{prefix} {body}"), &[])
+}
+
+pub fn enqueue_notify(cfg: &TelegramConfig, body: &str) {
+    let line = format_with_prefix(cfg, body);
+    push_batch_item(BatchItem {
+        chain_key: None,
+        text: line,
+        multiline: false,
+    });
+}
+
+pub fn enqueue_alert(cfg: &TelegramConfig, card: &super::alert::AlertCard) {
+    if !should_send_alert(&card.task_key, &card.state_key) {
+        tracing::debug!(
+            task = %card.task_key,
+            state = %card.state_key,
+            "telegram alert deduped"
+        );
+        return;
+    }
+    let text = format_with_prefix(cfg, &card.text);
+    push_batch_item(BatchItem {
+        chain_key: Some(card.chain_key.clone()),
+        text,
+        multiline: true,
+    });
+}
+
+fn push_batch_item(item: BatchItem) {
     let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
-    if b.lines.len() < MAX_BATCH_LINES {
-        b.lines.push(line);
+    if b.items.len() < MAX_BATCH_LINES {
+        b.items.push(item);
     } else {
         b.dropped += 1;
     }
@@ -36,7 +114,13 @@ pub fn enqueue_notify(cfg: &TelegramConfig, body: &str) {
 
 #[cfg(test)]
 pub(crate) fn pending_notify_lines() -> Vec<String> {
-    batch().lock().unwrap().lines.clone()
+    batch()
+        .lock()
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.text.clone())
+        .collect()
 }
 
 pub fn flush_due(shared: &Shared) {
@@ -45,39 +129,115 @@ pub fn flush_due(shared: &Shared) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
-        b.lines.clear();
+        b.items.clear();
         b.dropped = 0;
         return;
     }
     let due = {
         let b = batch().lock().unwrap_or_else(|e| e.into_inner());
-        !b.lines.is_empty() && (b.lines.len() >= 8 || b.last.elapsed() >= cfg.notify_interval)
+        !b.items.is_empty() && (b.items.len() >= 8 || b.last.elapsed() >= cfg.notify_interval)
     };
     if due {
         flush_now(shared);
     }
 }
 
+pub(super) fn format_batch_chunks(
+    items: Vec<BatchItem>,
+    dropped: usize,
+    secret: &str,
+) -> Vec<String> {
+    let mut unique: Vec<BatchItem> = Vec::with_capacity(items.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in items {
+        if seen.insert(item.text.clone()) {
+            unique.push(item);
+        }
+    }
+
+    // Group items that share a `chain_key` contiguously in first-seen order.
+    let mut ordered: Vec<BatchItem> = Vec::with_capacity(unique.len());
+    let mut consumed = vec![false; unique.len()];
+    for i in 0..unique.len() {
+        if consumed[i] {
+            continue;
+        }
+        consumed[i] = true;
+        let chain = unique[i].chain_key.clone();
+        ordered.push(unique[i].clone());
+        if let Some(ref ck) = chain {
+            for j in (i + 1)..unique.len() {
+                if !consumed[j] && unique[j].chain_key.as_deref() == Some(ck.as_str()) {
+                    consumed[j] = true;
+                    ordered.push(unique[j].clone());
+                }
+            }
+        }
+    }
+
+    if dropped > 0 {
+        ordered.push(BatchItem {
+            chain_key: None,
+            text: format!("(+{dropped} more omitted)"),
+            multiline: false,
+        });
+    }
+
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_multiline = false;
+    for item in ordered {
+        let piece = sanitize_full(&item.text, &[secret]);
+        let sep = if cur.is_empty() {
+            ""
+        } else if cur_multiline || item.multiline {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        if !cur.is_empty() && cur.len() + sep.len() + piece.len() > status::TG_MSG_LIMIT {
+            chunks.push(std::mem::take(&mut cur));
+            cur_multiline = false;
+        }
+        if cur.is_empty() && piece.len() > status::TG_MSG_LIMIT {
+            chunks.extend(status::split_telegram_text(&piece, status::TG_MSG_LIMIT));
+            cur_multiline = false;
+            continue;
+        }
+        let sep = if cur.is_empty() {
+            ""
+        } else if cur_multiline || item.multiline {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        cur.push_str(sep);
+        cur.push_str(&piece);
+        cur_multiline = item.multiline;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 pub(super) fn flush_now(shared: &Shared) {
     let cfg = shared.config.read().unwrap().telegram.clone();
-    let mut lines = {
+    let (items, dropped) = {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
-        if b.lines.is_empty() {
+        if b.items.is_empty() {
             return;
         }
-        let mut lines = b.lines.split_off(0);
+        let items = b.items.split_off(0);
         let dropped = std::mem::take(&mut b.dropped);
         b.last = Instant::now();
-        if dropped > 0 {
-            lines.push(format!("(+{dropped} more omitted)"));
-        }
-        lines
+        (items, dropped)
     };
-    let text = sanitize(
-        &std::mem::take(&mut lines).join("\n"),
-        &[bot_token(&cfg).as_deref().unwrap_or("")],
-    );
-    send_all(shared, &text, None);
+    let token = bot_token(&cfg);
+    let secret = token.as_deref().unwrap_or("");
+    for chunk in format_batch_chunks(items, dropped, secret) {
+        send_all(shared, &chunk, None);
+    }
 }
 
 pub(super) fn maybe_daily(shared: &Shared) {
@@ -86,14 +246,14 @@ pub(super) fn maybe_daily(shared: &Shared) {
     if spec.is_empty() || !cfg.telegram.enabled {
         return;
     }
-    let Some((h, m)) = parse_hhmm(spec) else {
+    let Some((h, m, tz)) = parse_daily_spec(spec, &cfg.display_timezone) else {
         return;
     };
-    let (ch, cm) = cfg.display_timezone.now_local_hm();
+    let (ch, cm) = tz.now_local_hm();
     if (ch, cm) < (h, m) {
         return;
     }
-    let today = cfg.display_timezone.today();
+    let today = tz.today();
     if shared
         .db
         .meta_get("telegram_daily")
@@ -105,17 +265,43 @@ pub(super) fn maybe_daily(shared: &Shared) {
         return;
     }
     let _ = shared.db.meta_set("telegram_daily", &today);
-    send_all(shared, &daily_summary_text(shared), None);
+    let text = super::format::daily_summary_text_for(shared, &tz);
+    for chunk in status::split_telegram_text(&text, status::TG_MSG_LIMIT) {
+        send_all(shared, &chunk, None);
+    }
+}
+
+pub(super) fn parse_daily_spec(
+    spec: &str,
+    fallback: &crate::tz::DisplayTz,
+) -> Option<(u32, u32, crate::tz::DisplayTz)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let hhmm = parts.next()?;
+    let (h, m) = parse_hhmm(hhmm)?;
+    let tz = match parts.next() {
+        Some(zone) if parts.next().is_none() => crate::tz::DisplayTz::parse(zone).ok()?,
+        Some(_) => return None,
+        None => fallback.clone(),
+    };
+    Some((h, m, tz))
 }
 
 pub(super) fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
     let (a, b) = s.split_once(':')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
+    let h: u32 = a.parse().ok()?;
+    let m: u32 = b.parse().ok()?;
+    (h < 24 && m < 60).then_some((h, m))
 }
 
 #[doc(hidden)]
 pub fn clear_notify_batch() {
     let mut b = batch().lock().unwrap();
-    b.lines.clear();
+    b.items.clear();
+    b.dropped = 0;
     b.last = Instant::now();
+    dedupe().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }

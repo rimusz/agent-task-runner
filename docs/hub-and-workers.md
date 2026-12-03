@@ -110,6 +110,8 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | `/worker drain <name>` / `undrain <name>` | drain or resume | yes |
 | `/worker remove <name>` | delete the entry | yes |
 | `/hub` (or `/hosts`) | hub and worker overview | no |
+| `/status` | today's local tasks plus **Other hosts** (remote workers' running/waiting/held/needs-you tasks with links, or `unreachable`) | no |
+| `/approve <key>` | keep agent test edits on a `needs_attention` task and re-run (`protect_tests` off for that task) | yes |
 | `/hub cycles` | lanes the hub follows, with worker, state and detail | no |
 | `/hub reassign <owner/repo> <issue>` | move the issue's still-assigned remote lanes to another worker on the next poll | yes |
 | `/hub reset <owner/repo> <issue>` | drop the hub's rows for the issue (labels stay; re-apply an intake label to restart) | yes |

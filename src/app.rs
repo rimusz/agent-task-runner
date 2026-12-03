@@ -849,7 +849,7 @@ impl Shared {
                     continue;
                 }
             }
-            let val = crate::output::with_task_model(
+            let mut val = crate::output::with_task_model(
                 json!({
                     "key": t.key,
                     "status": t.status,
@@ -874,6 +874,13 @@ impl Shared {
                 }),
                 t,
             );
+            let pr = t.result_pr_url.trim();
+            if pr.starts_with("http://") || pr.starts_with("https://") {
+                val["pr_url"] = json!(pr);
+            }
+            if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
+                val["issue_url"] = json!(issue_url);
+            }
             task_vals.push(val.clone());
             let bucket = status::classify(&t.status, live);
             let last = latest_by_key.get(&t.key);

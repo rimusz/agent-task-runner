@@ -165,6 +165,20 @@ pub fn allows_event(cfg: &TelegramConfig, event: Event) -> bool {
     names_allow(&cfg.events, event)
 }
 
+pub fn alerts_allow(
+    mode: crate::config::TelegramAlerts,
+    event: Event,
+    is_terminal_failure: bool,
+) -> bool {
+    match mode {
+        crate::config::TelegramAlerts::All => true,
+        crate::config::TelegramAlerts::Failures => {
+            matches!(event, Event::Failed | Event::NeedsAttention | Event::Held)
+                || (event == Event::CapReached && is_terminal_failure)
+        }
+    }
+}
+
 pub fn tincan_allows(cfg: &TincanConfig, event: Event) -> bool {
     // Parse fills the default set; empty here still means that subset,
     // not Telegram's empty-means-all.
@@ -195,7 +209,8 @@ pub fn notify(cfg: &TelegramConfig, body: &str) {
 /// Token-expiry, Telegram health, the daily summary, and command replies do
 /// not go through this path and stay unfiltered.
 pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool) {
-    if !allows_event(cfg, event) {
+    let is_failure = event != Event::CapReached || !body.contains("resuming same session");
+    if !allows_event(cfg, event) || !alerts_allow(cfg.alerts, event, is_failure) {
         tracing::debug!(event = event.as_str(), "telegram event filtered");
         return;
     }
@@ -206,6 +221,32 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
 /// reach Telegram and skip Tincan.
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
     notify_event(&cfg.telegram, event, body, shadow);
+    crate::tincan::notify(cfg, event, body, shadow, task);
+}
+
+/// Telegram plain-words card plus `[notify.tincan]` short one-line ping.
+pub fn emit_alert(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    card: &crate::telegram::AlertCard,
+    shadow: bool,
+    task: Option<&Task>,
+) {
+    if !shadow
+        && allows_event(&cfg.telegram, event)
+        && alerts_allow(cfg.telegram.alerts, event, card.is_terminal_failure)
+    {
+        if cfg.telegram.enabled {
+            crate::telegram::enqueue_alert(&cfg.telegram, card);
+        } else if configured(&cfg.telegram)
+            && crate::telegram::should_send_alert(&card.task_key, &card.state_key)
+        {
+            notify_unless_shadow(&cfg.telegram, &card.text, false);
+        }
+    } else if !shadow {
+        tracing::debug!(event = event.as_str(), "telegram event filtered");
+    }
     crate::tincan::notify(cfg, event, body, shadow, task);
 }
 
@@ -377,5 +418,39 @@ mod tests {
         assert!(tincan_allows(&cfg, Event::Finished));
         assert!(!tincan_allows(&cfg, Event::Start));
         assert!(!tincan_allows(&cfg, Event::Hook));
+    }
+
+    #[test]
+    fn failures_alert_mode_keeps_only_terminal_failures_and_holds() {
+        use crate::config::TelegramAlerts;
+        assert!(alerts_allow(TelegramAlerts::All, Event::Finished, false));
+        assert!(alerts_allow(TelegramAlerts::Failures, Event::Failed, true));
+        assert!(alerts_allow(
+            TelegramAlerts::Failures,
+            Event::NeedsAttention,
+            true
+        ));
+        assert!(alerts_allow(TelegramAlerts::Failures, Event::Held, true));
+        assert!(alerts_allow(
+            TelegramAlerts::Failures,
+            Event::CapReached,
+            true
+        ));
+        assert!(!alerts_allow(
+            TelegramAlerts::Failures,
+            Event::CapReached,
+            false
+        ));
+        assert!(!alerts_allow(
+            TelegramAlerts::Failures,
+            Event::Finished,
+            false
+        ));
+        assert!(!alerts_allow(TelegramAlerts::Failures, Event::Start, false));
+        assert!(!alerts_allow(
+            TelegramAlerts::Failures,
+            Event::Stalled,
+            false
+        ));
     }
 }

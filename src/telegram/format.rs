@@ -118,7 +118,224 @@ fn chunk_outgoing(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RemoteHostStatus {
+    pub(super) name: String,
+    pub(super) draining: bool,
+    pub(super) status: std::result::Result<Value, String>,
+}
+
+pub(super) fn fetch_remote_workers(cfg: &Config) -> Vec<RemoteHostStatus> {
+    let remotes: Vec<&crate::hub_config::WorkerEntry> = cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !w.local && !w.status_url.trim().is_empty())
+        .collect();
+    if remotes.is_empty() {
+        return Vec::new();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = remotes
+            .iter()
+            .map(|w| {
+                let name = w.name.clone();
+                let draining = w.drain;
+                let url = w.status_url.clone();
+                scope.spawn(move || RemoteHostStatus {
+                    name,
+                    draining,
+                    status: crate::hub::http_status(&url, Duration::from_secs(3))
+                        .map_err(|e| format!("{e:#}")),
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
+}
+
+fn task_matches_repo_filter(item: &Value, repo: Option<&str>) -> bool {
+    let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let item_repo = item.get("repo").and_then(Value::as_str).unwrap_or("");
+    let key = item.get("key").and_then(Value::as_str).unwrap_or("");
+    item_repo.eq_ignore_ascii_case(r)
+        || key
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}-", r.to_ascii_lowercase()))
+}
+
+fn item_link(item: &Value) -> Option<&str> {
+    json_nonempty_str(item.get("pr_url"))
+        .or_else(|| json_nonempty_str(item.get("issue_url")))
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+}
+
+fn remote_task_detail(
+    bucket: status::Bucket,
+    item: &Value,
+) -> Option<(String, String, Option<String>)> {
+    let key = item.get("key").and_then(Value::as_str)?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let st = item.get("status").and_then(Value::as_str).unwrap_or("");
+    let why = item
+        .get("why")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let detail = match bucket {
+        status::Bucket::Failing => {
+            if !matches!(st, "needs_attention" | "failed") {
+                return None;
+            }
+            let label = if st == "needs_attention" {
+                "needs you"
+            } else {
+                "failed"
+            };
+            let reason = status::first_line(why, 70);
+            if reason.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}, {reason}")
+            }
+        }
+        status::Bucket::Running => {
+            let mut bits = Vec::new();
+            if let Some(p) = json_nonempty_str(item.get("provider")) {
+                bits.push(p.to_string());
+            }
+            if let Some(el) = json_nonempty_str(item.get("elapsed")) {
+                bits.push(el.to_string());
+            }
+            if let Some(prog) = json_nonempty_str(item.get("progress")) {
+                let p = status::first_line(prog, 50);
+                if !p.is_empty() {
+                    bits.push(p);
+                }
+            }
+            if bits.is_empty() {
+                "running".into()
+            } else {
+                format!("running ({})", bits.join(" · "))
+            }
+        }
+        status::Bucket::Waiting => {
+            let label = if st.is_empty() { "waiting" } else { st };
+            let reason = status::first_line(why, 70);
+            if reason.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label}, {reason}")
+            }
+        }
+        status::Bucket::Done => {
+            let out = json_nonempty_str(item.get("last_outcome")).unwrap_or("done");
+            out.to_string()
+        }
+        status::Bucket::Other => return None,
+    };
+    let link = item_link(item).map(str::to_string);
+    Some((key.to_string(), detail, link))
+}
+
+pub(super) fn format_other_hosts(
+    workers: &[RemoteHostStatus],
+    filter: status::GroupFilter,
+    repo: Option<&str>,
+    html: bool,
+) -> String {
+    if workers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(if html {
+        "\n<b>Other hosts</b>\n"
+    } else {
+        "\nOther hosts\n"
+    });
+    let show_done = !filter.is_all() && filter.shows(status::Bucket::Done);
+    let buckets = [
+        status::Bucket::Failing,
+        status::Bucket::Running,
+        status::Bucket::Waiting,
+        status::Bucket::Done,
+    ];
+    for w in workers {
+        let drain = if w.draining { " (draining)" } else { "" };
+        let v = match &w.status {
+            Ok(v) => v,
+            Err(_) => {
+                if html {
+                    out.push_str(&format!(
+                        "• {}{} — <i>unreachable</i>\n",
+                        html_escape(&w.name),
+                        drain
+                    ));
+                } else {
+                    out.push_str(&format!("• {}{} — unreachable\n", w.name, drain));
+                }
+                continue;
+            }
+        };
+        let groups = status::groups_view(v);
+        let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
+        for bucket in buckets {
+            if !filter.shows(bucket) {
+                continue;
+            }
+            if bucket == status::Bucket::Done && !show_done {
+                continue;
+            }
+            let Some(items) = groups.get(bucket.json_key()).and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                if !task_matches_repo_filter(item, repo) {
+                    continue;
+                }
+                if let Some(row) = remote_task_detail(bucket, item) {
+                    rows.push(row);
+                }
+            }
+        }
+        if rows.is_empty() {
+            if html {
+                out.push_str(&format!("• {}{} — idle\n", html_escape(&w.name), drain));
+            } else {
+                out.push_str(&format!("• {}{} — idle\n", w.name, drain));
+            }
+            continue;
+        }
+        if html {
+            out.push_str(&format!("• <b>{}</b>{drain}\n", html_escape(&w.name)));
+        } else {
+            out.push_str(&format!("• {}{drain}\n", w.name));
+        }
+        let total = rows.len();
+        for (key, detail, link) in rows.into_iter().take(8) {
+            let link_suffix = link.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
+            if html {
+                out.push_str(&format!(
+                    "  • <code>{}</code> — {}{}\n",
+                    html_escape(&key),
+                    html_escape(&detail),
+                    html_escape(&link_suffix),
+                ));
+            } else {
+                out.push_str(&format!("  • {key} — {detail}{link_suffix}\n"));
+            }
+        }
+        if total > 8 {
+            out.push_str(&format!("  … {} more\n", total - 8));
+        }
+    }
+    out
+}
+
 pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool) -> String {
+    let cfg = shared.config.read().unwrap().clone();
     let opts = crate::app::StatusJsonOpts {
         repo: q.repo.as_deref(),
         since_ts: if q.scope == TgStatusScope::Today {
@@ -130,12 +347,28 @@ pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool
     };
     let v = shared.status_json_opts(&opts);
     let paused = shared.intake_paused.load(Ordering::Relaxed);
-    format_status_body(&v, paused, q, html)
+    let remote = if cfg.hub.enabled || !cfg.workers.is_empty() {
+        fetch_remote_workers(&cfg)
+    } else {
+        Vec::new()
+    };
+    format_status_body_with(&v, paused, q, html, &remote)
 }
 
 /// Phone card for `/status`. Today is the UTC day (atr stores UTC).
 /// Repos and the 7-day cache block stay on `/repos` and `/usage`.
+#[cfg(test)]
 pub(super) fn format_status_body(v: &Value, paused: bool, q: &TgStatusQuery, html: bool) -> String {
+    format_status_body_with(v, paused, q, html, &[])
+}
+
+pub(super) fn format_status_body_with(
+    v: &Value,
+    paused: bool,
+    q: &TgStatusQuery,
+    html: bool,
+    remote: &[RemoteHostStatus],
+) -> String {
     let now = Timestamp::now();
     let day_label = utc_tz().format_day_label(now);
     let scope = if q.scope == TgStatusScope::Today {
@@ -173,6 +406,10 @@ pub(super) fn format_status_body(v: &Value, paused: bool, q: &TgStatusQuery, htm
     if !tasks.is_empty() {
         out.push('\n');
         out.push_str(&tasks);
+    }
+    let other_hosts = format_other_hosts(remote, q.filter, q.repo.as_deref(), html);
+    if !other_hosts.is_empty() {
+        out.push_str(&other_hosts);
     }
     let providers = if html {
         format_status_providers_html(v)
@@ -1156,9 +1393,53 @@ pub(super) fn format_providers(shared: &Shared) -> String {
     sanitize(&out, &[])
 }
 
+fn digest_task_link(cfg: &Config, t: &crate::db::Task) -> String {
+    let pr = t.result_pr_url.trim();
+    if pr.starts_with("http://") || pr.starts_with("https://") {
+        return pr.to_string();
+    }
+    super::alert::issue_url_for_task(cfg, t).unwrap_or_default()
+}
+
+fn digest_task_reason(t: &crate::db::Task) -> String {
+    let why = if t.status == "held" || t.status == "queued" {
+        status::waiting_why(t)
+    } else {
+        status::failing_why(&t.result_text, None)
+    };
+    let line = status::first_line(&why, 70);
+    if !line.is_empty() {
+        return line;
+    }
+    status::first_line(&t.title, 70)
+}
+
+fn append_digest_list(out: &mut String, heading: &str, items: Vec<String>) {
+    if items.is_empty() {
+        return;
+    }
+    let total = items.len();
+    out.push_str(&format!("\n{heading} ({total})\n"));
+    for line in items.iter().take(10) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if total > 10 {
+        out.push_str(&format!("… {} more\n", total - 10));
+    }
+}
+
 pub fn daily_summary_text(shared: &Shared) -> String {
     let cfg = shared.config.read().unwrap().clone();
-    let tz = &cfg.display_timezone;
+    let tz =
+        super::notify_batch::parse_daily_spec(&cfg.telegram.daily_summary, &cfg.display_timezone)
+            .map(|(_, _, z)| z)
+            .unwrap_or_else(|| cfg.display_timezone.clone());
+    daily_summary_text_for(shared, &tz)
+}
+
+pub(super) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz) -> String {
+    let cfg = shared.config.read().unwrap().clone();
     let day = tz.today();
     let tasks = shared.db.list_tasks().unwrap_or_default();
     let is_today = |t: &crate::db::Task| {
@@ -1166,27 +1447,115 @@ pub fn daily_summary_text(shared: &Shared) -> String {
             .map(|u| tz.day(u) == day)
             .unwrap_or(false)
     };
-    let visible = || {
-        tasks
-            .iter()
-            .filter(|t| !is_assistant_key(&t.key) && !crate::tui::is_tui_key(&t.key))
-    };
-    let done = visible()
+    let visible: Vec<&crate::db::Task> = tasks
+        .iter()
+        .filter(|t| !is_assistant_key(&t.key) && !crate::tui::is_tui_key(&t.key))
+        .collect();
+    let done = visible
+        .iter()
         .filter(|t| matches!(t.status.as_str(), "done" | "waiting") && is_today(t))
         .count();
-    let failed = visible()
+    let failed = visible
+        .iter()
         .filter(|t| matches!(t.status.as_str(), "failed" | "needs_attention") && is_today(t))
         .count();
-    let running = visible().filter(|t| t.status == "running").count();
-    let held = visible()
+    let running = visible.iter().filter(|t| t.status == "running").count();
+    let held = visible
+        .iter()
         .filter(|t| matches!(t.status.as_str(), "held" | "queued"))
         .count();
     let mut out = format!("daily {day} ({})\n", tz.label);
     out.push_str(&format!(
         "tasks today: done={done} failed={failed} · now: running={running} queued={held}\n"
     ));
+
+    let needs_you: Vec<String> = visible
+        .iter()
+        .filter(|t| matches!(t.status.as_str(), "needs_attention" | "failed") && is_today(t))
+        .map(|t| {
+            let state = if t.status == "needs_attention" {
+                "needs you"
+            } else {
+                "failed"
+            };
+            let reason = digest_task_reason(t);
+            let link = digest_task_link(&cfg, t);
+            let mut s = format!("• {} — {state}", t.key);
+            if !reason.is_empty() {
+                s.push_str(&format!(", {reason}"));
+            }
+            if !link.is_empty() {
+                s.push_str(&format!(" {link}"));
+            }
+            s
+        })
+        .collect();
+    append_digest_list(&mut out, "Needs you", needs_you);
+
+    let still_open: Vec<String> = visible
+        .iter()
+        .filter(|t| matches!(t.status.as_str(), "running" | "queued" | "held"))
+        .map(|t| {
+            let reason = digest_task_reason(t);
+            let link = digest_task_link(&cfg, t);
+            let mut s = format!("• {} — {}", t.key, t.status);
+            if !reason.is_empty() {
+                s.push_str(&format!(", {reason}"));
+            }
+            if !link.is_empty() {
+                s.push_str(&format!(" {link}"));
+            }
+            s
+        })
+        .collect();
+    append_digest_list(&mut out, "Still open", still_open);
+
+    let done_lines: Vec<String> = visible
+        .iter()
+        .filter(|t| matches!(t.status.as_str(), "done" | "waiting") && is_today(t))
+        .map(|t| {
+            let last_outcome = shared
+                .db
+                .list_runs(Some(&t.key))
+                .ok()
+                .and_then(|rs| rs.into_iter().last())
+                .and_then(|r| r.outcome);
+            let label = match last_outcome
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(o) => o.to_string(),
+                None => "done".into(),
+            };
+            let title = status::first_line(&t.title, 70);
+            let link = digest_task_link(&cfg, t);
+            let mut s = format!("• {} — {label}", t.key);
+            if !title.is_empty() {
+                s.push_str(&format!(" · {title}"));
+            }
+            if !link.is_empty() {
+                s.push_str(&format!(" {link}"));
+            }
+            s
+        })
+        .collect();
+    append_digest_list(&mut out, "Done", done_lines);
+
+    if cfg.hub.enabled || !cfg.workers.is_empty() {
+        let remote = fetch_remote_workers(&cfg);
+        let hosts = format_other_hosts(&remote, status::GroupFilter::all(), None, false);
+        if !hosts.is_empty() {
+            out.push_str(&hosts);
+        }
+    }
+
     let usage = shared.db.usage_by_day_tz(1, tz).unwrap_or_default();
     let runs = shared.db.runs_on_day(tz, &day).unwrap_or_default();
+    let now = crate::clock::Clock::system().now();
+    if !cfg.providers.is_empty() {
+        out.push_str("\nProviders\n");
+    }
     for p in &cfg.providers {
         let u = usage.iter().find(|r| r.provider == p.name && r.day == day);
         let hit = u
@@ -1208,10 +1577,20 @@ pub fn daily_summary_text(shared: &Shared) -> String {
                     )
             })
             .count();
+        let raw_plan = crate::reported::format_provider_usage(
+            &crate::reported::provider_usage_view(&shared.db, &p.name),
+            tz,
+            now,
+        );
+        let plan_suffix = human_usage_line(&raw_plan)
+            .map(|l| format!(" · {l}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{} ${:.2} hit={hit} ok={ok} fail={fail}\n",
+            "{} ${:.2} hit={hit} ok={ok} fail={fail}{plan_suffix}\n",
             p.name, cost
         ));
     }
-    sanitize(&out, &[])
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let redacted = crate::dashboard::redact_secret_values(&out, &secrets);
+    sanitize_full(&redacted, &[])
 }
