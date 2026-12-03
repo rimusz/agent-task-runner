@@ -456,6 +456,7 @@ pub async fn run_with_listen(
         crate::host::sample().cores,
         crate::compute::total_memory_mb(),
     );
+    shared_config_check(&mut checks, cfg);
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -1785,6 +1786,99 @@ fn hub_worker_slots_check(checks: &mut Vec<Check>, worker: &str, status: &serde_
         ),
         Some(format!("on that host: {SLOT_CAPS_HINT}")),
     );
+}
+
+/// `[shared_config]`: what the hub publishes, or what this worker applied.
+/// Silent when the feature is off. Reads the config and the cache file only.
+fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let sc = &cfg.shared_config;
+    if sc.serve {
+        let doc = crate::shared_config::Published::from_config(cfg);
+        push(
+            checks,
+            "shared config",
+            Status::Ok,
+            format!(
+                "hub: version {} ({} class list(s), {} repo(s)) served at {}",
+                doc.version,
+                doc.classes.len(),
+                doc.repos.len(),
+                crate::shared_config::ROUTE
+            ),
+            Some("`atr worker list` shows which workers differ".into()),
+        );
+        if !cfg.hub.enabled {
+            push(
+                checks,
+                "shared config hub",
+                Status::Warn,
+                "[shared_config] serve is on but [hub] is off, so nothing tracks worker drift"
+                    .into(),
+                Some("set hub.enabled = true, or drop [shared_config] serve".into()),
+            );
+        }
+        return;
+    }
+    if !sc.follows() {
+        return;
+    }
+    let Some(a) = &cfg.shared_applied else {
+        push(
+            checks,
+            "shared config",
+            Status::Warn,
+            format!(
+                "nothing pulled yet from {}; this host still uses its own lists",
+                sc.hub_url
+            ),
+            Some("run `atr config pull` to see why".into()),
+        );
+        return;
+    };
+    let age = crate::rfc3339::parse(&a.fetched)
+        .map(|t| jiff::Timestamp::now().duration_since(t).as_secs().max(0) as u64);
+    let stale = age.is_some_and(|s| s > sc.poll_interval.as_secs().saturating_mul(10).max(600));
+    push(
+        checks,
+        "shared config",
+        if stale { Status::Warn } else { Status::Ok },
+        format!(
+            "{} from {} ({} class list(s), {} repo(s)); pulled {}",
+            crate::shared_config::version_label(&a.version, a.revision),
+            sc.hub_url,
+            a.classes,
+            a.repos,
+            match age {
+                Some(s) => format!(
+                    "{} ago",
+                    crate::duration::format_duration(std::time::Duration::from_secs(s))
+                ),
+                None => "at an unknown time".into(),
+            }
+        ),
+        stale.then(|| "the hub has not answered for a while; run `atr config pull`".into()),
+    );
+    if !a.overridden_classes.is_empty() {
+        push(
+            checks,
+            "shared config lists",
+            Status::Ok,
+            format!(
+                "the hub's list replaces this file's [labels.<name>] providers for: {}",
+                a.overridden_classes.join(", ")
+            ),
+            None,
+        );
+    }
+    for p in a.problems() {
+        push(
+            checks,
+            "shared config drift",
+            Status::Warn,
+            p,
+            Some("see docs/hub-and-workers.md, Shared config".into()),
+        );
+    }
 }
 
 /// `[hub]` / `[[worker]]` health. Remote workers are read from their
@@ -3584,5 +3678,80 @@ kind = "cursor"
         assert_eq!(cursor.status, Status::Ok, "{}", cursor.detail);
         assert!(cursor.detail.contains("unknown"), "{}", cursor.detail);
         assert!(!cursor.detail.contains("avoidable"), "{}", cursor.detail);
+    }
+
+    #[test]
+    fn shared_config_check_is_silent_off_and_warns_until_a_worker_follows() {
+        const P: &str = "[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+        let cfg = |body: &str| crate::config::parse_config_toml(&format!("{P}{body}")).unwrap();
+        let run = |c: &Config| {
+            let mut checks = Vec::new();
+            shared_config_check(&mut checks, c);
+            checks
+        };
+        assert!(run(&cfg("")).is_empty(), "off: no line at all");
+
+        // Hub: one line; a second, warning one when [hub] is off.
+        let checks = run(&cfg(
+            "[shared_config]\nserve = true\n[labels.x]\nproviders = [\"claude\"]\n",
+        ));
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(
+            checks[0]
+                .detail
+                .contains("(1 class list(s), 0 repo(s)) served at /shared-config"),
+            "{}",
+            checks[0].detail
+        );
+        assert_eq!(checks[1].status, Status::Warn);
+        assert!(checks[1].detail.contains("[hub] is off"));
+        let on = run(&cfg(
+            "[shared_config]\nserve = true\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n",
+        ));
+        assert_eq!(on.len(), 1);
+
+        // Worker: nothing pulled yet is a warning, not a failure.
+        let mut w = cfg("[shared_config]\nhub_url = \"http://127.0.0.1:9\"\n[labels.x]\nproviders = [\"claude\"]\n");
+        let checks = run(&w);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(checks[0]
+            .detail
+            .contains("nothing pulled yet from http://127.0.0.1:9"));
+
+        // Applied a moment ago, with one thing this host cannot follow.
+        w.shared_applied = Some(crate::shared_config::Applied {
+            version: "a1b2c3d4e5f6".into(),
+            revision: 3,
+            fetched: crate::rfc3339::secs(jiff::Timestamp::now()),
+            classes: 2,
+            repos: 1,
+            missing_providers: vec!["spark".into()],
+            overridden_classes: vec!["x".into()],
+            ..Default::default()
+        });
+        let checks = run(&w);
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(
+            checks[0].detail.starts_with(
+                "rev 3 a1b2c3d4e5f6 from http://127.0.0.1:9 (2 class list(s), 1 repo(s)); pulled "
+            ),
+            "{}",
+            checks[0].detail
+        );
+        assert!(checks[1]
+            .detail
+            .contains("replaces this file's [labels.<name>] providers for: x"));
+        assert_eq!(checks[2].status, Status::Warn);
+        assert_eq!(checks[2].detail, "no [[provider]] here for: spark");
+
+        // The hub has not answered for a long time: the copy is stale.
+        w.shared_applied.as_mut().unwrap().fetched = "2026-01-01T00:00:00Z".into();
+        let checks = run(&w);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(checks[0]
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("atr config pull"));
     }
 }
