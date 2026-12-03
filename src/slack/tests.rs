@@ -1,0 +1,1091 @@
+use super::*;
+use crate::app::Shared;
+use crate::config::{SlackConfig, TelegramAlerts};
+use crate::notify::{self, Event};
+use jiff::Timestamp;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn fake_bot_token(suffix: &str) -> String {
+    format!("{}b-1111111111-2222222222-{suffix}", "xox")
+}
+
+fn fake_app_token(suffix: &str) -> String {
+    format!("{}p-1-A0123456789-9999999999999-{suffix}", "xap")
+}
+
+fn fake_gh_token() -> String {
+    format!("{}_abcdefghijklmnopqrstuvwxyz012345", "ghp")
+}
+
+fn fake_sk_token() -> String {
+    format!("{}-1234567890abcdefghijklmno", "sk")
+}
+
+fn shared_with(extra: &str) -> (Arc<Shared>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display().to_string();
+    let dbp = dir.path().join("s.db");
+    let cfg = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[github]
+poll_interval = "60s"
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+        db = dbp.display(),
+        extra = extra.replace("{root}", &root),
+    );
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let path = dir.path().join("c.toml");
+    std::fs::write(&path, &cfg).unwrap();
+    let parsed = crate::config::parse_config_toml(&cfg).unwrap();
+    let shared = Shared::from_config(path, parsed).unwrap();
+    (shared, dir)
+}
+
+fn slack_dm_envelope(user: &str, channel: &str, text: &str) -> Value {
+    json!({
+        "envelope_id": "env-1",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "channel_type": "im",
+                "channel": channel,
+                "user": user,
+                "text": text,
+                "ts": "1700000000.000100"
+            }
+        }
+    })
+}
+
+fn slack_action_envelope(user: &str, channel: &str, is_im: Option<bool>, value: &str) -> Value {
+    let mut ch = json!({"id": channel});
+    if let Some(im) = is_im {
+        ch["is_im"] = json!(im);
+    }
+    json!({
+        "envelope_id": "env-2",
+        "type": "interactive",
+        "payload": {
+            "type": "block_actions",
+            "user": {"id": user},
+            "channel": ch,
+            "message": {"ts": "1700000000.000200"},
+            "actions": [{"action_id": "atr_0_0", "value": value}]
+        }
+    })
+}
+
+fn find_button_value(out: &SlackOutgoing, prefix: &str) -> Option<String> {
+    let blocks = out.blocks.as_ref()?.as_array()?;
+    for block in blocks {
+        if block.get("type").and_then(|v| v.as_str()) == Some("actions") {
+            if let Some(els) = block.get("elements").and_then(|v| v.as_array()) {
+                for el in els {
+                    if let Some(val) = el.get("value").and_then(|v| v.as_str()) {
+                        if val.starts_with(prefix) {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+type CapturedRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Start a tiny one-shot/multi-request local mock Slack HTTP server.
+fn start_mock_slack_http(
+    status: u16,
+    response_body: String,
+    max_requests: usize,
+) -> (String, CapturedRequests, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let received: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = Arc::clone(&received);
+    let handle = std::thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut header_end = None;
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let req_str = String::from_utf8_lossy(&buf).to_string();
+            let first_line = req_str.lines().next().unwrap_or("").to_string();
+            let body = header_end
+                .map(|he| String::from_utf8_lossy(&buf[he..]).to_string())
+                .unwrap_or_default();
+            rec_clone.lock().unwrap().push((first_line, body));
+            let reason = if status == 200 { "OK" } else { "ERROR" };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), received, handle)
+}
+
+#[test]
+fn config_default_off_and_rejects_raw_tokens() {
+    let (shared, _dir) = shared_with("");
+    let cfg = shared.config.read().unwrap().clone();
+    assert!(!cfg.slack.enabled);
+    assert!(cfg.slack.allowed_user_ids.is_empty());
+    assert!(cfg.slack.events.is_empty());
+    assert!(cfg.slack.alerts.channel.is_empty());
+    assert_eq!(cfg.slack.alerts.mode, TelegramAlerts::All);
+    assert_eq!(cfg.slack.bot_token_env, "ATR_SLACK_BOT_TOKEN");
+    assert_eq!(cfg.slack.app_token_env, "ATR_SLACK_APP_TOKEN");
+
+    // Raw token keys in [slack] must be rejected at config load.
+    let bad = format!(
+        r#"
+repo_path = "/tmp/r"
+[slack]
+enabled = true
+bot_token = "{}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+        fake_bot_token("abcdefghijklmnop")
+    );
+    let err = crate::config::parse_config_toml(&bad)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("looks like a secret"), "{err}");
+
+    let bad_app = format!(
+        r#"
+repo_path = "/tmp/r"
+[slack]
+enabled = true
+app_token = "{}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+        fake_app_token("abcdef0123456789")
+    );
+    let err2 = crate::config::parse_config_toml(&bad_app)
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("looks like a secret"), "{err2}");
+
+    // Unknown slack event name fails at load.
+    let bad_ev = r#"
+repo_path = "/tmp/r"
+[slack]
+enabled = true
+events = ["not_a_real_event"]
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#;
+    let err3 = crate::config::parse_config_toml(bad_ev)
+        .unwrap_err()
+        .to_string();
+    assert!(err3.contains("unknown slack.events"), "{err3}");
+}
+
+#[test]
+fn allow_list_and_dm_only_enforced() {
+    let cfg = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec!["U_OWNER".into()],
+        ..SlackConfig::default()
+    };
+
+    // Allow-listed user in DM is served.
+    let ok = slack_dm_envelope("U_OWNER", "D12345", "/status");
+    assert_eq!(
+        parse_inbound(&cfg, &ok),
+        Some(Inbound::Message {
+            channel: "D12345".into(),
+            user: "U_OWNER".into(),
+            text: "/status".into(),
+        })
+    );
+
+    // Non-listed user in DM is ignored.
+    let stranger = slack_dm_envelope("U_STRANGER", "D12345", "/status");
+    assert!(parse_inbound(&cfg, &stranger).is_none());
+
+    // Public channel message from allow-listed user is ignored.
+    let pub_ch = json!({
+        "envelope_id": "e",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "channel_type": "channel",
+                "channel": "C12345",
+                "user": "U_OWNER",
+                "text": "/status"
+            }
+        }
+    });
+    assert!(parse_inbound(&cfg, &pub_ch).is_none());
+
+    // Private channel ("group") message from allow-listed user is ignored.
+    let priv_ch = json!({
+        "envelope_id": "e",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "channel_type": "group",
+                "channel": "G12345",
+                "user": "U_OWNER",
+                "text": "/status"
+            }
+        }
+    });
+    assert!(parse_inbound(&cfg, &priv_ch).is_none());
+
+    // Group DM ("mpim") message from allow-listed user is ignored.
+    let mpim = json!({
+        "envelope_id": "e",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "channel_type": "mpim",
+                "channel": "G99999",
+                "user": "U_OWNER",
+                "text": "/status"
+            }
+        }
+    });
+    assert!(parse_inbound(&cfg, &mpim).is_none());
+
+    // Bot message / edit subtype is ignored even in DM.
+    let bot_msg = json!({
+        "envelope_id": "e",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "channel_type": "im",
+                "channel": "D12345",
+                "user": "U_OWNER",
+                "bot_id": "B001",
+                "text": "/status"
+            }
+        }
+    });
+    assert!(parse_inbound(&cfg, &bot_msg).is_none());
+
+    let edited = json!({
+        "envelope_id": "e",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "subtype": "message_changed",
+                "channel_type": "im",
+                "channel": "D12345",
+                "user": "U_OWNER",
+                "text": "/status"
+            }
+        }
+    });
+    assert!(parse_inbound(&cfg, &edited).is_none());
+
+    // Interactive action: DM + allow-listed user allowed; non-listed or channel rejected.
+    assert!(parse_inbound(
+        &cfg,
+        &slack_action_envelope("U_OWNER", "D12345", Some(true), "y:1")
+    )
+    .is_some());
+    assert!(parse_inbound(
+        &cfg,
+        &slack_action_envelope("U_STRANGER", "D12345", Some(true), "y:1")
+    )
+    .is_none());
+    assert!(parse_inbound(
+        &cfg,
+        &slack_action_envelope("U_OWNER", "C12345", Some(false), "y:1")
+    )
+    .is_none());
+    assert!(parse_inbound(
+        &cfg,
+        &slack_action_envelope("U_OWNER", "C12345", None, "y:1")
+    )
+    .is_none());
+    assert!(parse_inbound(
+        &cfg,
+        &slack_action_envelope("U_OWNER", "G12345", None, "y:1")
+    )
+    .is_none());
+
+    // Empty allow-list ignores everyone.
+    let empty = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec![],
+        ..SlackConfig::default()
+    };
+    assert!(parse_inbound(&empty, &ok).is_none());
+}
+
+#[test]
+fn side_effect_commands_require_confirm_and_stale_confirm_expires() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (shared, _dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+[telegram.assistant]
+enabled = true
+providers = ["grok", "claude"]
+[telegram.agent]
+enabled = true
+name = "Atr"
+allow_issue_labels = true
+[telegram.agent.memory]
+enabled = true
+dir = "{root}/mem"
+[[repo]]
+name = "demo"
+path = "{root}"
+github = "acme/demo"
+enabled = true
+"#,
+    );
+
+    // 1. /add creates pending Confirm and queues nothing until confirmed.
+    let outs = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_MAIN", "/add demo fix bug"),
+    );
+    assert_eq!(outs.len(), 1);
+    assert!(
+        outs[0].text.contains("Queue this task?"),
+        "{}",
+        outs[0].text
+    );
+    let y_add = find_button_value(&outs[0], "y:").expect("confirm button");
+    assert!(find_button_value(&outs[0], "n:").is_some(), "cancel button");
+    assert!(
+        shared.db.list_tasks().unwrap().is_empty(),
+        "must not queue before confirm"
+    );
+
+    // Wrong user clicking Confirm is ignored.
+    let ignored = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OTHER", "D_MAIN", Some(true), &y_add),
+    );
+    assert!(ignored.is_empty());
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+
+    // Confirming from a different DM channel is rejected (chat_id mismatch).
+    let wrong_dm = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_OTHER", Some(true), &y_add),
+    );
+    assert!(wrong_dm[0].text.contains("Expired"), "{}", wrong_dm[0].text);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+
+    // Re-propose /add and confirm from the same DM.
+    let outs = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_MAIN", "/add demo fix bug"),
+    );
+    let y_add = find_button_value(&outs[0], "y:").unwrap();
+    let done = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_add),
+    );
+    assert!(done[0].text.contains("Confirmed"), "{}", done[0].text);
+    assert_eq!(done[0].update_ts.as_deref(), Some("1700000000.000200"));
+    assert_eq!(done[0].blocks, Some(json!([])));
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].source_kind, "slack");
+    assert_eq!(tasks[0].output_spec, "D_MAIN");
+
+    // Double-click cannot re-run.
+    let dup = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_add),
+    );
+    assert!(dup[0].text.contains("Expired"), "{}", dup[0].text);
+    assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
+
+    // 2. /pause creates pending Confirm; stale confirm expires and does nothing.
+    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+    let pause_out = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D_MAIN", "/pause"));
+    let y_pause = find_button_value(&pause_out[0], "y:").expect("pause confirm button");
+    let pause_id: u64 = y_pause.strip_prefix("y:").unwrap().parse().unwrap();
+    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+
+    // Expire it and click Confirm -> Expired, intake still NOT paused!
+    crate::telegram::expire_pending_for_test(pause_id);
+    let expired = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_pause),
+    );
+    assert!(expired[0].text.contains("Expired"), "{}", expired[0].text);
+    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+
+    // Fresh /pause -> Cancel -> intake still NOT paused!
+    let pause_out2 = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D_MAIN", "/pause"));
+    let n_pause = find_button_value(&pause_out2[0], "n:").unwrap();
+    let cancelled = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &n_pause),
+    );
+    assert!(
+        cancelled[0].text.contains("Cancelled"),
+        "{}",
+        cancelled[0].text
+    );
+    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+
+    // Fresh /pause -> Confirm -> intake IS paused!
+    let pause_out3 = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D_MAIN", "/pause"));
+    let y_pause3 = find_button_value(&pause_out3[0], "y:").unwrap();
+    let confirmed = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_pause3),
+    );
+    assert!(
+        confirmed[0].text.contains("intake paused"),
+        "{}",
+        confirmed[0].text
+    );
+    assert!(shared.intake_paused.load(Ordering::Relaxed));
+
+    // 3. /remember in Slack creates pending Confirm and writes nothing until confirmed.
+    let cfg = shared.config.read().unwrap().clone();
+    let rem_out = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_MAIN", "/remember deploys on Tuesday"),
+    );
+    let y_rem = find_button_value(&rem_out[0], "y:").expect("remember confirm button");
+    let before_mem = std::fs::read_to_string(cfg.telegram.agent.memory.dir.join("MEMORY.md"))
+        .unwrap_or_default();
+    assert!(
+        !before_mem.contains("deploys on Tuesday"),
+        "must not write fact before confirm: {before_mem}"
+    );
+    let rem_done = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_rem),
+    );
+    assert!(
+        rem_done[0].text.contains("Confirmed"),
+        "{}",
+        rem_done[0].text
+    );
+    let mem_text =
+        std::fs::read_to_string(cfg.telegram.agent.memory.dir.join("MEMORY.md")).unwrap();
+    assert!(mem_text.contains("deploys on Tuesday"), "{mem_text}");
+
+    // /remember refuses secrets before Confirm.
+    let secret_rem = format!("/remember secret {}", fake_bot_token("abcdefghijklmnop"));
+    let bad_rem = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_MAIN", &secret_rem),
+    );
+    assert!(
+        bad_rem[0].text.contains("looks like a secret"),
+        "{}",
+        bad_rem[0].text
+    );
+    assert!(find_button_value(&bad_rem[0], "y:").is_none());
+
+    // 4. /retry creates pending Confirm and does nothing until confirmed.
+    let key = tasks[0].key.clone();
+    shared.db.set_status(&key, "failed").unwrap();
+    let retry_out = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_MAIN", &format!("/retry {key}")),
+    );
+    let y_retry = find_button_value(&retry_out[0], "y:").expect("retry confirm button");
+    assert_eq!(shared.db.get_task(&key).unwrap().unwrap().status, "failed");
+    let retry_done = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_retry),
+    );
+    assert!(
+        retry_done[0].text.contains("retried"),
+        "{}",
+        retry_done[0].text
+    );
+    assert_eq!(shared.db.get_task(&key).unwrap().unwrap().status, "queued");
+}
+
+#[test]
+fn label_command_in_slack_creates_pending_confirm() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (shared, _dir) = shared_with(
+        r#"
+[hub]
+enabled = true
+intake_labels = ["atr:test"]
+[[worker]]
+name = "w1"
+status_url = "http://127.0.0.1:7420/status"
+local = true
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+[telegram.agent]
+enabled = true
+name = "Atr"
+allow_issue_labels = true
+[[repo]]
+name = "demo"
+path = "{root}"
+github = "acme/demo"
+label = "for:atr"
+enabled = true
+"#,
+    );
+    let out = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_LABEL", "/label demo 77 atr:test"),
+    );
+    assert_eq!(out.len(), 1);
+    let y = find_button_value(&out[0], "y:").expect("label confirm button");
+    assert!(
+        find_button_value(&out[0], "n:").is_some(),
+        "label cancel button"
+    );
+    let id: u64 = y.strip_prefix("y:").unwrap().parse().unwrap();
+    // Stale label confirm expires cleanly without calling gh.
+    crate::telegram::expire_pending_for_test(id);
+    let expired = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_LABEL", Some(true), &y),
+    );
+    assert!(expired[0].text.contains("Expired"), "{}", expired[0].text);
+}
+
+#[test]
+fn slack_chat_uses_same_agent_persona_and_memory() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (shared, dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+[telegram.assistant]
+enabled = true
+providers = ["grok", "claude"]
+[telegram.agent]
+enabled = true
+name = "AtrBot"
+personality = "concise hub operator"
+[telegram.agent.memory]
+enabled = true
+dir = "{root}/mem"
+context_files = ["{root}/brain.md"]
+"#,
+    );
+    std::fs::write(dir.path().join("brain.md"), "shared brain context line\n").unwrap();
+
+    // Plain-text DM queues sl_<channel> assistant session.
+    let outs = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_CHAT", "what is queued?"),
+    );
+    assert_eq!(outs.len(), 1);
+    assert!(outs[0].text.contains("AtrBot"), "{}", outs[0].text);
+    let key = assistant_task_key("D_CHAT");
+    assert_eq!(key, "sl_D_CHAT");
+    assert!(crate::telegram::is_assistant_key(&key));
+    let task = shared
+        .db
+        .get_task(&key)
+        .unwrap()
+        .expect("assistant task queued");
+    assert_eq!(task.source_kind, "slack");
+
+    // Same persona + shared-brain context_files are injected for the assistant.
+    let cfg = shared.config.read().unwrap().clone();
+    let mut prefix = String::new();
+    crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
+    assert!(prefix.contains("Name: AtrBot"), "{prefix}");
+    assert!(prefix.contains("concise hub operator"), "{prefix}");
+    let tail = crate::tgagent::variable_tail(&shared);
+    assert!(tail.contains("shared brain context line"), "{tail}");
+
+    // Assistant reply parses ATR: commands into Confirm buttons on Slack.
+    let run_id = shared.db.start_run(&key, "grok", "").unwrap();
+    shared
+        .db
+        .insert_event(
+            run_id,
+            "assistant",
+            &json!({"text": "I can pause intake for you.\nATR: /pause"}).to_string(),
+        )
+        .unwrap();
+    shared.db.finish_run(run_id, "success", Some(0)).unwrap();
+    let reply_outs =
+        crate::telegram::assistant_reply_for_slack(&shared, "D_CHAT", &key, run_id, "success");
+    assert_eq!(reply_outs.len(), 2);
+    assert!(
+        reply_outs[0].text.contains("pause intake"),
+        "{}",
+        reply_outs[0].text
+    );
+    let slack_confirm = format::outgoing_to_slack(&reply_outs[1], "D_CHAT", None, &[]);
+    assert!(find_button_value(&slack_confirm, "y:").is_some());
+}
+
+#[test]
+fn alert_sink_filters_like_telegram_and_failure_does_not_block() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var(
+        "ATR_TEST_SLACK_ALERT_BOT",
+        fake_bot_token("testalerttoken12345"),
+    );
+
+    // 1. Empty events allows every non-opt-in task-lifecycle event (matching Telegram).
+    let mut sc = SlackConfig {
+        enabled: true,
+        bot_token_env: "ATR_TEST_SLACK_ALERT_BOT".into(),
+        alerts: crate::config::SlackAlertsConfig {
+            channel: "C_ALERTS".into(),
+            mode: TelegramAlerts::All,
+        },
+        ..SlackConfig::default()
+    };
+    for e in Event::ALL {
+        assert_eq!(allows_event(&sc, *e), !e.is_opt_in(), "{}", e.as_str());
+        assert_eq!(
+            should_deliver(&sc, *e, false, false),
+            !e.is_opt_in(),
+            "{}",
+            e.as_str()
+        );
+        assert!(!should_deliver(&sc, *e, false, true), "shadow must skip");
+    }
+
+    // 2. Non-empty events matches Telegram semantics (stalled admits cap_reached).
+    sc.events =
+        notify::parse_event_names_in(&["failed".into(), "stalled".into()], "slack.events").unwrap();
+    assert!(allows_event(&sc, Event::Failed));
+    assert!(allows_event(&sc, Event::Stalled));
+    assert!(allows_event(&sc, Event::CapReached));
+    assert!(!allows_event(&sc, Event::Start));
+    assert!(!allows_event(&sc, Event::Finished));
+    assert!(!allows_event(&sc, Event::Hook));
+
+    // 3. Failure-only mode matches Telegram alerts = "failures".
+    sc.events.clear();
+    sc.alerts.mode = TelegramAlerts::Failures;
+    assert!(should_deliver(&sc, Event::Failed, true, false));
+    assert!(should_deliver(&sc, Event::NeedsAttention, true, false));
+    assert!(should_deliver(&sc, Event::Held, true, false));
+    assert!(should_deliver(&sc, Event::CapReached, true, false));
+    assert!(!should_deliver(&sc, Event::CapReached, false, false));
+    assert!(!should_deliver(&sc, Event::Finished, false, false));
+    assert!(!should_deliver(&sc, Event::Start, false, false));
+
+    // 4. End-to-end post to mock HTTP server: one event = one message, unfiltered alerts bypass events.
+    let (base, received, handle) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"ts":"1700000001.000100"}"#.to_string(),
+        2,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_ALERT_BOT"
+events = ["failed"]
+api_base = "{base}"
+[slack.alerts]
+channel = "C_ALERTS"
+"#
+    ));
+    let cfg = shared.config.read().unwrap().clone();
+    // Filtered out event (Start) -> does NOT post.
+    notify::emit(&cfg, Event::Start, "started t1", false, None);
+    // Allowed event (Failed) -> posts once.
+    notify::emit(&cfg, Event::Failed, "failed t1 (boom)", false, None);
+    // Unfiltered alert (token expiry) -> posts even though not in `events`.
+    send_unfiltered_alert(&cfg, "GitHub token expires in 3 days");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.lock().unwrap().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = handle.join();
+    let msgs = received.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 2, "expected exactly 2 posts, got {msgs:?}");
+    let bodies: Vec<String> = msgs.iter().map(|(_, b)| b.clone()).collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("failed t1 (boom)") && b.contains("C_ALERTS")),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("GitHub token expires")),
+        "{bodies:?}"
+    );
+
+    // 5. Failing post returns an error synchronously and never panics or blocks async caller.
+    let (bad_base, _rec2, handle2) = start_mock_slack_http(
+        500,
+        r#"{"ok":false,"error":"internal_error"}"#.to_string(),
+        1,
+    );
+    let mut bad_sc = cfg.slack.clone();
+    bad_sc.api_base = bad_base;
+    let err = post_alert_sync(&bad_sc, "hello").unwrap_err();
+    assert!(err.contains("HTTP 500"), "{err}");
+    assert!(!err.contains("testalerttoken12345"), "{err}");
+    let _ = handle2.join();
+
+    // Closed port: async notify_event returns immediately without blocking!
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let mut dead_cfg = cfg.clone();
+    dead_cfg.slack.api_base = format!("http://127.0.0.1:{dead_port}");
+    let t0 = Instant::now();
+    notify::emit(&dead_cfg, Event::Failed, "failed non-blocking", false, None);
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "notify::emit blocked for {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn redaction_and_token_never_leaks_in_doctor_logs_or_status_json() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bot_tok = fake_bot_token("SuperSecretBotTokenValue99");
+    let app_tok = fake_app_token("supersecretapptokenvalue99");
+    let gh_tok = fake_gh_token();
+    let sk_tok = fake_sk_token();
+    std::env::set_var("ATR_TEST_REDACT_SLACK_BOT", &bot_tok);
+    std::env::set_var("ATR_TEST_REDACT_SLACK_APP", &app_tok);
+
+    // 1. Outbound text redaction covers Slack tokens, GitHub tokens, sk- keys, Bearer, env assignments.
+    let dirty = format!(
+        "bot={bot_tok} app={app_tok} gh={gh_tok} sk={sk_tok} auth=Bearer supersecrettokenvalue1234"
+    );
+    let clean = sanitize(&dirty, &[&bot_tok, &app_tok]);
+    assert!(!clean.contains("SuperSecretBotTokenValue99"), "{clean}");
+    assert!(!clean.contains("supersecretapptokenvalue99"), "{clean}");
+    assert!(!clean.contains("xoxb-"), "{clean}");
+    assert!(!clean.contains("xapp-"), "{clean}");
+    assert!(!clean.contains("ghp_"), "{clean}");
+    assert!(!clean.contains("sk-123456"), "{clean}");
+    assert!(!clean.contains("supersecrettokenvalue1234"), "{clean}");
+    assert!(clean.contains("***"), "{clean}");
+
+    // 2. Doctor check (reachable): shows token present, reachable, allow-list set; NEVER leaks tokens!
+    let (ok_base, _rec_ok, h_ok) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"team":"Acme","user":"atrbot"}"#.to_string(),
+        1,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_REDACT_SLACK_BOT"
+app_token_env = "ATR_TEST_REDACT_SLACK_APP"
+allowed_user_ids = ["U_OWNER"]
+api_base = "{ok_base}"
+[slack.alerts]
+channel = "C_ALERTS"
+"#
+    ));
+    let cfg = shared.config.read().unwrap().clone();
+    let check_ok = doctor_check(&cfg, &shared.config_path);
+    let _ = h_ok.join();
+    assert_eq!(check_ok.status, crate::doctor::Status::Ok, "{check_ok:?}");
+    assert!(
+        check_ok.detail.contains("ATR_SLACK")
+            || check_ok.detail.contains("ATR_TEST_REDACT_SLACK_BOT"),
+        "{}",
+        check_ok.detail
+    );
+    assert!(check_ok.detail.contains("reachable"), "{}", check_ok.detail);
+    assert!(
+        check_ok.detail.contains("allow-list=1"),
+        "{}",
+        check_ok.detail
+    );
+    assert!(!check_ok.detail.contains(&bot_tok), "{}", check_ok.detail);
+    assert!(!check_ok.detail.contains(&app_tok), "{}", check_ok.detail);
+
+    // 3. Doctor check (failing server echoing the token!): STILL never leaks tokens!
+    let (fail_base, _rec_fail, h_fail) = start_mock_slack_http(
+        401,
+        format!(r#"{{"ok":false,"error":"invalid_auth {bot_tok} {app_tok}"}}"#),
+        1,
+    );
+    let mut fail_cfg = cfg.clone();
+    fail_cfg.slack.api_base = fail_base;
+    let check_fail = doctor_check(&fail_cfg, &shared.config_path);
+    let _ = h_fail.join();
+    assert_eq!(check_fail.status, crate::doctor::Status::Fail);
+    assert!(
+        !check_fail.detail.contains(&bot_tok),
+        "{}",
+        check_fail.detail
+    );
+    assert!(
+        !check_fail.detail.contains(&app_tok),
+        "{}",
+        check_fail.detail
+    );
+    if let Some(hint) = &check_fail.hint {
+        assert!(!hint.contains(&bot_tok), "{hint}");
+        assert!(!hint.contains(&app_tok), "{hint}");
+    }
+
+    // 4. Health log file, status_json(), and dashboard::snapshot() never leak tokens!
+    health::observe_socket(
+        &shared.config_path,
+        Some(&format!("auth failed with {bot_tok} and {app_tok}")),
+    );
+    let health_file = std::fs::read_to_string(health::state_path(&shared.config_path)).unwrap();
+    assert!(!health_file.contains(&bot_tok), "{health_file}");
+    assert!(!health_file.contains(&app_tok), "{health_file}");
+
+    let st_json = shared.status_json().to_string();
+    assert!(st_json.contains("slack_health"), "{st_json}");
+    assert!(!st_json.contains(&bot_tok), "{st_json}");
+    assert!(!st_json.contains(&app_tok), "{st_json}");
+
+    let dash_json = crate::dashboard::snapshot(&shared).to_string();
+    assert!(dash_json.contains("slack_health"), "{dash_json}");
+    assert!(!dash_json.contains(&bot_tok), "{dash_json}");
+    assert!(!dash_json.contains(&app_tok), "{dash_json}");
+}
+
+#[test]
+fn socket_mode_ws_handshake_ack_ping_and_disconnect() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("ATR_TEST_WS_SLACK_BOT", fake_bot_token("wstesttoken123456"));
+
+    let (http_base, posted, http_handle) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"ts":"1700000009.000100"}"#.to_string(),
+        1,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_WS_SLACK_BOT"
+allowed_user_ids = ["U_OWNER"]
+api_base = "{http_base}"
+"#
+    ));
+
+    // Spin up a local RFC 6455 WebSocket mock server simulating Slack Socket Mode.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let acked = Arc::new(AtomicUsize::new(0));
+    let ponged = Arc::new(AtomicUsize::new(0));
+    let acked2 = Arc::clone(&acked);
+    let ponged2 = Arc::clone(&ponged);
+
+    let ws_server = std::thread::spawn(move || {
+        let (mut sock, _) = ws_listener.accept().unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1024];
+        while !hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut b).unwrap();
+            assert!(n > 0);
+            hdr.extend_from_slice(&b[..n]);
+        }
+        let req = String::from_utf8_lossy(&hdr);
+        let key = req
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .expect("Sec-WebSocket-Key");
+        let accept = ws::accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+
+        let send_unmasked = |s: &mut std::net::TcpStream, opcode: u8, data: &[u8]| {
+            let mut frame = vec![0x80 | opcode];
+            if data.len() < 126 {
+                frame.push(data.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(data);
+            s.write_all(&frame).unwrap();
+            s.flush().unwrap();
+        };
+
+        let read_masked = |s: &mut std::net::TcpStream| -> (u8, Vec<u8>) {
+            let mut h = [0u8; 2];
+            s.read_exact(&mut h).unwrap();
+            let opcode = h[0] & 0x0f;
+            assert_ne!(h[1] & 0x80, 0, "client frames must be masked");
+            let len7 = (h[1] & 0x7f) as usize;
+            let len = if len7 < 126 {
+                len7
+            } else {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                u16::from_be_bytes(ext) as usize
+            };
+            let mut mask = [0u8; 4];
+            s.read_exact(&mut mask).unwrap();
+            let mut data = vec![0u8; len];
+            if len > 0 {
+                s.read_exact(&mut data).unwrap();
+                for (i, byte) in data.iter_mut().enumerate() {
+                    *byte ^= mask[i % 4];
+                }
+            }
+            (opcode, data)
+        };
+
+        // 1. Send hello
+        send_unmasked(&mut sock, 0x1, br#"{"type":"hello"}"#);
+        // 2. Send events_api DM /help and wait for envelope ack
+        let ev = slack_dm_envelope("U_OWNER", "D_WS", "/help").to_string();
+        send_unmasked(&mut sock, 0x1, ev.as_bytes());
+        let (op, ack_data) = read_masked(&mut sock);
+        assert_eq!(op, 0x1);
+        let ack_json: Value = serde_json::from_slice(&ack_data).unwrap();
+        assert_eq!(ack_json["envelope_id"], "env-1");
+        acked2.fetch_add(1, Ordering::SeqCst);
+
+        // 3. Send Ping and expect Pong
+        send_unmasked(&mut sock, 0x9, b"hb");
+        let (op2, pong_data) = read_masked(&mut sock);
+        assert_eq!(op2, 0xA);
+        assert_eq!(pong_data, b"hb");
+        ponged2.fetch_add(1, Ordering::SeqCst);
+
+        // 4. Send disconnect
+        send_unmasked(
+            &mut sock,
+            0x1,
+            br#"{"type":"disconnect","reason":"refresh_requested"}"#,
+        );
+    });
+
+    let ws_url = format!("ws://{ws_addr}/link/?ticket=secret-ticket");
+    assert_eq!(ws::redact_ws_url(&ws_url), format!("ws://{ws_addr}/link/"));
+    let res = run_socket_session(&shared, &ws_url);
+    assert!(res.is_ok(), "{res:?}");
+    ws_server.join().unwrap();
+    assert_eq!(acked.load(Ordering::SeqCst), 1);
+    assert_eq!(ponged.load(Ordering::SeqCst), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while posted.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = http_handle.join();
+    let msgs = posted.lock().unwrap().clone();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "expected /help reply posted to Slack: {msgs:?}"
+    );
+    assert!(msgs[0].1.contains("D_WS"), "{}", msgs[0].1);
+
+    let health = health_status_json(
+        &shared.config.read().unwrap(),
+        &shared.config_path,
+        Timestamp::now(),
+    );
+    assert_eq!(health["level"], "ok", "{health}");
+}
+
+#[test]
+fn telegram_html_converts_cleanly_to_slack_mrkdwn() {
+    let html = format!(
+        "{}📊 <a href=\"https://atr.example/ui\">atr dashboard</a>\n<b>Bold</b> <i>Italic</i> <code>cmd</code>",
+        crate::telegram::HTML_MARK
+    );
+    let out = format::telegram_html_to_slack_mrkdwn(&html);
+    assert!(!out.contains(crate::telegram::HTML_MARK));
+    assert!(
+        out.contains("<https://atr.example/ui|atr dashboard>"),
+        "{out}"
+    );
+    assert!(out.contains("*Bold*"), "{out}");
+    assert!(out.contains("_Italic_"), "{out}");
+    assert!(out.contains("`cmd`"), "{out}");
+}

@@ -1604,11 +1604,78 @@ fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
 }
 
 #[test]
-fn migrate_v6_adds_route_reason_to_tasks_and_hub_lanes() {
+fn migrate_v6_adds_cache_classification_columns_to_v5_db() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.db");
     let db = Db::open(&path).unwrap();
+    db.upsert_task("c-1", "/repo", None).unwrap();
+    let run = db.start_run("c-1", "claude", "claude-opus-5-5").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for col in [
+            "cache_class",
+            "cache_reason",
+            "cache_sig",
+            "cache_idle_secs",
+        ] {
+            conn.execute(&format!("ALTER TABLE runs DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.execute("DROP INDEX IF EXISTS idx_runs_session_id", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 5i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "runs")
+        .iter()
+        .any(|c| c == "cache_class"));
+    let db = Db::open(&path).unwrap();
+    let cols = sqlite_columns(&path, "runs");
+    for col in [
+        "cache_class",
+        "cache_reason",
+        "cache_sig",
+        "cache_idle_secs",
+    ] {
+        assert!(cols.iter().any(|c| c == col), "missing {col}: {cols:?}");
+    }
+    db.set_run_session(run, "sid-c1").unwrap();
+    db.set_run_cache_sig(run, r#"{"provider":"claude"}"#)
+        .unwrap();
+    db.set_run_cache_classification(run, "avoidable", "idle 65m > 60m", Some(3900))
+        .unwrap();
+    let loaded = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(loaded.cache_class.as_deref(), Some("avoidable"));
+    assert_eq!(loaded.cache_reason.as_deref(), Some("idle 65m > 60m"));
+    assert_eq!(
+        loaded.cache_sig.as_deref(),
+        Some(r#"{"provider":"claude"}"#)
+    );
+    assert_eq!(loaded.cache_idle_secs, Some(3900));
+    let prior = db
+        .last_session_run("sid-c1", "claude", run + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.id, run);
+    assert_eq!(prior.cache_sig.as_deref(), Some(r#"{"provider":"claude"}"#));
+    drop(db);
+    // Idempotent on reopen.
+    Db::open(&path).unwrap();
+}
+
+#[test]
+fn migrate_v7_from_v5_and_v6_ends_at_v7_with_both_column_sets() {
+    // Case 1: v5 database (missing both #203's v6 runs.cache_* columns and
+    // #197's v7 tasks/hub_lanes.route_reason columns) upgrades to v7 with both.
+    let dir = tempfile::tempdir().unwrap();
+    let v5_path = dir.path().join("v5.db");
+    let db = Db::open(&v5_path).unwrap();
     db.upsert_task("acme-99", "/repo", Some(99)).unwrap();
+    let run = db
+        .start_run("acme-99", "claude", "claude-opus-5-5")
+        .unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
     let seed_lane = crate::db::HubLane {
         repo: "acme/app".into(),
         issue: 99,
@@ -1620,46 +1687,151 @@ fn migrate_v6_adds_route_reason_to_tasks_and_hub_lanes() {
         state: "assigned".into(),
         ..crate::db::HubLane::default()
     };
-    db.hub_replace_issue("acme/app", 99, &[seed_lane]).unwrap();
+    db.hub_replace_issue("acme/app", 99, std::slice::from_ref(&seed_lane))
+        .unwrap();
     drop(db);
     {
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        let conn = rusqlite::Connection::open(&v5_path).unwrap();
+        for col in [
+            "cache_class",
+            "cache_reason",
+            "cache_sig",
+            "cache_idle_secs",
+        ] {
+            conn.execute(&format!("ALTER TABLE runs DROP COLUMN {col}"), [])
+                .unwrap();
+        }
+        conn.execute("DROP INDEX IF EXISTS idx_runs_session_id", [])
+            .unwrap();
         conn.execute("ALTER TABLE tasks DROP COLUMN route_reason", [])
             .unwrap();
         conn.execute("ALTER TABLE hub_lanes DROP COLUMN route_reason", [])
             .unwrap();
         conn.pragma_update(None, "user_version", 5i64).unwrap();
     }
-    assert!(!sqlite_columns(&path, "tasks")
+    assert!(!sqlite_columns(&v5_path, "runs")
+        .iter()
+        .any(|c| c == "cache_class"));
+    assert!(!sqlite_columns(&v5_path, "tasks")
         .iter()
         .any(|c| c == "route_reason"));
-    assert!(!sqlite_columns(&path, "hub_lanes")
-        .iter()
-        .any(|c| c == "route_reason"));
-
-    let db = Db::open(&path).unwrap();
-    assert!(sqlite_columns(&path, "tasks")
-        .iter()
-        .any(|c| c == "route_reason"));
-    assert!(sqlite_columns(&path, "hub_lanes")
+    assert!(!sqlite_columns(&v5_path, "hub_lanes")
         .iter()
         .any(|c| c == "route_reason"));
 
+    let db = Db::open(&v5_path).unwrap();
+    let ver: i64 = db
+        .lock()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 7);
+    let run_cols = sqlite_columns(&v5_path, "runs");
+    for col in [
+        "cache_class",
+        "cache_reason",
+        "cache_sig",
+        "cache_idle_secs",
+    ] {
+        assert!(run_cols.iter().any(|c| c == col), "missing runs.{col}");
+    }
+    assert!(sqlite_columns(&v5_path, "tasks")
+        .iter()
+        .any(|c| c == "route_reason"));
+    assert!(sqlite_columns(&v5_path, "hub_lanes")
+        .iter()
+        .any(|c| c == "route_reason"));
+    db.set_run_cache_classification(run, "hit", "warm cache", Some(120))
+        .unwrap();
     db.set_task_route_reason("acme-99", "tier=easy -> spark (windows: spark unknown)")
         .unwrap();
-    let t = db.get_task("acme-99").unwrap().unwrap();
     assert_eq!(
-        t.route_reason,
+        db.run_by_id(run).unwrap().unwrap().cache_class.as_deref(),
+        Some("hit")
+    );
+    assert_eq!(
+        db.get_task("acme-99").unwrap().unwrap().route_reason,
         "tier=easy -> spark (windows: spark unknown)"
     );
+    drop(db);
+    Db::open(&v5_path).unwrap();
 
-    let mut lane = db.hub_lanes_for("acme/app", 99).unwrap().remove(0);
+    // Case 2: v6 database (already has #203's runs.cache_* columns and data,
+    // missing only #197's v7 route_reason columns) upgrades to v7 cleanly.
+    let v6_path = dir.path().join("v6.db");
+    let db = Db::open(&v6_path).unwrap();
+    db.upsert_task("acme-100", "/repo", Some(100)).unwrap();
+    let run6 = db
+        .start_run("acme-100", "claude", "claude-opus-5-5")
+        .unwrap();
+    db.set_run_cache_classification(run6, "avoidable", "idle 65m > 60m", Some(3900))
+        .unwrap();
+    db.finish_run(run6, "success", Some(0)).unwrap();
+    let mut lane6 = seed_lane;
+    lane6.issue = 100;
+    db.hub_replace_issue("acme/app", 100, &[lane6]).unwrap();
+    drop(db);
+    {
+        let conn = rusqlite::Connection::open(&v6_path).unwrap();
+        conn.execute("ALTER TABLE tasks DROP COLUMN route_reason", [])
+            .unwrap();
+        conn.execute("ALTER TABLE hub_lanes DROP COLUMN route_reason", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 6i64).unwrap();
+    }
+    assert!(sqlite_columns(&v6_path, "runs")
+        .iter()
+        .any(|c| c == "cache_class"));
+    assert!(!sqlite_columns(&v6_path, "tasks")
+        .iter()
+        .any(|c| c == "route_reason"));
+    assert!(!sqlite_columns(&v6_path, "hub_lanes")
+        .iter()
+        .any(|c| c == "route_reason"));
+
+    let db = Db::open(&v6_path).unwrap();
+    let ver6: i64 = db
+        .lock()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver6, 7);
+    for col in [
+        "cache_class",
+        "cache_reason",
+        "cache_sig",
+        "cache_idle_secs",
+    ] {
+        assert!(
+            sqlite_columns(&v6_path, "runs").iter().any(|c| c == col),
+            "missing runs.{col}"
+        );
+    }
+    assert!(sqlite_columns(&v6_path, "tasks")
+        .iter()
+        .any(|c| c == "route_reason"));
+    assert!(sqlite_columns(&v6_path, "hub_lanes")
+        .iter()
+        .any(|c| c == "route_reason"));
+    // Existing v6 cache classification data is preserved.
+    let loaded6 = db.run_by_id(run6).unwrap().unwrap();
+    assert_eq!(loaded6.cache_class.as_deref(), Some("avoidable"));
+    assert_eq!(loaded6.cache_idle_secs, Some(3900));
+    // New v7 route_reason columns work on both tasks and hub_lanes.
+    db.set_task_route_reason("acme-100", "tier=hard -> claude (windows: claude 5h=10%)")
+        .unwrap();
+    assert_eq!(
+        db.get_task("acme-100").unwrap().unwrap().route_reason,
+        "tier=hard -> claude (windows: claude 5h=10%)"
+    );
+    let mut lane = db.hub_lanes_for("acme/app", 100).unwrap().remove(0);
     assert!(lane.route_reason.is_empty());
     lane.route_reason = "tier=hard -> claude (windows: claude 5h=10% 7d=20%)".into();
     db.hub_update_lane(&lane).unwrap();
-    let reloaded = db.hub_lanes_for("acme/app", 99).unwrap();
+    let reloaded = db.hub_lanes_for("acme/app", 100).unwrap();
     assert_eq!(
         reloaded[0].route_reason,
         "tier=hard -> claude (windows: claude 5h=10% 7d=20%)"
     );
+    drop(db);
+    // Idempotent on reopen.
+    Db::open(&v6_path).unwrap();
 }

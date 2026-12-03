@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod auth_probe;
+pub mod cache_miss;
 pub mod checklist;
 pub mod clock;
 pub mod compare;
@@ -67,6 +68,7 @@ pub mod selfheal;
 pub mod service;
 pub mod shadow;
 pub mod skill;
+pub mod slack;
 pub mod slots;
 pub mod status;
 pub mod task;

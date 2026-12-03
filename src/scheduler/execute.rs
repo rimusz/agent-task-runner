@@ -306,6 +306,52 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
     }
     let _ = shared.db.set_run_prefix_hash(run_id, &prefix_hash);
+    let cache_sig = crate::cache_miss::RequestSignature::from_run(&provider, &prefix_hash);
+    let _ = shared
+        .db
+        .set_run_cache_sig(run_id, &cache_sig.to_json_string());
+    let run_started_ts = shared
+        .db
+        .run_by_id(run_id)
+        .ok()
+        .flatten()
+        .and_then(|r| crate::rfc3339::parse(&r.started))
+        .unwrap_or_else(jiff::Timestamp::now);
+    let prior_session_run = session.as_deref().and_then(|sid| {
+        shared
+            .db
+            .last_session_run(sid, &provider.name, run_id)
+            .ok()
+            .flatten()
+    });
+    let prior_warm_ping = match (session.as_deref(), prior_session_run.as_ref()) {
+        (Some(sid), Some(prev)) => shared
+            .db
+            .last_warm_keepwarm_ping(&key, &provider.name, sid, &prev.ended)
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    let session_idle = prior_session_run.as_ref().and_then(|prev| {
+        let prev_ended = crate::rfc3339::parse(&prev.ended)?;
+        let warm_at = prior_warm_ping
+            .as_deref()
+            .and_then(crate::rfc3339::parse)
+            .map_or(prev_ended, |p| p.max(prev_ended));
+        std::time::Duration::try_from(run_started_ts.duration_since(warm_at)).ok()
+    });
+    let previous_sig = prior_session_run.as_ref().and_then(|prev| {
+        prev.cache_sig
+            .as_deref()
+            .and_then(crate::cache_miss::RequestSignature::from_json_str)
+            .or_else(|| {
+                crate::cache_miss::RequestSignature::fallback_from_legacy(
+                    &cache_sig,
+                    prev.model.as_deref(),
+                    prev.prefix_hash.as_deref(),
+                )
+            })
+    });
     let mut bodies: Vec<String> = pending.into_iter().map(|m| m.body).collect();
     let prior: Vec<_> = shared
         .db
@@ -678,7 +724,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             .set_provider_session(&key, Some(&provider.name), own.as_deref())?;
     }
 
-    record_run_usage(
+    let recorded_usage = record_run_usage(
         &shared.db,
         run_id,
         Some(turn_id),
@@ -686,6 +732,56 @@ pub(super) async fn run_claimed_with_proof_timings(
         &result,
         resume_delta,
     )?;
+
+    let (usage_for_cache, reports_cache) = match recorded_usage {
+        Some((u, raw)) => {
+            let has = crate::cache_miss::usage_has_cache_numbers(&u, raw.as_ref());
+            (u, has)
+        }
+        None => (crate::providers::UsageNumbers::default(), false),
+    };
+    let classification = crate::cache_miss::classify(&crate::cache_miss::ClassifyInput {
+        kind: provider.kind.clone(),
+        usage: usage_for_cache,
+        reports_cache,
+        is_resume: resume_delta,
+        had_prior_runs: !prior.is_empty(),
+        current: cache_sig,
+        previous: previous_sig,
+        idle: session_idle,
+        cache_lifetime: crate::cache_miss::effective_cache_lifetime(&provider),
+        hit_threshold: cfg.cache_hit_warn_threshold,
+    });
+    let _ = shared.db.set_run_cache_classification(
+        run_id,
+        classification.class.as_str(),
+        &classification.reason,
+        classification.idle_secs,
+    );
+    if classification.class == crate::cache_miss::CacheClass::Avoidable {
+        tracing::warn!(
+            provider = %provider.name,
+            task = %key,
+            run = run_id,
+            reason = %classification.reason,
+            "avoidable prompt-cache miss"
+        );
+        let _ = shared.db.insert_event(
+            run_id,
+            "cache_miss",
+            &classification.event_json(&provider.name, &key, run_id),
+        );
+        notify_run(
+            &shared,
+            &cfg,
+            notify::Event::CacheMiss,
+            &format!(
+                "cache_miss {key} provider={} {}",
+                provider.name, classification.reason
+            ),
+            &task,
+        );
+    }
 
     if should_warn_low_cache(&shared.db, &key, result.session_id.as_deref())? {
         if let Some(ratio) = cache_hit_ratio(&provider.kind, &result.usage) {
@@ -1479,9 +1575,13 @@ pub(super) fn record_run_usage(
     provider: &Provider,
     result: &runner::RunResult,
     is_resume: bool,
-) -> Result<()> {
-    let (u, raw) = if let Some(raw) = result.usage_raw.last() {
-        (extract_usage(&provider.kind, raw), raw.to_string())
+) -> Result<Option<(crate::providers::UsageNumbers, Option<serde_json::Value>)>> {
+    let (u, raw_val, raw) = if let Some(raw) = result.usage_raw.last() {
+        (
+            extract_usage(&provider.kind, raw),
+            Some(raw.clone()),
+            raw.to_string(),
+        )
     } else if result.usage.input
         + result.usage.output
         + result.usage.cache_read
@@ -1489,9 +1589,9 @@ pub(super) fn record_run_usage(
         > 0
         || result.usage.cost_usd.is_some()
     {
-        (result.usage.clone(), "{}".into())
+        (result.usage.clone(), None, "{}".into())
     } else {
-        return Ok(());
+        return Ok(None);
     };
     db.insert_usage(
         run_id,
@@ -1505,7 +1605,8 @@ pub(super) fn record_run_usage(
         Some(usage_cost_kind(u.cost_usd)),
         &raw,
     )?;
-    db.set_usage_resume(run_id, is_resume)
+    db.set_usage_resume(run_id, is_resume)?;
+    Ok(Some((u, raw_val)))
 }
 
 /// True when this run is resuming the same provider session directly after

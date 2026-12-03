@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use defaults::{
-    default_agent_name, default_assistant_timeout, default_at, default_branch,
-    default_branch_prefix, default_cache_warn, default_checklist_bytes, default_cooldown,
-    default_dashboard_bind, default_degraded_stall, default_gc_events, default_gc_runs,
-    default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
+    default_agent_name, default_assistant_timeout, default_at, default_avoidable_miss_warn_rate,
+    default_branch, default_branch_prefix, default_cache_warn, default_checklist_bytes,
+    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_events,
+    default_gc_runs, default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
     default_gh_coding_output, default_gh_label, default_handoff_bytes, default_headline_min_input,
     default_heartbeat, default_host_build_jobs_load, default_host_cooldown, default_host_dir,
     default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
@@ -37,11 +37,11 @@ use defaults::{
     default_selfheal_interval, default_selfheal_locks, default_selfheal_slot_grace,
     default_selfheal_stuck, default_selfheal_summaries, default_shadow_parallel,
     default_shadow_token_env, default_shadow_verify_mode, default_shell_timeout, default_skip_at,
-    default_state_db, default_status_inject_chars, default_system_prompt, default_task_prefix,
-    default_task_timeout, default_tg_notify, default_tg_prefix, default_tg_token_env,
-    default_tincan_bin, default_true, default_update_repo, default_verify_output,
-    default_verify_retries, default_verify_timeout, default_version_args, default_worktree_root,
-    resolve_host_dir,
+    default_slack_app_token_env, default_slack_bot_token_env, default_state_db,
+    default_status_inject_chars, default_system_prompt, default_task_prefix, default_task_timeout,
+    default_tg_notify, default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true,
+    default_update_repo, default_verify_output, default_verify_retries, default_verify_timeout,
+    default_version_args, default_worktree_root, resolve_host_dir,
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
@@ -61,9 +61,9 @@ pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
     RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
     RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
-    RawSelfcheck, RawSelfheal, RawShadow, RawSource, RawTelegram, RawTelegramAgent,
-    RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi,
-    RawUpdate, RawVerify, RawVerifyRepo,
+    RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource, RawTelegram,
+    RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny, RawTincan,
+    RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -187,8 +187,13 @@ pub struct TelegramAgentMemory {
     pub enabled: bool,
     pub dir: PathBuf,
     pub max_inject_chars: usize,
+    pub facts_inject_chars: Option<usize>,
+    pub log_inject_chars: Option<usize>,
+    pub context_inject_chars: Option<usize>,
+    pub context_digest_chars: Option<usize>,
     pub log_days: u32,
     pub context_files: Vec<PathBuf>,
+    pub context_digest_files: Vec<PathBuf>,
 }
 
 impl Default for TelegramAgentMemory {
@@ -197,8 +202,13 @@ impl Default for TelegramAgentMemory {
             enabled: false,
             dir: PathBuf::from("_src/assistant/memory"),
             max_inject_chars: default_memory_inject_chars(),
+            facts_inject_chars: None,
+            log_inject_chars: None,
+            context_inject_chars: None,
+            context_digest_chars: None,
             log_days: default_memory_log_days(),
             context_files: Vec::new(),
+            context_digest_files: Vec::new(),
         }
     }
 }
@@ -237,10 +247,14 @@ pub enum TelegramAlerts {
 
 impl TelegramAlerts {
     pub fn parse(raw: &str) -> Result<Self> {
+        Self::parse_in(raw, "telegram.alerts")
+    }
+
+    pub fn parse_in(raw: &str, field: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "all" => Ok(Self::All),
             "failures" => Ok(Self::Failures),
-            other => bail!("unknown telegram.alerts value {other:?}; expected all or failures"),
+            other => bail!("unknown {field} value {other:?}; expected all or failures"),
         }
     }
 
@@ -248,6 +262,42 @@ impl TelegramAlerts {
         match self {
             Self::All => "all",
             Self::Failures => "failures",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SlackAlertsConfig {
+    pub channel: String,
+    pub mode: TelegramAlerts,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlackConfig {
+    pub enabled: bool,
+    pub bot_token_env: String,
+    pub app_token_env: String,
+    pub allowed_user_ids: Vec<String>,
+    /// Canonical event names. Empty = send every task event.
+    pub events: Vec<String>,
+    pub prefix: String,
+    pub daily_summary: String,
+    pub api_base: String,
+    pub alerts: SlackAlertsConfig,
+}
+
+impl Default for SlackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token_env: default_slack_bot_token_env(),
+            app_token_env: default_slack_app_token_env(),
+            allowed_user_ids: Vec::new(),
+            events: Vec::new(),
+            prefix: default_tg_prefix(),
+            daily_summary: String::new(),
+            api_base: String::new(),
+            alerts: SlackAlertsConfig::default(),
         }
     }
 }
@@ -325,6 +375,7 @@ pub struct Config {
     pub github: GithubConfig,
     pub github_poll_interval: Duration,
     pub telegram: TelegramConfig,
+    pub slack: SlackConfig,
     pub dashboard: DashboardConfig,
     pub handoff: HandoffConfig,
     pub shadow: ShadowConfig,
@@ -397,6 +448,7 @@ impl std::fmt::Display for UnknownKey {
 pub struct CacheConfig {
     pub worktree_pool: bool,
     pub headline_min_input: i64,
+    pub avoidable_miss_warn_rate: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1307,6 +1359,42 @@ impl Config {
                     agent: parse_telegram_agent(t.agent, &worktree_root),
                 }
             },
+            slack: {
+                let s = raw.slack;
+                let mut allowed_user_ids = Vec::new();
+                for uid in s.allowed_user_ids {
+                    let uid = uid.trim();
+                    if !uid.is_empty() && !allowed_user_ids.iter().any(|u| u == uid) {
+                        allowed_user_ids.push(uid.to_string());
+                    }
+                }
+                SlackConfig {
+                    enabled: s.enabled,
+                    bot_token_env: if s.bot_token_env.trim().is_empty() {
+                        default_slack_bot_token_env()
+                    } else {
+                        s.bot_token_env.trim().to_string()
+                    },
+                    app_token_env: if s.app_token_env.trim().is_empty() {
+                        default_slack_app_token_env()
+                    } else {
+                        s.app_token_env.trim().to_string()
+                    },
+                    allowed_user_ids,
+                    events: crate::notify::parse_event_names_in(&s.events, "slack.events")?,
+                    prefix: if s.prefix.is_empty() {
+                        default_tg_prefix()
+                    } else {
+                        s.prefix
+                    },
+                    daily_summary: s.daily_summary.trim().to_string(),
+                    api_base: s.api_base.trim().to_string(),
+                    alerts: SlackAlertsConfig {
+                        channel: s.alerts.channel.trim().to_string(),
+                        mode: TelegramAlerts::parse_in(&s.alerts.mode, "slack.alerts.mode")?,
+                    },
+                }
+            },
             handoff: HandoffConfig {
                 max_bytes: raw.handoff.max_bytes.max(256),
                 include_diff: raw.handoff.include_diff,
@@ -1561,6 +1649,7 @@ impl Config {
             cache: CacheConfig {
                 worktree_pool: raw.cache.worktree_pool,
                 headline_min_input: raw.cache.headline_min_input.max(0),
+                avoidable_miss_warn_rate: raw.cache.avoidable_miss_warn_rate.clamp(0.0, 1.0),
             },
             tui: TuiConfig {
                 providers: {

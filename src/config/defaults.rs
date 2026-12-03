@@ -77,6 +77,12 @@ pub(super) fn default_tg_prefix() -> String {
 pub(super) fn default_tg_token_env() -> String {
     "ATR_TELEGRAM_TOKEN".into()
 }
+pub(super) fn default_slack_bot_token_env() -> String {
+    "ATR_SLACK_BOT_TOKEN".into()
+}
+pub(super) fn default_slack_app_token_env() -> String {
+    "ATR_SLACK_APP_TOKEN".into()
+}
 pub(super) fn default_tg_notify() -> String {
     "20s".into()
 }
@@ -230,6 +236,10 @@ pub(super) fn default_mcp_token_file() -> String {
 
 pub(super) fn default_headline_min_input() -> i64 {
     40_000
+}
+
+pub(super) fn default_avoidable_miss_warn_rate() -> f64 {
+    0.25
 }
 
 pub fn is_ollama_model(preset: &str, model: &str) -> bool {

@@ -977,6 +977,7 @@ impl Shared {
             "intake_paused": self.intake_paused.load(Ordering::Relaxed),
             "github_auth": crate::gh_token::status_json(&cfg, &self.config_path, Timestamp::now()),
             "telegram_health": crate::telegram_health::status_json(&cfg, &self.config_path, Timestamp::now()),
+            "slack_health": crate::slack::health_status_json(&cfg, &self.config_path, Timestamp::now()),
             "running": inflight.keys().cloned().collect::<Vec<_>>(),
             "providers": providers,
             "shadow": {
@@ -1138,6 +1139,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let gh = shared.clone();
     let shadow = shared.clone();
     let tg = shared.clone();
+    let sl = shared.clone();
     let inbox = shared.clone();
     let gc = shared.clone();
     let hup = shared.clone();
@@ -1159,6 +1161,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = gated(role.runs_tasks(), crate::github::poll_loop(gh)) => {}
         _ = gated(role.runs_tasks(), crate::shadow::poll_loop(shadow)) => {}
         _ = crate::telegram::bot_loop(tg) => {}
+        _ = crate::slack::bot_loop(sl) => {}
         _ = crate::inbox::poll_loop(inbox) => {}
         _ = crate::gc::daily_loop(gc) => {}
         _ = crate::selfheal::selfheal_loop(heal) => {}
@@ -1226,6 +1229,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let tg = shared.clone();
     tokio::spawn(async move {
         crate::telegram::bot_loop(tg).await;
+    });
+    let sl = shared.clone();
+    tokio::spawn(async move {
+        crate::slack::bot_loop(sl).await;
     });
     let inbox = shared.clone();
     tokio::spawn(async move {
@@ -1510,6 +1517,10 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
             tz.format_str(&r.started),
             tz.format_opt(r.ended.as_deref())
         ));
+        if let Some(cc) = r.cache_class.as_deref().filter(|s| !s.is_empty()) {
+            let reason = r.cache_reason.as_deref().unwrap_or("");
+            buf.push_str(&format!("run_cache\t{}\t{cc}\t{reason}\n", r.id));
+        }
         if !t.model_override.is_empty() {
             let model = r.model.as_deref().filter(|m| !m.is_empty()).unwrap_or("-");
             buf.push_str(&format!("run_model\t{}\t{model}\n", r.id));
@@ -1570,6 +1581,12 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
     );
     if !t.route_reason.is_empty() {
         out.push_str(&format!("route\t{}\n", t.route_reason));
+    }
+    if let Some(last) = shared.db.list_runs(Some(key))?.into_iter().last() {
+        if let Some(cc) = last.cache_class.as_deref().filter(|s| !s.is_empty()) {
+            let reason = last.cache_reason.as_deref().unwrap_or("");
+            out.push_str(&format!("cache\t{cc}\t{reason}\n"));
+        }
     }
     Ok(out)
 }
@@ -2989,5 +3006,46 @@ cli = "/bin/true"
         assert_eq!(submit("ov-plan", None), "plan");
         assert_eq!(submit("ov-noplan", Some("claude-opus-5-5")), "worker");
         std::mem::forget(dir);
+    }
+
+    #[test]
+    fn task_detail_and_verbose_show_cache_class_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("cache-1", "/repo", None).unwrap();
+        let r1 = shared
+            .db
+            .start_run("cache-1", "claude", "claude-opus-5-5")
+            .unwrap();
+        shared
+            .db
+            .set_run_cache_classification(r1, "expected_cold", "first run", None)
+            .unwrap();
+        shared.db.finish_run(r1, "success", Some(0)).unwrap();
+        let r2 = shared
+            .db
+            .start_run("cache-1", "claude", "claude-opus-5-5")
+            .unwrap();
+        shared
+            .db
+            .set_run_cache_classification(r2, "avoidable", "idle 1h5m > 1h", Some(3900))
+            .unwrap();
+        shared.db.finish_run(r2, "success", Some(0)).unwrap();
+
+        let brief = task_detail_text(&shared, "cache-1", false).unwrap();
+        assert!(
+            brief.contains("cache\tavoidable\tidle 1h5m > 1h"),
+            "{brief}"
+        );
+
+        let verbose = task_verbose_text(&shared, "cache-1").unwrap();
+        assert!(
+            verbose.contains(&format!("run_cache\t{r1}\texpected_cold\tfirst run")),
+            "{verbose}"
+        );
+        assert!(
+            verbose.contains(&format!("run_cache\t{r2}\tavoidable\tidle 1h5m > 1h")),
+            "{verbose}"
+        );
     }
 }

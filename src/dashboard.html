@@ -537,11 +537,20 @@ function paint(d) {
     esc(t.reason || (t.state === "held" ? "held" : t.elapsed) || "-") + (t.route_reason ? ' <span class="meta">' + esc(t.route_reason) + "</span>" : "")
   ], null, null, true);
   const finRows = (d.finished || []).filter(t => keep(t, t.result, t.ended_utc));
-  $("finished").innerHTML = rows("finished", [{t:"finished",tip:"local time; hover for the full date"},"key","prompt","repo","provider / model",{t:"elapsed",num:true},{t:"tokens",num:true},{t:"cost",num:true,tip:"as reported by the CLI"},"result"], finRows, t => [
+  const cacheCell = t => {
+    const c = t.cache_class;
+    if (!c) return "-";
+    const why = t.cache_reason || "";
+    const tip = why ? ' title="' + esc(why) + '"' : "";
+    if (c === "avoidable") return '<span class="warn"' + tip + '>avoidable</span>' + (why ? ' <span class="meta">' + esc(why) + "</span>" : "");
+    if (c === "hit") return '<span class="ok"' + tip + '>hit</span>';
+    return '<span class="meta"' + tip + '>' + esc(c) + "</span>";
+  };
+  $("finished").innerHTML = rows("finished", [{t:"finished",tip:"local time; hover for the full date"},"key","prompt","repo","provider / model",{t:"elapsed",num:true},{t:"tokens",num:true},{t:"cost",num:true,tip:"as reported by the CLI"},{t:"cache",tip:"prompt-cache class and reason"},"result"], finRows, t => [
     shortTime(t.finished_at, d.now), '<a href="' + esc(t.result_url) + '" title="result / diff">' + taskKey(t.key) + '</a>', esc(t.prompt || t.title || "-"),
-    esc(t.repo), provModel(t.provider, t.model), esc(t.elapsed), t.tokens ? num(t.tokens) : "-", usd(t.cost_usd),
+    esc(t.repo), provModel(t.provider, t.model), esc(t.elapsed), t.tokens ? num(t.tokens) : "-", usd(t.cost_usd), cacheCell(t),
     '<span class="'+cls(t.result)+'">'+esc(t.result)+"</span>" + (t.reason && t.reason !== t.result ? ' <span class="meta">' + esc(t.reason) + "</span>" : "") + (t.route_reason ? ' <span class="meta">' + esc(t.route_reason) + "</span>" : "")
-  ], null, ["nowrap","nowrap","wide","nowrap","nowrap","nowrap","nowrap","nowrap","wide"], true);
+  ], null, ["nowrap","nowrap","wide","nowrap","nowrap","nowrap","nowrap","nowrap","nowrap","wide"], true);
   const max5 = Math.max(1, ...(d.providers || []).map(p => Number(p.tokens_5h) || 0));
   const max7 = Math.max(1, ...(d.providers || []).map(p => Number(p.tokens_7d) || 0));
   const bar = (v, m, kind) => '<span class="bar' + (kind === "out" ? " out" : "") + '" style="width:' + Math.round((Number(v) || 0) / m * 60) + 'px"></span>';
@@ -573,6 +582,19 @@ function paint(d) {
     metaHtml += " · " + tip("headline", "headline") + " " + esc(hit(sav.headline)) + " (" + num(runs(sav.headline)) + " runs ≥ " + num(min) +
       " tokens) · " + tip("first", "first-run") + " " + esc(hit(sav.first_run)) + " · " + tip("resume", "resume") + " " + esc(hit(sav.resume)) +
       " · " + tip("short", "short") + " " + esc(hit(sav.short)) + " (" + num(runs(sav.short)) + ' <abbr title="short runs are left out of the headline">excluded</abbr>)';
+  }
+  const cm = sav.cache_misses;
+  if (cm && (cm.hit || cm.expected_cold || cm.avoidable || cm.unknown)) {
+    const parts = [];
+    if (cm.avoidable_idle) parts.push("idle " + num(cm.avoidable_idle));
+    if (cm.avoidable_prefix) parts.push("prefix " + num(cm.avoidable_prefix));
+    if (cm.avoidable_other) parts.push("other " + num(cm.avoidable_other));
+    const avoidDetail = parts.length ? " (" + parts.join(", ") + ")" : "";
+    const gaps = (cm.idle_gaps || []).map(g => esc(g.label) + ":" + num(g.count)).join(", ");
+    metaHtml += " · classes: " + num(cm.hit || 0) + " hit, " + num(cm.expected_cold || 0) + " cold, " +
+      (cm.avoidable ? '<span class="warn">' + num(cm.avoidable) + " avoidable" + esc(avoidDetail) + "</span>" : "0 avoidable") +
+      (cm.unknown ? ", " + num(cm.unknown) + " unknown" : "") +
+      (gaps ? " · idle gaps " + gaps : "");
   }
   $("savingsMeta").innerHTML = metaHtml;
   $("savings").innerHTML = rows("savings",

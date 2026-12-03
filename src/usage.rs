@@ -73,6 +73,8 @@ pub struct SavingsReport {
     /// Runs below the headline threshold (shown separately, not in headline hit%).
     pub short: SavingsRow,
     pub headline_min_input: i64,
+    /// Per-run cache-miss classification and avoidable idle-gap summary.
+    pub cache_misses: crate::cache_miss::CacheMissSummary,
 }
 
 impl Period {
@@ -483,6 +485,7 @@ pub fn report_from_days(
         resume: empty.clone(),
         short: empty,
         headline_min_input: cfg.cache.headline_min_input,
+        cache_misses: crate::cache_miss::CacheMissSummary::default(),
     }
 }
 
@@ -523,6 +526,13 @@ pub fn report_filtered(
             .db
             .usage_detail_range(&from.to_string(), &to.to_string(), tz, paths.as_deref())?;
     apply_cache_splits(&cfg, &mut report, &details);
+    let miss_rows = shared.db.cache_miss_runs_range(
+        &from.to_string(),
+        &to.to_string(),
+        tz,
+        paths.as_deref(),
+    )?;
+    report.cache_misses = crate::cache_miss::summarize_runs(&miss_rows);
     Ok(report)
 }
 
@@ -644,7 +654,7 @@ pub fn repo_from_query(q: Option<&str>) -> Option<String> {
 }
 
 pub fn format_cache_lines(report: &SavingsReport) -> String {
-    format!(
+    let mut out = format!(
         "headline hit% (runs ≥ {} prompt tokens): {}  first-run {}  resume {}\nshort (<{} tokens) hit% {} ({} runs; excluded from headline)\n",
         report.headline_min_input,
         fmt_hit(report.headline.hit),
@@ -653,7 +663,9 @@ pub fn format_cache_lines(report: &SavingsReport) -> String {
         report.headline_min_input,
         fmt_hit(report.short.hit),
         report.short.runs,
-    )
+    );
+    out.push_str(&crate::cache_miss::format_usage_lines(&report.cache_misses));
+    out
 }
 
 fn fmt_hit(h: Option<f64>) -> String {
@@ -805,6 +817,7 @@ impl SavingsReport {
             "first_run": row_json(&self.first_run),
             "resume": row_json(&self.resume),
             "short": row_json(&self.short),
+            "cache_misses": self.cache_misses.to_json(),
             "by_day": self.by_day.iter().map(|d| json!({
                 "day": d.day,
                 "input": d.input,

@@ -43,6 +43,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub telegram: RawTelegram,
     #[serde(default)]
+    pub slack: RawSlack,
+    #[serde(default)]
     pub dashboard: RawDashboard,
     #[serde(default)]
     pub handoff: RawHandoff,
@@ -146,6 +148,9 @@ pub struct RawCache {
     /// Headline hit% ignores runs below this prompt-token count.
     #[serde(default = "default_headline_min_input")]
     pub headline_min_input: i64,
+    /// `atr doctor` warns when a provider's 24h avoidable-miss rate exceeds this.
+    #[serde(default = "default_avoidable_miss_warn_rate")]
+    pub avoidable_miss_warn_rate: f64,
 }
 
 impl Default for RawCache {
@@ -153,6 +158,7 @@ impl Default for RawCache {
         Self {
             worktree_pool: true,
             headline_min_input: default_headline_min_input(),
+            avoidable_miss_warn_rate: default_avoidable_miss_warn_rate(),
         }
     }
 }
@@ -462,6 +468,61 @@ pub struct RawTelegram {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSlackAlerts {
+    /// Slack channel ID (e.g. `C01234567`) where atr posts alerts.
+    #[serde(default)]
+    pub channel: String,
+    /// Alert filter: `"all"` (default) or `"failures"`.
+    #[serde(default)]
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawSlack {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Env var holding the Slack bot token (`xoxb-...`). Never put the token in config.toml.
+    #[serde(default = "default_slack_bot_token_env")]
+    pub bot_token_env: String,
+    /// Env var holding the Slack app-level token (`xapp-...`) for Socket Mode.
+    #[serde(default = "default_slack_app_token_env")]
+    pub app_token_env: String,
+    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
+    /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Prefix prepended to Slack alert messages.
+    #[serde(default = "default_tg_prefix")]
+    pub prefix: String,
+    /// Local `HH:MM [TZ]` for the daily summary posted to `[slack.alerts] channel`. Empty disables it.
+    #[serde(default)]
+    pub daily_summary: String,
+    /// Override Slack Web API base URL (tests). Empty = `https://slack.com/api`.
+    #[serde(default)]
+    pub api_base: String,
+    #[serde(default)]
+    pub alerts: RawSlackAlerts,
+}
+
+impl Default for RawSlack {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token_env: default_slack_bot_token_env(),
+            app_token_env: default_slack_app_token_env(),
+            allowed_user_ids: Vec::new(),
+            events: Vec::new(),
+            prefix: default_tg_prefix(),
+            daily_summary: String::new(),
+            api_base: String::new(),
+            alerts: RawSlackAlerts::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct RawTelegramAssistant {
     #[serde(default)]
     pub enabled: bool,
@@ -496,11 +557,26 @@ pub struct RawTelegramAgentMemory {
     pub dir: String,
     #[serde(default = "default_memory_inject_chars")]
     pub max_inject_chars: usize,
+    /// Optional reserved char budget for `MEMORY.md` facts. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub facts_inject_chars: Option<usize>,
+    /// Optional reserved char budget for recent log lines. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub log_inject_chars: Option<usize>,
+    /// Optional reserved char budget for `context_files`. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub context_inject_chars: Option<usize>,
+    /// Optional reserved char budget for `context_digest_files`. Unset = split from `max_inject_chars`.
+    #[serde(default)]
+    pub context_digest_chars: Option<usize>,
     #[serde(default = "default_memory_log_days")]
     pub log_days: u32,
-    /// Extra read-only files injected after the log. Never written.
+    /// Extra read-only files (or directories / `*.md` globs) injected after the log. Never written.
     #[serde(default)]
     pub context_files: Vec<String>,
+    /// Extra read-only files (or directories / `*.md` globs) injected as a compact digest. Never written.
+    #[serde(default)]
+    pub context_digest_files: Vec<String>,
 }
 
 impl Default for RawTelegramAgentMemory {
@@ -509,8 +585,13 @@ impl Default for RawTelegramAgentMemory {
             enabled: false,
             dir: String::new(),
             max_inject_chars: default_memory_inject_chars(),
+            facts_inject_chars: None,
+            log_inject_chars: None,
+            context_inject_chars: None,
+            context_digest_chars: None,
             log_days: default_memory_log_days(),
             context_files: Vec::new(),
+            context_digest_files: Vec::new(),
         }
     }
 }
@@ -576,10 +657,21 @@ pub(super) fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) 
                 expand_path(raw.memory.dir.trim())
             },
             max_inject_chars: raw.memory.max_inject_chars,
+            facts_inject_chars: raw.memory.facts_inject_chars,
+            log_inject_chars: raw.memory.log_inject_chars,
+            context_inject_chars: raw.memory.context_inject_chars,
+            context_digest_chars: raw.memory.context_digest_chars,
             log_days: raw.memory.log_days,
             context_files: raw
                 .memory
                 .context_files
+                .into_iter()
+                .map(|p| expand_path(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+            context_digest_files: raw
+                .memory
+                .context_digest_files
                 .into_iter()
                 .map(|p| expand_path(p.trim()))
                 .filter(|p| !p.as_os_str().is_empty())

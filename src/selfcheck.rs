@@ -146,6 +146,7 @@ impl Io for RealIo {
 
     fn telegram(&self, body: &str) {
         crate::notify::notify(&self.cfg.telegram, body);
+        crate::slack::send_unfiltered_alert(&self.cfg, body);
     }
 
     fn wake(&self, agent: &str, message: &str) -> Result<()> {

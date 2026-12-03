@@ -434,6 +434,7 @@ fn send(cfg: &Config, a: &Alert, key: &str, owner: Option<&str>) {
             crate::notify::notify(&cfg.telegram, &text);
         }
     }
+    crate::slack::send_unfiltered_alert(cfg, &text);
 }
 
 pub fn state_path(config_path: &Path) -> std::path::PathBuf {

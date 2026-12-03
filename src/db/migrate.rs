@@ -31,12 +31,16 @@ impl Db {
             Self::migrate_v6(&conn)?;
             conn.pragma_update(None, "user_version", 6i64)?;
         }
+        if version < 7 {
+            Self::migrate_v7(&conn)?;
+            conn.pragma_update(None, "user_version", 7i64)?;
+        }
         Ok(())
     }
 
     /// Add `route_reason` to `tasks` and `hub_lanes` (#197 smart router).
     /// Idempotent via `PRAGMA table_info`.
-    fn migrate_v6(conn: &Connection) -> Result<()> {
+    fn migrate_v7(conn: &Connection) -> Result<()> {
         for table in ["tasks", "hub_lanes"] {
             let mut have = std::collections::HashSet::new();
             {
@@ -55,6 +59,33 @@ impl Db {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// Add per-run prompt-cache classification columns to `runs`. Idempotent.
+    fn migrate_v6(conn: &Connection) -> Result<()> {
+        let mut have = std::collections::HashSet::new();
+        {
+            let mut st = conn.prepare("PRAGMA table_info(runs)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows {
+                have.insert(name?);
+            }
+        }
+        for (name, ddl) in [
+            ("cache_class", "TEXT"),
+            ("cache_reason", "TEXT"),
+            ("cache_sig", "TEXT"),
+            ("cache_idle_secs", "INTEGER"),
+        ] {
+            if !have.contains(name) {
+                conn.execute(&format!("ALTER TABLE runs ADD COLUMN {name} {ddl}"), [])?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id, provider, id) WHERE session_id IS NOT NULL",
+            [],
+        )?;
         Ok(())
     }
 

@@ -183,7 +183,8 @@ pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, sessio
 
 pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
-                          owner_pid, owner_started";
+                          owner_pid, owner_started,
+                          cache_class, cache_reason, cache_sig, cache_idle_secs";
 
 #[derive(Debug, Clone)]
 pub struct RunRow {
@@ -202,6 +203,21 @@ pub struct RunRow {
     pub prefix_hash: Option<String>,
     pub owner_pid: Option<i64>,
     pub owner_started: Option<String>,
+    pub cache_class: Option<String>,
+    pub cache_reason: Option<String>,
+    pub cache_sig: Option<String>,
+    pub cache_idle_secs: Option<i64>,
+}
+
+/// Previous finished run for the same `(session_id, provider)`.
+#[derive(Debug, Clone)]
+pub struct PriorSessionRun {
+    pub id: i64,
+    pub ended: String,
+    pub model: Option<String>,
+    pub prefix_hash: Option<String>,
+    pub cache_sig: Option<String>,
+    pub outcome: Option<String>,
 }
 
 impl RunRow {
@@ -333,7 +349,7 @@ pub struct HubEvent {
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 
@@ -483,6 +499,10 @@ pub(super) fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         prefix_hash: r.get::<_, Option<String>>(12)?,
         owner_pid: r.get(13).ok().flatten(),
         owner_started: r.get(14).ok().flatten(),
+        cache_class: r.get(15).ok().flatten(),
+        cache_reason: r.get(16).ok().flatten(),
+        cache_sig: r.get(17).ok().flatten(),
+        cache_idle_secs: r.get(18).ok().flatten(),
     })
 }
 

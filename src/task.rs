@@ -93,6 +93,7 @@ pub enum SourceKind {
     Cli,
     Http,
     Telegram,
+    Slack,
     Inbox,
 }
 
@@ -104,6 +105,7 @@ impl SourceKind {
             Self::Cli => "cli",
             Self::Http => "http",
             Self::Telegram => "telegram",
+            Self::Slack => "slack",
             Self::Inbox => "inbox",
         }
     }
@@ -115,8 +117,11 @@ impl SourceKind {
             "cli" | "submit" | "add" => Ok(Self::Cli),
             "http" | "api" => Ok(Self::Http),
             "telegram" | "tg" => Ok(Self::Telegram),
+            "slack" => Ok(Self::Slack),
             "inbox" | "file" => Ok(Self::Inbox),
-            other => bail!("source {other:?} must be github, mcp, cli, http, telegram, or inbox"),
+            other => {
+                bail!("source {other:?} must be github, mcp, cli, http, telegram, slack, or inbox")
+            }
         }
     }
 

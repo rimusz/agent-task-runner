@@ -34,9 +34,9 @@ pub fn effective_rules(deny: &TelegramDeny) -> Vec<String> {
     }
 }
 
-/// Telegram-originated runs, and anything whose workspace is the host dir.
+/// Telegram/Slack-originated runs, and anything whose workspace is the host dir.
 pub fn applies(cfg: &Config, task: &Task) -> bool {
-    if task.source_kind == "telegram" {
+    if task.source_kind == "telegram" || task.source_kind == "slack" {
         return true;
     }
     is_host_workspace(cfg, task)

@@ -282,6 +282,8 @@ pub fn snapshot_period(
             "result_url": format!("tasks/{}/result", t.key),
             "title": red_title,
             "route_reason": t.route_reason,
+            "cache_class": Value::Null,
+            "cache_reason": Value::Null,
         }));
     }
 
@@ -415,6 +417,7 @@ pub fn snapshot_period(
         "selfheal": crate::selfheal::status_json(shared),
         "github_auth": crate::gh_token::status_json(&cfg, &shared.config_path, Timestamp::now()),
         "telegram_health": crate::telegram_health::status_json(&cfg, &shared.config_path, Timestamp::now()),
+        "slack_health": crate::slack::health_status_json(&cfg, &shared.config_path, Timestamp::now()),
         "repos": repos,
         "telegram_assistant": telegram_assistant_from(&cfg, &tasks, &runs),
         "running": running,
@@ -513,6 +516,8 @@ fn task_json_run(
         "role": task.map(|t| t.role.as_str()).unwrap_or("worker"),
         "title": task.map(|t| t.title.as_str()).unwrap_or(""),
         "route_reason": task.map(|t| t.route_reason.as_str()).unwrap_or(""),
+        "cache_class": r.cache_class,
+        "cache_reason": r.cache_reason,
     })
 }
 
@@ -980,14 +985,24 @@ pub(crate) fn collect_secrets_with_path(
     if let Some(t) = crate::telegram::bot_token(&cfg.telegram) {
         push(t);
     }
+    if let Some(t) = crate::slack::bot_token_from(&cfg.slack, config_path) {
+        push(t);
+    }
+    if let Some(t) = crate::slack::app_token_from(&cfg.slack, config_path) {
+        push(t);
+    }
     if let Some(t) = crate::mcp::read_token(&cfg.mcp) {
         push(t);
     }
     let mut names: Vec<&str> = vec![
         cfg.telegram.bot_token_env.as_str(),
+        cfg.slack.bot_token_env.as_str(),
+        cfg.slack.app_token_env.as_str(),
         cfg.mcp.token_env.as_str(),
         cfg.shadow.gh_token_env.as_str(),
         "ATR_TELEGRAM_TOKEN",
+        "ATR_SLACK_BOT_TOKEN",
+        "ATR_SLACK_APP_TOKEN",
         "ATR_MCP_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
@@ -1720,5 +1735,38 @@ kind = "claude"
             .find(|t| t["key"] == "demo-rt1")
             .expect("finished task in dashboard JSON");
         assert_eq!(fin["route_reason"], reason);
+    }
+
+    #[test]
+    fn dashboard_json_includes_run_cache_class_reason_and_savings_summary() {
+        let _guard = crate::plan_usage::TEST_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::plan_usage::cache_clear();
+        let (shared, _dir) = harness();
+        shared.db.upsert_task("cache-dash", "/repo", None).unwrap();
+        let run = shared
+            .db
+            .start_run("cache-dash", "claude", "claude-opus-5-5")
+            .unwrap();
+        shared
+            .db
+            .set_run_cache_classification(run, "avoidable", "idle 1h5m > 1h", Some(3900))
+            .unwrap();
+        shared.db.finish_run(run, "success", Some(0)).unwrap();
+
+        let snap = snapshot(&shared);
+        let fin = snap["finished"].as_array().unwrap();
+        let row = fin
+            .iter()
+            .find(|r| r["key"].as_str() == Some("cache-dash"))
+            .unwrap();
+        assert_eq!(row["cache_class"].as_str(), Some("avoidable"));
+        assert_eq!(row["cache_reason"].as_str(), Some("idle 1h5m > 1h"));
+        let cm = &snap["savings"]["cache_misses"];
+        assert_eq!(cm["avoidable"].as_i64(), Some(1));
+        assert_eq!(cm["avoidable_idle"].as_i64(), Some(1));
+        assert_eq!(cm["idle_gaps"][0]["label"].as_str(), Some("1h-2h"));
+        assert_eq!(cm["idle_gaps"][0]["count"].as_i64(), Some(1));
     }
 }
