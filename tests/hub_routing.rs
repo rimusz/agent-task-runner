@@ -271,8 +271,11 @@ status_url = "{rsmbp}"
         router: router::Memo::new(),
     });
 
+    // Coding issues only: a proof lane also needs live iOS/Android
+    // capabilities, which a CI host does not have (unit tests cover proofs).
     gh.seed(ATR, 9, "atr:code");
-    gh.seed(NIXER, 21, "atr:go");
+    gh.seed(NIXER, 21, "atr:code");
+    gh.seed(NIXER, 22, "atr:code");
     hub_tick(&hub, &memos, &gh, true).await;
 
     // The atr issue is on rsmbp. Not on laptop (GitHub intake off, read from
@@ -284,24 +287,33 @@ status_url = "{rsmbp}"
     let placed = memos.placement.status_json().to_string();
     assert!(placed.contains("GitHub intake off"), "{placed}");
 
-    // The proof lanes are split over mini and m1, never rsmbp or laptop.
-    let mut on: Vec<String> = hub
-        .shared
-        .db
-        .hub_lanes_for(NIXER, 21)
-        .unwrap()
-        .into_iter()
-        .map(|l| l.worker)
-        .collect();
+    // The two nixer issues take mini and m1, one each; rsmbp and laptop are
+    // idle and stay unused.
+    let nixer_worker = |n: i64| -> String {
+        let lanes = hub.shared.db.hub_lanes_for(NIXER, n).unwrap();
+        assert_eq!(lanes.len(), 1, "issue {n}: {lanes:?}");
+        lanes[0].worker.clone()
+    };
+    let (w21, w22) = (nixer_worker(21), nixer_worker(22));
+    let mut on = vec![w21.clone(), w22.clone()];
     on.sort();
     assert_eq!(on, vec!["m1", "mini"]);
-    let nixer_labels = gh.labels(NIXER, 21);
-    assert_eq!(nixer_labels.len(), 2, "{nixer_labels:?}");
+    let labels21 = gh.labels(NIXER, 21);
+    assert_eq!(labels21, vec!["atr:code".to_string(), format!("atr:{w21}")]);
+    assert_eq!(
+        gh.labels(NIXER, 22),
+        vec!["atr:code".to_string(), format!("atr:{w22}")]
+    );
+
+    // A third nixer issue waits for a nixer worker instead of going to rsmbp.
+    gh.seed(NIXER, 23, "atr:code");
+    hub_tick(&hub, &memos, &gh, true).await;
+    assert!(hub.shared.db.hub_lanes_for(NIXER, 23).unwrap().is_empty());
+    assert_eq!(gh.labels(NIXER, 23), vec!["atr:code"]);
+    let placed = memos.placement.status_json().to_string();
     assert!(
-        nixer_labels
-            .iter()
-            .all(|l| l.starts_with("atr:mini:") || l.starts_with("atr:m1:")),
-        "{nixer_labels:?}"
+        placed.contains("rsmbp: not allowed for acme/nixer-app coding"),
+        "{placed}"
     );
 
     // Every host polls GitHub with its own label list.
@@ -318,9 +330,15 @@ status_url = "{rsmbp}"
         "hub host started the atr task itself: {:?}",
         task_keys(&hub, 9)
     );
-    assert_eq!(task_keys(&hub, 21).len(), 1);
-    assert_eq!(task_keys(&m1, 21).len(), 1);
-    assert!(task_keys(&rsmbp, 21).is_empty());
+    let node_of = |w: &str| if w == "mini" { &hub } else { &m1 };
+    assert_eq!(task_keys(node_of(&w21), 21), vec!["nixer-app-21"]);
+    assert_eq!(task_keys(node_of(&w22), 22), vec!["nixer-app-22"]);
+    for n in [21, 22, 23] {
+        assert!(task_keys(&rsmbp, n).is_empty());
+        assert!(task_keys(&laptop, n).is_empty());
+    }
+    // Nobody started the waiting issue behind the hub's back either.
+    assert!(task_keys(&hub, 23).is_empty() && task_keys(&m1, 23).is_empty());
 
     // The ack: rsmbp lists the task under its own repo name
     // (`agent-task-runner`), the hub knows the repo as `atr`.
@@ -330,11 +348,12 @@ status_url = "{rsmbp}"
         (lane.state.as_str(), lane.task_key.as_str()),
         ("assigned", "agent-task-runner-9")
     );
-    for l in hub.shared.db.hub_lanes_for(NIXER, 21).unwrap() {
-        assert!(!l.task_key.is_empty(), "{l:?}");
+    for n in [21, 22] {
+        let l = &hub.shared.db.hub_lanes_for(NIXER, n).unwrap()[0];
+        assert_eq!(l.task_key, format!("nixer-app-{n}"), "{l:?}");
     }
 
-    // A label for rsmbp put on the nixer issue by hand is taken off again and
+    // A label for rsmbp put on a nixer issue by hand is taken off again and
     // the cycle stays where it is.
     gh.run(&[
         "issue",
@@ -343,23 +362,16 @@ status_url = "{rsmbp}"
         "--repo",
         NIXER,
         "--add-label",
-        "atr:rsmbp:android",
+        "atr:rsmbp",
     ]);
     hub_tick(&hub, &memos, &gh, true).await;
-    assert_eq!(gh.labels(NIXER, 21), nixer_labels);
+    assert_eq!(gh.labels(NIXER, 21), labels21);
     let events = hub.shared.db.hub_events_for(NIXER, 21).unwrap();
     assert!(
         events.iter().any(|e| e.kind == "worker_not_allowed"),
         "{events:?}"
     );
-    let mut still: Vec<String> = hub
-        .shared
-        .db
-        .hub_lanes_for(NIXER, 21)
-        .unwrap()
-        .into_iter()
-        .map(|l| l.worker)
-        .collect();
-    still.sort();
-    assert_eq!(still, vec!["m1", "mini"]);
+    assert_eq!(nixer_worker(21), w21);
+    atr::github::poll_once(&rsmbp.shared).await.unwrap();
+    assert!(task_keys(&rsmbp, 21).is_empty());
 }
