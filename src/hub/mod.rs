@@ -15,9 +15,9 @@ mod tests;
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
-    cycle_age, decide, lane_outcome, lane_outcome_any, lane_outcome_since, parse_proof_lane_key,
-    pick_other, proof_lane_sha_token, verdict, view_for, wake_message, watch_gap, Avail, Decision,
-    LaneOutcome, Pick, ProofLaneKey, WorkerView,
+    cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_since,
+    parse_proof_lane_key, pick_other, proof_lane_sha_token, verdict, view_for, wake_message,
+    watch_gap, Avail, Decision, LaneOutcome, Pick, ProofLaneKey, WorkerView,
 };
 use policy::{
     issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, status_repo_names,
@@ -39,6 +39,9 @@ use std::time::{Duration, Instant};
 pub const MISS_LIMIT: i64 = 3;
 /// End-wake send attempts before the hub gives up (and records it).
 pub const WAKE_ATTEMPTS: i64 = 3;
+/// Shortest gap between two outcome passes started by a worker's pushed
+/// report (`POST /hub/report`), however many reports arrive.
+const PUSH_MIN_GAP: Duration = Duration::from_secs(2);
 /// Statuses that still owe a wake when `/status` has no `updated` field.
 /// `failed` and parked `waiting`/`done` tasks stay in `/status` forever, so
 /// they are not backfilled unless `updated` is recent. See `adopt_observed`.
@@ -1178,6 +1181,19 @@ impl Hub<'_> {
     /// worker `/status`, update lanes, retry or move failures the hub itself
     /// assigned, send due end-wakes.
     pub fn outcome_tick(&self) -> Result<()> {
+        self.outcome_pass(true)
+    }
+
+    /// The same pass, started early by a worker's pushed report instead of
+    /// the `status_poll_interval` timer. A worker that does not answer is not
+    /// counted as a miss here: `MISS_LIMIT` means that many scheduled polls
+    /// (minutes apart), and a burst of reports from another worker must not
+    /// fail a lane whose worker is only restarting.
+    pub fn outcome_tick_pushed(&self) -> Result<()> {
+        self.outcome_pass(false)
+    }
+
+    fn outcome_pass(&self, count_misses: bool) -> Result<()> {
         let statuses = self.fetch_all();
         if let Err(e) = self.adopt_observed(&statuses) {
             tracing::warn!("hub observe failed: {e:#}");
@@ -1191,7 +1207,7 @@ impl Hub<'_> {
             // the freed workers. Order of lanes must not decide a move.
             let mut failed: Vec<(HubLane, String, FailKind)> = Vec::new();
             for lane in active {
-                match self.advance(lane.clone(), &statuses) {
+                match self.advance(lane.clone(), &statuses, count_misses) {
                     Ok(Some(f)) => failed.push(f),
                     Ok(None) => {}
                     Err(e) => {
@@ -1353,6 +1369,7 @@ impl Hub<'_> {
         &self,
         mut lane: HubLane,
         statuses: &Statuses,
+        count_misses: bool,
     ) -> Result<Option<(HubLane, String, FailKind)>> {
         let repo_name = self
             .cfg
@@ -1364,6 +1381,7 @@ impl Hub<'_> {
         let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
         let status = statuses.get(&lane.worker).and_then(|s| s.as_ref());
         let (outcome, fail_kind) = match status {
+            None if !count_misses => return Ok(None),
             None => {
                 lane.misses += 1;
                 if lane.misses >= MISS_LIMIT {
@@ -1745,9 +1763,16 @@ impl Hub<'_> {
 
 /// The hub's background loop. Idle (one config read a minute) unless
 /// `[hub] enabled = true`, so with the hub off nothing else changes.
+///
+/// The first pass after a start runs at once and reads every open lane back
+/// from the state db, so a hub restart goes on following in-flight lanes.
+/// Between `status_poll_interval` polls, a worker's pushed report
+/// (`crate::hub_report`) starts an extra outcome pass straight away.
 pub async fn run_loop(shared: Arc<crate::app::Shared>) {
     let mut last_intake: Option<Instant> = None;
     let mut last_outcome: Option<Instant> = None;
+    let mut last_pushed: Option<Instant> = None;
+    let mut announced = false;
     loop {
         let cfg = shared.config.read().unwrap().clone();
         if !cfg.hub.enabled {
@@ -1755,6 +1780,10 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
             last_outcome = None;
             tokio::time::sleep(Duration::from_secs(60)).await;
             continue;
+        }
+        if !announced {
+            announced = true;
+            log_resume(&shared.db);
         }
         let due =
             |last: Option<Instant>, every: Duration| last.is_none_or(|t| t.elapsed() >= every);
@@ -1769,7 +1798,19 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
         if outcome {
             last_outcome = Some(Instant::now());
         }
-        if intake || outcome {
+        // A worker reported a task event. Leave the flag set until the gap
+        // has passed, so a report is never dropped, only folded into one pass.
+        let pushed = !outcome
+            && last_pushed.is_none_or(|t| t.elapsed() >= PUSH_MIN_GAP)
+            && shared.hub_link.take_pushed();
+        if outcome {
+            // The scheduled pass reads every worker anyway.
+            shared.hub_link.take_pushed();
+        }
+        if pushed {
+            last_pushed = Some(Instant::now());
+        }
+        if intake || outcome || pushed {
             let s = shared.clone();
             let c = cfg.clone();
             let res = tokio::task::spawn_blocking(move || {
@@ -1799,6 +1840,8 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 };
                 if outcome {
                     hub.outcome_tick()?;
+                } else if pushed {
+                    hub.outcome_tick_pushed()?;
                 }
                 if intake {
                     hub.intake_tick()?;
@@ -1812,6 +1855,37 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 Err(e) => tracing::warn!("hub tick panicked: {e}"),
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // A report that arrived inside the gap is still pending: come back
+        // when the gap is over rather than after the full idle wait.
+        let idle = if shared.hub_link.is_pending() {
+            PUSH_MIN_GAP
+        } else {
+            Duration::from_secs(5)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(idle) => {}
+            _ = shared.hub_link.pushed() => {}
+        }
     }
+}
+
+/// Say what a starting hub picks up from its state db. Lane rows, wakes and
+/// notes are all in SQLite, so nothing else is needed to resume.
+fn log_resume(db: &Db) {
+    let lanes = db.hub_active_lanes().unwrap_or_default();
+    let issues: HashSet<(&str, i64)> = lanes.iter().map(|l| (l.repo.as_str(), l.issue)).collect();
+    if lanes.is_empty() {
+        tracing::info!("hub: started; no in-flight lanes in the state db");
+        return;
+    }
+    let list = lanes
+        .iter()
+        .map(|l| format!("{}#{} {} on {}", l.repo, l.issue, lane_name(l), l.worker))
+        .collect::<Vec<_>>()
+        .join(", ");
+    tracing::info!(
+        lanes = lanes.len(),
+        issues = issues.len(),
+        "hub: started; resuming in-flight lanes from the state db: {list}"
+    );
 }

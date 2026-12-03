@@ -33,6 +33,8 @@ broken. Each non-ok line prints a `fix:` hint.
 | `gh token` | token lacks Contents/Issues/PRs/Metadata | no token anywhere | Fine-grained PAT, see [GITHUB.md](GITHUB.md) |
 | `github token api [owner]` (one per token) | token expires within 14 days, or api.github.com unreachable | 401 (revoked/expired), or no access to a watched repo, or no token | Make a new PAT, set `ATR_GH_TOKEN` in `~/.config/atr/shadow.env`, `atr service restart` |
 | `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
+| `hub report` (a worker with `[hub_report]`) | the last report to the hub failed, or none got through in three heartbeat intervals | — | Check `[hub_report] hub_url` and `worker`, that the hub is up with `[hub] enabled`, and that it lists this host as a `[[worker]]`. The hub still follows this worker by polling `/status`. See [hub-and-workers.md](hub-and-workers.md#troubleshooting) |
+| `hub heartbeat <worker>` (a hub) | a worker that reported before has missed three heartbeat intervals | — | Is that worker's `atr serve` up, and can it reach the hub's URL? `atr status` on the worker prints `hub report: …` |
 | `shadow token` | — | shadow on, no token | Any of `ATR_GH_TOKEN` / `ATR_SHADOW_GH_TOKEN` in `shadow.env` |
 | `shadow.env mode` | group/other can read it | — | `chmod 600 ~/.config/atr/shadow.env` |
 | `cli <name>` | `--version` failed or needs login | CLI path missing | Sign in to the CLI / check it runs; install it or set `cli`. `ok` lines just show path and version. |

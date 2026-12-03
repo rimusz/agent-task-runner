@@ -123,6 +123,7 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawSelfheal>(),
         introspect::fields::<RawHost>(),
         introspect::fields::<crate::hub_config::RawHub>(),
+        introspect::fields::<crate::hub_report::RawHubReport>(),
         introspect::fields::<crate::hub_config::RawWorker>(),
         introspect::fields::<crate::hub_config::RawCost>(),
         introspect::fields::<RawLabelPolicy>(),

@@ -411,6 +411,9 @@ pub struct Config {
     /// Re-queue in-flight turns cut off only because `atr serve` restarted.
     pub restart: RestartConfig,
     pub host: HostConfig,
+    /// `[hub_report]`: where this worker pushes its task reports and
+    /// heartbeat. Off (empty `hub_url`) by default.
+    pub hub_report: crate::hub_report::Settings,
     /// `[hub]`: off by default.
     pub hub: crate::hub_config::HubConfig,
     /// `[[worker]]` entries (used only when the hub is enabled).
@@ -1590,6 +1593,7 @@ impl Config {
             restart: RestartConfig {
                 resume: raw.restart.resume,
             },
+            hub_report: crate::hub_report::parse_settings(raw.hub_report)?,
             host: parse_host(raw.host)?,
             workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
             hub,

@@ -39,6 +39,9 @@ pub struct Shared {
     pub last_host_start: Mutex<Option<std::time::Instant>>,
     /// Last time the host gate blocked a start. Drives `gate_cooldown`.
     pub host_gate_tripped_at: Mutex<Option<std::time::Instant>>,
+    /// Worker -> hub reports: on a hub, the "a worker reported" signal the hub
+    /// loop waits on; on a worker, how its last report went.
+    pub hub_link: crate::hub_report::Runtime,
     /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
     pub http_bound: AtomicBool,
     /// Same-host swarm awareness tracker (read paths, overlap dedupe, rate limit).
@@ -181,6 +184,7 @@ impl Shared {
             intake_paused: AtomicBool::new(paused),
             last_host_start: Mutex::new(None),
             host_gate_tripped_at: Mutex::new(None),
+            hub_link: crate::hub_report::Runtime::default(),
             http_bound: AtomicBool::new(false),
             swarm: Arc::new(crate::swarm::SwarmTracker::new()),
         }))
@@ -999,6 +1003,8 @@ impl Shared {
             "plan_usage": crate::plan_usage::cached_rows(),
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
+            "hub_heartbeats": crate::hub_report::hub_status_json(&cfg, &self.db),
+            "hub_report": crate::hub_report::worker_status_json(&cfg, &self.hub_link),
             "retry": {
                 "enabled": cfg.retry.enabled,
                 "max_attempts": cfg.retry.max_attempts,
@@ -1149,6 +1155,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let hup = shared.clone();
     let rec = shared.clone();
     let kw = shared.clone();
+    let report = shared.clone();
     let heal = shared.clone();
     let hub = shared.clone();
     let check = shared.clone();
@@ -1173,6 +1180,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = crate::selfcheck::run_loop(check) => {}
         _ = sighup_loop(hup) => {}
         _ = gated(role.runs_tasks(), crate::keepwarm::keepwarm_loop(kw)) => {}
+        _ = gated(role.runs_tasks(), crate::hub_report::report_loop(report)) => {}
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
@@ -1263,6 +1271,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let auth = shared.clone();
     tokio::spawn(async move {
         crate::auth_probe::daily_loop(auth).await;
+    });
+    let report = shared.clone();
+    tokio::spawn(async move {
+        crate::hub_report::report_loop(report).await;
     });
     let hub = shared.clone();
     tokio::spawn(async move {
@@ -1848,6 +1860,10 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         .and_then(|x| x.as_str())
     {
         out.push_str(line);
+        out.push('\n');
+    }
+    for line in crate::hub_report::status_lines(v) {
+        out.push_str(&line);
         out.push('\n');
     }
     if let Some(hp) = v.get("hub_placement") {

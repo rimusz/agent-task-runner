@@ -11,15 +11,17 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 
 - Hub = one `atr serve --role hub` (or `ATR_ROLE=hub`): claims labelled issues, picks a named worker, writes its label, follows its `/status`. Runs no tasks.
 - Worker = `atr serve` (`--role worker` or `both`) on each runner host; own token, own `/status`.
+- A worker with `[hub_report] hub_url` + `worker` pushes task reports (queued, started, finished, failed) and a heartbeat every 30s to the hub's `POST /hub/report`. A task report makes the hub read that worker's `/status` at once; outcomes still come only from `/status`, and the `status_poll_interval` poll stays as the safety net. A worker-only host still polls GitHub for its own labels (the hand-over is the label); it never polls intake or the hub.
 - The ack is a task appearing in the worker's `/status`. No ack within `[hub] ack_timeout` (3m) reassigns the lane once (recording `hub_events` and notifying `notify_agent`) or releases its label and fails it; 3 missed polls fail/move it too.
 - Open cycles older than `[hub] cycle_max_age` (6h) close as `expired` and release labels; label changes or new PR head SHAs supersede the open cycle and start a fresh one.
-- Hub state is in its SQLite DB; restarting the hub is safe.
+- Hub state (lanes, wakes, events, worker heartbeats) is in its SQLite DB; restarting the hub is safe. On start it logs `hub: started; resuming in-flight lanes …` and follows every open lane on.
 
 ## Install
 
 1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install`, expose `/status` on the tailnet (Tailscale Serve, loopback `listen`).
 2. Hub host: second config (own `state_db`, `listen`), `[hub] enabled = true`, one `[[worker]]` per runner with `status_url` (all remote is fine), `[notify.tincan] enabled = true`. Service env `ATR_ROLE=hub`, `ATR_CONFIG=<hub config>`. Details and plist/unit notes: `docs/hub-and-workers.md#install`.
-3. Verify: `atr worker list` (each worker up, auth ok), `atr doctor`.
+3. Each worker: `[hub_report] hub_url = "<hub listener URL>"` and `worker = "<its [[worker]] name>"` (on the hub's own host `http://127.0.0.1:<hub port>`), then restart or SIGHUP it.
+4. Verify: `atr worker list` (each worker up, auth ok, `heartbeat … ago`), `atr doctor`.
 
 ## Daily commands
 
@@ -40,7 +42,7 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 
 ## Diagnose
 
-1. `atr worker list` — down/unreachable/auth fail/draining/slots.
+1. `atr worker list` — down/unreachable/auth fail/draining/slots, plus `heartbeat <age> ago, last report <kind> <task>`. `heartbeat LATE` or `no heartbeat yet`: that worker is not reporting; on it run `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `404 unknown worker` = wrong `[hub_report] worker`; `404 … not a hub` = wrong `hub_url` or an older hub. Lanes are still followed by polling.
 2. `/hub cycles` (Telegram) or `atr hub cycles` — each lane's worker, state, detail (`no ack`, `moved from …`, `worker … unreachable`) and `[route_reason]`.
 3. `atr tasks <key>` and `dashboard.json` (`route_reason`, `hub_routing`, `hub_placement`) — inspect the one-line smart-router decision (tier, quota windows checked, host load, or wait reason when all workers are over limits).
 4. Lane stuck `assigned`: wait `ack_timeout`, else check the worker's `[[repo]] label`, the GitHub labels exist, and `curl <status_url>`.

@@ -12,23 +12,25 @@ flowchart LR
   GH -->|worker label| W2[Worker m1]
   Hub -->|GET /status| W1
   Hub -->|GET /status| W2
+  W1 -->|POST /hub/report| Hub
+  W2 -->|POST /hub/report| Hub
   Hub -->|one end-wake| Tincan
 ```
 
 - **Hub**: one atr process. Reads intake labels, picks a named worker, writes its label, then follows that worker's `/status`. It has no LLM, runs no tasks and holds no worker token.
-- **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub.
+- **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub, and with `[hub_report]` pushes task reports (queued, started, finished, failed) and a heartbeat to it.
 - **Single host (default)**: one `atr serve` is both (`--role both`). Nothing to change; it behaves as before.
 - **Split**: run the hub as its own service with `atr serve --role hub` (no scheduler, no GitHub polling of its own, no task runner), and each worker with `--role worker` (or the default `both`). A hub fix or restart then never waits for a runner to go idle.
 
 ### Assignment, ack, reassign
 
 1. The hub claims an issue and records one lane row per lane in its database (`hub_lanes`), then writes the worker label (one edit).
-2. The **ack** is the worker showing a task for that lane in its `/status`. The hub waits `[hub] ack_timeout` (default `3m`, `0` = off).
+2. The **ack** is the worker showing a task for that lane in its `/status`. The hub waits `[hub] ack_timeout` (default `3m`, `0` = off). A worker with `[hub_report]` reports the new task at once, so the hub reads its `/status` within seconds instead of at the next poll.
 3. No task in time: the lane times out with `no ack`, and the hub **reassigns** it to the next eligible worker (swaps the label, records `ack_timeout_reassigned` in `hub_events`, and notifies the repo's `notify_agent`). If no worker can take it (or it was already moved once), the hub **releases** the worker label, fails the lane (`ack_timeout_released`), removes any kept class label, and sends an urgent end-wake.
 4. Open cycle max age: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale labels, records `cycle_expired`, and sends an urgent end-wake.
 5. Label changes (e.g. re-labelling `atr:test` or adding `atr:<worker>:<lane>`) and new PR head SHAs supersede the open cycle (`cycle_superseded`) and start a fresh one.
 6. Worker down: 3 polls in a row without `/status` fail the lane (moved if another worker is healthy).
-7. Hub restart: lane rows, wakes, notes and events are in SQLite, so a restart resumes following in-flight lanes and never repeats a wake.
+7. Hub restart: lane rows, wakes, notes, events and worker heartbeats are in SQLite. On start the hub logs `hub: started; resuming in-flight lanes from the state db: …` and runs an outcome pass at once, so it goes on following every open lane on the same worker with the same task. A task that finished while the hub was down is read on that first pass, the end-wake goes out once, and nothing is claimed twice. Miss counts and the ack clock carry over. A worker that could not deliver a report keeps it and sends it when the hub answers again.
 
 ## Install
 
@@ -44,6 +46,16 @@ tailscale serve --bg --https=443 http://127.0.0.1:7420   # /status on the tailne
 ```
 
 Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`.
+
+To push task reports and a heartbeat to the hub, add to the worker's config (then `atr service restart`, or SIGHUP):
+
+```toml
+[hub_report]
+hub_url = "https://<hub-host>.<tailnet>.ts.net"   # the hub's listener; on the hub's own host: http://127.0.0.1:7421
+worker = "<name>"                                 # this host's [[worker]] name in the hub's config
+```
+
+The hub's listener must be reachable from the worker: expose it with Tailscale Serve like a worker's `/status`. Without `[hub_report]` the hub still follows the worker by polling `/status`.
 
 ### Hub
 
@@ -87,9 +99,32 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 | `[hub.router] quota_threshold` | `0.90` | Fallback per-window quota skip threshold (`0..=1`) when a provider does not set `skip_at`. |
 | `[hub.router.tiers]` | `easy = ["spark"]` | Optional `easy` / `normal` / `hard` preferred provider lists (reorders only within the class list). |
 | `[[worker]] drain` | `false` | No new lanes; in-flight lanes still finish. |
+| `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
+| `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
+| `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
+
+## Reports, heartbeats and what is still polled
+
+| Direction | How | When |
+|---|---|---|
+| worker to hub: a task was queued, started, finished or failed | push, `POST /hub/report` | within about 2 seconds |
+| worker to hub: heartbeat (running tasks, slots, version) | push, same route | every `[hub_report] heartbeat_interval` (30s) |
+| hub to worker: outcomes | `GET /status` | at once after a task report, and every `[hub] status_poll_interval` (2m) as the safety net |
+| hub to worker: hand-over | a GitHub label | the worker's own poller, every `[github] poll_interval` |
+| hub: intake | GitHub poll | every `[hub] poll_interval` (60s) |
+
+So a **worker-only host still polls GitHub** for its own labels (`atr:<name>`, `:ios`, `:android`) on its `[[repo]]` list, with its own token. That is how a task starts and how follow-up comments arrive. It never polls intake labels and never polls the hub. A report only makes the hub read `/status` sooner: the verdict always comes from `/status`. Details: [HUB.md](HUB.md#worker-reports-and-heartbeats).
+
+`atr worker list` on the hub shows each worker's heartbeat age and last report:
+
+```
+m1         atr:m1       remote ios+android [up, running 1, auth ok] · heartbeat 12s ago, last report start nixer-app-12-ios 40s ago
+```
+
+`heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
 
 ## Keep a repo on named workers
 
@@ -166,7 +201,7 @@ hard = ["claude", "agy", "grok", "spark"]
 ## Operate
 
 ```sh
-atr worker list                 # live check: up/down, [draining], slots, auth; `allowed:` lines for [hub.allowed_workers]
+atr worker list                 # live check: up/down, [draining], slots, auth, heartbeat age and last report; `allowed:` lines for [hub.allowed_workers]
 atr worker add --name m1 --status-url https://m1.example.ts.net/status
 atr worker drain --name m1      # no new lanes; in-flight lanes finish
 atr worker undrain --name m1
@@ -199,6 +234,8 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 3. `atr upgrade` on the worker host, then `atr worker undrain`.
 4. Repeat for the next worker; upgrade the **hub last** (`atr upgrade` on the hub host). A hub restart is safe at any time: lanes persist.
 
+Mixed versions are fine during an upgrade. A worker that reports to a hub older than the report route gets `404`, logs one warning and keeps working; the hub follows an older worker by polling.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -208,7 +245,8 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
-| Missing heartbeat | The hub reads `/status` over HTTP every `status_poll_interval`; there is no push channel. `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |
+| `no heartbeat yet` or `heartbeat LATE` in `atr worker list` | That worker is not reporting. On the worker: `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `HTTP 404 unknown worker`: `[hub_report] worker` is not a `[[worker]]` name on the hub. `HTTP 404 … not a hub`: `hub_url` points at an atr without `[hub] enabled`, or at an older atr. `HTTP 403 host header denied`: the hub's name is not this machine's MagicDNS name and not in the hub's `allowed_hosts`. Connection refused: the hub is down or `hub_url` is wrong. Lanes are still followed by the `/status` poll meanwhile. |
+| Worker `/status` not reachable from the hub | `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |
 | Reassign did nothing | Only lanes the hub claimed (not observed ones) and not on the local worker move; `/hub reassign` replies "no assigned lane". |
 | Drained worker still shows tasks | Intended: drain stops new lanes only. Cancel tasks on that host if you must stop them. |
 | No end-wake | `[notify.tincan] enabled = true` is required; `atr doctor`. |
@@ -223,6 +261,7 @@ SQLite `state_db` of the hub process:
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
 | `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
+| `hub_heartbeats` | one row per worker that has reported: when the last report arrived, its atr version and interval, running and queued counts, the heartbeat body, the last task report, and a report count |
 
 ## Not built yet
 

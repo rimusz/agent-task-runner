@@ -1284,8 +1284,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         None
                     };
-                    let rows = atr::worker_cmd::list(
+                    // Heartbeats workers pushed to this hub, from its state db.
+                    let hub_db = cfg
+                        .hub
+                        .enabled
+                        .then(|| atr::db::Db::open(&cfg.state_db).ok())
+                        .flatten();
+                    let rows = atr::worker_cmd::list_with_heartbeats(
                         &cfg,
+                        hub_db.as_ref(),
                         &|w| {
                             if w.local {
                                 return local

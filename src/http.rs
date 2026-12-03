@@ -17,6 +17,14 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/status", get(status))
+        .route(
+            crate::hub_report::ROUTE,
+            // Read a little past the limit so an oversized report gets a
+            // clean 413 from the handler instead of a reset connection.
+            post(hub_report).layer(axum::extract::DefaultBodyLimit::max(
+                4 * crate::hub_report::MAX_BODY,
+            )),
+        )
         .route("/tasks/:key", get(get_task))
         .route("/tasks/:key/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
@@ -290,6 +298,55 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("status: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Hub only: a worker's pushed task report or heartbeat (`[hub_report]` on
+/// the worker). No token, like `/status`: the report only stores a heartbeat
+/// and makes the hub read that worker's `/status` now; it never decides a
+/// lane. A browser page cannot post here (foreign `Origin` is refused).
+async fn hub_report(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    if !crate::mcp::origin_allowed(origin, &listen) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "origin denied"})),
+        )
+            .into_response();
+    }
+    if body.len() > crate::hub_report::MAX_BODY {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"ok": false, "error": "report too large"})),
+        )
+            .into_response();
+    }
+    let report: crate::hub_report::Report = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": format!("bad report: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    match tokio::task::spawn_blocking(move || crate::hub_report::receive(&shared, report)).await {
+        Ok(reply) => (
+            StatusCode::from_u16(reply.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(reply.body),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("hub report: {e}")})),
         )
             .into_response(),
     }

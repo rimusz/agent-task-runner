@@ -346,10 +346,44 @@ pub struct HubEvent {
     pub at: String,
 }
 
+/// One task as the worker-side hub reporter sees it (`src/hub_report.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskReportRow {
+    pub key: String,
+    pub status: String,
+    pub repo: String,
+    pub issue: Option<i64>,
+    pub role: String,
+    pub parent: String,
+    /// Id of the task's newest run row (0 = never ran).
+    pub last_run: i64,
+}
+
+/// The last report one worker pushed to this hub (`POST /hub/report`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HubHeartbeat {
+    pub worker: String,
+    /// When the hub received it (the hub's clock, RFC 3339).
+    pub at: String,
+    /// The worker's atr version.
+    pub version: String,
+    /// The worker's `[hub_report] heartbeat_interval`, in seconds.
+    pub interval_secs: i64,
+    pub running: i64,
+    pub queued: i64,
+    /// The heartbeat body as compact JSON (running task keys, slots, health).
+    pub detail: String,
+    /// Last task report, `"<kind> <task key>"`; empty until one arrives.
+    pub last_event: String,
+    pub last_event_at: String,
+    /// Reports received from this worker since the row was created.
+    pub reports: i64,
+}
+
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 

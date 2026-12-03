@@ -414,9 +414,17 @@ function setStatus(level, label) {
 // Hub compute-aware placement: per-worker state/headroom and held issues (text only).
 function hubPlacementText(hp) {
   if (!hp) return "";
+  // Last heartbeat each worker pushed to this hub (`hub_heartbeats`).
+  const beats = (last && last.hub_heartbeats) || [];
+  const beat = name => {
+    const h = beats.find(b => b.worker === name);
+    if (!h || h.age_secs == null) return "";
+    const a = Number(h.age_secs);
+    return " hb " + (h.stale ? "LATE " : "") + (a < 60 ? a + "s" : a < 3600 ? Math.floor(a / 60) + "m" : Math.floor(a / 3600) + "h");
+  };
   const ws = (hp.workers || []).map(w => {
     const c = w.compute || null;
-    let t = w.name + " " + w.state;
+    let t = w.name + " " + w.state + beat(w.name);
     if (c && c.load_per_core != null) t += " " + Number(c.load_per_core).toFixed(2) + "/" + Number(c.max_load).toFixed(2);
     if (c && c.coding_headroom != null) t += " room " + Number(c.coding_headroom).toFixed(2);
     if (w.reason) t += " (" + w.reason + ")";

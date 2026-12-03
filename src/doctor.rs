@@ -473,6 +473,20 @@ pub async fn run_with_listen(
         }
     }
 
+    // Worker -> hub reports (#211): this worker's last delivery, and on a
+    // hub each worker's last heartbeat. Both read from the state db.
+    // Nothing is opened (or created) unless this host is a hub or reports to one.
+    if (cfg.hub.enabled || !cfg.hub_report.hub_url.is_empty()) && cfg.state_db.exists() {
+        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
+            for (name, ok, detail, hint) in
+                crate::hub_report::doctor_findings(cfg, &db, jiff::Timestamp::now())
+            {
+                let status = if ok { Status::Ok } else { Status::Warn };
+                push(&mut checks, &name, status, detail, hint);
+            }
+        }
+    }
+
     if !cfg.system_prompt_file.exists() {
         push(
             &mut checks,

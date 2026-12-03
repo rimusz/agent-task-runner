@@ -30,6 +30,7 @@ pub mod http;
 pub mod hub;
 pub mod hub_cmd;
 pub mod hub_config;
+pub mod hub_report;
 pub mod inbox;
 pub mod init;
 pub mod intake;

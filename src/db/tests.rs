@@ -1665,6 +1665,114 @@ fn migrate_v6_adds_cache_classification_columns_to_v5_db() {
 }
 
 #[test]
+fn migrate_v8_adds_hub_heartbeats_to_a_v7_database_and_keeps_its_lanes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v7.db");
+    let db = Db::open(&path).unwrap();
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 7,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "m1".into(),
+        label: "atr:m1:ios".into(),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 7, std::slice::from_ref(&lane))
+        .unwrap();
+    drop(db);
+    {
+        // A database written by a v7 binary: no `hub_heartbeats` table.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE hub_heartbeats", []).unwrap();
+        conn.pragma_update(None, "user_version", 7i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let ver: i64 = db
+        .lock()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 8);
+    assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+    // The in-flight lane is still there, and heartbeats can be stored.
+    let lanes = db.hub_lanes_for("acme/app", 7).unwrap();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(
+        (lanes[0].worker.as_str(), lanes[0].state.as_str()),
+        ("m1", "assigned")
+    );
+    assert!(db.hub_heartbeats().unwrap().is_empty());
+    let beat = crate::db::HubHeartbeat {
+        worker: "m1".into(),
+        at: "2026-12-03T12:00:00Z".into(),
+        last_event: "start acme-7-ios".into(),
+        last_event_at: "2026-12-03T12:00:00Z".into(),
+        ..crate::db::HubHeartbeat::default()
+    };
+    db.hub_record_heartbeat(&beat).unwrap();
+    // A plain heartbeat keeps the last task report and counts up.
+    db.hub_record_heartbeat(&crate::db::HubHeartbeat {
+        worker: "m1".into(),
+        at: "2026-12-03T12:00:30Z".into(),
+        running: 2,
+        ..crate::db::HubHeartbeat::default()
+    })
+    .unwrap();
+    let rows = db.hub_heartbeats().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].at.as_str(), rows[0].running, rows[0].reports),
+        ("2026-12-03T12:00:30Z", 2, 2)
+    );
+    assert_eq!(rows[0].last_event, "start acme-7-ios");
+    assert_eq!(rows[0].last_event_at, "2026-12-03T12:00:00Z");
+    drop(db);
+    // Reopening is a no-op and keeps the row (a hub restart).
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.hub_heartbeats().unwrap().len(), 1);
+}
+
+#[test]
+fn task_report_rows_carry_status_parent_role_and_newest_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-1", "acme", Some(1)).unwrap();
+    db.upsert_task("acme-1-plan", "acme", Some(1)).unwrap();
+    db.set_task_role("acme-1-plan", "plan").unwrap();
+    db.set_parent_key("acme-1-plan", "acme-1").unwrap();
+    let first = db.start_run("acme-1", "claude", "m").unwrap();
+    db.finish_run(first, "failed", Some(1)).unwrap();
+    let second = db.start_run("acme-1", "claude", "m").unwrap();
+    db.set_status("acme-1", "running").unwrap();
+    let mut rows = db.task_report_rows().unwrap();
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0].key.as_str(),
+            rows[0].status.as_str(),
+            rows[0].last_run
+        ),
+        ("acme-1", "running", second)
+    );
+    assert_eq!((rows[0].repo.as_str(), rows[0].issue), ("acme", Some(1)));
+    assert_eq!(
+        (rows[0].role.as_str(), rows[0].parent.as_str()),
+        ("worker", "")
+    );
+    assert_eq!(
+        (
+            rows[1].role.as_str(),
+            rows[1].parent.as_str(),
+            rows[1].last_run
+        ),
+        ("plan", "acme-1", 0)
+    );
+}
+
+#[test]
 fn migrate_v7_from_v5_and_v6_ends_at_v7_with_both_column_sets() {
     // Case 1: v5 database (missing both #203's v6 runs.cache_* columns and
     // #197's v7 tasks/hub_lanes.route_reason columns) upgrades to v7 with both.
@@ -1724,7 +1832,7 @@ fn migrate_v7_from_v5_and_v6_ends_at_v7_with_both_column_sets() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 7);
+    assert_eq!(ver, CURRENT_SCHEMA_VERSION);
     let run_cols = sqlite_columns(&v5_path, "runs");
     for col in [
         "cache_class",
@@ -1793,7 +1901,7 @@ fn migrate_v7_from_v5_and_v6_ends_at_v7_with_both_column_sets() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver6, 7);
+    assert_eq!(ver6, CURRENT_SCHEMA_VERSION);
     for col in [
         "cache_class",
         "cache_reason",

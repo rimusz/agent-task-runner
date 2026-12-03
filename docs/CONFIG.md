@@ -1197,7 +1197,7 @@ poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
-listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
+listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
 ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
@@ -1217,6 +1217,22 @@ drain = false                 # true = no new lanes, in-flight lanes finish (atr
 name = "m1"
 status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
 ```
+
+On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
+(off unless `hub_url` is set; see
+[HUB.md](HUB.md#worker-reports-and-heartbeats)):
+
+```toml
+[hub_report]
+hub_url = ""                  # base URL of the hub's listener, e.g. "https://mini.example.ts.net"; empty = off
+worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
+heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
+```
+
+`hub_url` must start with `http://` or `https://` and hold no user, query or
+fragment. A trailing `/hub/report` is accepted. A process that is both the hub
+and its `local = true` worker reports in process and needs none of this. The
+hub needs no key: it accepts reports from any `[[worker]]` it lists.
 
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 
