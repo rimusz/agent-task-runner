@@ -3633,3 +3633,312 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         .remove(0);
     assert!(o.text.starts_with("usage:"), "{}", o.text);
 }
+
+#[test]
+fn approve_requires_needs_attention_and_confirm_then_skips_protect_tests() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+
+    let usage = handle_update(&shared, &tg_msg("/approve"))
+        .unwrap()
+        .remove(0);
+    assert!(usage.text.starts_with("usage: /approve"), "{}", usage.text);
+
+    let missing = handle_update(&shared, &tg_msg("/approve no-such"))
+        .unwrap()
+        .remove(0);
+    assert!(missing.text.contains("unknown task"), "{}", missing.text);
+
+    shared.db.upsert_task("app-1", "/repo", None).unwrap();
+    shared.db.set_status("app-1", "done").unwrap();
+    let wrong_state = handle_update(&shared, &tg_msg("/approve app-1"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        wrong_state.text.contains("not needs_attention"),
+        "{}",
+        wrong_state.text
+    );
+
+    shared.db.set_status("app-1", "needs_attention").unwrap();
+    let run_id = shared.db.start_run("app-1", "claude", "opus").unwrap();
+    shared
+        .db
+        .insert_verify_check(
+            run_id,
+            "app-1",
+            &crate::db::VerifyCheck {
+                command: "(protect_tests)".into(),
+                passed: false,
+                exit_code: 2,
+                duration_ms: 10,
+                output: "reason=tests_modified\nfiles:\n- tests/login.rs (+3/-1)\n".into(),
+                recorded: crate::db::now_rfc3339(),
+            },
+        )
+        .unwrap();
+    shared
+        .db
+        .finish_run(run_id, "tests_modified", Some(0))
+        .unwrap();
+
+    shared.db.upsert_task("app-2", "/repo", None).unwrap();
+    shared.db.set_task_deps("app-2", "app-1").unwrap();
+    shared.db.set_status("app-2", "held").unwrap();
+    shared.db.set_hold("app-2", "after app-1", true).unwrap();
+    assert_eq!(shared.db.get_task("app-2").unwrap().unwrap().status, "held");
+
+    let prompt = handle_update(&shared, &tg_msg("/approve app-1"))
+        .unwrap()
+        .remove(0);
+    assert!(prompt.markup.is_some(), "approve must ask Confirm");
+    assert!(
+        prompt.text.contains("tests/login.rs +3/-1"),
+        "{}",
+        prompt.text
+    );
+
+    let confirmed = tap(&shared, &confirm_id(&prompt));
+    assert!(
+        confirmed.text.contains("approved app-1"),
+        "{}",
+        confirmed.text
+    );
+    let task = shared.db.get_task("app-1").unwrap().unwrap();
+    assert!(task.protect_tests_skip);
+    assert_eq!(task.status, "queued");
+    let msgs = shared.db.pending_messages("app-1").unwrap();
+    assert!(msgs.iter().any(|m| m.body.contains("/approve")), "{msgs:?}");
+    assert_eq!(
+        shared.db.get_task("app-2").unwrap().unwrap().status,
+        "queued"
+    );
+}
+
+#[test]
+fn alert_dedupe_and_batch_chain_grouping() {
+    use super::notify_batch::{format_batch_chunks, AlertDedupe, BatchItem, DEDUPE_TTL};
+
+    let t0 = Instant::now();
+    let mut d = AlertDedupe::default();
+    assert!(d.check("k-1", "failed", t0));
+    assert!(!d.check("k-1", "failed", t0 + Duration::from_secs(60)));
+    assert!(d.check(
+        "k-1",
+        "needs_attention:tests_modified",
+        t0 + Duration::from_secs(61)
+    ));
+    assert!(!d.check(
+        "k-1",
+        "needs_attention:tests_modified",
+        t0 + Duration::from_secs(120)
+    ));
+    assert!(d.check(
+        "k-1",
+        "needs_attention:tests_modified",
+        t0 + Duration::from_secs(61) + DEDUPE_TTL + Duration::from_secs(1)
+    ));
+
+    let items = vec![
+        BatchItem {
+            chain_key: Some("parent-1".into()),
+            text: "atr: card A1".into(),
+            multiline: true,
+        },
+        BatchItem {
+            chain_key: Some("parent-2".into()),
+            text: "atr: card B1".into(),
+            multiline: true,
+        },
+        BatchItem {
+            chain_key: Some("parent-1".into()),
+            text: "atr: card A2".into(),
+            multiline: true,
+        },
+        BatchItem {
+            chain_key: Some("parent-1".into()),
+            text: "atr: card A1".into(),
+            multiline: true,
+        },
+    ];
+    let chunks = format_batch_chunks(items, 0, "");
+    assert_eq!(chunks.len(), 1);
+    let joined = &chunks[0];
+    let a1 = joined.find("card A1").unwrap();
+    let a2 = joined.find("card A2").unwrap();
+    let b1 = joined.find("card B1").unwrap();
+    assert!(a1 < a2 && a2 < b1, "same chain grouped first:\n{joined}");
+    assert_eq!(joined.matches("card A1").count(), 1, "exact dup dropped");
+}
+
+#[test]
+fn status_other_hosts_and_status_json_links() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[[repo]]
+name = "app"
+path = "{root}"
+github = "acme/app"
+"#,
+    );
+    shared.db.upsert_task("app-9", "{root}", Some(9)).unwrap();
+    shared
+        .db
+        .set_task_result(
+            "app-9",
+            "done",
+            "",
+            Some("https://github.com/acme/app/pull/90"),
+        )
+        .unwrap();
+    let st = shared.status_json_opts(&crate::app::StatusJsonOpts::default());
+    let task_entry = st["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == "app-9")
+        .unwrap();
+    assert_eq!(task_entry["pr_url"], "https://github.com/acme/app/pull/90");
+    assert_eq!(
+        task_entry["issue_url"],
+        "https://github.com/acme/app/issues/9"
+    );
+
+    let workers = vec![
+        super::format::RemoteHostStatus {
+            name: "m1".into(),
+            draining: false,
+            status: Ok(json!({
+                "groups": {
+                    "failing": [{
+                        "key": "app-1",
+                        "repo": "app",
+                        "status": "needs_attention",
+                        "why": "tests_modified",
+                        "issue_url": "https://github.com/acme/app/issues/1",
+                    }],
+                    "running": [{
+                        "key": "app-2",
+                        "repo": "app",
+                        "status": "running",
+                        "provider": "claude",
+                        "elapsed": "4m",
+                        "pr_url": "https://github.com/acme/app/pull/22",
+                    }],
+                    "waiting": [{
+                        "key": "app-3",
+                        "repo": "app",
+                        "status": "held",
+                        "why": "waiting for app-1",
+                    }],
+                    "done": [{
+                        "key": "app-4",
+                        "repo": "app",
+                        "status": "done",
+                        "last_outcome": "success",
+                    }]
+                }
+            })),
+        },
+        super::format::RemoteHostStatus {
+            name: "mini".into(),
+            draining: true,
+            status: Err("connection refused".into()),
+        },
+    ];
+    let txt = super::format::format_other_hosts(&workers, status::GroupFilter::all(), None, false);
+    assert!(txt.contains("Other hosts"), "{txt}");
+    assert!(
+        txt.contains("app-1 — needs you, tests_modified https://github.com/acme/app/issues/1"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("app-2 — running (claude · 4m) https://github.com/acme/app/pull/22"),
+        "{txt}"
+    );
+    assert!(txt.contains("app-3 — held, waiting for app-1"), "{txt}");
+    assert!(
+        !txt.contains("app-4"),
+        "default hides done on remote hosts: {txt}"
+    );
+    assert!(txt.contains("mini (draining) — unreachable"), "{txt}");
+
+    let done_only = super::format::format_other_hosts(
+        &workers,
+        status::GroupFilter::from_name("done").unwrap(),
+        None,
+        false,
+    );
+    assert!(done_only.contains("app-4 — success"), "{done_only}");
+}
+
+#[test]
+fn morning_digest_lists_sections_links_and_parses_tz_spec() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let (h, m, z) = super::notify_batch::parse_daily_spec("04:00 UTC", &utc).unwrap();
+    assert_eq!((h, m), (4, 0));
+    assert_eq!(z.label, "UTC");
+    assert!(super::notify_batch::parse_daily_spec("25:99 UTC", &utc).is_none());
+    assert!(super::notify_batch::parse_daily_spec("04:00 Bad/Zone", &utc).is_none());
+
+    let shared = harness_shared_with(
+        r#"
+[[repo]]
+name = "app"
+path = "{root}"
+github = "acme/app"
+"#,
+    );
+    shared
+        .db
+        .upsert_task("app-need", "{root}", Some(10))
+        .unwrap();
+    shared.db.set_status("app-need", "needs_attention").unwrap();
+    shared
+        .db
+        .set_task_result("app-need", "tests_modified", "", None)
+        .unwrap();
+
+    shared
+        .db
+        .upsert_task("app-open", "{root}", Some(11))
+        .unwrap();
+    shared.db.set_status("app-open", "held").unwrap();
+    shared
+        .db
+        .set_hold("app-open", "waiting on app-need", false)
+        .unwrap();
+
+    shared.db.upsert_task("app-ok", "{root}", Some(12)).unwrap();
+    shared.db.set_status("app-ok", "done").unwrap();
+    shared
+        .db
+        .set_task_result(
+            "app-ok",
+            "ok",
+            "",
+            Some("https://github.com/acme/app/pull/120"),
+        )
+        .unwrap();
+
+    let text = daily_summary_text(&shared);
+    assert!(text.contains("Needs you (1)"), "{text}");
+    assert!(
+        text.contains("app-need — needs you, tests_modified https://github.com/acme/app/issues/10"),
+        "{text}"
+    );
+    assert!(text.contains("Still open (1)"), "{text}");
+    assert!(
+        text.contains("app-open — held, waiting on app-need https://github.com/acme/app/issues/11"),
+        "{text}"
+    );
+    assert!(text.contains("Done (1)"), "{text}");
+    assert!(
+        text.contains("app-ok — done https://github.com/acme/app/pull/120"),
+        "{text}"
+    );
+    assert!(text.contains("Providers"), "{text}");
+    assert!(!text.contains("idle="), "{text}");
+}

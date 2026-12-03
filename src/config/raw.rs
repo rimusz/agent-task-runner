@@ -425,6 +425,9 @@ pub struct RawTelegram {
     /// When empty, every task event is sent. Unknown names fail at load.
     #[serde(default)]
     pub events: Vec<String>,
+    /// Alert filter: `"all"` (default) or `"failures"` (failed, needs_attention, held, cap-exhausted).
+    #[serde(default)]
+    pub alerts: String,
     #[serde(default)]
     pub token_file: String,
     #[serde(default)]

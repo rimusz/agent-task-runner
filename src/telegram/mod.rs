@@ -1,3 +1,4 @@
+pub(crate) mod alert;
 mod assistant;
 mod client;
 mod commands;
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use alert::AlertCard;
 #[cfg(test)]
 use assistant::is_driveable_command;
 pub use assistant::{
@@ -74,7 +76,9 @@ pub(crate) use markdown::markdown_to_telegram_html;
 use notify_batch::maybe_daily;
 #[cfg(test)]
 pub(crate) use notify_batch::pending_notify_lines;
-pub use notify_batch::{clear_notify_batch, enqueue_notify, flush_due};
+pub use notify_batch::{
+    clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
+};
 pub(crate) use task_card::deliver_task_reply;
 
 pub(super) const MAX_TEXT: usize = 3500;
@@ -89,7 +93,7 @@ Watch
 • hosts (hub, swarm) — workers, hub queue, host load
 
 Work
-• add [repo|host] [flags] <prompt> — queue (Confirm) · cancel / retry / pr <id>
+• add [repo|host] [flags] <prompt> — queue (Confirm) · cancel / retry / approve / pr <id>
 • code <repo> [--pr] <prompt> · test <repo> #<n>|<prompt>
 
 Control
@@ -160,6 +164,9 @@ pub(super) enum Action {
         force: bool,
     },
     Retry {
+        key: String,
+    },
+    Approve {
         key: String,
     },
     Pause,

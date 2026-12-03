@@ -335,6 +335,7 @@ pub async fn run_with_pre_run(
             )
             .await;
             if agent_ok {
+                let stats = diff_numstat_for(worktree, &base, &changed);
                 c.insert(
                     0,
                     VerifyCheck {
@@ -344,9 +345,9 @@ pub async fn run_with_pre_run(
                         duration_ms: 0,
                         output: format!(
                             "reason=tests_modified\nfiles:\n{}\nChecks passed only with the agent's test edits.",
-                            changed
+                            stats
                                 .iter()
-                                .map(|p| format!("- {p}"))
+                                .map(|(p, a, d)| format!("- {p} (+{a}/-{d})"))
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         ),
@@ -550,6 +551,74 @@ pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) ->
     files.sort();
     files.dedup();
     files
+}
+
+/// Added/deleted line counts for `files` against `base` via `git diff --numstat`.
+/// Binary files (`-`) count as 0; any file absent from `git diff --numstat` falls back to `(0, 0)`.
+pub fn diff_numstat_for(worktree: &Path, base: &str, files: &[String]) -> Vec<(String, u64, u64)> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
+    let mut cmd = crate::util::git_capture();
+    cmd.current_dir(worktree)
+        .args(["diff", "--numstat", "--no-renames", base, "--"]);
+    for f in files {
+        cmd.arg(f);
+    }
+    if let Ok(o) = cmd.output() {
+        if o.status.success() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let mut parts = line.splitn(3, '\t');
+                let Some(add_s) = parts.next() else { continue };
+                let Some(del_s) = parts.next() else { continue };
+                let Some(path) = parts.next() else { continue };
+                let add = add_s.trim().parse::<u64>().unwrap_or(0);
+                let del = del_s.trim().parse::<u64>().unwrap_or(0);
+                let path = path.trim().replace('\\', "/");
+                counts.insert(path, (add, del));
+            }
+        }
+    }
+    files
+        .iter()
+        .map(|f| {
+            let norm = f.replace('\\', "/");
+            let (a, d) = counts.get(&norm).copied().unwrap_or((0, 0));
+            (f.clone(), a, d)
+        })
+        .collect()
+}
+
+/// Parse `- path (+A/-D)` or legacy `- path` lines from a `(protect_tests)` check output.
+pub fn parse_protect_tests_files(output: &str) -> Vec<(String, Option<(u64, u64)>)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("- ") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some(idx) = rest.rfind(" (+") {
+            let suffix = &rest[idx + 3..];
+            if let Some(inner) = suffix.strip_suffix(')') {
+                if let Some((a_s, d_s)) = inner.split_once("/-") {
+                    if let (Ok(a), Ok(d)) = (a_s.parse::<u64>(), d_s.parse::<u64>()) {
+                        let path = rest[..idx].trim().to_string();
+                        if !path.is_empty() {
+                            out.push((path, Some((a, d))));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push((rest.to_string(), None));
+    }
+    out
 }
 
 fn write_or_remove(path: &Path, bytes: Option<&[u8]>) {
@@ -1489,6 +1558,41 @@ cli = "/bin/true"
             std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
             "AGENT\n",
             "protect_tests restores the proof blob only for the check"
+        );
+    }
+
+    #[tokio::test]
+    async fn protect_tests_records_numstat_and_parses_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        std::fs::write(repo.join("tests/check.sh"), "AGENT 1\nAGENT 2\n").unwrap();
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q 'AGENT 1' tests/check.sh"]);
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("app-2", &repo.to_string_lossy(), None)
+            .unwrap();
+        let task = git_task(&repo);
+        let run_id = db.start_run("app-2", "claude", "").unwrap();
+        let v = run(&cfg, &db, "app-2", &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert_eq!(v.reason.as_deref(), Some("tests_modified"));
+        let protect = v
+            .checks
+            .iter()
+            .find(|c| c.command == "(protect_tests)")
+            .expect("protect_tests check");
+        assert!(
+            protect.output.contains("- tests/check.sh (+2/-1)"),
+            "{}",
+            protect.output
+        );
+        assert_eq!(
+            parse_protect_tests_files(&protect.output),
+            vec![("tests/check.sh".to_string(), Some((2, 1)))]
+        );
+        assert_eq!(
+            parse_protect_tests_files("- tests/legacy.rs\n"),
+            vec![("tests/legacy.rs".to_string(), None)]
         );
     }
 
