@@ -57,7 +57,9 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_INTERVAL: Duration = Duration::from_secs(600);
 
-/// Task report kinds. `queue` is the ack: the worker holds a task for the lane.
+/// Task report kinds. `queue`: the task is waiting when the worker looks. The
+/// first report for a new task (`queue`, or `start` when an idle worker began
+/// it inside the same look) is the lane's ack.
 pub const KINDS: [&str; 4] = ["queue", "start", "finish", "fail"];
 
 // ------------------------------------------------------------- settings

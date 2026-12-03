@@ -57,10 +57,74 @@ fn split_host_port(listen: &str) -> Option<(&str, &str)> {
     listen.rsplit_once(':')
 }
 
-pub async fn page(shared: &Shared) -> Response {
-    if !shared.config.read().unwrap().dashboard.enabled {
-        return (StatusCode::NOT_FOUND, "dashboard disabled").into_response();
+/// What this process serves at `/`, and who may read this machine's own page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// A hub: `/` is the hub dashboard for every worker. This machine's own
+    /// page moves to `/machine` and answers local requests only.
+    Hub,
+    /// Plain atr (no hub, not `--role worker`): `/` is this machine's page.
+    Machine,
+    /// `--role worker` with `[dashboard] worker_page = true`: this machine's
+    /// page, local requests only.
+    MachineLocal,
+    /// No page: `[dashboard] enabled = false`, or `--role worker` (the default there).
+    Off,
+}
+
+pub fn surface(cfg: &Config, role: crate::app::Role) -> Surface {
+    if !cfg.dashboard.enabled {
+        Surface::Off
+    } else if cfg.hub.enabled && role.runs_hub() {
+        Surface::Hub
+    } else if role == crate::app::Role::Worker {
+        if cfg.dashboard.worker_page {
+            Surface::MachineLocal
+        } else {
+            Surface::Off
+        }
+    } else {
+        Surface::Machine
     }
+}
+
+/// True for a request made on this machine itself: a loopback `Host` and no
+/// proxy headers. Tailscale Serve (and any reverse proxy) keeps the public
+/// `Host` and adds `X-Forwarded-*`, so a request that came over the tailnet
+/// is not local even though it reaches the loopback listener.
+pub fn is_local_request(headers: &axum::http::HeaderMap) -> bool {
+    const PROXY: [&str; 5] = [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "tailscale-user-login",
+    ];
+    if PROXY.iter().any(|h| headers.contains_key(*h)) {
+        return false;
+    }
+    match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(host) => {
+            let h = host.trim();
+            let name = match h.strip_prefix('[') {
+                Some(rest) => rest.split(']').next().unwrap_or(""),
+                None => h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h),
+            };
+            is_loopback_host(name)
+        }
+        None => true,
+    }
+}
+
+fn not_here(text: &'static str) -> Response {
+    (StatusCode::NOT_FOUND, text).into_response()
+}
+
+const NO_PAGE_WORKER: &str =
+    "no dashboard on a worker: open the hub dashboard (this machine still answers /status)";
+const LOCAL_ONLY: &str = "this machine's page answers on the machine itself only (http://127.0.0.1:<port>/machine); the hub dashboard shows every machine";
+
+fn machine_page() -> Response {
     (
         StatusCode::OK,
         [
@@ -78,8 +142,59 @@ pub async fn page(shared: &Shared) -> Response {
         .into_response()
 }
 
-pub async fn json(shared: std::sync::Arc<Shared>, query: Option<&str>) -> Response {
-    if !shared.config.read().unwrap().dashboard.enabled {
+fn surface_of(shared: &Shared) -> Surface {
+    surface(&crate::util::read_or_recover(&shared.config), shared.role())
+}
+
+fn off_text(shared: &Shared) -> &'static str {
+    if shared.role() == crate::app::Role::Worker {
+        NO_PAGE_WORKER
+    } else {
+        "dashboard disabled"
+    }
+}
+
+/// `GET /`: the hub dashboard on a hub, else this machine's page.
+pub async fn page(shared: &Shared, headers: &axum::http::HeaderMap) -> Response {
+    match surface_of(shared) {
+        Surface::Hub => crate::hub::dash::page().await,
+        Surface::Machine => machine_page(),
+        Surface::MachineLocal if is_local_request(headers) => machine_page(),
+        Surface::MachineLocal => not_here(LOCAL_ONLY),
+        Surface::Off => not_here(off_text(shared)),
+    }
+}
+
+/// `GET /machine`: this machine's own page. On a hub and on a worker it
+/// answers local requests only.
+pub async fn machine(shared: &Shared, headers: &axum::http::HeaderMap) -> Response {
+    match surface_of(shared) {
+        Surface::Machine => machine_page(),
+        Surface::Hub | Surface::MachineLocal if is_local_request(headers) => machine_page(),
+        Surface::Hub | Surface::MachineLocal => not_here(LOCAL_ONLY),
+        Surface::Off => not_here(off_text(shared)),
+    }
+}
+
+/// `GET /hub.json`: the hub dashboard's data. Hubs only.
+pub async fn hub_json(shared: std::sync::Arc<Shared>) -> Response {
+    match surface_of(&shared) {
+        Surface::Hub => crate::hub::dash::json_response(shared).await,
+        _ => (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response(),
+    }
+}
+
+pub async fn json(
+    shared: std::sync::Arc<Shared>,
+    query: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Response {
+    let allowed = match surface_of(&shared) {
+        Surface::Hub | Surface::Machine => true,
+        Surface::MachineLocal => is_local_request(headers),
+        Surface::Off => false,
+    };
+    if !allowed {
         return (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response();
     }
     let cfg = shared.config.read().unwrap().clone();
@@ -937,7 +1052,7 @@ fn secs_human(secs: u64) -> String {
     }
 }
 
-fn tail_logs(cfg: &Config, secrets: &[String]) -> Vec<String> {
+pub(crate) fn tail_logs(cfg: &Config, secrets: &[String]) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL_READ_BYTES: u64 = 64 * 1024;
     if cfg.log.path.as_os_str().is_empty() {
@@ -1439,10 +1554,74 @@ kind = "claude"
     async fn disabled_returns_404() {
         let (shared, _dir) = harness();
         shared.config.write().unwrap().dashboard.enabled = false;
-        let resp = page(&shared).await;
+        let local = axum::http::HeaderMap::new();
+        let resp = page(&shared, &local).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = json(shared.clone(), None).await;
+        let resp = machine(&shared, &local).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = json(shared.clone(), None, &local).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = hub_json(shared.clone()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn surface_follows_role_hub_and_config() {
+        use crate::app::Role;
+        let (shared, _dir) = harness();
+        let mut cfg = shared.config.read().unwrap().clone();
+        assert!(!cfg.hub.enabled && !cfg.dashboard.worker_page);
+        // Plain atr: unchanged.
+        assert_eq!(surface(&cfg, Role::Both), Surface::Machine);
+        assert_eq!(surface(&cfg, Role::Hub), Surface::Machine);
+        // A worker serves no page unless asked, and then only locally.
+        assert_eq!(surface(&cfg, Role::Worker), Surface::Off);
+        cfg.dashboard.worker_page = true;
+        assert_eq!(surface(&cfg, Role::Worker), Surface::MachineLocal);
+        assert_eq!(surface(&cfg, Role::Both), Surface::Machine);
+        // A hub shows the hub dashboard; a worker on a hub host does not.
+        cfg.hub.enabled = true;
+        assert_eq!(surface(&cfg, Role::Both), Surface::Hub);
+        assert_eq!(surface(&cfg, Role::Hub), Surface::Hub);
+        assert_eq!(surface(&cfg, Role::Worker), Surface::MachineLocal);
+        cfg.dashboard.enabled = false;
+        for r in [Role::Both, Role::Hub, Role::Worker] {
+            assert_eq!(surface(&cfg, r), Surface::Off);
+        }
+    }
+
+    #[test]
+    fn local_request_needs_a_loopback_host_and_no_proxy_headers() {
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = axum::http::HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            m
+        };
+        assert!(is_local_request(&h(&[])));
+        assert!(is_local_request(&h(&[("host", "127.0.0.1:7420")])));
+        assert!(is_local_request(&h(&[("host", "localhost:7420")])));
+        assert!(is_local_request(&h(&[("host", "[::1]:7420")])));
+        assert!(!is_local_request(&h(&[("host", "m1.tail1234.ts.net")])));
+        assert!(!is_local_request(&h(&[("host", "100.64.0.5:7420")])));
+        // Tailscale Serve reaches the loopback listener; a spoofed Host does not
+        // make it local.
+        assert!(!is_local_request(&h(&[
+            ("host", "127.0.0.1:7420"),
+            ("x-forwarded-for", "100.64.0.9"),
+        ])));
+        assert!(!is_local_request(&h(&[
+            ("host", "localhost"),
+            ("tailscale-user-login", "a@example.com"),
+        ])));
+        assert!(!is_local_request(&h(&[
+            ("host", "localhost"),
+            ("forwarded", "for=100.64.0.9"),
+        ])));
     }
 
     #[test]

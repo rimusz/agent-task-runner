@@ -4,7 +4,7 @@ One always-on atr (the **hub**) hands labelled GitHub issues to atr **workers** 
 
 Hub mode is **opt-in**. With `[hub]` absent or `enabled = false`, atr behaves exactly as before: the hub loop is idle, `/status` only gains two read-only fields (below), and nothing is written to GitHub.
 
-Operating it (separate hub and worker services, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
+Operating it (separate hub and worker services, the one hub dashboard, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
 
 ## Who does what
 
@@ -204,11 +204,13 @@ The worker looks at its own task table every 2 seconds and sends one `POST <hub_
 
 | Sent | When |
 |---|---|
-| `queue` | a task appears, or goes back to `queued` / `held`. This is the ack for a lane. |
+| `queue` | a task is waiting (`queued` or `held`) when the worker looks: a new task that has not started yet, or one that was put back |
 | `start` | a task goes to `running` |
 | `finish` | a task ends `done`, or parks (`waiting`) after a run that did not fail |
 | `fail` | a task ends `failed`, `needs_attention` or `cancelled`, or parks after a failed, stalled, timed-out or interrupted run |
 | heartbeat | every `heartbeat_interval` when nothing else was sent. Every report carries it: running task keys, queued and held counts, intake paused, task-type slots, atr version. |
+
+A task gets one report per look, for the state it is in at that moment. An idle worker starts a new task inside the same 2 second look, so its first report is `start` and no `queue` is sent; on a busy worker the task waits and `queue` comes first. Whichever comes first is the ack for the lane: the hub reads `/status` and records the task.
 
 Only top-level work tasks are reported (no plan, review or compare-arm tasks, no chat sessions). The first report after a start is marked `boot`. If the hub does not answer, the worker keeps up to 100 task reports and retries every 15 seconds or `heartbeat_interval`, whichever is shorter. It logs one warning, then one line when the hub answers again. Nothing else on the worker waits for the hub.
 
@@ -220,7 +222,7 @@ On the hub (`POST /hub/report`):
 
 **The report is a doorbell, not a verdict.** A lane passes or fails only from what the worker's own `/status` shows. So the route needs no token: a forged report can make the hub poll early or show a wrong heartbeat age, and nothing else. A pass started by a report never counts a "worker unreachable" miss; only the timed poll does, so three misses still mean three polls `status_poll_interval` apart.
 
-**Where the heartbeat shows.** `atr worker list` (and Telegram `/workers`) appends `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago` to each worker, `· heartbeat LATE 9m ago` after three missed intervals (at least 90 seconds), and `· no heartbeat yet` for a worker that never reported. `atr status` prints one `hub heartbeats: …` line, `/status` and `dashboard.json` carry `hub_heartbeats`, the dashboard header shows `hb 12s` per worker, and `atr doctor` warns on a late one (`hub heartbeat <worker>`). On the worker, `atr status` prints `hub report: as m1 to <url> — last ok 12s ago` (or `FAILING (…)`), `/status` carries `hub_report`, and `atr doctor` has a `hub report` line.
+**Where the heartbeat shows.** `atr worker list` (and Telegram `/workers`) appends `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago` to each worker, `· heartbeat LATE 9m ago` after three missed intervals (at least 90 seconds), and `· no heartbeat yet` for a worker that never reported. `atr status` prints one `hub heartbeats: …` line, `/status` and `dashboard.json` carry `hub_heartbeats`, the header of the hub machine's own page (`/machine`) shows `hb 12s` per worker, and `atr doctor` warns on a late one (`hub heartbeat <worker>`). The [hub dashboard](hub-and-workers.md#hub-dashboard) card's "Last heartbeat" is a different reading: the last time that worker's `/status` answered. On the worker, `atr status` prints `hub report: as m1 to <url> — last ok 12s ago` (or `FAILING (…)`), `/status` carries `hub_report`, and `atr doctor` has a `hub report` line.
 
 **One process as hub and worker** (`local = true`): it reports to itself in process. No `[hub_report]` and no HTTP are needed, and a local lane's result is read within seconds too.
 
@@ -251,7 +253,7 @@ When `retry_once = true` (default) and the lane has not been retried or moved:
 
 - **Local worker**: `atr retry` in process (same code as `atr retry <key>`).
 - **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit`. The hub never calls a worker's `/mcp` and never copies a token.
-- **Unclaimed timeout (`ack_timeout`)**: if a hub-claimed lane never shows a task on its worker within `[hub] ack_timeout` (default `3m`, `0` = off; a reporting worker's `queue` report makes the hub see the task within seconds), it is reassigned once to another healthy worker (with a `ack_timeout_reassigned` event in `hub_events` and a notify to the repo's `notify_agent`), or released (worker label removed, lane failed, `ack_timeout_released` event, urgent end-wake + kept class label removed) if no other worker can take it or it was already moved.
+- **Unclaimed timeout (`ack_timeout`)**: if a hub-claimed lane never shows a task on its worker within `[hub] ack_timeout` (default `3m`, `0` = off; a reporting worker's first report for the task, `queue` or `start`, makes the hub see it within seconds), it is reassigned once to another healthy worker (with a `ack_timeout_reassigned` event in `hub_events` and a notify to the repo's `notify_agent`), or released (worker label removed, lane failed, `ack_timeout_released` event, urgent end-wake + kept class label removed) if no other worker can take it or it was already moved.
 - **Open cycle max age (`cycle_max_age`)**: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale worker/class labels, records `cycle_expired` in `hub_events`, and sends an urgent end-wake. Use `atr hub cycles [--all] [--json]` to list cycles and `atr hub reset <repo>#<n>` to close one manually.
 - No healthy worker to move to, or already retried/moved once: **final fail**.
 
@@ -327,12 +329,13 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `hub_heartbeats` (hub only): one object per `[[worker]]` that has reported: `worker`, `at`, `age_secs`, `stale`, `interval_secs`, `version`, `running`, `queued`, `last_event`, `last_event_at`, `last_event_age_secs`, `reports`, and `detail` (the heartbeat body). `null` when the hub is off.
 - `hub_report` (a host that reports): `target`, `worker`, `interval_secs`, `last_ok`, `last_ok_age_secs`, `last_error`, `failures`, `pending_events`. `null` otherwise.
+- The hub's page at `/` is the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (`GET /hub.json` is its data, hubs only). It is built from these same `/status` reads; a worker needs to expose nothing else, and in `--role worker` it serves no page.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
 - `shared_config`: `null` unless `[shared_config]` is on. On a worker `{mode: "worker", hub_url, worker, version, revision, pulled, error, problems}` (the version of the hub's lists it applied); on the hub `{mode: "hub", version, revision, updated, classes, repos, workers, flagged}` with each worker's `state` (`local`, `in sync`, `drift`, `not following`, `unreachable`, `not checked`). See [hub-and-workers.md](hub-and-workers.md#shared-config).
 
 ## Security
 
-Tokens stay on the host that holds them. The hub reads only `/status` (unauthenticated, tailnet only, already public to the tailnet) and writes only GitHub labels and an optional comment with its own token, and one Tincan ping. No `/mcp` call to a worker, no Funnel, no `0.0.0.0` bind.
+Tokens stay on the host that holds them. The hub reads only `/status` (unauthenticated, tailnet only, already public to the tailnet; a worker can serve that one path and nothing else, see [hub-and-workers.md](hub-and-workers.md#worker-every-host-that-runs-tasks)) and writes only GitHub labels and an optional comment with its own token, and one Tincan ping. No `/mcp` call to a worker, no Funnel, no `0.0.0.0` bind.
 
 `POST /hub/report` on the hub takes no token, like `/status`, and sits behind the same `Host` check. It accepts only a configured `[[worker]]` name, reads at most 64 KiB, bounds every stored field, refuses a request with a foreign browser `Origin`, and never changes a lane, a label or a task by itself: it stores one heartbeat row and asks for an early `/status` read. The report holds task keys, counts and slot numbers, no prompt text and no secrets. `hub_url` must be a plain base URL (no user, query or fragment), since it is shown in `/status`.
 
@@ -343,7 +346,6 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
 - **Repo-name matching.** The hub finds a lane's task by repo and issue number. The repo is the hub's `[[repo]] name`, the GitHub slug, or the name the worker's own `/status` `repos` row gives that slug, so the hub and a worker may name one GitHub repo differently (`atr` on the hub, `agent-task-runner` on the worker). A worker that reports no `repos` list (older atr) still needs the same name as the hub.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
-- **Read-only peers view** (`atr status --all`, dashboard) is not built; `atr worker list` is the view for now.
 - Class labels may be the intake labels themselves (`proof_class_label = "atr:test"`, `coding_class_label = "atr:code"`). The claim keeps that label until the cycle ends, then removes it. The worker's `[labels.<name>]` is what picks the provider list. An issue with more than one class or intake label is not claimed.
 - **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
 - **Tests write into the checkout they run in.** Test runs leave a "shadow-edit" line in README.md and create ATR_A.md / ATR_B.md. Fix separately.

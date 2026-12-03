@@ -64,6 +64,12 @@ still read):
 
 ## 2. `atr status` and the dashboard
 
+**`/` answers 404 or shows a different page than before.** What `/` serves
+depends on the process: a hub shows one dashboard for every worker (this
+machine's own page moved to `http://127.0.0.1:<port>/machine`, on the machine
+itself only), and `atr serve --role worker` serves no page, only `/status`.
+See [hub-and-workers.md](hub-and-workers.md#who-serves-what).
+
 `atr status` (or `--json`) shows providers, then tasks grouped as failing,
 running, waiting, and done (finished rows show the last outcome or `idle`
 for a parked session, never the stored `waiting` label). `--json` still
