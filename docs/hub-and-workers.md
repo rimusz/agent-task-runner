@@ -201,7 +201,7 @@ What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo))
 
 ## Hub dashboard
 
-One read-only page for the whole swarm, served by the hub at `/` on its own port (`atr ui` on the hub host, or the hub's Tailscale Serve address). It refreshes every 10 seconds, follows the device's light or dark setting (the one button on the page switches it), and reads well on a phone.
+One read-only page for the whole swarm, served by the hub at `/` on its own port (`atr ui` on the hub host, or the hub's Tailscale Serve address). `atr ui` reads `hub.toml` beside the config for that port, so it needs no `ATR_CONFIG`; on a worker-only host it opens the worker's own small page and prints the hub's address from `[hub_report] hub_url`. It refreshes every 10 seconds, follows the device's light or dark setting (the one button on the page switches it), and reads well on a phone.
 
 ![Hub dashboard: a "Needs attention" top line, one card per machine, tasks grouped by state with reasons, and provider usage bars](images/hub-dashboard.png)
 

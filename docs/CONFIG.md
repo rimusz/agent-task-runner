@@ -340,6 +340,17 @@ Token setup, client configs and rotation: [REMOTE-ACCESS.md](REMOTE-ACCESS.md#mc
 
 `atr ui` opens the dashboard on this machine: it takes the port from `listen`, uses `127.0.0.1` when `listen` is a wildcard (`0.0.0.0`, `::`), checks `/health`, then runs `open` (macOS) or `xdg-open` (Linux desktop). Over SSH or without a display it only prints the URL; `--print` always only prints.
 
+Which `listen` that is depends on the host, and `atr ui` says which page it picked:
+
+| Host | `atr ui` opens | It prints |
+|---|---|---|
+| A hub service beside the worker (`hub.toml` beside the config, what `atr service install` sets up) | the hub's `listen` from `hub.toml` (`http://127.0.0.1:7421/` by default) | `the hub dashboard (every machine, the queue and usage), from …/hub.toml`, then `this machine's worker page: http://127.0.0.1:7420/` |
+| One process that is the hub (`[hub] enabled = true`, `--role both`) | that config's `listen` | `the hub dashboard (…), from …/config.toml` |
+| A worker only (no `hub.toml`; its service has `ATR_ROLE=worker`) | that config's `listen` | `this worker's own small page (load, slots and what runs now), from …/config.toml`, then the hub's address when `[hub_report] hub_url` is set |
+| No hub | that config's `listen` | `this machine's dashboard, from …/config.toml` |
+
+`atr ui` and `ATR_CONFIG=~/.config/atr/hub.toml atr ui` open the same page on a host with both services. A `hub.toml` that cannot be read, or has `[hub] enabled = false` or `[dashboard] enabled = false`, is not used: `atr ui` opens the page of the config it was given and prints the reason. A worker-only host is recognised by its installed service file (`ATR_ROLE=worker`); an `atr serve --role worker` started by hand is described as `this machine's dashboard`, the address is the same. `atr ui --print` writes only the address to stdout (one line, for scripts) and the lines about which page it is to stderr. When nothing answers at the address, `atr ui` prints it with `atr is not running at …` (`the hub is not running at …` for a hub service) and opens nothing.
+
 ```toml
 [dashboard]
 enabled = true

@@ -625,7 +625,7 @@ a dashboard banner.
 
 ## Dashboard
 
-While atr is running, open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard). On a hub, `/` is one dashboard for every worker and this machine's own page is `http://127.0.0.1:7420/machine` (on that machine only); a `--role worker` machine serves only its own small page there (name, up or draining, load, slots, what runs now, last heartbeat to the hub), on that machine only. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
+While atr is running, run `atr ui`, or open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. On a host with a hub service (`atr service install`) the dashboard is on the hub's port (`7421` by default): `atr ui` opens that one and prints which page it opened; on a worker-only host it opens the worker's own small page ([CONFIG.md](CONFIG.md#dashboard) has the table). Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard). On a hub, `/` is one dashboard for every worker and this machine's own page is `http://127.0.0.1:7420/machine` (on that machine only); a `--role worker` machine serves only its own small page there (name, up or draining, load, slots, what runs now, last heartbeat to the hub), on that machine only. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
 
 ## Troubleshooting
 
