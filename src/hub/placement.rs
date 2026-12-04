@@ -14,6 +14,7 @@ use crate::hub_config::{HubConfig, IntakeKind, TaskCost, TaskCosts};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// What one worker reported about its compute. Integers so views stay `Eq`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,11 +377,45 @@ pub fn status_lines(v: &Value) -> Vec<String> {
     out
 }
 
+/// How long an unchanged wait stays out of the INFO log before the hub says
+/// it again (#255).
+pub const WAIT_REMIND: Duration = Duration::from_secs(600);
+
+/// What the hub log says about one wait on this pass (#255).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitSay {
+    /// First pass with a wait for this issue: INFO.
+    Started,
+    /// Same issue, another reason: INFO.
+    Changed,
+    /// Unchanged for another [`WAIT_REMIND`]: INFO, with how long this reason
+    /// has held.
+    Reminder(Duration),
+    /// Said before and unchanged: DEBUG.
+    Quiet,
+}
+
+/// One wait the hub log has already reported.
+struct Said {
+    reason: String,
+    /// When this reason started.
+    since: Instant,
+    /// Last INFO line for it.
+    last: Instant,
+    /// Seen again since the last [`Memo::retain_waits`].
+    fresh: bool,
+}
+
 #[derive(Default)]
 struct MemoState {
     workers: Vec<Value>,
     /// `owner/repo#N` → reason.
     waiting: BTreeMap<String, String>,
+    /// `owner/repo#N` → what the log last said about its wait.
+    said: BTreeMap<String, Said>,
+    /// Added to the clock, so a test can let ten minutes pass.
+    #[cfg(test)]
+    skew: Duration,
 }
 
 /// Process-local (or per-test) memo of the hub's last placement pass, read by
@@ -401,6 +436,9 @@ impl Memo {
             inner: Mutex::new(MemoState {
                 workers: Vec::new(),
                 waiting: BTreeMap::new(),
+                said: BTreeMap::new(),
+                #[cfg(test)]
+                skew: Duration::ZERO,
             }),
         }
     }
@@ -423,12 +461,64 @@ impl Memo {
 
     pub fn clear_wait(&self, repo: &str, issue: i64) {
         self.with_state(|m| {
-            m.waiting.remove(&format!("{repo}#{issue}"));
+            let key = format!("{repo}#{issue}");
+            m.waiting.remove(&key);
+            m.said.remove(&key);
         });
     }
 
+    /// Whether the log should say this wait now (#255). The hub meets the same
+    /// wait on every intake poll; only its start, a change of reason and one
+    /// reminder per [`WAIT_REMIND`] are worth an INFO line.
+    pub fn say_wait(&self, repo: &str, issue: i64, reason: &str) -> WaitSay {
+        #[cfg(test)]
+        let now = Instant::now() + self.with_state(|m| m.skew);
+        #[cfg(not(test))]
+        let now = Instant::now();
+        self.say_wait_at(repo, issue, reason, now)
+    }
+
+    /// Move this memo's clock forward.
+    #[cfg(test)]
+    pub fn advance(&self, by: Duration) {
+        self.with_state(|m| m.skew += by);
+    }
+
+    /// [`Memo::say_wait`] with the clock passed in.
+    pub fn say_wait_at(&self, repo: &str, issue: i64, reason: &str, now: Instant) -> WaitSay {
+        self.with_state(|m| {
+            let key = format!("{repo}#{issue}");
+            let Some(e) = m.said.get_mut(&key) else {
+                m.said.insert(
+                    key,
+                    Said {
+                        reason: reason.to_string(),
+                        since: now,
+                        last: now,
+                        fresh: true,
+                    },
+                );
+                return WaitSay::Started;
+            };
+            e.fresh = true;
+            if e.reason != reason {
+                e.reason = reason.to_string();
+                e.since = now;
+                e.last = now;
+                return WaitSay::Changed;
+            }
+            if now.saturating_duration_since(e.last) >= WAIT_REMIND {
+                e.last = now;
+                return WaitSay::Reminder(now.saturating_duration_since(e.since));
+            }
+            WaitSay::Quiet
+        })
+    }
+
     /// Drop waits for issues of a `watched` repo that the last intake pass no
-    /// longer saw (claimed elsewhere, label removed, closed).
+    /// longer saw (claimed elsewhere, label removed, closed). A wait the log
+    /// reported goes once a whole pass did not meet it again, so the next one
+    /// for that issue is said as new.
     pub fn retain_waits(
         &self,
         watched: &std::collections::HashSet<String>,
@@ -444,7 +534,16 @@ impl Memo {
                 }
                 n.parse::<i64>()
                     .is_ok_and(|n| seen.contains(&(repo.to_string(), n)))
-            })
+            });
+            m.said.retain(|k, e| {
+                let Some((repo, _)) = k.rsplit_once('#') else {
+                    return false;
+                };
+                if !watched.contains(repo) {
+                    return true;
+                }
+                std::mem::take(&mut e.fresh)
+            });
         });
     }
 
