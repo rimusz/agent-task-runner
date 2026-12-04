@@ -1023,11 +1023,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             role,
             import_history,
         } => {
+            // Before anything that can fail: a service that cannot start is
+            // started again and again, and every try adds to its stderr file.
+            atr::bootlog::trim_at_start();
             let shared = Shared::open(path)?;
             {
                 let log = shared.config.read().unwrap().log.clone();
                 atr::logrotate::init_tracing(Some(&log));
             }
+            atr::bootlog::spawn_watch();
             if import_history {
                 let cfg = shared.config.read().unwrap().clone();
                 if cfg.hub.enabled && role != app::Role::Worker {

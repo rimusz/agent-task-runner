@@ -92,6 +92,12 @@ Health monitoring:
 - `atr status` and the dashboard show the state (red = failing, amber = expiring).
   When GitHub is not configured, the dashboard omits GitHub (no badge or
   degraded health); `atr status` omits the `github auth:` line.
+- Whether issues are picked up at all is separate from auth: the first line of
+  `atr status` ends with `github=on`, `github=off` or `github=paused`, with a
+  `github intake: off  (<setting>)` line under it when it is off. The serve log
+  says `github poller started: ...` / `github poller stopped: ...` with the
+  reason each time that changes
+  ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#2-atr-status-and-the-dashboard)).
 
 More: [TROUBLESHOOTING.md](TROUBLESHOOTING.md#5-github-token).
 

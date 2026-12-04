@@ -21,11 +21,13 @@
         <string>Aqua</string>
     </array>
     <!-- When [log] path is set (recommended), atr rotates its own file.
-         Do not point these at ~/Library/Logs/atr.log or atr.err.log —
-         launchd does not rotate, so those files grow forever.
-         stdout is discarded; stderr is only crashes before init_tracing.
-         If [log] path is empty, set both to ~/Library/Logs/atr.log and
-         atr.err.log instead. -->
+         Do not point these at ~/Library/Logs/atr.log or atr.err.log.
+         stdout is discarded. stderr gets what atr prints before its log
+         starts, and a copy of each log line after that. launchd never
+         rotates this file, so atr keeps it under 1 MiB itself: the launcher
+         (ATR_BOOT_LOG below) and `atr serve` cut it and keep the last part
+         in atr.boot.err.1. If [log] path is empty, this file is the only
+         log. -->
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
@@ -40,6 +42,9 @@
              (hub) and dev.atr.serve (worker); `--role both` is one process. -->
         <key>ATR_ROLE</key>
         <string>__ATR_ROLE__</string>
+        <!-- The StandardErrorPath above, so the launcher can cap that file. -->
+        <key>ATR_BOOT_LOG</key>
+        <string>__HOME__/Library/Logs/atr.boot.err</string>
         <key>PATH</key>
         <string>__ATR_BIN_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:__HOME__/.local/bin:__HOME__/.cargo/bin</string>
         <key>RUST_LOG</key>

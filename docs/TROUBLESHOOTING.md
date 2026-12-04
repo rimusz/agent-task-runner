@@ -82,7 +82,29 @@ running, waiting, and done (finished rows show the last outcome or `idle`
 for a parked session, never the stored `waiting` label). `--json` still
 emits `status: "waiting"` for those rows. Plus a
 `github auth:` line (`ok`, `warn`, `FAIL`) when GitHub intake or shadow is
-on. That line is omitted when GitHub is not configured. The dashboard
+on. That line is omitted when GitHub is not configured.
+
+The first line of `atr status` ends with `intake=on|paused  github=on|off|paused`.
+`intake=` is only the pause switch (`atr pause` / `atr resume`). `github=` is the
+label poller: `off` means GitHub intake is off in the config, and a second line
+gives the setting, for example `github intake: off  ([github] enabled = false)`.
+`atr run`, HTTP and MCP still take tasks then; labelled issues are not picked
+up. `atr status --json` and `/status` carry the same as
+`github_intake` (`state`, `reason`), `atr doctor` has a `github intake` line,
+and the dashboard header shows `GitHub intake off`. The serve log has one INFO
+line each time the poller starts or stops, with the reason:
+
+```
+github poller started: [github] enabled = true; watching 2 repo(s) every 1m
+github poller stopped: [github] enabled = false
+github poller stopped: intake is paused (atr resume starts it again)
+github poller started: intake resumed; [github] enabled = true; watching 2 repo(s) every 1m
+```
+
+A config reload (SIGHUP, `atr config set`) that turns GitHub intake off or on
+logs its line right after `config reloaded`, and a poller that was turned on
+polls at once instead of waiting one `poll_interval`. At start with GitHub
+intake off the line reads `github poller not started: ...`. The dashboard
 (`atr ui`, or your Tailscale Serve URL) shows a **red banner** when GitHub auth
 is failing and an **amber banner** when the token expires within 14 days.
 Both read `~/.config/atr/github-auth.json`, which the running service updates.
@@ -132,7 +154,7 @@ the ones a check needs in `[verify] pass_env` (CONFIG.md).
 
 **Task stays `queued` and `atr status` `why` says `waiting on class …` or `no provider left in class … (strict)`.** The task's label matches a `[labels.<name>]` with `strict = true`. atr will not use a provider outside that list. A listed provider is busy, cooling, or limited (`waiting on`), or every listed provider is disabled or missing its CLI (`no provider left`). `atr providers` and `atr doctor` show the list (`class atr:code (strict): claude > agy > grok > spark`). Doctor warns when a listed provider is disabled. Enable one, wait out the cooldown, or change the list with `atr config set labels.<name>.providers` / `.strict`. A non-strict list with nothing usable falls through to the global `[[provider]]` order instead of waiting.
 
-**Task stays `queued` and `why` says `waiting: heavy runs full (…)`, `waiting: CPU load …`, or `waiting: … slot full`.** The host is at a limit from `[host]`: heavy runs (`max_heavy`, counting live markers in `external_jobs_dir`), the load/memory gate, or a slot cap. The task starts by itself once there is room. `/status` `host.heavy.external_names` lists the markers that count; a marker whose pid has exited stops counting on its own. In hub mode, an issue that stays unclaimed with `hub waiting: … no worker under limits (…)` in `atr status` means every allowed worker would go over its load or memory limits with that task; the reason names each worker. Tune `[hub.cost]`, `[hub.allowed_workers]`, or the workers' `[host]` limits ([HUB.md](HUB.md#compute-aware-placement)). The same line names a worker the hub will not use for that repo at all: `GitHub intake off`, `has no [[repo]] for owner/repo`, `does not watch atr:<name> on owner/repo` (that worker's poller would never pick the label up; fix its `[github]` / `[[repo]] label`) or `not allowed for owner/repo <class>` (`[hub.allowed_workers]`). See [HUB.md](HUB.md#which-worker-can-take-a-repo).
+**Task stays `queued` and `why` says `waiting: heavy runs full (…)`, `waiting: CPU load …`, or `waiting for a testing slot: 1 of 1 in use by <task>` (also `coding`, `research`, or `testing or coding` for `max_total`).** The host is at a limit from `[host]`: heavy runs (`max_heavy`, counting live markers in `external_jobs_dir`), the load/memory gate, or a slot cap. The task starts by itself once there is room. For a slot cap the reason names the tasks that are in the slot; `atr tasks <key>` shows it as a `wait` line and the serve log has one INFO line when the wait starts, with the setting (`[host] max_testing = 1`). A slot cap counts tasks of one type on this host whatever provider runs them, so a provider with room does not help: wait for the named task, or raise the cap (`atr config set host.max_testing 2`). `/status` `host.heavy.external_names` lists the markers that count; a marker whose pid has exited stops counting on its own. In hub mode, an issue that stays unclaimed with `hub waiting: … no worker under limits (…)` in `atr status` means every allowed worker would go over its load or memory limits with that task; the reason names each worker. Tune `[hub.cost]`, `[hub.allowed_workers]`, or the workers' `[host]` limits ([HUB.md](HUB.md#compute-aware-placement)). The same line names a worker the hub will not use for that repo at all: `GitHub intake off`, `has no [[repo]] for owner/repo`, `does not watch atr:<name> on owner/repo` (that worker's poller would never pick the label up; fix its `[github]` / `[[repo]] label`) or `not allowed for owner/repo <class>` (`[hub.allowed_workers]`). See [HUB.md](HUB.md#which-worker-can-take-a-repo).
 
 **`atr doctor` warns `host slots` or `hub slots <worker>`.** No `[host]` task cap is set on that host (`max_total`, `max_testing`, `max_coding`, `max_research`, `max_heavy` are all `0`), so only the load/memory gate limits how many tasks start, and a hub treats every slot on that worker as free. Set the caps on the host the line names (`host slots` is this host; `hub slots m1` is worker `m1`): `atr config set host.max_coding 3`, and the same for the other keys ([CONFIG.md](CONFIG.md#host-resource-gate)). No restart is needed. `atr worker list` then shows `slots testing 0/1, coding 0/3, research 0/3, total 0/3` instead of `slots: no caps set`.
 
@@ -322,12 +344,14 @@ with it.
 
 | OS | Where |
 |---|---|
-| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err` |
+| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err`. The `.boot.err` files are the service's stderr: after a start they also get a copy of each log line. atr cuts each at 1 MiB and keeps the last part as `<file>.1`; a start error from before the last cut is in the `.1` file. `atr doctor` shows their size as `boot log` and warns over 2 MiB ([CONFIG.md](CONFIG.md#service-stderr-file)) |
 | Linux | `journalctl --user -u atr -f`, plus `[log] path` (default `~/.local/share/atr/atr.log`) |
 | Both | `atr logs -f` follows `[log] path` |
 | TUI | Tracing never writes to the TUI (composer / transcript). Follow `[log] path`. |
 
 Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
+
+Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=nixer-app-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
 
 ## 4. Service
 
@@ -583,7 +607,7 @@ A hub worker that is up locally but `hub worker <name>` fails with HTTP 403 and 
 reachable … saved for the next start" means the service was down (or `listen`
 points elsewhere): the change is in the state database and applies when it
 starts. A 401/503 is a token problem, not a fallback. Check the result with
-`atr status` (`intake paused`/`on`).
+`atr status` (`intake=paused` / `intake=on` in the first line).
 
 ## Tasks that set a model
 
