@@ -566,3 +566,169 @@ status_url = "{m1}"
         "only the claim edited #30: {gh_log}"
     );
 }
+
+/// `tasks[]` row of `key` from a node's `/status`, read over HTTP as the hub
+/// reads it.
+async fn status_task(n: &Node, key: &str) -> serde_json::Value {
+    let url = n.status_url.clone();
+    let st: serde_json::Value =
+        tokio::task::spawn_blocking(move || ureq::get(&url).call().unwrap().into_json().unwrap())
+            .await
+            .unwrap();
+    st["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {key} in {}", n.status_url))
+}
+
+/// The done row of `key` in the node's `atr status` text.
+fn done_row(n: &Node, key: &str) -> String {
+    let text = atr::app::format_status_table(&n.shared, None);
+    text.lines()
+        .skip_while(|l| !l.starts_with("done ("))
+        .find(|l| l.split_whitespace().next() == Some(key))
+        .unwrap_or_else(|| panic!("no done row for {key} in\n{text}"))
+        .to_string()
+}
+
+/// The rehearsal of #246: a worker finishes a task the hub handed it, and
+/// the worker label stays on the issue, so every poll lists it again. The
+/// poll rewrote the task's `updated`, which `atr status`, `/status` and the
+/// hub showed as the finish time: every finished task had finished "now".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_task_keeps_its_finish_time_while_the_polls_go_on() {
+    std::env::set_var("ATR_PLAN_USAGE", "off");
+    let root = tempfile::tempdir().unwrap();
+    let gh = install_gh(root.path());
+    let m1 = node(
+        root.path(),
+        "m1",
+        &gh,
+        true,
+        &format!(
+            "[[repo]]\nname = \"nixer-app\"\npath = \"{{dir}}/nixer-app\"\ngithub = \"{NIXER}\"\nlabel = \"atr:m1,atr:m1:ios,atr:m1:android\"\n"
+        ),
+    )
+    .await;
+    let hub = node(
+        root.path(),
+        "mini",
+        &gh,
+        true,
+        &format!(
+            r#"[[repo]]
+name = "nixer-app"
+path = "{{dir}}/nixer-app"
+github = "{NIXER}"
+label = "atr:mini,atr:mini:ios,atr:mini:android"
+[hub]
+enabled = true
+repos = ["nixer-app"]
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+placement = false
+[hub.router]
+enabled = false
+[hub.allowed_workers]
+nixer-app = ["m1"]
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "{m1}"
+"#,
+            m1 = m1.status_url,
+        ),
+    )
+    .await;
+    let memos = Arc::new(Memos {
+        placement: placement::Memo::new(),
+        router: router::Memo::new(),
+    });
+    let key = "nixer-app-40";
+    let db = &m1.shared.db;
+
+    // Handed to m1, picked up by its poller, acked by the hub.
+    gh.seed(NIXER, 40, "atr:code");
+    hub_tick(&hub, &memos, &gh, true).await;
+    atr::github::poll_once(&m1.shared).await.unwrap();
+    assert_eq!(task_keys(&m1, 40), vec![key]);
+    hub_tick(&hub, &memos, &gh, false).await;
+    assert!(status_task(&m1, key).await["finished_at"].is_null());
+
+    // m1 runs it and parks it after a good turn.
+    assert!(db.claim_task(key).unwrap());
+    let run = db.start_run(key, "claude", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    db.set_status(key, "waiting").unwrap();
+    let done = status_task(&m1, key).await;
+    let finished = done["finished_at"]
+        .as_str()
+        .expect("a finish time")
+        .to_string();
+    let written = done["updated"].as_str().unwrap().to_string();
+
+    // The hub reads the result; the worker label is still on the issue.
+    hub_tick(&hub, &memos, &gh, false).await;
+    let lane = &hub.shared.db.hub_lanes_for(NIXER, 40).unwrap()[0];
+    assert_eq!(
+        (lane.state.as_str(), lane.task_key.as_str()),
+        ("passed", key)
+    );
+    assert!(
+        gh.labels(NIXER, 40).contains(&"atr:m1".to_string()),
+        "{:?}",
+        gh.labels(NIXER, 40)
+    );
+    let lists = |log: &str| {
+        log.matches("issue list --repo acme/nixer-app --label atr:m1 ")
+            .count()
+    };
+    let gh_log = || std::fs::read_to_string(root.path().join("gh-state/gh.log")).unwrap();
+    let listed = lists(&gh_log());
+
+    // Polls and hub passes go on. Each m1 poll lists the issue again.
+    for _ in 0..3 {
+        atr::github::poll_once(&m1.shared).await.unwrap();
+        atr::github::poll_once(&hub.shared).await.unwrap();
+        hub_tick(&hub, &memos, &gh, false).await;
+        hub_tick(&hub, &memos, &gh, true).await;
+    }
+    assert_eq!(lists(&gh_log()), listed + 3, "{}", gh_log());
+    let later = status_task(&m1, key).await;
+    assert_eq!(later["finished_at"], finished.as_str());
+    assert_eq!(later["updated"], written.as_str(), "a poll wrote the row");
+    assert_eq!(later["status"], "waiting");
+    assert_eq!(task_keys(&m1, 40), vec![key], "no second task");
+    assert_eq!(
+        hub.shared.db.hub_lanes_for(NIXER, 40).unwrap()[0].state,
+        "passed"
+    );
+
+    // What `atr status` prints: finished yesterday at 10:00, and it still
+    // says so a few polls later (it used to say the current minute).
+    let then = "2026-12-03T10:00:00.000Z";
+    db.set_timestamps(key, then, then).unwrap();
+    let row = done_row(&m1, key);
+    let shown = m1
+        .shared
+        .config
+        .read()
+        .unwrap()
+        .display_timezone
+        .format_str(then);
+    assert!(row.ends_with(&shown), "{row} / {shown}");
+    for _ in 0..3 {
+        atr::github::poll_once(&m1.shared).await.unwrap();
+    }
+    assert_eq!(done_row(&m1, key), row);
+    let last = status_task(&m1, key).await;
+    assert_eq!(
+        (last["finished_at"].as_str(), last["updated"].as_str()),
+        (Some(then), Some(then))
+    );
+}

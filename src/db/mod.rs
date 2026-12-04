@@ -56,6 +56,8 @@ pub struct Task {
     pub handoff: Option<String>,
     pub tried: Option<String>,
     pub created: String,
+    /// Last write to the row, for any reason. Not a finish time: see
+    /// [`Task::finished_time`].
     pub updated: String,
     pub shadow: bool,
     pub verify_retries: i64,
@@ -114,6 +116,10 @@ pub struct Task {
     pub liveness_paths: Option<Vec<String>>,
     /// One-line smart-router decision reason (tier, windows checked, host load).
     pub route_reason: String,
+    /// When the task reached the status it rests in (`waiting`, `done`,
+    /// `failed`, `cancelled`, `needs_attention`); empty while it is queued,
+    /// running or held, and on rows finished by a binary older than #246.
+    pub finished_at: String,
 }
 
 impl Default for Task {
@@ -166,7 +172,34 @@ impl Default for Task {
             loop_flows_note: String::new(),
             liveness_paths: None,
             route_reason: String::new(),
+            finished_at: String::new(),
         }
+    }
+}
+
+/// Statuses a task rests in after a turn or a failure. Reaching one stamps
+/// `finished_at`; leaving for `queued`, `running` or `held` clears it.
+pub const RESTING_STATUSES: [&str; 5] =
+    ["waiting", "done", "failed", "cancelled", "needs_attention"];
+
+pub fn is_resting_status(status: &str) -> bool {
+    RESTING_STATUSES.contains(&status)
+}
+
+impl Task {
+    /// When this task finished, if it is resting now: `finished_at`, or
+    /// `updated` for a row finished before that column existed. `updated`
+    /// alone is not a finish time; label, cursor, owner and slot writes move
+    /// it too (#246).
+    pub fn finished_time(&self) -> Option<&str> {
+        if !is_resting_status(&self.status) {
+            return None;
+        }
+        Some(if self.finished_at.is_empty() {
+            self.updated.as_str()
+        } else {
+            self.finished_at.as_str()
+        })
     }
 }
 
@@ -180,7 +213,8 @@ pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, sessio
                           retry_attempt, retry_next_at, retry_reason,
                           hold_reason, hold_notified, model_override, check_only,
                           run_timeout, stall_resumes, overflow_on_cap,
-                          loop_flows, loop_flows_note, liveness_paths, route_reason";
+                          loop_flows, loop_flows_note, liveness_paths, route_reason,
+                          finished_at";
 
 pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
@@ -384,7 +418,7 @@ pub struct HubHeartbeat {
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 
@@ -484,6 +518,7 @@ pub(super) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>(45)?
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()),
         route_reason: r.get::<_, Option<String>>(46)?.unwrap_or_default(),
+        finished_at: r.get::<_, Option<String>>(47)?.unwrap_or_default(),
     })
 }
 
