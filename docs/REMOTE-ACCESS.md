@@ -57,7 +57,7 @@ tailscale serve --https=443 off   # stop serving
 
 Serve sets `Host` to the MagicDNS name (`<host>.<tailnet>.ts.net`) while the TCP connection stays on `127.0.0.1`. atr allows that one name automatically when `listen` is loopback, and still denies every other non-loopback `Host` (DNS rebinding). A second name, if a proxy uses one, goes in `allowed_hosts` (exact hostnames only). Leave `listen` on loopback.
 
-`atr ui --print` still prints the local `http://127.0.0.1:7420/` address; it does not know about Serve. Telegram `/ui` does: it sends `[dashboard] public_url` if set, else the detected Serve URL. To pin it:
+`atr ui --print` still prints a local address; it does not know about Serve. On a host with a hub service that is the hub's (`http://127.0.0.1:7421/` by default), else `http://127.0.0.1:7420/`; stderr says which page it is. Telegram `/ui` does: it sends `[dashboard] public_url` if set, else the detected Serve URL. To pin it:
 
 ```toml
 [dashboard]

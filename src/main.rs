@@ -397,8 +397,11 @@ enum Cmd {
     /// Resume intake (same as Telegram /resume).
     Resume,
     /// Open the dashboard in a browser (prints the URL when headless/SSH).
+    /// On a host with a hub service (a `hub.toml` beside the config) that is
+    /// the hub dashboard; on a worker-only host the worker's own small page.
+    /// Says which one it is.
     Ui {
-        /// Only print the URL.
+        /// Only print the URL (which page it is goes to stderr).
         #[arg(long)]
         print: bool,
     },
@@ -1990,10 +1993,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Ui { print } => {
-            let listen = load_config(&path)
-                .map(|c| c.listen)
-                .unwrap_or_else(|_| "127.0.0.1:7420".into());
-            println!("{}", atr::ui::run(&listen, print));
+            let target = atr::ui::target(&path);
+            println!("{}", atr::ui::run(&target, print));
+            if print {
+                // stdout stays the bare address for scripts.
+                eprintln!("{}", target.explain());
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Skills {
