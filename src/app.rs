@@ -859,6 +859,9 @@ impl Shared {
             .into_iter()
             .map(|r| r.task_key)
             .collect();
+        // One list of what is running (#247): the `running` field, the
+        // `running:` line of `atr status` and the running group all read it.
+        let mut running = status::running_keys(&tasks, &inflight_keys, &live_open);
         let mut open_by_key: HashMap<String, crate::db::RunRow> = HashMap::new();
         for r in self.db.open_runs().unwrap_or_default() {
             open_by_key.entry(r.task_key.clone()).or_insert(r);
@@ -873,17 +876,20 @@ impl Shared {
         for t in &tasks {
             if let Some(f) = opts.repo {
                 if !cfg.task_matches_repo(t, f) {
+                    // Another repo's task: in neither the list nor `running`.
+                    running.remove(&t.key);
                     continue;
                 }
             }
+            let live = running.contains(&t.key);
             if let Some(cut) = cutoff {
                 if let Some(u) = crate::rfc3339::parse(&t.updated) {
-                    if u < cut {
+                    // A task that is running now is never too old to show.
+                    if u < cut && !live {
                         continue;
                     }
                 }
             }
-            let live = status::is_live(&t.status, &t.key, &inflight_keys, &live_open);
             if let Some(day_cut) = opts.since_ts {
                 let fresh = crate::rfc3339::parse(&t.updated).is_some_and(|u| u >= day_cut);
                 let sticky = live || t.status == "queued" || t.status == "held";
@@ -1026,6 +1032,19 @@ impl Shared {
             });
         }
         let groups = status::assemble_groups(grouped);
+        // Shadow tasks among the running ones, from the same list: the
+        // in-memory map alone is empty in an `atr status` process.
+        let shadow_running: HashSet<&str> = inflight
+            .iter()
+            .filter(|(_, i)| i.shadow)
+            .map(|(k, _)| k.as_str())
+            .chain(
+                tasks
+                    .iter()
+                    .filter(|t| t.shadow && running.contains(&t.key))
+                    .map(|t| t.key.as_str()),
+            )
+            .collect();
         let mut v = json!({
             "version": crate::VERSION,
             "listen": cfg.listen,
@@ -1036,11 +1055,11 @@ impl Shared {
             "github_auth": crate::gh_token::status_json(&cfg, &self.config_path, Timestamp::now()),
             "telegram_health": crate::telegram_health::status_json(&cfg, &self.config_path, Timestamp::now()),
             "slack_health": crate::slack::health_status_json(&cfg, &self.config_path, Timestamp::now()),
-            "running": inflight.keys().cloned().collect::<Vec<_>>(),
+            "running": running,
             "providers": providers,
             "shadow": {
                 "enabled": cfg.shadow.enabled,
-                "inflight": inflight.values().filter(|i| i.shadow).count(),
+                "inflight": shadow_running.len(),
                 "max_parallel": cfg.shadow.max_parallel,
             },
             "repos": crate::dashboard::repo_rows(&cfg, &self.config_path),
@@ -2005,7 +2024,7 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         out.push('\n');
     }
     if let Some(hp) = v.get("hub_placement") {
-        for line in crate::hub::placement::status_lines(hp) {
+        for line in crate::served::hub_lines(hp) {
             out.push_str(&line);
             out.push('\n');
         }
@@ -2077,8 +2096,25 @@ fn check_exit(cli: &StatusCli, v: &Value) -> ExitCode {
     }
 }
 
+/// The snapshot `atr status` prints: this process's own, plus what only the
+/// serving process knows. On a hub that is the placement view (which worker
+/// is free or blocked, why an issue waits): it lives in the memory of `atr
+/// serve`, and this command's copy of it is always empty (#252).
+fn snapshot_for_command(shared: &Shared, cli: &StatusCli) -> Value {
+    let mut v = snapshot_for_cli(shared, cli);
+    let (hub, listen) = {
+        let cfg = crate::util::read_or_recover(&shared.config);
+        (cfg.hub.enabled, cfg.listen.clone())
+    };
+    if hub {
+        let served = crate::served::fetch(&listen, crate::served::TIMEOUT);
+        crate::served::overlay(&mut v, served, &listen);
+    }
+    v
+}
+
 fn print_status_once(shared: &Shared, cli: &StatusCli) -> Value {
-    let v = snapshot_for_cli(shared, cli);
+    let v = snapshot_for_command(shared, cli);
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
@@ -2380,6 +2416,174 @@ cli = "/bin/true"
             !text.contains("github auth:"),
             "GitHub not configured must not appear in status text:\n{text}"
         );
+        std::mem::forget(dir);
+    }
+
+    /// The `running:` names of the status text, as a list.
+    fn running_line(text: &str) -> Vec<String> {
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("running: "))
+            .unwrap_or_else(|| panic!("no running: line in\n{text}"));
+        if line == "(none)" {
+            return Vec::new();
+        }
+        line.split(", ").map(str::to_string).collect()
+    }
+
+    /// The keys under the `running (n)` section of the status text.
+    fn running_rows(text: &str) -> Vec<String> {
+        text.lines()
+            .skip_while(|l| !l.starts_with("running ("))
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+            .collect()
+    }
+
+    // #247: `atr status` is its own process, so nothing is in flight in its
+    // memory. The `running:` line read only that map and said `(none)` while
+    // the running section and the provider count, read from the state db,
+    // showed the task.
+    #[test]
+    fn status_running_line_and_running_section_are_one_list() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        // A run another process (the service) started: an open run with a
+        // live owner in the state db, nothing in this process's memory.
+        shared.db.upsert_task("reh-beta-22", "/repo", None).unwrap();
+        assert!(shared.db.claim_task("reh-beta-22").unwrap());
+        shared
+            .db
+            .start_run("reh-beta-22", "claude", "claude-sonnet-5-5")
+            .unwrap();
+        // Claimed, its run row not written yet.
+        shared.db.upsert_task("reh-beta-23", "/repo", None).unwrap();
+        assert!(shared.db.claim_task("reh-beta-23").unwrap());
+        shared.db.upsert_task("reh-beta-24", "/repo", None).unwrap();
+        assert!(crate::util::lock_or_recover(&shared.inflight).is_empty());
+
+        let v = shared.status_json();
+        assert_eq!(v["running"], json!(["reh-beta-22", "reh-beta-23"]), "{v}");
+        let mut listed: Vec<&str> = v["groups"]["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["key"].as_str().unwrap())
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["reh-beta-22", "reh-beta-23"]);
+        assert_eq!(v["providers"][0]["inflight"], 1, "{v}");
+
+        let text = format_status_table(&shared, None);
+        assert!(!text.contains("running: (none)"), "{text}");
+        assert_eq!(running_line(&text), ["reh-beta-22", "reh-beta-23"]);
+        assert!(text.contains("running (2)"), "{text}");
+        let mut rows = running_rows(&text);
+        rows.sort_unstable();
+        assert_eq!(rows, running_line(&text), "{text}");
+
+        // Finished: gone from both at once.
+        shared.db.set_status("reh-beta-23", "waiting").unwrap();
+        let text = format_status_table(&shared, None);
+        assert_eq!(running_line(&text), ["reh-beta-22"], "{text}");
+        assert_eq!(running_rows(&text), ["reh-beta-22"], "{text}");
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn status_running_line_follows_the_filters_of_the_list() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+        for name in ["app", "web"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let cfg = format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{root}/s.db"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app"
+path = "{root}/app"
+github = "acme/app"
+[[repo]]
+name = "web"
+path = "{root}/web"
+github = "acme/web"
+"#,
+            root = dir.path().display(),
+        );
+        let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
+        let parsed = crate::config::Config::from_raw(raw).unwrap();
+        let shared = Shared::from_config(dir.path().join("c.toml"), parsed).unwrap();
+        for (key, repo) in [("app-1", "app"), ("web-1", "web")] {
+            let path = dir.path().join(repo).display().to_string();
+            shared.db.upsert_task(key, &path, None).unwrap();
+            assert!(shared.db.claim_task(key).unwrap());
+            shared.db.start_run(key, "claude", "m").unwrap();
+        }
+        // Running for longer than the `--since` window.
+        shared
+            .db
+            .set_timestamps("app-1", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z")
+            .unwrap();
+
+        let all = format_status_table(&shared, None);
+        assert_eq!(running_line(&all), ["app-1", "web-1"], "{all}");
+
+        let web = format_status_table(&shared, Some("web"));
+        assert_eq!(running_line(&web), ["web-1"], "{web}");
+        assert_eq!(running_rows(&web), ["web-1"], "{web}");
+
+        let recent = format_status_table_opts(
+            &shared,
+            &StatusCli {
+                since: Some(Duration::from_secs(3600)),
+                ..StatusCli::default()
+            },
+        );
+        assert_eq!(running_line(&recent), ["app-1", "web-1"], "{recent}");
+        let mut rows = running_rows(&recent);
+        rows.sort_unstable();
+        assert_eq!(rows, ["app-1", "web-1"], "{recent}");
+
+        // `--failed` hides the running section, not what is running.
+        let failed = format_status_table_opts(
+            &shared,
+            &StatusCli {
+                failed: true,
+                ..StatusCli::default()
+            },
+        );
+        assert_eq!(running_line(&failed), ["app-1", "web-1"], "{failed}");
+        assert!(!failed.contains("running ("), "{failed}");
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn status_counts_a_running_shadow_task_without_the_in_memory_map() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("shadow-1", "/repo", None).unwrap();
+        shared.db.mark_shadow("shadow-1").unwrap();
+        assert!(shared.db.claim_task("shadow-1").unwrap());
+        shared.db.start_run("shadow-1", "claude", "m").unwrap();
+        shared.db.upsert_task("plain-1", "/repo", None).unwrap();
+        assert!(shared.db.claim_task("plain-1").unwrap());
+        let v = shared.status_json();
+        assert_eq!(v["running"], json!(["plain-1", "shadow-1"]), "{v}");
+        assert_eq!(v["shadow"]["inflight"], 1, "{v}");
         std::mem::forget(dir);
     }
 
@@ -2783,6 +2987,121 @@ cli = "/bin/true"
         let d = combo.find("done (").expect(&combo);
         assert!(f < d, "{combo}");
         assert!(!combo.contains("running ("), "{combo}");
+        std::mem::forget(dir);
+    }
+
+    /// A hub's `Shared` as the `atr status` command opens it: its own, empty
+    /// placement memo, and `listen` where the serving process would answer.
+    fn hub_command_shared(dir: &tempfile::TempDir, listen: &str) -> Arc<Shared> {
+        std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+        let cfg = format!(
+            r#"
+listen = "{listen}"
+state_db = "{root}/s.db"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[hub]
+enabled = true
+[[worker]]
+name = "w1"
+status_url = "http://127.0.0.1:1/status"
+"#,
+            root = dir.path().display(),
+        );
+        let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
+        let parsed = crate::config::Config::from_raw(raw).unwrap();
+        Shared::from_config(dir.path().join("c.toml"), parsed).unwrap()
+    }
+
+    // #252: the hub's placement view lives in the memory of `atr serve`. The
+    // command printed none of it; now it asks the serving process.
+    #[test]
+    fn status_command_on_a_hub_prints_the_serving_process_hub_lines() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let served = json!({
+            "version": "served",
+            "hub_placement": {
+                "workers": [
+                    {"name": "w1", "state": "coding_busy", "reason": null, "running": 1,
+                     "compute": null},
+                    {"name": "w2", "state": "blocked", "reason": "GitHub intake off",
+                     "running": 0, "compute": null},
+                ],
+                "waiting": [{
+                    "issue": "acme/app#8",
+                    "reason": "no worker under limits (w1: busy (coding); w2: GitHub intake off)",
+                }],
+            },
+            "hub_routing": {"waiting": [{"issue": "acme/app#8", "tier": "normal"}]},
+        });
+        let (addr, server) = crate::served::testing::serve_once(served.to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let shared = hub_command_shared(&dir, &addr);
+        let cli = StatusCli::default();
+
+        let v = snapshot_for_command(&shared, &cli);
+        assert_eq!(server.join().unwrap(), "GET /status HTTP/1.1");
+        assert_eq!(v["hub_placement"], served["hub_placement"]);
+        assert_eq!(v["hub_routing"], served["hub_routing"]);
+        assert_eq!(
+            v["version"],
+            crate::VERSION,
+            "the rest is the command's own"
+        );
+        let text = format_status_table_from(&shared, &cli, &v);
+        for want in [
+            "hub workers: w1 coding_busy · w2 blocked (GitHub intake off)\n",
+            "hub waiting: acme/app#8 — no worker under limits \
+             (w1: busy (coding); w2: GitHub intake off)\n",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn status_command_on_a_hub_says_when_the_serving_process_does_not_answer() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let addr = crate::served::testing::closed_port();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = hub_command_shared(&dir, &addr);
+        let cli = StatusCli::default();
+        let v = snapshot_for_command(&shared, &cli);
+        let why = v["hub_placement"]["unread"].as_str().unwrap();
+        assert!(
+            why.starts_with(&format!("atr serve does not answer on {addr}: ")),
+            "{why}"
+        );
+        let text = format_status_table_from(&shared, &cli, &v);
+        assert!(
+            text.contains(&format!("hub workers: unknown ({why})\n")),
+            "{text}"
+        );
+        assert!(!text.contains("hub waiting:"), "{text}");
+        // The rest of the status is printed as before.
+        assert!(text.contains("running: (none)"), "{text}");
+        std::mem::forget(dir);
+    }
+
+    // Not a hub: the command asks nobody. `listen` here is a port that would
+    // hang the test if it did (it accepts and never answers).
+    #[test]
+    fn status_command_without_a_hub_reads_no_served_status() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.config.write().unwrap().listen = silent.local_addr().unwrap().to_string();
+        let v = snapshot_for_command(&shared, &StatusCli::default());
+        assert!(v["hub_placement"].is_null(), "{}", v["hub_placement"]);
+        assert!(silent.accept().is_err(), "nothing connected");
         std::mem::forget(dir);
     }
 
