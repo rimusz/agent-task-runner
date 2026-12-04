@@ -121,7 +121,45 @@ pub(super) async fn run_claimed_with_proof_timings(
     let base_branch = crate::output::base_branch(&cfg, &task);
     // Proof lanes name the PR head in the task key. Reset to that commit so
     // the index and worktree are the tree under test, not a newer base branch.
-    let start_rev = worktree::start_rev(&repo, &task.key, &base_branch);
+    let mut start_rev = worktree::start_rev(&repo, &task.key, &base_branch);
+    // A proof lane on a pull request whose key names no sha: ask GitHub. A
+    // merged or closed item is refused before any worktree is touched, and an
+    // open pull request gives the head the tree is reset to (#235).
+    let mut pr_head: Option<String> = None;
+    if ws_kind == crate::task::WorkspaceKind::Git && !assistant && !cfg.dry_run {
+        if let Some((slug, number)) = crate::proof_target::item_for(&cfg, &task) {
+            let (c2, p2, r2, k2) = (
+                cfg.clone(),
+                shared.config_path.clone(),
+                repo.clone(),
+                key.clone(),
+            );
+            let start = tokio::task::spawn_blocking(move || {
+                crate::proof_target::decide(&c2, &p2, &r2, &k2, &slug, number)
+            })
+            .await
+            .unwrap_or(crate::proof_target::Start::Base);
+            match start {
+                crate::proof_target::Start::Refuse(why) => {
+                    refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
+                    return Ok(());
+                }
+                crate::proof_target::Start::At(head) => {
+                    if crate::hub::proof_lane_sha_token(&task.key)
+                        .and_then(|t| worktree::resolve_commit(&repo, t))
+                        .is_none()
+                    {
+                        start_rev = head.clone();
+                        pr_head = Some(head);
+                    }
+                }
+                crate::proof_target::Start::Base => {}
+            }
+        }
+    }
+    // True when the tree was created or reset for this run, false when the
+    // task got its own earlier tree back as it was.
+    let mut fresh_tree = false;
     let wt = match ws_kind {
         crate::task::WorkspaceKind::None => {
             worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
@@ -149,6 +187,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             if let Some(w) = own_tree {
                 std::path::PathBuf::from(w)
             } else if task.role == crate::compare::ARM_ROLE {
+                fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
                 worktree::ensure_worktree(
                     &repo,
                     &cfg.worktree_root,
@@ -197,6 +236,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 // reuse the tree as-is, including detached HEAD. Reset only
                 // when this slot is going to a different task.
                 let keep = worktree::keep_pool_worktree(&dest, &key, &branch_prefix, existing_wt);
+                fresh_tree = !keep;
                 worktree::acquire_pool_worktree(
                     &repo,
                     &cfg.worktree_root,
@@ -209,6 +249,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                     false,
                 )?
             } else {
+                fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
                 worktree::ensure_worktree(
                     &repo,
                     &cfg.worktree_root,
@@ -219,6 +260,28 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     };
+    if ws_kind == crate::task::WorkspaceKind::Git {
+        if fresh_tree {
+            // `protect_tests` compares with the commit the tree started at.
+            // For a pull request head that is not the base branch, so it is
+            // written down; a tree reset to anything else drops the old note.
+            match pr_head.as_deref() {
+                Some(head) => {
+                    if let Err(e) = worktree::record_proof_start(&repo, &key, head) {
+                        tracing::warn!(task = %key, "could not record the proof start: {e:#}");
+                    }
+                    tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                }
+                None => worktree::clear_proof_start(&repo, &key),
+            }
+        } else if worktree::refresh_stale_index(&wt) {
+            tracing::info!(
+                task = %key,
+                worktree = %wt.display(),
+                "index only held stale blobs of files equal to HEAD; refreshed it"
+            );
+        }
+    }
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
     // in their own worktree config: they share the user's repo.
     let hardened = task.shadow || task.role == crate::compare::ARM_ROLE;
@@ -1438,6 +1501,26 @@ pub(super) async fn run_claimed_with_proof_timings(
         crate::compare::after_arm(&shared, &key);
     }
     shared.kick.notify_waiters();
+    Ok(())
+}
+
+/// Close a proof lane whose GitHub issue or pull request is already merged or
+/// closed (#235): no worktree, no run, no agent. The task ends `cancelled`
+/// with `why` as its reason, its messages stay unread, and nobody is pinged
+/// about work GitHub already closed. Tasks waiting on it are held as usual.
+fn refuse_finished_proof(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    key: &str,
+    task: &crate::db::Task,
+    why: &str,
+) -> Result<()> {
+    tracing::info!(task = %key, "proof lane refused: {why}");
+    shared.db.set_task_result(key, why, "", None)?;
+    shared.db.set_status(key, "cancelled")?;
+    let _ = shared.db.release_pool_slots(key);
+    crate::runnerlock::release_for_task(cfg, key);
+    notify_held_dependents(shared, cfg, key, task.shadow);
     Ok(())
 }
 

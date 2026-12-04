@@ -584,6 +584,12 @@ starts. A 401/503 is a token problem, not a fallback. Check the result with
 - **Both arms failed verify:** `K` is in `needs_attention` and both arm worktrees are kept (`atr tasks K-a`, `atr tasks K-b` show their paths). There is no PR.
 - **Arms fail at start with a `gh` error:** like shadow runs, arms run behind a read-only `gh` wrapper, which needs `[github] cli` to resolve to a real `gh`.
 
+## Proof lane was not started
+
+- **Task is `cancelled`, reason `Not started: pull request <owner/repo>#<n> is already merged.` (or `issue ... is already closed.`):** a proof lane (key ending `-ios` / `-android`, or a proof label) asks GitHub about its issue or pull request before every start. This one was merged or closed while the task waited, so there was nothing left to prove. atr made no worktree, ran no agent and sent no notify. Nothing to do; `atr gc --tasks` removes it with the other finished tasks. To prove it anyway, reopen the pull request or issue and `atr retry KEY`.
+- **A proof lane ran on the base branch, not the pull request head:** the log has `proof lane: could not ask GitHub about ...` or `... head ... is not available, starting at the base branch`. `gh` could not answer (token, network) or `git fetch <remote> refs/pull/<n>/head` failed in the repo checkout. Fix that (`atr doctor`, section 5), then `atr retry KEY`. An issue has no head commit, so a lane on an issue always starts at the base branch.
+- **`tests_modified` listed test files the agent never touched:** before v0.1.76 a run that fast-forwarded or merged the base branch was blamed for every test file the base branch had changed, and the check left those files staged (`MM` in `git status`, empty `git diff HEAD`). Both are fixed: base branch changes are not counted, the check stages nothing, and a tree left in that state is put right the next time its task runs. A tree you want to clean by hand: `git -C <worktree> read-tree HEAD`.
+
 ## Slot worktree had leftover changes
 
 After `atr cancel --force` a pool slot (`.atr/wt/<provider>-<n>`) may keep uncommitted edits. When the next task lands on the slot, atr saves them as a commit under `refs/atr/leftover/<slot>-<unix-ts>` in the repo (see the warning in the log; `git show <ref>` or `git branch rescue <ref>` to recover), then resets the slot. A live run's slot is never touched. Remove old refs with `git update-ref -d <ref>`.

@@ -1,0 +1,354 @@
+//! A proof lane and its GitHub pull request or issue (#235): refused when
+//! that is already merged or closed, and reset to the pull request head, not
+//! the base branch. Real `run_claimed`, a fake `gh` and a fake `claude`.
+
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const KEY: &str = "app-7-android";
+const OPEN_PR: &str = r#"{"state":"open","pull_request":{"merged_at":null}}"#;
+const MERGED_PR: &str = r#"{"state":"closed","pull_request":{"merged_at":"2026-12-03T17:06:00Z"}}"#;
+const CLOSED_ISSUE: &str = r#"{"state":"closed"}"#;
+
+fn git(cwd: &Path, args: &[&str]) {
+    let st = crate::util::git_command()
+        .current_dir(cwd)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?} in {}", cwd.display());
+}
+
+fn rev(cwd: &Path, name: &str) -> String {
+    worktree::resolve_commit(cwd, name).unwrap_or_else(|| panic!("no {name} in {}", cwd.display()))
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    repo: PathBuf,
+    shared: Arc<Shared>,
+    cfg: Config,
+    /// Tip of `develop`: `tests/check.sh` holds `DEVELOP`.
+    develop: String,
+    /// Head of pull request 7, only on the remote: `tests/check.sh` holds `PR`.
+    pr_head: String,
+}
+
+impl Fixture {
+    /// `verify_word` is what the verify command wants in `tests/check.sh`.
+    fn new(pool: bool, verify_word: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let seed = root.join("seed");
+        worktree::init_sample_repo(&seed).unwrap();
+        std::fs::create_dir_all(seed.join("tests")).unwrap();
+        std::fs::write(seed.join("tests/check.sh"), "DEVELOP\n").unwrap();
+        git(&seed, &["add", "tests/check.sh"]);
+        git(&seed, &["commit", "-m", "tests on develop"]);
+        git(&seed, &["branch", "-M", "develop"]);
+        let develop = rev(&seed, "HEAD");
+
+        let origin = root.join("origin.git");
+        git(
+            root,
+            &["clone", "--bare", "seed", &origin.display().to_string()],
+        );
+        // The pull request head lives on the remote alone, as on GitHub: a
+        // plain clone or fetch of the branches never brings it in.
+        git(&seed, &["checkout", "-b", "pr"]);
+        std::fs::write(seed.join("tests/check.sh"), "PR\n").unwrap();
+        git(&seed, &["commit", "-am", "pull request changes the test"]);
+        let pr_head = rev(&seed, "HEAD");
+        git(
+            &seed,
+            &["push", &origin.display().to_string(), "pr:refs/pull/7/head"],
+        );
+
+        let repo = root.join("app");
+        git(
+            root,
+            &[
+                "clone",
+                // A local clone copies every object, the head included.
+                "--no-local",
+                "--branch",
+                "develop",
+                &origin.display().to_string(),
+                "app",
+            ],
+        );
+        git(&repo, &["config", "user.email", "atr@example.test"]);
+        git(&repo, &["config", "user.name", "atr"]);
+        assert!(
+            worktree::resolve_commit(&repo, &pr_head).is_none(),
+            "the checkout must not have the pull request head yet"
+        );
+
+        let gh_dir = root.join("gh");
+        std::fs::create_dir_all(&gh_dir).unwrap();
+        let gh = root.join("fake-gh");
+        script(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+D='{d}'
+echo "$*" >> "$D/log"
+[ -e "$D/down" ] && {{ echo "error connecting to api.github.com" >&2; exit 1; }}
+case "$1 $2" in
+  "api repos/o/app/issues/7") cat "$D/issue.json" ;;
+  "api repos/o/app/pulls/7") cat "$D/pull.json" ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+"#,
+                d = gh_dir.display()
+            ),
+        );
+        std::fs::write(
+            gh_dir.join("pull.json"),
+            format!(r#"{{"state":"open","merged":false,"head":{{"sha":"{pr_head}"}}}}"#),
+        )
+        .unwrap();
+
+        let cli = root.join("fake-claude");
+        script(
+            &cli,
+            &format!(
+                r#"#!/bin/sh
+cat >/dev/null
+echo run >> '{runs}'
+echo '{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}'
+echo '{{"type":"result","subtype":"success","result":"proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#,
+                runs = root.join("claude-runs").display()
+            ),
+        );
+
+        std::fs::write(root.join("p.md"), "sys\n").unwrap();
+        let cfg_path = root.join("c.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{wt}"
+repo_path = "{repo}"
+repo_default_branch = "main"
+system_prompt_file = "{pf}"
+[host]
+enabled = false
+[cache]
+worktree_pool = {pool}
+[github]
+poll_interval = "60s"
+cli = "{gh}"
+[verify]
+enabled = true
+protect_tests = true
+commands = ["grep -q '^{verify_word}$' tests/check.sh"]
+[[repo]]
+name = "app"
+path = "{repo}"
+github = "o/app"
+base = "develop"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+                db = root.join("s.db").display(),
+                wt = root.join("wt").display(),
+                repo = repo.display(),
+                pf = root.join("p.md").display(),
+                gh = gh.display(),
+                cli = cli.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = crate::config::load_config(&cfg_path).unwrap();
+        let shared = Shared::from_config(cfg_path, cfg.clone()).unwrap();
+        Self {
+            dir,
+            repo,
+            shared,
+            cfg,
+            develop,
+            pr_head,
+        }
+    }
+
+    fn github_says(&self, issue_json: &str) {
+        std::fs::write(self.dir.path().join("gh/issue.json"), issue_json).unwrap();
+    }
+
+    fn gh_log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("gh/log")).unwrap_or_default()
+    }
+
+    fn claude_runs(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("claude-runs"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// Queue one message and run the task the way the dispatcher does after
+    /// its claim.
+    async fn run(&self, message: &str) -> crate::db::Task {
+        let db = &self.shared.db;
+        db.upsert_task(KEY, &self.repo.display().to_string(), Some(7))
+            .unwrap();
+        db.enqueue_message(KEY, message, "github").unwrap();
+        db.set_status(KEY, "running").unwrap();
+        let provider = self.cfg.provider("claude").unwrap().clone();
+        run_claimed(self.shared.clone(), KEY.into(), provider)
+            .await
+            .unwrap();
+        db.get_task(KEY).unwrap().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn proof_lane_on_a_merged_or_closed_item_is_refused_before_anything_starts() {
+    for (answer, why) in [
+        (
+            MERGED_PR,
+            "Not started: pull request o/app#7 is already merged.",
+        ),
+        (
+            CLOSED_ISSUE,
+            "Not started: issue o/app#7 is already closed.",
+        ),
+    ] {
+        let fx = Fixture::new(true, "PR");
+        fx.github_says(answer);
+        let t = fx.run("prove pull request 7").await;
+
+        assert_eq!(t.status, "cancelled", "{t:?}");
+        assert_eq!(t.result_text, why);
+        assert_eq!(t.worktree, None, "no worktree may be handed out: {t:?}");
+        assert!(
+            !fx.dir.path().join("wt").exists(),
+            "no worktree may be created for a refused lane"
+        );
+        assert_eq!(fx.claude_runs(), 0, "the agent must not start");
+        assert!(
+            fx.shared.db.list_runs(Some(KEY)).unwrap().is_empty(),
+            "a refused lane has no run"
+        );
+        assert_eq!(
+            fx.shared.db.pending_messages(KEY).unwrap().len(),
+            1,
+            "the brief stays unread"
+        );
+        // One call: a finished item never needs its head.
+        assert_eq!(fx.gh_log().trim(), "api repos/o/app/issues/7");
+        let status = fx.shared.status_json();
+        let failing = status["groups"]["failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "{status}");
+        assert_eq!(failing[0]["key"], KEY);
+        assert_eq!(failing[0]["status"], "cancelled");
+        assert_eq!(failing[0]["why"], why);
+    }
+}
+
+#[tokio::test]
+async fn proof_lane_on_an_open_pull_request_runs_at_its_head_not_the_base_branch() {
+    for pool in [true, false] {
+        // The check passes only on the pull request's own test file. At the
+        // base branch it fails, which is what a lane on the wrong tree got.
+        let fx = Fixture::new(pool, "PR");
+        fx.github_says(OPEN_PR);
+        let t = fx.run("prove pull request 7").await;
+
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(
+            fx.shared.db.last_run_outcome(KEY).unwrap().as_deref(),
+            Some("success"),
+            "pool={pool}"
+        );
+        assert_eq!(fx.claude_runs(), 1);
+        let wt = PathBuf::from(t.worktree.clone().expect("worktree"));
+        assert_eq!(
+            rev(&wt, "HEAD"),
+            fx.pr_head,
+            "pool={pool}: tree is at the head"
+        );
+        assert_ne!(fx.pr_head, fx.develop);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tests/check.sh")).unwrap(),
+            "PR\n"
+        );
+        assert_eq!(
+            worktree::baseline_rev(&wt, KEY, "develop"),
+            fx.pr_head,
+            "pool={pool}: protect_tests compares with the head, not develop"
+        );
+        let log = fx.gh_log();
+        assert!(log.contains("api repos/o/app/issues/7"), "{log}");
+        assert!(log.contains("api repos/o/app/pulls/7"), "{log}");
+
+        // The pull request merges while the task waits. A follow-up turn is a
+        // start too, and is refused the same way.
+        fx.github_says(MERGED_PR);
+        let t = fx.run("one more round").await;
+        assert_eq!(t.status, "cancelled", "pool={pool}: {t:?}");
+        assert_eq!(
+            t.result_text,
+            "Not started: pull request o/app#7 is already merged."
+        );
+        assert_eq!(fx.claude_runs(), 1, "pool={pool}: no second agent run");
+    }
+}
+
+#[tokio::test]
+async fn proof_lane_starts_at_the_base_branch_when_github_cannot_be_asked() {
+    let fx = Fixture::new(true, "DEVELOP");
+    fx.github_says(OPEN_PR);
+    std::fs::write(fx.dir.path().join("gh/down"), "").unwrap();
+    let t = fx.run("prove pull request 7").await;
+
+    assert_eq!(t.status, "waiting", "{t:?}");
+    assert_eq!(fx.claude_runs(), 1, "an outage must not stop the lane");
+    let wt = PathBuf::from(t.worktree.clone().expect("worktree"));
+    assert_eq!(rev(&wt, "HEAD"), fx.develop);
+    assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), "develop");
+}
+
+#[tokio::test]
+async fn open_issue_proof_lane_starts_at_the_base_branch_with_one_github_call() {
+    let fx = Fixture::new(true, "DEVELOP");
+    fx.github_says(r#"{"state":"open"}"#);
+    let t = fx.run("prove issue 7").await;
+
+    assert_eq!(t.status, "waiting", "{t:?}");
+    let wt = PathBuf::from(t.worktree.clone().expect("worktree"));
+    assert_eq!(rev(&wt, "HEAD"), fx.develop);
+    assert_eq!(fx.gh_log().trim(), "api repos/o/app/issues/7");
+}
+
+/// A task that is not a proof lane is never checked: its issue may be closed
+/// by the very pull request it opens.
+#[tokio::test]
+async fn coding_task_is_not_asked_about_on_github() {
+    let fx = Fixture::new(true, "DEVELOP");
+    fx.github_says(CLOSED_ISSUE);
+    let key = "app-7";
+    let db = &fx.shared.db;
+    db.upsert_task(key, &fx.repo.display().to_string(), Some(7))
+        .unwrap();
+    db.enqueue_message(key, "fix it", "github").unwrap();
+    db.set_status(key, "running").unwrap();
+    let provider = fx.cfg.provider("claude").unwrap().clone();
+    run_claimed(fx.shared.clone(), key.into(), provider)
+        .await
+        .unwrap();
+    assert_eq!(fx.claude_runs(), 1);
+    assert_eq!(fx.gh_log(), "", "gh must not be called for a coding task");
+}
