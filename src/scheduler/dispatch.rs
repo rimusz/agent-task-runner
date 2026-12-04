@@ -62,6 +62,22 @@ fn note_slot_wait(shared: &Shared, key: &str, block: &crate::poolslots::SlotBloc
     );
 }
 
+/// Remember that `key` waits behind a full `[host]` slot cap. One INFO line
+/// when the wait starts (or moves to another cap), not one per tick (#249).
+fn note_host_slot_wait(shared: &Shared, key: &str, wait: &crate::slots::SlotWait) {
+    let mut map = crate::util::lock_or_recover(&shared.host_slot_wait);
+    if map.get(key).copied() == Some(wait.cap) {
+        return;
+    }
+    tracing::info!(
+        task = %key,
+        "{} ({}; it starts when a slot is free, another provider does not help)",
+        wait.reason(),
+        wait.setting()
+    );
+    map.insert(key.to_string(), wait.cap);
+}
+
 pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<()> {
     let keys = order_runnable(shared)?;
     if only.is_none() {
@@ -69,6 +85,11 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
         if !waits.is_empty() {
             waits.retain(|k, _| keys.iter().any(|r| r == k));
+        }
+        drop(waits);
+        let mut host_waits = crate::util::lock_or_recover(&shared.host_slot_wait);
+        if !host_waits.is_empty() {
+            host_waits.retain(|k, _| keys.iter().any(|r| r == k));
         }
     }
     let mut external_heavy: Option<u32> = None;
@@ -168,13 +189,15 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             continue;
         }
         let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
-        let slot_counts =
-            crate::slots::live_counts(&cfg, &shared.db, inflight.keys().map(String::as_str));
+        let slot_holders =
+            crate::slots::live_holders(&cfg, &shared.db, inflight.keys().map(String::as_str));
+        let slot_counts = slot_holders.counts();
         let slot = crate::slots::classify(&cfg, &task);
-        if let Some(reason) = crate::slots::wait_reason(&cfg.host, slot, &slot_counts) {
-            tracing::debug!(task = %key, reason = %reason, "host slot full; keeping queued");
+        if let Some(wait) = crate::slots::slot_wait(&cfg.host, slot, &slot_holders) {
+            note_host_slot_wait(shared, &key, &wait);
             continue;
         }
+        crate::util::lock_or_recover(&shared.host_slot_wait).remove(&key);
         // Heavy-run cap: atr coding runs plus live external heavy-job markers.
         if cfg.host.max_heavy > 0 && slot == crate::slots::TaskSlot::Coding {
             let external = *external_heavy

@@ -239,7 +239,7 @@ pub fn snapshot_period(
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let now = crate::clock::Clock::system().now();
     let host_tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
-    let (host, slot_counts, external_heavy) =
+    let (host, slot_holders, external_heavy) =
         crate::compute::host_status(crate::compute::HostStatusIn {
             cfg: &cfg,
             db: &shared.db,
@@ -291,7 +291,7 @@ pub fn snapshot_period(
                     &cfg,
                     t,
                     host_wait.as_deref(),
-                    &slot_counts,
+                    &slot_holders,
                     external_heavy,
                 ) {
                     j["reason"] = json!(why);

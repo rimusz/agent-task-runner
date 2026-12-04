@@ -52,6 +52,9 @@ pub struct Shared {
     /// Queued tasks the dispatcher found blocked on worktree pool slots:
     /// when to look again, and the reason already logged (#212).
     pub slot_wait: Mutex<HashMap<String, SlotWait>>,
+    /// Queued tasks the dispatcher found behind a full `[host]` slot cap, and
+    /// the cap already logged for each, so the wait is logged once (#249).
+    pub host_slot_wait: Mutex<HashMap<String, &'static str>>,
     /// `atr serve --role`, set once by [`serve`]. Unset (tests, CLI, TUI) reads as `Both`.
     pub role: std::sync::OnceLock<Role>,
     /// Last `/status` the hub read from each worker (hub dashboard, heartbeats).
@@ -210,6 +213,7 @@ impl Shared {
             http_bound: AtomicBool::new(false),
             swarm: Arc::new(crate::swarm::SwarmTracker::new()),
             slot_wait: Mutex::new(HashMap::new()),
+            host_slot_wait: Mutex::new(HashMap::new()),
             role: std::sync::OnceLock::new(),
             hub_view: crate::hub::dash::Cache::default(),
             shared_cfg: crate::shared_config::Runtime::default(),
@@ -831,7 +835,7 @@ impl Shared {
             })
             .unwrap_or_else(|| json!({"headline_min_input": cfg.cache.headline_min_input}));
         let host_tripped = *crate::util::lock_or_recover(&self.host_gate_tripped_at);
-        let (host, slot_counts, external_heavy) =
+        let (host, slot_holders, external_heavy) =
             crate::compute::host_status(crate::compute::HostStatusIn {
                 cfg: &cfg,
                 db: &self.db,
@@ -938,21 +942,24 @@ impl Shared {
                     String::new()
                 }
             };
-            if why.is_empty() && bucket == status::Bucket::Waiting {
-                if let Some(reason) =
-                    crate::scheduler::strict_wait_reason(&cfg, &self.db, &inflight, t, &clock)
-                {
-                    why = reason;
-                }
-            }
+            // Same order as the dispatcher: the host gate and the slot caps
+            // hold a task before any provider is picked, so a full slot is
+            // the reason even when its class list has no free provider (#249).
             if why.is_empty() && t.status == "queued" {
                 if let Some(reason) = crate::compute::queued_wait_reason(
                     &cfg,
                     t,
                     host_wait.as_deref(),
-                    &slot_counts,
+                    &slot_holders,
                     external_heavy,
                 ) {
+                    why = reason;
+                }
+            }
+            if why.is_empty() && bucket == status::Bucket::Waiting {
+                if let Some(reason) =
+                    crate::scheduler::strict_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
                     why = reason;
                 }
             }
@@ -1569,13 +1576,23 @@ pub fn print_tasks(
     Ok(())
 }
 
-/// Why a queued task is waiting for a worktree pool slot, if that is the
-/// reason it has not started (#212).
+/// Why a queued task has not started, when that is a slot: a full `[host]`
+/// slot cap (#249: `waiting for a testing slot: 1 of 1 in use by <task>`) or
+/// a held worktree pool slot (#212). In the dispatcher's order; a task that
+/// is still waiting on `after:` or a retry is not at the slot check yet.
 fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<String> {
     if t.status != "queued" {
         return None;
     }
     let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    if status::waiting_why(t).is_empty() {
+        let holders =
+            crate::slots::view_holders(cfg, &shared.db, inflight.keys().map(String::as_str));
+        let slot = crate::slots::classify(cfg, t);
+        if let Some(wait) = crate::slots::slot_wait(&cfg.host, slot, &holders) {
+            return Some(wait.reason());
+        }
+    }
     crate::scheduler::slot_wait_reason(
         cfg,
         &shared.db,
