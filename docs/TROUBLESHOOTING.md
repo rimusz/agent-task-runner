@@ -353,6 +353,8 @@ Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
 
 Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=nixer-app-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
 
+`WARN command timed out; killed, its output is dropped command=git fetch (+2 args)` and `WARN command exited but a process it left running holds its output pipe; returning what was written so far command=...` come from the short helper commands atr runs with a timeout (`ps`, `lsof`, `git`, `gh`, a CLI's `--version`). The first means the command was still running at its timeout and was killed. The second means the command finished but something it started is still running with its output open: atr used what was written and went on. `command=` is the program and its first argument only.
+
 ## 4. Service
 
 ```bash
