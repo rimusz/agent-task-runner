@@ -297,11 +297,12 @@ pub struct HostStatusIn<'a> {
 /// The full `/status` / dashboard `host` object: the gate (`waiting`),
 /// task-type `slots`, `heavy` runs (atr + external), live `compute` metrics,
 /// and the `limits` the hub projects placement against.
-pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots::SlotCounts, u32) {
+pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots::SlotHolders, u32) {
     let cfg = input.cfg;
     let snap = crate::host::sample();
     let now = std::time::Instant::now();
-    let counts = crate::slots::live_counts(cfg, input.db, input.inflight_keys);
+    let holders = crate::slots::view_holders(cfg, input.db, input.inflight_keys);
+    let counts = holders.counts();
     let external = external_jobs(&cfg.host);
     let extras = sample_extras(input.disk_path);
     let mut host = crate::host::status_value(&cfg.host, &snap, input.tripped_at, now);
@@ -355,16 +356,17 @@ pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots:
             host["line"] = serde_json::json!(format!("{line} · {}", extra_line.join(" · ")));
         }
     }
-    (host, counts, external.count)
+    (host, holders, external.count)
 }
 
-/// Why a queued task would wait right now (host gate, slot, heavy cap), as
-/// `waiting: …`. `host_wait` is the gate reason already computed for this view.
+/// Why a queued task would wait right now: the host gate or the heavy cap as
+/// `waiting: …`, a full slot as `waiting for a testing slot: 1 of 1 in use by
+/// <task>`. `host_wait` is the gate reason already computed for this view.
 pub fn queued_wait_reason(
     cfg: &crate::config::Config,
     task: &crate::db::Task,
     host_wait: Option<&str>,
-    counts: &crate::slots::SlotCounts,
+    holders: &crate::slots::SlotHolders,
     external: u32,
 ) -> Option<String> {
     let slot = crate::slots::classify(cfg, task);
@@ -374,10 +376,11 @@ pub fn queued_wait_reason(
     if let Some(r) = host_wait {
         return Some(format!("waiting: {r}"));
     }
-    if let Some(r) = crate::slots::wait_reason(&cfg.host, slot, counts) {
-        return Some(format!("waiting: {r}"));
+    if let Some(w) = crate::slots::slot_wait(&cfg.host, slot, holders) {
+        return Some(w.reason());
     }
-    heavy_wait_reason(&cfg.host, slot, counts.coding, external).map(|r| format!("waiting: {r}"))
+    heavy_wait_reason(&cfg.host, slot, holders.counts().coding, external)
+        .map(|r| format!("waiting: {r}"))
 }
 
 #[cfg(test)]

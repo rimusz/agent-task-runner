@@ -504,7 +504,10 @@ atr selfheal status --json
 a live task, or `held by` a finished one whose tree still has undelivered work
 (`--json` for scripts). A queued task that waits on those shows
 `waiting for a worktree slot: held by <task> (<reason>)` in `atr status` and as
-a `wait` line in `atr tasks`. `atr slots release <task>` frees a held slot: the
+a `wait` line in `atr tasks`. (A task behind a `[host]` slot cap such as
+`max_testing` shows `waiting for a testing slot: 1 of 1 in use by <task>` in
+the same two places; that is a different limit, see
+[CONFIG.md](CONFIG.md#host-resource-gate).) `atr slots release <task>` frees a held slot: the
 uncommitted and unpushed work is saved under
 `refs/atr/leftover/<slot>-<unix-ts>` first, then the tree is cleaned. The task
 keeps its status. A slot a live task is using is refused. See
@@ -521,7 +524,7 @@ reaper covers orphans after serve died.
 
 `atr tasks rm` deletes finished, failed, cancelled, or `needs_attention` work when there is no live run. Running and queued tasks are refused.
 
-`atr reset` is a full reset. It lists what it will remove and asks before doing it (`--yes`/`-y` skips the prompt; without a terminal it refuses unless you pass `--yes`; `--dry-run` only prints the list). It stops and uninstalls the service, then deletes only atr's own files: `~/.config/atr` (config, secrets, launcher), `~/.local/share/atr` (task database, logs, backups, inbox), `~/atr-work` (worktrees), `~/Library/Logs/atr` and `~/Library/Logs/atr.boot.err` on macOS, and the `skills/atr/` folders under `~/.claude`, `~/.cursor`, `~/.codex`, `~/.grok`, `~/.gemini` and `~/.config/opencode`. It never touches provider configs, your repos, or the `atr` binary; configured paths outside those dirs, or a dir that holds a watched repo, are listed as kept. Run `atr init` afterwards to set up again. Full flag list: `atr --help`. Service files and config edits: [CONFIG.md](CONFIG.md).
+`atr reset` is a full reset. It lists what it will remove and asks before doing it (`--yes`/`-y` skips the prompt; without a terminal it refuses unless you pass `--yes`; `--dry-run` only prints the list). It stops and uninstalls the service, then deletes only atr's own files: `~/.config/atr` (config, secrets, launcher), `~/.local/share/atr` (task database, logs, backups, inbox), `~/atr-work` (worktrees), `~/Library/Logs/atr` and `~/Library/Logs/atr.boot.err` (with `atr.hub.boot.err` and their `.1` files) on macOS, and the `skills/atr/` folders under `~/.claude`, `~/.cursor`, `~/.codex`, `~/.grok`, `~/.gemini` and `~/.config/opencode`. It never touches provider configs, your repos, or the `atr` binary; configured paths outside those dirs, or a dir that holds a watched repo, are listed as kept. Run `atr init` afterwards to set up again. Full flag list: `atr --help`. Service files and config edits: [CONFIG.md](CONFIG.md).
 
 ## Remote access
 

@@ -650,6 +650,14 @@ pub(crate) async fn run_cli_with_options(
         let _track = crate::runnerlock::RunTrack::start(cfg, task_key, inflight_pid.clone());
         let dir = crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command)?;
         let hook = format!("http://{}/hooks", cfg.listen.trim());
+        tracing::info!(
+            task = %task_key,
+            slot = task_slot(db, cfg, task_key),
+            provider = %provider.name,
+            program = %provider.cli.display(),
+            worktree = %worktree.display(),
+            "starting CLI (grok stdio session)"
+        );
         return crate::grok_stdio::run(
             db,
             provider,
@@ -688,7 +696,9 @@ pub(crate) async fn run_cli_with_options(
     }
     let mut atr_loop_flows = None;
     let mut proof_watch = None;
+    let mut slot = None;
     if let Ok(Some(task)) = db.get_task(task_key) {
+        slot = Some(crate::slots::classify(cfg, &task).as_str());
         if crate::deny::applies(cfg, &task) {
             crate::deny::apply_to_spec(
                 &provider.kind,
@@ -706,10 +716,15 @@ pub(crate) async fn run_cli_with_options(
             ));
         }
     }
+    // Every line of a run names its task (#251): two runs that start in the
+    // same second cannot be told apart by time.
     tracing::info!(
+        task = %task_key,
+        slot,
         provider = %provider.name,
         program = %spec.program.display(),
         args = ?display_args(&spec),
+        worktree = %worktree.display(),
         "starting CLI"
     );
 
@@ -756,7 +771,7 @@ pub(crate) async fn run_cli_with_options(
                     cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
                 }
                 Err(e) => {
-                    tracing::error!("shadow gh resolve: {e:#}");
+                    tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
                     anyhow::bail!("{e:#}");
                 }
             }
@@ -919,7 +934,7 @@ pub(crate) async fn run_cli_with_options(
                 .unwrap_or_default();
                 terminate(pid, cfg.kill_grace).await;
                 let _ = child.wait().await;
-                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
+                reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let _ = db.insert_event(
@@ -943,7 +958,12 @@ pub(crate) async fn run_cli_with_options(
         let until_beat = next_beat.saturating_duration_since(now);
         let until_cap = run_cap.saturating_sub(started.elapsed());
         if until_cap.is_zero() {
-            tracing::warn!(provider = %provider.name, run_id, "run wall-clock cap exceeded");
+            tracing::warn!(
+                task = %task_key,
+                provider = %provider.name,
+                run_id,
+                "run wall-clock cap exceeded"
+            );
             if let Some(h) = proof_scan.take() {
                 h.abort();
             }
@@ -963,7 +983,7 @@ pub(crate) async fn run_cli_with_options(
             .unwrap_or_default();
             terminate(pid, cfg.kill_grace).await;
             let _ = child.wait().await;
-            reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
+            reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
             let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok(finish(
@@ -1089,7 +1109,7 @@ pub(crate) async fn run_cli_with_options(
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        tracing::warn!("stdout read: {e}");
+                        tracing::warn!(task = %task_key, run_id, "stdout read: {e}");
                         break;
                     }
                 }
@@ -1160,6 +1180,7 @@ pub(crate) async fn run_cli_with_options(
                 }
                 let (outcome, class) = if !saw_output {
                     tracing::warn!(
+                        task = %task_key,
                         provider = %provider.name,
                         run_id,
                         "startup timeout; no first output"
@@ -1167,6 +1188,7 @@ pub(crate) async fn run_cli_with_options(
                     ("unavailable", ErrorClass::Unavailable)
                 } else {
                     tracing::warn!(
+                        task = %task_key,
                         provider = %provider.name,
                         run_id,
                         "heartbeat timeout; killing process group"
@@ -1185,7 +1207,7 @@ pub(crate) async fn run_cli_with_options(
                         }
                     }
                 }
-                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
+                reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 return Ok(finish(
@@ -1220,7 +1242,7 @@ pub(crate) async fn run_cli_with_options(
     .await
     .unwrap_or_default();
     let status = child.wait().await?;
-    reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
+    reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
     let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
     let code = status.code();
     let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1445,7 +1467,10 @@ fn apply_event(
             }
             if let Some(ratio) = cache_hit_ratio(kind, usage) {
                 tracing::info!(
+                    task = %task_key,
+                    provider,
                     kind,
+                    run_id,
                     hit = format!("{:.1}%", ratio * 100.0),
                     "cache-hit ratio"
                 );
@@ -1542,7 +1567,7 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
     buf.drain(..cut);
 }
 
-async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
+async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
     let alive: Vec<u32> = tokio::task::spawn_blocking(move || {
         snapshot
@@ -1563,7 +1588,11 @@ async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
     if alive.is_empty() {
         return;
     }
-    tracing::info!(n = alive.len(), "reaping leftover descendant processes");
+    tracing::info!(
+        task = %task_key,
+        n = alive.len(),
+        "reaping leftover descendant processes"
+    );
     for &p in &alive {
         if p == 0 || !crate::db::pid_alive(i64::from(p)) {
             continue;
@@ -1643,6 +1672,13 @@ fn last_lines(s: &str, n: usize) -> String {
         lines = lines.split_off(lines.len() - n);
     }
     lines.join("\n")
+}
+
+/// The host slot class of a task (`testing`, `coding`, `research`, `exempt`)
+/// for a log line; `None` (the field is left out) when there is no task row.
+fn task_slot(db: &Db, cfg: &Config, task_key: &str) -> Option<&'static str> {
+    let task = db.get_task(task_key).ok().flatten()?;
+    Some(crate::slots::classify(cfg, &task).as_str())
 }
 
 fn display_args(spec: &CommandSpec) -> Vec<String> {
@@ -2632,6 +2668,152 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
         .await
         .unwrap();
         assert_eq!(res.outcome, "success");
+    }
+
+    /// What this thread logs while the guard lives, `INFO` and up.
+    struct LogCapture {
+        buf: Arc<Mutex<Vec<u8>>>,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+
+    impl LogCapture {
+        fn start() -> Self {
+            use tracing_subscriber::fmt::MakeWriter;
+
+            #[derive(Clone)]
+            struct Buf(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Buf {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            impl<'a> MakeWriter<'a> for Buf {
+                type Writer = Buf;
+                fn make_writer(&'a self) -> Self::Writer {
+                    self.clone()
+                }
+            }
+
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(Buf(buf.clone()))
+                .with_max_level(tracing::Level::INFO)
+                .with_target(false)
+                .with_ansi(false)
+                .compact()
+                .finish();
+            LogCapture {
+                buf,
+                _guard: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.buf.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// #251: the `starting CLI` line and the cache-hit line name their task
+    /// (and the start line its slot), so two runs that start close together
+    /// can be told apart without guessing from the time.
+    #[tokio::test]
+    async fn starting_cli_and_cache_hit_lines_name_the_task_and_its_slot() {
+        let (_dir, db, cfg, provider, wt, files_dir, run_id, turn_id) = make_runner_test_env(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-log"}'
+echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":10,"cache_read_input_tokens":30,"output_tokens":5}}'
+"#,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        );
+        // A proof lane next to the plain task `t-1`. It is a dry run: its
+        // start line is written and no CLI is spawned.
+        let proof = "reh-alpha-40-ios";
+        db.upsert_task(proof, &wt.display().to_string(), Some(40))
+            .unwrap();
+        db.set_task_labels(proof, "proof").unwrap();
+        let proof_run = db.start_run(proof, "claude", "opus").unwrap();
+        let proof_turn = db.start_turn(proof_run, proof).unwrap();
+        let mut dry = cfg.clone();
+        dry.dry_run = true;
+
+        let logs = LogCapture::start();
+        for (cfg, key, run_id, turn_id) in [
+            (&dry, proof, proof_run, proof_turn),
+            (&cfg, "t-1", run_id, turn_id),
+        ] {
+            let res = run_cli_with_wakeup_grace(
+                &db,
+                cfg,
+                &provider,
+                &wt,
+                "hi",
+                None,
+                true,
+                run_id,
+                turn_id,
+                key,
+                Arc::new(Mutex::new(None)),
+                None,
+                None,
+                None,
+                true,
+                &files_dir,
+                &[],
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.outcome, "success", "{key}");
+        }
+        let logs = logs.text();
+
+        let starts: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("starting CLI"))
+            .collect();
+        assert_eq!(starts.len(), 2, "{logs}");
+        assert!(
+            starts[0].contains("INFO")
+                && starts[0].contains(" task=reh-alpha-40-ios ")
+                && starts[0].contains(" slot=\"testing\" ")
+                && starts[0].contains(" provider=claude "),
+            "{logs}"
+        );
+        assert!(
+            starts[1].contains(" task=t-1 ")
+                && starts[1].contains(" slot=\"coding\" ")
+                && starts[1].contains(&format!("worktree={}", wt.display())),
+            "{logs}"
+        );
+        // The other fields are still there.
+        assert!(
+            starts[1].contains(" program=") && starts[1].contains(" args=["),
+            "{logs}"
+        );
+
+        let hits: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("cache-hit ratio"))
+            .collect();
+        assert!(!hits.is_empty(), "{logs}");
+        for hit in &hits {
+            assert!(
+                hit.contains(" task=t-1 ")
+                    && hit.contains(" provider=\"claude\" ")
+                    && hit.contains(&format!(" run_id={run_id} "))
+                    && hit.contains("hit=\"75.0%\""),
+                "{logs}"
+            );
+        }
+        // No line of these two runs is without a task.
+        for line in logs.lines().filter(|l| !l.trim().is_empty()) {
+            assert!(line.contains(" task="), "a run line without a task: {line}");
+        }
     }
 }
 

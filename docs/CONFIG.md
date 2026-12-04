@@ -9,9 +9,40 @@ like secrets (`api_key`, `token`, `password`, …) are still refused, and
 start if a required setting is empty. `repo_path` (or `[[repo]]`) is required
 only when GitHub intake is on.
 
-Shipped example: [`config/example.toml`](../config/example.toml).
+Shipped example: [`config/example.toml`](../config/example.toml). It also
+holds commented examples of every hub key: the ones that go in `hub.toml`
+(`[hub]`, `[[worker]]`, `[hub.allowed_workers]`, `[hub.cost.*]`,
+`[hub.router]`, `[shared_config] serve`) and the ones that go in a worker's
+config (`[hub_report]`, `[shared_config] hub_url`, `[dashboard] worker_page`).
 `atr init` writes this file (or merges missing keys). Reload a running daemon
 with SIGHUP (`atr providers` edits do that) or `atr service restart`.
+
+### Service stderr file
+
+On macOS the LaunchAgent sends the service's stderr to
+`~/Library/Logs/atr.boot.err` (`atr.hub.boot.err` for the hub service). The
+file holds what atr prints before its log starts, for example why it could
+not start, and after that a copy of each line it logs. launchd never rotates
+it, so atr keeps it small itself:
+
+- Over 1 MiB, `atr serve` copies the last 1 MiB to `atr.boot.err.1`
+  (replacing the one before) and starts the file again, with one line at the
+  top that says so. It checks first thing at start, before the config is
+  read, and then once a minute. So the two files together stay near 2 MiB.
+- The launcher (`~/.config/atr/atr-serve.sh`) does the same before it starts
+  atr, for the file the plist names in `ATR_BOOT_LOG`. That covers a service
+  that cannot start atr at all.
+- `atr doctor` prints a `boot log` line per installed LaunchAgent with the
+  file's size (`boot log (hub)` for the hub's), and warns when it is over
+  2 MiB: the running atr is from before this limit, or the service is
+  stopped. `atr service restart` fixes the first.
+
+Nothing is set in the config for this. A LaunchAgent written by an older atr
+has no `ATR_BOOT_LOG`; the running `atr serve` still trims its own stderr
+file, and `atr service install` rewrites the plist and the launcher. On Linux
+the systemd unit sends stderr to the journal, which rotates itself: nothing
+is trimmed there. `[log] path` is separate and has its own rotation
+(`max_bytes`, `keep`).
 
 ## Plan usage (read-only)
 
@@ -38,6 +69,7 @@ One provider's failure is an `error` on that row only. Rows are cached in memory
 | Secrets | `~/.config/atr/shadow.env` (mode 0600). Never in the plist or config |
 | State DB | `~/.local/share/atr/state.db` (an existing `~/.config/atr/state.db` is reused) |
 | Logs | `[log] path` (macOS init uses `~/Library/Logs/atr/atr.log`) |
+| Service stderr (macOS) | `~/Library/Logs/atr.boot.err` (worker), `atr.hub.boot.err` (hub), each with one older part beside it as `.1`. See [Service stderr file](#service-stderr-file) |
 | Worktrees | `{worktree_root}/{repo}/.atr/wt/<provider>-<n>` (pool; or `{repo}/{task-key}` if `worktree_pool = false`) |
 | Hub config | `~/.config/atr/hub.toml` (the hub service; written by `atr service install`) |
 | Hub state DB | `~/.local/share/atr/hub/hub-state.db` (its own folder, never the worker's) |
@@ -325,12 +357,16 @@ enabled = true
 bind = "<tailscale-ip>"
 ```
 
-`public_url` (optional) is the link Telegram `/ui` sends, e.g.
-`public_url = "https://ai-stack.<tailnet>.ts.net/"`. Unset: atr tries
+`public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
 `tailscale serve status --json`, then falls back to the local URL. The key is
 read from the config of the process that runs the bot. On a host with two
 services that is the worker's `config.toml`: set it there, to the address of
 the hub dashboard.
+
+```toml
+[dashboard]
+public_url = "https://ai-stack.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
+```
 
 If `bind` is not the listen host, serve also tries an extra read-only listener
 on `{bind}:{port}` so submit/cancel stay on loopback.
@@ -1174,15 +1210,22 @@ tasks have started. These keys keep that in check:
 caps). The hub uses those for placement. The host line adds
 `heavy 2/3 (1 external)` when `max_heavy` is set or a marker is live. A held
 queued task's `why` in `atr status`, `/status`, and the dashboard's queued
-table names the reason (`waiting: CPU load …`, `waiting: coding slot full
-(3/3)`, `waiting: heavy runs full (…)`).
+table names the reason (`waiting: CPU load …`, `waiting for a coding slot: 3
+of 3 in use by <tasks>`, `waiting: heavy runs full (…)`).
 
 `max_total`, `max_testing`, `max_coding`, and `max_research` default to `0`,
 which does not limit concurrency, so an existing config keeps today's
 behaviour. A task that would pass a cap stays `queued` (it is not failed).
 `atr status` adds `host.slots` and, when any cap is set, a `slots …` fragment
-on the host line. A queued task's `why` names the full slot
-(`testing slot full (1/1)`).
+on the host line. A queued task's `why` names the full slot and the tasks in
+it: `waiting for a testing slot: 1 of 1 in use by app-40-ios` (the first three
+holders, then `and N more`; `waiting for a testing or coding slot: …` when
+`max_total` is the cap that is full). `atr tasks <key>` shows the same text
+as a `wait` line, and the serve log has one INFO line when the wait starts,
+with the setting: `waiting for a testing slot: 1 of 1 in use by app-40-ios
+([host] max_testing = 1; it starts when a slot is free, another provider does
+not help) task=app-41-android`. The cap is per host and per task type, so a
+free provider does not start the task.
 
 Research does **not** count against `max_total`. It is a light, API-bound
 turn (about the same steady RAM as one coding CLI, well under 1 GiB). Folding
@@ -1299,7 +1342,9 @@ mode](HUB.md) reads it. A stale lock is cleared as a side effect of that read.
 ### Hub mode (`[hub]` and `[[worker]]`)
 
 Opt-in. With `[hub]` absent or `enabled = false` nothing changes. Design,
-labels, fail path and follow-ups: [HUB.md](HUB.md).
+labels, fail path and follow-ups: [HUB.md](HUB.md). The same keys are in
+[`config/example.toml`](../config/example.toml) as commented lines, grouped by
+the file they go in (`hub.toml` or the worker's config).
 
 ```toml
 [hub]

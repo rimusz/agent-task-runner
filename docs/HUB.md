@@ -124,7 +124,12 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
 
 If nobody fits, the issue stays unclaimed (its intake label stays) and the
 hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
-m1: outside its daytime window)`. The hub's `/status` and `dashboard.json` carry
+m1: outside its daytime window)`. Only the workers that may take the issue
+are named with their own reason: those are what it waits for. Workers that
+`[hub.allowed_workers]` keeps off the repo close the line together (`…; not
+allowed for owner/repo coding: m1, rsmbp`), whatever state they are in, so a
+draining or busy worker the repo never uses does not read as the cause.
+The hub's `/status` and `dashboard.json` carry
 `hub_placement` (`workers` with state, reason, load, coding headroom;
 `waiting` issues with reasons), the hub dashboard shows the same under
 **Waiting**, and the hub's log has `hub: waiting` lines with the reason (one per poll).
@@ -132,6 +137,12 @@ m1: outside its daytime window)`. The hub's `/status` and `dashboard.json` carry
 `hub waiting: owner/repo#N — …` lines. Today `atr status` does not print them (#252): the reasons are kept in the serving process, and the command builds its own, empty copy. Until that is fixed read them from the hub's live `/status` (`hub_placement`), the hub dashboard, or the hub's log (`hub: waiting`). A worker that reports no compute (older atr)
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
+
+The hub log says a wait once, not on every poll: `hub: waiting` (with the
+reason) and `hub: cycle still open; not claiming again` are INFO lines when
+the wait starts and when its reason changes, then one reminder every 10
+minutes with `waited=<time>`. The passes in between log the same line at
+DEBUG (`RUST_LOG=debug`). `atr status` shows the current reason all the time.
 
 The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
@@ -159,13 +170,26 @@ worker's `/status` and skips one that would never start it:
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
 A proof worker that watches only one lane label gets only that lane. A worker
-whose `/status` has no `repos` list (older atr) is trusted as configured. The
+whose `/status` has no `repos` list (older atr) is trusted as configured. A
+worker that is draining, over its limits or has GitHub intake off still says
+`has no [[repo]] for owner/repo` (or `does not watch …`) for a repo it could
+never take, not its passing state. The
 reason (`no worker under limits (rsmbp: GitHub intake off; …)`) shows in
 `hub_placement` on the hub's `/status`, on the hub dashboard and in the hub's
 log; not yet in `atr status` (#252, see
 [Compute-aware placement](#compute-aware-placement)). Before this
 check such a lane was assigned, never acknowledged, and moved or released
 after `ack_timeout`.
+
+**A wait that waiting will not end** starts `no worker can take it (…)`
+instead of `no worker under limits (…)`: every worker is out for a reason that
+needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
+`GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
+…`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
+only busy, over a limit, behind a runner lock, short of provider quota or
+outside its daytime window keeps the old start. The hub dashboard counts the
+first kind as a problem (`Needs attention`, `1 issue cannot be taken by any
+machine: …`); it also counts a `Limited` machine (GitHub intake off) as one.
 
 **`[hub.allowed_workers]` is the policy on top.** A repo with a list is only
 ever placed on the workers in it, and waits when none can take it. A worker
@@ -218,7 +242,7 @@ The worker looks at its own task table every 2 seconds and sends one `POST <hub_
 
 A task gets one report per look, for the state it is in at that moment. An idle worker starts a new task inside the same 2 second look, so its first report is `start` and no `queue` is sent; on a busy worker the task waits and `queue` comes first. Whichever comes first is the ack for the lane: the hub reads `/status` and records the task.
 
-Only top-level work tasks are reported (no plan, review or compare-arm tasks, no chat sessions). The first report after a start is marked `boot`. If the hub does not answer, the worker keeps up to 100 task reports and retries every 15 seconds or `heartbeat_interval`, whichever is shorter. It logs one warning, then one line when the hub answers again. Nothing else on the worker waits for the hub.
+Only top-level work tasks are reported (no plan, review or compare-arm tasks, no chat sessions). The first report after a start is marked `boot`. If the hub does not answer, the worker keeps up to 100 task reports and retries every 15 seconds or `heartbeat_interval`, whichever is shorter. It logs one warning at the first failed report (`hub report failed: keeping task events from now on (up to 100) and retrying: ...`), then one line when the hub answers again, with the number of kept task reports that went out with that report: `hub report: the hub answers again, sent 3 kept event(s)`. Past 100 the oldest are dropped; that is logged once (`more than 100 task events are waiting for the hub, dropping the oldest`) and the line at the end names how many. While the hub is down, `pending_events` in `atr status --json` (`hub_report`) is the live count. Nothing else on the worker waits for the hub.
 
 On the hub (`POST /hub/report`):
 
