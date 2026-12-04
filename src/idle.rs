@@ -250,8 +250,17 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         assert!(listening(&format!("127.0.0.1:{port}")));
         assert!(listening(&format!("0.0.0.0:{port}")));
-        drop(l);
-        assert!(!listening(&format!("127.0.0.1:{port}")));
+        // The closed port must be one that never listened. This test used to
+        // drop `l` and ask for its port again, but a child that another test
+        // thread forks while `l` is open holds a copy of the listening socket
+        // until its exec, and for that moment the port still accepts (#276).
+        // The local port of a client connection is in use, so nobody else can
+        // bind it, and nothing ever listens on it.
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let closed = client.local_addr().unwrap().port();
+        assert_ne!(closed, port);
+        assert!(!listening(&format!("127.0.0.1:{closed}")));
+        assert!(!listening(&format!("0.0.0.0:{closed}")));
         assert!(!listening("not an address"));
     }
 

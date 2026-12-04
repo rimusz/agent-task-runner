@@ -184,11 +184,39 @@ fn task_labels(task: &Task) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The live tasks that take a slot, by class. Keys are sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotHolders {
+    pub testing: Vec<String>,
+    pub coding: Vec<String>,
+    pub research: Vec<String>,
+}
+
+impl SlotHolders {
+    pub fn counts(&self) -> SlotCounts {
+        SlotCounts {
+            testing: self.testing.len() as u32,
+            coding: self.coding.len() as u32,
+            research: self.research.len() as u32,
+        }
+    }
+}
+
 pub fn live_counts<'a>(
     cfg: &Config,
     db: &Db,
     inflight_keys: impl IntoIterator<Item = &'a str>,
 ) -> SlotCounts {
+    live_holders(cfg, db, inflight_keys).counts()
+}
+
+/// Which live tasks take a slot: this process's in-flight tasks plus the
+/// open runs of every owner that is still alive.
+pub fn live_holders<'a>(
+    cfg: &Config,
+    db: &Db,
+    inflight_keys: impl IntoIterator<Item = &'a str>,
+) -> SlotHolders {
     let mut keys = HashSet::new();
     for key in inflight_keys {
         keys.insert(key.to_string());
@@ -198,23 +226,77 @@ pub fn live_counts<'a>(
             keys.insert(run.task_key);
         }
     }
-    let mut counts = SlotCounts::default();
+    holders_of(cfg, db, keys)
+}
+
+/// [`live_holders`] for a view (`atr status`, `atr tasks`, the dashboard).
+/// It also counts a task that a live process has claimed and not opened a
+/// run for yet (#249). The serve process has that task in its in-flight map,
+/// but `atr status` runs in its own process and cannot see that map: without
+/// this, a task that is still preparing its worktree holds a slot the CLI
+/// does not show, and the task waiting behind it has no reason.
+pub fn view_holders<'a>(
+    cfg: &Config,
+    db: &Db,
+    inflight_keys: impl IntoIterator<Item = &'a str>,
+) -> SlotHolders {
+    let mut keys = HashSet::new();
+    for key in inflight_keys {
+        keys.insert(key.to_string());
+    }
+    if let Ok(runs) = db.live_open_runs(None) {
+        for run in runs {
+            keys.insert(run.task_key);
+        }
+    }
+    if let Ok(tasks) = db.list_tasks() {
+        for t in tasks {
+            if t.status == "running"
+                && !keys.contains(&t.key)
+                && db.task_owner_alive(&t.key).unwrap_or(false)
+            {
+                keys.insert(t.key);
+            }
+        }
+    }
+    holders_of(cfg, db, keys)
+}
+
+fn holders_of(cfg: &Config, db: &Db, keys: HashSet<String>) -> SlotHolders {
+    let mut out = SlotHolders::default();
     for key in keys {
         let Ok(Some(task)) = db.get_task(&key) else {
             continue;
         };
         match classify(cfg, &task) {
-            TaskSlot::Testing => counts.testing += 1,
-            TaskSlot::Coding => counts.coding += 1,
-            TaskSlot::Research => counts.research += 1,
+            TaskSlot::Testing => out.testing.push(key),
+            TaskSlot::Coding => out.coding.push(key),
+            TaskSlot::Research => out.research.push(key),
             TaskSlot::Exempt => {}
         }
     }
-    counts
+    out.testing.sort();
+    out.coding.sort();
+    out.research.sort();
+    out
 }
 
-/// `None` means the task may start. A reason means it stays queued.
+/// `None` means the task may start. A reason means it stays queued. This is
+/// the short form from the counts alone; [`slot_wait`] names the holders.
 pub fn wait_reason(host: &HostConfig, slot: TaskSlot, counts: &SlotCounts) -> Option<String> {
+    full_cap(host, slot, counts).map(|(name, used, max)| format!("{name} slot full ({used}/{max})"))
+}
+
+/// The cap that is full for a task of this class: its name, the slots in
+/// use and the limit. The class cap is named before `max_total`.
+fn full_cap(
+    host: &HostConfig,
+    slot: TaskSlot,
+    counts: &SlotCounts,
+) -> Option<(&'static str, u32, u32)> {
+    let full = |name: &'static str, used: u32, max: u32| {
+        (max > 0 && used >= max).then_some((name, used, max))
+    };
     match slot {
         TaskSlot::Exempt => None,
         TaskSlot::Testing => full("testing", counts.testing, host.max_testing)
@@ -225,12 +307,72 @@ pub fn wait_reason(host: &HostConfig, slot: TaskSlot, counts: &SlotCounts) -> Op
     }
 }
 
-fn full(name: &str, used: u32, max: u32) -> Option<String> {
-    if max > 0 && used >= max {
-        Some(format!("{name} slot full ({used}/{max})"))
-    } else {
-        None
+/// A `[host]` slot cap that keeps a task queued, with the tasks in the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotWait {
+    /// `testing`, `coding`, `research`, or `total` (testing plus coding).
+    pub cap: &'static str,
+    pub used: u32,
+    pub max: u32,
+    /// The live tasks that count against the cap, sorted.
+    pub holders: Vec<String>,
+}
+
+/// How many holders a reason names before `and N more`.
+const HOLDERS_SHOWN: usize = 3;
+
+impl SlotWait {
+    /// `waiting for a testing slot: 1 of 1 in use by reh-alpha-40-ios`
+    pub fn reason(&self) -> String {
+        let what = match self.cap {
+            "total" => "testing or coding",
+            other => other,
+        };
+        let mut out = format!(
+            "waiting for a {what} slot: {} of {} in use",
+            self.used, self.max
+        );
+        if !self.holders.is_empty() {
+            let shown: Vec<&str> = self
+                .holders
+                .iter()
+                .take(HOLDERS_SHOWN)
+                .map(String::as_str)
+                .collect();
+            out.push_str(&format!(" by {}", shown.join(", ")));
+            if self.holders.len() > HOLDERS_SHOWN {
+                out.push_str(&format!(" and {} more", self.holders.len() - HOLDERS_SHOWN));
+            }
+        }
+        out
     }
+
+    /// The setting that decides it: `[host] max_testing = 1`.
+    pub fn setting(&self) -> String {
+        format!("[host] max_{} = {}", self.cap, self.max)
+    }
+}
+
+/// `None` means the task may start. Otherwise the full cap and who is in it.
+pub fn slot_wait(host: &HostConfig, slot: TaskSlot, holders: &SlotHolders) -> Option<SlotWait> {
+    let (cap, used, max) = full_cap(host, slot, &holders.counts())?;
+    let names = match cap {
+        "testing" => holders.testing.clone(),
+        "coding" => holders.coding.clone(),
+        "research" => holders.research.clone(),
+        _ => {
+            let mut all = holders.testing.clone();
+            all.extend(holders.coding.iter().cloned());
+            all.sort();
+            all
+        }
+    };
+    Some(SlotWait {
+        cap,
+        used,
+        max,
+        holders: names,
+    })
 }
 
 /// Which host slot a hub assignment needs.
@@ -707,5 +849,74 @@ kind = "claude"
         let text = format_status_slots(&capped).unwrap();
         assert!(text.contains("testing 1/1"), "{text}");
         assert!(text.contains("total 3/3"), "{text}");
+    }
+
+    /// #249: the plain reason names who is in the way.
+    #[test]
+    fn slot_wait_names_the_cap_the_count_and_the_holders() {
+        let mut host = HostConfig {
+            max_testing: 1,
+            ..HostConfig::default()
+        };
+        let keys = |list: &[&str]| list.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let mut holders = SlotHolders {
+            testing: keys(&["reh-alpha-40-ios"]),
+            ..SlotHolders::default()
+        };
+        let w = slot_wait(&host, TaskSlot::Testing, &holders).unwrap();
+        assert_eq!(
+            w.reason(),
+            "waiting for a testing slot: 1 of 1 in use by reh-alpha-40-ios"
+        );
+        assert_eq!(w.setting(), "[host] max_testing = 1");
+        // Same cap, the count-only short form.
+        assert_eq!(
+            wait_reason(&host, TaskSlot::Testing, &holders.counts()).as_deref(),
+            Some("testing slot full (1/1)")
+        );
+        // Other classes are not behind the testing cap.
+        assert_eq!(slot_wait(&host, TaskSlot::Coding, &holders), None);
+        assert_eq!(slot_wait(&host, TaskSlot::Research, &holders), None);
+        assert_eq!(slot_wait(&host, TaskSlot::Exempt, &holders), None);
+
+        // More holders than fit: the first three, then how many more.
+        host.max_coding = 5;
+        holders.coding = keys(&["c1", "c2", "c3", "c4", "c5"]);
+        let w = slot_wait(&host, TaskSlot::Coding, &holders).unwrap();
+        assert_eq!(
+            w.reason(),
+            "waiting for a coding slot: 5 of 5 in use by c1, c2, c3 and 2 more"
+        );
+        assert_eq!(w.setting(), "[host] max_coding = 5");
+
+        // `max_total` is testing plus coding, named only when the class cap has room.
+        let host = HostConfig {
+            max_total: 2,
+            ..HostConfig::default()
+        };
+        let holders = SlotHolders {
+            testing: keys(&["t-ios"]),
+            coding: keys(&["code-1"]),
+            research: keys(&["r1"]),
+        };
+        let w = slot_wait(&host, TaskSlot::Testing, &holders).unwrap();
+        assert_eq!(
+            w.reason(),
+            "waiting for a testing or coding slot: 2 of 2 in use by code-1, t-ios"
+        );
+        assert_eq!(w.setting(), "[host] max_total = 2");
+        assert_eq!(slot_wait(&host, TaskSlot::Research, &holders), None);
+
+        // Research has its own cap.
+        let host = HostConfig {
+            max_research: 1,
+            ..HostConfig::default()
+        };
+        assert_eq!(
+            slot_wait(&host, TaskSlot::Research, &holders)
+                .unwrap()
+                .reason(),
+            "waiting for a research slot: 1 of 1 in use by r1"
+        );
     }
 }

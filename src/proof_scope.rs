@@ -513,6 +513,8 @@ fn fallback_all(scope: &Scope, note: &str) -> Decision {
 }
 
 pub struct PrepareOpts<'a> {
+    /// Task key, for the log lines only.
+    pub key: &'a str,
     pub repo: &'a str,
     pub labels: &'a str,
     pub body: &'a str,
@@ -548,7 +550,7 @@ pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
                 Some(slug) => match fetch_pr_files(opts.cfg, opts.config_path, &slug, pr) {
                     Ok(list) => FileList::Known(list),
                     Err(e) => {
-                        tracing::info!("loop-flows could not list PR files: {e}");
+                        tracing::info!(task = %opts.key, "loop-flows could not list PR files: {e}");
                         FileList::Unreadable
                     }
                 },
@@ -566,7 +568,7 @@ pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
         scope: &scope,
     })?;
     if !decision.note.is_empty() {
-        tracing::info!("{}", decision.note);
+        tracing::info!(task = %opts.key, "{}", decision.note);
     }
     Ok(decision)
 }
@@ -1169,6 +1171,7 @@ cli = "/bin/true"
         let (cfg, cfg_path) = temp_cfg(dir.path());
         let repo = cfg.repo_path.display().to_string();
         let hit = prepare(PrepareOpts {
+            key: "acme-7-ios",
             repo: &repo,
             labels: "proof",
             body: "prove",
@@ -1183,6 +1186,7 @@ cli = "/bin/true"
         assert_eq!(hit.note, NOTE_FALLBACK_NO_HIT);
 
         let no_pr = prepare(PrepareOpts {
+            key: "acme-7-ios",
             repo: &repo,
             labels: "atr:test",
             body: "prove",
@@ -1197,6 +1201,7 @@ cli = "/bin/true"
         assert_eq!(no_pr.note, NOTE_FALLBACK_NO_PR);
 
         let gh = prepare(PrepareOpts {
+            key: "acme-7-ios",
             repo: &repo,
             labels: "proof",
             body: "prove",
@@ -1211,6 +1216,7 @@ cli = "/bin/true"
         assert_eq!(gh.note, NOTE_FALLBACK_GH);
 
         let ignored = prepare(PrepareOpts {
+            key: "acme-7-ios",
             repo: "/tmp/acme",
             labels: "proof",
             body: "",

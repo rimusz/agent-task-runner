@@ -104,6 +104,39 @@ pub(super) fn reject_secret_keys(unknown: &[UnknownKey]) -> Result<()> {
     Ok(())
 }
 
+/// The keys of every table an operator writes for a hub and its workers, as
+/// `(table, keys)`. `config/example.toml` and `docs/CONFIG.md` are checked
+/// against this list (`tests/readme.rs`, #259), so a new key here needs a
+/// line in both. A key that is itself a table (`[hub.router]`,
+/// `[hub.allowed_workers]`) is listed like any other.
+#[doc(hidden)]
+pub fn hub_table_fields() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![
+        ("hub", introspect::fields::<crate::hub_config::RawHub>()),
+        (
+            "hub.router",
+            introspect::fields::<crate::hub_config::RawHubRouter>(),
+        ),
+        (
+            "hub.cost",
+            introspect::fields::<crate::hub_config::RawCost>(),
+        ),
+        (
+            "worker",
+            introspect::fields::<crate::hub_config::RawWorker>(),
+        ),
+        (
+            "hub_report",
+            introspect::fields::<crate::hub_report::RawHubReport>(),
+        ),
+        (
+            "shared_config",
+            introspect::fields::<crate::shared_config::RawSharedConfig>(),
+        ),
+        ("dashboard", introspect::fields::<RawDashboard>()),
+    ]
+}
+
 /// Every field name any config table accepts (for "did you mean" hints).
 pub(super) fn known_field_names() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

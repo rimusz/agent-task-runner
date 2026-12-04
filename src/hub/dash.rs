@@ -33,6 +33,8 @@ const RECENT_HOURS: i64 = 24;
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
 const LOG_LINES: usize = 40;
+/// Issues named in the "cannot be taken" problem line; the rest are counted.
+const UNTAKEN_NAMED: usize = 3;
 
 /// The last `/status` read of one worker.
 #[derive(Debug, Clone, Default)]
@@ -324,13 +326,25 @@ pub fn waiting_reason(why: &str, machine: &str, name_of: &dyn Fn(&str) -> String
     w.to_string()
 }
 
-/// Why the hub has not placed an issue, in plain words.
+/// True for an issue the hub holds because no machine could take it even if
+/// all of them were idle: waiting does not end it (#254).
+pub fn nobody_can_take(reason: &str) -> bool {
+    reason.trim().starts_with(super::placement::NO_TAKER)
+}
+
+/// Why the hub has not placed an issue, in plain words. "yet" is only said
+/// for a wait that ends by itself (machines busy or over their limits).
 pub fn unplaced_reason(reason: &str) -> String {
     let r = reason.trim();
-    match r
-        .strip_prefix("no worker under limits (")
-        .and_then(|x| x.strip_suffix(')'))
-    {
+    let inner = |lead: &str| {
+        r.strip_prefix(lead)
+            .and_then(|x| x.strip_prefix(" ("))
+            .and_then(|x| x.strip_suffix(')'))
+    };
+    if let Some(inner) = inner(super::placement::NO_TAKER) {
+        return format!("no machine can take it: {inner}");
+    }
+    match inner("no worker under limits") {
         Some(inner) => format!("no machine can take it yet: {inner}"),
         None if r.is_empty() => "no machine can take it yet".into(),
         None => r.to_string(),
@@ -484,9 +498,39 @@ pub fn build(i: &Input<'_>) -> Value {
     }
 
     lane_rows(i, &when, &mut groups, &seen);
+    // Issues no machine could take even if all were idle (#254).
+    let mut untaken: Vec<String> = Vec::new();
     for (issue, reason) in i.waiting {
-        groups.waiting.push(unplaced_row(issue, reason));
+        let row = unplaced_row(issue, reason);
+        if nobody_can_take(reason) {
+            untaken.push(s(&row, "title").to_string());
+        }
+        groups.waiting.push(row);
     }
+    if !untaken.is_empty() {
+        let n = untaken.len();
+        let mut names = untaken
+            .iter()
+            .take(UNTAKEN_NAMED)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if n > UNTAKEN_NAMED {
+            names.push_str(&format!(" and {} more", n - UNTAKEN_NAMED));
+        }
+        problems.push(Problem {
+            fail: false,
+            text: if n == 1 {
+                format!("1 issue cannot be taken by any machine: {names}")
+            } else {
+                format!("{n} issues cannot be taken by any machine: {names}")
+            },
+        });
+    }
+    let limited = cards
+        .iter()
+        .filter(|c| c.get("state").and_then(Value::as_str) == Some("limited"))
+        .count();
 
     if i.intake_paused {
         problems.push(Problem {
@@ -530,10 +574,21 @@ pub fn build(i: &Input<'_>) -> Value {
             format!("{n} {many}")
         }
     };
+    // The two counts behind a "Needs attention" that is not about a machine
+    // being down are part of the one-line summary, only when there are any.
+    let extra = |n: usize, text: &str| {
+        if n == 0 {
+            String::new()
+        } else {
+            format!(", {n} {text}")
+        }
+    };
     let summary = format!(
-        "{up} of {expected} machines up · {} · {} · {}",
+        "{up} of {expected} machines up{} · {} · {}{} · {}",
+        extra(limited, "limited"),
         count(groups.running.len(), "task running", "tasks running"),
         format_args!("{} waiting", groups.waiting.len() + groups.held.len()),
+        extra(untaken.len(), "cannot be taken"),
         format_args!("{} stuck", groups.stuck.len()),
     );
     let sub = if all_down && !none {
@@ -694,13 +749,31 @@ fn worker_card(
                     "ok",
                     "under heavy load; new work waits until it calms down".into(),
                 ),
-                "GitHub intake off" => (
-                    "limited",
-                    "Limited",
-                    "info",
-                    "GitHub intake is off on this machine, so the hub cannot hand it work".into(),
-                ),
-                other => ("limited", "Limited", "info", other.to_string()),
+                // Up, but the hub can give it nothing until someone changes
+                // that: not "All good" (#254).
+                "GitHub intake off" => {
+                    problems.push(Problem {
+                        fail: false,
+                        text: format!(
+                            "GitHub intake is off on {}, so the hub cannot hand it work",
+                            w.name
+                        ),
+                    });
+                    (
+                        "limited",
+                        "Limited",
+                        "warn",
+                        "GitHub intake is off on this machine, so the hub cannot hand it work"
+                            .into(),
+                    )
+                }
+                other => {
+                    problems.push(Problem {
+                        fail: false,
+                        text: format!("{} cannot take work: {other}", w.name),
+                    });
+                    ("limited", "Limited", "warn", other.to_string())
+                }
             },
         }
     };

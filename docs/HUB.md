@@ -124,12 +124,23 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
 
 If nobody fits, the issue stays unclaimed (its intake label stays) and the
 hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
-m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
+m1: outside its daytime window)`. Only the workers that may take the issue
+are named with their own reason: those are what it waits for. Workers that
+`[hub.allowed_workers]` keeps off the repo close the line together (`…; not
+allowed for owner/repo coding: m1, rsmbp`), whatever state they are in, so a
+draining or busy worker the repo never uses does not read as the cause.
+`atr status` prints `hub workers: …` and
 `hub waiting: owner/repo#N — …` lines, and `/status` / `dashboard.json` carry
 `hub_placement` (`workers` with state, reason, load, coding headroom;
 `waiting` issues with reasons). A worker that reports no compute (older atr)
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
+
+The hub log says a wait once, not on every poll: `hub: waiting` (with the
+reason) and `hub: cycle still open; not claiming again` are INFO lines when
+the wait starts and when its reason changes, then one reminder every 10
+minutes with `waited=<time>`. The passes in between log the same line at
+DEBUG (`RUST_LOG=debug`). `atr status` shows the current reason all the time.
 
 The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
@@ -157,11 +168,24 @@ worker's `/status` and skips one that would never start it:
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
 A proof worker that watches only one lane label gets only that lane. A worker
-whose `/status` has no `repos` list (older atr) is trusted as configured. The
+whose `/status` has no `repos` list (older atr) is trusted as configured. A
+worker that is draining, over its limits or has GitHub intake off still says
+`has no [[repo]] for owner/repo` (or `does not watch …`) for a repo it could
+never take, not its passing state. The
 reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
 limits (rsmbp: GitHub intake off; …)`) and in `hub_placement`. Before this
 check such a lane was assigned, never acknowledged, and moved or released
 after `ack_timeout`.
+
+**A wait that waiting will not end** starts `no worker can take it (…)`
+instead of `no worker under limits (…)`: every worker is out for a reason that
+needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
+`GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
+…`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
+only busy, over a limit, behind a runner lock, short of provider quota or
+outside its daytime window keeps the old start. The hub dashboard counts the
+first kind as a problem (`Needs attention`, `1 issue cannot be taken by any
+machine: …`); it also counts a `Limited` machine (GitHub intake off) as one.
 
 **`[hub.allowed_workers]` is the policy on top.** A repo with a list is only
 ever placed on the workers in it, and waits when none can take it. A worker

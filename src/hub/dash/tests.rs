@@ -308,6 +308,145 @@ drain = true
     assert_eq!(d["note"], "finishing its work; gets nothing new");
 }
 
+/// #254, the rehearsal: one machine is Limited (GitHub intake off) and two
+/// issues wait that no machine could take. The top line said "All good".
+#[test]
+fn a_limited_machine_and_issues_nobody_can_take_need_attention() {
+    let mut off = status(vec![]);
+    off["github_auth"] = json!({"level": "off", "configured": false});
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 1))
+        .snap("m1", up(off, 1));
+    // The Limited machine alone is already not "All good".
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "attention", "{}", v["overall"]);
+    assert_eq!(v["overall"]["headline"], "Needs attention");
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up, 1 limited · 0 tasks running · 0 waiting · 0 stuck"
+    );
+    assert_eq!(
+        v["overall"]["problems"],
+        json!([{"level": "warn",
+                "text": "GitHub intake is off on m1, so the hub cannot hand it work"}])
+    );
+    let m1 = card(&v, "m1");
+    assert_eq!(
+        (m1["word"].as_str(), m1["level"].as_str()),
+        (Some("Limited"), Some("warn"))
+    );
+
+    // Two issues nobody can take, and one that only waits for a busy machine.
+    f.waiting = vec![
+        (
+            "acme/reh-alpha#11".into(),
+            "no worker can take it (m1: GitHub intake off; \
+             not allowed for acme/reh-alpha coding: mini)"
+                .into(),
+        ),
+        (
+            "acme/reh-beta#11".into(),
+            "no worker can take it (mini: draining; not allowed for acme/reh-beta coding: m1)"
+                .into(),
+        ),
+        (
+            "acme/nixer-app#520".into(),
+            "no worker under limits (mini: busy (coding); m1: GitHub intake off)".into(),
+        ),
+    ];
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "attention");
+    assert_eq!(v["overall"]["headline"], "Needs attention");
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up, 1 limited · 0 tasks running · 3 waiting, 2 cannot be taken · 0 stuck"
+    );
+    let problems: Vec<&str> = v["overall"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            "GitHub intake is off on m1, so the hub cannot hand it work",
+            "2 issues cannot be taken by any machine: acme/reh-alpha #11, acme/reh-beta #11",
+        ]
+    );
+    // The rows say which wait ends by itself ("yet") and which does not.
+    let w = rows(&v, "waiting");
+    assert_eq!(
+        w[0]["reason"],
+        "no machine can take it: m1: GitHub intake off; not allowed for acme/reh-alpha coding: mini"
+    );
+    assert_eq!(
+        w[2]["reason"],
+        "no machine can take it yet: mini: busy (coding); m1: GitHub intake off"
+    );
+}
+
+#[test]
+fn an_issue_nobody_can_take_needs_attention_and_a_busy_wait_does_not() {
+    // Every machine is fine, the issue only waits for room: still all good.
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 1))
+        .snap("m1", up(status(vec![]), 1));
+    f.waiting = vec![(
+        "acme/nixer-app#520".into(),
+        "no worker under limits (mini: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
+    )];
+    let v = f.build();
+    assert_eq!(v["overall"]["headline"], "All good", "{}", v["overall"]);
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up · 0 tasks running · 1 waiting · 0 stuck"
+    );
+
+    // A draining machine is not a problem by itself; an issue only it may
+    // take is, for as long as it drains.
+    let mut f = Fix::new(
+        "[[worker]]\nname = \"leaving\"\nstatus_url = \"http://127.0.0.1:5/status\"\ndrain = true\n",
+    )
+    .snap("mini", up(status(vec![]), 1))
+    .snap("m1", up(status(vec![]), 1))
+    .snap("leaving", up(status(vec![]), 1));
+    assert_eq!(f.build()["overall"]["headline"], "All good");
+    f.waiting = vec![(
+        "acme/reh-beta#11".into(),
+        "no worker can take it (leaving: draining; not allowed for acme/reh-beta coding: mini, m1)"
+            .into(),
+    )];
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "attention");
+    assert_eq!(v["overall"]["headline"], "Needs attention");
+    assert_eq!(
+        v["overall"]["summary"],
+        "3 of 3 machines up · 0 tasks running · 1 waiting, 1 cannot be taken · 0 stuck"
+    );
+    assert_eq!(
+        v["overall"]["problems"],
+        json!([{"level": "warn",
+                "text": "1 issue cannot be taken by any machine: acme/reh-beta #11"}])
+    );
+
+    // Many: the first three are named, the rest counted.
+    f.waiting = (1..=5)
+        .map(|n| {
+            (
+                format!("acme/reh-beta#{n}"),
+                "no worker can take it (leaving: draining)".to_string(),
+            )
+        })
+        .collect();
+    let v = f.build();
+    assert_eq!(
+        v["overall"]["problems"][0]["text"],
+        "5 issues cannot be taken by any machine: \
+         acme/reh-beta #1, acme/reh-beta #2, acme/reh-beta #3 and 2 more"
+    );
+}
+
 #[test]
 fn machine_states_read_in_plain_words() {
     let mut auth = status(vec![]);
@@ -827,6 +966,14 @@ fn wording_helpers() {
     assert_eq!(wr("waiting on class atr:code"), "waiting on class atr:code");
 
     assert_eq!(unplaced_reason(""), "no machine can take it yet");
+    assert_eq!(
+        unplaced_reason("no worker can take it (m1: GitHub intake off)"),
+        "no machine can take it: m1: GitHub intake off"
+    );
+    assert!(nobody_can_take("no worker can take it (m1: draining)"));
+    assert!(!nobody_can_take(
+        "no worker under limits (m1: busy (coding))"
+    ));
     assert_eq!(unplaced_reason("something else"), "something else");
 
     assert_eq!(
@@ -884,8 +1031,10 @@ fn page_is_read_only() {
     assert!(PAGE.contains("data-theme"));
 }
 
+// Until #254 this machine left the top line on "All good": the hub can hand
+// it nothing until someone turns GitHub intake on, so it is a problem.
 #[test]
-fn a_machine_with_github_intake_off_is_limited_not_a_problem() {
+fn a_machine_with_github_intake_off_is_limited_and_needs_attention() {
     let mut off = status(vec![]);
     off["github_auth"]["level"] = json!("off");
     let v = Fix::new("")
@@ -898,7 +1047,8 @@ fn a_machine_with_github_intake_off_is_limited_not_a_problem() {
         c["note"],
         "GitHub intake is off on this machine, so the hub cannot hand it work"
     );
-    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+    assert_eq!(v["overall"]["level"], "attention", "{}", v["overall"]);
+    assert_eq!(v["overall"]["headline"], "Needs attention");
 }
 
 #[test]

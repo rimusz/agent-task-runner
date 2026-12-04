@@ -32,6 +32,7 @@ use crate::db::{Db, HubLane};
 use crate::hub_config::{IntakeKind, WorkerEntry};
 use crate::slots::SlotNeed;
 use anyhow::{Context, Result};
+use placement::WaitSay;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -156,6 +157,14 @@ enum FailKind {
     ReassignRequested,
 }
 
+/// The reason the wait memo keeps for an issue whose cycle is still open.
+const CYCLE_OPEN: &str = "cycle still open";
+
+/// How long a wait has held, in whole minutes, for a reminder line.
+fn waited(d: Duration) -> String {
+    crate::duration::format_duration(Duration::from_secs(d.as_secs() / 60 * 60))
+}
+
 fn short_sha(sha: &str) -> &str {
     let s = sha.trim();
     &s[..s.len().min(7)]
@@ -216,6 +225,11 @@ impl Hub<'_> {
     /// its own `/status` shows it would never start it: it does not watch its
     /// hand-over label on that repo. A proof worker that watches only one lane
     /// label keeps that lane. `ws[i]` is the worker behind `views[i]`.
+    ///
+    /// A worker that is out for now (draining, GitHub intake off, over its
+    /// limits) is checked as well: one that could never take this repo says
+    /// so, instead of naming a state that will pass (#253). Only a worker
+    /// `[hub.allowed_workers]` already keeps off the repo is left alone.
     fn block_unwatched(
         &self,
         ws: &[&WorkerEntry],
@@ -225,7 +239,7 @@ impl Hub<'_> {
         kind: &IntakeKind,
     ) {
         for (w, v) in ws.iter().zip(views.iter_mut()) {
-            if matches!(v.avail, Avail::Blocked(_)) {
+            if placement::is_not_allowed(&v.avail) {
                 continue;
             }
             let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
@@ -241,6 +255,13 @@ impl Hub<'_> {
                 watch_gap(st, repo, &w.lane_label("ios")),
                 watch_gap(st, repo, &w.lane_label("android")),
             ];
+            if matches!(v.avail, Avail::Blocked(_)) {
+                // Already out: only "watches neither lane" outranks its state.
+                if let [Some(why), Some(_)] = gaps {
+                    v.avail = Avail::Blocked(why);
+                }
+                continue;
+            }
             v.ios &= gaps[0].is_none();
             v.android &= gaps[1].is_none();
             if !v.ios && !v.android {
@@ -920,6 +941,40 @@ impl Hub<'_> {
         Ok(true)
     }
 
+    /// Log that no worker can take this issue now. The hub gets here on every
+    /// intake poll, so it is INFO only when the wait starts, when its reason
+    /// changes and once per [`placement::WAIT_REMIND`]; DEBUG otherwise (#255).
+    fn log_wait(&self, repo: &str, issue: i64, why: &str) {
+        match self.memo.say_wait(repo, issue, why) {
+            WaitSay::Started | WaitSay::Changed => {
+                tracing::info!(repo, issue, reason = %why, "hub: waiting")
+            }
+            WaitSay::Reminder(d) => {
+                tracing::info!(repo, issue, reason = %why, waited = %waited(d), "hub: waiting")
+            }
+            WaitSay::Quiet => tracing::debug!(repo, issue, reason = %why, "hub: waiting"),
+        }
+    }
+
+    /// Log that an issue still carries an intake label while its cycle runs.
+    /// Same rule as [`Hub::log_wait`].
+    fn log_cycle_open(&self, repo: &str, issue: i64) {
+        match self.memo.say_wait(repo, issue, CYCLE_OPEN) {
+            WaitSay::Started | WaitSay::Changed => {
+                tracing::info!(repo, issue, "hub: cycle still open; not claiming again")
+            }
+            WaitSay::Reminder(d) => tracing::info!(
+                repo,
+                issue,
+                waited = %waited(d),
+                "hub: cycle still open; not claiming again"
+            ),
+            WaitSay::Quiet => {
+                tracing::debug!(repo, issue, "hub: cycle still open; not claiming again")
+            }
+        }
+    }
+
     /// Decide and claim one issue. `Ok(false)` = waiting, or not claimed.
     fn claim(&self, repo: &str, issue: &HubIssue, statuses: &Statuses) -> Result<bool> {
         self.claim_with_intake(repo, issue, statuses, None)
@@ -972,11 +1027,7 @@ impl Hub<'_> {
                     let _ = self.maybe_wake(repo, issue.number);
                     return Ok(false);
                 }
-                tracing::info!(
-                    repo,
-                    issue = issue.number,
-                    "hub: cycle still open; not claiming again"
-                );
+                self.log_cycle_open(repo, issue.number);
                 return Ok(false);
             }
         }
@@ -1030,7 +1081,7 @@ impl Hub<'_> {
         };
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
-                let why = placement::wait_reason(&views, &names);
+                let why = placement::wait_line(&views, &names);
                 self.memo.note_wait(repo, issue.number, &why);
                 if let Some(t) = tier {
                     self.router_memo.note_wait(
@@ -1061,7 +1112,7 @@ impl Hub<'_> {
                         );
                     }
                 }
-                tracing::info!(repo, issue = issue.number, reason = %why, "hub: waiting");
+                self.log_wait(repo, issue.number, &why);
                 return Ok(false);
             }
             Decision::Assign(p) => {

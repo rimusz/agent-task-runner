@@ -311,11 +311,23 @@ status_url = "{rsmbp}"
     hub_tick(&hub, &memos, &gh, true).await;
     assert!(hub.shared.db.hub_lanes_for(NIXER, 23).unwrap().is_empty());
     assert_eq!(gh.labels(NIXER, 23), vec!["atr:code"]);
-    let placed = memos.placement.status_json().to_string();
+    // #253: the reason names mini and m1, which it waits for. laptop and
+    // rsmbp may never take nixer-app; laptop's GitHub intake being off is not
+    // why this issue waits, so it is not named with it.
+    let placed = memos.placement.status_json();
+    let why = placed["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == format!("{NIXER}#23"))
+        .and_then(|w| w["reason"].as_str())
+        .unwrap_or_else(|| panic!("no wait for #23 in {placed}"));
     assert!(
-        placed.contains("rsmbp: not allowed for acme/nixer-app coding"),
-        "{placed}"
+        why.contains("mini: busy (coding); m1: busy (coding); ")
+            && why.ends_with("not allowed for acme/nixer-app coding: laptop, rsmbp)"),
+        "{why}"
     );
+    assert!(!why.contains("GitHub intake off"), "{why}");
 
     // Every host polls GitHub with its own label list.
     for n in [&hub, &m1, &laptop, &rsmbp] {
