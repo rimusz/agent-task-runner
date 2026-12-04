@@ -154,6 +154,16 @@ json.dump({"kind": kind, "pid": pid, "args": args}, sys.stdout)
 sys.stdout.write("\n")
 PY
 
+# `grok usage <sid>`: what atr asks after every grok run that reported a
+# session. It is a lookup, not a run: answer at once in the real shape (Grok
+# Build 1.0.52), with the totals of the run above, whatever the behaviour
+# file says. It used to fall through and sleep, hold or stall a second time,
+# so a `success 5` task took ten seconds (#256).
+if [[ "$KIND" == "grok" && "${1:-}" == "usage" ]]; then
+  printf '{"sessionId":"%s","session":{"inputTokens":100,"outputTokens":12,"cachedReadTokens":90,"cacheCreationTokens":5,"costUsdTicks":40000000,"primaryModelId":"grok-4.7"}}\n' "${2:-}"
+  exit 0
+fi
+
 SESSION=""
 args=("$@")
 i=0
