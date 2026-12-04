@@ -68,6 +68,26 @@ atr doctor
 
 The coding CLIs atr drives (Claude, Codex, Cursor, Grok, Gemini, OpenCode and others) must be installed and signed in on that same host.
 
+## Headless Mac
+
+A Mac that nobody sits at (a Mini reached over SSH or Screen Sharing) needs one thing a Mac you log in to does not: **automatic login**.
+
+The two services, `dev.atr.serve` and `dev.atr.hub`, are LaunchAgents with `LimitLoadToSessionType = Aqua`. launchd loads them into the user's desktop session, because the coding CLIs keep their sign-in in the login keychain and only that session has it unlocked. After a reboot (a power cut, a macOS update) that session does not exist until the user logs in at the desktop. An SSH login does not count. Without automatic login nothing of atr runs after a reboot until someone logs in through the screen or Screen Sharing.
+
+Check whether automatic login is on:
+
+```bash
+defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser
+```
+
+It prints the user name when it is on. When it is off it prints an error that the key does not exist (`Could not find key 'autoLoginUser' …`, on older macOS `The domain/default pair … does not exist`) and exits 1. Turn it on in System Settings, Users & Groups, "Automatically log in as", for the user that runs atr. macOS does not offer it while FileVault is on.
+
+`atr doctor` reads the same key. With the services installed it prints a `desktop login` line: `ok` when automatic login is on for the user that runs atr, `warn` when it is off, set for another user, or cannot be read. On a Mac you log in to yourself the warning needs no fix: the services start when you log in.
+
+The rest of running atr on a Mac without a screen (which commands work over SSH, what `launchctl bootstrap` errors mean) is in [Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh).
+
+**What a restart does to a running task.** When launchd stops the worker (a reboot, a logout, `atr service restart --force`) it sends SIGTERM. `atr serve` then stops the agent CLI of every running task, with its child processes, releases the runner lock and exits. The task's worktree stays as it is, with the commits and the uncommitted edits the agent made. launchd starts the worker again (`KeepAlive`; after a reboot, at the next desktop login), and at start atr queues such a task again on the same worktree and session: `atr status` shows `interrupted by atr restart; resuming`, and the agent's next turn begins with a note that it was interrupted. Not every interrupted task is resumed, so look at `atr status` after a restart: a task that was not resumed shows `failed` or `needs_attention`. When atr resumes and when it does not is in [CONFIG.md](CONFIG.md#serve-restart-recovery); `[restart] resume = false` turns the automatic resume off. atr's own commands (`atr upgrade`, `atr service restart`, `atr service install`, `atr service upgrade`) never restart a worker that has work unless you pass `--force`. Details: [HOW-IT-WORKS.md](HOW-IT-WORKS.md) and [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
 ## Full agent deploy prompt
 
 Paste the prompt below into Claude Code, Codex, Cursor, or Grok on the machine that will run atr. The agent installs and configures atr end to end. **You** still sign in to each vendor CLI yourself; the prompt never asks for, handles, or prints API keys or tokens.
@@ -94,7 +114,7 @@ Deploy atr (https://github.com/rimusz/agent-task-runner) on this machine. Follow
 6. Make sure the background service is installed and running (init normally does this already):
    atr service install
    This installs two services: a worker (dev.atr.serve / atr.service) that runs tasks and a hub (dev.atr.hub / atr-hub.service) that serves the dashboard and assigns work. On a host that is a worker of a hub on another machine, run instead: atr service install --role worker
-   On headless Linux also run: sudo loginctl enable-linger "$USER" so they keep running after logout. On macOS the user must be logged in to the desktop (the LaunchAgents live in that session); on a Mac without a screen see docs/runbooks/HUB-MIGRATION.md#headless-mac-over-ssh.
+   On headless Linux also run: sudo loginctl enable-linger "$USER" so they keep running after logout. On macOS the user must be logged in to the desktop (the LaunchAgents live in that session); on a Mac without a screen automatic login must be on, or atr stays down after a reboot (check: defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser prints the user name; atr doctor warns with "desktop login" when it is off). See "Headless Mac" in docs/INSTALL.md and docs/runbooks/HUB-MIGRATION.md#headless-mac-over-ssh.
 
 7. Ask me which GitHub repos to watch, then add each one and list them:
    atr repos add <owner/name> --path <local-clone-path>

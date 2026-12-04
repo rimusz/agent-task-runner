@@ -492,6 +492,9 @@ atr service install --dry-run   # hub + worker services; prints what it would wr
 atr service install --role worker   # only the worker: a host whose hub is on another machine
 atr service restart             # worker first, hub last; refuses while the worker has work
 atr service restart --only hub  # never interrupts a task
+atr service upgrade --dry-run   # which installed service files this atr would write again; changes nothing
+atr service upgrade             # write them again and reload: worker first (only when idle), hub last
+atr service uninstall           # stop and remove both services and the .bak copy of each file
 atr service unsplit             # undo the move to two services, from its backup
 atr reset --dry-run
 atr tasks rm my-task --dry-run
@@ -526,6 +529,36 @@ reaper covers orphans after serve died.
 `atr skills install` writes the atr agent skill (`skills/atr/SKILL.md`) for each coding CLI installed on this machine: `~/.claude` (claude), `~/.cursor` (cursor-agent), `~/.codex` (codex), `~/.grok` (grok), `~/.gemini` (gemini) and `~/.config/opencode` (opencode). CLIs that aren't installed are skipped and their folders aren't created. Config files are never touched. `atr init` does the same. `atr upgrade` and `atr rollback` refresh that skill so it matches the binary now installed. Run it again after installing a new CLI, or on each host that runs atr.
 
 `atr upgrade` saves, before it replaces the binary, the binary, the configs and every state db of the host in `~/.local/share/atr/backup/`: the worker's `state.db` and, on a host with a hub service, the hub's `hub-state.db` (under `hub/`). It prints each saved state db by file and the command that restores them, `atr rollback`. The new atr also copies a state db to `<db>.schema-<n>.bak` beside it before it migrates it. An atr that meets a state db of a newer schema than its own refuses it and changes nothing (`atr <version> needs state db schema <n>, but <db> is schema <m>`): upgrade atr again or put the copy back. `--allow-newer-db` opens such a db read-only for `atr doctor` and the commands that only read (`status`, `tasks`, `usage`, `logs`, `slots`, `hub cycles`, `worker list`); every other command refuses the flag. Details: [hub-and-workers.md](hub-and-workers.md#upgrade-order), [TROUBLESHOOTING.md](TROUBLESHOOTING.md#state-db-from-a-newer-atr).
+
+`atr service upgrade` brings the installed service files (the LaunchAgent plists on macOS, the systemd user units on Linux) up to what the installed atr writes. A new atr can add a key to them, and nothing else rewrites a file that is already installed: `atr upgrade` replaces the binary and restarts the services, it does not touch their files. The command keeps each service's role (`ATR_ROLE`) and config (`ATR_CONFIG`) as the installed file has them, so it never splits a single process and never moves a service to another config. A file that is already up to date is left alone and its service keeps running. A file that differs is written again, with the old one kept beside it as `<file>.bak`, and its service is loaded again, because launchd reads a plist only when it loads it. The worker comes first and the hub last, and the worker is reloaded only when it has no running, queued or open-session work (`--force` interrupts it); when only the hub's file changes, the worker is not asked and keeps running. `--dry-run` prints what would be written and changes nothing.
+
+Before the first reload it saves the state db of both services to `~/.local/share/atr/service-upgrade-backup/` (`worker/state.db`, `hub/hub-state.db`, each with its config, and a `backup.json` that lists them), the same consistent copy `atr upgrade` takes, and prints each file: the reload starts the installed binary, and a newer binary migrates the db it opens. This folder is not the one `atr rollback` reads (`~/.local/share/atr/backup/`, which keeps the previous binary with the state dbs of that moment), and each run replaces it. No atr command restores from it. After the list of files the command prints, for each state db, the commands that put it back, with the service names and the paths of that host: stop the service that runs on the db, wait until it is gone, copy the file over the state db, delete the db's `-wal` and `-shm` files, and start the service. It only prints them. Paste the lines under a db as one block. On a default macOS install they are, for the worker's db:
+
+```bash
+launchctl bootout gui/501/dev.atr.serve
+n=0; while launchctl print gui/501/dev.atr.serve >/dev/null 2>&1 && [ "$n" -lt 90 ]; do sleep 1; n=$((n+1)); done
+if launchctl print gui/501/dev.atr.serve >/dev/null 2>&1; then
+  echo "dev.atr.serve is still loaded 90 s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone." >&2; false
+else
+  cp ~/.local/share/atr/service-upgrade-backup/worker/state.db ~/.local/share/atr/state.db && rm -f ~/.local/share/atr/state.db-wal ~/.local/share/atr/state.db-shm
+  launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.atr.serve.plist || { sleep 3; launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.atr.serve.plist; }
+fi
+```
+
+`501` is your user id (`id -u`); the printed commands have the real one and full paths. Tasks since the copy are lost. The hub's db has its own block (`dev.atr.hub`, `hub/hub-state.db`, the `state_db` of `hub.toml`). When one process runs both roles there is one service and one db.
+
+Why the block is more than four lines: `launchctl bootout` returns before atr has exited. A worker with a running task can take until launchd's exit timeout (60 s at the most) to go, and a copy made in that time lands on a db the old process still has open. So the block asks `launchctl print` once a second until the job is no longer found, for 90 s at the most, and copies only then. If the job is still loaded after that, it says so, copies nothing and starts nothing. A `launchctl bootstrap` right after a `bootout` can answer `Bootstrap failed: 5: Input/output error` once, so the block runs it a second time 3 s later; if that fails too, run that line again by hand.
+
+On Linux `systemctl --user stop` returns when the unit has stopped, so the lines are the plain four:
+
+```bash
+systemctl --user stop atr
+cp ~/.local/share/atr/service-upgrade-backup/worker/state.db ~/.local/share/atr/state.db
+rm -f ~/.local/share/atr/state.db-wal ~/.local/share/atr/state.db-shm
+systemctl --user start atr
+```
+
+`atr service uninstall` stops and removes the worker and the hub service (`--only hub` or `--only worker` for one) and the `.bak` copy an install or an upgrade left beside each service file, for example `~/Library/LaunchAgents/dev.atr.serve.plist.bak`. It prints every file it removed. Configs, state dbs and logs stay.
 
 `atr tasks rm` deletes finished, failed, cancelled, or `needs_attention` work when there is no live run. Running and queued tasks are refused.
 

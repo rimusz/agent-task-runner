@@ -43,9 +43,15 @@ the next resume. That restart counts as the one automatic re-queue:
 A missing worktree or a dead PID with no prior resume is re-queued once
 (`outcome=reaped`). Killing a live agent while serve is still running is
 closed by the supervisor as `outcome=failed` and is not reaped; the reaper
-covers orphans after a serve death. atr's own commands do not cause that
+covers orphans after a serve death. When the service manager stops serve
+(launchd or systemd: a reboot, a logout, a forced restart) it sends SIGTERM,
+and serve ends the agent CLI of every running task with its child processes
+before it exits; the worktree stays, and the next start queues the task again
+as above. On a Mac the next start is the next desktop login, which needs
+automatic login on a machine nobody logs in to
+([INSTALL.md](INSTALL.md#headless-mac)). atr's own commands do not cause that
 restart while there is work: `atr upgrade`, `atr rollback`,
-`atr service restart` and `atr service install` refuse while the worker has a
+`atr service restart`, `atr service install` and `atr service upgrade` refuse while the worker has a
 running task, a queued task or an open session (a run that has not ended and
 whose owner is alive), and restart the worker before the hub when they go
 ahead. `atr upgrade` saves every state db of the host first (the worker's and

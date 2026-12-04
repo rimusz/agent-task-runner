@@ -152,7 +152,8 @@ It leaves both state dbs as they are. It does not rewind GitHub labels the hub a
 - They refuse while the worker has running, queued or open-session work, and then touch nothing. `atr upgrade` checks before it downloads.
 - `atr service restart --only hub` restarts just the hub. That never interrupts a task: lanes are in the hub's state db and the hub goes on following them.
 - `atr upgrade --no-restart` swaps the binary and restarts nothing; `atr service restart` later does it when the worker is idle.
-- `atr service restart --force` restarts a busy worker. It interrupts the task.
+- `atr service restart --force` restarts a busy worker. It interrupts the task: atr ends its agent CLI, and the next start queues the task again on the same worktree (`interrupted by atr restart; resuming`). Look at `atr status` afterwards: a task that was not resumed shows `failed` or `needs_attention` ([CONFIG.md](../CONFIG.md#serve-restart-recovery)).
+- `atr service upgrade` writes the two service files again when a new atr changed what goes into them, and reloads the ones that changed, in the same order and with the same check. It keeps role and config, keeps the old file as `<file>.bak` and saves both state dbs to `~/.local/share/atr/service-upgrade-backup/` first. `atr service uninstall` removes the `.bak` copies with the services.
 
 Order across hosts, as before: drain each worker, wait until it is idle, `atr upgrade` on it, undrain, and upgrade the hub host last ([hub-and-workers.md](../hub-and-workers.md#upgrade-order)).
 
@@ -177,7 +178,13 @@ The services are LaunchAgents with `LimitLoadToSessionType = Aqua`. They live in
 
 That domain exists only while the user is logged in at the desktop. On a Mac with no screen:
 
-1. **Make the desktop session exist.** Turn on automatic login for the user (System Settings, Users & Groups), or log in once through Screen Sharing and leave the session logged in. After a reboot without automatic login there is no session until someone logs in.
+1. **Make the desktop session exist.** Turn on automatic login for the user (System Settings, Users & Groups; macOS does not offer it with FileVault on), or log in once through Screen Sharing and leave the session logged in. After a reboot without automatic login there is no session until someone logs in, and nothing of atr runs until then. Check it:
+
+   ```sh
+   defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser
+   ```
+
+   It prints the user name when automatic login is on (the Mini: `tom`), and an error with exit 1 when it is off. `atr doctor` reads the same key and warns with a `desktop login` line when the installed plists are Aqua-only and it is off ([INSTALL.md](../INSTALL.md#headless-mac)).
 2. **Check it, from SSH:**
 
    ```sh

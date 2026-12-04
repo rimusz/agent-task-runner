@@ -662,6 +662,12 @@ pub async fn run_with_listen(
         cfg,
         &crate::service::Pair::for_config(config_path),
     );
+    desktop_login_check(
+        &mut checks,
+        &crate::service::Pair::for_config(config_path),
+        crate::service::auto_login,
+        crate::service::user_name().as_deref(),
+    );
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -2290,6 +2296,84 @@ fn boot_log_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     }
 }
 
+/// A Mac that nobody logs in to (#289). The LaunchAgents atr installs are
+/// limited to the desktop session (`LimitLoadToSessionType` `Aqua`), so after
+/// a reboot they start when the user logs in at the desktop and not before.
+/// With automatic login that happens by itself; without it atr stays down
+/// until someone logs in. One line when an installed plist is Aqua-only: a
+/// warning when automatic login is off, is set for another user, or cannot
+/// be read. Silent for a systemd unit, without a service file, and for a
+/// plist that is not limited to Aqua. `auto_login` is asked only then; it
+/// reads a preference and never asks launchd.
+fn desktop_login_check(
+    checks: &mut Vec<Check>,
+    pair: &crate::service::Pair,
+    auto_login: impl FnOnce() -> crate::service::AutoLogin,
+    user: Option<&str>,
+) {
+    use crate::service::{AutoLogin, Kind, AUTO_LOGIN_CHECK};
+    if !pair.is_macos() {
+        return;
+    }
+    let names: Vec<String> = [Kind::Worker, Kind::Hub]
+        .into_iter()
+        .filter(|k| pair.aqua_only(*k))
+        .map(|k| pair.name(k))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let (services, load, start) = if names.len() == 1 {
+        (names[0].clone(), "loads", "starts")
+    } else {
+        (names.join(" and "), "load", "start")
+    };
+    // No name on record for this user: any automatic login is taken as theirs.
+    let known = user.is_some();
+    let user = user.unwrap_or("this user");
+    let hint = || {
+        Some(format!(
+            "on a Mac nobody logs in to, turn on automatic login for {user} (System Settings, Users & Groups; macOS does not offer it with FileVault on), then check: `{AUTO_LOGIN_CHECK}` prints {user}. On a Mac you log in to yourself nothing needs fixing. See docs/INSTALL.md, Headless Mac"
+        ))
+    };
+    match auto_login() {
+        AutoLogin::User(name) if name == user || !known => push(
+            checks,
+            "desktop login",
+            Status::Ok,
+            format!("automatic login is on for {name}: {services} {start} after a reboot by {}", if names.len() == 1 { "itself" } else { "themselves" }),
+            None,
+        ),
+        AutoLogin::User(name) => push(
+            checks,
+            "desktop login",
+            Status::Warn,
+            format!(
+                "automatic login is on for {name}, not for {user}: {services} {load} only in the desktop (Aqua) session of {user}, so after a reboot nothing of atr runs until {user} logs in at the desktop"
+            ),
+            hint(),
+        ),
+        AutoLogin::Off => push(
+            checks,
+            "desktop login",
+            Status::Warn,
+            format!(
+                "{services} {load} only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until {user} logs in at the desktop (an SSH login does not count)"
+            ),
+            hint(),
+        ),
+        AutoLogin::Unknown(why) => push(
+            checks,
+            "desktop login",
+            Status::Warn,
+            format!(
+                "{services} {load} only in the desktop (Aqua) session, and whether automatic login is on could not be read ({why}): without it nothing of atr runs after a reboot until {user} logs in at the desktop"
+            ),
+            hint(),
+        ),
+    }
+}
+
 /// `[shared_config]`: what the hub publishes, or what this worker applied.
 /// Silent when the feature is off. Reads the config and the cache file only.
 fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -3175,6 +3259,313 @@ mod tests {
         )
         .unwrap();
         assert!(lines(&linux).is_empty());
+    }
+
+    /// A Mac for the `desktop login` tests (#289): a temp home with the
+    /// LaunchAgents atr writes, and stand-ins for `/usr/bin/defaults`.
+    ///
+    /// The real `defaults` answers for the host the tests run on, where
+    /// automatic login is whatever it is (off on the CI hosts and on the
+    /// staging MacBook). So each answer comes from a script that is run in
+    /// its place: it refuses any other arguments than the ones of
+    /// `AUTO_LOGIN_CHECK`, and prints and exits as `defaults` does for that
+    /// case. The check itself is the real one: spawn, read, decide.
+    struct LoginMac {
+        home: tempfile::TempDir,
+        pair: crate::service::Pair,
+    }
+
+    impl LoginMac {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let cfg = home.path().join(".config/atr/config.toml");
+            let pair = crate::service::Pair::at(home.path(), &cfg, &cfg).on_macos(true);
+            LoginMac { home, pair }
+        }
+
+        /// The plist atr writes for `kind`.
+        fn text(&self, kind: crate::service::Kind, role: &str) -> String {
+            crate::service::render_plist_role(
+                self.home.path(),
+                Path::new("/opt/atr"),
+                &self.pair.name(kind),
+                self.pair.config(kind),
+                kind,
+                role,
+            )
+        }
+
+        fn put(&self, kind: crate::service::Kind, text: &str) {
+            let f = self.pair.file(kind);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+
+        /// The worker service installed, as atr writes it.
+        fn with_worker() -> Self {
+            let mac = Self::new();
+            mac.put(
+                crate::service::Kind::Worker,
+                &mac.text(crate::service::Kind::Worker, "worker"),
+            );
+            assert!(mac.pair.aqua_only(crate::service::Kind::Worker));
+            mac
+        }
+
+        /// A stand-in for `defaults`: `answer` is what it does once it has
+        /// seen the arguments of `AUTO_LOGIN_CHECK`.
+        fn defaults(&self, name: &str, answer: &str) -> std::path::PathBuf {
+            let body = format!(
+                "#!/bin/sh\nif [ \"$*\" != \"read /Library/Preferences/com.apple.loginwindow autoLoginUser\" ]; then\n  echo \"unexpected arguments: $*\" >&2\n  exit 64\nfi\necho asked >> \"$0.asked\"\n{answer}\n"
+            );
+            std::path::PathBuf::from(write_exec_script(self.home.path(), name, &body))
+        }
+
+        /// The `desktop login` lines of doctor with `defaults` as the
+        /// program, for the user `tom`.
+        fn lines(&self, defaults: &Path) -> Vec<Check> {
+            self.lines_for(defaults, Some("tom"))
+        }
+
+        fn lines_for(&self, defaults: &Path, user: Option<&str>) -> Vec<Check> {
+            let mut checks = Vec::new();
+            desktop_login_check(
+                &mut checks,
+                &self.pair,
+                || crate::service::auto_login_with(defaults),
+                user,
+            );
+            checks
+        }
+    }
+
+    /// How often a stand-in of [`LoginMac::defaults`] was run.
+    fn asked(defaults: &Path) -> usize {
+        let mut f = defaults.as_os_str().to_os_string();
+        f.push(".asked");
+        std::fs::read_to_string(f)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// What `defaults read` prints for a key that is not set, on macOS 27
+    /// (seen on the staging MacBook) and before it.
+    const DEFAULTS_NO_KEY_27: &str = "echo \"Error: Could not find key 'autoLoginUser' in domain 'com.apple.loginwindow'.\" >&2\nexit 1";
+    const DEFAULTS_NO_KEY_OLD: &str = "echo '2026-12-04 10:00:00.000 defaults[123:456] ' >&2\necho 'The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist' >&2\nexit 1";
+
+    /// #289, answer 1: automatic login is on for this user. `ok`, no fix.
+    #[test]
+    fn desktop_login_is_ok_when_automatic_login_is_on_for_this_user() {
+        use crate::service::Kind;
+        let mac = LoginMac::with_worker();
+        let on = mac.defaults("defaults-on", "echo tom");
+        let c = mac.lines(&on);
+        assert_eq!(asked(&on), 1);
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].status),
+            ("desktop login", Status::Ok)
+        );
+        assert_eq!(
+            c[0].detail,
+            "automatic login is on for tom: dev.atr.serve starts after a reboot by itself"
+        );
+        assert_eq!(c[0].hint, None);
+
+        // Both services: one line that names both.
+        mac.put(Kind::Hub, &mac.text(Kind::Hub, "hub"));
+        let c = mac.lines(&on);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].status, Status::Ok);
+        assert_eq!(
+            c[0].detail,
+            "automatic login is on for tom: dev.atr.serve and dev.atr.hub start after a reboot by themselves"
+        );
+
+        // This user's own name is not on record: an automatic login is not
+        // called somebody else's.
+        let c = mac.lines_for(&on, None);
+        assert_eq!(c[0].status, Status::Ok);
+    }
+
+    /// #289, answer 2: automatic login is on, for another user. This user's
+    /// services still wait for a desktop login: a warning that names both.
+    #[test]
+    fn desktop_login_warns_when_automatic_login_is_on_for_another_user() {
+        use crate::service::AUTO_LOGIN_CHECK;
+        let mac = LoginMac::with_worker();
+        let other = mac.defaults("defaults-other", "echo jerry");
+        let c = mac.lines(&other);
+        assert_eq!(asked(&other), 1);
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].status),
+            ("desktop login", Status::Warn)
+        );
+        assert_eq!(
+            c[0].detail,
+            "automatic login is on for jerry, not for tom: dev.atr.serve loads only in the desktop (Aqua) session of tom, so after a reboot nothing of atr runs until tom logs in at the desktop"
+        );
+        let hint = c[0].hint.as_deref().unwrap();
+        assert!(hint.contains("automatic login for tom"), "{hint}");
+        assert!(hint.contains(AUTO_LOGIN_CHECK), "{hint}");
+    }
+
+    /// #289, answer 3: automatic login is off (`defaults` has no such key,
+    /// in the words of macOS 27 and of the versions before it). A warning
+    /// with the exact check to run.
+    #[test]
+    fn desktop_login_warns_when_automatic_login_is_off() {
+        use crate::service::{Kind, AUTO_LOGIN_CHECK};
+        let mac = LoginMac::with_worker();
+        for (name, answer) in [
+            ("defaults-off-27", DEFAULTS_NO_KEY_27),
+            ("defaults-off-old", DEFAULTS_NO_KEY_OLD),
+        ] {
+            let off = mac.defaults(name, answer);
+            let c = mac.lines(&off);
+            assert_eq!(asked(&off), 1, "{name}");
+            assert_eq!(c.len(), 1, "{name}");
+            assert_eq!(
+                (c[0].name.as_str(), c[0].status),
+                ("desktop login", Status::Warn),
+                "{name}"
+            );
+            assert_eq!(
+                c[0].detail,
+                "dev.atr.serve loads only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until tom logs in at the desktop (an SSH login does not count)",
+                "{name}"
+            );
+            let hint = c[0].hint.as_deref().unwrap();
+            assert!(hint.contains(AUTO_LOGIN_CHECK), "{hint}");
+            assert!(
+                hint.contains(
+                    "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser"
+                ),
+                "{hint}"
+            );
+            assert!(hint.contains("automatic login for tom"), "{hint}");
+            assert!(hint.contains("docs/INSTALL.md, Headless Mac"), "{hint}");
+        }
+
+        // Both services: one line that names both.
+        mac.put(Kind::Hub, &mac.text(Kind::Hub, "hub"));
+        let off = mac.defaults("defaults-off-both", DEFAULTS_NO_KEY_27);
+        let c = mac.lines(&off);
+        assert_eq!(c.len(), 1);
+        assert!(
+            c[0].detail
+                .starts_with("dev.atr.serve and dev.atr.hub load only in the desktop"),
+            "{}",
+            c[0].detail
+        );
+    }
+
+    /// #289, answer 4: the answer cannot be read (`defaults` fails with
+    /// something else, prints nothing, or is not there). A warning that says
+    /// so, with the check to run by hand; it is not taken as on or as off.
+    #[test]
+    fn desktop_login_warns_when_automatic_login_cannot_be_read() {
+        use crate::service::AUTO_LOGIN_CHECK;
+        let mac = LoginMac::with_worker();
+        let denied = mac.defaults(
+            "defaults-denied",
+            "echo 'defaults: permission denied' >&2\nexit 1",
+        );
+        let c = mac.lines(&denied);
+        assert_eq!(asked(&denied), 1);
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].status),
+            ("desktop login", Status::Warn)
+        );
+        assert_eq!(
+            c[0].detail,
+            "dev.atr.serve loads only in the desktop (Aqua) session, and whether automatic login is on could not be read (defaults: permission denied): without it nothing of atr runs after a reboot until tom logs in at the desktop"
+        );
+        assert!(c[0].hint.as_deref().unwrap().contains(AUTO_LOGIN_CHECK));
+
+        // Exit 0 with no name is no automatic login: the same warning as
+        // for a key that is not set, never "on".
+        let empty = mac.defaults("defaults-empty", "exit 0");
+        let c = mac.lines(&empty);
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(
+            c[0].detail.contains("automatic login is off"),
+            "{}",
+            c[0].detail
+        );
+
+        // No such program.
+        let c = mac.lines(&mac.home.path().join("no-such-defaults"));
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(
+            c[0].detail
+                .contains("could not be read (cannot run `defaults`"),
+            "{}",
+            c[0].detail
+        );
+
+        // A stand-in that is asked for anything else says so: the tests
+        // above saw the arguments of AUTO_LOGIN_CHECK and no others.
+        let out = std::process::Command::new(&denied)
+            .args(["write", "x", "y"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64));
+        assert_eq!(
+            AUTO_LOGIN_CHECK,
+            "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser"
+        );
+    }
+
+    /// #289: no `desktop login` line, and `defaults` is not even run,
+    /// without a service, for a plist that is not limited to the Aqua
+    /// session, and for a systemd unit.
+    #[test]
+    fn desktop_login_is_silent_and_asks_nothing_without_an_aqua_only_plist() {
+        use crate::service::{Kind, Pair};
+        // No service installed.
+        let mac = LoginMac::new();
+        let on = mac.defaults("defaults-on", "echo tom");
+        assert!(mac.lines(&on).is_empty());
+
+        // A plist without the limit loads without a desktop login.
+        let any_session = mac.text(Kind::Worker, "worker").replace(
+            "<key>LimitLoadToSessionType</key>\n    <array>\n        <string>Aqua</string>\n    </array>\n",
+            "",
+        );
+        assert!(!any_session.contains("Aqua"), "{any_session}");
+        mac.put(Kind::Worker, &any_session);
+        assert!(!mac.pair.aqua_only(Kind::Worker));
+        assert!(mac.lines(&on).is_empty());
+        // So does one that also loads in the Background session.
+        let both_types = mac.text(Kind::Worker, "worker").replace(
+            "<string>Aqua</string>",
+            "<string>Aqua</string>\n        <string>Background</string>",
+        );
+        mac.put(Kind::Worker, &both_types);
+        assert!(mac.lines(&on).is_empty());
+
+        // systemd has no desktop session to wait for.
+        let cfg = mac.home.path().join(".config/atr/config.toml");
+        let linux = Pair::at(mac.home.path(), &cfg, &cfg).on_macos(false);
+        let f = linux.file(Kind::Worker);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(
+            f,
+            crate::service::render_unit(linux.config(Kind::Worker), Kind::Worker, "worker"),
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        desktop_login_check(
+            &mut checks,
+            &linux,
+            || crate::service::auto_login_with(&on),
+            Some("tom"),
+        );
+        assert!(checks.is_empty());
+        assert_eq!(asked(&on), 0, "`defaults` was run for nothing");
     }
 
     #[test]

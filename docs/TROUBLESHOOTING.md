@@ -173,7 +173,10 @@ out `[retry]` backoff. `atr status --json` shows `retry_reason` /
 **`git worktree add failed` and git says the path is a missing but already registered worktree.** The checkout directory was removed while git still had it registered (often prunable). atr prunes worktrees in that repo and retries the add once. You do not need to run `git worktree prune` by hand. If it still fails, the path exists and is not a worktree atr can reuse, or another live task owns the slot.
 
 **Task result says `interrupted by atr restart; resuming`.** Serve restarted
-while the turn was in flight. The task is queued again on the same
+while the turn was in flight: launchd or systemd stopped and started the
+worker (a reboot, a logout, a crash of atr, `atr service restart --force`).
+On the stop atr ends the agent CLI of the running task with its child
+processes; the worktree and what the agent wrote there stay. The task is queued again on the same
 worktree/session; the next turn starts with a recovery note. The pool slot
 stays reserved for that task until it runs. That restart resume **is** the
 one automatic re-queue: a second death (or a missing worktree) is
@@ -391,6 +394,27 @@ desktop session by name. What does not work over SSH is `atr serve` typed into
 the SSH shell, and a CLI's first sign-in. Details:
 [Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh). On
 headless Linux run `sudo loginctl enable-linger "$USER"` once.
+
+**Nothing of atr runs after a reboot of a Mac (`atr doctor` warns
+`desktop login`).** The LaunchAgents load only in the desktop (Aqua) session,
+and after a reboot there is none until the user logs in at the desktop; an SSH
+login does not count. Check automatic login:
+
+```bash
+defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser
+```
+
+It prints the user name when it is on, and an error with exit 1 when it is
+off. Turn it on for the user that runs atr (System Settings, Users & Groups;
+not offered with FileVault on), or log in once through Screen Sharing after
+each reboot. See [Headless Mac](INSTALL.md#headless-mac).
+
+**A service file is from an older atr.** `atr service upgrade` writes the
+installed plists or units again as the installed atr writes them and reloads
+the ones that changed, the worker first (only when idle) and the hub last. It
+keeps each service's role and config, keeps the old file as `<file>.bak` and
+saves the state dbs first. `atr service upgrade --dry-run` shows what it would
+do. `atr service uninstall` removes the `.bak` copies with the services.
 
 ## 5. GitHub token
 

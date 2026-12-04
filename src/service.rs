@@ -334,18 +334,28 @@ impl Pair {
     }
 
     fn render(&self, kind: Kind, role: &str, bin: &Path) -> String {
+        self.render_on(kind, role, bin, self.config(kind))
+    }
+
+    /// [`Pair::render`] for a service that runs on `config`: what the
+    /// installed file names, which `atr service upgrade` keeps.
+    fn render_on(&self, kind: Kind, role: &str, bin: &Path, config: &Path) -> String {
         if self.macos {
-            render_plist_role(
-                &self.home,
-                bin,
-                &self.name(kind),
-                self.config(kind),
-                kind,
-                role,
-            )
+            render_plist_role(&self.home, bin, &self.name(kind), config, kind, role)
         } else {
-            render_unit(self.config(kind), kind, role)
+            render_unit(config, kind, role)
         }
+    }
+
+    /// True when the installed LaunchAgent of `kind` loads only in the
+    /// desktop (Aqua) session: after a reboot it starts when the user logs
+    /// in at the desktop, and not before (#289). False for a systemd unit
+    /// and without a file.
+    pub fn aqua_only(&self, kind: Kind) -> bool {
+        fs::read_to_string(self.file(kind)).is_ok_and(|text| {
+            let types = limit_load_session_types(&text);
+            !types.is_empty() && types.iter().all(|t| t == "Aqua")
+        })
     }
 
     /// What the installed service file says, if there is one.
@@ -455,6 +465,124 @@ pub fn parse_installed(text: &str) -> Installed {
         exit_timeout: plist_int("ExitTimeOut"),
         throttle_interval: plist_int("ThrottleInterval"),
     }
+}
+
+/// The session types a LaunchAgent plist is limited to
+/// (`LimitLoadToSessionType`: one string, or an array of strings). Empty when
+/// the key is not there: launchd then loads the agent in every session type.
+pub fn limit_load_session_types(text: &str) -> Vec<String> {
+    let key = "<key>LimitLoadToSessionType</key>";
+    let Some(at) = text.find(key) else {
+        return Vec::new();
+    };
+    let rest = text[at + key.len()..].trim_start();
+    let strings = |mut s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(open) = s.find("<string>") {
+            let from = open + "<string>".len();
+            let Some(len) = s[from..].find("</string>") else {
+                break;
+            };
+            out.push(unescape_xml(s[from..from + len].trim()));
+            s = &s[from + len..];
+        }
+        out
+    };
+    if let Some(body) = rest.strip_prefix("<array>") {
+        return strings(&body[..body.find("</array>").unwrap_or(body.len())]);
+    }
+    if rest.starts_with("<string>") {
+        return strings(rest).into_iter().take(1).collect();
+    }
+    Vec::new()
+}
+
+/// macOS automatic login: the user the login window logs in by itself after
+/// a boot (`autoLoginUser`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoLogin {
+    /// On, for this user.
+    User(String),
+    /// Not set: after a boot nobody is logged in until someone does it.
+    Off,
+    /// Could not be read, and why.
+    Unknown(String),
+}
+
+/// The command that shows whether automatic login is on. It prints the user
+/// name, or an error and exit 1 when the key is not set.
+pub const AUTO_LOGIN_CHECK: &str =
+    "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser";
+
+/// Read the answer of [`AUTO_LOGIN_CHECK`]. A missing key is "off"; macOS
+/// words that error as `… does not exist` or `Could not find key …`.
+pub fn auto_login_from(ok: bool, stdout: &str, stderr: &str) -> AutoLogin {
+    if ok {
+        let name = stdout.trim();
+        return if name.is_empty() {
+            AutoLogin::Off
+        } else {
+            AutoLogin::User(name.to_string())
+        };
+    }
+    let err = stderr.trim();
+    if err.contains("does not exist") || err.contains("Could not find") {
+        return AutoLogin::Off;
+    }
+    AutoLogin::Unknown(match err.lines().next() {
+        Some(line) if !line.trim().is_empty() => line.trim().to_string(),
+        _ => "`defaults read` failed".to_string(),
+    })
+}
+
+/// Run [`AUTO_LOGIN_CHECK`]. Reads a preference file; asks launchd nothing.
+/// `defaults` is run by name, as `launchctl` is, and by its path when PATH
+/// does not have it.
+pub fn auto_login() -> AutoLogin {
+    match read_auto_login(Path::new("defaults")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            auto_login_with(Path::new("/usr/bin/defaults"))
+        }
+        other => auto_login_answer(other),
+    }
+}
+
+/// [`auto_login`] with `defaults` as the program to run. The tests pass a
+/// stand-in that answers as a Mac with automatic login on, off, or for
+/// another user would, so each answer goes through the real spawn and the
+/// real reading of the output.
+pub fn auto_login_with(defaults: &Path) -> AutoLogin {
+    auto_login_answer(read_auto_login(defaults))
+}
+
+fn read_auto_login(defaults: &Path) -> std::io::Result<AutoLogin> {
+    let out = crate::util::retry_exec_busy(|| {
+        Command::new(defaults)
+            .args([
+                "read",
+                "/Library/Preferences/com.apple.loginwindow",
+                "autoLoginUser",
+            ])
+            .stdin(Stdio::null())
+            .output()
+    })?;
+    Ok(auto_login_from(
+        out.status.success(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    ))
+}
+
+fn auto_login_answer(read: std::io::Result<AutoLogin>) -> AutoLogin {
+    read.unwrap_or_else(|e| AutoLogin::Unknown(format!("cannot run `defaults`: {e}")))
+}
+
+/// This user's login name: the system's record, else `$USER`.
+pub fn user_name() -> Option<String> {
+    passwd()
+        .map(|(name, _)| name)
+        .or_else(|| std::env::var("USER").ok())
+        .filter(|n| !n.trim().is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -587,6 +715,12 @@ pub fn home_is_real() -> bool {
 /// The home directory the system has on record for this user, whatever
 /// `$HOME` says.
 fn passwd_home() -> Option<PathBuf> {
+    passwd().map(|(_, home)| home)
+}
+
+/// The login name and the home directory the system has on record for this
+/// user.
+fn passwd() -> Option<(String, PathBuf)> {
     use std::os::unix::ffi::OsStrExt;
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0u8; 16 * 1024];
@@ -605,7 +739,14 @@ fn passwd_home() -> Option<PathBuf> {
     }
     let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
     let dir = std::ffi::OsStr::from_bytes(dir.to_bytes());
-    (!dir.is_empty()).then(|| PathBuf::from(dir))
+    let name = if pwd.pw_name.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    (!dir.is_empty()).then(|| (name, PathBuf::from(dir)))
 }
 
 /// launchd and systemd know services by name and by user, not by `$HOME`.
@@ -902,6 +1043,19 @@ pub fn install_cmd(cfg: Option<&Config>, config_path: &Path, opts: &InstallOpts)
 /// Write one service file. The file it replaces is kept as `<file>.bak` when
 /// it differs, so a hand-edited plist is never lost.
 pub(crate) fn write_service(pair: &Pair, kind: Kind, role: &str, bin: &Path) -> Result<PathBuf> {
+    write_service_text(pair, kind, &pair.render(kind, role, bin))
+}
+
+/// The copy [`write_service`] keeps of a service file it replaced:
+/// `<file>.bak`, in the same folder. launchd and systemd do not load it.
+pub fn bak_path(file: &Path) -> PathBuf {
+    let mut bak = file.as_os_str().to_os_string();
+    bak.push(".bak");
+    PathBuf::from(bak)
+}
+
+/// [`write_service`] with the text already rendered.
+fn write_service_text(pair: &Pair, kind: Kind, text: &str) -> Result<PathBuf> {
     let dest = pair.file(kind);
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir)?;
@@ -909,12 +1063,9 @@ pub(crate) fn write_service(pair: &Pair, kind: Kind, role: &str, bin: &Path) -> 
     if pair.is_macos() {
         fs::create_dir_all(pair.home.join("Library/Logs/atr")).ok();
     }
-    let text = pair.render(kind, role, bin);
     if let Ok(old) = fs::read_to_string(&dest) {
         if old != text {
-            let mut bak = dest.clone().into_os_string();
-            bak.push(".bak");
-            fs::write(PathBuf::from(bak), old)
+            fs::write(bak_path(&dest), old)
                 .with_context(|| format!("keep a copy of {}", dest.display()))?;
         }
     }
@@ -1066,9 +1217,20 @@ pub fn uninstall_for(config_path: &Path) -> Result<String> {
     uninstall_with_ops(&Pair::for_config(config_path), None, &SystemOps)
 }
 
-/// Stop and remove the worker and the hub service (or only one of them).
+/// Stop and remove the worker and the hub service (or only one of them),
+/// and the `<file>.bak` copy an install or an upgrade left beside each
+/// (#289): a leftover `dev.atr.serve.plist.bak` in `~/Library/LaunchAgents`
+/// reads as if atr were still installed. Every removed copy is named.
 pub fn uninstall_with_ops(pair: &Pair, only: Option<Kind>, ops: &dyn Ops) -> Result<String> {
     let mut out = Vec::new();
+    let remove_bak = |file: &Path, out: &mut Vec<String>| -> Result<()> {
+        let bak = bak_path(file);
+        if bak.exists() {
+            fs::remove_file(&bak).with_context(|| format!("remove {}", bak.display()))?;
+            out.push(format!("removed {}", bak.display()));
+        }
+        Ok(())
+    };
     // Hub first: it follows the worker, never the other way round.
     for kind in [Kind::Hub, Kind::Worker] {
         if only.is_some_and(|k| k != kind) {
@@ -1076,6 +1238,8 @@ pub fn uninstall_with_ops(pair: &Pair, only: Option<Kind>, ops: &dyn Ops) -> Res
         }
         let file = pair.file(kind);
         if kind == Kind::Hub && !file.exists() {
+            // No hub service; a copy an earlier install left is still ours.
+            remove_bak(&file, &mut out)?;
             continue;
         }
         ops.stop(&pair.name(kind));
@@ -1087,6 +1251,7 @@ pub fn uninstall_with_ops(pair: &Pair, only: Option<Kind>, ops: &dyn Ops) -> Res
         } else {
             format!("removed {}.service", pair.name(kind))
         });
+        remove_bak(&file, &mut out)?;
     }
     Ok(out.join("\n"))
 }
@@ -1205,6 +1370,373 @@ pub fn restart_with_ops(pair: &Pair, opts: RestartOpts, ops: &dyn Ops) -> Result
         }
     }
     Ok(out.join("\n"))
+}
+
+/// `atr service upgrade` options.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpgradeOpts {
+    /// Reload the worker even when it has work in flight.
+    pub force: bool,
+    /// Print what would change; change nothing.
+    pub dry_run: bool,
+}
+
+/// Where `atr service upgrade` saves the state dbs before it reloads a
+/// service. Its own folder, never `~/.local/share/atr/backup`: that one is
+/// `atr upgrade`'s, and `atr rollback` must go on finding the previous binary
+/// there together with the state dbs of the schema that binary reads.
+pub fn service_upgrade_backup_dir() -> PathBuf {
+    expand_path("~/.local/share/atr/service-upgrade-backup")
+}
+
+/// `atr service upgrade` (#289): write the installed service files again as
+/// this atr writes them and reload the ones that changed.
+pub fn upgrade_cmd(config_path: &Path, opts: UpgradeOpts) -> Result<String> {
+    let out = upgrade_with_ops(
+        &Pair::for_config(config_path),
+        opts,
+        &current_bin(),
+        &service_upgrade_backup_dir(),
+        &SystemOps,
+    )?;
+    let reloaded = out
+        .lines()
+        .any(|l| l.starts_with("wrote ") || l.starts_with("reloaded "));
+    if skip_load() && reloaded {
+        // The files were written; every load was a no-op.
+        return Ok(format!(
+            "{out}\nnothing was loaded (ATR_INIT_SKIP_LOAD): the files were written only"
+        ));
+    }
+    Ok(out)
+}
+
+/// One installed service file and what this atr would write in its place.
+struct Refresh {
+    kind: Kind,
+    role: String,
+    /// The config the installed file names; kept.
+    config: PathBuf,
+    file: PathBuf,
+    text: String,
+    /// The file on disk is not `text`.
+    changed: bool,
+}
+
+/// The installed service files in reload order (the worker first, the hub
+/// last), each with the text this atr writes for the same role and config.
+fn refresh_plan(pair: &Pair, bin: &Path) -> Result<Vec<Refresh>> {
+    let mut plan = Vec::new();
+    for kind in [Kind::Worker, Kind::Hub] {
+        let file = pair.file(kind);
+        let Ok(old) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let was = parse_installed(&old);
+        // No ATR_ROLE: `atr serve` reads that as `both`. Keep what it runs as.
+        let role = was.role.unwrap_or_else(|| "both".to_string());
+        if !["hub", "worker", "both"].contains(&role.as_str()) {
+            bail!(
+                "{} has ATR_ROLE={role}, which is not hub, worker or both; `atr service install --role …` writes it again",
+                file.display()
+            );
+        }
+        let config = was
+            .config
+            .unwrap_or_else(|| pair.config(kind).to_path_buf());
+        let text = pair.render_on(kind, &role, bin, &config);
+        plan.push(Refresh {
+            kind,
+            changed: old != text,
+            role,
+            config,
+            file,
+            text,
+        });
+    }
+    Ok(plan)
+}
+
+/// How long a reloaded service gets to answer before the next one is reloaded.
+const UPGRADE_UP_WAIT: Duration = Duration::from_secs(30);
+
+/// [`upgrade_cmd`] with the binary, the backup folder and the platform calls
+/// injected.
+///
+/// A file that already is what this atr writes is left alone and its service
+/// keeps running. A file that differs is written (the old one stays as
+/// `<file>.bak`) and its service is loaded again, because launchd reads a
+/// plist only when it loads it. The worker is reloaded only when it is idle,
+/// and before the hub. The state dbs of both services are saved first: the
+/// reload starts the installed binary, and a newer binary migrates the db it
+/// opens.
+pub fn upgrade_with_ops(
+    pair: &Pair,
+    opts: UpgradeOpts,
+    bin: &Path,
+    backup: &Path,
+    ops: &dyn Ops,
+) -> Result<String> {
+    let plan = refresh_plan(pair, bin)?;
+    if plan.is_empty() {
+        return Ok(format!(
+            "no atr service is installed for {}; nothing to upgrade (`atr service install` sets one up)",
+            pair.worker_cfg.display()
+        ));
+    }
+    // The launcher names the binary. A service started by an older launcher
+    // is reloaded too, or it would go on running the old path.
+    let launcher_stale =
+        fs::read_to_string(pair.launcher()).map_or(true, |t| t != render_serve_sh(bin));
+    let reloads = |r: &Refresh| r.changed || launcher_stale;
+    let what = if pair.is_macos() {
+        "LaunchAgent plist"
+    } else {
+        "systemd user unit"
+    };
+    let label = |r: &Refresh| {
+        format!(
+            "{} (ATR_ROLE={}, config {})",
+            pair.name(r.kind),
+            r.role,
+            r.config.display()
+        )
+    };
+    if !plan.iter().any(reloads) {
+        let mut out = vec![format!(
+            "the service files are what atr {} writes; nothing changed, nothing reloaded:",
+            env!("ATR_VERSION")
+        )];
+        out.extend(
+            plan.iter()
+                .map(|r| format!("  {} {}", r.file.display(), label(r))),
+        );
+        return Ok(out.join("\n"));
+    }
+    let reload_worker = plan.iter().any(|r| r.kind == Kind::Worker && reloads(r));
+    if opts.dry_run {
+        let mut out = vec![format!(
+            "dry run: nothing was changed. `atr service upgrade` would save the state dbs to {} and then:",
+            backup.display()
+        )];
+        for r in &plan {
+            out.push(if r.changed {
+                format!(
+                    "  write {} again and reload {} (the old file is kept as {})",
+                    r.file.display(),
+                    label(r),
+                    bak_path(&r.file).display()
+                )
+            } else if launcher_stale {
+                format!(
+                    "  reload {}: its file is up to date, the launcher {} is not",
+                    label(r),
+                    pair.launcher().display()
+                )
+            } else {
+                format!(
+                    "  leave {} running: {} is up to date",
+                    label(r),
+                    r.file.display()
+                )
+            });
+        }
+        if reload_worker {
+            out.push("the worker is reloaded only when it is idle, and before the hub".into());
+        }
+        return Ok(out.join("\n"));
+    }
+
+    let gate = || -> Result<()> {
+        if !reload_worker {
+            // Only the hub is reloaded: it runs no task.
+            return Ok(());
+        }
+        worker_gate(
+            pair,
+            ops,
+            opts.force,
+            "reloading the worker service",
+            FORCE_HINT,
+        )
+    };
+    // Checked before anything is touched.
+    gate()?;
+    let saved = crate::upgrade::backup_state_dbs(pair, backup)?;
+    // The copy of a big state db takes a while. Ask again right before the
+    // first reload: a task that arrived meanwhile is not interrupted, and a
+    // backup of an upgrade that never happened is not kept.
+    if let Err(e) = gate() {
+        crate::upgrade::drop_state_db_backup(backup);
+        return Err(e);
+    }
+
+    write_launcher_for(pair, bin)?;
+    let mut out = saved.service_upgrade_lines(backup, |db, copy| {
+        restore_commands(pair, db, copy, users_uid())
+    });
+    for r in &plan {
+        if !reloads(r) {
+            out.push(format!(
+                "{} is up to date: {} left running",
+                r.file.display(),
+                pair.name(r.kind)
+            ));
+            continue;
+        }
+        let name = pair.name(r.kind);
+        if r.changed {
+            write_service_text(pair, r.kind, &r.text)?;
+        }
+        ops.load(&name, &r.file).with_context(|| {
+            if r.changed {
+                format!(
+                    "{what} {} was written, but {name} did not load; the file from before is {}",
+                    r.file.display(),
+                    bak_path(&r.file).display()
+                )
+            } else {
+                format!("{name} did not load")
+            }
+        })?;
+        out.push(if r.changed {
+            format!(
+                "wrote {} and reloaded {} ({}); the file from before is {}",
+                r.file.display(),
+                label(r),
+                r.kind.as_str(),
+                bak_path(&r.file).display()
+            )
+        } else {
+            format!(
+                "reloaded {} ({}): new launcher {}",
+                label(r),
+                r.kind.as_str(),
+                pair.launcher().display()
+            )
+        });
+        // The hub is loaded only after the worker answers (or had its time).
+        let listen = crate::config::load_config(&r.config)
+            .map(|c| c.listen)
+            .unwrap_or_default();
+        if !listen.is_empty() && !ops.wait_up(&listen, UPGRADE_UP_WAIT) {
+            out.push(format!(
+                "warning: {name} did not answer on {listen} within {}s (`atr logs`{})",
+                UPGRADE_UP_WAIT.as_secs(),
+                if pair.is_macos() {
+                    ", ~/Library/Logs/atr.boot.err or atr.hub.boot.err"
+                } else {
+                    ", `journalctl --user -u atr -u atr-hub`"
+                }
+            ));
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+/// A path as one word of a shell command.
+fn sh_word(p: &Path) -> String {
+    let s = p.display().to_string();
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c));
+    if plain {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// How long the restore block waits for a booted-out job to be gone before
+/// it gives up without a copy. `launchctl bootout` returns while the job is
+/// still exiting; launchd kills it at `ExitTimeOut` (60 s at the most), so a
+/// job that is still there after this long is not going to leave by itself.
+pub(crate) const RESTORE_GONE_WAIT_SECS: u32 = 90;
+
+/// The commands that put `copy` back as the state db `db` (#289): stop every
+/// installed service of the pair that runs on that db, copy the file with
+/// the db's `-wal` and `-shm` removed, start the services again. These are
+/// the hand steps of docs/USAGE.md with the names and paths of this host;
+/// `atr service upgrade` prints them and never runs them.
+///
+/// On launchd the lines are one block to paste as a whole. `bootout` returns
+/// before atr has exited, so the block polls `launchctl print` until the job
+/// is no longer found and copies only then: a copy over a db the old process
+/// still has open is the thing to avoid. A job that is still loaded after
+/// [`RESTORE_GONE_WAIT_SECS`] gets a message and no copy. A `bootstrap`
+/// right after a `bootout` can fail once (rc 5), so it is tried a second
+/// time. `systemctl stop` returns when the unit has stopped, so the systemd
+/// lines need neither.
+pub(crate) fn restore_commands(pair: &Pair, db: &Path, copy: &Path, uid: u32) -> Vec<String> {
+    let kinds: Vec<Kind> = [Kind::Worker, Kind::Hub]
+        .into_iter()
+        .filter(|kind| {
+            pair.file(*kind).exists()
+                && crate::config::load_config(&pair.live_config(*kind))
+                    .is_ok_and(|c| paths_eq(&c.state_db, db))
+        })
+        .collect();
+    let side = |suffix: &str| {
+        let mut p = db.as_os_str().to_os_string();
+        p.push(suffix);
+        sh_word(Path::new(&p))
+    };
+    let cp = format!("cp {} {}", sh_word(copy), sh_word(db));
+    let rm = format!("rm -f {} {}", side("-wal"), side("-shm"));
+    if kinds.is_empty() {
+        return vec![
+            "# no installed service runs on this state db: stop the atr that has it open first"
+                .into(),
+            cp,
+            rm,
+        ];
+    }
+    let mut out = Vec::new();
+    if !pair.is_macos() {
+        for kind in &kinds {
+            out.push(format!("systemctl --user stop {}", pair.name(*kind)));
+        }
+        out.push(cp);
+        out.push(rm);
+        for kind in &kinds {
+            out.push(format!("systemctl --user start {}", pair.name(*kind)));
+        }
+        return out;
+    }
+    let names: Vec<String> = kinds.iter().map(|kind| pair.name(*kind)).collect();
+    for name in &names {
+        out.push(format!("launchctl bootout gui/{uid}/{name}"));
+    }
+    let found: Vec<String> = names
+        .iter()
+        .map(|name| format!("launchctl print gui/{uid}/{name} >/dev/null 2>&1"))
+        .collect();
+    let loaded = found.join(" || ");
+    let waited = if found.len() == 1 {
+        loaded.clone()
+    } else {
+        format!("{{ {loaded}; }}")
+    };
+    let wait = RESTORE_GONE_WAIT_SECS;
+    out.push(format!(
+        "n=0; while {waited} && [ \"$n\" -lt {wait} ]; do sleep 1; n=$((n+1)); done"
+    ));
+    out.push(format!("if {loaded}; then"));
+    out.push(format!(
+        "  echo \"{} is still loaded {wait} s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone.\" >&2; false",
+        names.join(" or ")
+    ));
+    out.push("else".into());
+    out.push(format!("  {cp} && {rm}"));
+    for kind in &kinds {
+        let load = format!(
+            "launchctl bootstrap gui/{uid} {}",
+            sh_word(&pair.file(*kind))
+        );
+        out.push(format!("  {load} || {{ sleep 3; {load}; }}"));
+    }
+    out.push("fi".into());
+    out
 }
 
 fn users_uid() -> u32 {
@@ -2175,5 +2707,976 @@ mod tests {
         touch_services(&pair, &[Kind::Hub, Kind::Worker]);
         uninstall_with_ops(&pair, Some(Kind::Hub), &ops).unwrap();
         assert!(!pair.file(Kind::Hub).exists() && pair.file(Kind::Worker).exists());
+    }
+
+    /// #289: uninstall left `dev.atr.serve.plist.bak` (the copy an install
+    /// keeps of a file it replaced) in `~/Library/LaunchAgents`.
+    #[test]
+    fn uninstall_removes_the_bak_copies_and_names_them() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47434", "").on_macos(true);
+        touch_services(&pair, &[Kind::Hub, Kind::Worker]);
+        let (wbak, hbak) = (
+            bak_path(&pair.file(Kind::Worker)),
+            bak_path(&pair.file(Kind::Hub)),
+        );
+        assert!(wbak.ends_with("Library/LaunchAgents/dev.atr.serve.plist.bak"));
+        assert!(hbak.ends_with("Library/LaunchAgents/dev.atr.hub.plist.bak"));
+        fs::write(&wbak, "old worker plist\n").unwrap();
+        fs::write(&hbak, "old hub plist\n").unwrap();
+        // Something of the user's in the same folder is not ours.
+        let other = pair
+            .file(Kind::Worker)
+            .with_file_name("com.example.other.plist.bak");
+        fs::write(&other, "x").unwrap();
+
+        // Only the hub: only the hub's copy goes.
+        let ops = RecOps::default();
+        let out = uninstall_with_ops(&pair, Some(Kind::Hub), &ops).unwrap();
+        assert!(!pair.file(Kind::Hub).exists() && !hbak.exists());
+        assert!(pair.file(Kind::Worker).exists() && wbak.exists());
+        assert!(
+            out.contains(&format!("removed {}", hbak.display())),
+            "{out}"
+        );
+        assert!(!out.contains("dev.atr.serve"), "{out}");
+
+        // A hub copy with no hub service left (an install that was undone by
+        // hand) is removed too, without a stop of a service that is not there.
+        fs::write(&hbak, "old hub plist\n").unwrap();
+        let ops = RecOps::default();
+        let out = uninstall_with_ops(&pair, None, &ops).unwrap();
+        assert!(!pair.file(Kind::Worker).exists());
+        assert!(!wbak.exists() && !hbak.exists(), "{out}");
+        assert_eq!(
+            ops.calls(),
+            vec![format!("stop {}", pair.name(Kind::Worker))]
+        );
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            vec![
+                format!("removed {}", hbak.display()),
+                "removed dev.atr.serve".to_string(),
+                format!("removed {}", wbak.display()),
+            ]
+        );
+        assert!(other.exists(), "a file that is not atr's was removed");
+        let left: Vec<_> = fs::read_dir(other.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["com.example.other.plist.bak"]);
+
+        // systemd: the same for `atr.service.bak`.
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47435", "").on_macos(false);
+        touch_services(&pair, &[Kind::Worker]);
+        let bak = bak_path(&pair.file(Kind::Worker));
+        assert!(bak.ends_with(".config/systemd/user/atr.service.bak"));
+        fs::write(&bak, "old unit\n").unwrap();
+        let out = uninstall_with_ops(&pair, None, &RecOps::default()).unwrap();
+        assert!(!bak.exists() && !pair.file(Kind::Worker).exists());
+        assert!(out.contains("atr.service.bak"), "{out}");
+    }
+
+    const UP_BIN: &str = "/opt/atr/bin/atr";
+
+    /// A service file as an older atr wrote it: today's text less one line.
+    fn older(text: &str) -> String {
+        let old = text
+            .replace("    <key>RunAtLoad</key>\n    <true/>\n", "")
+            .replace("Restart=on-failure\n", "");
+        assert_ne!(old, text, "nothing was cut out of:\n{text}");
+        old
+    }
+
+    /// A host with both configs and both state dbs under `home`. No service
+    /// file yet.
+    fn upgrade_host(home: &Path, listen: &str, hub_listen: &str, macos: bool) -> Pair {
+        let pair = pair_in(home, listen, "").on_macos(macos);
+        let hub = fs::read_to_string(&pair.worker_cfg)
+            .unwrap()
+            .replace(listen, hub_listen)
+            .replace("data/state.db", "hub/hub-state.db");
+        fs::write(&pair.hub_cfg, hub).unwrap();
+        for cfg in [&pair.worker_cfg, &pair.hub_cfg] {
+            let cfg = crate::config::load_config(cfg).unwrap();
+            drop(crate::db::Db::open(&cfg.state_db).unwrap());
+        }
+        pair
+    }
+
+    /// Install `kinds` as an older atr left them, with the launcher of today.
+    fn install_older(pair: &Pair, kinds: &[(Kind, &str)]) {
+        write_launcher_for(pair, Path::new(UP_BIN)).unwrap();
+        for (kind, role) in kinds {
+            let f = pair.file(*kind);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, older(&pair.render(*kind, role, Path::new(UP_BIN)))).unwrap();
+        }
+    }
+
+    fn su(pair: &Pair, opts: UpgradeOpts, backup: &Path, ops: &dyn Ops) -> Result<String> {
+        upgrade_with_ops(pair, opts, Path::new(UP_BIN), backup, ops)
+    }
+
+    /// #289: `atr service upgrade` writes the installed service files again
+    /// as this atr writes them and reloads them, the worker first and the
+    /// hub last, after it saved both state dbs (#283).
+    #[test]
+    fn service_upgrade_rewrites_older_files_worker_first_hub_last_and_saves_both_state_dbs() {
+        use crate::db::schema::schema_version_of;
+        use crate::db::CURRENT_SCHEMA_VERSION;
+        let home = tempfile::tempdir().unwrap();
+        let pair = upgrade_host(home.path(), "127.0.0.1:47440", "127.0.0.1:47441", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        add_task(&pair, "done-1", "done");
+        let before: Vec<String> = [Kind::Worker, Kind::Hub]
+            .iter()
+            .map(|k| fs::read_to_string(pair.file(*k)).unwrap())
+            .collect();
+        let backup = home.path().join("service-upgrade-backup");
+        // The folder of `atr upgrade` and `atr rollback` is another one and
+        // is not touched.
+        let rollback_dir = home.path().join("backup");
+        fs::create_dir_all(rollback_dir.join("hub")).unwrap();
+        fs::write(rollback_dir.join("atr"), "previous binary").unwrap();
+        fs::write(rollback_dir.join("backup.json"), "{}").unwrap();
+
+        let ops = RecOps::default();
+        ops.set_up("127.0.0.1:47440");
+        let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert_eq!(
+            ops.calls(),
+            vec![
+                "load dev.atr.serve".to_string(),
+                "load dev.atr.hub".to_string()
+            ],
+            "{out}"
+        );
+        for (i, (kind, role)) in [(Kind::Worker, "worker"), (Kind::Hub, "hub")]
+            .into_iter()
+            .enumerate()
+        {
+            // The file is what this atr writes, for the same role and config.
+            assert_eq!(
+                fs::read_to_string(pair.file(kind)).unwrap(),
+                pair.render(kind, role, Path::new(UP_BIN))
+            );
+            let got = pair.installed(kind).unwrap();
+            assert_eq!(got.role.as_deref(), Some(role));
+            assert_eq!(got.config.as_deref(), Some(pair.config(kind)));
+            // The file from before is kept beside it.
+            assert_eq!(
+                fs::read_to_string(bak_path(&pair.file(kind))).unwrap(),
+                before[i]
+            );
+        }
+
+        // Both state dbs were saved, whole, with a manifest that names them.
+        let worker_db = backup.join("worker/state.db");
+        let hub_db = backup.join("hub/hub-state.db");
+        for db in [&worker_db, &hub_db] {
+            assert_eq!(
+                schema_version_of(db).unwrap(),
+                Some(CURRENT_SCHEMA_VERSION),
+                "{}",
+                db.display()
+            );
+        }
+        let saved = crate::db::Db::open(&worker_db).unwrap();
+        assert_eq!(saved.get_task("done-1").unwrap().unwrap().status, "done");
+        assert!(backup.join("worker/config.toml").exists());
+        assert!(backup.join("hub/hub.toml").exists());
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(backup.join("backup.json")).unwrap()).unwrap();
+        let files: Vec<&str> = manifest["dbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, vec!["worker/state.db", "hub/hub-state.db"]);
+        assert_eq!(
+            manifest["dbs"][0]["schema"].as_i64(),
+            Some(CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            fs::read_to_string(rollback_dir.join("atr")).unwrap(),
+            "previous binary"
+        );
+        assert_eq!(
+            fs::read_to_string(rollback_dir.join("backup.json")).unwrap(),
+            "{}"
+        );
+        assert!(rollback_dir.join("hub").is_dir());
+
+        // The output: the saved dbs first, then the worker, then the hub.
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {out}"))
+        };
+        assert!(at("state dbs saved before the reload") < at("reloaded dev.atr.serve"));
+        assert!(
+            at("reloaded dev.atr.serve") < at("reloaded dev.atr.hub"),
+            "{out}"
+        );
+        assert!(out.contains(&worker_db.display().to_string()), "{out}");
+        assert!(out.contains(&hub_db.display().to_string()), "{out}");
+        assert!(out.contains("dev.atr.serve.plist.bak"), "{out}");
+        // The commands that put each state db back, with the names and
+        // paths of this host: stop the service, copy, drop the -wal and
+        // -shm, start the service. Printed, never run.
+        let uid = users_uid();
+        let la = home.path().join("Library/LaunchAgents");
+        let live = |cfg: &Path| crate::config::load_config(cfg).unwrap().state_db;
+        let (live_worker, live_hub) = (live(&pair.worker_cfg), live(&pair.hub_cfg));
+        let block = |name: &str, copy: &str, db: &Path| {
+            let job = format!("launchctl print gui/{uid}/{name} >/dev/null 2>&1");
+            let load = format!(
+                "launchctl bootstrap gui/{uid} {}/{name}.plist",
+                la.display()
+            );
+            [
+                format!("  {}:", db.display()),
+                format!("    launchctl bootout gui/{uid}/{name}"),
+                format!(
+                    "    n=0; while {job} && [ \"$n\" -lt 90 ]; do sleep 1; n=$((n+1)); done"
+                ),
+                format!("    if {job}; then"),
+                format!("      echo \"{name} is still loaded 90 s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone.\" >&2; false"),
+                "    else".to_string(),
+                format!(
+                    "      cp {}/{copy} {db} && rm -f {db}-wal {db}-shm",
+                    backup.display(),
+                    db = db.display()
+                ),
+                format!("      {load} || {{ sleep 3; {load}; }}"),
+                "    fi\n".to_string(),
+            ]
+            .join("\n")
+        };
+        let want = format!(
+            "`atr rollback` does not read this folder. To put a state db back, paste the lines under it as one block (tasks since the copy are lost):\n{}{}",
+            block("dev.atr.serve", "worker/state.db", &live_worker),
+            block("dev.atr.hub", "hub/hub-state.db", &live_hub),
+        );
+        assert!(out.contains(&want), "{out}\n--- wanted ---\n{want}");
+        assert!(at("To put a state db back") < at("reloaded dev.atr.serve"));
+        assert!(!out.contains("docs/USAGE.md"), "{out}");
+
+        // Again: everything is up to date, nothing is reloaded or saved.
+        fs::remove_dir_all(&backup).unwrap();
+        let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert!(out.contains("nothing changed, nothing reloaded"), "{out}");
+        assert_eq!(ops.calls().len(), 2, "{out}");
+        assert!(!backup.exists(), "a backup of an upgrade that did nothing");
+    }
+
+    /// #289: the restore commands `atr service upgrade` prints are the ones
+    /// of this host: the service that runs on the db, by its real name and
+    /// file, on launchd and on systemd.
+    #[test]
+    fn restore_commands_name_the_services_and_files_of_this_host() {
+        // A side install with a space in the path, split in two services.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("my home");
+        fs::create_dir_all(&home).unwrap();
+        let pair = upgrade_host(&home, "127.0.0.1:47460", "127.0.0.1:47461", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let db = |cfg: &Path| crate::config::load_config(cfg).unwrap().state_db;
+        let (worker_db, hub_db) = (db(&pair.worker_cfg), db(&pair.hub_cfg));
+        let copy = home.join("bk/worker/state.db");
+        let q = |p: &Path| format!("'{}'", p.display());
+        let side = |p: &Path, suf: &str| format!("'{}{suf}'", p.display());
+        let cmds = restore_commands(&pair, &worker_db, &copy, 501);
+        let job = "launchctl print gui/501/dev.atr.serve >/dev/null 2>&1";
+        let load = format!(
+            "launchctl bootstrap gui/501 {}",
+            q(&pair.file(Kind::Worker))
+        );
+        assert_eq!(
+            cmds,
+            vec![
+                "launchctl bootout gui/501/dev.atr.serve".to_string(),
+                format!("n=0; while {job} && [ \"$n\" -lt 90 ]; do sleep 1; n=$((n+1)); done"),
+                format!("if {job}; then"),
+                "  echo \"dev.atr.serve is still loaded 90 s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone.\" >&2; false".to_string(),
+                "else".to_string(),
+                format!(
+                    "  cp {} {} && rm -f {} {}",
+                    q(&copy),
+                    q(&worker_db),
+                    side(&worker_db, "-wal"),
+                    side(&worker_db, "-shm")
+                ),
+                format!("  {load} || {{ sleep 3; {load}; }}"),
+                "fi".to_string(),
+            ]
+        );
+        // The hub's db belongs to the hub service only.
+        let cmds = restore_commands(&pair, &hub_db, &copy, 501);
+        assert_eq!(cmds[0], "launchctl bootout gui/501/dev.atr.hub");
+        assert_eq!(cmds.len(), 8);
+        assert!(cmds[6].ends_with("dev.atr.hub.plist'; }"), "{cmds:?}");
+        assert!(
+            cmds.iter().all(|c| !c.contains("dev.atr.serve")),
+            "{cmds:?}"
+        );
+
+        // systemd: the units by name.
+        let linux = pair.clone().on_macos(false);
+        install_older(&linux, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let cmds = restore_commands(&linux, &worker_db, &copy, 1000);
+        assert_eq!(cmds[0], "systemctl --user stop atr");
+        assert_eq!(cmds[3], "systemctl --user start atr");
+        let cmds = restore_commands(&linux, &hub_db, &copy, 1000);
+        assert_eq!(cmds[0], "systemctl --user stop atr-hub");
+        assert_eq!(cmds[3], "systemctl --user start atr-hub");
+
+        // One process for both roles: one service, one db, and no line for
+        // a hub service that is not installed.
+        let one = tempfile::tempdir().unwrap();
+        let single = pair_in(one.path(), "127.0.0.1:47462", "").on_macos(true);
+        install_older(&single, &[(Kind::Worker, "both")]);
+        let single_db = db(&single.worker_cfg);
+        let cmds = restore_commands(&single, &single_db, Path::new("/bk/state.db"), 501);
+        assert_eq!(cmds.len(), 8, "{cmds:?}");
+        assert_eq!(cmds[0], "launchctl bootout gui/501/dev.atr.serve");
+        assert_eq!(
+            cmds[5],
+            format!(
+                "  cp /bk/state.db {0} && rm -f {0}-wal {0}-shm",
+                single_db.display()
+            )
+        );
+        let load = format!(
+            "launchctl bootstrap gui/501 {}",
+            single.file(Kind::Worker).display()
+        );
+        assert_eq!(cmds[6], format!("  {load} || {{ sleep 3; {load}; }}"));
+
+        // A db no installed service runs on: the copy lines and a note, no
+        // service is named.
+        let cmds = restore_commands(&single, Path::new("/elsewhere/s.db"), &copy, 501);
+        assert_eq!(cmds.len(), 3, "{cmds:?}");
+        assert!(cmds[0].starts_with("# no installed service"), "{cmds:?}");
+        assert!(cmds.iter().all(|c| !c.contains("launchctl")), "{cmds:?}");
+    }
+
+    /// What a run of a restore block did, with `launchctl`, `sleep` and `cp`
+    /// replaced by the shell functions of tests/fixtures/restore-block-harness.sh.
+    struct BlockRun {
+        status: i32,
+        stderr: String,
+        calls: Vec<String>,
+        violations: String,
+    }
+
+    impl BlockRun {
+        fn count(&self, start: &str) -> usize {
+            self.calls.iter().filter(|c| c.starts_with(start)).count()
+        }
+    }
+
+    /// Runs `block` in `shell` the way a paste does: the lines as printed,
+    /// one after the other, in one shell. Real launchd is out of reach three
+    /// times over: `launchctl` is a shell function, the first `launchctl` in
+    /// PATH is a file that only notes that it was reached, and the callers
+    /// use a uid no user of the host has.
+    fn run_restore_block(shell: &str, block: &str, late: u32, rc5: u32) -> BlockRun {
+        use std::os::unix::fs::PermissionsExt;
+        let w = tempfile::tempdir().unwrap();
+        let bin = w.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let guard = bin.join("launchctl");
+        fs::write(
+            &guard,
+            "#!/bin/sh\necho \"the real launchctl was reached: $*\" >> \"$W/violations\"\nexit 99\n",
+        )
+        .unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!(
+            "{}\n{block}\n",
+            include_str!("../tests/fixtures/restore-block-harness.sh")
+        );
+        let out = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+            .env("W", w.path())
+            .env("LATE", late.to_string())
+            .env("RC5", rc5.to_string())
+            .output()
+            .unwrap();
+        let read = |name: &str| fs::read_to_string(w.path().join(name)).unwrap_or_default();
+        BlockRun {
+            status: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            calls: read("calls").lines().map(str::to_string).collect(),
+            violations: read("violations"),
+        }
+    }
+
+    /// The shells an operator pastes into: `sh` everywhere, and dash (the
+    /// `sh` of Debian and Ubuntu), zsh and bash where the host has them.
+    fn paste_shells() -> Vec<&'static str> {
+        ["/bin/sh", "/bin/dash", "/bin/zsh", "/bin/bash"]
+            .into_iter()
+            .filter(|s| Path::new(s).exists())
+            .collect()
+    }
+
+    /// #289: `launchctl bootout` returns before atr has exited, and a
+    /// `bootstrap` right after it can fail with rc 5. The printed block is
+    /// run here as a paste into a shell, against a `launchctl` that does
+    /// both: the copy happens only once `launchctl print` no longer finds
+    /// the job, a job that never leaves gets a message and no copy, and the
+    /// bootstrap is tried a second time, once.
+    #[test]
+    fn the_restore_block_copies_only_when_the_job_is_gone_and_tries_the_bootstrap_twice() {
+        const UID: u32 = 4_242_001;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("my home");
+        fs::create_dir_all(&home).unwrap();
+        let pair = upgrade_host(&home, "127.0.0.1:47463", "127.0.0.1:47464", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let db = crate::config::load_config(&pair.worker_cfg)
+            .unwrap()
+            .state_db;
+        let side = |suffix: &str| PathBuf::from(format!("{}{suffix}", db.display()));
+        let copy = home.join("bk/worker/state.db");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, "the copy").unwrap();
+        let live = || {
+            fs::write(&db, "live").unwrap();
+            fs::write(side("-wal"), "wal").unwrap();
+            fs::write(side("-shm"), "shm").unwrap();
+        };
+        let restored = || {
+            fs::read_to_string(&db).unwrap() == "the copy"
+                && !side("-wal").exists()
+                && !side("-shm").exists()
+        };
+        let untouched = || {
+            fs::read_to_string(&db).unwrap() == "live"
+                && side("-wal").exists()
+                && side("-shm").exists()
+        };
+        // As `atr service upgrade` prints them: four spaces in.
+        let printed = |cmds: &[String]| {
+            cmds.iter()
+                .map(|c| format!("    {c}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let cmds = restore_commands(&pair, &db, &copy, UID);
+        let block = printed(&cmds);
+        let job = format!("gui/{UID}/dev.atr.serve");
+        let plist = pair.file(Kind::Worker).display().to_string();
+        let shells = paste_shells();
+        assert!(shells.contains(&"/bin/sh"), "{shells:?}");
+
+        for shell in shells {
+            // The job is still there for three looks after the bootout, and
+            // the first bootstrap fails with rc 5.
+            live();
+            let run = run_restore_block(shell, &block, 3, 1);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 0, "{at}");
+            assert!(restored(), "{at}");
+            let want = [
+                format!("launchctl bootout {job}"),
+                format!("launchctl print {job}"),
+                "sleep 1".into(),
+                format!("launchctl print {job}"),
+                "sleep 1".into(),
+                format!("launchctl print {job}"),
+                "sleep 1".into(),
+                // Gone: the look that ends the wait, and the one that decides.
+                format!("launchctl print {job}"),
+                format!("launchctl print {job}"),
+                "cp".into(),
+                format!("launchctl bootstrap gui/{UID} {plist}"),
+                "sleep 3".into(),
+                format!("launchctl bootstrap gui/{UID} {plist}"),
+            ];
+            assert_eq!(run.calls, want, "{at}");
+            assert_eq!(run.stderr.matches("Bootstrap failed: 5").count(), 1, "{at}");
+
+            // The job never leaves: a message, no copy, no start, and the
+            // block ends with a failure. It looked once a second for 90 s.
+            live();
+            let run = run_restore_block(shell, &block, u32::MAX, 0);
+            let at = format!("{shell}: {} calls\n{}", run.calls.len(), run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_ne!(run.status, 0, "{at}");
+            assert!(untouched(), "{at}");
+            assert!(
+                run.stderr.contains(
+                    "dev.atr.serve is still loaded 90 s after the bootout: nothing was copied and nothing was started."
+                ),
+                "{at}"
+            );
+            assert_eq!(
+                run.count("sleep 1"),
+                RESTORE_GONE_WAIT_SECS as usize,
+                "{at}"
+            );
+            assert_eq!(run.count("cp"), 0, "{at}");
+            assert_eq!(run.count("launchctl bootstrap"), 0, "{at}");
+
+            // The bootstrap fails twice: it is tried twice and no more, and
+            // the block ends with its rc 5. The db was put back before.
+            live();
+            let run = run_restore_block(shell, &block, 1, 2);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 5, "{at}");
+            assert!(restored(), "{at}");
+            assert_eq!(run.count("launchctl bootstrap"), 2, "{at}");
+
+            // The service was not loaded: the bootout says so, nothing is
+            // waited for, the copy and one bootstrap follow.
+            live();
+            let run = run_restore_block(shell, &block, 0, 0);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 0, "{at}");
+            assert!(restored(), "{at}");
+            assert_eq!(run.count("sleep"), 0, "{at}");
+            assert_eq!(run.count("launchctl bootstrap"), 1, "{at}");
+            assert!(run.stderr.contains("Boot-out failed: 3"), "{at}");
+
+            // The stand-in catches what this is about: the block without
+            // the wait and without the second try copies over a db that is
+            // still open and ends with rc 5.
+            live();
+            let bare = printed(&[
+                cmds[0].clone(),
+                format!("cp {} {}", sh_word(&copy), sh_word(&db)),
+                format!(
+                    "launchctl bootstrap gui/{UID} {}",
+                    sh_word(&pair.file(Kind::Worker))
+                ),
+            ]);
+            let run = run_restore_block(shell, &bare, 3, 1);
+            assert_eq!(
+                run.violations,
+                "cp while the job was still loaded\nbootstrap while the job was still loaded\n",
+                "{shell}: {:?}",
+                run.calls
+            );
+            assert_eq!(run.status, 5, "{shell}");
+        }
+
+        // A worker and a hub on one db: both are booted out, and the copy
+        // waits until neither is found.
+        let two = tempfile::tempdir().unwrap();
+        let both = upgrade_host(two.path(), "127.0.0.1:47465", "127.0.0.1:47466", true);
+        let shared = fs::read_to_string(&both.worker_cfg)
+            .unwrap()
+            .replace("127.0.0.1:47465", "127.0.0.1:47466");
+        fs::write(&both.hub_cfg, shared).unwrap();
+        install_older(&both, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let db2 = crate::config::load_config(&both.worker_cfg)
+            .unwrap()
+            .state_db;
+        let cmds = restore_commands(&both, &db2, &copy, UID);
+        assert_eq!(cmds.len(), 10, "{cmds:?}");
+        for shell in paste_shells() {
+            fs::write(&db2, "live").unwrap();
+            let run = run_restore_block(shell, &printed(&cmds), 2, 1);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 0, "{at}");
+            assert_eq!(fs::read_to_string(&db2).unwrap(), "the copy", "{at}");
+            assert_eq!(run.count("launchctl bootout"), 2, "{at}");
+            assert_eq!(run.count("sleep 1"), 2, "{at}");
+            // Two services, and the first bootstrap of the first failed once.
+            assert_eq!(run.count("launchctl bootstrap"), 3, "{at}");
+            assert!(
+                run.calls
+                    .iter()
+                    .any(|c| c == &format!("launchctl print gui/{UID}/dev.atr.hub")),
+                "{at}"
+            );
+        }
+
+        // systemd: `stop` returns when the unit has stopped, so the lines
+        // are the plain four, and the copy comes after the stop.
+        let linux = pair.clone().on_macos(false);
+        install_older(&linux, &[(Kind::Worker, "worker")]);
+        let cmds = restore_commands(&linux, &db, &copy, UID);
+        live();
+        let run = run_restore_block("/bin/sh", &printed(&cmds), 1, 0);
+        assert_eq!(run.violations, "", "{:?}", run.calls);
+        assert_eq!(
+            run.calls,
+            vec![
+                "systemctl --user stop atr",
+                "cp",
+                "systemctl --user start atr"
+            ]
+        );
+        assert!(restored());
+    }
+
+    /// #289: the worker is reloaded only when it is idle, and a refusal
+    /// changes nothing. The hub alone never waits for the worker.
+    #[test]
+    fn service_upgrade_refuses_while_the_worker_has_work_and_changes_nothing() {
+        for status in ["running", "queued"] {
+            let home = tempfile::tempdir().unwrap();
+            let pair = upgrade_host(home.path(), "127.0.0.1:47442", "127.0.0.1:47443", true);
+            install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+            add_task(&pair, "nixer-app-12", status);
+            let old_worker = fs::read_to_string(pair.file(Kind::Worker)).unwrap();
+            let old_hub = fs::read_to_string(pair.file(Kind::Hub)).unwrap();
+            let backup = home.path().join("service-upgrade-backup");
+            let ops = RecOps::default();
+            ops.set_up("127.0.0.1:47442");
+
+            let err = su(&pair, UpgradeOpts::default(), &backup, &ops)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not idle"), "{err}");
+            assert!(
+                err.contains(status) && err.contains("nixer-app-12"),
+                "{err}"
+            );
+            assert!(err.contains("--force"), "{err}");
+            assert!(ops.calls().is_empty(), "{status}: {:?}", ops.calls());
+            assert_eq!(
+                fs::read_to_string(pair.file(Kind::Worker)).unwrap(),
+                old_worker
+            );
+            assert_eq!(fs::read_to_string(pair.file(Kind::Hub)).unwrap(), old_hub);
+            assert!(!bak_path(&pair.file(Kind::Worker)).exists());
+            assert!(!bak_path(&pair.file(Kind::Hub)).exists());
+            assert!(
+                !backup.exists(),
+                "a backup of an upgrade that never happened"
+            );
+
+            // A dry run says what it would do, also while the worker is busy.
+            let dry = UpgradeOpts {
+                dry_run: true,
+                force: false,
+            };
+            let out = su(&pair, dry, &backup, &ops).unwrap();
+            assert!(out.starts_with("dry run: nothing was changed"), "{out}");
+            assert!(out.contains("dev.atr.serve.plist again"), "{out}");
+            assert!(out.contains("dev.atr.hub.plist again"), "{out}");
+            assert!(out.contains("only when it is idle"), "{out}");
+            assert!(ops.calls().is_empty() && !backup.exists());
+            assert_eq!(
+                fs::read_to_string(pair.file(Kind::Worker)).unwrap(),
+                old_worker
+            );
+
+            // Only the hub's file is old: the hub is reloaded, the busy
+            // worker is left running and is not asked.
+            fs::write(
+                pair.file(Kind::Worker),
+                pair.render(Kind::Worker, "worker", Path::new(UP_BIN)),
+            )
+            .unwrap();
+            let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+            assert_eq!(ops.calls(), vec!["load dev.atr.hub".to_string()], "{out}");
+            assert!(out.contains("dev.atr.serve left running"), "{out}");
+            assert!(backup.join("hub/hub-state.db").exists());
+            assert!(backup.join("worker/state.db").exists());
+
+            // --force is the operator's explicit choice.
+            fs::write(pair.file(Kind::Worker), &old_worker).unwrap();
+            let forced = UpgradeOpts {
+                dry_run: false,
+                force: true,
+            };
+            let out = su(&pair, forced, &backup, &ops).unwrap();
+            assert_eq!(
+                ops.calls(),
+                vec![
+                    "load dev.atr.hub".to_string(),
+                    "load dev.atr.serve".to_string()
+                ],
+                "{out}"
+            );
+            assert!(out.contains("dev.atr.hub left running"), "{out}");
+        }
+    }
+
+    /// The copy of the state dbs takes time. Work that arrives meanwhile
+    /// still holds the reload, and the backup of an upgrade that never
+    /// happened is not kept.
+    #[test]
+    fn service_upgrade_looks_at_the_worker_again_after_the_backup() {
+        struct BusyOnSecondLook {
+            inner: RecOps,
+            looks: std::sync::atomic::AtomicUsize,
+            db: PathBuf,
+        }
+        impl Ops for BusyOnSecondLook {
+            fn load(&self, name: &str, file: &Path) -> Result<()> {
+                self.inner.load(name, file)
+            }
+            fn stop(&self, name: &str) {
+                self.inner.stop(name)
+            }
+            fn kick(&self, name: &str) -> Result<()> {
+                self.inner.kick(name)
+            }
+            fn up(&self, _listen: &str) -> bool {
+                if self.looks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let db = crate::db::Db::open(&self.db).unwrap();
+                    db.upsert_task("late-1", "/repo", None).unwrap();
+                    db.set_status("late-1", "queued").unwrap();
+                }
+                true
+            }
+            fn wait_up(&self, _: &str, _: Duration) -> bool {
+                true
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let pair = upgrade_host(home.path(), "127.0.0.1:47444", "127.0.0.1:47445", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let old_worker = fs::read_to_string(pair.file(Kind::Worker)).unwrap();
+        let backup = home.path().join("service-upgrade-backup");
+        // Something else in that folder is not this command's to remove.
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("note.txt"), "mine").unwrap();
+        let ops = BusyOnSecondLook {
+            inner: RecOps::default(),
+            looks: Default::default(),
+            db: crate::config::load_config(&pair.worker_cfg)
+                .unwrap()
+                .state_db,
+        };
+        let err = su(&pair, UpgradeOpts::default(), &backup, &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("late-1"), "{err}");
+        assert_eq!(ops.looks.load(Ordering::SeqCst), 2);
+        assert!(ops.inner.calls().is_empty());
+        assert_eq!(
+            fs::read_to_string(pair.file(Kind::Worker)).unwrap(),
+            old_worker
+        );
+        assert!(!backup.join("worker").exists() && !backup.join("hub").exists());
+        assert!(!backup.join("backup.json").exists());
+        assert_eq!(fs::read_to_string(backup.join("note.txt")).unwrap(), "mine");
+    }
+
+    /// The role and the config of an installed service are kept: an upgrade
+    /// of a single process does not split it, and a service that runs on
+    /// another config stays on it.
+    #[test]
+    fn service_upgrade_keeps_the_role_and_the_config_of_each_service() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47446", "").on_macos(true);
+        let other = write_cfg(&home.path().join("other"), "127.0.0.1:47447", "");
+        drop(crate::db::Db::open(&home.path().join("other/data/state.db")).unwrap());
+        write_launcher_for(&pair, Path::new(UP_BIN)).unwrap();
+        let f = pair.file(Kind::Worker);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        // One process (`both`) on the other config, as an older atr wrote it.
+        fs::write(
+            &f,
+            older(&render_plist_role(
+                home.path(),
+                Path::new(UP_BIN),
+                "dev.atr.serve",
+                &other,
+                Kind::Worker,
+                "both",
+            )),
+        )
+        .unwrap();
+        let backup = home.path().join("service-upgrade-backup");
+        let ops = RecOps::default();
+        let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert_eq!(ops.calls(), vec!["load dev.atr.serve".to_string()], "{out}");
+        let got = pair.installed(Kind::Worker).unwrap();
+        assert_eq!(got.role.as_deref(), Some("both"));
+        assert_eq!(got.config.as_deref(), Some(other.as_path()));
+        assert!(!pair.file(Kind::Hub).exists(), "an upgrade added a hub");
+        assert!(!pair.hub_cfg.exists(), "an upgrade wrote a hub config");
+        assert!(out.contains("ATR_ROLE=both"), "{out}");
+        // The state db of the config the service runs on is the one saved.
+        assert!(backup.join("worker/state.db").exists(), "{out}");
+        assert!(out.contains("other/data/state.db"), "{out}");
+
+        // A file with no ATR_ROLE runs as `both`, and stays that.
+        let no_role = fs::read_to_string(&f)
+            .unwrap()
+            .replace("<string>both</string>", "<string></string>");
+        fs::write(&f, &no_role).unwrap();
+        assert_eq!(parse_installed(&no_role).role, None);
+        su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert_eq!(
+            pair.installed(Kind::Worker).unwrap().role.as_deref(),
+            Some("both")
+        );
+
+        // A role atr does not know is not rewritten into something else.
+        let odd = fs::read_to_string(&f)
+            .unwrap()
+            .replace("<string>both</string>", "<string>primary</string>");
+        fs::write(&f, &odd).unwrap();
+        let err = su(&pair, UpgradeOpts::default(), &backup, &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ATR_ROLE=primary"), "{err}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), odd);
+    }
+
+    #[test]
+    fn service_upgrade_without_a_service_and_with_an_old_launcher() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = upgrade_host(home.path(), "127.0.0.1:47448", "127.0.0.1:47449", true);
+        let backup = home.path().join("service-upgrade-backup");
+        let ops = RecOps::default();
+        let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert!(out.contains("no atr service is installed"), "{out}");
+        assert!(out.contains("atr service install"), "{out}");
+        assert!(ops.calls().is_empty() && !backup.exists());
+        assert!(!pair.launcher().exists(), "wrote a launcher for no service");
+
+        // Both files are up to date, but the launcher names another binary:
+        // both services are reloaded so they start the installed one.
+        touch_services(&pair, &[Kind::Hub, Kind::Worker]);
+        for kind in [Kind::Worker, Kind::Hub] {
+            fs::write(
+                pair.file(kind),
+                pair.render(kind, kind.as_str(), Path::new(UP_BIN)),
+            )
+            .unwrap();
+        }
+        write_launcher_for(&pair, Path::new("/old/place/atr")).unwrap();
+        let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert_eq!(
+            ops.calls(),
+            vec![
+                "load dev.atr.serve".to_string(),
+                "load dev.atr.hub".to_string()
+            ],
+            "{out}"
+        );
+        assert!(out.contains("new launcher"), "{out}");
+        assert!(fs::read_to_string(pair.launcher())
+            .unwrap()
+            .contains(UP_BIN));
+        assert!(
+            !bak_path(&pair.file(Kind::Worker)).exists(),
+            "the file did not change"
+        );
+    }
+
+    /// systemd: the same command rewrites the unit files and restarts the
+    /// units, `atr` before `atr-hub`.
+    #[test]
+    fn service_upgrade_on_systemd_rewrites_the_units() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = upgrade_host(home.path(), "127.0.0.1:47450", "127.0.0.1:47451", false);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let backup = home.path().join("service-upgrade-backup");
+        let ops = RecOps::default();
+        let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+        assert_eq!(
+            ops.calls(),
+            vec!["load atr".to_string(), "load atr-hub".to_string()],
+            "{out}"
+        );
+        let unit = fs::read_to_string(pair.file(Kind::Worker)).unwrap();
+        assert!(unit.contains("Restart=on-failure"), "{unit}");
+        assert!(bak_path(&pair.file(Kind::Hub)).ends_with("atr-hub.service.bak"));
+        assert!(bak_path(&pair.file(Kind::Hub)).exists());
+        assert!(backup.join("hub/hub-state.db").exists());
+    }
+
+    /// A worker that does not load stops the upgrade before the hub, and the
+    /// error says where the file from before is.
+    #[test]
+    fn service_upgrade_stops_before_the_hub_when_the_worker_does_not_load() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = upgrade_host(home.path(), "127.0.0.1:47452", "127.0.0.1:47453", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let old_hub = fs::read_to_string(pair.file(Kind::Hub)).unwrap();
+        let backup = home.path().join("service-upgrade-backup");
+        let ops = RecOps::default();
+        *ops.fail.lock().unwrap() = Some("dev.atr.serve".into());
+        let err = format!(
+            "{:#}",
+            su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap_err()
+        );
+        assert!(err.contains("did not load"), "{err}");
+        assert!(err.contains("dev.atr.serve.plist.bak"), "{err}");
+        assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+        assert_eq!(fs::read_to_string(pair.file(Kind::Hub)).unwrap(), old_hub);
+        // The state dbs saved before the first reload are still there.
+        assert!(backup.join("worker/state.db").exists());
+    }
+
+    /// #289: which session types an installed plist is limited to.
+    #[test]
+    fn session_types_of_a_plist() {
+        let home = Path::new("/Users/me");
+        let pair = mac_pair(home);
+        let text = pair.render(Kind::Worker, "worker", Path::new("/opt/bin/atr"));
+        assert_eq!(limit_load_session_types(&text), vec!["Aqua"]);
+        let hub = pair.render(Kind::Hub, "hub", Path::new("/opt/bin/atr"));
+        assert_eq!(limit_load_session_types(&hub), vec!["Aqua"]);
+        // A single string is the other form launchd accepts.
+        let one = "<key>LimitLoadToSessionType</key>\n<string>Aqua</string>\n<key>Label</key><string>x</string>";
+        assert_eq!(limit_load_session_types(one), vec!["Aqua"]);
+        let two = "<key>LimitLoadToSessionType</key><array><string>Aqua</string><string> Background </string></array><key>Label</key><string>x</string>";
+        assert_eq!(limit_load_session_types(two), vec!["Aqua", "Background"]);
+        assert!(limit_load_session_types("<key>Label</key><string>Aqua</string>").is_empty());
+        assert!(
+            limit_load_session_types(&render_unit(&pair.worker_cfg, Kind::Worker, "worker"))
+                .is_empty()
+        );
+    }
+
+    /// #289: the answer of `defaults read … autoLoginUser`.
+    #[test]
+    fn auto_login_reads_the_answer_of_defaults() {
+        assert_eq!(
+            auto_login_from(true, "tom\n", ""),
+            AutoLogin::User("tom".into())
+        );
+        assert_eq!(auto_login_from(true, "\n", ""), AutoLogin::Off);
+        // The key is not set: macOS 27 and older releases word it differently.
+        assert_eq!(
+            auto_login_from(
+                false,
+                "",
+                "Error: Could not find key 'autoLoginUser' in domain 'com.apple.loginwindow'.\n"
+            ),
+            AutoLogin::Off
+        );
+        assert_eq!(
+            auto_login_from(
+                false,
+                "",
+                "2026-12-04 20:00:00.000 defaults[1:2] \nThe domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist\n"
+            ),
+            AutoLogin::Off
+        );
+        assert_eq!(
+            auto_login_from(false, "", "permission denied\nmore"),
+            AutoLogin::Unknown("permission denied".into())
+        );
+        assert!(matches!(
+            auto_login_from(false, "", ""),
+            AutoLogin::Unknown(_)
+        ));
+        assert!(AUTO_LOGIN_CHECK.ends_with("com.apple.loginwindow autoLoginUser"));
+        // The name of the user running the tests can be read.
+        assert!(user_name().is_some_and(|n| !n.is_empty()));
     }
 }
