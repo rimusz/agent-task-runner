@@ -33,6 +33,13 @@ pub struct Shared {
     pub config: RwLock<Config>,
     pub db: Db,
     pub inflight: Mutex<HashMap<String, InFlight>>,
+    /// The task each in-flight run executes in, by task key, so a stop of
+    /// `atr serve` can end it (`scheduler::stop_runs`, #292).
+    pub run_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Set when `atr serve` began to stop (SIGTERM, Ctrl-C, or `serve`
+    /// ended for another reason). Nothing is dispatched from then on, and a
+    /// run that ends because of the stop is not a failed run (#292).
+    pub stopping: AtomicBool,
     pub kick: Notify,
     pub intake_paused: AtomicBool,
     /// Wakes the GitHub poller when the config was reloaded or intake was
@@ -204,6 +211,8 @@ impl Shared {
             config: RwLock::new(config),
             db,
             inflight: Mutex::new(HashMap::new()),
+            run_tasks: Mutex::new(HashMap::new()),
+            stopping: AtomicBool::new(false),
             kick: Notify::new(),
             intake_paused: AtomicBool::new(paused),
             github_wake: Notify::new(),
@@ -218,6 +227,11 @@ impl Shared {
             hub_view: crate::hub::dash::Cache::default(),
             shared_cfg: crate::shared_config::Runtime::default(),
         }))
+    }
+
+    /// True once `atr serve` began to stop.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// The role this process serves with (`Both` outside `atr serve`).
@@ -1299,16 +1313,54 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = crate::shared_config::pull_loop(shared.clone()) => {}
         _ = shutdown_signal() => {
             tracing::info!("shutdown signal received; stopping atr serve");
+            // From here on the process must be gone well inside the time
+            // the service manager gives a stop (launchd: 60 seconds at the
+            // most), whatever still runs on a blocking thread.
+            exit_after(STOP_DEADLINE, || {
+                tracing::warn!(
+                    "atr serve did not exit {}s after the stop signal; exiting now",
+                    STOP_DEADLINE.as_secs()
+                );
+                std::process::exit(0);
+            });
+            // Every loop above is dropped by now: nothing is dispatched any
+            // more. Each running task is queued again before its agent CLI
+            // is killed, so the stop cannot end one as failed (#292).
+            scheduler::stop_runs(&shared).await;
         }
     }
     Ok(())
+}
+
+/// How long `atr serve` may take to exit after a stop signal. The stop
+/// itself (queue the running tasks again, kill their agent CLIs, release
+/// the runner lock) takes well under a second; this is for what could hold
+/// the exit after it, like a blocking network call another loop is in.
+/// launchd kills a stopping service after 60 seconds at the most (macOS
+/// 27.2.1), systemd after 90 by default.
+pub const STOP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Run `exit` after `deadline`, on its own thread. The process normally
+/// ends before that, and the thread with it.
+fn exit_after(deadline: Duration, exit: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("stop-deadline".into())
+        .spawn(move || {
+            std::thread::sleep(deadline);
+            exit();
+        });
 }
 
 struct ServeShutdown(Arc<Shared>);
 
 impl Drop for ServeShutdown {
     fn drop(&mut self) {
-        crate::runnerlock::shutdown_serve(&self.0);
+        // After a stop signal `stop_runs` already did all of this and
+        // nothing is in flight. When `serve` ends another way (an HTTP
+        // error, a loop that returned), this is the stop: the same steps
+        // without the wait for the run tasks, which needs the runtime.
+        let tasks = scheduler::stop_runs_begin(&self.0);
+        scheduler::stop_runs_finish(&self.0, &tasks);
     }
 }
 
@@ -2261,6 +2313,26 @@ pub const EX_TEMPFAIL: i32 = 75;
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// #292: a stopping `atr serve` exits by itself when something holds it
+    /// past the deadline. Here the "exit" is a flag.
+    #[test]
+    fn exit_after_runs_the_exit_once_the_deadline_passed() {
+        // launchd applies 60 seconds at the most: the deadline is inside it.
+        assert!(STOP_DEADLINE <= Duration::from_secs(45));
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        let began = std::time::Instant::now();
+        exit_after(Duration::from_millis(150), move || {
+            flag.store(true, Ordering::SeqCst)
+        });
+        assert!(!hit.load(Ordering::SeqCst), "exit ran at once");
+        while !hit.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(60), "exit never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(began.elapsed() >= Duration::from_millis(150));
+    }
 
     // #246: `updated` is the last write to the row; the done list, `/status`
     // and the task detail show `finished_at`.

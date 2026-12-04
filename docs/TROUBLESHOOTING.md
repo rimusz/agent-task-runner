@@ -178,12 +178,24 @@ worker (a reboot, a logout, a crash of atr, `atr service restart --force`).
 On the stop atr ends the agent CLI of the running task with its child
 processes; the worktree and what the agent wrote there stay. The task is queued again on the same
 worktree/session; the next turn starts with a recovery note. The pool slot
-stays reserved for that task until it runs. That restart resume **is** the
-one automatic re-queue: a second death (or a missing worktree) is
-`needs_attention` via `[selfheal]` (`selfheal: agent process gone after one
-automatic re-queue`). Turn restart recovery off with
+stays reserved for that task until it runs. After a stop (SIGTERM from launchd
+or systemd, Ctrl-C) `atr serve` queued the task itself before it exited, and
+the log has `task interrupted by the stop of atr serve` for it; that can
+happen any number of times and never ends the task as `failed`. After a death
+of `atr serve` (SIGKILL, a crash, a power loss) the next start queues it, and
+that resume **is** the one automatic re-queue: a second death in a row (or a
+missing worktree) is `needs_attention` via `[selfheal]` (`selfheal: agent
+process gone after one automatic re-queue`). Turn restart recovery off with
 `atr config set restart.resume false`; self-heal still re-queues a dead
-process once unless `selfheal.reap = false`.
+process once unless `selfheal.reap = false`. Details:
+[CONFIG.md](CONFIG.md#serve-restart-recovery).
+
+**A task was `failed` after a restart of the service (before #292).** A stop
+that came in the first second of a turn could end the task as `failed` with a
+`CLI run failed` line right after `shutdown signal received` in the log: the
+stop killed the agent CLI and the task's own bookkeeping recorded that as a
+failure before the process was gone. `atr retry <key>` starts such a task
+again. An atr with #292 queues the task before it kills the CLI.
 
 **Task stays `running` but nothing is happening.** `[selfheal]` reaps a
 serve-owned run whose agent PID is gone (or that never started past

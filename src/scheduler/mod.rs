@@ -4,11 +4,14 @@ mod failover;
 mod pick;
 mod reconcile;
 mod review;
+mod stop;
 
 #[cfg(test)]
 mod host_slot_tests;
 #[cfg(test)]
 mod proof_target_tests;
+#[cfg(test)]
+mod stop_tests;
 #[cfg(test)]
 mod swarm_tests;
 #[cfg(test)]
@@ -40,10 +43,12 @@ pub use pick::{
     apply_task_model, assistant_provider_now, listed_provider_now, pick_provider, provider_has,
     provider_skip_reason, slot_wait_reason, strict_wait_reason,
 };
+pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
     reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,
-    recover_restart_orphans, requeue_if_pending,
+    recover_restart_orphans, requeue_if_pending, DIED_EXIT_CODE, STOP_EXIT_CODE,
 };
+pub use stop::{stop_runs, stop_runs_begin, stop_runs_finish, StoppedRun};
 
 use dispatch::{fail_strict, live_ollama_same_model, live_provider_count};
 use execute::{git_diff, run_claimed};

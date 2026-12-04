@@ -3,9 +3,36 @@ use super::*;
 /// Visible on the task while it waits to resume after an atr restart.
 pub(super) const RESTART_RESULT: &str = "interrupted by atr restart; resuming";
 
+/// Exit code on a run that `atr serve` ended itself while it stopped
+/// (`scheduler::stop_runs`, #292). The outcome is `restarted`, as for a run
+/// found dead at start, which has [`DIED_EXIT_CODE`]. The code is the only
+/// difference, and what tells the two apart later: a stop is the operator's
+/// or the service manager's doing and never uses up the one automatic
+/// resume, a death of `atr serve` does ([`counts_as_auto_requeue`]).
+pub const STOP_EXIT_CODE: i32 = -15;
+
+/// Exit code on a run found open at start with its process gone: `atr
+/// serve` was killed or the host went down.
+pub const DIED_EXIT_CODE: i32 = -2;
+
+/// True when this finished run is the one automatic re-queue of its task:
+/// `[selfheal]` re-queued it (`reaped`), or it was found dead at a start of
+/// `atr serve` and resumed. A run ended by a stop of `atr serve` is not:
+/// a task may be stopped and resumed any number of times.
+pub(crate) fn counts_as_auto_requeue(run: &crate::db::RunRow) -> bool {
+    match run.outcome.as_deref() {
+        Some("reaped") => true,
+        Some("restarted") => run.exit_code != Some(i64::from(STOP_EXIT_CODE)),
+        _ => false,
+    }
+}
+
 /// Startup only: re-queue a task whose in-flight turn died only because the
-/// previous `atr serve` exited. One resume per task; a second restart, a
+/// previous `atr serve` exited without stopping it (it was killed, or the
+/// host went down). One resume per task; a second such death in a row, a
 /// missing worktree, or a prepare/setup failure (no open run) still fails.
+/// A task that `atr serve` stopped itself was queued again by that stop
+/// ([`stop_runs`](super::stop_runs)) and is not seen here.
 pub fn recover_restart_orphans(shared: &Shared) -> Result<usize> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.restart.resume {
@@ -62,17 +89,10 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
         );
         return Ok(false);
     }
-    shared.db.finish_run(run.id, "restarted", Some(-2))?;
-    if shared.db.pending_messages(&run.task_key)?.is_empty() {
-        shared
-            .db
-            .enqueue_message(&run.task_key, prompt::RESTART_CONTINUE, "restart")?;
-    }
-    let _ = shared
+    shared
         .db
-        .set_task_result(&run.task_key, RESTART_RESULT, "", None);
-    shared.db.set_status(&run.task_key, "queued")?;
-    reserve_restart_pool_slot(shared, &task, &run.provider);
+        .finish_run(run.id, "restarted", Some(DIED_EXIT_CODE))?;
+    requeue_restarted(shared, &task, &run.provider)?;
     tracing::info!(
         task = %run.task_key,
         run = run.id,
@@ -80,6 +100,27 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
         "resuming task interrupted by atr restart"
     );
     Ok(true)
+}
+
+/// Queue `task` again after a stop or a death of `atr serve` cut its turn:
+/// a continue message when nothing else is pending, the note the operator
+/// sees, status `queued`, and its pool slot kept.
+pub(super) fn requeue_restarted(
+    shared: &Shared,
+    task: &crate::db::Task,
+    provider: &str,
+) -> Result<()> {
+    if shared.db.pending_messages(&task.key)?.is_empty() {
+        shared
+            .db
+            .enqueue_message(&task.key, prompt::RESTART_CONTINUE, "restart")?;
+    }
+    let _ = shared
+        .db
+        .set_task_result(&task.key, RESTART_RESULT, "", None);
+    shared.db.set_status(&task.key, "queued")?;
+    reserve_restart_pool_slot(shared, task, provider);
+    Ok(())
 }
 
 /// Keep the pool directory this task was using so a task dispatched after
@@ -106,13 +147,17 @@ pub(super) fn reserve_restart_pool_slot(shared: &Shared, task: &crate::db::Task,
     }
 }
 
+/// True when the task's last finished run was itself resumed after a death
+/// of `atr serve`: the one automatic resume is used. A run that a stop of
+/// `atr serve` ended does not count ([`counts_as_auto_requeue`]).
 pub(super) fn last_finished_was_restarted(db: &Db, key: &str, except_run_id: i64) -> Result<bool> {
     let last = db
         .list_runs(Some(key))?
         .into_iter()
         .rev()
         .find(|r| r.id != except_run_id && r.outcome.is_some());
-    Ok(last.and_then(|r| r.outcome).as_deref() == Some("restarted"))
+    Ok(last
+        .is_some_and(|r| r.outcome.as_deref() == Some("restarted") && counts_as_auto_requeue(&r)))
 }
 
 pub(super) fn worktree_present(task: &crate::db::Task) -> bool {
@@ -138,6 +183,7 @@ pub(super) fn drop_restart_continue(shared: &Shared, key: &str) -> Result<()> {
 pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let mut n = 0;
+    let mut killed: Vec<i64> = Vec::new();
     for r in shared.db.open_runs()? {
         if crate::util::lock_or_recover(&shared.inflight).contains_key(&r.task_key) {
             continue;
@@ -171,13 +217,40 @@ pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
         }
         tracing::warn!(run = r.id, task = %r.task_key, pid, "killing orphaned CLI from a previous serve");
         crate::runner::terminate_tree_now(pid as u32);
+        killed.push(pid);
         n += 1;
     }
-    if n > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+    // `recover_restart_orphans` runs next and resumes only a task whose CLI
+    // is gone. A killed process is gone within milliseconds, but not always
+    // within a fixed 300 of them on a loaded host: wait for each, up to
+    // [`ORPHAN_EXIT_WAIT`], so a slow exit does not leave the task to the
+    // periodic reconcile, which fails it.
+    let end = std::time::Instant::now() + ORPHAN_EXIT_WAIT;
+    while killed.iter().any(|p| !pid_exited(*p)) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     Ok(n)
 }
+
+/// True when `pid` is gone, or is only waiting for its parent to collect it
+/// (a zombie: it runs nothing any more, and `kill -0` still finds it).
+pub(super) fn pid_exited(pid: i64) -> bool {
+    if !pid_alive(pid) {
+        return true;
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    match out {
+        // No such process any more, or state Z.
+        Ok(o) => !o.status.success() || String::from_utf8_lossy(&o.stdout).trim().starts_with('Z'),
+        Err(_) => false,
+    }
+}
+
+/// How long a start of `atr serve` waits for the CLIs it just killed
+/// (SIGKILL) to be gone.
+pub(super) const ORPHAN_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) fn pid_looks_like(pid: i64, cli: &std::path::Path) -> bool {
     let want = cli

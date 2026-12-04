@@ -230,10 +230,8 @@ fn auto_requeue_used(db: &Db, key: &str, except_run_id: i64) -> Result<bool> {
         .into_iter()
         .rev()
         .find(|r| r.id != except_run_id && r.outcome.is_some());
-    Ok(matches!(
-        last.and_then(|r| r.outcome).as_deref(),
-        Some("reaped") | Some("restarted")
-    ))
+    // A run that a stop of `atr serve` ended is no automatic re-queue (#292).
+    Ok(last.is_some_and(|r| scheduler::counts_as_auto_requeue(&r)))
 }
 
 fn missing_worktree(task: &Task) -> bool {

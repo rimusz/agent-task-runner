@@ -58,7 +58,10 @@ ahead. `atr upgrade` saves every state db of the host first (the worker's and
 the hub's) and `atr rollback` restores them; the new atr copies a state db
 beside itself before it migrates it, and an atr that meets a state db of a
 newer schema refuses it instead of writing to it
-([hub-and-workers.md](hub-and-workers.md#upgrade-order)). `[restart] resume = false` turns restart
+([hub-and-workers.md](hub-and-workers.md#upgrade-order)). A task that a stop of `atr serve` interrupts is queued
+again before its agent CLI is killed, and one that a death of `atr serve` left
+open is queued again once at the next start
+([CONFIG.md](CONFIG.md#serve-restart-recovery)). `[restart] resume = false` turns restart
 recovery off; self-heal still re-queues a dead serve-owned process once unless
 `selfheal.reap = false`. `atr selfheal status` and
 `~/.local/state/atr/health.json` show the last checks.
