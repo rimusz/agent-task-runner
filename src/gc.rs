@@ -401,6 +401,11 @@ pub(crate) fn prune_worktrees(
         if !is_done_or_cancelled(&t.status) {
             continue;
         }
+        // Same keep reasons as `gc::task_end::plan` (#296): a held or
+        // `needs_attention` task keeps its tree whatever age and content.
+        if matches!(t.status.as_str(), "held" | "needs_attention") {
+            continue;
+        }
         let Some(wt) = t.worktree.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };

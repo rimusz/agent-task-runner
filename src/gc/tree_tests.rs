@@ -976,3 +976,32 @@ fn usage_counts_slots_task_trees_and_leftovers() {
     let none = disk::dir_bytes(&live, std::time::Duration::ZERO);
     assert!(none.partial, "no time means a partial count");
 }
+
+/// #296: the `worktree_retention` rule keeps the clean tree of a `held` or
+/// `needs_attention` task however old, in the real run as in the dry run.
+#[test]
+fn worktree_retention_keeps_held_and_needs_attention_trees() {
+    let r = rig("", false);
+    let mut kept = Vec::new();
+    for (key, status) in [("na-old", "needs_attention"), ("hold-old", "held")] {
+        let wt = r.task_tree(key, status);
+        r.commit(&wt, "feature.txt");
+        r.push(&wt);
+        r.age(key, &wt, 60);
+        kept.push(wt);
+    }
+    let gone = r.task_tree("done-old", "done");
+    r.age("done-old", &gone, 60);
+
+    for dry_run in [true, false] {
+        let report = r.gc(dry_run);
+        let all = format!("{:?} {:?}", report.worktrees, report.ended);
+        for wt in &kept {
+            assert!(!all.contains(&wt.display().to_string()), "{report:?}");
+        }
+    }
+    for wt in &kept {
+        assert!(wt.join("feature.txt").exists());
+    }
+    assert!(!gone.exists(), "a finished old tree is still removed");
+}
