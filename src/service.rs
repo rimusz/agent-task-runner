@@ -517,6 +517,73 @@ pub trait Ops {
 /// turns every call into a no-op (files are still written by the caller).
 pub struct SystemOps;
 
+/// The home directory the system has on record for this user, whatever
+/// `$HOME` says.
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    if rc != 0 || out.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
+    let dir = std::ffi::OsStr::from_bytes(dir.to_bytes());
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// launchd and systemd know services by name and by user, not by `$HOME`.
+/// With `$HOME` pointed somewhere else (a test, a staging folder) the names
+/// `dev.atr.serve`, `dev.atr.hub`, `atr` and `atr-hub` are still the user's
+/// real, live services, and loading, stopping or restarting "ours" would hit
+/// them. Refuse; a side install uses a non-default config, whose LaunchAgent
+/// labels are its own.
+pub(crate) fn foreign_home_refusal(
+    name: &str,
+    home: &Path,
+    real_home: Option<&Path>,
+) -> Option<String> {
+    let real = real_home?;
+    if paths_eq(home, real) {
+        return None;
+    }
+    let live_name = [
+        LAUNCHD_LABEL,
+        HUB_LAUNCHD_LABEL,
+        SYSTEMD_UNIT,
+        HUB_SYSTEMD_UNIT,
+    ]
+    .contains(&name);
+    live_name.then(|| {
+        format!(
+            "refusing to touch {name}: HOME is {} but this user's home is {}, so {name} is the live service of the real home. Set ATR_INIT_SKIP_LOAD=1 to write files only{}",
+            home.display(),
+            real.display(),
+            if cfg!(target_os = "macos") {
+                ", or pass a non-default --config: its services get their own labels"
+            } else {
+                ""
+            }
+        )
+    })
+}
+
+fn foreign_home_guard(name: &str) -> Result<()> {
+    match foreign_home_refusal(name, &home_dir(), passwd_home().as_deref()) {
+        Some(why) => bail!(why),
+        None => Ok(()),
+    }
+}
+
 fn launchctl(args: &[&str]) -> Option<std::process::ExitStatus> {
     Command::new("launchctl")
         .args(args)
@@ -540,6 +607,7 @@ impl Ops for SystemOps {
         if skip_load() {
             return Ok(());
         }
+        foreign_home_guard(name)?;
         if cfg!(target_os = "macos") {
             let uid = users_uid();
             let target = format!("gui/{uid}/{name}");
@@ -595,6 +663,10 @@ impl Ops for SystemOps {
         if skip_load() {
             return;
         }
+        if let Err(e) = foreign_home_guard(name) {
+            eprintln!("{e:#}");
+            return;
+        }
         if cfg!(target_os = "macos") {
             let uid = users_uid();
             let _ = launchctl(&["bootout", &format!("gui/{uid}/{name}")]);
@@ -611,6 +683,7 @@ impl Ops for SystemOps {
         if skip_load() {
             return Ok(());
         }
+        foreign_home_guard(name)?;
         if cfg!(target_os = "macos") {
             let uid = users_uid();
             let st = Command::new("launchctl")
@@ -1406,6 +1479,44 @@ mod tests {
         );
         assert_eq!(h, w.replace("dev.atr.serve", "dev.atr.hub"));
         assert_eq!(side.hub_cfg, Path::new("/tmp/atr-side/hub.toml"));
+    }
+
+    /// A temp `$HOME` (tests, staging) must never reach the live services:
+    /// launchd and systemd know them by name, not by home.
+    #[test]
+    fn a_foreign_home_cannot_touch_the_live_service_names() {
+        let real = Path::new("/Users/tom");
+        let temp = Path::new("/tmp/atr-stage");
+        for name in ["dev.atr.serve", "dev.atr.hub", "atr", "atr-hub"] {
+            let why = foreign_home_refusal(name, temp, Some(real)).expect(name);
+            assert!(why.contains("refusing to touch"), "{why}");
+            assert!(
+                why.contains("/Users/tom") && why.contains("/tmp/atr-stage"),
+                "{why}"
+            );
+            assert!(
+                foreign_home_refusal(name, real, Some(real)).is_none(),
+                "{name}"
+            );
+            // No passwd entry to compare with: do not block.
+            assert!(foreign_home_refusal(name, temp, None).is_none(), "{name}");
+        }
+        // A side install has its own labels and stays possible.
+        for name in ["dev.atr.serve.1a2b3c4d", "dev.atr.hub.1a2b3c4d"] {
+            assert!(
+                foreign_home_refusal(name, temp, Some(real)).is_none(),
+                "{name}"
+            );
+        }
+        // The lookup itself works for the user running the tests, and the
+        // guard is live in whichever home this test run has (the suite is
+        // meant to run with HOME on a temp folder; CI uses the real one).
+        let real = passwd_home().expect("passwd home");
+        assert!(real.is_absolute());
+        let foreign = !paths_eq(&home_dir(), &real);
+        assert_eq!(foreign_home_guard(LAUNCHD_LABEL).is_err(), foreign);
+        assert_eq!(foreign_home_guard(HUB_LAUNCHD_LABEL).is_err(), foreign);
+        assert!(foreign_home_guard("dev.atr.hub.1a2b3c4d").is_ok());
     }
 
     #[test]
