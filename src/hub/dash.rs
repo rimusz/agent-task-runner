@@ -355,6 +355,7 @@ pub fn event_text(kind: &str, detail: &str) -> String {
         "cycle_expired" => with("open too long; the hub closed it"),
         "cycle_superseded" => with("labels or commits changed; the hub started over"),
         "cycle_reset" => with("reset by hand"),
+        "issue_closed" => with("no longer open on GitHub; the hub dropped it and woke nobody"),
         "worker_not_allowed" => with("a machine that may not take this repo was removed"),
         other => with(&other.replace('_', " ")),
     }

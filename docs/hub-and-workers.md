@@ -34,7 +34,8 @@ flowchart LR
 4. Open cycle max age: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale labels, records `cycle_expired`, and sends an urgent end-wake.
 5. Label changes (e.g. re-labelling `atr:test` or adding `atr:<worker>:<lane>`) and new PR head SHAs supersede the open cycle (`cycle_superseded`) and start a fresh one.
 6. Worker down: 3 polls in a row without `/status` fail the lane (moved if another worker is healthy).
-7. Hub restart: lane rows, wakes, notes, events and worker heartbeats are in SQLite. On start the hub logs `hub: started; resuming in-flight lanes from the state db: …` and runs an outcome pass at once, so it goes on following every open lane on the same worker with the same task. A task that finished while the hub was down is read on that first pass, the end-wake goes out once, and nothing is claimed twice. Miss counts and the ack clock carry over. A worker that could not deliver a report keeps it and sends it when the hub answers again.
+7. Issue or pull request merged or closed on GitHub: the hub stops working on it. It asks GitHub once per open cycle on every `status_poll_interval` poll, and again right before a retry, move, reassign, expiry or end-wake. A merged or closed issue's cycle is dropped (`issue_closed` in `hub_events`, with `merged` or `closed`) with no wake, no notify and no label edit, and a task still sitting on a worker for it is not adopted. Details: [HUB.md](HUB.md#merged-and-closed-issues).
+8. Hub restart: lane rows, wakes, notes, events and worker heartbeats are in SQLite. On start the hub logs `hub: started; resuming in-flight lanes from the state db: …` and runs an outcome pass at once, so it goes on following every open lane on the same worker with the same task. A task that finished while the hub was down is read on that first pass, the end-wake goes out once, and nothing is claimed twice. Miss counts and the ack clock carry over. A worker that could not deliver a report keeps it and sends it when the hub answers again.
 
 ## Install
 
@@ -327,6 +328,8 @@ Mixed versions are fine during an upgrade. A worker that reports to a hub older 
 | Reassign did nothing | Only lanes the hub claimed (not observed ones) and not on the local worker move; `/hub reassign` replies "no assigned lane". |
 | Drained worker still shows tasks | Intended: drain stops new lanes only. Cancel tasks on that host if you must stop them. |
 | No end-wake | `[notify.tincan] enabled = true` is required; `atr doctor`. |
+| No end-wake, and the cycle is gone from `atr hub cycles` | Intended when the issue or pull request was merged or closed: the hub drops the cycle and wakes nobody. The dashboard's **Behind the scenes** list says `no longer open on GitHub; the hub dropped it and woke nobody (merged)`. The worker's task is not touched; `atr cancel <key>` on that host if it should stop. |
+| A task on a worker is `needs_attention` but the hub shows no cycle for it | Its issue or pull request is merged or closed on GitHub, so the hub does not follow it. After a reopen it is followed again within 10 minutes; to have the hub claim the issue, put the intake label back. |
 | A machine's card says `Down` | The hub could not read its `/status`. **Details** on the card shows the error. From the hub host: `curl <status_url>`. Check the worker service is running and `tailscale serve status` on the worker lists `/status`. |
 | A worker answers 404 at `/` | Intended in `--role worker`: open the hub dashboard. For a local page on that machine set `[dashboard] worker_page = true` and open `http://127.0.0.1:<port>/` there. |
 | `/machine` answers 404 on the hub | It answers only on the hub host itself (`http://127.0.0.1:<port>/machine`), never through Tailscale Serve. |
@@ -411,8 +414,8 @@ SQLite `state_db` of the hub process:
 |---|---|
 | `hub_lanes` | one row per `(repo, issue, lane)`: worker, label, state (`assigned`/`passed`/`failed`/`expired`), `tries`, `misses`, task key, detail, `created` (claim time, reset on a move; the ack deadline starts here), `head_sha`, `labels_sig`, `route_reason` |
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
-| `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
-| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
+| `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) and, as kind `gh_closed`, when GitHub last said an issue was merged or closed (asked again after 10 minutes) |
+| `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `issue_closed`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
 | `hub_heartbeats` | one row per worker that has reported: when the last report arrived, its atr version and interval, running and queued counts, the heartbeat body, the last task report, and a report count |
 
 ## Not built yet

@@ -50,6 +50,31 @@ pub(super) const OBSERVED_LIVE: [&str; 4] = ["needs_attention", "running", "queu
 /// How long a worker-reported `updated` still counts as a finish or fail
 /// the hub might have missed while the task was in flight.
 pub(super) const OBSERVED_FRESH_HOURS: i64 = 24;
+/// How long a "GitHub has this issue merged or closed" answer keeps a
+/// leftover worker task from being looked up again. A reopened issue is
+/// noticed after this at the latest.
+pub(super) const CLOSED_RECHECK_MINS: i64 = 10;
+/// `hub_notes` kind of that answer.
+const NOTE_GH_CLOSED: &str = "gh_closed";
+
+/// What GitHub says about one issue or pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhState {
+    Open,
+    Closed,
+    Merged,
+}
+
+impl GhState {
+    /// The one word used in events and logs.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HubIssue {
@@ -74,10 +99,21 @@ pub trait GhApi {
     fn inspect(&self, _repo: &str, _issue: i64) -> Result<Option<HubIssue>> {
         Ok(None)
     }
+    /// Whether one issue/PR is open, closed or merged. `Err` when GitHub did
+    /// not answer: the caller must not read that as closed.
+    fn state(&self, repo: &str, issue: i64) -> Result<GhState>;
     /// One edit: add and remove labels together.
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()>;
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()>;
 }
+
+/// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
+/// one tick, so however many steps ask (adopt, the open-cycle sweep, retry
+/// or move, expiry, the end-wake), an issue costs one `gh` call per tick.
+/// `None` is "GitHub did not answer", kept too so a failing `gh` is not run
+/// again and again inside the tick.
+#[derive(Debug, Default)]
+pub struct GhSeen(std::cell::RefCell<HashMap<(String, i64), Option<GhState>>>);
 
 pub trait StatusApi {
     /// The worker's `/status` JSON (local worker: this process).
@@ -107,6 +143,8 @@ pub struct Hub<'a> {
     pub env: Env<'a>,
     pub memo: &'a placement::Memo,
     pub router_memo: &'a router::Memo,
+    /// Start every tick with `GhSeen::default()`.
+    pub gh_seen: GhSeen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,7 +326,14 @@ impl Hub<'_> {
             }
             let issue = match self.env.gh.inspect(&repo, issue_num) {
                 Ok(Some(i)) => i,
-                Ok(None) => continue,
+                Ok(None) => {
+                    // Not open any more: nothing is claimed again, and the
+                    // cycle goes once GitHub confirms merged or closed.
+                    if let Err(e) = self.drop_if_closed(&repo, issue_num) {
+                        tracing::warn!(%repo, issue = issue_num, "hub closed-issue check failed: {e:#}");
+                    }
+                    continue;
+                }
                 Err(e) => {
                     tracing::debug!(%repo, issue = issue_num, "hub inspect failed: {e:#}");
                     continue;
@@ -1136,6 +1181,9 @@ impl Hub<'_> {
         if age < limit {
             return Ok(false);
         }
+        if self.drop_if_closed(repo, issue)? {
+            return Ok(false);
+        }
         let reason = format!("cycle expired: open longer than {}s", limit.as_secs());
         let remove: Vec<String> = lanes
             .iter()
@@ -1178,6 +1226,105 @@ impl Hub<'_> {
         Ok(())
     }
 
+    /// What GitHub says about this issue/PR now. `None` when it did not
+    /// answer; nothing is decided on that.
+    fn gh_state(&self, repo: &str, issue: i64) -> Option<GhState> {
+        let key = (repo.to_string(), issue);
+        if let Some(seen) = self.gh_seen.0.borrow().get(&key) {
+            return *seen;
+        }
+        let state = match self.env.gh.state(repo, issue) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::debug!(%repo, issue, "hub: GitHub state unknown: {e:#}");
+                None
+            }
+        };
+        self.gh_seen.0.borrow_mut().insert(key, state);
+        state
+    }
+
+    /// Forget the cycle of an issue/PR that GitHub has merged or closed: lane
+    /// rows and the wake record go, one `issue_closed` event stays. Nobody is
+    /// woken and GitHub is not edited. Also remembers the answer, so a task
+    /// left on a worker is not adopted (or looked up) again for
+    /// [`CLOSED_RECHECK_MINS`].
+    fn drop_closed(&self, repo: &str, issue: i64, state: GhState) -> Result<()> {
+        self.db.hub_note_touch(repo, issue, NOTE_GH_CLOSED, "")?;
+        self.memo.clear_wait(repo, issue);
+        let n = self.db.hub_reset_issue(repo, issue)?;
+        if n > 0 {
+            let _ = self
+                .db
+                .hub_record_event(repo, issue, "", "issue_closed", state.word());
+            tracing::info!(
+                %repo,
+                issue,
+                state = state.word(),
+                lanes = n,
+                "hub: issue no longer open on GitHub; cycle dropped, no wake"
+            );
+        }
+        Ok(())
+    }
+
+    /// Ask GitHub and drop the cycle when the issue/PR is merged or closed.
+    /// `Ok(true)` = dropped: the caller must not retry, move, expire or wake.
+    /// An open issue, and one GitHub could not be asked about, carry on.
+    fn drop_if_closed(&self, repo: &str, issue: i64) -> Result<bool> {
+        match self.gh_state(repo, issue) {
+            Some(state @ (GhState::Closed | GhState::Merged)) => {
+                self.drop_closed(repo, issue, state)?;
+                Ok(true)
+            }
+            Some(GhState::Open) | None => Ok(false),
+        }
+    }
+
+    /// Drop every open cycle whose issue/PR was merged or closed since the
+    /// last scheduled poll.
+    fn drop_closed_cycles(&self) -> Result<()> {
+        let mut issues: Vec<(String, i64)> = Vec::new();
+        for l in self.db.hub_active_lanes()? {
+            if !issues.iter().any(|x| x.0 == l.repo && x.1 == l.issue) {
+                issues.push((l.repo, l.issue));
+            }
+        }
+        for (repo, issue) in issues {
+            if let Err(e) = self.drop_if_closed(&repo, issue) {
+                tracing::warn!(%repo, issue, "hub closed-issue check failed: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// May a task found on a worker start a hub record for this issue? Only
+    /// when GitHub says the issue/PR is open. A merged or closed one drops
+    /// whatever rows the issue still has and is remembered for
+    /// [`CLOSED_RECHECK_MINS`]; when GitHub does not answer, nothing is
+    /// adopted on this pass and the next one asks again.
+    fn adoptable(&self, repo: &str, issue: i64) -> Result<bool> {
+        if let Some(at) = self
+            .db
+            .hub_note_at(repo, issue, NOTE_GH_CLOSED, "")?
+            .as_deref()
+            .and_then(crate::rfc3339::parse)
+        {
+            let age = jiff::Timestamp::now().duration_since(at);
+            if age < jiff::SignedDuration::from_mins(CLOSED_RECHECK_MINS) {
+                return Ok(false);
+            }
+        }
+        match self.gh_state(repo, issue) {
+            Some(GhState::Open) => Ok(true),
+            Some(state) => {
+                self.drop_closed(repo, issue, state)?;
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// One outcome pass: adopt unclaimed proof lanes, expire stale cycles, read
     /// worker `/status`, update lanes, retry or move failures the hub itself
     /// assigned, send due end-wakes.
@@ -1198,6 +1345,15 @@ impl Hub<'_> {
         let statuses = self.fetch_all();
         if let Err(e) = self.adopt_observed(&statuses) {
             tracing::warn!("hub observe failed: {e:#}");
+        }
+        // One GitHub read per open cycle, on the scheduled poll only: a burst
+        // of pushed reports must not turn into a burst of `gh` calls. Retry,
+        // move, expiry and the end-wake ask for themselves (`gh_seen` makes
+        // that one read per issue and tick).
+        if count_misses {
+            if let Err(e) = self.drop_closed_cycles() {
+                tracing::warn!("hub closed-issue pass failed: {e:#}");
+            }
         }
         if let Err(e) = self.expire_stale_cycles() {
             tracing::warn!("hub expiry pass failed: {e:#}");
@@ -1242,6 +1398,8 @@ impl Hub<'_> {
     /// task for a lane wins (workers list `/status` by `updated` descending).
     /// Nothing is retried, moved, or labelled: `intake` stays empty so
     /// [`Self::on_failure`] treats the lane as already owned by the dispatcher.
+    /// A task whose issue/PR GitHub has merged or closed starts no record
+    /// (see [`Self::adoptable`]).
     fn adopt_observed(&self, statuses: &Statuses) -> Result<()> {
         let mut chosen: Vec<ObservedTask> = Vec::new();
         let mut seen: HashSet<(String, i64, String)> = HashSet::new();
@@ -1269,6 +1427,15 @@ impl Hub<'_> {
             .collect();
         for o in &chosen {
             if !seeded.contains(&(o.repo.clone(), o.issue)) {
+                continue;
+            }
+            // GitHub is asked only when a row would be new (and then once
+            // per issue: `gh_seen`, or the closed answer just noted).
+            let known = self.db.hub_lanes_for(&o.repo, o.issue)?;
+            if known.iter().any(|l| l.lane == o.lane) {
+                continue;
+            }
+            if !self.adoptable(&o.repo, o.issue)? {
                 continue;
             }
             let lane = HubLane {
@@ -1476,6 +1643,7 @@ impl Hub<'_> {
     /// a hub event and notifying the repo's `notify_agent`.
     /// An observed lane (`intake` empty) was dispatched outside the hub. Do
     /// not retry it and do not edit GitHub; the terminal state wakes as-is.
+    /// Nothing of this happens for an issue/PR GitHub has merged or closed.
     fn on_failure(
         &self,
         mut lane: HubLane,
@@ -1483,6 +1651,9 @@ impl Hub<'_> {
         fail_kind: FailKind,
         statuses: &Statuses,
     ) -> Result<()> {
+        if self.drop_if_closed(&lane.repo, lane.issue)? {
+            return Ok(());
+        }
         let observed = lane.intake.is_empty();
         if fail_kind == FailKind::AckTimeout {
             let prev_worker = lane.worker.clone();
@@ -1726,20 +1897,26 @@ impl Hub<'_> {
     }
 
     /// Exactly one wake per issue: when every lane passed, or once a lane has
-    /// finally failed. Recorded so a restart never repeats it.
+    /// finally failed. Recorded so a restart never repeats it. No wake at all
+    /// when GitHub has the issue/PR merged or closed: the cycle is dropped.
     fn maybe_wake(&self, repo: &str, issue: i64) -> Result<()> {
         let lanes = self.db.hub_lanes_for(repo, issue)?;
         let Some(v) = verdict(&lanes) else {
             return Ok(());
         };
+        let wake = self.db.hub_wake(repo, issue)?;
+        let settled = matches!(&wake, Some((s, _)) if s == "sent" || s == "gave_up");
+        // Nobody is woken about work GitHub has already merged or closed.
+        if !settled && self.drop_if_closed(repo, issue)? {
+            return Ok(());
+        }
         if let Err(e) = self.release_kept_class(repo, issue) {
             tracing::warn!(%repo, issue, "hub class-label release failed: {e:#}");
         }
-        let attempts = match self.db.hub_wake(repo, issue)? {
-            Some((s, _)) if s == "sent" || s == "gave_up" => return Ok(()),
-            Some((_, n)) => n,
-            None => 0,
-        };
+        if settled {
+            return Ok(());
+        }
+        let attempts = wake.map_or(0, |(_, n)| n);
         let msg = wake_message(repo, issue, v, &lanes);
         let agent = self.cfg.hub_notify_agent(repo);
         match self.env.act.wake(&agent, &msg, v != "passed") {
@@ -1838,6 +2015,7 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                     },
                     memo: placement::global(),
                     router_memo: router::global(),
+                    gh_seen: GhSeen::default(),
                 };
                 if outcome {
                     hub.outcome_tick()?;
