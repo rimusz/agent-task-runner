@@ -2849,12 +2849,74 @@ fn placement_respects_allowed_workers_and_time_windows() {
     let mut v = views_at((22, 0));
     placement::constrain(&mut v, &names, REPO, &IntakeKind::Coding, &hub);
     assert_eq!(decide(&IntakeKind::Coding, &v), Decision::Wait);
-    let why = placement::wait_reason(&v, &names);
-    assert!(
-        why.contains("mini: not allowed for acme/nixer-app coding"),
-        "{why}"
+    // The laptop, which may take it, is named with its reason; the two the
+    // allow lists keep off this repo's coding work close the line together.
+    assert_eq!(
+        placement::wait_reason(&v, &names),
+        "no worker under limits (laptop: outside its daytime window; \
+         not allowed for acme/nixer-app coding: mini, m1)"
     );
-    assert!(why.contains("laptop: outside its daytime window"), "{why}");
+}
+
+/// #253, the rehearsal: `alpha` may run on m1 only and `beta` on mini only.
+/// A worker the repo may never use must not be named with its passing state
+/// (draining, GitHub intake off) as if that were why the issue waits.
+#[test]
+fn wait_reason_names_the_allowed_workers_not_a_passing_state_of_the_others() {
+    let hub =
+        hub_cfg("[hub.allowed_workers]\n\"acme/alpha\" = [\"m1\"]\n\"acme/beta\" = [\"mini\"]\n");
+    let names = ["mini", "m1"];
+    let busy = status(&["other-1"], vec![]);
+    let mut off = status(&[], vec![]);
+    off["github_auth"] = json!({"level": "off", "configured": false});
+    let reason = |repo: &str, mini: &WorkerEntry, mini_st: &Value, m1_st: &Value| {
+        let mut v = vec![
+            view_for(mini, Some(mini_st), &[], (12, 0)),
+            view_for(&worker("m1", ""), Some(m1_st), &[], (12, 0)),
+        ];
+        placement::constrain(&mut v, &names, repo, &IntakeKind::Coding, &hub);
+        assert_eq!(decide(&IntakeKind::Coding, &v), Decision::Wait);
+        placement::wait_reason(&v, &names)
+    };
+    let draining = worker("mini", "drain = true");
+    let idle = status(&[], vec![]);
+    // alpha waits for m1, which is busy. mini is draining, and never its.
+    assert_eq!(
+        reason("acme/alpha", &draining, &idle, &busy),
+        "no worker under limits (m1: busy (coding); not allowed for acme/alpha coding: mini)"
+    );
+    // The same line once mini is no longer draining.
+    assert_eq!(
+        reason("acme/alpha", &worker("mini", ""), &idle, &busy),
+        "no worker under limits (m1: busy (coding); not allowed for acme/alpha coding: mini)"
+    );
+    // beta waits for mini, which is draining. m1 has GitHub intake off, and
+    // is never beta's.
+    assert_eq!(
+        reason("acme/beta", &draining, &idle, &off),
+        "no worker under limits (mini: draining; not allowed for acme/beta coding: m1)"
+    );
+    // The allowed worker's own state is still what is named when it is the
+    // one with GitHub intake off.
+    assert_eq!(
+        reason("acme/alpha", &draining, &idle, &off),
+        "no worker under limits (m1: GitHub intake off; not allowed for acme/alpha coding: mini)"
+    );
+    // A list that names no worker of this hub: nobody is allowed, and it says so.
+    let nobody = hub_cfg("[hub.allowed_workers]\n\"acme/alpha\" = [\"gone\"]\n");
+    let mut v = vec![
+        view_for(&draining, Some(&idle), &[], (12, 0)),
+        view_for(&worker("m1", ""), Some(&busy), &[], (12, 0)),
+    ];
+    placement::constrain(&mut v, &names, "acme/alpha", &IntakeKind::Coding, &nobody);
+    assert!(
+        v.iter().all(|x| placement::is_not_allowed(&x.avail)),
+        "{v:?}"
+    );
+    assert_eq!(
+        placement::wait_reason(&v, &names),
+        "no worker under limits (not allowed for acme/alpha coding: mini, m1)"
+    );
 }
 
 #[test]
@@ -3133,10 +3195,10 @@ fn nixer_proof_lanes_never_land_on_rsmbp() {
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert!(r.lanes(22).is_empty());
     assert_eq!(r.gh.labels(22), vec!["atr:go"]);
-    let memo = r.memo.status_json().to_string();
-    assert!(
-        memo.contains("rsmbp: not allowed for acme/nixer-app proof"),
-        "{memo}"
+    let memo = r.memo.status_json();
+    assert_eq!(
+        wait_parts(&memo, "acme/nixer-app#22"),
+        "mini: unreachable; m1: unreachable; not allowed for acme/nixer-app proof: rsmbp"
     );
 
     // An unacked lane is not moved there either: it is released.
@@ -3193,8 +3255,99 @@ fn a_worker_with_github_intake_off_is_not_handed_a_lane() {
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert!(r.gh.edits.lock().unwrap().is_empty());
     assert_eq!(r.gh.labels(41), vec!["atr:code"]);
-    let memo = r.memo.status_json().to_string();
-    assert!(memo.contains("rsmbp: GitHub intake off"), "{memo}");
+    let memo = r.memo.status_json();
+    assert_eq!(
+        wait_parts(&memo, "acme/agent-task-runner#41"),
+        "rsmbp: GitHub intake off; not allowed for acme/agent-task-runner coding: mini, m1"
+    );
+}
+
+/// What a recorded wait says per worker: the text inside the brackets of
+/// `hub_placement.waiting[].reason` for `issue` (`owner/repo#N`).
+fn wait_parts(memo: &Value, issue: &str) -> String {
+    let reason = memo["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == issue)
+        .and_then(|w| w["reason"].as_str())
+        .unwrap_or_else(|| panic!("no wait for {issue} in {memo}"));
+    reason
+        .split_once(" (")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("no bracketed part in {reason:?}"))
+        .to_string()
+}
+
+/// #253 through a whole intake pass: the reason the hub records (and `atr
+/// status`, `/status` and the dashboard show) while a worker is draining or
+/// has GitHub intake off.
+#[test]
+fn a_draining_or_intake_off_worker_is_not_the_reason_for_a_repo_it_never_takes() {
+    let r = fleet_rig(FLEET_ALLOWED);
+    let reason = |r: &Rig, issue: &str| wait_parts(&r.memo.status_json(), issue);
+    // mini is draining and m1 is busy: nixer-app waits for those two. rsmbp
+    // has GitHub intake off, which is not why: it never takes nixer-app.
+    let mut cfg = r.cfg.clone();
+    cfg.workers[0].drain = true;
+    let r = Rig { cfg, ..r };
+    r.st.set(
+        "m1",
+        Some(fleet_status(
+            "m1",
+            vec![cli_task("x-1", "scratch", "running", "")],
+        )),
+    );
+    let mut off = fleet_status("rsmbp", vec![]);
+    off["github_auth"] = json!({"level": "off", "configured": false});
+    r.st.set("rsmbp", Some(off));
+    r.gh.issue(REPO, 51, &["atr:code"]);
+    r.gh.issue(ATR_REPO, 52, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert_eq!(
+        reason(&r, "acme/nixer-app#51"),
+        "mini: draining; m1: busy (coding); not allowed for acme/nixer-app coding: rsmbp"
+    );
+    // The atr repo waits for rsmbp alone. mini draining is not its reason.
+    assert_eq!(
+        reason(&r, "acme/agent-task-runner#52"),
+        "rsmbp: GitHub intake off; not allowed for acme/agent-task-runner coding: mini, m1"
+    );
+
+    // No allow list: what each worker watches decides, and a draining worker
+    // without the repo says that, not "draining".
+    let r = fleet_rig("");
+    let mut cfg = r.cfg.clone();
+    cfg.workers[1].drain = true; // m1: has no atr repo at all
+    let r = Rig { cfg, ..r };
+    r.st.set(
+        "rsmbp",
+        Some(fleet_status(
+            "rsmbp",
+            vec![cli_task("y-1", "scratch", "running", "")],
+        )),
+    );
+    r.gh.issue(ATR_REPO, 53, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert_eq!(
+        reason(&r, "acme/agent-task-runner#53"),
+        "mini: does not watch atr:mini on acme/agent-task-runner; \
+         m1: has no [[repo]] for acme/agent-task-runner; rsmbp: busy (coding)"
+    );
+    // The same worker draining for a repo it does watch still reads draining.
+    r.gh.issue(REPO, 54, &["atr:code"]);
+    r.st.set(
+        "mini",
+        Some(fleet_status(
+            "mini",
+            vec![cli_task("z-1", "scratch", "running", "")],
+        )),
+    );
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert_eq!(
+        reason(&r, "acme/nixer-app#54"),
+        "mini: busy (coding); m1: draining; rsmbp: has no [[repo]] for acme/nixer-app"
+    );
 }
 
 #[test]

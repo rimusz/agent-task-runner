@@ -124,7 +124,12 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
 
 If nobody fits, the issue stays unclaimed (its intake label stays) and the
 hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
-m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
+m1: outside its daytime window)`. Only the workers that may take the issue
+are named with their own reason: those are what it waits for. Workers that
+`[hub.allowed_workers]` keeps off the repo close the line together (`…; not
+allowed for owner/repo coding: m1, rsmbp`), whatever state they are in, so a
+draining or busy worker the repo never uses does not read as the cause.
+`atr status` prints `hub workers: …` and
 `hub waiting: owner/repo#N — …` lines, and `/status` / `dashboard.json` carry
 `hub_placement` (`workers` with state, reason, load, coding headroom;
 `waiting` issues with reasons). A worker that reports no compute (older atr)
@@ -157,7 +162,10 @@ worker's `/status` and skips one that would never start it:
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
 A proof worker that watches only one lane label gets only that lane. A worker
-whose `/status` has no `repos` list (older atr) is trusted as configured. The
+whose `/status` has no `repos` list (older atr) is trusted as configured. A
+worker that is draining, over its limits or has GitHub intake off still says
+`has no [[repo]] for owner/repo` (or `does not watch …`) for a repo it could
+never take, not its passing state. The
 reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
 limits (rsmbp: GitHub intake off; …)`) and in `hub_placement`. Before this
 check such a lane was assigned, never acknowledged, and moved or released

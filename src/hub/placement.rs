@@ -209,15 +209,18 @@ pub fn constrain(
     let kind_s = kind_str(kind);
     let allowed = hub.allowed_for(repo, kind_s);
     for (i, v) in views.iter_mut().enumerate() {
-        if matches!(v.avail, Avail::Blocked(_)) {
-            continue;
-        }
         let name = names.get(i).copied().unwrap_or("");
+        // Before anything else, also for a worker that is already out
+        // (draining, GitHub intake off, unreachable): a worker this repo may
+        // never use is not why the task waits, whatever state it is in (#253).
         if let Some(a) = &allowed {
             if !a.iter().any(|w| w == name) {
-                v.avail = Avail::Blocked(format!("not allowed for {repo} {kind_s}"));
+                v.avail = Avail::Blocked(format!("{NOT_ALLOWED}{repo} {kind_s}"));
                 continue;
             }
+        }
+        if matches!(v.avail, Avail::Blocked(_)) {
+            continue;
         }
         if !hub.placement {
             continue;
@@ -272,25 +275,48 @@ pub fn kind_from_lane(kind: &str) -> IntakeKind {
     }
 }
 
+/// How a worker that `[hub.allowed_workers]` keeps off a repo is marked.
+const NOT_ALLOWED: &str = "not allowed for ";
+
+/// True for a worker [`constrain`] took out because `[hub.allowed_workers]`
+/// keeps it off the repo.
+pub fn is_not_allowed(avail: &Avail) -> bool {
+    matches!(avail, Avail::Blocked(r) if r.starts_with(NOT_ALLOWED))
+}
+
 /// `no worker under limits (mini: projected load 1.10/core > 0.85; mbp: …)`.
+///
+/// Only the workers that may take the task are listed with their own reason:
+/// those are what it waits for. Workers `[hub.allowed_workers]` keeps off the
+/// repo follow in one closing part, `not allowed for owner/repo coding: a, b`,
+/// so their passing state (draining, busy) never reads as the cause (#253).
 pub fn wait_reason(views: &[WorkerView], names: &[&str]) -> String {
     if views.is_empty() {
         return "no worker under limits (no workers)".into();
     }
-    let parts: Vec<String> = views
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let name = names.get(i).copied().unwrap_or("?");
-            let why = match &v.avail {
-                Avail::Blocked(r) => r.clone(),
-                Avail::ProofBusy => "busy (proof lane)".into(),
-                Avail::CodingBusy => "busy (coding)".into(),
-                Avail::Free => "no free slot or lane".into(),
-            };
-            format!("{name}: {why}")
-        })
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    // "not allowed for owner/repo kind" -> the workers it holds off.
+    let mut not_allowed: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (i, v) in views.iter().enumerate() {
+        let name = names.get(i).copied().unwrap_or("?");
+        let why = match &v.avail {
+            Avail::Blocked(r) if is_not_allowed(&v.avail) => {
+                match not_allowed.iter_mut().find(|(k, _)| *k == r.as_str()) {
+                    Some((_, ws)) => ws.push(name),
+                    None => not_allowed.push((r.as_str(), vec![name])),
+                }
+                continue;
+            }
+            Avail::Blocked(r) => r.clone(),
+            Avail::ProofBusy => "busy (proof lane)".into(),
+            Avail::CodingBusy => "busy (coding)".into(),
+            Avail::Free => "no free slot or lane".into(),
+        };
+        parts.push(format!("{name}: {why}"));
+    }
+    for (why, ws) in not_allowed {
+        parts.push(format!("{why}: {}", ws.join(", ")));
+    }
     format!("no worker under limits ({})", parts.join("; "))
 }
 
