@@ -82,7 +82,29 @@ running, waiting, and done (finished rows show the last outcome or `idle`
 for a parked session, never the stored `waiting` label). `--json` still
 emits `status: "waiting"` for those rows. Plus a
 `github auth:` line (`ok`, `warn`, `FAIL`) when GitHub intake or shadow is
-on. That line is omitted when GitHub is not configured. The dashboard
+on. That line is omitted when GitHub is not configured.
+
+The first line of `atr status` ends with `intake=on|paused  github=on|off|paused`.
+`intake=` is only the pause switch (`atr pause` / `atr resume`). `github=` is the
+label poller: `off` means GitHub intake is off in the config, and a second line
+gives the setting, for example `github intake: off  ([github] enabled = false)`.
+`atr run`, HTTP and MCP still take tasks then; labelled issues are not picked
+up. `atr status --json` and `/status` carry the same as
+`github_intake` (`state`, `reason`), `atr doctor` has a `github intake` line,
+and the dashboard header shows `GitHub intake off`. The serve log has one INFO
+line each time the poller starts or stops, with the reason:
+
+```
+github poller started: [github] enabled = true; watching 2 repo(s) every 1m
+github poller stopped: [github] enabled = false
+github poller stopped: intake is paused (atr resume starts it again)
+github poller started: intake resumed; [github] enabled = true; watching 2 repo(s) every 1m
+```
+
+A config reload (SIGHUP, `atr config set`) that turns GitHub intake off or on
+logs its line right after `config reloaded`, and a poller that was turned on
+polls at once instead of waiting one `poll_interval`. At start with GitHub
+intake off the line reads `github poller not started: ...`. The dashboard
 (`atr ui`, or your Tailscale Serve URL) shows a **red banner** when GitHub auth
 is failing and an **amber banner** when the token expires within 14 days.
 Both read `~/.config/atr/github-auth.json`, which the running service updates.
@@ -322,12 +344,14 @@ with it.
 
 | OS | Where |
 |---|---|
-| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err` |
+| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err`. The `.boot.err` files are the service's stderr: after a start they also get a copy of each log line. atr cuts each at 1 MiB and keeps the last part as `<file>.1`; a start error from before the last cut is in the `.1` file. `atr doctor` shows their size as `boot log` and warns over 2 MiB ([CONFIG.md](CONFIG.md#service-stderr-file)) |
 | Linux | `journalctl --user -u atr -f`, plus `[log] path` (default `~/.local/share/atr/atr.log`) |
 | Both | `atr logs -f` follows `[log] path` |
 | TUI | Tracing never writes to the TUI (composer / transcript). Follow `[log] path`. |
 
 Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
+
+Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=nixer-app-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
 
 ## 4. Service
 
@@ -583,7 +607,7 @@ A hub worker that is up locally but `hub worker <name>` fails with HTTP 403 and 
 reachable … saved for the next start" means the service was down (or `listen`
 points elsewhere): the change is in the state database and applies when it
 starts. A 401/503 is a token problem, not a fallback. Check the result with
-`atr status` (`intake paused`/`on`).
+`atr status` (`intake=paused` / `intake=on` in the first line).
 
 ## Tasks that set a model
 

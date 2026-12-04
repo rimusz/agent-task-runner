@@ -221,7 +221,7 @@ pub fn drop_scratch(wt: &Path, task: &str) -> Vec<String> {
                 true
             }
             Err(e) => {
-                tracing::warn!("drop scratch {rel}: {e}");
+                tracing::warn!(worktree = %wt.display(), "drop scratch {rel}: {e}");
                 false
             }
         }
@@ -364,7 +364,10 @@ pub fn revert_unrequested(wt: &Path, task: &str) -> Vec<String> {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !ok {
-            tracing::warn!("revert tracked {rel}: git checkout failed");
+            tracing::warn!(
+                worktree = %wt.display(),
+                "revert tracked {rel}: git checkout failed"
+            );
         }
         ok
     });

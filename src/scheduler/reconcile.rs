@@ -163,6 +163,7 @@ pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
         if !pid_looks_like(pid, &p.cli) {
             tracing::warn!(
                 run = r.id,
+                task = %r.task_key,
                 pid,
                 "open run PID alive but not the provider CLI; leaving it"
             );

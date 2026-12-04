@@ -222,7 +222,127 @@ timeout = "10m"
 [dashboard]
 enabled = true
 bind = "127.0.0.1"
+# The link Telegram /ui sends, for example the Tailscale Serve address of the
+# dashboard. Empty: atr looks for a Tailscale Serve address, then uses the
+# local one. On a host that also runs a hub service (a hub.toml beside this
+# file) set it in hub.toml: the dashboard is the hub's, so /ui reads that
+# file first and this one only when hub.toml has none.
+# public_url = "https://my-host.my-tailnet.ts.net/"
+# Only for `atr serve --role worker`: true keeps this machine's full page at
+# /machine, on the machine itself only.
 # worker_page = false
+
+# ---------------------------------------------------------------------------
+# Hub and workers (optional, off by default).
+#
+# A hub is one atr that hands GitHub issues to several atr hosts (the workers)
+# and shows one dashboard for all of them. `atr service install` sets a host
+# up as two services: the worker reads this file, the hub reads the hub.toml
+# beside it. hub.toml has the same format as this file; install writes it
+# from this file, so most hosts never write it by hand.
+# Guide: docs/hub-and-workers.md. Every key: docs/CONFIG.md, Hub mode.
+#
+# ---- In hub.toml (the hub's config) ----
+#
+# Also in hub.toml: the [dashboard] public_url line shown above, with the
+# address of the hub's dashboard (the link Telegram /ui sends).
+#
+# [hub]
+# enabled = true
+# Labels on an issue that ask the hub for work.
+# intake_labels = ["atr:go"]
+# Which of those labels mean what. A label in none of the three lists is a
+# proof label: the issue is split into an iOS and an Android test run.
+# coding_labels = []              # the whole issue goes to one worker, coding slot
+# research_labels = []            # needs a free research slot
+# proof_labels = []
+# A label the hub adds when it hands the issue out. Empty = none.
+# proof_class_label = ""
+# coding_class_label = ""
+# research_class_label = ""
+# [[repo]] names the hub watches. Empty = every enabled [[repo]] with a
+# GitHub slug.
+# repos = []
+# poll_interval = "60s"           # how often the hub looks for new issues
+# status_poll_interval = "2m"     # how often it reads each worker's /status
+# retry_once = true               # a failed run is tried once more, on another worker when there is one
+# notify_agent = "nixer"          # the Agent Tincan name told when an issue is finished
+# listen_agent = ""               # reserved, not used
+# audit_comment = false           # true: a short "assigned to ..." comment on the issue
+# ack_timeout = "3m"              # a worker must show the task by then, else it moves on; 0 = off
+# cycle_max_age = "6h"            # an issue still open after this long is closed as expired; 0 = off
+# placement = true                # check a worker's load and memory before handing it work
+# placement_max_load = 0.85       # load limit per core for a worker that reports none
+#
+# One block per machine that runs tasks.
+# [[worker]]
+# name = "mini"                   # letters, digits, - or _
+# label = "atr:mini"              # default atr:<name>
+# The address of that worker's /status. On the hub's own host this is the
+# worker service on loopback. No token.
+# status_url = "http://127.0.0.1:7420/status"
+# local = false                   # true only when hub and worker are one process (--role both)
+# capabilities = ["ios", "android"]
+# daytime_only = false            # true: gets work only inside `window`
+# window = ""                     # "HH:MM-HH:MM" in the display timezone; default 08:00-20:00
+# runner_lock = false             # true: busy while that host's runner lock is held
+# enabled = true
+# drain = false                   # true: no new work, running work finishes (atr worker drain)
+#
+# [[worker]]
+# name = "m1"
+# status_url = "https://m1.my-tailnet.ts.net/status"
+#
+# Keep a repo, or a kind of work, on named workers. No entry = every worker.
+# [hub.allowed_workers]
+# "owner/my-repo" = ["mini", "m1"]
+# coding = ["mini"]               # coding, proof or research
+#
+# What one task is expected to use, for the load check. Defaults shown.
+# [hub.cost.coding]
+# cores = 4.0
+# memory_mb = 4096
+# [hub.cost.proof]
+# cores = 3.0
+# memory_mb = 6144
+# [hub.cost.research]
+# cores = 0.5
+# memory_mb = 512
+#
+# Picks the provider by how hard a task looks. Follows [hub] enabled.
+# [hub.router]
+# enabled = true
+# spark_provider = "spark"        # tried first for easy tasks
+# quota_threshold = 0.90          # skip a provider this far into its quota
+# easy_labels = []
+# normal_labels = []
+# hard_labels = []
+# [hub.router.tiers]
+# easy = ["spark"]
+# normal = []
+# hard = []
+#
+# One copy of the provider lists and the repo list for all machines. The hub
+# publishes it (serve), the workers read it (hub_url). Never both in one file.
+# [shared_config]
+# serve = true
+#
+# ---- In this file (a worker's config) ----
+#
+# Tell the hub at once when a task is queued, starts or ends, plus a regular
+# "still here". Off unless hub_url is set. `atr service install` fills this
+# in on a host that also runs the hub.
+# [hub_report]
+# hub_url = "http://127.0.0.1:7421"   # the hub's address; on another machine its https://...ts.net address
+# worker = "mini"                     # this machine's [[worker]] name in hub.toml
+# heartbeat_interval = "30s"          # 5s to 10m
+#
+# Take the provider lists and the repo list from the hub (see above).
+# [shared_config]
+# hub_url = "http://127.0.0.1:7421"
+# worker = "mini"                 # also take this machine's labels from the hub
+# poll_interval = "60s"
+# ---------------------------------------------------------------------------
 
 [log]
 # Rotated by size and count. `atr logs` reads this path.

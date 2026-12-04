@@ -73,7 +73,7 @@ pub use repo::{
 };
 #[cfg(test)]
 use validate::known_field_names;
-pub use validate::{load_config, parse_config_toml, unknown_keys};
+pub use validate::{hub_table_fields, load_config, parse_config_toml, unknown_keys};
 
 #[derive(Debug, Clone, Default)]
 pub struct TuiConfig {
