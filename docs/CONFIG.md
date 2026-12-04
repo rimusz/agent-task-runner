@@ -404,6 +404,36 @@ plus provider usage). GitHub token-expiry
 alerts, Telegram health alerts, the daily summary, and replies to
 interactive commands are never filtered.
 
+`events` and `alerts` both apply. A name that is missing from a non-empty
+`events` list is dropped even when `alerts = "failures"` would keep it. With
+`events = ["failed", "needs_attention", "stalled"]` and `alerts = "failures"`,
+`held` alerts are not sent. Add `held` to `events`, or empty the list, to get
+them.
+
+To turn on the morning digest and failure-only alerts on a running host:
+
+```sh
+atr config set telegram.daily_summary "04:00 UTC"
+atr config set telegram.alerts failures
+atr doctor
+```
+
+`atr config set` reloads the service (SIGHUP), so no restart is needed.
+`atr doctor` then prints two lines while Telegram is enabled:
+
+```text
+ok    telegram alerts        failures only: failed, needs_attention, held, cap_reached (no resumes left)
+ok    telegram digest        daily at 04:00 UTC; last sent 2026-12-03
+```
+
+`telegram alerts` names what gets through both filters, and what the `events`
+filter drops in failure mode. It is a warning when nothing can be sent.
+`telegram digest` is `off (daily_summary is empty)` when unset, and a warning
+when the value is not `HH:MM` or `HH:MM <timezone>` (that value sends no
+digest). The digest goes out once per day, at the first check at or after the
+set time. A host that gets the key after that time sends that day's digest
+within a minute. The log line is `telegram daily digest: sending`.
+
 The bot accepts updates only from a **private** chat whose `chat.id` is in
 `allowed_chat_ids` and whose `from.id` is in `allowed_user_ids` (or
 `allowed_chat_ids` when that list is empty). Groups, supergroups and
@@ -605,7 +635,37 @@ Setup:
    ```
    Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
 9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Only allow-listed users in direct messages (`channel_type = "im"`) are served; non-listed users, public/private channels, group DMs (`mpim`), and bot messages are ignored.
-10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, and alerts channel without printing either token.
+10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, alerts channel, and what the running service sees (`socket ok`, or `service ok` in alerts-only mode), without printing either token.
+
+Go live on a running host (one host only, normally the hub):
+
+```sh
+# 1. tokens: add ATR_SLACK_BOT_TOKEN and ATR_SLACK_APP_TOKEN to ~/.config/atr/shadow.env (mode 0600)
+# 2. config
+atr config set slack.allowed_user_ids '["U01234567"]'
+atr config set slack.alerts.channel C01234567
+atr config set slack.enabled true
+# 3. tokens, alerts channel and Socket Mode, straight from shadow.env
+atr slack test
+# 4. the service reads shadow.env only when it starts
+atr service restart
+# 5. what the running service sees
+atr doctor
+```
+
+`atr slack test` calls `auth.test` with the bot token, posts one test message to `[slack.alerts] channel` (`atr: test alert from `atr slack test` on <host>…`), and, when `allowed_user_ids` is set, checks the app-level token with `apps.connections.open`. It prints one `ok` / `FAIL` line per step with a `fix:` line for the usual errors (`not_in_channel`: invite the bot to the channel; `channel_not_found`: use the channel ID; `not_allowed_token_type`: the two tokens are swapped), and exits 1 on any failure. It reads the tokens from the shell or `shadow.env`, so it works before the restart and before `enabled = true`. It never prints a token.
+
+`atr serve` gets the tokens from its environment, which `atr-serve.sh` fills from `shadow.env` once, at start. `atr config set` reloads the config but not the environment, so **a token added to `shadow.env` needs `atr service restart`**. Until then the `slack` doctor line is not `ok`:
+
+```text
+FAIL  slack   ATR_SLACK_BOT_TOKEN in shadow.env, ATR_SLACK_APP_TOKEN in shadow.env, reachable (Acme/atrbot), allow-list=1 user(s), alerts=C01234567, service: ATR_SLACK_APP_TOKEN is not set in the atr serve environment; restart atr serve after editing shadow.env
+warn  slack   …, service: no Slack state recorded by atr serve yet
+ok    slack   …, alerts=C01234567, socket ok
+```
+
+The `service:` part comes from `slack-health.json`, which `atr serve` writes (the same state as `slack_health` in `/status`). `socket ok` means the service completed a Socket Mode handshake. `service ok` is the alerts-only form (no `allowed_user_ids`, so no socket): the service has the bot token.
+
+After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, a DM from anyone else gets none, a side-effect command such as `/pause` shows Confirm / Cancel first, and one real task alert reaches the channel.
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
@@ -1250,7 +1310,7 @@ poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
-listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
+listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
 ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
@@ -1270,6 +1330,22 @@ drain = false                 # true = no new lanes, in-flight lanes finish (atr
 name = "m1"
 status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
 ```
+
+On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
+(off unless `hub_url` is set; see
+[HUB.md](HUB.md#worker-reports-and-heartbeats)):
+
+```toml
+[hub_report]
+hub_url = ""                  # base URL of the hub's listener, e.g. "https://mini.example.ts.net"; empty = off
+worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
+heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
+```
+
+`hub_url` must start with `http://` or `https://` and hold no user, query or
+fragment. A trailing `/hub/report` is accepted. A process that is both the hub
+and its `local = true` worker reports in process and needs none of this. The
+hub needs no key: it accepts reports from any `[[worker]]` it lists.
 
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 

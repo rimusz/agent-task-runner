@@ -388,6 +388,37 @@ fn shared_cell(r: &Value, hub_version: &str) -> String {
     }
 }
 
+/// Add each worker's last pushed heartbeat to its `atr worker list` row:
+/// `heartbeat` is the object from [`crate::hub_report::heartbeats`], or null
+/// for a worker that has never reported. Rows without the key (the hub is
+/// off, or the state db could not be read) print no heartbeat text.
+pub fn add_heartbeats(rows: &mut [Value], beats: &[Value]) {
+    for r in rows.iter_mut() {
+        let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let hb = beats
+            .iter()
+            .find(|h| h.get("worker").and_then(|v| v.as_str()) == Some(name))
+            .cloned()
+            .unwrap_or(Value::Null);
+        r["heartbeat"] = hb;
+    }
+}
+
+/// [`list`] plus the heartbeats stored in the hub's state db.
+pub fn list_with_heartbeats(
+    cfg: &Config,
+    db: Option<&crate::db::Db>,
+    fetch: &dyn Fn(&WorkerEntry) -> Result<Value>,
+    check: bool,
+) -> Vec<Value> {
+    let mut rows = list(cfg, fetch, check);
+    if let Some(db) = db.filter(|_| cfg.hub.enabled) {
+        let beats = crate::hub_report::heartbeats(cfg, db, jiff::Timestamp::now());
+        add_heartbeats(&mut rows, &beats);
+    }
+    rows
+}
+
 pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
     let mut out = format!(
         "hub: {}\n",
@@ -477,8 +508,15 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
             None => String::new(),
         };
         let shared = shared_cell(r, &shared_version);
+        // Shown only when the caller looked the heartbeats up (`heartbeat` key).
+        let beat = match r.get("heartbeat") {
+            Some(hb) if b("enabled") => {
+                format!(" · {}", crate::hub_report::heartbeat_text(Some(hb)))
+            }
+            _ => String::new(),
+        };
         out.push_str(&format!(
-            "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}{shared}\n",
+            "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}{shared}{beat}\n",
             g("name"),
             g("label"),
             if b("local") { "local " } else { "remote" },

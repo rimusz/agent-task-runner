@@ -596,6 +596,43 @@ model = "opus"
         );
     }
 
+    /// The Slack go-live keys are settable on a config with no `[slack]`
+    /// table, and a token value is still refused (#213).
+    #[test]
+    fn set_slack_go_live_keys_on_a_config_without_a_slack_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Own state_db: the SIGHUP after a set looks for the pid file there.
+        std::fs::write(
+            &path,
+            format!(
+                "# keep me\nrepo_path = \"{root}\"\nstate_db = \"{root}/state.db\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+                root = dir.path().display()
+            ),
+        )
+        .unwrap();
+        apply_set(&path, "slack.allowed_user_ids", r#"["U01234567"]"#).unwrap();
+        apply_set(&path, "slack.alerts.channel", "C01234567").unwrap();
+        apply_set(&path, "slack.alerts.mode", "failures").unwrap();
+        apply_set(&path, "slack.enabled", "true").unwrap();
+        let cfg = crate::config::load_config(&path).unwrap();
+        assert!(cfg.slack.enabled);
+        assert_eq!(cfg.slack.allowed_user_ids, vec!["U01234567"]);
+        assert_eq!(cfg.slack.alerts.channel, "C01234567");
+        assert_eq!(
+            cfg.slack.alerts.mode,
+            crate::config::TelegramAlerts::Failures
+        );
+        assert_eq!(cfg.slack.bot_token_env, "ATR_SLACK_BOT_TOKEN");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("# keep me"));
+        // A token never goes into config.toml, by this path either.
+        let fake = format!("{}b-1-2-notarealtoken", "xox");
+        assert!(apply_set(&path, "slack.bot_token", &fake).is_err());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&fake));
+    }
+
     #[test]
     fn set_and_get_float_config_values() {
         let (_dir, path) = seed();

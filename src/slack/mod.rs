@@ -4,6 +4,7 @@
 //! Telegram (`src/telegram/`, `src/tgagent/`). Default off (`[slack] enabled = false`).
 
 pub mod alert;
+pub mod check;
 pub mod client;
 pub mod format;
 pub mod health;
@@ -494,6 +495,17 @@ pub async fn bot_loop(shared: Arc<Shared>) {
         }
         // Alerts-only mode (no allowed_user_ids) still ticks daily summary.
         if cfg.allowed_user_ids.is_empty() {
+            // No socket here, so record whether this process can post at
+            // all: `atr doctor` reads shadow.env, the service only has the
+            // environment it was started with.
+            if bot_token(&cfg).is_some() {
+                health::observe_socket(&shared.config_path, None);
+            } else if !cfg.alerts.channel.trim().is_empty() {
+                health::observe_socket(
+                    &shared.config_path,
+                    Some(&health::missing_env_error(&cfg.bot_token_env)),
+                );
+            }
             let s2 = Arc::clone(&shared);
             let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -504,6 +516,10 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 env = %cfg.app_token_env,
                 "slack enabled with allowed_user_ids but app token env var is unset"
             );
+            health::observe_socket(
+                &shared.config_path,
+                Some(&health::missing_env_error(&cfg.app_token_env)),
+            );
             let s2 = Arc::clone(&shared);
             let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -513,6 +529,10 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             tracing::warn!(
                 env = %cfg.bot_token_env,
                 "slack enabled but bot token env var is unset"
+            );
+            health::observe_socket(
+                &shared.config_path,
+                Some(&health::missing_env_error(&cfg.bot_token_env)),
             );
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
@@ -638,10 +658,57 @@ pub fn doctor_check(cfg: &Config, config_path: &Path) -> crate::doctor::Check {
         status = Status::Fail;
         hints.push("set [slack] allowed_user_ids and/or [slack.alerts] channel".into());
     }
+    // The two tokens are easy to paste into each other's variable. Only the
+    // prefix is looked at; no value is printed.
+    if bot_val.as_deref().is_some_and(|t| t.starts_with("xapp-")) {
+        status = Status::Fail;
+        hints.push(format!(
+            "{bot_key} holds an app-level token (xapp-); it needs the bot token (xoxb-). The two may be swapped"
+        ));
+    }
+    if chat_on && app_val.as_deref().is_some_and(|t| !t.starts_with("xapp-")) {
+        status = Status::Fail;
+        hints.push(format!(
+            "{app_key} must be the app-level token (xapp-, scope connections:write) for Socket Mode"
+        ));
+    }
 
     let mut parts = vec![bot_part, app_part, reach_part, allow_part];
     if alerts_on {
         parts.push(format!("alerts={}", sc.alerts.channel.trim()));
+    }
+    // What the running service sees. This check reads shadow.env itself, but
+    // `atr serve` only has the tokens it was started with, so "token present
+    // and reachable" here does not prove the service can post or connect.
+    let service_can_be_judged =
+        bot_val.is_some() && (chat_on || alerts_on) && (!chat_on || app_val.is_some());
+    if service_can_be_judged {
+        let h = health::status_json(cfg, config_path, jiff::Timestamp::now());
+        let msg = h["message"].as_str().unwrap_or("").to_string();
+        let restart = "restart atr serve (atr service restart); it reads the Slack tokens from shadow.env only at start";
+        match h["level"].as_str().unwrap_or("unknown") {
+            "ok" => parts.push(if chat_on { "socket ok" } else { "service ok" }.into()),
+            level @ ("warn" | "fail") => {
+                if level == "fail" {
+                    status = Status::Fail;
+                } else if status == Status::Ok {
+                    status = Status::Warn;
+                }
+                parts.push(format!("service: {msg}"));
+                hints.push(if msg.contains("atr serve environment") {
+                    restart.into()
+                } else {
+                    "atr logs shows `slack socket failing`; check the app token, Socket Mode in the Slack app, and network to slack.com".into()
+                });
+            }
+            _ => {
+                if status == Status::Ok {
+                    status = Status::Warn;
+                }
+                parts.push("service: no Slack state recorded by atr serve yet".into());
+                hints.push(format!("start atr serve, or {restart}"));
+            }
+        }
     }
     let detail = redact(&parts.join(", "), &raw_secrets);
     let hint = (!hints.is_empty()).then(|| redact(&hints.join("; "), &raw_secrets));

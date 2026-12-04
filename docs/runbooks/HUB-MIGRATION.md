@@ -7,7 +7,7 @@ Move the always-on Mac Mini from one process (`dev.atr.serve`, `atr serve` defau
 
 This is an operator runbook. It does not change atr. Label rules, slots, and the end-wake are in [HUB.md](../HUB.md). Day-to-day hub commands are in [hub-and-workers.md](../hub-and-workers.md).
 
-Do not run the live switch until the gates in [Preconditions](#preconditions) are true. Writing the hub config and the unloaded plist can happen earlier. See [What can land before issue #211](#what-can-land-before-issue-211).
+Do not run the live switch until the gates in [Preconditions](#preconditions) are true. Writing the hub config and the unloaded plist can happen earlier. See [What issue #211 changed](#what-issue-211-changed).
 
 ## Hosts
 
@@ -23,20 +23,23 @@ Hub assignment stays rule-based. atr does not call an LLM to pick a worker ([hub
 
 On this repo (`rimusz/agent-task-runner`) the live intake label operators use is `atr:code`. Confirm that string in the Mini's `[hub] intake_labels` before the switch. The example in [hub-and-workers.md](../hub-and-workers.md) lists `atr:go` and `atr:code`.
 
-## What can land before issue #211
+## What issue #211 changed
 
-Issue **#211** (open) asks for workers to push heartbeats and task start/finish/fail to the hub, and for the hub to show last-heartbeat age per worker. That push path is not in the tree. [HUB.md](../HUB.md) still says outcomes come from polling `GET /status` only, and `[hub] listen_agent` is parsed and unused. `atr worker list` reports `reachable` / `up` / `unreachable`. It does not report a heartbeat age (`src/worker_cmd.rs` row fields).
+Issue **#211** added the worker-to-hub push. A worker with `[hub_report]` in its config sends `POST <hub_url>/hub/report` when a task is queued, starts, finishes or fails, and a heartbeat every `heartbeat_interval` (default `30s`). The hub stores the last report per worker, reads that worker's `/status` at once, and shows the last-heartbeat age in `atr worker list` ([HUB.md](../HUB.md#worker-reports-and-heartbeats)). Lane outcomes still come only from `/status`, and the hub still polls it every `status_poll_interval`. `[hub] listen_agent` stays parsed and unused.
 
-| Step | Before #211 ships |
+The push needs an atr that has it on **both** ends (the release that contains #211; check `atr --version` against the release notes). Mixed versions keep working by polling: a newer worker gets `404` from an older hub and logs one warning, and a newer hub shows `no heartbeat yet` for an older worker.
+
+| Step | Needs the #211 release |
 |---|---|
-| Read this runbook, check versions, copy plists and state aside | Yes |
-| Draft `~/.config/atr/hub.toml` (not loaded) | Yes |
-| Write `dev.atr.hub.plist` and leave it **unloaded** | Yes |
-| Confirm Tailscale Serve for each worker `/status` | Yes |
-| `atr worker add` for remote workers into the **draft** hub config, or add them after the hub is up | Adding them is a write to whatever config `ATR_CONFIG` points at. Do that only against the draft file, with the hub not running, or after the switch. |
-| Boot out `dev.atr.serve` and bootstrap `dev.atr.hub` | No. That is the live switch. It does not need #211, but it does need the idle gate and the Nixer pause gate below. |
-| Prove a worker by last-heartbeat age | No. That field is #211. Until it ships, "worker visible" means `atr worker list` shows the worker `up`. |
-| Change worker GitHub polling so workers stop polling hub-routed repos | No. #211's acceptance still includes that doc note. Today a worker still polls its own labels (`atr:<name>`, `:ios`, `:android`). |
+| Read this runbook, check versions, copy plists and state aside | No |
+| Draft `~/.config/atr/hub.toml` (not loaded) | No |
+| Write `dev.atr.hub.plist` and leave it **unloaded** | No |
+| Confirm Tailscale Serve for each worker `/status` | No |
+| `atr worker add` for remote workers into the **draft** hub config, or add them after the hub is up | No. Adding them is a write to whatever config `ATR_CONFIG` points at. Do that only against the draft file, with the hub not running, or after the switch. |
+| Boot out `dev.atr.serve` and bootstrap `dev.atr.hub` | No. That is the live switch. It needs the idle gate and the Nixer pause gate below. |
+| `[hub_report]` in each worker's config | Yes, on that worker and on the hub. An older atr ignores the table with a `config keys` note in `atr doctor`. |
+| Prove a worker by last-heartbeat age | Yes. `atr worker list` on the hub prints `· heartbeat <age> ago` per worker; `--json` has `heartbeat.age_secs` and `heartbeat.stale`. |
+| Stop workers polling GitHub | Not possible, by design. A worker still polls GitHub for its own labels (`atr:<name>`, `:ios`, `:android`): the hand-over is the label. It does not poll intake labels or the hub ([HUB.md](../HUB.md#what-a-worker-only-host-still-polls)). |
 
 Issues **#213**, **#214**, and **#215** are live host-config gaps (Slack not enabled, slot caps unset, Telegram digest and fail-only alerts unset). They do not block the process split. Do not fold those edits into the restart window unless Rimas asks. Slot admission that **is** already live is the load and memory gate from **#185** (closed): the hub skips a worker that would go over `[host]` load or memory limits and leaves the issue unclaimed with `hub waiting: …` ([HUB.md](../HUB.md), [hub-and-workers.md](../hub-and-workers.md) "Host load").
 
@@ -45,7 +48,7 @@ Issues **#213**, **#214**, and **#215** are live host-config gaps (Slack not ena
 All of these are required before `launchctl bootout` of `dev.atr.serve`.
 
 1. **Nixer hub pause is over.** The pause is `E-ATR-NIXER-PAUSE`. Rimas must say, in this change window, that the pause is over. There is no atr command in this repo that reports that pause. TODO(verify): the place Rimas records "pause over" if it is not this runbook's approval thread.
-2. **Mini is idle.** No running atr task and no live Nixer proof run.
+2. **Mini is idle.** No running atr task and no live Nixer proof run. **No open hub cycle** either: `atr hub cycles` on the current config prints `no open hub cycles`. The new hub starts with an empty `hub-state.db`, so a cycle that is open in the old combined `state.db` would not be followed by it. (A hub *restart* on the same `state_db` does resume open lanes; this switch moves the hub to a new one.)
 3. **Versions.** The Mini binary already contains `atr serve --role` (PR #184). Record `atr --version` on each host you touch. TODO(verify): the installed version string on ai-stack, rs-mbp-m1, and Rs-MBP at switch time (this repo cannot see the hosts).
 4. **Backups** of the plist and state (commands below) exist on the Mini before any bootout.
 5. **Desktop session.** Run `launchctl` from a Terminal in the Aqua session on the Mini, not over SSH. The plist sets `LimitLoadToSessionType` to `Aqua`, and [INSTALL.md](../INSTALL.md) says the same. Cursor needs the login keychain.
@@ -89,7 +92,7 @@ cp -p "$HOME/.config/atr/config.toml" \
 
 Stop if `atr status --running` is non-empty, if `/health` `running` is not `0`, or if `/status` shows `runner_lock.held` true.
 
-## Prerequisites that do not depend on #211
+## Prerequisites
 
 On the Mini, while `dev.atr.serve` is still the only job:
 
@@ -123,7 +126,17 @@ Use the live worker name already stored on the Mini if it is not `mini`. TODO(ve
 
 A hub with only remote workers is valid (`local = true` is not required). The Mini worker is a normal remote worker from the hub's point of view (`status_url` on `127.0.0.1:7420`).
 
-3. Draft the hub plist (next section) but do not bootstrap it yet.
+3. Point each worker at the hub (needs the #211 release on that worker and on the hub). In the Mini **worker** config `~/.config/atr/config.toml`:
+
+```toml
+[hub_report]
+hub_url = "http://127.0.0.1:7421"   # the hub's listen on this host
+worker = "mini"                     # this worker's [[worker]] name in hub.toml
+```
+
+`worker` must equal the `[[worker]] name` in `hub.toml`, or the hub answers `404 unknown worker`. In this worker file also set `[hub] enabled = false` (or delete `[hub]` and its `[[worker]]` tables) in the idle window: the hub tables now live in `hub.toml` only. The table can be written before the switch: until a hub listens on 7421 the worker logs one `hub report failed` warning and keeps working. A remote worker (`rs-mbp-m1`, `Rs-MBP`) reaches the hub at the tailnet address of the hub dashboard (the Tailscale Serve mapping to `127.0.0.1:7421`; [hub-and-workers.md](../hub-and-workers.md#hub) suggests `--https=8443` when 443 already maps to the worker's 7420): `hub_url = "https://<mini>.<tailnet>.ts.net:8443"` and its own `worker` name. TODO(verify): the port chosen for the hub on the Mini. Until a remote worker has the table, the hub follows it by polling and shows `no heartbeat yet`.
+
+4. Draft the hub plist (next section) but do not bootstrap it yet.
 
 ## Launchd steps (Mini, live switch)
 
@@ -212,7 +225,20 @@ ATR_CONFIG="$HOME/.config/atr/hub.toml" atr status
 
 `/health` on 7421 is the hub process (`ok: true`). `/status` on 7421 is the hub's own status. Hub mode adds `hub_placement` on the hub's `/status` ([HUB.md](../HUB.md)). `atr doctor` adds hub lines (workers reachable, tincan, intake labels, allowed workers) ([hub-and-workers.md](../hub-and-workers.md)).
 
-2. **Worker visible.** `atr worker list` (with `ATR_CONFIG` on the hub file) should show the Mini worker `up`, with `running 0` before the test task, plus `auth ok` when GitHub auth on that worker is ok. The text form is `up, running N, auth <level>` (`src/worker_cmd.rs`). JSON (`atr worker list --json`) has `reachable`, `running`, `github_auth`, `version`, `slots`. There is **no** last-heartbeat age field until #211. TODO(verify): when #211 ships, replace this step with the documented age field. Do not invent a JSON key.
+2. **Worker visible, with a heartbeat.** `atr worker list` (with `ATR_CONFIG` on the hub file) should show the Mini worker `up`, with `running 0` before the test task, plus `auth ok` when GitHub auth on that worker is ok, and its heartbeat. The text form is `[up, running N, auth <level>] … · heartbeat 12s ago` (`src/worker_cmd.rs`). JSON (`atr worker list --json`) has `reachable`, `running`, `github_auth`, `version`, `slots`, and `heartbeat` (`age_secs`, `stale`, `interval_secs`, `last_event`, `reports`; `null` when the worker never reported).
+
+- `· heartbeat <N>s ago` with N under about 30: the worker's `[hub_report]` reaches the hub.
+- `· no heartbeat yet`: that worker has no `[hub_report]`, runs an older atr, or its `hub_url` / `worker` is wrong. On the worker, `atr status` prints `hub report: as <name> to <url> — FAILING (…)` with the reason, and `atr doctor` has a `hub report` line.
+- `· heartbeat LATE …`: it reported before and has missed three intervals.
+
+```sh
+ATR_CONFIG="$HOME/.config/atr/hub.toml" atr worker list
+ATR_CONFIG="$HOME/.config/atr/hub.toml" atr status          # hub heartbeats: mini heartbeat 12s ago …
+ATR_CONFIG="$HOME/.config/atr/config.toml" atr status       # hub report: as mini to http://127.0.0.1:7421/hub/report — last ok 12s ago
+curl -fsS http://127.0.0.1:7421/status | python3 -c 'import json,sys; [print(h["worker"], h["age_secs"], h["stale"]) for h in json.load(sys.stdin)["hub_heartbeats"]]'
+```
+
+A missing heartbeat does not block the migration: lanes are still followed by the `/status` poll. Fix it before relying on fast outcomes.
 
 The worker's own status is still:
 
@@ -238,7 +264,7 @@ curl -fsS http://127.0.0.1:7420/status
 ATR_CONFIG="$HOME/.config/atr/config.toml" atr status --running
 ```
 
-Pass means: the cycle shows the Mini worker, the worker `/status` shows the task, the task reaches a terminal state, and `atr hub cycles` no longer shows it open (or shows it passed). A missing ack is the hub's job to reassign or release after `ack_timeout` ([hub-and-workers.md](../hub-and-workers.md)).
+Pass means: the cycle shows the Mini worker, the worker `/status` shows the task, the task reaches a terminal state, and `atr hub cycles` no longer shows it open (or shows it passed). With `[hub_report]` on the worker, `atr worker list` on the hub shows `last report start <key>` and then `finish <key>` within seconds of each step, without waiting for the 2 minute poll. A missing ack is the hub's job to reassign or release after `ack_timeout` ([hub-and-workers.md](../hub-and-workers.md)).
 
 TODO(verify): which scratch issue number Rimas wants used, and whether `[hub] repos` on the live hub config includes `rimusz/agent-task-runner`. If `repos` is set and this repo is absent, the hub will not route it.
 
@@ -303,12 +329,13 @@ TODO(verify): run the Mini `atr upgrade` only when the worker is idle. A hub-onl
 ## Known risks
 
 - **The dashboard address changes with the split (#209).** In role `worker` the Mini's port 7420 serves no page; the hub's port (7421) serves the one dashboard for every worker. Whatever Tailscale Serve maps to 7420 today keeps `/status`, `/mcp` and the write routes, but `/` there answers 404. Put the hub's port on the tailnet too (for example `tailscale serve --bg --https=8443 http://127.0.0.1:7421`) and set `[dashboard] public_url` in the hub config, so Telegram `/ui` sends the new address. Before the split (role `both`) `/` on 7420 is already the hub dashboard and this machine's own page is `http://127.0.0.1:7420/machine`. See [hub-and-workers.md](../hub-and-workers.md#who-serves-what).
-- **#211 is open.** The hub does not receive pushed heartbeats. A dead worker is visible only after missed `/status` polls (3 polls fail or move the lane; [hub-and-workers.md](../hub-and-workers.md)). `status_poll_interval` default is `2m`. There is no pushed heartbeat to alert on; the hub dashboard shows the age of each worker's last `/status` read (`/hub.json`, `workers[].heartbeat`), which is a poll age.
+- **Heartbeats need the #211 release on both ends.** With it, a worker that stops reporting shows `heartbeat LATE` in `atr worker list` after three missed intervals (90 seconds at the default). The heartbeat is a display and a doorbell only: a lane still fails or moves after 3 missed `/status` polls (`status_poll_interval` default `2m`; [hub-and-workers.md](../hub-and-workers.md)), never because a heartbeat is late. Without `[hub_report]` on a worker, that worker shows `no heartbeat yet` and is followed by polling alone.
+- **Hub restart with lanes in flight.** Safe: the hub reads its open lanes back from `hub-state.db` on start (log line `hub: started; resuming in-flight lanes from the state db: …`) and a worker keeps the reports it could not deliver. This is about the hub process only; restarting a worker still interrupts its running task.
 - **`dev.atr.hub` vs `atr service restart`.** Hand label `dev.atr.hub` matches the operator doc. `launchd_label_for` would name a non-default config `dev.atr.serve.<8 hex>` and `atr service install` would also omit `ATR_ROLE`. `atr upgrade` / `atr service restart` will not kickstart `dev.atr.hub`. Use `launchctl kickstart` for the hub until those agree. TODO(verify): whether Rimas wants a follow-up code change so `atr service install` can emit label `dev.atr.hub` and `ATR_ROLE`.
 - **Two serves.** [CONFIG.md](../CONFIG.md) says two copies of `atr serve` must not run. [hub-and-workers.md](../hub-and-workers.md) says the opposite for a split, if `state_db` and `listen` differ. This runbook follows the hub doc. Sharing either file will corrupt state or fail the bind.
 - **Intake gap.** Removing `atr:code` from the worker `[[repo]] label` before the hub is up means nothing claims new issues. Do that edit in the same idle window as the bootout, not before.
 - **Worker poller still watches its own labels.** A leftover intake label on the worker can start work beside the hub. [HUB.md](../HUB.md) says the poller on a host with `[hub] enabled` ignores hub intake labels for a hub-routed repo. The worker config should not have `[hub] enabled`, so that guard is not on the worker. Remove the intake label by hand.
-- **Ack timeout is coarse.** The ack is checked at the status poll, so the wait is `ack_timeout` rounded up to the next poll (default `3m` and `2m`).
+- **Ack timeout is coarse without reports.** The ack is checked at the status poll, so for a worker without `[hub_report]` the wait is `ack_timeout` rounded up to the next poll (default `3m` and `2m`). A reporting worker's new task is seen within seconds.
 - **Load gate (#185) can refuse the test task** with `hub waiting: … no worker under limits` even when the process split is fine. Read `atr status` on the hub config before treating that as a failed migration.
 - **Rs-MBP asleep** is normal. Do not treat it as a failed worker overnight if `daytime_only` is set. If it is enabled and not `daytime_only`, an unreachable `/status` fails lanes after 3 polls.
 - **Rollback does not rewind GitHub labels** that the hub already wrote. `atr hub reset <owner/repo>#<n>` drops hub rows and leaves labels ([hub-and-workers.md](../hub-and-workers.md)). Run it with `ATR_CONFIG` on `hub.toml` before booting the hub out, if you need a clean issue.

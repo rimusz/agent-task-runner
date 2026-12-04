@@ -33,6 +33,8 @@ broken. Each non-ok line prints a `fix:` hint.
 | `gh token` | token lacks Contents/Issues/PRs/Metadata | no token anywhere | Fine-grained PAT, see [GITHUB.md](GITHUB.md) |
 | `github token api [owner]` (one per token) | token expires within 14 days, or api.github.com unreachable | 401 (revoked/expired), or no access to a watched repo, or no token | Make a new PAT, set `ATR_GH_TOKEN` in `~/.config/atr/shadow.env`, `atr service restart` |
 | `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
+| `hub report` (a worker with `[hub_report]`) | the last report to the hub failed, or none got through in three heartbeat intervals | — | Check `[hub_report] hub_url` and `worker`, that the hub is up with `[hub] enabled`, and that it lists this host as a `[[worker]]`. The hub still follows this worker by polling `/status`. See [hub-and-workers.md](hub-and-workers.md#troubleshooting) |
+| `hub heartbeat <worker>` (a hub) | a worker that reported before has missed three heartbeat intervals | — | Is that worker's `atr serve` up, and can it reach the hub's URL? `atr status` on the worker prints `hub report: …` |
 | `shadow token` | — | shadow on, no token | Any of `ATR_GH_TOKEN` / `ATR_SHADOW_GH_TOKEN` in `shadow.env` |
 | `shadow.env mode` | group/other can read it | — | `chmod 600 ~/.config/atr/shadow.env` |
 | `shared config`, `shared config drift` (only with `[shared_config]`) | worker: nothing pulled yet from the hub, the saved copy is old (the hub has not answered), or this host cannot follow part of the lists (no `[[provider]]` / no `[[repo]]` checkout for a shared entry, a local-only list). Hub: `serve` is on but `[hub]` is off | — | `atr config pull` on the worker prints why a pull fails; `atr config shared` lists what differs. See [hub-and-workers.md](hub-and-workers.md#shared-config) |
@@ -43,10 +45,13 @@ broken. Each non-ok line prints a `fix:` hint.
 | `hub slots <worker>` | that remote worker reports no task caps, or its `/status` has no `host.slots` (older atr) | — | Set the same keys on that worker (not on the hub), or upgrade atr there |
 | `telegram reachability` | 3+ failed polls | unreachable 15+ min | network/DNS/proxy to api.telegram.org |
 | `telegram`, `telegram token`, `telegram chat` | config incomplete | token set but unusable / no chat | `atr telegram setup`, then `atr telegram test` |
+| `telegram alerts` | `events` and `alerts = "failures"` have nothing in common, so no task alert can be sent (`ok` lines name what is delivered and what the `events` filter drops) | — | Add `failed`, `needs_attention`, `held` to `telegram.events`, or empty the list |
+| `telegram digest` | `daily_summary` is not `HH:MM` or `HH:MM <timezone>`, so no digest is sent (`ok` shows the time and the last day sent, or `off`) | — | `atr config set telegram.daily_summary "04:00 UTC"` |
 | `tincan` | — | enabled but `tincan` binary missing | install Agent Tincan or set `notify.tincan.bin` |
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
 | `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
 | `mcp token`, `mcp http` | — | MCP on but no token | create `~/.config/atr/mcp.token` (0600) |
+| `slack` | `atr serve` has recorded no Slack state yet, or Socket Mode failed 3+ times in a row | a token is missing (in `shadow.env`, or in the running service's environment), Slack rejects the bot token, the two tokens are swapped, no allow-list and no alerts channel, or Socket Mode down 15+ min | `atr slack test`, then `atr service restart` (the service reads `shadow.env` only at start). See [6c. Slack](#6c-slack) |
 | `atr on PATH` | `atr` not on PATH | — | re-run `install.sh` or add `~/.local/bin` to PATH |
 | `probe <name>` (`--probe` only) | replied, but the provider has no resume flag, so follow-ups start fresh | could not start, signed out / limit / error, timed out, no session id in the output, or the resumed turn did not recall the code word | Run the CLI by hand and sign in; a recall FAIL means follow-ups and retries lose context |
 
@@ -364,6 +369,13 @@ owner's env var, ok/warn/fail and days left without printing values.
   If `events` is set, only those task kinds are sent (`failed`,
   `needs_attention`, `stalled`, …). Token-expiry, health, daily summary and
   command replies are never filtered.
+- No morning digest, or success pings still arrive: `atr doctor` →
+  `telegram digest` and `telegram alerts`. `off (daily_summary is empty)`
+  means the digest is not scheduled; a warning means the time does not parse.
+  `all: every task event` means `alerts = "failures"` is not set. Set them
+  with `atr config set telegram.daily_summary "04:00 UTC"` and
+  `atr config set telegram.alerts failures` ([CONFIG.md](CONFIG.md#telegram)).
+  `atr logs` shows `telegram daily digest: sending` once a day.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
@@ -437,6 +449,15 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Session keys are `cli-<name>` (default `cli-default` — internal TUI session, not a model). Serve never starts those tasks. Chrome omits the default key. Restarting serve while a TUI turn is running does not kill that turn (the owner pid + start token is still alive). A `held` or retry-waiting task owned by a live TUI is not reaped or reconciled away. Chrome shows `· serve` for a live foreground `atr serve` as well as the user service. If the status line says `provider at limit`, a serve (or another TUI) already holds that provider's `max_parallel` slots — wait; do not expect a second Claude/Grok/… process to start. Retry and host-gate starts use the same cross-process `max_parallel` slot as any other start.
 - No enabled provider: atr prints which CLIs it saw and how to sign in / `atr providers detect` / enable. `atr ask` exits non-zero; the TUI asks whether to continue anyway.
 - `atr serve` is still an explicit subcommand; a bare `atr` is the TUI.
+
+## 6c. Slack
+
+- `atr doctor` → `slack` line; `atr slack test` checks the bot token, posts one test message to `[slack.alerts] channel`, and checks the app-level token. Setup and go-live steps: [CONFIG.md](CONFIG.md#slack-slack).
+- `slack` says `service: ATR_SLACK_…_TOKEN is not set in the atr serve environment`, or alerts and DMs do nothing after the tokens were added: `atr serve` reads `shadow.env` only when it starts. `atr service restart`. `atr config set` and SIGHUP reload the config, not the environment.
+- `slack` says `service: no Slack state recorded by atr serve yet`: the service is not running, was not restarted since Slack was enabled, or has not connected yet. Check `atr service restart`, then `atr logs`.
+- `atr slack test` says `not_in_channel`: invite the bot to the alerts channel (`/invite @<bot name>` in that channel). `channel_not_found`: `[slack.alerts] channel` must be the channel ID (`C…`), and the bot must be in a private channel before it can see it. `not_allowed_token_type` or `invalid_auth`: the bot token (`xoxb-`) and the app-level token (`xapp-`) are swapped or wrong.
+- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose.
+- Confirm / Cancel buttons do nothing: turn on **Interactivity** in the Slack app.
 
 ## 7. Notify hook
 

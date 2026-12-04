@@ -11,17 +11,19 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 
 - Hub = one `atr serve --role hub` (or `ATR_ROLE=hub`): claims labelled issues, picks a named worker, writes its label, follows its `/status`. Runs no tasks.
 - Worker = `atr serve` (`--role worker` or `both`) on each runner host; own token, own `/status`.
+- A worker with `[hub_report] hub_url` + `worker` pushes task reports (queued, started, finished, failed) and a heartbeat every 30s to the hub's `POST /hub/report`. A task report makes the hub read that worker's `/status` at once; outcomes still come only from `/status`, and the `status_poll_interval` poll stays as the safety net. A worker-only host still polls GitHub for its own labels (the hand-over is the label); it never polls intake or the hub.
 - The ack is a task appearing in the worker's `/status`. No ack within `[hub] ack_timeout` (3m) reassigns the lane once (recording `hub_events` and notifying `notify_agent`) or releases its label and fails it; 3 missed polls fail/move it too.
 - Open cycles older than `[hub] cycle_max_age` (6h) close as `expired` and release labels; label changes or new PR head SHAs supersede the open cycle and start a fresh one.
-- Hub state is in its SQLite DB; restarting the hub is safe.
+- Hub state (lanes, wakes, events, worker heartbeats) is in its SQLite DB; restarting the hub is safe. On start it logs `hub: started; resuming in-flight lanes …` and follows every open lane on.
 - One dashboard: the hub's `/` shows every machine (up/down/draining, last heartbeat, free slots, what it runs), every task grouped Running / Waiting / Held / Stuck / Done today with a plain reason, and provider usage. It is built only from each worker's `/status`. `--role worker` serves no page; a hub's own machine page is `/machine` on that host only.
 
 ## Install
 
 1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install` with service env `ATR_ROLE=worker`, and expose only `/status` on the tailnet: `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status` (loopback `listen`). Nothing else has to be reachable from the hub.
 2. Hub host: second config (own `state_db`, `listen`), `[hub] enabled = true`, one `[[worker]]` per runner with `status_url` (all remote is fine), `[notify.tincan] enabled = true`. Service env `ATR_ROLE=hub`, `ATR_CONFIG=<hub config>`. Details and plist/unit notes: `docs/hub-and-workers.md#install`.
-3. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host, and `[dashboard] public_url` set to that address (Telegram `/ui` sends it).
-4. Verify: `atr worker list` (each worker up, auth ok, `slots testing x/y, coding x/y, …`), `atr doctor` (`host slots` and one `hub slots <worker>` per remote worker; `no caps set` means that host's `[host] max_*` caps are all 0, set them there with `atr config set host.max_coding <n>` and the other keys), and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
+3. Each worker: `[hub_report] hub_url = "<hub listener URL>"` and `worker = "<its [[worker]] name>"` (on the hub's own host `http://127.0.0.1:<hub port>`), then restart or SIGHUP it.
+4. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host, and `[dashboard] public_url` set to that address (Telegram `/ui` sends it). The same address is the `hub_url` of the workers on other hosts.
+5. Verify: `atr worker list` (each worker up, auth ok, `heartbeat … ago`, `slots testing x/y, coding x/y, …`), `atr doctor` (`host slots` and one `hub slots <worker>` per remote worker; `no caps set` means that host's `[host] max_*` caps are all 0, set them there with `atr config set host.max_coding <n>` and the other keys), and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
 
 ## Daily commands
 
@@ -46,7 +48,7 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 ## Diagnose
 
 0. Hub dashboard (`atr ui` on the hub host, or its tailnet address; JSON at `/hub.json`): the top line (`All good` / `Needs attention` / `Down`) lists what is wrong; a `Down` card's **Details** shows why the last `/status` read failed; **Stuck** lists what needs someone. `curl -s http://127.0.0.1:<hub port>/hub.json | jq .overall` gives the same answer to a script.
-1. `atr worker list` — down/unreachable/auth fail/draining/slots.
+1. `atr worker list` — down/unreachable/auth fail/draining/slots, plus `heartbeat <age> ago, last report <kind> <task>`. `heartbeat LATE` or `no heartbeat yet`: that worker is not reporting; on it run `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `404 unknown worker` = wrong `[hub_report] worker`; `404 … not a hub` = wrong `hub_url` or an older hub. Lanes are still followed by polling.
 2. `/hub cycles` (Telegram) or `atr hub cycles` — each lane's worker, state, detail (`no ack`, `moved from …`, `worker … unreachable`) and `[route_reason]`.
 3. `atr tasks <key>` and `dashboard.json` (`route_reason`, `hub_routing`, `hub_placement`) — inspect the one-line smart-router decision (tier, quota windows checked, host load, or wait reason when all workers are over limits).
 4. Lane stuck `assigned`: wait `ack_timeout`, else check the worker's `[[repo]] label`, the GitHub labels exist, and `curl <status_url>`.
@@ -83,4 +85,4 @@ Off unless `[shared_config]` is set. Full guide: `docs/hub-and-workers.md#shared
 
 ## Not built yet
 
-Worker logs on the hub dashboard and pushed heartbeats (issue #211; the heartbeat is the hub's last `/status` read): read a worker's log on that machine (`atr logs`). Workers do not clone a repo the hub adds, and a new shared-config version reaches a worker by its poll, not a push.
+Worker logs on the hub dashboard: read a worker's log on that machine (`atr logs`). The hub has no push to a worker; a hand-over is still a GitHub label. Workers do not clone a repo the hub adds, and a new shared-config version reaches a worker by its poll, not a push.

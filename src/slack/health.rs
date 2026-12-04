@@ -15,6 +15,17 @@ pub fn state_path(config_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("slack-health.json"))
 }
 
+/// Marks a `last_error` that is a missing token in the service environment,
+/// not a network failure. `summarize` reports it as `fail` at once.
+const MISSING_ENV_MARK: &str = "is not set in the atr serve environment";
+
+/// The error recorded when `atr serve` was started without a Slack token.
+/// `atr-serve.sh` loads `shadow.env` once, at start, so a token added later
+/// is not seen until the service restarts. Names the variable, never a value.
+pub fn missing_env_error(var: &str) -> String {
+    format!("{var} {MISSING_ENV_MARK}; restart atr serve after editing shadow.env")
+}
+
 fn short_err(e: &str) -> String {
     let e = crate::github_auth::redact_secrets(e.trim());
     let mut s: String = e.chars().take(160).collect();
@@ -51,8 +62,10 @@ pub fn observe_socket(config_path: &Path, err: Option<&str>) {
         }
         _ => {}
     }
-    if changed {
-        let path = state_path(config_path);
+    // Also write when the file is missing, so the first observation for a
+    // config path is always on disk for `atr doctor`.
+    let path = state_path(config_path);
+    if changed || !path.exists() {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, snapshot.to_json().to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
@@ -73,7 +86,13 @@ pub fn status_json(
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or(serde_json::Value::Null);
-    summarize(&raw, now)
+    let mut out = summarize(&raw, now);
+    // Alerts-only (no allow-list) never opens a socket; "reachable" would
+    // claim more than was checked.
+    if cfg.slack.allowed_user_ids.is_empty() && out["level"] == "ok" {
+        out["message"] = serde_json::json!("alerts-only: bot token loaded (no Socket Mode)");
+    }
+    out
 }
 
 pub fn summarize(raw: &serde_json::Value, now: Timestamp) -> serde_json::Value {
@@ -91,6 +110,9 @@ pub fn summarize(raw: &serde_json::Value, now: Timestamp) -> serde_json::Value {
     let err = crate::github_auth::redact_secrets(raw["last_error"].as_str().unwrap_or(""));
     let (level, message) = if n == 0 {
         ("ok", "Slack reachable".to_string())
+    } else if err.contains(MISSING_ENV_MARK) {
+        // A config fault, not a flaky network: no warm-up through "transient".
+        ("fail", err.clone())
     } else if mins >= (ALERT_AFTER.as_secs() / 60) as i64 {
         (
             "fail",
