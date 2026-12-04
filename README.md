@@ -36,7 +36,7 @@ Never print, log or paste any secret, token or API key. Never sign in to anythin
 4. Ask whether I want to answer the setup questions myself or take defaults, then run one of:
    atr init
    atr init --yes
-5. Run atr service install. On headless Linux also: sudo loginctl enable-linger "$USER".
+5. Run atr service install (a worker service and a hub service; on a worker of a hub on another machine: atr service install --role worker). On headless Linux also: sudo loginctl enable-linger "$USER".
 6. Ask which GitHub repos to watch and add each: atr repos add <owner/name> --path <clone>
 7. Run atr doctor and report every warn or FAIL line with a suggested fix.
 ```
@@ -60,7 +60,7 @@ No Intel Mac build: use `cargo install --git https://github.com/rimusz/agent-tas
 Arch, Omarchy and Asahi notes: [docs/INSTALL.md](docs/INSTALL.md).
 </details>
 
-Later, `atr upgrade` updates it in place, refreshes the atr skill so it matches the new binary, and restarts the service (it does nothing if already on the latest release; `--force` reinstalls) (`atr rollback` undoes it and refreshes the skill from the restored binary). `atr reset` removes atr's service, config, data and skills to start fresh (see [USAGE.md](docs/USAGE.md#maintenance)).
+Later, `atr upgrade` updates it in place, refreshes the atr skill so it matches the new binary, and restarts the services, the worker first and the hub last (it does nothing if already on the latest release; `--force` reinstalls; it refuses while the worker has running or queued work, and `--no-restart` swaps the binary only) (`atr rollback` undoes it and refreshes the skill from the restored binary). `atr reset` removes atr's service, config, data and skills to start fresh (see [USAGE.md](docs/USAGE.md#maintenance)).
 
 ## Setup
 
@@ -82,7 +82,7 @@ opencode auth login    # OpenCode
 
 ```bash
 atr init               # asks a few questions; or: atr init --yes
-atr service install    # runs atr in the background (init usually does this)
+atr service install    # runs atr in the background: a worker and a hub service (init usually does this)
 ```
 
 Or run `atr` / `atr tui` / `atr ask` on a TTY: if there is no config yet, atr offers this same `atr init` (including whether to install the user service) and then continues. Scripts should call `atr init --yes` first.
@@ -165,7 +165,7 @@ On a Mini (M4 Pro, 48 GiB) or an M1 Pro (32 GiB) a safe set is `max_testing = 1`
 
 ## Dashboard
 
-`atr ui` opens this read-only page. `atr serve` (usually `atr service install`) serves it at `http://127.0.0.1:7420/` by default.
+`atr ui` opens this read-only page. `atr serve` serves it at `http://127.0.0.1:7420/` by default. With the two services of `atr service install`, the worker keeps this machine's page on that port (local only) and the hub service serves the page for every machine on its own port (`7421` by default; `atr service install` prints it).
 
 It shows running, queued, and finished tasks, and usage: tokens, cost, and [tokens saved](#prompt-caching-and-token-savings) from the prompt cache. A banner is red when a GitHub token is failing and amber when one expires within 14 days.
 
@@ -267,6 +267,10 @@ Setup, config and safety details: [docs/USAGE.md](docs/USAGE.md#providers-and-op
 atr is not affiliated with or endorsed by Anthropic, xAI, Anysphere, OpenAI, Google or the OpenCode authors. Claude, Grok, Cursor, Codex, ChatGPT, Gemini and OpenCode are trademarks of their owners. Use atr with **your own** CLI accounts and follow each provider's terms. Do not resell access or share accounts.
 
 Licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Dependency licenses: `THIRD_PARTY_LICENSES`.
+
+shadow-edit
+
+shadow-edit
 
 shadow-edit
 

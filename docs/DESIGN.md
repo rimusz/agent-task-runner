@@ -414,12 +414,16 @@ Opt-out: `atr:tests-ok` or `--tests-ok`. `[checklist]` keeps
 
 ## 11. Service
 
-LaunchAgent `dev.atr.serve` in the **GUI (Aqua) session** so Cursor can use the
-unlocked login keychain. The plist execs `atr-serve.sh`, which sources
+Two LaunchAgents in the **GUI (Aqua) session** so Cursor can use the unlocked
+login keychain: `dev.atr.serve` (`ATR_ROLE=worker`, runs tasks) and
+`dev.atr.hub` (`ATR_ROLE=hub`, assigns work, own config `hub.toml`, own state
+folder). Both plists exec `atr-serve.sh`, which sources
 `~/.config/atr/shadow.env` so tokens stay out of the unit. Linux: systemd
-`--user` unit `atr.service`. `atr service install` writes and loads these
-names. Pass `--legacy-label <old-label>` to boot out any previous LaunchAgent
-before installing, so two copies of `atr serve` do not run.
+`--user` units `atr.service` and `atr-hub.service`. `atr service install`
+writes and loads these names, on a single host too (`--role both` keeps one
+process). Restart and upgrade go worker first, hub last, and wait for an idle
+worker (`src/idle.rs`). Pass `--legacy-label <old-label>` to boot out the
+LaunchAgent of an older product name before installing.
 
 ## 12. Tests and CI
 

@@ -93,7 +93,8 @@ Deploy atr (https://github.com/rimusz/agent-task-runner) on this machine. Follow
 
 6. Make sure the background service is installed and running (init normally does this already):
    atr service install
-   On headless Linux also run: sudo loginctl enable-linger "$USER" so it keeps running after logout. On macOS the LaunchAgent (dev.atr.serve) must be loaded from the desktop session, not over SSH.
+   This installs two services: a worker (dev.atr.serve / atr.service) that runs tasks and a hub (dev.atr.hub / atr-hub.service) that serves the dashboard and assigns work. On a host that is a worker of a hub on another machine, run instead: atr service install --role worker
+   On headless Linux also run: sudo loginctl enable-linger "$USER" so they keep running after logout. On macOS the user must be logged in to the desktop (the LaunchAgents live in that session); on a Mac without a screen see docs/runbooks/HUB-MIGRATION.md#headless-mac-over-ssh.
 
 7. Ask me which GitHub repos to watch, then add each one and list them:
    atr repos add <owner/name> --path <local-clone-path>

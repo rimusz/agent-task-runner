@@ -311,7 +311,7 @@ hub_url = "https://mini.example.ts.net"
 worker = "m1"
 ```
 
-On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mini,atr:mini:ios,atr:mini:android`), never an intake label. Intake of a hub-routed repo is the hub's alone: when the config has `[hub] enabled = true` and the repo is one the hub watches, that host's GitHub poller leaves the intake labels alone even if the `[[repo]] label` lists them, so a task cannot start on the hub host behind the hub's back (or a second time, off a kept class label). `atr doctor` warns about the leftover label. A repo outside `[hub] repos` is polled as written. A separate worker service on the same host has its own config without `[hub]`; remove the intake label from its `[[repo]] label` by hand.
+On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mini,atr:mini:ios,atr:mini:android`), never an intake label. Intake of a hub-routed repo is the hub's alone: when the config has `[hub] enabled = true` and the repo is one the hub watches, that host's GitHub poller leaves the intake labels alone even if the `[[repo]] label` lists them, so a task cannot start on the hub host behind the hub's back (or a second time, off a kept class label). `atr doctor` warns about the leftover label. A repo outside `[hub] repos` is polled as written. A separate worker service on the same host (what `atr service install` sets up) has its own config with the hub off, so that guard is not on it: the install removes the intake labels from its `[[repo]] label` when it writes `hub.toml` ([runbook](runbooks/HUB-MIGRATION.md)); in a config written by hand, remove them by hand.
 
 ## Adding a worker
 

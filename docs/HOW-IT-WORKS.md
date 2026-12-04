@@ -43,7 +43,12 @@ the next resume. That restart counts as the one automatic re-queue:
 A missing worktree or a dead PID with no prior resume is re-queued once
 (`outcome=reaped`). Killing a live agent while serve is still running is
 closed by the supervisor as `outcome=failed` and is not reaped; the reaper
-covers orphans after a serve death. `[restart] resume = false` turns restart
+covers orphans after a serve death. atr's own commands do not cause that
+restart while there is work: `atr upgrade`, `atr rollback`,
+`atr service restart` and `atr service install` refuse while the worker has a
+running task, a queued task or an open session (a run that has not ended and
+whose owner is alive), and restart the worker before the hub when they go
+ahead. `[restart] resume = false` turns restart
 recovery off; self-heal still re-queues a dead serve-owned process once unless
 `selfheal.reap = false`. `atr selfheal status` and
 `~/.local/state/atr/health.json` show the last checks.

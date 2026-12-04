@@ -60,7 +60,7 @@ pub fn tick(shared: &Shared) -> Result<TickReport> {
         return Ok(TickReport::default());
     }
     let mut report = TickReport::default();
-    crate::runnerlock::maintain(&cfg, &shared.db);
+    crate::runnerlock::maintain_for(shared, &cfg);
     if cfg.selfheal.reap {
         let n = scheduler::reconcile(shared)?;
         if n > 0 {
