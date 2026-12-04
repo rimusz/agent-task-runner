@@ -9,7 +9,9 @@ log=${TINC_LOG:-$base.log}
 echo $$ >"$base.pid"
 {
     printf '%s\n' "$0" "$@"
-    printf '---\n'
+    # Not `printf '---\n'`: macOS /bin/sh reads that format as an option
+    # ("printf: --: invalid option") and writes no line (#256).
+    printf '%s\n' ---
     if [ -n "${ATR_TINCAN_SECRET+x}" ]; then
         printf 'HAS_ATR_TINCAN_SECRET\n'
     else
