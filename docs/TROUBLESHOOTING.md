@@ -47,6 +47,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
 | `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
 | `mcp token`, `mcp http` | — | MCP on but no token | create `~/.config/atr/mcp.token` (0600) |
+| `slack` | `atr serve` has recorded no Slack state yet, or Socket Mode failed 3+ times in a row | a token is missing (in `shadow.env`, or in the running service's environment), Slack rejects the bot token, the two tokens are swapped, no allow-list and no alerts channel, or Socket Mode down 15+ min | `atr slack test`, then `atr service restart` (the service reads `shadow.env` only at start). See [6c. Slack](#6c-slack) |
 | `atr on PATH` | `atr` not on PATH | — | re-run `install.sh` or add `~/.local/bin` to PATH |
 | `probe <name>` (`--probe` only) | replied, but the provider has no resume flag, so follow-ups start fresh | could not start, signed out / limit / error, timed out, no session id in the output, or the resumed turn did not recall the code word | Run the CLI by hand and sign in; a recall FAIL means follow-ups and retries lose context |
 
@@ -435,6 +436,15 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Session keys are `cli-<name>` (default `cli-default` — internal TUI session, not a model). Serve never starts those tasks. Chrome omits the default key. Restarting serve while a TUI turn is running does not kill that turn (the owner pid + start token is still alive). A `held` or retry-waiting task owned by a live TUI is not reaped or reconciled away. Chrome shows `· serve` for a live foreground `atr serve` as well as the user service. If the status line says `provider at limit`, a serve (or another TUI) already holds that provider's `max_parallel` slots — wait; do not expect a second Claude/Grok/… process to start. Retry and host-gate starts use the same cross-process `max_parallel` slot as any other start.
 - No enabled provider: atr prints which CLIs it saw and how to sign in / `atr providers detect` / enable. `atr ask` exits non-zero; the TUI asks whether to continue anyway.
 - `atr serve` is still an explicit subcommand; a bare `atr` is the TUI.
+
+## 6c. Slack
+
+- `atr doctor` → `slack` line; `atr slack test` checks the bot token, posts one test message to `[slack.alerts] channel`, and checks the app-level token. Setup and go-live steps: [CONFIG.md](CONFIG.md#slack-slack).
+- `slack` says `service: ATR_SLACK_…_TOKEN is not set in the atr serve environment`, or alerts and DMs do nothing after the tokens were added: `atr serve` reads `shadow.env` only when it starts. `atr service restart`. `atr config set` and SIGHUP reload the config, not the environment.
+- `slack` says `service: no Slack state recorded by atr serve yet`: the service is not running, was not restarted since Slack was enabled, or has not connected yet. Check `atr service restart`, then `atr logs`.
+- `atr slack test` says `not_in_channel`: invite the bot to the alerts channel (`/invite @<bot name>` in that channel). `channel_not_found`: `[slack.alerts] channel` must be the channel ID (`C…`), and the bot must be in a private channel before it can see it. `not_allowed_token_type` or `invalid_auth`: the bot token (`xoxb-`) and the app-level token (`xapp-`) are swapped or wrong.
+- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose.
+- Confirm / Cancel buttons do nothing: turn on **Interactivity** in the Slack app.
 
 ## 7. Notify hook
 

@@ -447,6 +447,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TelegramCmd,
     },
+    /// Check the Slack tokens and post one test message to the alerts channel.
+    Slack {
+        #[command(subcommand)]
+        cmd: SlackCmd,
+    },
     /// Shadow-mode commands (side-by-side with an existing runner, no GitHub writes).
     Shadow {
         #[command(subcommand)]
@@ -877,6 +882,13 @@ enum GithubTokenCmd {
     List,
     /// Remove <owner>'s mapping and its value from shadow.env.
     Remove { owner: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum SlackCmd {
+    /// Bot token (auth.test), one test message to [slack.alerts] channel, and
+    /// the app-level token for Socket Mode when allowed_user_ids is set.
+    Test,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2001,6 +2013,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             print!("{text}");
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Slack { cmd } => {
+            let SlackCmd::Test = cmd;
+            let (text, ok) = atr::slack::check::test(&path)?;
+            print!("{text}");
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Cmd::Telegram { cmd } => {
             let text = match cmd {
