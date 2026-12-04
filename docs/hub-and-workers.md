@@ -113,6 +113,9 @@ What `atr service install` writes (do not copy plists by hand):
 | `ATR_CONFIG` | `~/.config/atr/config.toml` | `~/.config/atr/hub.toml` |
 | boot errors (macOS) | `~/Library/Logs/atr.boot.err` | `~/Library/Logs/atr.hub.boot.err` |
 | older part of that file, kept at each 1 MiB cut | `atr.boot.err.1` | `atr.hub.boot.err.1` |
+| launchd `ExitTimeOut` / `ThrottleInterval` | `60` / `10` | `60` / `10` |
+
+The last row is how long launchd lets a stopping service take before it kills it, and how fast it starts one again that keeps exiting ([CONFIG.md](CONFIG.md#service-stop-and-restart-times-macos)). A plist from an older atr has neither key: `atr doctor` warns (`launchd keys`), and `atr service install` writes them.
 
 `atr doctor` prints one `services` line with what is installed and in which role. On a Mac without a screen: [Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh).
 

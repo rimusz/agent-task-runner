@@ -50,6 +50,13 @@ fn service_install_dry_run_writes_launcher_and_unit_under_home() {
             "{text}"
         );
         assert!(out.contains("installed LaunchAgent"), "{out}");
+        // #288: the file on disk carries the two launchd keys.
+        let got = pair.installed(Kind::Worker).unwrap();
+        assert_eq!(
+            (got.exit_timeout, got.throttle_interval),
+            (Some(60), Some(10)),
+            "{text}"
+        );
     } else {
         let unit = home.path().join(".config/systemd/user/atr.service");
         assert_eq!(pair.file(Kind::Worker), unit);
@@ -84,6 +91,12 @@ fn service_install_dry_run_writes_launcher_and_unit_under_home() {
         );
         let text = std::fs::read_to_string(pair.file(Kind::Hub)).unwrap();
         assert!(text.contains("<string>dev.atr.hub</string>"), "{text}");
+        assert_eq!(
+            (hub.exit_timeout, hub.throttle_interval),
+            (Some(60), Some(10)),
+            "{text}"
+        );
+        assert!(worker.missing_launchd_keys().is_empty());
     } else {
         assert_eq!(
             pair.file(Kind::Hub),

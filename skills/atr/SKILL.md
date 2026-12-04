@@ -336,6 +336,7 @@ Installing, operating and recovering a hub and its workers: `skills/atr-hub-ops/
 |---|---|
 | `cli … missing` | Binary not on `PATH`. Install the CLI or set `[[provider]] cli`. |
 | `atr doctor` warns `boot log … is N MiB` (macOS) | `~/Library/Logs/atr.boot.err` (`atr.hub.boot.err` for the hub) is the service's stderr: start errors, then a copy of each log line. A running atr cuts it at 1 MiB and keeps the last part in `<file>.1`. Over 2 MiB means the running atr is older than that limit or the service is stopped: `atr service restart`. Never delete the file while the service runs; atr cuts it in place. |
+| `atr doctor` warns `launchd keys … has no ExitTimeOut` (macOS) | The installed LaunchAgent plist is from an older atr: launchd then kills a stopping service after its own, shorter time, and nothing in the plist sets how fast a service that keeps exiting is started again. `atr service install` writes the plist again with `ExitTimeOut` 60 (the most launchd applies; without the key it is 5 seconds) and `ThrottleInterval` 10 and reloads the services (the worker only when it is idle; the old file is kept as `<plist>.bak`). atr does not change an installed plist by itself. |
 | key unset / `auth` warn | `opencode auth login`, or put `MOONSHOT_API_KEY` / … in `shadow.env`. Restart serve. |
 | `opencode models` empty | Not logged in, or custom provider id mismatch. `opencode models --refresh`. |
 | Model not found | Use exact `provider/model` from `opencode models`. |
