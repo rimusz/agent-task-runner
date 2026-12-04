@@ -281,11 +281,12 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
         "/ui" => {
-            let cfg = shared.config.read().unwrap().clone();
+            let src = dashboard_link_source(shared);
+            let (url, local) = src.shareable();
             Outgoing {
                 chat_id: chat,
-                text: ui_reply(&cfg.dashboard.public_url, &cfg.listen),
-                markup: ui_markup(&cfg.dashboard.public_url, &cfg.listen),
+                text: ui_reply(&url, local, src.hub_config.is_some()),
+                markup: ui_markup(&url, local),
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
@@ -1054,7 +1055,10 @@ pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i6
     Outgoing {
         chat_id: chat,
         text: format!("{HTML_MARK}{body}"),
-        markup: Some(help_keyboard(&cfg.dashboard.public_url, admin)),
+        markup: Some(help_keyboard(
+            &dashboard_link_source(shared).public_url,
+            admin,
+        )),
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
