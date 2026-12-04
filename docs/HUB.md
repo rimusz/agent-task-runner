@@ -402,4 +402,3 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
 - Class labels may be the intake labels themselves (`proof_class_label = "atr:test"`, `coding_class_label = "atr:code"`). The claim keeps that label until the cycle ends, then removes it. The worker's `[labels.<name>]` is what picks the provider list. An issue with more than one class or intake label is not claimed.
 - **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
-- **Tests write into the checkout they run in.** Test runs leave a "shadow-edit" line in README.md and create ATR_A.md / ATR_B.md. Fix separately.

@@ -517,6 +517,14 @@ pub trait Ops {
 /// turns every call into a no-op (files are still written by the caller).
 pub struct SystemOps;
 
+/// True when `$HOME` is the home the system has on record for this user.
+/// A test process must never run like that (#229): everything atr keeps
+/// under `~` would then be the user's live install. `tests/run-isolated.sh`
+/// gives each test binary its own `HOME`, and the test suite checks this.
+pub fn home_is_real() -> bool {
+    passwd_home().is_some_and(|real| paths_eq(&home_dir(), &real))
+}
+
 /// The home directory the system has on record for this user, whatever
 /// `$HOME` says.
 fn passwd_home() -> Option<PathBuf> {

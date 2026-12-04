@@ -2,13 +2,18 @@
 # Read-only gh stub. Logs every invocation; write verbs fail.
 set -euo pipefail
 
+# State lives in the `fake/` folder beside the harness `bin/`, or in
+# $ATR_FAKE_DIR. No shared default: see fake-agent.sh (#229).
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 if [[ -d "$SELF_DIR/../fake" ]]; then
   DIR=$(cd "$SELF_DIR/../fake" && pwd)
+elif [[ -n "${ATR_FAKE_DIR:-}" ]]; then
+  DIR="$ATR_FAKE_DIR"
+  mkdir -p "$DIR"
 else
-  DIR="${ATR_FAKE_DIR:-/tmp/atr-fake}"
+  echo "fake-gh.sh: no $SELF_DIR/../fake and no ATR_FAKE_DIR; copy this script into <test temp dir>/bin and create <test temp dir>/fake" >&2
+  exit 97
 fi
-mkdir -p "$DIR"
 printf '%s\n' "$*" >> "$DIR/gh-invocations.log"
 
 write=0

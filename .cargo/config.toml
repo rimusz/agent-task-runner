@@ -1,0 +1,6 @@
+# Cargo starts every test binary through tests/run-isolated.sh: a new empty
+# HOME for each one, so no test can find (or signal) the atr service that
+# lives under the real home, and a failed run if the tests changed README.md.
+# `cargo run` goes through the same script and is passed on untouched.
+[target.'cfg(all())']
+runner = "tests/run-isolated.sh"
