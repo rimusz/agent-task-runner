@@ -1061,20 +1061,45 @@ the repo basename is `nixer-app` and the labels include `proof` and/or
 resume = true
 ```
 
-When `atr serve` starts, a task whose in-flight turn died only because the
-previous serve exited (CLI process gone, worktree still on disk, a run had
-already started) is re-queued on the same worktree/session. The first message
-of the resumed turn tells the worker the previous turn was cut off by an atr
-restart and to check the worktree, git history, and remote before repeating
-any outside action. The task status/result shows `interrupted by atr restart;
-resuming`.
+A task that was in flight when `atr serve` went away is queued again on the
+same worktree/session. The first message of the resumed turn tells the worker
+the previous turn was cut off by an atr restart and to check the worktree, git
+history, and remote before repeating any outside action. The task
+status/result shows `interrupted by atr restart; resuming`. There are two
+ways `atr serve` goes away, and they are handled at different moments.
 
-Resume happens at most once per task per restart: that counts as the one
-automatic re-queue. A second serve restart while that recovery turn is
-still in flight is `needs_attention` via `[selfheal]`. A missing worktree
-skips the re-queue. `held` tasks and live TUI / ask owners are left alone.
-`resume = false` keeps the old fail-on-restart behaviour; self-heal still
-re-queues a dead process once unless `selfheal.reap = false`.
+**A stop.** launchd or systemd sends SIGTERM (`atr service restart --force`,
+an upgrade with `--force`, a logout, a shutdown), or you press Ctrl-C.
+`atr serve` handles it: before it kills the agent CLI of a running task it
+ends that task's turn as `restarted` and queues the task again, and the log
+names each one (`task interrupted by the stop of atr serve`, with `task=`).
+Then it kills the agent process trees, releases the runner lock and exits. The
+next `atr serve` finds the task `queued` and runs it. A stop never ends a task
+as `failed`, and a task can be stopped and resumed any number of times. A task
+that was claimed but had no agent running at that moment (its workspace was
+being set up, or the checks after its turn were running) is queued again the
+same way. The stop takes well under a second. If something holds the process
+after it, `atr serve` exits by itself 30 seconds after the signal, which is
+inside what a service manager allows (launchd: 60 seconds at the most on
+macOS 27.2.1; systemd: 90 by default).
+
+**A death.** `atr serve` was killed (SIGKILL, a crash) or the host went down,
+so nothing could be written. The next `atr serve` does it at start: it kills
+an agent CLI that outlived the old process, and re-queues each task whose turn
+was open (CLI process gone, worktree still on disk, a run had already
+started). This resume happens at most once in a row per task: it counts as the
+one automatic re-queue, and a second death while that recovery turn is still
+in flight is `needs_attention` via `[selfheal]`. That limit is for a task that
+takes `atr serve` or the host down every time it runs. A stop does not count
+towards it. A missing worktree skips the re-queue.
+
+In the state db both kinds of run have the outcome `restarted`; the exit code
+is `-15` for a stop and `-2` for a death.
+
+`held` tasks and live TUI / ask owners are left alone in both cases.
+`resume = false` turns both off and keeps the old fail-on-restart behaviour (a
+stop still kills the agent CLIs); self-heal still re-queues a dead process
+once unless `selfheal.reap = false`.
 
 ### Self-heal
 

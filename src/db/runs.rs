@@ -589,6 +589,23 @@ impl Db {
         Ok(())
     }
 
+    /// [`Db::finish_run`] for a run that has no outcome yet. False when the
+    /// run already ended: the outcome it has is kept.
+    pub fn finish_run_if_open(
+        &self,
+        run_id: i64,
+        outcome: &str,
+        exit_code: Option<i32>,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE runs SET ended = ?1, outcome = ?2, exit_code = ?3
+             WHERE id = ?4 AND ended IS NULL AND outcome IS NULL",
+            params![now_rfc3339(), outcome, exit_code, run_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn set_run_outcome(&self, run_id: i64, outcome: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

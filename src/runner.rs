@@ -1296,15 +1296,26 @@ pub(crate) async fn run_cli_with_options(
     };
 
     if outcome != "success" {
-        tracing::warn!(
-            provider = %provider.name,
-            task = %task_key,
-            exit = ?code,
-            outcome,
-            stderr = %truncate(&stderr_text, 2000),
-            last_output = %last_lines(&stdout_blob, 12),
-            "CLI run failed"
-        );
+        if db.run_outcome(run_id).ok().flatten().as_deref() == Some("restarted") {
+            // `atr serve` is stopping and killed this CLI itself, after it
+            // ended the run and queued the task again (#292). Not a failure.
+            tracing::info!(
+                provider = %provider.name,
+                task = %task_key,
+                exit = ?code,
+                "CLI ended by the stop of atr serve"
+            );
+        } else {
+            tracing::warn!(
+                provider = %provider.name,
+                task = %task_key,
+                exit = ?code,
+                outcome,
+                stderr = %truncate(&stderr_text, 2000),
+                last_output = %last_lines(&stdout_blob, 12),
+                "CLI run failed"
+            );
+        }
     }
 
     if let Some(sid) = &session_id_found {

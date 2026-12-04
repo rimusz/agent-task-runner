@@ -13,6 +13,35 @@ fn queue_unless_running_never_overwrites_running() {
     assert_eq!(db.get_task("q-1").unwrap().unwrap().status, "queued");
 }
 
+/// #292: a stop of `atr serve` ends only a run that has no outcome yet.
+#[test]
+fn finish_run_if_open_keeps_the_outcome_a_run_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("t-1", "/repo", None).unwrap();
+    let open = db.start_run("t-1", "claude", "").unwrap();
+    assert!(db.finish_run_if_open(open, "restarted", Some(-15)).unwrap());
+    let done = db.start_run("t-1", "claude", "").unwrap();
+    db.finish_run(done, "success", Some(0)).unwrap();
+    assert!(!db.finish_run_if_open(done, "restarted", Some(-15)).unwrap());
+    // A second stop does not move the end time of the first.
+    assert!(!db.finish_run_if_open(open, "failed", Some(-1)).unwrap());
+    assert!(!db
+        .finish_run_if_open(9_999, "restarted", Some(-15))
+        .unwrap());
+    let runs = db.list_runs(Some("t-1")).unwrap();
+    let got: Vec<(Option<&str>, Option<i64>)> = runs
+        .iter()
+        .map(|r| (r.outcome.as_deref(), r.exit_code))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(Some("restarted"), Some(-15)), (Some("success"), Some(0))]
+    );
+    assert!(runs.iter().all(|r| r.ended.is_some()));
+    assert!(db.open_runs().unwrap().is_empty());
+}
+
 #[test]
 fn ts_in_future_accepts_mixed_historical_strings() {
     let now = crate::rfc3339::parse("2026-10-13T12:00:00Z").unwrap();

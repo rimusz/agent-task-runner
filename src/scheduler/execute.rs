@@ -718,6 +718,25 @@ pub(super) async fn run_claimed_with_proof_timings(
     )
     .await;
 
+    if shared.db.run_outcome(run_id)?.as_deref() == Some("restarted") {
+        // `atr serve` is stopping. It ended this run and queued the task
+        // again before it killed the CLI (`scheduler::stop_runs`, #292), so
+        // the dead CLI is not a failed run: no failover, no cooldown, no
+        // notify, and the task keeps the status the stop gave it.
+        if let Some(sid) = result.as_ref().ok().and_then(|r| r.session_id.clone()) {
+            let _ = shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), Some(&sid));
+        }
+        let _ = shared.db.finish_turn(turn_id, "interrupted");
+        tracing::info!(
+            task = %key,
+            run = run_id,
+            "run ended by the stop of atr serve; the task is queued and resumes at the next start"
+        );
+        return Ok(());
+    }
+
     if shared.db.run_outcome(run_id)?.as_deref() == Some("interrupted") {
         let reported = result.as_ref().ok().and_then(|r| r.session_id.clone());
         if let Some(sid) = &reported {

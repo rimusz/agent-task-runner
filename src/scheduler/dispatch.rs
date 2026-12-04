@@ -79,6 +79,10 @@ fn note_host_slot_wait(shared: &Shared, key: &str, wait: &crate::slots::SlotWait
 }
 
 pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<()> {
+    // `atr serve` is stopping: what is queued now is for the next start.
+    if shared.is_stopping() {
+        return Ok(());
+    }
     let keys = order_runnable(shared)?;
     if only.is_none() {
         // Forget slot waits of tasks that are no longer runnable.
@@ -299,15 +303,23 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 return Err(e);
             }
         }
+        let run_key = key.clone();
+        let tasks = shared.clone();
         let shared = shared.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             {
                 let _slot = InflightSlot {
                     shared: shared.clone(),
                     key: key.clone(),
                 };
                 if let Err(e) = run_claimed(shared.clone(), key.clone(), provider).await {
-                    fail_claimed(&shared, &key, &e);
+                    if shared.is_stopping() {
+                        // The stop killed what this run was doing. The task
+                        // is queued again by `stop_runs`, not failed (#292).
+                        tracing::info!(task = %key, "run ended by the stop of atr serve: {e:#}");
+                    } else {
+                        fail_claimed(&shared, &key, &e);
+                    }
                 }
             }
             // The run is over, whatever way it ended: remove the task's own
@@ -318,6 +330,10 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             let _ =
                 tokio::task::spawn_blocking(move || crate::gc::on_task_end(&shared, &key)).await;
         });
+        // So a stop of `atr serve` can end this run task (`stop_runs`).
+        let mut map = crate::util::lock_or_recover(&tasks.run_tasks);
+        map.retain(|_, h| !h.is_finished());
+        map.insert(run_key, handle.abort_handle());
     }
     Ok(())
 }
