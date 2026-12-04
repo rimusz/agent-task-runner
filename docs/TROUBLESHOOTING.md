@@ -320,7 +320,7 @@ with it.
 
 | OS | Where |
 |---|---|
-| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err` |
+| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err` |
 | Linux | `journalctl --user -u atr -f`, plus `[log] path` (default `~/.local/share/atr/atr.log`) |
 | Both | `atr logs -f` follows `[log] path` |
 | TUI | Tracing never writes to the TUI (composer / transcript). Follow `[log] path`. |
@@ -331,12 +331,22 @@ Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
 
 ```bash
 # macOS
-launchctl print gui/$(id -u)/dev.atr.serve | head -30   # state, pid, last exit
+launchctl print gui/$(id -u)/dev.atr.serve | head -30   # worker: state, pid, last exit
+launchctl print gui/$(id -u)/dev.atr.hub | head -30     # hub
 # Linux
-systemctl --user status atr
+systemctl --user status atr atr-hub
 # Both
-atr service restart
+atr doctor | grep services      # what is installed, and in which role
+atr service restart             # worker first, hub last
 ```
+
+`atr service restart` (and `atr upgrade`, `atr service install`) answers
+`worker is not idle: 1 running (…), 1 queued (…)` and restarts nothing while
+the worker has running, queued or open-session work: a restart would interrupt
+it, and a queued task would start the moment the service came back. Wait, or
+pass `--force` to interrupt it. `atr service restart --only hub` restarts just
+the hub, which runs no tasks. A `running` or `queued` row left by a service
+that is not listening does not hold the restart.
 
 On macOS the LaunchAgent must be loaded from the desktop session (not over SSH)
 so CLIs can use the login keychain. On headless Linux run

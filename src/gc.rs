@@ -439,7 +439,7 @@ pub async fn daily_loop(shared: Arc<Shared>) {
     loop {
         {
             let cfg = crate::util::read_or_recover(&shared.config).clone();
-            crate::runnerlock::maintain(&cfg, &shared.db);
+            crate::runnerlock::maintain_for(&shared, &cfg);
         }
         maybe_daily(&shared);
         tokio::time::sleep(Duration::from_secs(60)).await;

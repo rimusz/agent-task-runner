@@ -516,6 +516,7 @@ pub async fn run_with_listen(
         crate::compute::total_memory_mb(),
     );
     shared_config_check(&mut checks, cfg);
+    services_check(&mut checks, &crate::service::Pair::for_config(config_path));
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -1864,6 +1865,45 @@ fn hub_worker_slots_check(checks: &mut Vec<Check>, worker: &str, status: &serde_
     );
 }
 
+/// Which user services are installed and in what role (#231). Silent when
+/// none is. Reads the service files only; never asks launchd or systemd.
+fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
+    use crate::service::Kind;
+    let role = |k: Kind| {
+        pair.installed(k)
+            .map(|i| i.role.unwrap_or_else(|| "both, no ATR_ROLE".into()))
+    };
+    let (worker, hub) = (role(Kind::Worker), role(Kind::Hub));
+    let part = |k: Kind, r: &str| format!("{} ({r})", pair.name(k));
+    match (worker, hub) {
+        (None, None) => {}
+        (Some(w), Some(h)) => {
+            let detail = format!("{} + {}", part(Kind::Worker, &w), part(Kind::Hub, &h));
+            if w == "worker" && h == "hub" {
+                push(checks, "services", Status::Ok, detail, None);
+            } else {
+                push(
+                    checks,
+                    "services",
+                    Status::Warn,
+                    format!("{detail}: expected a worker and a hub"),
+                    Some(
+                        "`atr service install` rewrites both (it waits for an idle worker)".into(),
+                    ),
+                );
+            }
+        }
+        (Some(w), None) => {
+            let hint = (w != "worker").then(|| {
+                "one process; `atr service install --dry-run` shows the move to a hub and a worker"
+                    .to_string()
+            });
+            push(checks, "services", Status::Ok, part(Kind::Worker, &w), hint);
+        }
+        (None, Some(h)) => push(checks, "services", Status::Ok, part(Kind::Hub, &h), None),
+    }
+}
+
 /// `[shared_config]`: what the hub publishes, or what this worker applied.
 /// Silent when the feature is off. Reads the config and the cache file only.
 fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -2377,6 +2417,51 @@ fn telegram_digest_check(checks: &mut Vec<Check>, cfg: &Config, last_sent: Optio
 mod tests {
     use super::*;
     use jiff::SignedDuration;
+
+    #[test]
+    fn services_line_names_each_installed_service_and_its_role() {
+        use crate::service::{render_plist_role, Kind, Pair};
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/atr/config.toml");
+        let pair = Pair::at(home.path(), &cfg, &cfg).on_macos(true);
+        let write = |kind: Kind, role: &str| {
+            let f = pair.file(kind);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            let text = render_plist_role(
+                home.path(),
+                Path::new("/opt/atr"),
+                &pair.name(kind),
+                pair.config(kind),
+                kind,
+                role,
+            );
+            std::fs::write(f, text).unwrap();
+        };
+        let line = |pair: &Pair| {
+            let mut checks = Vec::new();
+            services_check(&mut checks, pair);
+            checks
+        };
+        assert!(line(&pair).is_empty(), "no service, no line");
+
+        write(Kind::Worker, "both");
+        let c = line(&pair);
+        assert_eq!(c[0].status, Status::Ok);
+        assert_eq!(c[0].detail, "dev.atr.serve (both)");
+        assert!(c[0].hint.as_deref().unwrap().contains("--dry-run"));
+
+        write(Kind::Worker, "worker");
+        write(Kind::Hub, "hub");
+        let c = line(&pair);
+        assert_eq!(c[0].status, Status::Ok);
+        assert_eq!(c[0].detail, "dev.atr.serve (worker) + dev.atr.hub (hub)");
+
+        // A hub service beside a process that is still hub and worker.
+        write(Kind::Worker, "both");
+        let c = line(&pair);
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(c[0].detail.contains("expected a worker and a hub"));
+    }
 
     #[test]
     fn format_one_line_per_check_and_problem_count() {

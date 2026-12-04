@@ -20,8 +20,8 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 
 ## Install
 
-1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install` with service env `ATR_ROLE=worker`, and expose only `/status` on the tailnet: `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status` (loopback `listen`). Nothing else has to be reachable from the hub.
-2. Hub host: second config (own `state_db`, `listen`), `[hub] enabled = true`, one `[[worker]]` per runner with `status_url` (all remote is fine), `[notify.tincan] enabled = true`. Service env `ATR_ROLE=hub`, `ATR_CONFIG=<hub config>`. Details and plist/unit notes: `docs/hub-and-workers.md#install`.
+1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install --role worker` (writes `ATR_ROLE=worker`; a bare install picks it when `[hub_report] hub_url` points at another machine), and expose only `/status` on the tailnet: `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status` (loopback `listen`). Nothing else has to be reachable from the hub.
+2. Hub host: `atr service install --dry-run`, then `atr service install`. It writes `~/.config/atr/hub.toml` from `config.toml` (own `listen`, own state folder, `[hub] enabled = true`, this host's worker as a `[[worker]]` on loopback), turns the hub off in `config.toml`, and installs `dev.atr.hub` (`ATR_ROLE=hub`) and `dev.atr.serve` (`ATR_ROLE=worker`), the worker first. It refuses while the worker has work or the old process follows a hub cycle, saves a backup, and `atr service unsplit` undoes it. A stored `atr pause` (and a host that never ran a hub) starts the hub paused: `ATR_CONFIG=~/.config/atr/hub.toml atr resume`. Then add the other workers to `hub.toml` (`ATR_CONFIG=~/.config/atr/hub.toml atr worker add …`), each with `status_url`, and set `[notify.tincan] enabled = true` there. Every hub command below needs `ATR_CONFIG=~/.config/atr/hub.toml`. Details: `docs/hub-and-workers.md#install`, `docs/runbooks/HUB-MIGRATION.md`.
 3. Each worker: `[hub_report] hub_url = "<hub listener URL>"` and `worker = "<its [[worker]] name>"` (on the hub's own host `http://127.0.0.1:<hub port>`), then restart or SIGHUP it.
 4. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host, and `[dashboard] public_url` set to that address (Telegram `/ui` sends it). The same address is the `hub_url` of the workers on other hosts.
 5. Verify: `atr worker list` (each worker up, auth ok, `heartbeat … ago`, `slots testing x/y, coding x/y, …`), `atr doctor` (`host slots` and one `hub slots <worker>` per remote worker; `no caps set` means that host's `[host] max_*` caps are all 0, set them there with `atr config set host.max_coding <n>` and the other keys), and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
@@ -45,6 +45,8 @@ Telegram (owner chats; changes ask Confirm): `/workers`, `/worker add|drain|undr
 ## Upgrade order
 
 drain every worker → wait until idle (`atr worker list` running 0) → `atr upgrade` on it → undrain → next worker → hub last.
+
+`atr upgrade` and `atr service restart` restart both services of a host, the worker first and the hub last, and refuse while its worker has running, queued or open-session work (nothing is touched). `atr service restart --only hub` restarts just the hub and never interrupts a task; `atr upgrade --no-restart` swaps the binary only. Never `launchctl kickstart` by hand, and never `--legacy-label dev.atr.serve` / `dev.atr.hub`.
 
 ## Diagnose
 

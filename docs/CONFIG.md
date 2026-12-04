@@ -39,8 +39,10 @@ One provider's failure is an `error` on that row only. Rows are cached in memory
 | State DB | `~/.local/share/atr/state.db` (an existing `~/.config/atr/state.db` is reused) |
 | Logs | `[log] path` (macOS init uses `~/Library/Logs/atr/atr.log`) |
 | Worktrees | `{worktree_root}/{repo}/.atr/wt/<provider>-<n>` (pool; or `{repo}/{task-key}` if `worktree_pool = false`) |
-| LaunchAgent | `~/Library/LaunchAgents/dev.atr.serve.plist` |
-| systemd | `~/.config/systemd/user/atr.service` |
+| Hub config | `~/.config/atr/hub.toml` (the hub service; written by `atr service install`) |
+| Hub state DB | `~/.local/share/atr/hub/hub-state.db` (its own folder, never the worker's) |
+| LaunchAgents | `~/Library/LaunchAgents/dev.atr.serve.plist` (worker), `dev.atr.hub.plist` (hub) |
+| systemd | `~/.config/systemd/user/atr.service` (worker), `atr-hub.service` (hub) |
 
 ```bash
 atr --config ~/.config/atr/config.toml status
@@ -1646,16 +1648,39 @@ the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way.
 
 ## Service and edits
 
-`atr service install` writes **`dev.atr.serve`** (macOS LaunchAgent) or
-`atr.service` (systemd `--user`). `atr init` will not replace a loaded
-`dev.atr.serve` job, and will not install a service when `ATR_CONFIG` or the
-config path is not the default, unless you pass `--force-service`. A
-non-default config gets a distinct LaunchAgent label derived from the config
-path. `atr providers` and Telegram `/config set`
-keep comments, back up `config.toml.bak`, and SIGHUP the daemon. If an older
-LaunchAgent is still loaded, pass its label with
+`atr service install` writes two services: the worker, **`dev.atr.serve`**
+(macOS LaunchAgent) or `atr.service` (systemd `--user`) with
+`ATR_ROLE=worker` on `config.toml`, and the hub, **`dev.atr.hub`** or
+`atr-hub.service` with `ATR_ROLE=hub` on the `hub.toml` beside it. It does so
+on a single host too. When there is no `hub.toml` yet it writes one from
+`config.toml` and saves what it changes
+([runbook](runbooks/HUB-MIGRATION.md); `atr service unsplit` undoes it).
+
+| `atr service …` | Does |
+|---|---|
+| `install` | hub and worker. `--role worker` or `--role hub` installs one; `--role both` is one process that is hub and worker; `--dry-run` prints and changes nothing |
+| `restart` | the worker, then the hub. `--only hub` or `--only worker` restarts one |
+| `uninstall` | stops and removes both (`--only` for one) |
+| `unsplit` | undoes the move to two services from its backup |
+
+`install`, `restart`, `unsplit`, `atr upgrade` and `atr rollback` restart the
+worker, so they refuse while it has running, queued or open-session work;
+`--force` (not on `upgrade` / `rollback`) interrupts it. Restarting only the
+hub never interrupts a task. A host whose `[hub_report] hub_url` points at
+another machine gets the worker service only.
+
+`atr init` will not replace a loaded `dev.atr.serve` job, and will not install
+a service when `ATR_CONFIG` or the config path is not the default, unless you
+pass `--force-service`. A non-default config gets distinct LaunchAgent labels
+derived from the config path (`dev.atr.serve.<8 hex>`, `dev.atr.hub.<8 hex>`).
+`atr providers` and Telegram `/config set`
+keep comments, back up `config.toml.bak`, and SIGHUP the daemon. If the
+LaunchAgent of an older product name is still loaded, pass its label with
 `atr service install --legacy-label <old-label>` so install can stop that job
-before writing the current one. Two copies of `atr serve` must not run.
+before writing the current ones (never `dev.atr.serve` or `dev.atr.hub`: the
+flag deletes the plist it names, and atr refuses both). Two copies of
+`atr serve` must not run on one config: the hub and the worker each have
+their own config, `listen` and state folder.
 
 On Linux, atr runs as a systemd user service, which stops when you log out.
 To keep it running after logout or reboot without logging in, run
