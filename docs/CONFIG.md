@@ -9,7 +9,11 @@ like secrets (`api_key`, `token`, `password`, …) are still refused, and
 start if a required setting is empty. `repo_path` (or `[[repo]]`) is required
 only when GitHub intake is on.
 
-Shipped example: [`config/example.toml`](../config/example.toml).
+Shipped example: [`config/example.toml`](../config/example.toml). It also
+holds commented examples of every hub key: the ones that go in `hub.toml`
+(`[hub]`, `[[worker]]`, `[hub.allowed_workers]`, `[hub.cost.*]`,
+`[hub.router]`, `[shared_config] serve`) and the ones that go in a worker's
+config (`[hub_report]`, `[shared_config] hub_url`, `[dashboard] worker_page`).
 `atr init` writes this file (or merges missing keys). Reload a running daemon
 with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
@@ -324,9 +328,13 @@ enabled = true
 bind = "<tailscale-ip>"
 ```
 
-`public_url` (optional) is the link Telegram `/ui` sends, e.g.
-`public_url = "https://ai-stack.<tailnet>.ts.net/"`. Unset: atr tries
+`public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
 `tailscale serve status --json`, then falls back to the local URL.
+
+```toml
+[dashboard]
+public_url = "https://ai-stack.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
+```
 
 If `bind` is not the listen host, serve also tries an extra read-only listener
 on `{bind}:{port}` so submit/cancel stay on loopback.
@@ -1295,7 +1303,9 @@ mode](HUB.md) reads it. A stale lock is cleared as a side effect of that read.
 ### Hub mode (`[hub]` and `[[worker]]`)
 
 Opt-in. With `[hub]` absent or `enabled = false` nothing changes. Design,
-labels, fail path and follow-ups: [HUB.md](HUB.md).
+labels, fail path and follow-ups: [HUB.md](HUB.md). The same keys are in
+[`config/example.toml`](../config/example.toml) as commented lines, grouped by
+the file they go in (`hub.toml` or the worker's config).
 
 ```toml
 [hub]
