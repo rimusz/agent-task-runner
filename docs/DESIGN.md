@@ -408,7 +408,7 @@ a blocking main-checkout guard (other providers: warning only) and a fresh
 session on `atr retry` (other providers resume). Every provider gets `PWD` =
 worktree, atr-owned commit/push/PR, honest no-ops, and sanitized
 `issue_comment` output capped at GitHub's 65,000-character limit.
-`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
+`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo, or the pull request head a proof lane was reset to (atr asks GitHub before the lane starts and keeps the commit under `refs/atr/proof-start/<key>`). Test files the base branch itself changed, brought in by a fast-forward or merge during the run, are not counted, and the restore uses its own index file so nothing is staged. A proof lane whose pull request or issue is already merged or closed is refused before it gets a worktree. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
 Opt-out: `atr:tests-ok` or `--tests-ok`. `[checklist]` keeps
 `.atr/checklist.md` in the variable prompt (prefix unchanged).
 
