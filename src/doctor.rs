@@ -654,6 +654,7 @@ pub async fn run_with_listen(
     );
     shared_config_check(&mut checks, cfg);
     services_check(&mut checks, &crate::service::Pair::for_config(config_path));
+    launchd_keys_check(&mut checks, &crate::service::Pair::for_config(config_path));
     boot_log_check(&mut checks, &crate::service::Pair::for_config(config_path));
     state_db_schema_check(
         &mut checks,
@@ -2068,6 +2069,71 @@ fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     }
 }
 
+/// `ExitTimeOut` and `ThrottleInterval` of each installed LaunchAgent (#288).
+/// A plist an older atr wrote has neither: launchd then ends a stopping
+/// service after its own, shorter time. One line per installed plist, a
+/// warning when a key is missing; a value the operator set is shown as it
+/// is. Silent for a systemd unit and without a service file. Reads the plist
+/// only; never asks launchd.
+fn launchd_keys_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
+    use crate::service::{Kind, EXIT_TIMEOUT_SECS, THROTTLE_INTERVAL_SECS};
+    for kind in [Kind::Worker, Kind::Hub] {
+        let Some(installed) = pair.installed(kind).filter(|i| i.launchd) else {
+            continue;
+        };
+        let name = match kind {
+            Kind::Worker => "launchd keys",
+            Kind::Hub => "launchd keys (hub)",
+        };
+        let file = pair.file(kind);
+        let missing = installed.missing_launchd_keys();
+        if missing.is_empty() {
+            let secs = |v: Option<u32>| v.map(|n| format!("{n}s")).unwrap_or_default();
+            push(
+                checks,
+                name,
+                Status::Ok,
+                format!(
+                    "{}: ExitTimeOut {}, ThrottleInterval {}",
+                    pair.name(kind),
+                    secs(installed.exit_timeout),
+                    secs(installed.throttle_interval)
+                ),
+                None,
+            );
+            continue;
+        }
+        let mut why = Vec::new();
+        if missing.contains(&"ExitTimeOut") {
+            why.push(format!(
+                "without ExitTimeOut launchd kills a stopping service after its own, shorter time (atr writes {EXIT_TIMEOUT_SECS}s)"
+            ));
+        }
+        if missing.contains(&"ThrottleInterval") {
+            why.push(format!(
+                "without ThrottleInterval a service that keeps exiting is started again at launchd's own pace (atr writes {THROTTLE_INTERVAL_SECS}s)"
+            ));
+        }
+        push(
+            checks,
+            name,
+            Status::Warn,
+            format!(
+                "{} has no {}: {}",
+                file.display(),
+                missing.join(" and no "),
+                why.join("; ")
+            ),
+            Some(format!(
+                "`atr service install` writes the plist again and reloads the service (the worker only when it is idle; the old file is kept as {}.bak)",
+                file.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )),
+        );
+    }
+}
+
 /// The schema of every state db of this host (#283): the db of the config
 /// doctor was run with and the db of the other config of the pair (the hub's
 /// `hub-state.db` on a host with two services). A db newer than this atr is
@@ -2771,6 +2837,124 @@ mod tests {
         let c = line(&pair);
         assert_eq!(c[0].status, Status::Warn);
         assert!(c[0].detail.contains("expected a worker and a hub"));
+    }
+
+    /// #288: a plist without `ExitTimeOut` or `ThrottleInterval` (an older
+    /// atr wrote it) is a warning that says how to get the keys.
+    #[test]
+    fn launchd_keys_line_warns_when_an_installed_plist_lacks_them() {
+        use crate::service::{render_plist_role, Kind, Pair};
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/atr/config.toml");
+        let pair = Pair::at(home.path(), &cfg, &cfg).on_macos(true);
+        let text = |kind: Kind, role: &str| {
+            render_plist_role(
+                home.path(),
+                Path::new("/opt/atr"),
+                &pair.name(kind),
+                pair.config(kind),
+                kind,
+                role,
+            )
+        };
+        let put = |kind: Kind, text: &str| {
+            let f = pair.file(kind);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        // The plist as atr wrote it before #288: neither key.
+        let without = |text: &str, key: &str| -> String {
+            let at = text.find(&format!("<key>{key}</key>")).unwrap();
+            let end = at + text[at..].find("</integer>").unwrap() + "</integer>".len();
+            format!("{}{}", &text[..at], &text[end..])
+        };
+        let lines = |pair: &Pair| {
+            let mut checks = Vec::new();
+            launchd_keys_check(&mut checks, pair);
+            checks
+        };
+        assert!(lines(&pair).is_empty(), "no service, no line");
+
+        // What this atr writes: fine, with the values.
+        put(Kind::Worker, &text(Kind::Worker, "worker"));
+        let c = lines(&pair);
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].status),
+            ("launchd keys", Status::Ok)
+        );
+        assert_eq!(
+            c[0].detail,
+            "dev.atr.serve: ExitTimeOut 90s, ThrottleInterval 10s"
+        );
+
+        // An older plist: one warning that names both keys and the fix.
+        let old = without(
+            &without(&text(Kind::Worker, "worker"), "ExitTimeOut"),
+            "ThrottleInterval",
+        );
+        put(Kind::Worker, &old);
+        let c = lines(&pair);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(
+            c[0].detail
+                .contains("dev.atr.serve.plist has no ExitTimeOut and no ThrottleInterval"),
+            "{}",
+            c[0].detail
+        );
+        assert!(c[0].detail.contains("atr writes 90s"), "{}", c[0].detail);
+        assert!(c[0].detail.contains("atr writes 10s"), "{}", c[0].detail);
+        let hint = c[0].hint.as_deref().unwrap();
+        assert!(hint.contains("atr service install"), "{hint}");
+        assert!(hint.contains("dev.atr.serve.plist.bak"), "{hint}");
+
+        // Only one key missing: only that one is named.
+        put(
+            Kind::Worker,
+            &without(&text(Kind::Worker, "worker"), "ThrottleInterval"),
+        );
+        let c = lines(&pair);
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(
+            c[0].detail.contains("has no ThrottleInterval:"),
+            "{}",
+            c[0].detail
+        );
+        assert!(!c[0].detail.contains("ExitTimeOut"), "{}", c[0].detail);
+
+        // The hub's plist has its own line; an operator's own value is shown.
+        put(Kind::Worker, &text(Kind::Worker, "worker"));
+        put(
+            Kind::Hub,
+            &text(Kind::Hub, "hub").replace("<integer>90</integer>", "<integer>120</integer>"),
+        );
+        let c = lines(&pair);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (c[1].name.as_str(), c[1].status),
+            ("launchd keys (hub)", Status::Ok)
+        );
+        assert_eq!(
+            c[1].detail,
+            "dev.atr.hub: ExitTimeOut 120s, ThrottleInterval 10s"
+        );
+        put(Kind::Hub, &without(&text(Kind::Hub, "hub"), "ExitTimeOut"));
+        let c = lines(&pair);
+        assert_eq!(c[1].status, Status::Warn);
+        assert!(c[1].detail.contains("dev.atr.hub.plist"), "{}", c[1].detail);
+        assert_eq!(c[0].status, Status::Ok, "the worker's plist is fine");
+
+        // A systemd unit has no such keys: no line.
+        let linux = Pair::at(home.path(), &cfg, &cfg).on_macos(false);
+        let f = linux.file(Kind::Worker);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(
+            f,
+            crate::service::render_unit(linux.config(Kind::Worker), Kind::Worker, "worker"),
+        )
+        .unwrap();
+        assert!(lines(&linux).is_empty());
     }
 
     /// #283: one line per state db of the host. A db a newer atr wrote is a

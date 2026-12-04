@@ -44,6 +44,29 @@ the systemd unit sends stderr to the journal, which rotates itself: nothing
 is trimmed there. `[log] path` is separate and has its own rotation
 (`max_bytes`, `keep`).
 
+### Service stop and restart times (macOS)
+
+Both LaunchAgents (`dev.atr.serve` and `dev.atr.hub`) carry two launchd keys.
+`atr service install` writes them; nothing is set in the config for this.
+
+| Key | Value | What it does |
+|---|---|---|
+| `ExitTimeOut` | `90` | The seconds launchd waits after the SIGTERM of a stop (`atr service restart`, `atr upgrade`, a logout, a shutdown) before it sends SIGKILL. On SIGTERM `atr serve` stops the agent CLIs of its running tasks, releases the runner lock and exits; a SIGKILL in the middle of that can leave agent processes and the lock behind for the next start to clean up. Without the key launchd uses its own, shorter time (about 20 seconds). |
+| `ThrottleInterval` | `10` | The least seconds between two starts. `KeepAlive` makes launchd start atr again whenever it exits, so a service that cannot start (a config that does not load, a state db of a newer schema) is tried once every 10 seconds and no faster. 10 is also launchd's documented default; the plist states it so the pace does not depend on that default. |
+
+A plist written by an older atr has neither key. `atr doctor` prints a
+`launchd keys` line per installed LaunchAgent (`launchd keys (hub)` for the
+hub's) with the two values, and warns when a key is missing. atr never
+rewrites an installed plist by itself: run `atr service install` again. It
+writes both plists, keeps the old file as `<plist>.bak` and reloads the
+services, the worker only when it is idle. A value you set by hand is shown as
+it is, and the next `atr service install` writes atr's values over it.
+
+A task that was running when the worker stopped is queued again at the next
+start ([TROUBLESHOOTING.md](TROUBLESHOOTING.md), `interrupted by atr restart;
+resuming`). On Linux the systemd units are unchanged: systemd's own stop
+timeout is 90 seconds by default.
+
 ## Plan usage (read-only)
 
 `atr usage --plan`, MCP `plan_usage`, and the dashboard usage cell read vendor plan meters. So does a `GET /status`: when the five-minute cache is stale it starts one refresh in the background and answers at once with what it has, so a worker with no page open still reports its meters to the hub (the hub's router and the hub dashboard's usage bars read them from `/status`). `ATR_PLAN_USAGE=off` in the service environment turns every read off. There is no config key. GETs are an allow-list in `src/plan_usage.rs`. The only POST is Cursor token refresh, `https://api2.cursor.sh/oauth/token`.

@@ -30,6 +30,15 @@ const PLIST_TEMPLATE: &str = include_str!("../contrib/dev.atr.serve.plist");
 const UNIT_TEMPLATE: &str = include_str!("../contrib/atr.service");
 const SERVE_SH_TEMPLATE: &str = include_str!("../contrib/atr-serve.sh");
 
+/// `ExitTimeOut` of both LaunchAgents (#288): the seconds launchd waits after
+/// the SIGTERM of a stop before it sends SIGKILL. A plist without the key
+/// gets launchd's own, shorter time, which can end `atr serve` while it still
+/// stops its agent CLIs and releases the runner lock.
+pub const EXIT_TIMEOUT_SECS: u32 = 90;
+/// `ThrottleInterval` of both LaunchAgents (#288): the least seconds between
+/// two starts of a service that keeps exiting.
+pub const THROTTLE_INTERVAL_SECS: u32 = 10;
+
 /// Where the runbook explains a headless Mac (no desktop session).
 pub const HEADLESS_DOC: &str = "docs/runbooks/HUB-MIGRATION.md#headless-mac-over-ssh";
 
@@ -367,6 +376,33 @@ pub struct Installed {
     /// A LaunchAgent's `StandardErrorPath`: the file launchd appends the
     /// service's stderr to. `None` for a systemd unit (the journal).
     pub stderr: Option<PathBuf>,
+    /// True when the file is a LaunchAgent plist (it has a `Label` key), false
+    /// for a systemd unit.
+    pub launchd: bool,
+    /// A LaunchAgent's `ExitTimeOut` in seconds. `None`: the key is not in
+    /// the file (a plist written before #288) or is not a whole number.
+    pub exit_timeout: Option<u32>,
+    /// A LaunchAgent's `ThrottleInterval` in seconds. `None` as above.
+    pub throttle_interval: Option<u32>,
+}
+
+impl Installed {
+    /// The #288 keys this LaunchAgent plist does not have. Empty for a plist
+    /// that has both and for a systemd unit. A key with another value than
+    /// atr writes is the operator's own setting and is not listed.
+    pub fn missing_launchd_keys(&self) -> Vec<&'static str> {
+        if !self.launchd {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.exit_timeout.is_none() {
+            out.push("ExitTimeOut");
+        }
+        if self.throttle_interval.is_none() {
+            out.push("ThrottleInterval");
+        }
+        out
+    }
 }
 
 /// Read `ATR_CONFIG` / `ATR_ROLE` out of a plist or a unit file.
@@ -394,6 +430,14 @@ pub fn parse_installed(text: &str) -> Installed {
             v.strip_prefix(&format!("{key}=")).map(str::to_string)
         })
     };
+    // A plist `<integer>` that is the value of `key`: the next element after
+    // the key, so a key whose value is of another type reads as unset.
+    let plist_int = |key: &str| -> Option<u32> {
+        let tag = format!("<key>{key}</key>");
+        let rest = text[text.find(&tag)? + tag.len()..].trim_start();
+        let rest = rest.strip_prefix("<integer>")?;
+        rest[..rest.find("</integer>")?].trim().parse().ok()
+    };
     let get = |key: &str| plist(key).or_else(|| unit(key)).filter(|s| !s.is_empty());
     Installed {
         config: get("ATR_CONFIG").map(|s| expand_path(&s)),
@@ -401,6 +445,9 @@ pub fn parse_installed(text: &str) -> Installed {
         stderr: plist("StandardErrorPath")
             .filter(|s| !s.is_empty() && s != "/dev/null")
             .map(|s| expand_path(&s)),
+        launchd: text.contains("<key>Label</key>"),
+        exit_timeout: plist_int("ExitTimeOut"),
+        throttle_interval: plist_int("ThrottleInterval"),
     }
 }
 
@@ -1450,6 +1497,136 @@ mod tests {
         assert!(!unit.contains(crate::bootlog::ENV_PATH), "{unit}");
         let null = "<key>StandardErrorPath</key><string>/dev/null</string>";
         assert_eq!(parse_installed(null).stderr, None);
+    }
+
+    /// The value of a top-level plist key as launchd's own tools read it.
+    #[cfg(target_os = "macos")]
+    fn plutil_raw(file: &Path, key: &str) -> String {
+        let out = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "plutil {key}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// #288: both LaunchAgents say how long a stop may take and how fast a
+    /// service that keeps exiting is started again.
+    #[test]
+    fn generated_plists_set_exit_timeout_90_and_throttle_interval_10() {
+        assert_eq!((EXIT_TIMEOUT_SECS, THROTTLE_INTERVAL_SECS), (90, 10));
+        let home = Path::new("/Users/me");
+        let pair = mac_pair(home);
+        for (kind, role) in [
+            (Kind::Worker, "worker"),
+            (Kind::Worker, "both"),
+            (Kind::Hub, "hub"),
+        ] {
+            let text = pair.render(kind, role, Path::new("/opt/bin/atr"));
+            assert!(
+                text.contains("<key>ExitTimeOut</key>\n    <integer>90</integer>"),
+                "{text}"
+            );
+            assert!(
+                text.contains("<key>ThrottleInterval</key>\n    <integer>10</integer>"),
+                "{text}"
+            );
+            assert_eq!(text.matches("<key>ExitTimeOut</key>").count(), 1, "{text}");
+            assert_eq!(
+                text.matches("<key>ThrottleInterval</key>").count(),
+                1,
+                "{text}"
+            );
+            let got = parse_installed(&text);
+            assert!(got.launchd);
+            assert_eq!(got.exit_timeout, Some(EXIT_TIMEOUT_SECS));
+            assert_eq!(got.throttle_interval, Some(THROTTLE_INTERVAL_SECS));
+            assert!(got.missing_launchd_keys().is_empty());
+            // What was there before is still there.
+            assert!(text.contains("<key>KeepAlive</key>\n    <true/>"), "{text}");
+            assert!(text.contains("<key>RunAtLoad</key>\n    <true/>"), "{text}");
+            assert!(text.contains("<string>Interactive</string>"), "{text}");
+            assert_eq!(got.role.as_deref(), Some(role));
+
+            // The file is a plist launchd's tools accept, and the two values
+            // are top-level integers there. `plutil` reads a file; it does
+            // not talk to launchd.
+            #[cfg(target_os = "macos")]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("x.plist");
+                fs::write(&file, &text).unwrap();
+                let lint = Command::new("/usr/bin/plutil")
+                    .arg("-lint")
+                    .arg(&file)
+                    .output()
+                    .unwrap();
+                assert!(lint.status.success(), "{lint:?}\n{text}");
+                assert_eq!(plutil_raw(&file, "ExitTimeOut"), "90");
+                assert_eq!(plutil_raw(&file, "ThrottleInterval"), "10");
+                let kind_of = Command::new("/usr/bin/plutil")
+                    .args(["-type", "ExitTimeOut"])
+                    .arg(&file)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&kind_of.stdout).trim(),
+                    "integer",
+                    "{kind_of:?}"
+                );
+            }
+        }
+    }
+
+    /// #288: a plist written by an older atr has neither key, and the reader
+    /// says which are missing. A unit file has no such keys to miss.
+    #[test]
+    fn a_plist_from_before_288_reads_as_missing_both_keys() {
+        let pair = mac_pair(Path::new("/Users/me"));
+        let new = pair.render(Kind::Worker, "worker", Path::new("/opt/bin/atr"));
+        let cut = |text: &str, key: &str| -> String {
+            let at = text.find(&format!("<key>{key}</key>")).unwrap();
+            let end = at + text[at..].find("</integer>").unwrap() + "</integer>".len();
+            format!("{}{}", &text[..at], &text[end..])
+        };
+        let no_throttle = cut(&new, "ThrottleInterval");
+        let got = parse_installed(&no_throttle);
+        assert_eq!(got.exit_timeout, Some(90));
+        assert_eq!(got.throttle_interval, None);
+        assert_eq!(got.missing_launchd_keys(), vec!["ThrottleInterval"]);
+
+        let old = cut(&no_throttle, "ExitTimeOut");
+        let got = parse_installed(&old);
+        assert!(got.launchd);
+        assert_eq!((got.exit_timeout, got.throttle_interval), (None, None));
+        assert_eq!(
+            got.missing_launchd_keys(),
+            vec!["ExitTimeOut", "ThrottleInterval"]
+        );
+        // The rest of an old plist reads as before.
+        assert_eq!(got.role.as_deref(), Some("worker"));
+        assert_eq!(got.config.as_deref(), Some(pair.worker_cfg.as_path()));
+
+        // A value the operator set by hand is read, not judged.
+        let own = new.replace("<integer>90</integer>", "<integer> 120 </integer>");
+        let got = parse_installed(&own);
+        assert_eq!(got.exit_timeout, Some(120));
+        assert!(got.missing_launchd_keys().is_empty());
+        // A value of another type is not a number of seconds.
+        let odd = new.replace("<integer>90</integer>", "<string>90</string>");
+        assert_eq!(parse_installed(&odd).exit_timeout, None);
+        // The key named only in a comment is not the key.
+        let commented = old.replace(
+            "<key>ProcessType</key>",
+            "<!-- ExitTimeOut goes here -->\n    <key>ProcessType</key>",
+        );
+        assert_eq!(parse_installed(&commented).exit_timeout, None);
+
+        let unit = render_unit(&pair.worker_cfg, Kind::Worker, "worker");
+        let got = parse_installed(&unit);
+        assert!(!got.launchd);
+        assert!(got.missing_launchd_keys().is_empty());
     }
 
     /// Issue #231: `--role hub` writes label `dev.atr.hub` with `ATR_ROLE=hub`.
