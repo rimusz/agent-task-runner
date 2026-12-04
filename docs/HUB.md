@@ -133,8 +133,8 @@ The hub's `/status` and `dashboard.json` carry
 `hub_placement` (`workers` with state, reason, load, coding headroom;
 `waiting` issues with reasons), the hub dashboard shows the same under
 **Waiting**, and the hub's log has a `hub: waiting` line with the reason (see below).
-`atr status` is meant to print them as `hub workers: …` and
-`hub waiting: owner/repo#N — …` lines. Today `atr status` does not print them (#252): the reasons are kept in the serving process, and the command builds its own, empty copy. Until that is fixed read them from the hub's live `/status` (`hub_placement`), the hub dashboard, or the hub's log (`hub: waiting`). A worker that reports no compute (older atr)
+`atr status` on the hub prints them as `hub workers: …` and
+`hub waiting: owner/repo#N — …` lines. It reads them from the running hub (they exist only in its memory), so with the hub stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead. A worker that reports no compute (older atr)
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
 
@@ -152,7 +152,7 @@ The hub log says a wait once, not on every poll: `hub: waiting` (with the
 reason) and `hub: cycle still open; not claiming again` are INFO lines when
 the wait starts and when its reason changes, then one reminder every 10
 minutes with `waited=<time>`. The passes in between log the same line at
-DEBUG (`RUST_LOG=debug`). The hub's `/status` (`hub_placement`) and the dashboard show the current reason all the time; `atr status` will too once #252 is in.
+DEBUG (`RUST_LOG=debug`). `atr status` shows the current reason all the time.
 
 The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
@@ -184,10 +184,9 @@ whose `/status` has no `repos` list (older atr) is trusted as configured. A
 worker that is draining, over its limits or has GitHub intake off still says
 `has no [[repo]] for owner/repo` (or `does not watch …`) for a repo it could
 never take, not its passing state. The
-reason (`no worker under limits (rsmbp: GitHub intake off; …)`) shows in
-`hub_placement` on the hub's `/status`, on the hub dashboard and in the hub's
-log; not yet in `atr status` (#252, see
-[Compute-aware placement](#compute-aware-placement)). Before this
+reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
+limits (rsmbp: GitHub intake off; …)`), in `hub_placement` on the hub's
+`/status`, on the hub dashboard and in the hub's log. Before this
 check such a lane was assigned, never acknowledged, and moved or released
 after `ack_timeout`.
 

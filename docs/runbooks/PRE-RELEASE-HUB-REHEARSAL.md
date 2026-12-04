@@ -557,6 +557,7 @@ start; sleep 10
 # lead
 "$GH" seed acme/reh-alpha 4 atr:code "placement: nobody can take it"
 sleep 20; "$GH" show
+A status | grep '^hub '
 placement
 grep 'hub: waiting' "$STAGE/hub/atr.log" | tail -1
 cards
@@ -565,11 +566,12 @@ cards
 Pass:
 
 - issue 4 still reads `atr:code` only: nothing was claimed, and it did not spill over to the Mini;
-- `placement` prints `worker reh-m1 blocked GitHub intake off` and `waiting acme/reh-alpha#4 - no worker can take it (reh-m1: GitHub intake off; not allowed for acme/reh-alpha coding: reh-mini)`. It starts `no worker can take it`, not `no worker under limits`, because waiting will not end it; the worker that may take the issue is named with its own reason, and the one the list keeps off the repo closes the line. The hub's log has the same reason in one `hub: waiting` line, written when the wait started, not once per poll;
+- `A status` on the lead prints a `hub workers: …` line and `hub waiting: acme/reh-alpha#4 — no worker can take it (reh-m1: GitHub intake off; not allowed for acme/reh-alpha coding: reh-mini)`. It starts `no worker can take it`, not `no worker under limits`, because waiting will not end it; the worker that may take the issue is named with its own reason, and the one the list keeps off the repo closes the line;
+- `placement` (the hub's live `/status`) prints `worker reh-m1 blocked GitHub intake off` and the same reason, and the hub's log has it in one `hub: waiting` line, written when the wait started, not once per poll;
 - `cards` prints `Needs attention`, a `problem:` line for the issue no machine can take, and the M1 as `Limited` with `GitHub intake is off on this machine, so the hub cannot hand it work`;
 - on the M1, `A status` prints `github intake: off  ([github] enabled = false)` and its log has `github poller not started: [github] enabled = false`.
 
-Do not look for the waiting reason in `A status` on the hub: it does not print its `hub workers:` / `hub waiting:` lines today (#252). A `SIGHUP` to the stage worker applies the change as well (its log then says `github poller stopped: …`); the stop and start here is only the simpler thing to check.
+`A status` reads the hub lines from the running hub. With the hub stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead, which is right, not a finding. A `SIGHUP` to the stage worker applies the intake change as well (its log then says `github poller stopped: …`); the stop and start here is only the simpler thing to check.
 
 Turn it back on:
 
@@ -592,7 +594,7 @@ sleep 20; "$GH" show; A hub cycles
 
 Pass: issue 5 lost `atr:go` and carries one `:ios` and one `:android` lane label, on two different workers (which platform lands where is not fixed). Each worker's `tasks` shows its lane (`reh-beta-5-ios` or `reh-beta-5-android`). When both lanes have passed, `wakes` goes up by one, not two.
 
-If both lanes wait, run `placement`: a worker without the `ios` capability (`xcrun simctl help` fails there) or without the no-op `adb` cannot take that lane.
+If both lanes wait, run `A status | grep '^hub '` on the lead: a worker without the `ios` capability (`xcrun simctl help` fails there) or without the no-op `adb` cannot take that lane.
 
 Two proof lanes on one worker run one after the other here (`max_testing = 1`). The second one says why it waits: `waiting for a testing slot: 1 of 1 in use by <the first lane's task>` in `A status` and once in the log.
 
@@ -824,7 +826,7 @@ A scenario that failed because of the rehearsal's own setup (a shim, a port, a t
 A GO here means the hub and worker logic work across machines on this commit. It says nothing about:
 
 - **Real launchd services on the live hosts.** `atr service install`, `atr upgrade`, `atr service restart` and the idle gate on the Mini's real `dev.atr.hub` and `dev.atr.serve`. That is the [migration runbook](HUB-MIGRATION.md) and the [upgrade order](../hub-and-workers.md#upgrade-order), on the live hosts, after the release.
-- **The real state dbs.** Schema migration of a live `state.db` and `hub-state.db` that hold months of tasks.
+- **The real state dbs.** Schema migration of a live `state.db` and `hub-state.db` that hold months of tasks. A stage db is new, so it never migrates. A version with #246 moves a live db to schema 10 (`tasks.finished_at`) at its first start: back up both files before that upgrade, because an older atr does not know the schema and does not refuse it either ([upgrade order](../hub-and-workers.md#upgrade-order)).
 - **Real GitHub.** Tokens, rate limits, real label edits, pull requests (the fake has issues only, so a proof lane never runs at a pull request head), comments, slow or failing `gh`.
 - **Real Telegram, Slack and Tincan.** Delivery, formatting, Confirm buttons, the real `tincan` binary and relay.
 - **Real agents.** Sign-in, quota, plan usage meters, stalls, real edits, verify, commits and pushes. The fake agents always succeed after 90 seconds and edit nothing.
@@ -876,17 +878,17 @@ The steps in this runbook were tightened after that run, from its lessons, and t
 
 ### Known rough edges
 
-What the first run found, and what became of it. Eight are fixed on `main`; the steps above expect the fixed behaviour, so a commit that has them must show it. Three are still open: expect them, and do not report them again.
+What the first run found, and what became of it. All eleven are fixed on `main`. The steps above expect the fixed behaviour, so a commit that has these changes must show it; seeing the old behaviour again is a finding.
 
 | Issue | What the first run saw | Now |
 |---|---|---|
 | #245 | `atr status` on a worker said `intake=on` while `[github] enabled = false`, and the log said nothing about the GitHub poller. | Fixed (#266): `github intake: off  (…)` in `atr status`, `github poller started / stopped / not started: …` in the log. |
-| #246 | Finished tasks show the current minute as their finish time in `atr status`, and `updated` in `/status` moves on every GitHub poll. | **Open.** Do not read `updated` as "when it finished". |
-| #247 | `atr status` can print `running: (none)` in its header while it lists a running task below. | **Open.** Trust the list, or the worker's `/status`. |
+| #246 | Finished tasks showed the current minute as their finish time in `atr status`, and `updated` in `/status` moved on every GitHub poll. | Fixed (#269): a task has its own `finished_at`, set once when it comes to rest, and a poll no longer rewrites `updated`. State db schema 10. |
+| #247 | `atr status` printed `running: (none)` in its header while it listed a running task below. | Fixed (#261): the header, the running section and `/status` use one list. |
 | #248 | `hub report failed (kept 0 task event(s), retrying)`: a count that was stale at once. | Fixed (#260): the warning has no count, and `the hub answers again, sent <N> kept event(s)` has it. |
 | #249 | A task waiting for a testing slot (`max_testing = 1`) was a bare `queued`. | Fixed (#274): `waiting for a testing slot: 1 of 1 in use by <task>`. |
 | #251 | `starting CLI provider=…` log lines had no task key. | Fixed (#264): `task=` and `slot=` on the line. |
-| #252 | `atr status` on a hub prints no `hub workers:` / `hub waiting:` lines. | **Open.** Use the hub's `/status` (`hub_placement`, the `placement` helper), the dashboard or the hub's log. |
+| #252 | `atr status` on a hub printed no `hub workers:` / `hub waiting:` lines. | Fixed (#272): the command reads them from the running hub; with the hub stopped it says `hub workers: unknown (…)`. |
 | #253 | The waiting reason named a worker's passing state (`draining`, `GitHub intake off`) even for a repo that worker is never allowed to take. | Fixed (#267): workers a list keeps off the repo close the line as `not allowed for … : <names>`. |
 | #254 | The dashboard headline stayed `All good` with a `Limited` machine and issues no machine could take. | Fixed (#270): `Needs attention`, and such a wait starts `no worker can take it (…)`. |
 | #255 | The hub's log was mostly `hub: waiting` and `hub: cycle still open; not claiming again`, one INFO line per poll. | Fixed (#262): once when a wait starts or its reason changes, then a reminder every 10 minutes. |
@@ -907,7 +909,7 @@ These are the things that cost time in the first run, each already built into th
 | `atr doctor` on the hub's config, run before the first start, created the state db. | Check that no `state.db` exists right before the first `start`; delete the stage file if it does. |
 | `model = "test-model"` did not pin anything: atr dropped it for the `claude` provider (`ignoring unusable --model`). | Expected with the fake agents. Do not read a test of model pins into this rehearsal. |
 | The workers listened on `0.0.0.0`, which is the local network too, not only the tailnet. | Only on a network you trust; otherwise the tailnet address. |
-| `atr status` on the hub printed none of the `hub waiting:` lines the docs promised (#252). | Read the reason from `/status` (`hub_placement`), the dashboard or the hub's log. The docs now say so. |
+| `atr status` on the hub printed none of the `hub waiting:` lines the docs promised (#252). | Fixed since (#272). The `placement` helper reads the same from the hub's `/status` and stays as a second look. |
 | The Mini also carries live work. | One heavy build at a time there, and only with the load under 6. |
 | `ci` on the commit showed `linux-cross` failed after 20 minutes. | It is the job's time cap. Re-run that job and wait. |
 | In zsh a label written as `atr:$W:android` came out as a file path. | Write `${W}`. |

@@ -358,10 +358,8 @@ bind = "<tailscale-ip>"
 ```
 
 `public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
-`tailscale serve status --json`, then falls back to the local URL. The key is
-read from the config of the process that runs the bot. On a host with two
-services that is the worker's `config.toml`: set it there, to the address of
-the hub dashboard.
+`tailscale serve status --json`, then falls back to the local URL. Which
+file the key is read from depends on the host: see the table below.
 
 ```toml
 [dashboard]
