@@ -194,6 +194,30 @@ fn atr(node: &Path, args: &[&str]) {
     assert!(out.status.success(), "atr {args:?}: {out:?}");
 }
 
+/// What `atr --config <node>/config.toml <args>` prints, as the operator of
+/// that node: its own short process beside the running service.
+fn atr_out(node: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_atr"))
+        .arg("--config")
+        .arg(node.join("config.toml"))
+        .args(args)
+        .env("HOME", node.join("home"))
+        .env("ATR_PLAN_USAGE", "off")
+        .env_remove("ATR_CONFIG")
+        .env_remove("ATR_ROLE")
+        .env_remove("ATR_GH_TOKEN")
+        .env_remove("ATR_SHADOW_GH_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("ATR_TELEGRAM_TOKEN")
+        .env_remove("ATR_FAKE_GH_STATE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run atr");
+    assert!(out.status.success(), "atr {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
 fn card(v: &serde_json::Value, name: &str) -> serde_json::Value {
     v["workers"]
         .as_array()
@@ -354,6 +378,38 @@ status_url = "http://127.0.0.1:{dead}/status"
         "{reason}"
     );
 
+    // #252: `atr status` on the hub, a process of its own, prints what the
+    // serving hub knows: its workers and why issue 8 waits. The reason is the
+    // one `/status` carries; before, the command printed neither line.
+    let served = json(&format!("{}/status", hub.base));
+    let want = served["hub_placement"]["waiting"][0]["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no wait in {}", served["hub_placement"]))
+        .to_string();
+    assert!(want.contains("w1: busy"), "{want}");
+    let out = atr_out(&hdir, &["status"]);
+    assert!(
+        out.contains(&format!("hub waiting: acme/app#8 — {want}\n")),
+        "{out}"
+    );
+    let workers = out
+        .lines()
+        .find(|l| l.starts_with("hub workers: "))
+        .unwrap_or_else(|| panic!("no hub workers line in\n{out}"));
+    assert!(
+        workers.contains("w1 coding_busy") && workers.contains("gone blocked (unreachable)"),
+        "{workers}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&atr_out(&hdir, &["status", "--json"])).unwrap();
+    assert_eq!(
+        v["hub_placement"]["waiting"][0]["issue"], "acme/app#8",
+        "{v}"
+    );
+    assert_eq!(v["hub_placement"]["waiting"][0]["reason"], want.as_str());
+    // A worker is not a hub: its `atr status` asks nobody and has no hub line.
+    assert!(!atr_out(&wdir, &["status"]).contains("hub workers:"));
+
     // The agent finishes: the task moves to Done today.
     std::fs::write(wdir.join("fake/claude.release"), "").unwrap();
     wait("issue 7 to finish", &hdir, || {
@@ -373,6 +429,22 @@ status_url = "http://127.0.0.1:{dead}/status"
     let note = card(&v, "w1")["note"].as_str().unwrap().to_string();
     assert!(note.starts_with("not answering; last answered "), "{note}");
     assert_eq!(v["overall"]["summary"], "No machine is answering the hub.");
+
+    // #252: the hub service stops. `atr status` still prints the rest, and
+    // says that the hub lines are not known instead of leaving them out.
+    drop(hub);
+    let out = atr_out(&hdir, &["status"]);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("hub workers: "))
+        .unwrap_or_else(|| panic!("no hub workers line in\n{out}"));
+    assert!(
+        line.starts_with(&format!(
+            "hub workers: unknown (atr serve does not answer on 127.0.0.1:{hport}: "
+        )),
+        "{line}"
+    );
+    assert!(!out.contains("hub waiting:"), "{out}");
 }
 
 /// #242: the layout `atr service install` writes, a hub and its worker on one
