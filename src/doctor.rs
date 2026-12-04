@@ -519,6 +519,12 @@ pub async fn run_with_listen(
     shared_config_check(&mut checks, cfg);
     services_check(&mut checks, &crate::service::Pair::for_config(config_path));
     boot_log_check(&mut checks, &crate::service::Pair::for_config(config_path));
+    state_db_schema_check(
+        &mut checks,
+        config_path,
+        cfg,
+        &crate::service::Pair::for_config(config_path),
+    );
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -1926,6 +1932,92 @@ fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     }
 }
 
+/// The schema of every state db of this host (#283): the db of the config
+/// doctor was run with and the db of the other config of the pair (the hub's
+/// `hub-state.db` on a host with two services). A db newer than this atr is
+/// a failure: this binary refuses to open it, and so does the service. A db
+/// that is older says that the next start migrates it and where the copy
+/// goes. Reads `PRAGMA user_version` through a read-only connection: no db
+/// is created or migrated by the check.
+fn state_db_schema_check(
+    checks: &mut Vec<Check>,
+    config_path: &Path,
+    cfg: &Config,
+    pair: &crate::service::Pair,
+) {
+    use crate::db::schema::{migration_backup_path, schema_version_of, CURRENT_SCHEMA_VERSION};
+    let other = if crate::service::is_hub_config_path(config_path) {
+        &pair.worker_cfg
+    } else {
+        &pair.hub_cfg
+    };
+    let mut dbs = vec![("state db", cfg.state_db.clone())];
+    if other.exists() {
+        if let Ok(other_cfg) = crate::config::load_config(other) {
+            if !crate::config::paths_eq(&other_cfg.state_db, &cfg.state_db) {
+                let name = if crate::service::is_hub_config_path(other) {
+                    "state db (hub)"
+                } else {
+                    "state db (worker)"
+                };
+                dbs.push((name, other_cfg.state_db));
+            }
+        }
+    }
+    for (name, db) in dbs {
+        let version = match schema_version_of(&db) {
+            Ok(Some(v)) => v,
+            // No db yet: the first start creates it.
+            Ok(None) => continue,
+            Err(e) => {
+                push(
+                    checks,
+                    name,
+                    Status::Warn,
+                    format!("{}: cannot read the schema ({e:#})", db.display()),
+                    None,
+                );
+                continue;
+            }
+        };
+        if version > CURRENT_SCHEMA_VERSION {
+            let too_new = crate::db::SchemaTooNew::new(&db, version, CURRENT_SCHEMA_VERSION);
+            push(
+                checks,
+                name,
+                Status::Fail,
+                format!(
+                    "{} is schema {version}, atr {} needs schema {CURRENT_SCHEMA_VERSION}: a newer atr wrote it, and this one refuses to open it",
+                    db.display(),
+                    env!("ATR_VERSION")
+                ),
+                Some(too_new.fix()),
+            );
+        } else if version < CURRENT_SCHEMA_VERSION {
+            push(
+                checks,
+                name,
+                Status::Ok,
+                format!(
+                    "{} schema {version}; the next start of atr {} migrates it to {CURRENT_SCHEMA_VERSION} and keeps a copy in {}",
+                    db.display(),
+                    env!("ATR_VERSION"),
+                    migration_backup_path(&db, version).display()
+                ),
+                None,
+            );
+        } else {
+            push(
+                checks,
+                name,
+                Status::Ok,
+                format!("{} schema {version}", db.display()),
+                None,
+            );
+        }
+    }
+}
+
 /// The file each installed LaunchAgent sends its stderr to (#263): its size,
 /// and a warning when it is over [`crate::bootlog::WARN_BYTES`], which a
 /// running `atr serve` never lets it reach. Silent without a service file or
@@ -2543,6 +2635,103 @@ mod tests {
         let c = line(&pair);
         assert_eq!(c[0].status, Status::Warn);
         assert!(c[0].detail.contains("expected a worker and a hub"));
+    }
+
+    /// #283: one line per state db of the host. A db a newer atr wrote is a
+    /// failure with the way out; the check itself never creates or migrates.
+    #[test]
+    fn state_db_line_fails_on_a_newer_schema_and_covers_the_hub_db() {
+        use crate::db::schema::{migration_backup_path, schema_version_of, CURRENT_SCHEMA_VERSION};
+        use crate::db::{Db, Newer};
+        use crate::service::Pair;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("p.md"), "p\n").unwrap();
+        let body = |db: &str| {
+            format!(
+                "listen = \"127.0.0.1:0\"\nstate_db = \"{d}/{db}\"\nworktree_root = \"{d}/wt\"\nrepo_path = \"{d}\"\nsystem_prompt_file = \"{d}/p.md\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+                d = d.display()
+            )
+        };
+        let (worker_cfg, hub_cfg) = (d.join("config.toml"), d.join("hub.toml"));
+        std::fs::write(&worker_cfg, body("state.db")).unwrap();
+        let cfg = crate::config::load_config(&worker_cfg).unwrap();
+        let pair = Pair::at(d, &worker_cfg, &worker_cfg);
+        let lines = |config: &Path, cfg: &Config| {
+            let mut checks = Vec::new();
+            state_db_schema_check(&mut checks, config, cfg, &pair);
+            checks
+        };
+
+        // No db yet: no line, and the check does not make one.
+        assert!(lines(&worker_cfg, &cfg).is_empty());
+        assert!(!cfg.state_db.exists());
+
+        drop(Db::open(&cfg.state_db).unwrap());
+        let c = lines(&worker_cfg, &cfg);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].name.as_str(), c[0].status), ("state db", Status::Ok));
+        assert_eq!(
+            c[0].detail,
+            format!("{} schema {CURRENT_SCHEMA_VERSION}", cfg.state_db.display())
+        );
+
+        // The hub's db, left at an older schema by the atr before this one:
+        // the next start migrates it; this check does not.
+        std::fs::write(&hub_cfg, body("hub/hub-state.db")).unwrap();
+        let hub = crate::config::load_config(&hub_cfg).unwrap();
+        let older = CURRENT_SCHEMA_VERSION - 1;
+        drop(Db::open_as_schema(&hub.state_db, older, Newer::Refuse).unwrap());
+        let c = lines(&worker_cfg, &cfg);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (c[1].name.as_str(), c[1].status),
+            ("state db (hub)", Status::Ok)
+        );
+        assert!(
+            c[1].detail
+                .contains(&format!("schema {older}; the next start"))
+                && c[1].detail.contains(
+                    &migration_backup_path(&hub.state_db, older)
+                        .display()
+                        .to_string()
+                ),
+            "{}",
+            c[1].detail
+        );
+        assert_eq!(schema_version_of(&hub.state_db).unwrap(), Some(older));
+
+        // The worker's db written by a newer atr. Doctor run with the hub's
+        // config names it as the worker's.
+        let newer = CURRENT_SCHEMA_VERSION + 1;
+        rusqlite::Connection::open(&cfg.state_db)
+            .unwrap()
+            .pragma_update(None, "user_version", newer)
+            .unwrap();
+        let c = lines(&hub_cfg, &hub);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].name, "state db");
+        assert_eq!(
+            (c[1].name.as_str(), c[1].status),
+            ("state db (worker)", Status::Fail)
+        );
+        assert!(
+            c[1].detail.contains(&format!(
+                "{} is schema {newer}, atr {} needs schema {CURRENT_SCHEMA_VERSION}",
+                cfg.state_db.display(),
+                env!("ATR_VERSION")
+            )),
+            "{}",
+            c[1].detail
+        );
+        let hint = c[1].hint.as_deref().unwrap();
+        assert!(
+            hint.contains("atr upgrade")
+                && hint.contains("restore the backup")
+                && hint.contains("--allow-newer-db"),
+            "{hint}"
+        );
+        assert_eq!(schema_version_of(&cfg.state_db).unwrap(), Some(newer));
     }
 
     /// #263: one line per installed LaunchAgent's stderr file, a warning

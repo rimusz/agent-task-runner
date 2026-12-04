@@ -479,7 +479,8 @@ You need Grok Build 1.0.52 or newer; `atr doctor` checks it. Everything else in 
 atr upgrade               # no-op if already on the latest release; restarts the worker, then the hub
 atr upgrade --force       # reinstall the latest release anyway
 atr upgrade --no-restart  # swap the binary only; `atr service restart` later
-atr rollback
+atr rollback              # previous binary, configs and state dbs, from the backup of the last upgrade
+atr --allow-newer-db doctor   # look at a state db a newer atr wrote; read-only
 atr skills install
 atr providers detect
 atr providers add kimi
@@ -522,6 +523,8 @@ agent while serve is up is `outcome=failed` (supervisor), not a reap; the
 reaper covers orphans after serve died.
 
 `atr skills install` writes the atr agent skill (`skills/atr/SKILL.md`) for each coding CLI installed on this machine: `~/.claude` (claude), `~/.cursor` (cursor-agent), `~/.codex` (codex), `~/.grok` (grok), `~/.gemini` (gemini) and `~/.config/opencode` (opencode). CLIs that aren't installed are skipped and their folders aren't created. Config files are never touched. `atr init` does the same. `atr upgrade` and `atr rollback` refresh that skill so it matches the binary now installed. Run it again after installing a new CLI, or on each host that runs atr.
+
+`atr upgrade` saves, before it replaces the binary, the binary, the configs and every state db of the host in `~/.local/share/atr/backup/`: the worker's `state.db` and, on a host with a hub service, the hub's `hub-state.db` (under `hub/`). It prints each saved state db by file and the command that restores them, `atr rollback`. The new atr also copies a state db to `<db>.schema-<n>.bak` beside it before it migrates it. An atr that meets a state db of a newer schema than its own refuses it and changes nothing (`atr <version> needs state db schema <n>, but <db> is schema <m>`): upgrade atr again or put the copy back. `--allow-newer-db` opens such a db read-only for `atr doctor` and the commands that only read (`status`, `tasks`, `usage`, `logs`, `slots`, `hub cycles`, `worker list`); every other command refuses the flag. Details: [hub-and-workers.md](hub-and-workers.md#upgrade-order), [TROUBLESHOOTING.md](TROUBLESHOOTING.md#state-db-from-a-newer-atr).
 
 `atr tasks rm` deletes finished, failed, cancelled, or `needs_attention` work when there is no live run. Running and queued tasks are refused.
 

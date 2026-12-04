@@ -26,6 +26,7 @@ broken. Each non-ok line prints a `fix:` hint.
 |---|---|---|---|
 | `config` | — | config could not load | On a TTY, `atr` / `atr tui` / `atr ask` offer `atr init`. Otherwise run `atr init` (or `atr init --yes`), or fix the TOML error it prints |
 | `config keys` | the file has keys this atr does not know (they are ignored); the line names each one and the nearest valid key | — | Fix the typo, delete the key, or upgrade atr if the key belongs to a newer version (normal after a rollback) |
+| `state db`, `state db (hub)`, `state db (worker)` | the schema of the db could not be read | the db is at a newer schema than this atr knows: a newer atr wrote it, and this one refuses to open it (every command, and the service) | `atr upgrade`, or restore the db from before the newer atr ran: [State db from a newer atr](#state-db-from-a-newer-atr) |
 | `timezone` | `[ui] timezone` or `display_timezone` is not a valid IANA name; clocks fall back to the host local zone | — | Set `[ui] timezone` (or `display_timezone`) to an IANA name such as `Asia/Dubai`, or `local` |
 | `lessons` | lessons are on but the reflect provider (`[lessons] provider`, else the driver) is missing or disabled: only manual lessons get added | — | Set `[lessons] provider` to an enabled provider, or enable the driver |
 | `compare` | `[verify]` is on but some repos have no verify commands: compare can't judge there and `atr add --compare` refuses | — | Set `[verify] commands` or a `[[verify.repo]]` entry with commands |
@@ -619,6 +620,45 @@ reachable … saved for the next start" means the service was down (or `listen`
 points elsewhere): the change is in the state database and applies when it
 starts. A 401/503 is a token problem, not a fallback. Check the result with
 `atr status` (`intake=paused` / `intake=on` in the first line).
+
+## State db from a newer atr
+
+```text
+atr 0.1.76 needs state db schema 10, but /Users/you/.local/share/atr/state.db is schema 11 (a newer atr wrote it): upgrade atr (`atr upgrade`), or restore …
+```
+
+A newer atr migrated this state db, and the atr that runs now is older (a
+rollback of the binary alone, or an older binary installed by hand). It does
+not know what the newer schema added, so it refuses the db instead of writing
+rows a later upgrade could not trust. Every command stops with this line, the
+service does not start (launchd or systemd keeps trying; the line is in the
+service's stderr file, `~/Library/Logs/atr.boot.err` or `atr.hub.boot.err`,
+on Linux `journalctl --user -u atr`, and not in `atr logs`: the service stops
+before its log is open), and `atr doctor` shows `FAIL state db`. Nothing in
+the db is changed.
+
+Two ways out:
+
+- **Upgrade again:** `atr upgrade`. It works on such a db.
+- **Go back to the db from before the migration.** `atr rollback` restores
+  the binary, the configs and every state db that `atr upgrade` saved in
+  `~/.local/share/atr/backup/`. Without that backup, use the copy the newer
+  atr left beside the db before it migrated it, `<db>.schema-<n>.bak`: when
+  it is there, the message prints the command (`rm -f <db>-wal <db>-shm &&
+  cp <copy> <db>`). Run it with the services stopped (`atr service
+  uninstall`, then `atr service install` afterwards). Tasks since the
+  migration are not in that copy.
+
+To look first, without changing anything: `atr --allow-newer-db doctor`,
+`atr --allow-newer-db status`, `atr --allow-newer-db tasks <key>`. The flag
+opens the db read-only, so what the newer atr added is not shown and nothing
+can be written. Commands that change or run anything refuse the flag.
+
+A host with a hub service has two state dbs (`state.db` and
+`hub-state.db`); `atr doctor` has a line for each, and `atr upgrade` /
+`atr rollback` save and restore both. atr 0.1.75 and older do not refuse a
+newer db and save only one; see
+[hub-and-workers.md](hub-and-workers.md#upgrade-order).
 
 ## Tasks that set a model
 

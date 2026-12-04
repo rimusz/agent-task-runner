@@ -19,6 +19,12 @@ use std::process::ExitCode;
 struct Cli {
     #[arg(long, global = true, env = "ATR_CONFIG")]
     config: Option<PathBuf>,
+    /// Open a state db that a newer atr wrote, read-only. Only for `atr
+    /// doctor` and the commands that only read (status, tasks, usage, logs,
+    /// slots, `hub cycles`, `worker list`); without it they refuse such a db
+    /// like every other command.
+    #[arg(long, global = true)]
+    allow_newer_db: bool,
     /// Session flags for a bare `atr` (same as `atr tui`). Ignored when a
     /// subcommand is present — `atr tui` / `atr ask` have their own copy.
     #[command(flatten)]
@@ -572,6 +578,27 @@ fn command_or_tui(cmd: Option<Cmd>, sess: CliSessionArgs) -> Cmd {
     cmd.unwrap_or(Cmd::Tui { prompt: None, sess })
 }
 
+/// Commands `--allow-newer-db` is for (#283): they only read the state db,
+/// so they may look at one a newer atr wrote. It is opened read-only, which
+/// is what keeps this true whatever such a command calls.
+fn only_reads_state(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Doctor { probe: false, .. }
+            | Cmd::Status { .. }
+            | Cmd::Tasks { cmd: None, .. }
+            | Cmd::Usage { .. }
+            | Cmd::Logs { .. }
+            | Cmd::Slots { cmd: None, .. }
+            | Cmd::Hub {
+                cmd: HubCmd::Cycles { .. }
+            }
+            | Cmd::Worker {
+                cmd: None | Some(WorkerCmd::List { .. })
+            }
+    )
+}
+
 #[derive(Subcommand, Debug)]
 enum CompareCmd {
     /// Show a compare task's arms, outcomes, diff sizes, decision and PR URL.
@@ -1000,6 +1027,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let cmd = command_or_tui(cli.cmd, cli.sess);
     if !matches!(cmd, Cmd::Serve { .. } | Cmd::Tui { .. } | Cmd::Ask { .. }) {
         atr::logrotate::init_tracing(None);
+    }
+    if cli.allow_newer_db {
+        if !only_reads_state(&cmd) {
+            anyhow::bail!(
+                "{} is only for `atr doctor` and the commands that only read (status, tasks, usage, logs, slots, `hub cycles`, `worker list`): this atr cannot write a state db of a newer schema. Upgrade atr or restore the backup of the db.",
+                atr::db::schema::ALLOW_NEWER_FLAG
+            );
+        }
+        atr::db::schema::allow_newer_read_only();
     }
     match cmd {
         Cmd::Init {

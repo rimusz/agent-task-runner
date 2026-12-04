@@ -1,52 +1,70 @@
 use super::*;
 
+/// How long an opener waits for another process that is migrating the db.
+const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+type Step = fn(&Connection) -> Result<()>;
+
+/// Every schema step, oldest first: `(the version it leaves the db at, step)`.
+const STEPS: [(i64, Step); 10] = [
+    (1, Db::migrate_v1),
+    (2, Db::migrate_v2),
+    (3, Db::migrate_v3),
+    (4, Db::migrate_v4),
+    (5, Db::migrate_v5),
+    (6, Db::migrate_v6),
+    (7, Db::migrate_v7),
+    (8, Db::migrate_v8),
+    (9, Db::migrate_v9),
+    (10, Db::migrate_v10),
+];
+
 impl Db {
-    pub(super) fn migrate(&self) -> Result<()> {
+    /// Bring the db at `path` up to schema `target` (#283). Nothing happens
+    /// when it is there already. Otherwise the steps run in one transaction
+    /// that holds the write lock from before the first read, so two
+    /// processes that start together never migrate the same db twice, and a
+    /// step that fails leaves the db at the schema it had. A db that already
+    /// holds tables is copied first ([`schema::backup_before_migration`]);
+    /// when that copy cannot be made, nothing is migrated.
+    pub(super) fn migrate(&self, path: &Path, target: i64) -> Result<()> {
         let conn = self.lock();
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version >= CURRENT_SCHEMA_VERSION {
+        if schema::user_version(&conn)? >= target {
             return Ok(());
         }
-        if version < 1 {
-            Self::migrate_v1(&conn)?;
-            conn.pragma_update(None, "user_version", 1i64)?;
+        conn.busy_timeout(MIGRATE_WAIT)?;
+        let done = Self::migrate_locked(&conn, path, target);
+        conn.busy_timeout(BUSY_WAIT)?;
+        done
+    }
+
+    fn migrate_locked(conn: &Connection, path: &Path, target: i64) -> Result<()> {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        // Read again under the lock: another process may have migrated it
+        // while this one waited.
+        let version = schema::user_version(&tx)?;
+        if version > target {
+            return Err(SchemaTooNew::new(path, version, target).into());
         }
-        if version < 2 {
-            Self::migrate_v2(&conn)?;
-            conn.pragma_update(None, "user_version", 2i64)?;
+        if version == target {
+            return Ok(());
         }
-        if version < 3 {
-            Self::migrate_v3(&conn)?;
-            conn.pragma_update(None, "user_version", 3i64)?;
+        let tables: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )?;
+        if tables > 0 {
+            schema::backup_before_migration(path, version, target)?;
         }
-        if version < 4 {
-            Self::migrate_v4(&conn)?;
-            conn.pragma_update(None, "user_version", 4i64)?;
+        for (n, step) in STEPS {
+            if version < n && n <= target {
+                step(&tx)?;
+                tx.pragma_update(None, "user_version", n)?;
+            }
         }
-        if version < 5 {
-            Self::migrate_v5(&conn)?;
-            conn.pragma_update(None, "user_version", 5i64)?;
-        }
-        if version < 6 {
-            Self::migrate_v6(&conn)?;
-            conn.pragma_update(None, "user_version", 6i64)?;
-        }
-        if version < 7 {
-            Self::migrate_v7(&conn)?;
-            conn.pragma_update(None, "user_version", 7i64)?;
-        }
-        if version < 8 {
-            Self::migrate_v8(&conn)?;
-            conn.pragma_update(None, "user_version", 8i64)?;
-        }
-        if version < 9 {
-            Self::migrate_v9(&conn)?;
-            conn.pragma_update(None, "user_version", 9i64)?;
-        }
-        if version < 10 {
-            Self::migrate_v10(&conn)?;
-            conn.pragma_update(None, "user_version", 10i64)?;
-        }
+        tx.commit()?;
         Ok(())
     }
 

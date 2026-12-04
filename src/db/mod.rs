@@ -4,6 +4,7 @@ mod migrate;
 mod owners;
 mod pool;
 mod runs;
+pub mod schema;
 mod tasks;
 mod usage;
 
@@ -12,6 +13,7 @@ mod tests;
 
 use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
 pub use pool::SlotHolder;
+pub use schema::{Newer, SchemaTooNew, CURRENT_SCHEMA_VERSION};
 
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
@@ -418,8 +420,6 @@ pub struct HubHeartbeat {
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 10;
-
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 
 impl<'a> ForeignKeysOff<'a> {
@@ -439,22 +439,63 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+/// How long a connection waits for a lock in normal use.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Db {
+    /// Open the state db at `path`, creating or migrating it as needed. A db
+    /// of a newer schema is refused ([`SchemaTooNew`]) unless the process was
+    /// started with `--allow-newer-db` ([`schema::allow_newer_read_only`]).
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, schema::newer_policy())
+    }
+
+    /// [`Db::open`] with the answer to a newer db given by the caller.
+    pub fn open_with(path: &Path, newer: Newer) -> Result<Self> {
+        Self::open_as_schema(path, CURRENT_SCHEMA_VERSION, newer)
+    }
+
+    /// [`Db::open_with`] as a binary whose schema is `schema`. Production
+    /// passes [`CURRENT_SCHEMA_VERSION`]; a test passes a lower number to
+    /// stand in for an older atr.
+    pub(crate) fn open_as_schema(path: &Path, schema: i64, newer: Newer) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("create db dir {}", dir.display()))?;
         }
         let conn =
             Connection::open(path).with_context(|| format!("open sqlite {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_WAIT)?;
+        // Read before anything is set: a db this binary must not write is
+        // left exactly as it was found.
+        let version = schema::user_version(&conn)?;
+        if version > schema {
+            let too_new = SchemaTooNew::new(path, version, schema);
+            if newer == Newer::Refuse {
+                return Err(too_new.into());
+            }
+            drop(conn);
+            let conn = Connection::open_with_flags(path, schema::read_only_flags())
+                .with_context(|| format!("open sqlite {} read-only", path.display()))?;
+            conn.busy_timeout(BUSY_WAIT)?;
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "state db {} is schema {version}, this atr knows schema {schema}: opened read-only; what the newer atr added is not shown",
+                    path.display()
+                );
+            });
+            return Ok(Db {
+                conn: Mutex::new(conn),
+            });
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Db {
             conn: Mutex::new(conn),
         };
-        db.migrate()?;
+        db.migrate(path, schema)?;
         Ok(db)
     }
 

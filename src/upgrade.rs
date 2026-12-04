@@ -132,13 +132,18 @@ pub fn upgrade(
     if no_restart {
         return Ok(format!("{msg}\n{NO_RESTART_NOTE}"));
     }
-    Ok(restart_after(msg, config_path, "upgrade"))
+    Ok(restart_after(
+        msg,
+        crate::service::restart_for(config_path),
+        "upgrade",
+    ))
 }
 
-/// Restart the services after the binary changed; a restart that is held
-/// back (the worker picked up work meanwhile) is said, not hidden.
-fn restart_after(msg: String, config_path: &Path, what: &str) -> String {
-    match crate::service::restart_for(config_path) {
+/// Report the restart of the services after the binary changed; a restart
+/// that is held back (the worker picked up work meanwhile) is said, not
+/// hidden.
+fn restart_after(msg: String, restarted: Result<String>, what: &str) -> String {
+    match restarted {
         Ok(note) if note == crate::service::RESTART_SKIPPED_NOTE => {
             eprintln!("{note}");
             msg
@@ -324,12 +329,16 @@ pub(crate) fn upgrade_with(
     }
     let extracted = tmp.join("atr");
     extract_atr(&tgz, &extracted)?;
-    backup_current(cfg.as_ref(), config_path, &env.bin, &env.backup)?;
+    // Before the binary changes: the new one migrates every state db it opens.
+    let saved = backup_current(cfg.as_ref(), config_path, &env.bin, &env.backup)?;
     replace_binary(&extracted, &env.bin)?;
-    Ok(Outcome::Upgraded(format!(
-        "upgraded to {tag} ({asset}) -> {}",
-        env.bin.display()
-    )))
+    let mut msg = format!("upgraded to {tag} ({asset}) -> {}", env.bin.display());
+    let backup = saved.text(&env.backup);
+    if !backup.is_empty() {
+        msg.push('\n');
+        msg.push_str(&backup);
+    }
+    Ok(Outcome::Upgraded(msg))
 }
 
 pub fn rollback(config_path: &Path) -> Result<String> {
@@ -339,7 +348,13 @@ pub fn rollback(config_path: &Path) -> Result<String> {
         "or stop the task first (`atr cancel <key>`)",
     )?;
     let msg = rollback_and_resync(config_path, &current_bin(), &backup_dir(), None)?;
-    Ok(restart_after(msg, config_path, "rollback"))
+    // Not `restart_for`: its idle check would open the restored dbs with
+    // this binary and migrate them again.
+    Ok(restart_after(
+        msg,
+        crate::service::restart_after_rollback(config_path),
+        "rollback",
+    ))
 }
 
 pub(crate) fn rollback_and_resync(
@@ -358,30 +373,81 @@ pub(crate) fn rollback_with(config_path: &Path, bin: &Path, dir: &Path) -> Resul
         bail!("no backup at {}", bin_bak.display());
     }
     replace_binary(&bin_bak, bin)?;
-    let cfg_bak = dir.join("config.toml");
-    if cfg_bak.exists() && config_path.exists() {
-        copy_file(&cfg_bak, config_path)?;
-    }
-    if let Ok(cfg) = load_config(config_path) {
-        let db_bak = dir.join("state.db");
-        if db_bak.exists() {
-            for suf in ["-wal", "-shm"] {
-                let mut dest = cfg.state_db.as_os_str().to_os_string();
-                dest.push(suf);
-                let _ = fs::remove_file(Path::new(&dest));
+    let mut out = vec![format!("restored backup from {}", dir.display())];
+    let Some(manifest) = Manifest::read(dir) else {
+        // A backup from before #283: one config and its state db.
+        let cfg_bak = dir.join("config.toml");
+        if cfg_bak.exists() && config_path.exists() {
+            copy_file(&cfg_bak, config_path)?;
+        }
+        if let Ok(cfg) = load_config(config_path) {
+            let db_bak = dir.join("state.db");
+            if db_bak.exists() {
+                restore_db(&db_bak, &cfg.state_db)?;
             }
-            copy_file(&db_bak, &cfg.state_db)?;
-            for suf in ["-wal", "-shm"] {
-                let src = dir.join(format!("state.db{suf}"));
-                if src.exists() {
-                    let mut dest = cfg.state_db.as_os_str().to_os_string();
-                    dest.push(suf);
-                    copy_file(&src, Path::new(&dest))?;
-                }
+        }
+        return Ok(out.join("\n"));
+    };
+    for saved in &manifest.configs {
+        if let Some(cfg_bak) = backup_file(dir, &saved.file) {
+            if cfg_bak.exists() && saved.path.exists() {
+                copy_file(&cfg_bak, &saved.path)?;
             }
         }
     }
-    Ok(format!("restored backup from {}", dir.display()))
+    for saved in &manifest.dbs {
+        let Some(db_bak) = backup_file(dir, &saved.file) else {
+            continue;
+        };
+        if db_bak.exists() {
+            restore_db(&db_bak, &saved.db)?;
+            out.push(format!(
+                "  {} -> {}{}",
+                db_bak.display(),
+                saved.db.display(),
+                saved
+                    .schema
+                    .map(|n| format!(" (schema {n})"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+fn beside(base: &Path, suffix: &str) -> PathBuf {
+    let mut p = base.as_os_str().to_os_string();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+/// Put a saved state db back. The copy is written beside the live db and
+/// renamed over it, never written into it: a service that still has the old
+/// db open (the hub runs until its restart) keeps its own file, so what it
+/// writes or checkpoints after this lands in a file nobody reads, not in the
+/// restored one. The live `-wal` and `-shm` belong to the db that is
+/// replaced and go with it.
+fn restore_db(backup: &Path, dest: &Path) -> Result<()> {
+    let tmp = beside(dest, ".restore.tmp");
+    let drop_sides = || {
+        for suf in ["-wal", "-shm"] {
+            let _ = fs::remove_file(beside(dest, suf));
+        }
+    };
+    copy_file(backup, &tmp)?;
+    drop_sides();
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replace {}", dest.display()));
+    }
+    drop_sides();
+    for suf in ["-wal", "-shm"] {
+        let src = beside(backup, suf);
+        if src.exists() {
+            copy_file(&src, &beside(dest, suf))?;
+        }
+    }
+    Ok(())
 }
 
 fn is_sqlite_file(path: &Path) -> bool {
@@ -392,57 +458,235 @@ fn is_sqlite_file(path: &Path) -> bool {
     f.read_exact(&mut hdr).is_ok() && &hdr == b"SQLite format 3\0"
 }
 
-fn snapshot_sqlite_db(src: &Path, dest: &Path) -> Result<()> {
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    let conn = rusqlite::Connection::open(src)
-        .with_context(|| format!("open sqlite {}", src.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])
-        .with_context(|| format!("vacuum into {}", dest.display()))?;
-    Ok(())
-}
-
 /// A consistent copy of a state db: `VACUUM INTO` for SQLite (safe while the
 /// service has it open), a plain copy otherwise.
 pub(crate) fn snapshot_state_db(src: &Path, dest: &Path) -> Result<()> {
-    if is_sqlite_file(src) && snapshot_sqlite_db(src, dest).is_ok() {
+    if is_sqlite_file(src) && crate::db::schema::vacuum_into(src, dest).is_ok() {
         return Ok(());
     }
     copy_file(src, dest)
 }
 
-fn backup_current(cfg: Option<&Config>, config_path: &Path, bin: &Path, dir: &Path) -> Result<()> {
+/// What `atr upgrade` leaves in the backup dir beside the files (#283):
+/// every state db it saved and where each belongs, so `atr rollback` puts
+/// back the hub's db as well as the worker's.
+const MANIFEST_NAME: &str = "backup.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedConfig {
+    /// The live config file.
+    pub path: PathBuf,
+    /// Its copy, relative to the backup dir.
+    pub file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedDb {
+    /// The config that names this state db.
+    pub config: PathBuf,
+    /// The live state db.
+    pub db: PathBuf,
+    /// Its copy, relative to the backup dir.
+    pub file: String,
+    /// `PRAGMA user_version` of the copy; `None` when it is not SQLite.
+    #[serde(default)]
+    pub schema: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Manifest {
+    /// The atr version that made the backup (the one being replaced).
+    #[serde(default)]
+    pub atr: String,
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub configs: Vec<SavedConfig>,
+    #[serde(default)]
+    pub dbs: Vec<SavedDb>,
+}
+
+impl Manifest {
+    fn read(dir: &Path) -> Option<Self> {
+        serde_json::from_str(&fs::read_to_string(dir.join(MANIFEST_NAME)).ok()?).ok()
+    }
+}
+
+/// A file of the backup named in the manifest: a relative path that stays
+/// inside the backup dir.
+fn backup_file(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let p = Path::new(rel);
+    let inside = !rel.is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    inside.then(|| dir.join(p))
+}
+
+/// What [`backup_current`] saved.
+#[derive(Debug, Default)]
+pub(crate) struct Saved {
+    pub configs: Vec<SavedConfig>,
+    pub dbs: Vec<SavedDb>,
+    /// A state db that could not be saved, and why.
+    pub notes: Vec<String>,
+}
+
+impl Saved {
+    /// The lines `atr upgrade` prints: each backup file by name and the
+    /// command that restores them. Empty when no state db was saved.
+    pub(crate) fn text(&self, dir: &Path) -> String {
+        let mut out = Vec::new();
+        if !self.dbs.is_empty() {
+            out.push(format!(
+                "state dbs saved before the upgrade ({}):",
+                dir.display()
+            ));
+            for d in &self.dbs {
+                let schema = d
+                    .schema
+                    .map(|n| format!("schema {n}, "))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "  {} ({schema}{}) -> {}",
+                    d.db.display(),
+                    d.config
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    dir.join(&d.file).display()
+                ));
+            }
+            out.push(
+                "restore: `atr rollback` (the previous binary, the configs and these state dbs; tasks since the upgrade are lost)"
+                    .to_string(),
+            );
+        }
+        out.extend(self.notes.iter().cloned());
+        out.join("\n")
+    }
+}
+
+/// Copy one state db into the backup dir as `rel`.
+fn save_db(db: &Path, dir: &Path, rel: &str) -> Result<Option<i64>> {
+    let dest = dir.join(rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    for suf in ["-wal", "-shm"] {
+        let _ = fs::remove_file(beside(&dest, suf));
+    }
+    if is_sqlite_file(db) && crate::db::schema::vacuum_into(db, &dest).is_ok() {
+        return Ok(crate::db::schema::schema_version_of(&dest).ok().flatten());
+    }
+    copy_file(db, &dest)?;
+    for suf in ["-wal", "-shm"] {
+        let src = beside(db, suf);
+        if src.exists() {
+            copy_file(&src, &beside(&dest, suf))?;
+        }
+    }
+    Ok(None)
+}
+
+/// Save the binary, the config the command was run with and its state db
+/// (`atr`, `config.toml`, `state.db`, as every version did), and the other
+/// config of the host's pair with its state db under `hub/` or `worker/`
+/// (#283): the hub's `hub.toml` and `hub-state.db` on a host with two
+/// services. An error stops the upgrade before the binary is replaced.
+fn backup_current(
+    cfg: Option<&Config>,
+    config_path: &Path,
+    bin: &Path,
+    dir: &Path,
+) -> Result<Saved> {
     fs::create_dir_all(dir)?;
+    // Nothing of an earlier backup may be taken for a part of this one.
+    let _ = fs::remove_file(dir.join(MANIFEST_NAME));
+    for sub in ["hub", "worker"] {
+        let _ = fs::remove_dir_all(dir.join(sub));
+    }
     if bin.exists() {
         copy_file(bin, &dir.join("atr"))?;
     }
+    let mut saved = Saved::default();
     if config_path.exists() {
         copy_file(config_path, &dir.join("config.toml"))?;
+        saved.configs.push(SavedConfig {
+            path: config_path.to_path_buf(),
+            file: "config.toml".to_string(),
+        });
+    }
+    if cfg.is_none() && config_path.exists() {
+        saved.notes.push(format!(
+            "state db of {} NOT saved: the config does not load (`atr doctor`)",
+            config_path.display()
+        ));
     }
     if let Some(cfg) = cfg {
         if cfg.state_db.exists() {
-            let dest_db = dir.join("state.db");
-            for suf in ["-wal", "-shm"] {
-                let _ = fs::remove_file(dir.join(format!("state.db{suf}")));
-            }
-            if is_sqlite_file(&cfg.state_db) && snapshot_sqlite_db(&cfg.state_db, &dest_db).is_ok()
-            {
-                return Ok(());
-            }
-            copy_file(&cfg.state_db, &dest_db)?;
-            for suf in ["-wal", "-shm"] {
-                let mut src = cfg.state_db.as_os_str().to_os_string();
-                src.push(suf);
-                let src = PathBuf::from(src);
-                if src.exists() {
-                    copy_file(&src, &dir.join(format!("state.db{suf}")))?;
-                }
-            }
+            let schema = save_db(&cfg.state_db, dir, "state.db")?;
+            saved.dbs.push(SavedDb {
+                config: config_path.to_path_buf(),
+                db: cfg.state_db.clone(),
+                file: "state.db".to_string(),
+                schema,
+            });
         }
     }
-    Ok(())
+    let pair = crate::service::Pair::for_config(config_path);
+    let (other, sub) = if crate::service::is_hub_config_path(config_path) {
+        (&pair.worker_cfg, "worker")
+    } else {
+        (&pair.hub_cfg, "hub")
+    };
+    if other.exists() {
+        match load_config(other) {
+            Ok(other_cfg) => {
+                let name = |p: &Path, fallback: &str| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| format!("{sub}/{n}"))
+                        .unwrap_or_else(|| format!("{sub}/{fallback}"))
+                };
+                let other_config_file = name(other, "config.toml");
+                copy_file(other, &dir.join(&other_config_file))?;
+                saved.configs.push(SavedConfig {
+                    path: other.clone(),
+                    file: other_config_file,
+                });
+                let same_db = saved
+                    .dbs
+                    .iter()
+                    .any(|d| crate::config::paths_eq(&d.db, &other_cfg.state_db));
+                if other_cfg.state_db.exists() && !same_db {
+                    let file = name(&other_cfg.state_db, "state.db");
+                    let schema = save_db(&other_cfg.state_db, dir, &file)?;
+                    saved.dbs.push(SavedDb {
+                        config: other.clone(),
+                        db: other_cfg.state_db.clone(),
+                        file,
+                        schema,
+                    });
+                }
+            }
+            Err(e) => saved.notes.push(format!(
+                "state db of {} NOT saved: the config does not load ({e:#})",
+                other.display()
+            )),
+        }
+    }
+    let manifest = Manifest {
+        atr: env!("ATR_VERSION").to_string(),
+        at: crate::db::now_rfc3339(),
+        configs: saved.configs.clone(),
+        dbs: saved.dbs.clone(),
+    };
+    fs::write(
+        dir.join(MANIFEST_NAME),
+        serde_json::to_string_pretty(&manifest)?,
+    )
+    .with_context(|| format!("write {}", dir.join(MANIFEST_NAME).display()))?;
+    Ok(saved)
 }
 
 fn latest_version(base: &str, repo: &str) -> Result<String> {
@@ -1344,6 +1588,322 @@ echo "installed atr skill (1 CLI dirs) under $home: claude"
         let db_restored = crate::db::Db::open(&db_path).unwrap();
         assert!(db_restored.get_task("t-v1").unwrap().is_some());
         assert!(db_restored.get_task("t-v2").unwrap().is_none());
+    }
+
+    /// A host with two services (#283): `config.toml` with the worker's
+    /// `state.db` and, beside it, `hub.toml` with the hub's `hub-state.db`.
+    /// Both are real SQLite dbs with one task each.
+    fn write_pair(dir: &Path) -> (PathBuf, PathBuf) {
+        fs::write(dir.join("p.md"), "p\n").unwrap();
+        let body = |db: &str| {
+            format!(
+                "listen = \"127.0.0.1:0\"\nstate_db = \"{d}/{db}\"\nworktree_root = \"{d}/wt\"\nrepo_path = \"{d}\"\nsystem_prompt_file = \"{d}/p.md\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+                d = dir.display()
+            )
+        };
+        let (worker, hub) = (dir.join("config.toml"), dir.join("hub.toml"));
+        fs::write(&worker, body("data/state.db")).unwrap();
+        fs::write(&hub, body("data/hub/hub-state.db")).unwrap();
+        for (db, key) in [
+            ("data/state.db", "worker-v1"),
+            ("data/hub/hub-state.db", "hub-v1"),
+        ] {
+            let db = crate::db::Db::open(&dir.join(db)).unwrap();
+            db.upsert_task(key, "o/r", Some(1)).unwrap();
+        }
+        (worker, hub)
+    }
+
+    fn task_keys(db: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut st = conn.prepare("SELECT key FROM tasks ORDER BY key").unwrap();
+        let keys = st
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        keys
+    }
+
+    /// #283: `atr upgrade` saved only the state db of the config it was run
+    /// with, so the hub's `hub-state.db` had no backup and `atr rollback`
+    /// put back only the worker's.
+    #[test]
+    fn upgrade_backs_up_both_state_dbs_names_them_and_rollback_restores_both() {
+        if host_asset() == "unknown" {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let base = serve(release(d, "9.9.9", b"NEW-BINARY", None));
+        let env = env_in(d, base);
+        let (worker_cfg, hub_cfg) = write_pair(d);
+        let (worker_db, hub_db) = (d.join("data/state.db"), d.join("data/hub/hub-state.db"));
+
+        let msg = match upgrade_with(None, false, &worker_cfg, &env).unwrap() {
+            Outcome::Upgraded(m) => m,
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(fs::read(&env.bin).unwrap(), b"NEW-BINARY");
+
+        // Both copies are real dbs at the schema of the atr that made them.
+        let (worker_bak, hub_bak) = (
+            env.backup.join("state.db"),
+            env.backup.join("hub/hub-state.db"),
+        );
+        assert_eq!(task_keys(&worker_bak), ["worker-v1"]);
+        assert_eq!(task_keys(&hub_bak), ["hub-v1"]);
+        let schema = crate::db::CURRENT_SCHEMA_VERSION;
+        for bak in [&worker_bak, &hub_bak] {
+            assert_eq!(
+                crate::db::schema::schema_version_of(bak).unwrap(),
+                Some(schema)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(env.backup.join("hub/hub.toml")).unwrap(),
+            fs::read_to_string(&hub_cfg).unwrap()
+        );
+
+        // The output names each backup file and the command that restores them.
+        for part in [
+            format!(
+                "  {} (schema {schema}, config.toml) -> {}",
+                worker_db.display(),
+                worker_bak.display()
+            ),
+            format!(
+                "  {} (schema {schema}, hub.toml) -> {}",
+                hub_db.display(),
+                hub_bak.display()
+            ),
+            "restore: `atr rollback`".to_string(),
+        ] {
+            assert!(msg.contains(&part), "missing {part:?} in:\n{msg}");
+        }
+        let manifest = Manifest::read(&env.backup).unwrap();
+        assert_eq!(manifest.atr, env!("ATR_VERSION"));
+        assert_eq!(
+            manifest
+                .dbs
+                .iter()
+                .map(|s| (s.db.clone(), s.file.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (worker_db.clone(), "state.db"),
+                (hub_db.clone(), "hub/hub-state.db"),
+            ]
+        );
+        assert_eq!(
+            manifest
+                .configs
+                .iter()
+                .map(|s| (s.path.clone(), s.file.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (worker_cfg.clone(), "config.toml"),
+                (hub_cfg.clone(), "hub/hub.toml"),
+            ]
+        );
+
+        // The new atr works on both dbs, the hub's config is edited, a stale
+        // `-wal` is left beside the hub's db; then the rollback.
+        for (db, key) in [(&worker_db, "worker-v2"), (&hub_db, "hub-v2")] {
+            let db = crate::db::Db::open(db).unwrap();
+            db.upsert_task(key, "o/r", Some(2)).unwrap();
+        }
+        let hub_cfg_before = fs::read_to_string(&hub_cfg).unwrap();
+        fs::write(&hub_cfg, format!("{hub_cfg_before}\n# edited\n")).unwrap();
+        fs::write(d.join("data/hub/hub-state.db-wal"), b"STALE-WAL").unwrap();
+        let msg = rollback_with(&worker_cfg, &env.bin, &env.backup).unwrap();
+        assert_eq!(fs::read(&env.bin).unwrap(), b"OLD-BINARY");
+        assert_eq!(task_keys(&worker_db), ["worker-v1"]);
+        assert_eq!(task_keys(&hub_db), ["hub-v1"]);
+        assert!(!d.join("data/hub/hub-state.db-wal").exists());
+        assert_eq!(fs::read_to_string(&hub_cfg).unwrap(), hub_cfg_before);
+        for db in [&worker_db, &hub_db] {
+            assert!(msg.contains(&format!("-> {}", db.display())), "{msg}");
+        }
+    }
+
+    /// Run with the hub's config (`ATR_CONFIG=hub.toml atr upgrade`): the
+    /// same two dbs are saved, and the rollback puts each back where it
+    /// came from, whichever config it is run with.
+    #[test]
+    fn upgrade_from_the_hub_config_saves_the_worker_db_too() {
+        if host_asset() == "unknown" {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let base = serve(release(d, "9.9.9", b"NEW-BINARY", None));
+        let env = env_in(d, base);
+        let (worker_cfg, hub_cfg) = write_pair(d);
+        let (worker_db, hub_db) = (d.join("data/state.db"), d.join("data/hub/hub-state.db"));
+
+        let msg = match upgrade_with(None, false, &hub_cfg, &env).unwrap() {
+            Outcome::Upgraded(m) => m,
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(task_keys(&env.backup.join("state.db")), ["hub-v1"]);
+        assert_eq!(
+            task_keys(&env.backup.join("worker/state.db")),
+            ["worker-v1"]
+        );
+        assert!(msg.contains(&worker_db.display().to_string()), "{msg}");
+        assert!(msg.contains(&hub_db.display().to_string()), "{msg}");
+
+        for (db, key) in [(&worker_db, "worker-v2"), (&hub_db, "hub-v2")] {
+            let db = crate::db::Db::open(db).unwrap();
+            db.upsert_task(key, "o/r", Some(2)).unwrap();
+        }
+        let worker_cfg_before = fs::read_to_string(&worker_cfg).unwrap();
+        rollback_with(&worker_cfg, &env.bin, &env.backup).unwrap();
+        assert_eq!(task_keys(&worker_db), ["worker-v1"]);
+        assert_eq!(task_keys(&hub_db), ["hub-v1"]);
+        // The hub's config never lands on the worker's.
+        assert_eq!(fs::read_to_string(&worker_cfg).unwrap(), worker_cfg_before);
+    }
+
+    /// One process, one config: nothing of an earlier backup is taken for a
+    /// hub's db, and a `hub.toml` that does not load is said, not skipped
+    /// in silence.
+    #[test]
+    fn backup_of_a_single_config_and_of_a_hub_config_that_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (worker_cfg, hub_cfg) = write_pair(d);
+        let bin = d.join("atr");
+        fs::write(&bin, b"V1").unwrap();
+        let backup = d.join("backup");
+        let cfg = load_config(&worker_cfg).unwrap();
+        let saved = backup_current(Some(&cfg), &worker_cfg, &bin, &backup).unwrap();
+        assert_eq!(saved.dbs.len(), 2);
+        assert!(backup.join("hub/hub-state.db").exists());
+
+        fs::write(&hub_cfg, "this is [not toml\n").unwrap();
+        let saved = backup_current(Some(&cfg), &worker_cfg, &bin, &backup).unwrap();
+        assert_eq!(saved.dbs.len(), 1);
+        assert!(!backup.join("hub").exists(), "the earlier hub copy is gone");
+        let text = saved.text(&backup);
+        assert!(
+            text.contains(&format!("state db of {} NOT saved", hub_cfg.display())),
+            "{text}"
+        );
+        assert!(text.contains("restore: `atr rollback`"), "{text}");
+
+        fs::remove_file(&hub_cfg).unwrap();
+        let saved = backup_current(Some(&cfg), &worker_cfg, &bin, &backup).unwrap();
+        assert_eq!(saved.dbs.len(), 1);
+        assert!(saved.notes.is_empty());
+        assert_eq!(Manifest::read(&backup).unwrap().dbs.len(), 1);
+    }
+
+    /// `atr upgrade` is the way out for an atr that meets a newer db, so its
+    /// backup must read such a db, not refuse it.
+    #[test]
+    fn backup_saves_a_state_db_of_a_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (worker_cfg, hub_cfg) = write_pair(d);
+        fs::remove_file(&hub_cfg).unwrap();
+        let worker_db = d.join("data/state.db");
+        let newer = crate::db::CURRENT_SCHEMA_VERSION + 1;
+        rusqlite::Connection::open(&worker_db)
+            .unwrap()
+            .pragma_update(None, "user_version", newer)
+            .unwrap();
+        assert!(crate::db::Db::open(&worker_db).is_err());
+        let bin = d.join("atr");
+        fs::write(&bin, b"V1").unwrap();
+        let backup = d.join("backup");
+        let cfg = load_config(&worker_cfg).unwrap();
+        let saved = backup_current(Some(&cfg), &worker_cfg, &bin, &backup).unwrap();
+        assert_eq!(saved.dbs.len(), 1);
+        assert_eq!(saved.dbs[0].schema, Some(newer));
+        assert_eq!(task_keys(&backup.join("state.db")), ["worker-v1"]);
+        assert!(
+            saved
+                .text(&backup)
+                .contains(&format!("(schema {newer}, config.toml)")),
+            "{}",
+            saved.text(&backup)
+        );
+    }
+
+    /// The hub runs until its restart, after its db was put back. What it
+    /// still writes, and the checkpoint SQLite runs when it closes, must not
+    /// land in the restored db.
+    #[test]
+    fn restored_db_is_not_written_by_a_service_that_still_has_the_old_one_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (worker_cfg, _hub_cfg) = write_pair(d);
+        let hub_db = d.join("data/hub/hub-state.db");
+        let bin = d.join("atr");
+        fs::write(&bin, b"V1").unwrap();
+        let backup = d.join("backup");
+        let cfg = load_config(&worker_cfg).unwrap();
+        backup_current(Some(&cfg), &worker_cfg, &bin, &backup).unwrap();
+
+        // The running hub: a connection that stays open across the restore.
+        let live = crate::db::Db::open(&hub_db).unwrap();
+        live.upsert_task("hub-since-upgrade", "o/r", Some(2))
+            .unwrap();
+        rollback_with(&worker_cfg, &bin, &backup).unwrap();
+        for n in 0..50 {
+            live.upsert_task(&format!("hub-after-restore-{n}"), "o/r", Some(3))
+                .unwrap();
+        }
+        drop(live);
+
+        assert_eq!(task_keys(&hub_db), ["hub-v1"]);
+        let ok: String = rusqlite::Connection::open(&hub_db)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        assert!(!d.join("data/hub/hub-state.db.restore.tmp").exists());
+    }
+
+    /// A backup made by an atr from before #283 has no manifest: the
+    /// rollback still restores its one config and state db.
+    #[test]
+    fn rollback_of_a_backup_without_a_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (worker_cfg, _hub_cfg) = write_pair(d);
+        let bin = d.join("atr");
+        fs::write(&bin, b"V1").unwrap();
+        let backup = d.join("backup");
+        let cfg = load_config(&worker_cfg).unwrap();
+        backup_current(Some(&cfg), &worker_cfg, &bin, &backup).unwrap();
+        fs::remove_file(backup.join(MANIFEST_NAME)).unwrap();
+        fs::remove_dir_all(backup.join("hub")).unwrap();
+
+        let (worker_db, hub_db) = (d.join("data/state.db"), d.join("data/hub/hub-state.db"));
+        for (db, key) in [(&worker_db, "worker-v2"), (&hub_db, "hub-v2")] {
+            let db = crate::db::Db::open(db).unwrap();
+            db.upsert_task(key, "o/r", Some(2)).unwrap();
+        }
+        rollback_with(&worker_cfg, &bin, &backup).unwrap();
+        assert_eq!(task_keys(&worker_db), ["worker-v1"]);
+        assert_eq!(task_keys(&hub_db), ["hub-v1", "hub-v2"]);
+    }
+
+    /// A manifest is read from the user's own backup dir, but a path in it
+    /// still never leaves that dir.
+    #[test]
+    fn manifest_paths_stay_inside_the_backup_dir() {
+        let dir = Path::new("/b");
+        assert_eq!(backup_file(dir, "state.db"), Some(dir.join("state.db")));
+        assert_eq!(
+            backup_file(dir, "hub/hub-state.db"),
+            Some(dir.join("hub/hub-state.db"))
+        );
+        for bad in ["", "../x.db", "/etc/passwd", "hub/../../x", "./x"] {
+            assert_eq!(backup_file(dir, bad), None, "{bad:?}");
+        }
     }
 
     #[test]

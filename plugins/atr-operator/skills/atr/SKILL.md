@@ -255,7 +255,8 @@ One `ok` / `warn` / `FAIL` line per check, then `N problems`. Checks CLIs (path 
 ```bash
 atr upgrade [version] [--force]   # download, sha256, backup, swap, refresh atr skill, restart; no-op if already latest
 atr upgrade --no-restart          # swap the binary only; restart later
-atr rollback            # previous binary / db / config; refresh atr skill
+atr rollback            # previous binary / state dbs / configs; refresh atr skill
+atr --allow-newer-db doctor       # look at a state db a newer atr wrote (read-only)
 atr service restart [--only hub|worker] [--force]
 atr service install [--role split|worker|hub|both] [--dry-run] [--force]
 atr service unsplit     # undo the move to a hub and a worker service
@@ -265,7 +266,7 @@ atr service unsplit     # undo the move to a hub and a worker service
 
 Release repo is `[update] github_repo` (default `rimusz/agent-task-runner`).
 
-State db schema 10 (`tasks.finished_at`, #246): the first start of a version that has it migrates each state db it opens. Back up `state.db` and, on a host with a hub service, `hub-state.db` first: `atr upgrade` saves only the config it is run with and that config's state db, which is what `atr rollback` puts back. An older atr does not know the schema and does not refuse it either, so going back without the backup gives wrong finish times. Details: `docs/hub-and-workers.md#upgrade-order`.
+State dbs across an upgrade (#283): `atr upgrade` saves the binary, both configs and both state dbs (`state.db` and, on a host with a hub service, `hub-state.db`) under `~/.local/share/atr/backup/` and prints each backup file; `atr rollback` restores all of them. The new atr also copies a db to `<db>.schema-<n>.bak` beside it before it migrates it and logs the command that puts it back. An atr that meets a state db of a newer schema refuses it and changes nothing: `atr <version> needs state db schema <n>, but <db> is schema <m> (a newer atr wrote it)`, `FAIL state db` in `atr doctor`. Fix: `atr upgrade`, or restore the copy (`atr rollback`, or the command in the message, with the services stopped). `atr --allow-newer-db doctor` (also `status`, `tasks`, `usage`, `logs`, `slots`, `hub cycles`, `worker list`) opens such a db read-only. atr 0.1.75 and older do neither: they save one state db and open a newer one without a word. Details: `docs/hub-and-workers.md#upgrade-order`.
 
 ## Repo lessons
 

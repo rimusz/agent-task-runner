@@ -2187,3 +2187,297 @@ fn migrate_v10_adds_finished_at_and_fills_it_from_the_newest_finished_run() {
         last_run
     );
 }
+
+// --- #283: the schema a state db is at ---
+
+/// A state db as an atr at `schema` leaves it: made by the real steps up to
+/// that version, with one finished task.
+fn db_at_schema(path: &std::path::Path, schema: i64) {
+    drop(Db::open_as_schema(path, schema, Newer::Refuse).unwrap());
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO tasks (key, status, created, updated) VALUES ('old-1', 'done', ?1, ?1)",
+        ["2026-12-01T10:00:00.000Z"],
+    )
+    .unwrap();
+}
+
+fn user_version_at(path: &std::path::Path) -> i64 {
+    schema::schema_version_of(path).unwrap().unwrap()
+}
+
+/// The older binary stub of #283: an atr whose schema is 9 meets a db a
+/// newer atr took to 10. It used to open it without a word.
+#[test]
+fn older_atr_refuses_a_newer_db_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = Db::open(&path).unwrap();
+    db.upsert_task("new-1", "/repo", None).unwrap();
+    db.set_status("new-1", "done").unwrap();
+    drop(db);
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    let before = std::fs::read(&path).unwrap();
+
+    let older = CURRENT_SCHEMA_VERSION - 1;
+    let err = Db::open_as_schema(&path, older, Newer::Refuse)
+        .err()
+        .expect("an older atr must not open a newer db");
+    let too_new = err
+        .downcast_ref::<SchemaTooNew>()
+        .unwrap_or_else(|| panic!("{err:#}"));
+    assert_eq!(too_new.db_schema, CURRENT_SCHEMA_VERSION);
+    assert_eq!(too_new.atr_schema, older);
+    assert_eq!(too_new.path, path);
+    let msg = format!("{err:#}");
+    for part in [
+        format!("atr {} needs state db schema {older}", env!("ATR_VERSION")),
+        format!("{} is schema {CURRENT_SCHEMA_VERSION}", path.display()),
+        "upgrade atr (`atr upgrade`)".to_string(),
+        "restore the backup".to_string(),
+        "atr --allow-newer-db doctor".to_string(),
+    ] {
+        assert!(msg.contains(&part), "missing {part:?} in: {msg}");
+    }
+
+    // Not a byte of the db moved, and nothing appeared beside it.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(!schema::migration_backup_path(&path, older).exists());
+    // The atr that wrote it still reads it.
+    let db = Db::open(&path).unwrap();
+    assert!(!db
+        .get_task("new-1")
+        .unwrap()
+        .unwrap()
+        .finished_at
+        .is_empty());
+}
+
+/// The same for this binary: a db one schema ahead of it.
+#[test]
+fn this_atr_refuses_a_db_from_a_newer_atr() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    drop(Db::open(&path).unwrap());
+    let newer = CURRENT_SCHEMA_VERSION + 1;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", newer)
+        .unwrap();
+    for _ in 0..2 {
+        let err = Db::open(&path).err().expect("refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("needs state db schema {CURRENT_SCHEMA_VERSION}"))
+                && msg.contains(&format!("is schema {newer}")),
+            "{msg}"
+        );
+        assert_eq!(user_version_at(&path), newer);
+    }
+}
+
+/// `--allow-newer-db`: the db opens, reads work, and SQLite rejects a write.
+#[test]
+fn newer_db_opens_read_only_when_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = Db::open(&path).unwrap();
+    db.upsert_task("new-1", "/repo", None).unwrap();
+    drop(db);
+    let newer = CURRENT_SCHEMA_VERSION + 1;
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", newer)
+        .unwrap();
+
+    let db = Db::open_with(&path, Newer::ReadOnly).unwrap();
+    assert_eq!(db.get_task("new-1").unwrap().unwrap().key, "new-1");
+    assert_eq!(db.list_tasks().unwrap().len(), 1);
+    let err = db.upsert_task("new-2", "/repo", None).unwrap_err();
+    assert!(format!("{err:#}").contains("readonly"), "{err:#}");
+    let err = db.set_status("new-1", "done").unwrap_err();
+    assert!(format!("{err:#}").contains("readonly"), "{err:#}");
+    drop(db);
+    assert_eq!(user_version_at(&path), newer);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let (n, status): (i64, String) = conn
+        .query_row("SELECT COUNT(*), MAX(status) FROM tasks", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((n, status.as_str()), (1, "queued"));
+}
+
+/// A db that holds tables is copied before it is migrated, by the binary
+/// that migrates it; the copy is the db as the older atr left it.
+#[test]
+fn migration_copies_the_db_first_and_keeps_one_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let from = CURRENT_SCHEMA_VERSION - 1;
+    db_at_schema(&path, from);
+    assert_eq!(user_version_at(&path), from);
+    assert!(!sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "finished_at"));
+    // A copy of an earlier migration, and two files that are not ours.
+    let stale = schema::migration_backup_path(&path, 7);
+    std::fs::write(&stale, b"old copy").unwrap();
+    let not_ours = [
+        dir.path().join("state.db.bak"),
+        dir.path().join("state.db.schema-x.bak"),
+    ];
+    for f in &not_ours {
+        std::fs::write(f, b"keep").unwrap();
+    }
+
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+    drop(db);
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+
+    let bak = schema::migration_backup_path(&path, from);
+    assert_eq!(
+        bak,
+        dir.path().join(format!("state.db.schema-{from}.bak")),
+        "the copy is beside the db and names the schema"
+    );
+    assert_eq!(user_version_at(&bak), from);
+    assert!(!sqlite_columns(&bak, "tasks")
+        .iter()
+        .any(|c| c == "finished_at"));
+    let key: String = rusqlite::Connection::open(&bak)
+        .unwrap()
+        .query_row("SELECT key FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(key, "old-1");
+    assert!(!stale.exists(), "one copy is kept, the newest");
+    for f in &not_ours {
+        assert_eq!(std::fs::read(f).unwrap(), b"keep");
+    }
+    assert!(!dir
+        .path()
+        .join(format!("state.db.schema-{from}.bak.tmp"))
+        .exists());
+
+    // Opening it again copies nothing.
+    let copy = std::fs::read(&bak).unwrap();
+    drop(Db::open(&path).unwrap());
+    assert_eq!(std::fs::read(&bak).unwrap(), copy);
+    assert!(!schema::migration_backup_path(&path, CURRENT_SCHEMA_VERSION).exists());
+
+    // The older atr now refuses the db and names the copy to put back.
+    let err = Db::open_as_schema(&path, from, Newer::Refuse)
+        .err()
+        .expect("refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&schema::restore_command(&bak, &path)), "{msg}");
+    assert!(msg.contains("stop the services"), "{msg}");
+}
+
+#[test]
+fn a_new_db_is_not_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    drop(Db::open(&path).unwrap());
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".bak"))
+        .collect();
+    assert!(names.is_empty(), "{names:?}");
+}
+
+/// No copy, no migration: the db stays at the schema the older atr reads.
+#[test]
+fn migration_does_not_start_when_the_copy_cannot_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let from = CURRENT_SCHEMA_VERSION - 1;
+    db_at_schema(&path, from);
+    // The copy is written to `<copy>.tmp` first; a folder with a file in it
+    // cannot be replaced by one.
+    let tmp = dir.path().join(format!("state.db.schema-{from}.bak.tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("in-the-way"), b"x").unwrap();
+
+    let err = Db::open(&path).err().expect("no copy, no migration");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("cannot back up")
+            && msg.contains(&format!("from schema {from} to {CURRENT_SCHEMA_VERSION}"))
+            && msg.contains("nothing was changed"),
+        "{msg}"
+    );
+    assert_eq!(user_version_at(&path), from);
+    assert!(!sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "finished_at"));
+    assert!(!schema::migration_backup_path(&path, from).exists());
+
+    // With the way clear the same db migrates.
+    std::fs::remove_dir_all(&tmp).unwrap();
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+    assert_eq!(
+        user_version_at(&schema::migration_backup_path(&path, from)),
+        from
+    );
+}
+
+/// Two processes that start on the same db after an upgrade (the service
+/// and a command): the db is migrated once, and the copy is the db from
+/// before the migration, not one caught half way through it.
+#[test]
+fn openers_that_start_together_migrate_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let from = CURRENT_SCHEMA_VERSION - 1;
+    db_at_schema(&path, from);
+    let start = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let (path, start) = (path.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                let db = Db::open(&path).unwrap();
+                db.get_task("old-1").unwrap().unwrap().status
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), "done");
+    }
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    let bak = schema::migration_backup_path(&path, from);
+    assert_eq!(user_version_at(&bak), from);
+    assert!(!sqlite_columns(&bak, "tasks")
+        .iter()
+        .any(|c| c == "finished_at"));
+}
+
+/// A step that fails leaves the db at the schema it had, not between two.
+#[test]
+fn a_failed_step_leaves_the_schema_it_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let from = CURRENT_SCHEMA_VERSION - 2;
+    db_at_schema(&path, from);
+    {
+        // Step 10 reads `runs.ended`; without `runs` it fails after step 9
+        // has made its table.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute("DROP TABLE runs", []).unwrap();
+    }
+    assert!(Db::open(&path).is_err());
+    assert_eq!(user_version_at(&path), from);
+    assert!(
+        !sqlite_has_table(&path, "hub_baseline"),
+        "step 9 was rolled back with step 10"
+    );
+    assert!(!sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "finished_at"));
+}
