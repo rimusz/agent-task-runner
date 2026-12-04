@@ -9,7 +9,7 @@
 //! the atr repo too but has GitHub intake off. The hub host's own
 //! `[[repo]] atr` still lists the intake label `atr:code`.
 
-use atr::hub::{placement, router, Env, Hub, RealActions, RealGh, RealStatus};
+use atr::hub::{placement, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -156,6 +156,7 @@ async fn hub_tick(hub: &Node, memos: &Arc<Memos>, gh: &Gh, intake: bool) {
             },
             memo: &memos.placement,
             router_memo: &memos.router,
+            gh_seen: GhSeen::default(),
         };
         if intake {
             h.intake_tick().unwrap();
@@ -374,4 +375,182 @@ status_url = "{rsmbp}"
     assert_eq!(nixer_worker(21), w21);
     atr::github::poll_once(&rsmbp.shared).await.unwrap();
     assert!(task_keys(&rsmbp, 21).is_empty());
+}
+
+/// Wakes the fake tincan recorded (one `ask` argv line per call) and its log.
+fn tincan_wakes(tincan: &Path) -> (usize, String) {
+    let log = std::fs::read_to_string(format!("{}.log", tincan.display())).unwrap_or_default();
+    (log.lines().filter(|l| *l == "ask").count(), log)
+}
+
+/// #233: GitHub has merged or closed the issue, but a worker label, an intake
+/// label and a worker task are still around. The hub claims nothing, adopts
+/// nothing, edits nothing and wakes nobody; an open issue beside them still
+/// gets its end-wake. Real `/status` over HTTP, real `gh` and `tincan`
+/// wrappers against the stubs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merged_and_closed_issues_get_no_claim_no_adoption_and_no_wake() {
+    std::env::set_var("ATR_PLAN_USAGE", "off");
+    let root = tempfile::tempdir().unwrap();
+    let gh = install_gh(root.path());
+    let tincan = root.path().join("tincan");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &tincan,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tincan, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let m1 = node(
+        root.path(),
+        "m1",
+        &gh,
+        true,
+        &format!(
+            "[[repo]]\nname = \"nixer-app\"\npath = \"{{dir}}/nixer-app\"\ngithub = \"{NIXER}\"\nlabel = \"atr:m1,atr:m1:ios,atr:m1:android\"\n"
+        ),
+    )
+    .await;
+    let hub = node(
+        root.path(),
+        "mini",
+        &gh,
+        true,
+        &format!(
+            r#"[[repo]]
+name = "nixer-app"
+path = "{{dir}}/nixer-app"
+github = "{NIXER}"
+label = "atr:mini,atr:mini:ios,atr:mini:android"
+[hub]
+enabled = true
+repos = ["nixer-app"]
+intake_labels = ["atr:go", "atr:code"]
+coding_labels = ["atr:code"]
+placement = false
+[hub.router]
+enabled = false
+[hub.allowed_workers]
+nixer-app = ["m1"]
+[notify.tincan]
+enabled = true
+bin = "{tincan}"
+[[worker]]
+name = "mini"
+local = true
+[[worker]]
+name = "m1"
+status_url = "{m1}"
+"#,
+            tincan = tincan.display(),
+            m1 = m1.status_url,
+        ),
+    )
+    .await;
+    let memos = Arc::new(Memos {
+        placement: placement::Memo::new(),
+        router: router::Memo::new(),
+    });
+    let lanes = |n: i64| hub.shared.db.hub_lanes_for(NIXER, n).unwrap();
+    let event_kinds = |n: i64| -> Vec<String> {
+        hub.shared
+            .db
+            .hub_events_for(NIXER, n)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    };
+    // A task as a dispatcher leaves it on m1: a proof lane key, stopped.
+    let leftover = |n: i64| {
+        let key = format!("nixer-app-{n}-android");
+        let repo = root.path().join("m1/nixer-app");
+        m1.shared
+            .db
+            .upsert_task(&key, repo.to_str().unwrap(), Some(n))
+            .unwrap();
+        m1.shared.db.set_status(&key, "needs_attention").unwrap();
+    };
+
+    // #30: claimed while open, acked by m1, then merged with the worker
+    // label and the task still there.
+    gh.seed(NIXER, 30, "atr:code");
+    hub_tick(&hub, &memos, &gh, true).await;
+    assert_eq!(gh.labels(NIXER, 30), vec!["atr:m1"]);
+    atr::github::poll_once(&m1.shared).await.unwrap();
+    assert_eq!(task_keys(&m1, 30), vec!["nixer-app-30"]);
+    hub_tick(&hub, &memos, &gh, false).await;
+    assert_eq!(lanes(30).len(), 1);
+    assert_eq!(lanes(30)[0].task_key, "nixer-app-30");
+    gh.run(&["close", NIXER, "30", "merged"]);
+
+    // #31: a merged PR the hub never knew: lane label, intake label and a
+    // stopped task on m1. #32: a closed issue that still has an intake label.
+    gh.seed(NIXER, 31, "atr:go,atr:m1:android");
+    gh.run(&["close", NIXER, "31", "merged"]);
+    leftover(31);
+    gh.seed(NIXER, 32, "atr:code");
+    gh.run(&["close", NIXER, "32"]);
+    // #33: open, with the same kind of stopped task. This one is owed a wake.
+    gh.seed(NIXER, 33, "bug");
+    leftover(33);
+
+    for _ in 0..2 {
+        hub_tick(&hub, &memos, &gh, false).await;
+        hub_tick(&hub, &memos, &gh, true).await;
+        atr::github::poll_once(&m1.shared).await.unwrap();
+        atr::github::poll_once(&hub.shared).await.unwrap();
+    }
+
+    // The open cycle of the merged issue is gone, with one event and no edit.
+    assert!(lanes(30).is_empty(), "{:?}", lanes(30));
+    assert_eq!(event_kinds(30), vec!["issue_closed"]);
+    assert_eq!(gh.labels(NIXER, 30), vec!["atr:m1"]);
+    // Nothing was recorded, claimed or started for the other two.
+    for n in [31, 32] {
+        assert!(lanes(n).is_empty(), "#{n}: {:?}", lanes(n));
+        assert!(event_kinds(n).is_empty(), "#{n}");
+        assert!(hub.shared.db.hub_wake(NIXER, n).unwrap().is_none());
+        assert!(
+            task_keys(&hub, n).is_empty(),
+            "#{n} started on the hub host"
+        );
+    }
+    assert_eq!(gh.labels(NIXER, 31), vec!["atr:go", "atr:m1:android"]);
+    assert_eq!(gh.labels(NIXER, 32), vec!["atr:code"]);
+    assert_eq!(task_keys(&m1, 31), vec!["nixer-app-31-android"]);
+    assert!(task_keys(&m1, 32).is_empty());
+
+    // Exactly one wake went out, and it is the open issue's.
+    let open = lanes(33);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].state, "failed");
+    let (count, log) = tincan_wakes(&tincan);
+    assert_eq!(count, 1, "{log}");
+    assert!(log.contains(&format!("{NIXER}#33 failed")), "{log}");
+    for n in [30, 31, 32] {
+        assert!(
+            !log.contains(&format!("{NIXER}#{n} ")),
+            "woke for #{n}: {log}"
+        );
+    }
+    // The merged and closed issues were never edited or commented on.
+    let gh_log = std::fs::read_to_string(root.path().join("gh-state/gh.log")).unwrap();
+    for n in [31, 32] {
+        for verb in ["edit", "comment"] {
+            assert!(
+                !gh_log.contains(&format!("issue {verb} {n} ")),
+                "#{n} got an `issue {verb}`: {gh_log}"
+            );
+        }
+    }
+    assert_eq!(
+        gh_log.matches("issue edit 30 ").count(),
+        1,
+        "only the claim edited #30: {gh_log}"
+    );
 }

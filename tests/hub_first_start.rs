@@ -178,12 +178,32 @@ fn lanes(hub: &Shared, issue: i64) -> Vec<atr::db::HubLane> {
     hub.db.hub_lanes_for(REPO, issue).unwrap()
 }
 
+/// Make `issue` an open issue on the fake GitHub. The hub adopts a task only
+/// once GitHub says its issue is open (#233), and the fake `gh` answers
+/// `issue view` only for issues it holds.
+fn open_issue(gh: &Path, issue: i64) {
+    let out = std::process::Command::new(gh)
+        .args(["seed", REPO, &issue.to_string(), "bug"])
+        .output()
+        .expect("fake gh");
+    assert!(
+        out.status.success(),
+        "gh seed {issue}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hub_on_an_empty_state_db_does_not_wake_for_what_its_worker_already_holds() {
     std::env::set_var("ATR_PLAN_USAGE", "off");
     let root = tempfile::tempdir().unwrap();
     let gh_bin = install(root.path(), "fake-gh-hub.sh", "gh");
     let tincan = install(root.path(), "fake-tincan.sh", "tincan");
+    // Every issue a task below belongs to is open on GitHub, so only the
+    // first-start record decides what is adopted.
+    for issue in [343, 344, 345, 363, 400, 401] {
+        open_issue(&gh_bin, issue);
+    }
 
     let m1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let m1_addr = m1_l.local_addr().unwrap().to_string();

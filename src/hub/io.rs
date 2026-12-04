@@ -99,6 +99,34 @@ pub(super) fn parse_hub_issue_view(raw: &[u8]) -> Result<Option<HubIssue>> {
     }))
 }
 
+/// `gh issue view --json number,state` answers for a pull request number
+/// too (`MERGED` there), so one call tells all three states apart.
+pub(super) fn gh_state_args(repo: &str, issue: i64) -> Vec<String> {
+    let n = issue.to_string();
+    [
+        "issue",
+        "view",
+        &n,
+        "--repo",
+        repo,
+        "--json",
+        "number,state",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub(super) fn parse_gh_state(raw: &[u8]) -> Result<GhState> {
+    let r: RawIssue = serde_json::from_slice(raw)?;
+    match r.state.trim().to_ascii_uppercase().as_str() {
+        "OPEN" => Ok(GhState::Open),
+        "CLOSED" => Ok(GhState::Closed),
+        "MERGED" => Ok(GhState::Merged),
+        other => anyhow::bail!("unknown issue state {other:?}"),
+    }
+}
+
 /// Issues first, then PRs. Same number (shared GitHub number space) keeps
 /// the first title and the union of labels.
 pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec<HubIssue> {
@@ -161,6 +189,11 @@ impl GhApi for RealGh<'_> {
         .collect();
         let out = self.run(repo, &issue_args)?;
         parse_hub_issue_view(&out).context("parse gh issue view")
+    }
+
+    fn state(&self, repo: &str, issue: i64) -> Result<GhState> {
+        let out = self.run(repo, &gh_state_args(repo, issue))?;
+        parse_gh_state(&out).context("parse gh issue view state")
     }
 
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()> {

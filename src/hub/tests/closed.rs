@@ -1,0 +1,528 @@
+//! #233: the hub leaves merged and closed GitHub issues/PRs alone. It does not
+//! claim, adopt, retry, move, expire or end-wake them, and an open cycle whose
+//! issue is merged or closed later is dropped without a word.
+
+use super::*;
+
+/// Kinds of the hub events recorded for one issue.
+fn event_kinds(r: &Rig, n: i64) -> Vec<String> {
+    r.db.hub_events_for(REPO, n)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect()
+}
+
+/// Make the "GitHub has it closed" answer for one issue `mins` old.
+fn age_closed_note(r: &Rig, n: i64, mins: i64) {
+    let at = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_mins(mins))
+        .unwrap();
+    let conn = rusqlite::Connection::open(r._dir.path().join("s.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE hub_notes SET at = ?1 WHERE repo = ?2 AND issue = ?3 AND kind = 'gh_closed'",
+            rusqlite::params![crate::rfc3339::millis(at), REPO, n],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no closed note for #{n}");
+}
+
+fn fresh(mut t: Value) -> Value {
+    t["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
+    t
+}
+
+/// Nothing happened: no row, no wake (sent or recorded), no retry, no edit.
+fn assert_untouched(r: &Rig, n: i64, edits: usize) {
+    assert!(r.lanes(n).is_empty(), "{:?}", r.lanes(n));
+    assert!(
+        r.act.wakes.lock().unwrap().is_empty(),
+        "{:?}",
+        r.act.wakes.lock().unwrap()
+    );
+    assert_eq!(r.db.hub_wake(REPO, n).unwrap(), None);
+    assert!(r.act.retries.lock().unwrap().is_empty());
+    assert_eq!(r.gh.edits.lock().unwrap().len(), edits, "GitHub was edited");
+    assert!(r.gh.comments.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_task_left_on_a_worker_for_a_merged_or_closed_pr_is_not_adopted_and_wakes_nobody() {
+    for state in [GhState::Merged, GhState::Closed] {
+        let r = rig("");
+        // The #363 shape: the PR is merged, a worker label and an intake
+        // label are still on it, and the worker's task for it started hours
+        // later and went `needs_attention`.
+        r.gh.pr(REPO, 363, &["atr:m1:android", "atr:go"], "710ff767");
+        r.gh.close(363, state);
+        r.st.set(
+            "m1",
+            Some(status(
+                &[],
+                vec![task("nixer-app-363-android", 363, "needs_attention", "")],
+            )),
+        );
+        for _ in 0..3 {
+            r.hub().outcome_tick().unwrap();
+            r.hub().outcome_tick_pushed().unwrap();
+            assert_eq!(r.hub().intake_tick().unwrap(), 0, "{state:?}: claimed");
+        }
+        assert_untouched(&r, 363, 0);
+        assert_eq!(
+            r.gh.labels(363),
+            vec!["atr:go", "atr:m1:android"],
+            "labels of a closed PR are left alone"
+        );
+        assert!(event_kinds(&r, 363).is_empty(), "nothing was open to drop");
+        assert_eq!(
+            r.gh.state_calls(363),
+            1,
+            "{state:?}: GitHub is asked once, then the answer is remembered"
+        );
+
+        // After the recheck window GitHub is asked again. Still not open:
+        // still nothing.
+        age_closed_note(&r, 363, CLOSED_RECHECK_MINS + 1);
+        r.hub().outcome_tick().unwrap();
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(r.gh.state_calls(363), 2);
+        assert_untouched(&r, 363, 0);
+
+        // Reopened: once the window has passed the task is followed like any
+        // other, and its end-wake goes out.
+        r.gh.reopen(363);
+        r.hub().outcome_tick().unwrap();
+        assert!(r.lanes(363).is_empty(), "inside the window: not asked");
+        age_closed_note(&r, 363, CLOSED_RECHECK_MINS + 1);
+        r.hub().outcome_tick().unwrap();
+        let lanes = r.lanes(363);
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        assert_eq!(lanes[0].state, "failed");
+        let wakes = r.act.wakes.lock().unwrap().clone();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].1.contains("#363 failed"), "{}", wakes[0].1);
+    }
+}
+
+#[test]
+fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
+    // The #343..#347 shape: both lanes finished (one failed) inside the
+    // freshness window, and the PR has merged since.
+    let r = rig("");
+    r.gh.pr(REPO, 345, &["atr:mini:ios"], "abc1234");
+    r.gh.close(345, GhState::Merged);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![fresh(cli_task(
+                "mini-345-abc1234-ios",
+                "nixer-app",
+                "failed",
+                "failed",
+            ))],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![fresh(cli_task(
+                "m1pro-345-abc1234-android",
+                "nixer-app",
+                "waiting",
+                "success",
+            ))],
+        )),
+    );
+    for _ in 0..3 {
+        r.hub().outcome_tick().unwrap();
+        r.hub().outcome_tick_pushed().unwrap();
+    }
+    assert_untouched(&r, 345, 0);
+    assert_eq!(r.gh.state_calls(345), 1);
+
+    // The same two tasks on an open PR are adopted and wake once.
+    let r = rig("");
+    r.gh.pr(REPO, 345, &["atr:mini:ios"], "abc1234");
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![fresh(cli_task(
+                "mini-345-abc1234-ios",
+                "nixer-app",
+                "failed",
+                "failed",
+            ))],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    assert_eq!(
+        r.gh.state_calls(345),
+        1,
+        "adopt, the open-cycle sweep, the fail step and the wake share one read"
+    );
+}
+
+#[test]
+fn an_open_cycle_whose_pr_merges_is_dropped_without_retry_move_or_wake() {
+    let r = rig("");
+    two_lane_issue(&r, 11);
+    // ios on mini (local), android on m1 (remote), both running.
+    r.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-11-ios"],
+            vec![task("nixer-app-11-ios", 11, "running", "")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-11-android"],
+            vec![task("nixer-app-11-android", 11, "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.lanes(11).len(), 2);
+    assert!(event_kinds(&r, 11).is_empty());
+    let edits = r.gh.edits.lock().unwrap().len();
+    let labels = r.gh.labels(11);
+
+    // The PR merges. Both tasks then fail on the workers: a local retry and
+    // a move off m1 would be due, and after them the end-wake.
+    r.gh.close(11, GhState::Merged);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-11-ios", 11, "failed", "failed")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-11-android", 11, "needs_attention", "")],
+        )),
+    );
+    let asked = r.gh.state_calls(11);
+    r.hub().outcome_tick().unwrap();
+    assert_untouched(&r, 11, edits);
+    assert_eq!(r.gh.labels(11), labels, "labels of a merged PR stay");
+    let events = r.db.hub_events_for(REPO, 11).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (events[0].kind.as_str(), events[0].detail.as_str()),
+        ("issue_closed", "merged")
+    );
+    assert_eq!(r.gh.state_calls(11), asked + 1);
+
+    // Nothing comes back: the task still on m1 is not adopted, the leftover
+    // worker labels start no claim, and GitHub is not asked again.
+    for _ in 0..3 {
+        r.hub().outcome_tick().unwrap();
+        r.hub().outcome_tick_pushed().unwrap();
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    }
+    assert_untouched(&r, 11, edits);
+    assert_eq!(event_kinds(&r, 11), vec!["issue_closed"]);
+    assert_eq!(r.gh.state_calls(11), asked + 1);
+    // The workers are free for the next issue.
+    r.gh.issue(REPO, 12, &["atr:code"]);
+    r.st.set("mini", Some(status(&[], vec![])));
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+}
+
+#[test]
+fn a_closed_issue_is_not_retried_or_moved_between_scheduled_polls() {
+    // A worker's pushed report starts a pass that does not sweep open cycles;
+    // the retry/move step asks GitHub itself.
+    let r = rig("");
+    two_lane_issue(&r, 13);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-13-ios", 13, "failed", "failed")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-13-android", 13, "failed", "failed")],
+        )),
+    );
+    let edits = r.gh.edits.lock().unwrap().len();
+    r.gh.close(13, GhState::Closed);
+    r.hub().outcome_tick_pushed().unwrap();
+    assert_untouched(&r, 13, edits);
+    let events = r.db.hub_events_for(REPO, 13).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        (events[0].kind.as_str(), events[0].detail.as_str()),
+        ("issue_closed", "closed")
+    );
+}
+
+#[test]
+fn an_unacked_lane_of_a_closed_issue_is_not_reassigned_and_nobody_is_told() {
+    let r = rig("");
+    two_lane_issue(&r, 21);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-21-ios", 21, "waiting", "success")],
+        )),
+    );
+    // m1 never shows a task for android; past the ack timeout the lane would
+    // move to mini and the notify agent would be told.
+    backdate(&r, 21, "android", 400);
+    let edits = r.gh.edits.lock().unwrap().len();
+    r.gh.close(21, GhState::Closed);
+    r.hub().outcome_tick_pushed().unwrap();
+    assert_untouched(&r, 21, edits);
+    assert_eq!(event_kinds(&r, 21), vec!["issue_closed"]);
+}
+
+#[test]
+fn a_stale_cycle_of_a_merged_pr_is_dropped_not_expired() {
+    let r = rig("cycle_max_age = \"1h\"");
+    two_lane_issue(&r, 353);
+    r.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-353-ios"],
+            vec![task("nixer-app-353-ios", 353, "running", "")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-353-android"],
+            vec![task("nixer-app-353-android", 353, "running", "")],
+        )),
+    );
+    backdate(&r, 353, "ios", 3700);
+    backdate(&r, 353, "android", 3700);
+    let edits = r.gh.edits.lock().unwrap().len();
+    let labels = r.gh.labels(353);
+    r.gh.close(353, GhState::Merged);
+    // A pushed pass: only the expiry step itself can notice.
+    r.hub().outcome_tick_pushed().unwrap();
+    assert_untouched(&r, 353, edits);
+    assert_eq!(r.gh.labels(353), labels, "expiry must not take labels off");
+    assert_eq!(event_kinds(&r, 353), vec!["issue_closed"]);
+}
+
+#[test]
+fn a_wake_still_owed_when_the_pr_merges_is_never_sent() {
+    // The #363 wake record: the cycle had its verdict, tincan kept failing,
+    // and the PR was merged before a send got through.
+    let r = rig("");
+    r.gh.issue(REPO, 15, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-15", 15, "needs_attention", "")],
+        )),
+    );
+    *r.act.fail_wake.lock().unwrap() = true;
+    // First pass: the local retry. Second: finally failed, one send fails.
+    r.hub().outcome_tick().unwrap();
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        r.db.hub_wake(REPO, 15).unwrap(),
+        Some(("pending".to_string(), 1))
+    );
+    let edits = r.gh.edits.lock().unwrap().len();
+
+    r.gh.close(15, GhState::Merged);
+    *r.act.fail_wake.lock().unwrap() = false;
+    for _ in 0..3 {
+        r.hub().outcome_tick().unwrap();
+        r.hub().outcome_tick_pushed().unwrap();
+    }
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    assert_eq!(r.db.hub_wake(REPO, 15).unwrap(), None);
+    assert!(r.lanes(15).is_empty());
+    assert_eq!(r.gh.edits.lock().unwrap().len(), edits);
+    assert_eq!(event_kinds(&r, 15), vec!["issue_closed"]);
+}
+
+#[test]
+fn a_finished_cycle_stays_as_history_when_its_issue_closes_afterwards() {
+    let r = rig("");
+    r.gh.issue(REPO, 16, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-16", 16, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    let asked = r.gh.state_calls(16);
+
+    r.gh.close(16, GhState::Closed);
+    for _ in 0..3 {
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    }
+    assert_eq!(r.lanes(16).len(), 1, "the finished row is kept");
+    assert_eq!(r.db.hub_wake(REPO, 16).unwrap().unwrap().0, "sent");
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    assert_eq!(
+        r.gh.state_calls(16),
+        asked,
+        "a settled cycle costs no GitHub read"
+    );
+    assert!(event_kinds(&r, 16).is_empty());
+}
+
+#[test]
+fn when_github_does_not_answer_nothing_is_adopted_and_no_claimed_wake_is_lost() {
+    let r = rig("");
+    *r.gh.fail_state.lock().unwrap() = true;
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-347-android", 347, "needs_attention", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    r.hub().outcome_tick().unwrap();
+    assert_untouched(&r, 347, 0);
+    assert_eq!(r.gh.state_calls(347), 2, "asked again on every pass");
+    assert!(
+        r.db.hub_note_at(REPO, 347, "gh_closed", "")
+            .unwrap()
+            .is_none(),
+        "no answer is not a closed answer"
+    );
+
+    // A cycle the hub claimed itself goes on as before: retried once, then
+    // its end-wake is sent.
+    r.gh.issue(REPO, 15, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-15", 15, "failed", "failed")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(*r.act.retries.lock().unwrap(), vec!["nixer-app-15"]);
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0].1.contains("#15 failed"), "{}", wakes[0].1);
+    assert_eq!(r.lanes(15).len(), 1);
+
+    // GitHub answers again: the waiting task is adopted on the next pass.
+    *r.gh.fail_state.lock().unwrap() = false;
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.lanes(347).len(), 1);
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn real_gh_tells_open_closed_and_merged_apart_in_one_call() {
+    use super::super::io::{gh_state_args, parse_gh_state};
+    assert_eq!(
+        gh_state_args("acme/nixer-app", 363),
+        [
+            "issue",
+            "view",
+            "363",
+            "--repo",
+            "acme/nixer-app",
+            "--json",
+            "number,state"
+        ]
+    );
+    let parse = |s: &str| parse_gh_state(s.as_bytes());
+    assert_eq!(
+        parse(r#"{"number":1,"state":"OPEN"}"#).unwrap(),
+        GhState::Open
+    );
+    assert_eq!(
+        parse(r#"{"number":1,"state":"CLOSED"}"#).unwrap(),
+        GhState::Closed
+    );
+    assert_eq!(
+        parse(r#"{"number":1,"state":"merged"}"#).unwrap(),
+        GhState::Merged
+    );
+    assert!(parse(r#"{"number":1}"#).is_err(), "no state is not open");
+    assert!(parse(r#"{"number":1,"state":"DRAFT"}"#).is_err());
+    assert!(parse("not json").is_err());
+
+    // Through the real `gh` wrapper: a pull request number is answered by
+    // `issue view` too, and a failing gh is an error, never "closed".
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+  "issue view 350") printf '%s\n' '{"number":350,"state":"OPEN"}' ;;
+  "issue view 351") printf '%s\n' '{"number":351,"state":"MERGED"}' ;;
+  "issue view 352") printf '%s\n' '{"number":352,"state":"CLOSED"}' ;;
+  *) echo "HTTP 502" >&2; exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&gh).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&gh, p).unwrap();
+    }
+    let cfg = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"claude\"\nkind=\"claude\"\ncli=\"/bin/true\"\n",
+    )
+    .unwrap();
+    let api = RealGh {
+        cfg: &cfg,
+        config_path: &dir.path().join("config.toml"),
+        gh: gh.display().to_string(),
+    };
+    assert_eq!(api.state("acme/nixer-app", 350).unwrap(), GhState::Open);
+    assert_eq!(api.state("acme/nixer-app", 351).unwrap(), GhState::Merged);
+    assert_eq!(api.state("acme/nixer-app", 352).unwrap(), GhState::Closed);
+    assert!(api.state("acme/nixer-app", 353).is_err());
+}
+
+#[test]
+fn a_touched_note_keeps_one_row_and_moves_its_time() {
+    let r = rig("");
+    assert_eq!(r.db.hub_note_at(REPO, 9, "gh_closed", "").unwrap(), None);
+    r.db.hub_note_touch(REPO, 9, "gh_closed", "").unwrap();
+    age_closed_note(&r, 9, 30);
+    let old = r.db.hub_note_at(REPO, 9, "gh_closed", "").unwrap().unwrap();
+    r.db.hub_note_touch(REPO, 9, "gh_closed", "").unwrap();
+    let new = r.db.hub_note_at(REPO, 9, "gh_closed", "").unwrap().unwrap();
+    assert!(new > old, "{old} -> {new}");
+    // Another issue, kind or signature is another note.
+    assert_eq!(r.db.hub_note_at(REPO, 10, "gh_closed", "").unwrap(), None);
+    assert_eq!(
+        r.db.hub_note_at(REPO, 9, "class_release", "").unwrap(),
+        None
+    );
+    assert!(r.db.hub_noted(REPO, 9, "gh_closed", "").unwrap());
+}

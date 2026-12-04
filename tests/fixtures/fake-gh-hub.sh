@@ -6,12 +6,20 @@
 # State: $ATR_FAKE_GH_STATE, else gh-state/ next to this script.
 #   <state>/<owner>__<repo>/<N>.labels   one label per line
 #   <state>/<owner>__<repo>/<N>.title    optional
+#   <state>/<owner>__<repo>/<N>.state    optional: CLOSED or MERGED (absent = OPEN)
 #   <state>/gh.log                       every invocation
 #   <state>/comments.log                 `issue comment` bodies
 #
 # Helpers (not gh commands):
-#   fake-gh-hub.sh seed <owner/repo> <N> <label[,label...]> [title]
+#   fake-gh-hub.sh seed <owner/repo> <N> <label[,label...]> [title] [closed|merged]
+#                                  (with a state: created already closed or merged)
+#   fake-gh-hub.sh close <owner/repo> <N> [merged]   close it, or merge it;
+#                                                    like GitHub, labels stay
+#   fake-gh-hub.sh reopen <owner/repo> <N>
 #   fake-gh-hub.sh show
+#
+# Like gh, `issue list` returns open issues only, and `issue view` reports
+# `state` (OPEN, CLOSED or MERGED) for any number.
 set -euo pipefail
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -53,11 +61,15 @@ labels_json() {
   printf '[%s]' "$out"
 }
 
+state_of() {
+  if [[ -f "$1/$2.state" ]]; then cat "$1/$2.state"; else printf 'OPEN'; fi
+}
+
 issue_json() {
   local dir="$1" n="$2" title="issue $2"
   if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
-  printf '{"number":%s,"title":"%s","body":"dummy task","state":"OPEN","labels":%s}' \
-    "$n" "$title" "$(labels_json "$dir/$n.labels")"
+  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","labels":%s}' \
+    "$n" "$title" "$(state_of "$dir" "$n")" "$(labels_json "$dir/$n.labels")"
 }
 
 cmd="${1:-}"
@@ -66,8 +78,30 @@ sub="${2:-}"
 if [[ "$cmd" == "seed" ]]; then
   dir=$(repo_dir "$2")
   mkdir -p "$dir"
+  # State first: a poll between the two writes must not see it open.
+  case "${6:-}" in
+    merged) printf 'MERGED' > "$dir/$3.state" ;;
+    closed) printf 'CLOSED' > "$dir/$3.state" ;;
+    *) rm -f "$dir/$3.state" ;;
+  esac
   printf '%s\n' "$4" | tr ',' '\n' > "$dir/$3.labels"
   if [[ -n "${5:-}" ]]; then printf '%s' "$5" > "$dir/$3.title"; fi
+  exit 0
+fi
+
+if [[ "$cmd" == "close" || "$cmd" == "reopen" ]]; then
+  dir=$(repo_dir "$2")
+  if [[ ! -f "$dir/$3.labels" ]]; then
+    echo "fake-gh-hub: no issue $3" >&2
+    exit 1
+  fi
+  if [[ "$cmd" == "reopen" ]]; then
+    rm -f "$dir/$3.state"
+  elif [[ "${4:-}" == "merged" ]]; then
+    printf 'MERGED' > "$dir/$3.state"
+  else
+    printf 'CLOSED' > "$dir/$3.state"
+  fi
   exit 0
 fi
 
@@ -75,7 +109,8 @@ if [[ "$cmd" == "show" ]]; then
   for f in "$STATE"/*/*.labels; do
     [[ -e "$f" ]] || continue
     repo=$(basename "$(dirname "$f")" | sed 's|__|/|')
-    printf '%s#%s: %s\n' "$repo" "$(basename "$f" .labels)" "$(paste -sd, "$f")"
+    n=$(basename "$f" .labels)
+    printf '%s#%s [%s]: %s\n' "$repo" "$n" "$(state_of "$(dirname "$f")" "$n")" "$(paste -sd, "$f")"
   done
   exit 0
 fi
@@ -86,8 +121,11 @@ if [[ "$cmd" == "issue" && "$sub" == "list" ]]; then
   out=""
   for f in "$dir"/*.labels; do
     [[ -e "$f" ]] || continue
+    n=$(basename "$f" .labels)
+    # gh lists open issues unless asked otherwise; atr always asks for open.
+    if [[ "$(state_of "$dir" "$n")" != "OPEN" ]]; then continue; fi
     if has_label "$f" "$label"; then
-      out="$out${out:+,}$(issue_json "$dir" "$(basename "$f" .labels)")"
+      out="$out${out:+,}$(issue_json "$dir" "$n")"
     fi
   done
   printf '[%s]\n' "$out"

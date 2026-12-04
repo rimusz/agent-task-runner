@@ -342,6 +342,35 @@ impl Db {
         Ok(())
     }
 
+    /// Record a hub note, or move its time to now when it is already there.
+    pub fn hub_note_touch(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, issue, kind, sig) DO UPDATE SET at = excluded.at",
+            params![repo, issue, kind, sig, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// When this hub note was last written, if ever.
+    pub fn hub_note_at(
+        &self,
+        repo: &str,
+        issue: i64,
+        kind: &str,
+        sig: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT at FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+                params![repo, issue, kind, sig],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
     /// Store the latest report of one worker. An empty `last_event` keeps the
     /// one already recorded (a plain heartbeat carries no task report).
     pub fn hub_record_heartbeat(&self, h: &HubHeartbeat) -> Result<()> {

@@ -247,6 +247,8 @@ And the hub still polls each worker's `/status` every `status_poll_interval` (de
 
 The hub also records proof lanes it did not claim, when `/status` shows them. A lane is adopted when its current task is `needs_attention`, `running`, `queued`, or `held`, or when that task's `updated` (RFC 3339, on `/status` tasks) is at most 24 hours old. `failed`, `waiting`, and `done` without a recent `updated` are left alone: `/status` keeps them forever, and waking each one would replay history. The other lane of an adopted issue is recorded in the same pass, so a parked success sits next to a `needs_attention` sibling.
 
+A task whose issue or pull request is merged or closed on GitHub is not adopted (see [Merged and closed issues](#merged-and-closed-issues)).
+
 Adopting does not edit GitHub, does not retry, and does not move the lane. The dispatcher already used `-rN`. A round of 2 or more is stored as already retried. A pass wake still waits until both iOS and Android have passed, so one observed success stays silent while the other lane is unseen or still running. A final fail does not wait. One wake is recorded, as for a claimed issue. A claim edit that fails afterwards restores the rows and the wake it replaced, so a later intake attempt cannot forget a wake already sent.
 
 ### First start on a new state db
@@ -260,6 +262,19 @@ The hub log says what it did: `hub: new state db; …`, then one `hub: first rea
 To adopt what the workers show now instead, start the hub once with `atr serve --role hub --import-history`. That is what a hub did up to 0.1.75: every task that is live or was updated in the last 24 hours opens a cycle and can send an end-wake. The flag also drops tasks already recorded as history. Use it for one start only, and do not put it in the service definition.
 
 A `state_db` that already holds hub cycles (a hub upgraded from 0.1.75 or older) is not treated as new: nothing is recorded for the workers in its config, and it keeps adopting as before.
+
+## Merged and closed issues
+
+The hub works only on issues and pull requests that are open on GitHub. For one that is merged or closed it does not claim, adopt, retry, move, reassign, expire or end-wake, and it tells the notify agent nothing.
+
+- **Claim.** Intake lists open issues and pull requests only. An intake label or a worker label (`atr:<worker>`, `atr:<worker>:ios`, `atr:<worker>:android`) left on a merged or closed one starts nothing.
+- **Adopt.** Before a task found on a worker's `/status` starts a record (see [Observed lanes](#observed-lanes)), the hub asks GitHub for the state of its issue with one `gh issue view <n> --json number,state` (that call also answers for a pull request number, with `MERGED`). Merged or closed: no record and so no wake, whatever state the task is in and however long it stays on the worker. The answer is kept for 10 minutes (`hub_notes`, kind `gh_closed`) and then asked again, so a task of a reopened issue is followed again.
+- **Open cycle.** On every `status_poll_interval` poll the hub asks GitHub once per open cycle. It also asks right before a retry, a move, an ack-timeout reassign or release, an expiry and the end-wake, so a pass started by a worker's report cannot act on a closed issue either. An issue costs at most one `gh` call per pass. When the answer is merged or closed the cycle is dropped: its lane rows and a wake still owed are deleted, one `issue_closed` event with `merged` or `closed` is written to `hub_events`, nobody is woken and GitHub is not edited (labels on the closed issue stay as they are). `atr hub cycles` no longer lists it, and its workers count as free again.
+- **Finished cycle.** A cycle that ended and sent its wake before the issue closed is history. It stays in `atr hub cycles --all` and costs no GitHub call.
+- **GitHub does not answer** (`gh` fails or times out). That is never read as closed. Nothing new is adopted until GitHub answers; a cycle the hub already holds goes on as before, including its retry, move and end-wake.
+- **The task on the worker.** The hub does not cancel or remove it. It stays on that host (`atr cancel <key>` there) and the hub ignores it.
+
+A reopened issue is claimed again when someone puts an intake label on it.
 
 ## Fail path
 
@@ -280,7 +295,7 @@ Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`) or,
 - when every lane has passed (a proof issue only once both the iOS and Android rows exist and both have passed), or
 - as soon as one lane has finally failed (after retry/move, or immediately for an observed lane, including `needs_attention`). Later results for the other lane do not ping again.
 
-Never on start, never mid-retry. The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
+Never on start, never mid-retry, and never for an issue or pull request that GitHub has merged or closed: that cycle is dropped without a wake (see [Merged and closed issues](#merged-and-closed-issues)). The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
 
 When the cycle ends (every lane passed, or a lane has finally failed) the hub removes the class label in one `gh issue edit` if that label is also an intake label, so a leftover `atr:test` or `atr:code` cannot start another claim. A class label that is not an intake label is left in place. A new claim of the same issue (Nixer re-applies an intake label after that removal) starts a new cycle and may wake again. The removal is recorded in `hub_notes` so a restart does not edit twice; the same table dedupes the multi-class comment. A 0.1.66 database ignores that table.
 

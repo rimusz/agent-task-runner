@@ -782,6 +782,10 @@ fn wording_helpers() {
         "open too long; the hub closed it"
     );
     assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
+    assert_eq!(
+        event_text("issue_closed", "merged"),
+        "no longer open on GitHub; the hub dropped it and woke nobody (merged)"
+    );
 
     assert_eq!(window_label("5h"), "5 hours");
     assert_eq!(window_label("weekly"), "7 days");

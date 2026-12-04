@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use std::sync::Mutex;
 
+mod closed;
+
 // ---- pure decisions -------------------------------------------------
 
 fn v(avail: Avail, load: usize) -> WorkerView {
@@ -536,6 +538,12 @@ struct MockGh {
     edits: Mutex<Vec<Edit>>,
     comments: Mutex<Vec<String>>,
     fail_edit: Mutex<bool>,
+    /// Issues GitHub has merged or closed. Anything else is open.
+    not_open: Mutex<HashMap<i64, GhState>>,
+    /// Every `state` lookup, by issue number.
+    state_calls: Mutex<Vec<i64>>,
+    /// GitHub does not answer `state`.
+    fail_state: Mutex<bool>,
 }
 
 impl MockGh {
@@ -579,6 +587,28 @@ impl MockGh {
         }
     }
 
+    /// Merge or close an issue. Like GitHub, its labels stay where they are.
+    fn close(&self, n: i64, state: GhState) {
+        self.not_open.lock().unwrap().insert(n, state);
+    }
+
+    fn reopen(&self, n: i64) {
+        self.not_open.lock().unwrap().remove(&n);
+    }
+
+    fn is_open(&self, n: i64) -> bool {
+        !self.not_open.lock().unwrap().contains_key(&n)
+    }
+
+    fn state_calls(&self, n: i64) -> usize {
+        self.state_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| **x == n)
+            .count()
+    }
+
     fn labels(&self, n: i64) -> Vec<String> {
         let mut l = self
             .issues
@@ -602,7 +632,8 @@ impl GhApi for MockGh {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(r, i)| r == repo && i.has(label))
+            // `gh ... list --state open`
+            .filter(|(r, i)| r == repo && i.has(label) && self.is_open(i.number))
             .map(|(_, i)| i.clone())
             .collect())
     }
@@ -613,8 +644,22 @@ impl GhApi for MockGh {
             .lock()
             .unwrap()
             .iter()
-            .find(|(r, i)| r == repo && i.number == issue)
+            .find(|(r, i)| r == repo && i.number == issue && self.is_open(issue))
             .map(|(_, i)| i.clone()))
+    }
+
+    fn state(&self, _: &str, issue: i64) -> Result<GhState> {
+        self.state_calls.lock().unwrap().push(issue);
+        if *self.fail_state.lock().unwrap() {
+            anyhow::bail!("github down");
+        }
+        Ok(self
+            .not_open
+            .lock()
+            .unwrap()
+            .get(&issue)
+            .copied()
+            .unwrap_or(GhState::Open))
     }
 
     fn edit(&self, repo: &str, n: i64, add: &[String], remove: &[String]) -> Result<()> {
@@ -772,6 +817,7 @@ impl Rig {
             },
             memo: &self.memo,
             router_memo: &self.router_memo,
+            gh_seen: GhSeen::default(),
         }
     }
 
@@ -2119,6 +2165,7 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
         },
         memo: &r.memo,
         router_memo: &r.router_memo,
+        gh_seen: GhSeen::default(),
     };
     hub.outcome_tick().unwrap();
     assert!(db2
@@ -2170,6 +2217,7 @@ fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
         },
         memo: &r.memo,
         router_memo: &r.router_memo,
+        gh_seen: GhSeen::default(),
     };
     hub.outcome_tick().unwrap();
     let a = r
