@@ -563,7 +563,8 @@ fn post_webhook(url: &str, payload: &Value) -> Result<()> {
     {
         Ok(_) => Ok(()),
         Err(e) => {
-            tracing::warn!("webhook {url} failed: {e}");
+            let task = payload.get("key").and_then(Value::as_str);
+            tracing::warn!(task, "webhook {url} failed: {e}");
             Ok(())
         }
     }

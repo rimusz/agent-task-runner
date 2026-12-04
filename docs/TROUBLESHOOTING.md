@@ -351,6 +351,8 @@ with it.
 
 Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
 
+Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=nixer-app-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
+
 ## 4. Service
 
 ```bash
