@@ -1337,13 +1337,11 @@ impl Hub<'_> {
     /// Drop every open cycle whose issue/PR was merged or closed since the
     /// last scheduled poll.
     fn drop_closed_cycles(&self) -> Result<()> {
-        let mut issues: Vec<(String, i64)> = Vec::new();
-        for l in self.db.hub_active_lanes()? {
-            if !issues.iter().any(|x| x.0 == l.repo && x.1 == l.issue) {
-                issues.push((l.repo, l.issue));
-            }
-        }
-        for (repo, issue) in issues {
+        // Every issue with lane rows and no finished wake, whatever state its
+        // lanes are in (#295): a cycle with only a passed observed lane waits
+        // for a second lane and would stay open forever. A cycle whose wake
+        // already went out is history and stays.
+        for (repo, issue) in self.db.hub_unwoken_issues()? {
             if let Err(e) = self.drop_if_closed(&repo, issue) {
                 tracing::warn!(%repo, issue, "hub closed-issue check failed: {e:#}");
             }
