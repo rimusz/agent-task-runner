@@ -6,22 +6,49 @@ use std::time::Duration;
 #[tokio::test]
 async fn fake_provider_that_dies_mid_run_is_not_left_running() {
     let h = Harness::with_providers(&[("claude", true, "die")], "127.0.0.1:0").await;
+    // The fake CLI prints and exits by itself, so every timer of the run
+    // gets a long budget: on a loaded host the 2s startup budget of the
+    // harness could end the run as `unavailable` before the script had
+    // started, and then no CLI died mid-run (#276).
+    let long = Duration::from_secs(120);
+    {
+        let mut cfg = h.shared.config.write().unwrap();
+        for p in &mut cfg.providers {
+            p.heartbeat_timeout = long;
+            p.run_timeout = long;
+            p.health.heartbeat_timeout = long;
+            p.health.startup_timeout = long;
+        }
+    }
     assert_eq!(
         h.submit("demo-die", "do the work"),
         atr::SubmitOutcome::Accepted
     );
-    h.wait_status(
-        "demo-die",
-        &["failed", "queued", "needs_attention", "waiting"],
-        8000,
-    )
+    // Wait for the run itself to be closed and the task to be out of
+    // `running`. A status alone does not say that: `queued` is also what the
+    // task is before its first run, so the old wait returned at once and the
+    // verdict came from a fixed sleep, which a loaded host outlasted with the
+    // first run still going. A task that is left running fails this wait.
+    h.wait_until("demo-die", 60_000, |h| {
+        let runs = h.shared.db.list_runs(Some("demo-die")).unwrap();
+        let task = h.shared.db.get_task("demo-die").unwrap().unwrap();
+        !runs.is_empty()
+            && runs.iter().all(|r| r.outcome.is_some())
+            && task.status != "running"
+            && !h.shared.inflight.lock().unwrap().contains_key("demo-die")
+    })
     .await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let t = h.shared.db.get_task("demo-die").unwrap().unwrap();
-    assert_ne!(
-        t.status, "running",
-        "runner must settle a CLI that exits mid-run; last={}",
-        t.result_text
+    let outcomes: Vec<Option<String>> = h
+        .shared
+        .db
+        .list_runs(Some("demo-die"))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.outcome)
+        .collect();
+    assert!(
+        outcomes.iter().any(|o| o.as_deref() == Some("failed")),
+        "the CLI's own exit must end the run, not a timer: {outcomes:?}"
     );
 }
 
