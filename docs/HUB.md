@@ -255,10 +255,10 @@ What it shows, in plain words:
 | `Up` (`idle` or `working`), `Draining`, `Paused`, `Busy` or `Needs attention` | `Draining`: the hub drains this worker (`atr worker drain`, `[[worker]] drain`); the hub says so in its answer to the worker's report. `Paused`: `atr pause` on this machine. `Busy`: the host gate (load or memory) holds new work. `Needs attention`: GitHub sign-in is failing here. |
 | atr version, running since | This process. |
 | Load, memory | The `host.compute` numbers that `/status` carries. |
-| Slots | `host.slots`: in use and maximum, in total and per type. |
-| Its hub, last heartbeat to the hub | `[hub_report]`: the hub's address and the last report the hub answered. `late: …` after three missed intervals (at least 90 seconds), `the hub is not answering; …` with the error when the last report failed, `this machine does not report to a hub` without `[hub_report]`. |
+| Slots | `host.slots`: in use and maximum, in total (coding plus testing) and per type, for example `1 of 4 in use (coding 1 of 2, testing 0 of 1); research 0 of 3`. |
+| Its hub, last heartbeat to the hub | `[hub_report]`: the hub's address and the last report the hub answered. `late: …` after three missed intervals (at least 90 seconds), `the hub is not answering; it last answered …` when the last report failed (the error is in a row of its own, `Why the last report failed`), `this machine does not report to a hub` without `[hub_report]`. |
 | Running now | Each running task: its title (a link to the pull request or the issue), `repo #N`, the lane, and for how long. Five at most, then `and N more`. |
-| `N tasks are waiting to start.` | A count, never a list. |
+| `N tasks are waiting to start; N tasks are on hold.` | Counts, never a list. |
 
 Times read `11:05 UTC (15:05 Dubai)`: UTC first, then the city of `display_timezone` in brackets (no brackets when it is `UTC`). The page has no task names, no raw states and no JSON. It does not show the queue, finished or failed tasks, provider usage or logs: those are on the hub dashboard. It is HTML made by atr with no script, and it reloads itself every 10 seconds.
 

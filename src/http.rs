@@ -1276,7 +1276,8 @@ token_file = "{token}"
     #[tokio::test(flavor = "multi_thread")]
     async fn worker_role_serves_its_small_page_locally_and_no_full_dashboard() {
         let dir = tempfile::tempdir().unwrap();
-        let s = shared(dir.path(), "");
+        // No host gate: under a loaded test run the page would say `Busy`.
+        let s = shared(dir.path(), "[host]\nenabled = false\n");
         s.role.set(crate::app::Role::Worker).unwrap();
         s.config.write().unwrap().display_timezone =
             crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();

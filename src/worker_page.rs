@@ -74,10 +74,15 @@ pub struct View {
     /// Label and value, in page order.
     pub facts: Vec<(&'static str, String)>,
     pub heartbeat: Line,
+    /// The error of the last report when it failed, else empty.
+    pub heartbeat_why: String,
     pub running: Vec<Running>,
     /// Running tasks beyond the ones listed.
     pub more_running: usize,
+    /// Tasks that have not started yet. A count: the queue is the hub's.
     pub waiting: usize,
+    /// Tasks someone put on hold.
+    pub held: usize,
     pub full_page: bool,
 }
 
@@ -114,29 +119,49 @@ fn memory_text(st: &Value) -> Option<String> {
     }
 }
 
-/// `1 of 4 in use (coding 1 of 2, testing 0 of 1)`.
+/// `1 of 4 in use (coding 1 of 2, testing 0 of 1); research 0 of 3`. The
+/// total is coding plus testing; research has a limit of its own.
 fn slots_text(st: &Value, running: usize) -> String {
     let pair = |key: &str| -> Option<(u64, u64)> {
         let o = st.pointer(&format!("/host/slots/{key}"))?;
         Some((o.get("inflight")?.as_u64()?, o.get("max")?.as_u64()?))
     };
-    let kinds: Vec<String> = ["coding", "testing", "research"]
+    let kind = |k: &str| -> Option<String> {
+        let (used, max) = pair(k)?;
+        (max > 0).then(|| format!("{k} {used} of {max}"))
+    };
+    let heavy: Vec<String> = ["coding", "testing"]
         .iter()
-        .filter_map(|k| {
-            let (used, max) = pair(k)?;
-            (max > 0).then(|| format!("{k} {used} of {max}"))
-        })
+        .filter_map(|k| kind(k))
         .collect();
-    match pair("total") {
+    let mut text = match pair("total") {
         Some((used, max)) if max > 0 => {
             let mut t = format!("{used} of {max} in use");
-            if !kinds.is_empty() {
-                t.push_str(&format!(" ({})", kinds.join(", ")));
+            if !heavy.is_empty() {
+                t.push_str(&format!(" ({})", heavy.join(", ")));
             }
             t
         }
-        _ if !kinds.is_empty() => format!("in use: {}", kinds.join(", ")),
-        _ => format!("{running} in use, no limit set"),
+        _ if !heavy.is_empty() => format!("in use: {}", heavy.join(", ")),
+        _ => String::new(),
+    };
+    // Research without a limit still shows while some runs, so the line never
+    // reads "0 in use" beside a running task.
+    let research = match pair("research") {
+        Some((used, max)) if max > 0 => Some(format!("research {used} of {max}")),
+        Some((used, _)) if used > 0 => Some(format!("research {used}")),
+        _ => None,
+    };
+    if let Some(research) = research {
+        if !text.is_empty() {
+            text.push_str("; ");
+        }
+        text.push_str(&research);
+    }
+    if text.is_empty() {
+        format!("{running} in use, no limit set")
+    } else {
+        text
     }
 }
 
@@ -150,14 +175,10 @@ fn heartbeat(i: &Input<'_>, when: &When<'_>) -> Line {
     let last = crate::rfc3339::parse(&link.last_ok);
     let at = |t: Timestamp| format!("{}, at {}", when.ago(t), when.stamp(t));
     if !link.last_error.is_empty() {
-        let why = clip(&link.last_error, 160);
         return Line {
             text: match last {
-                Some(t) => format!(
-                    "the hub is not answering; it last answered {} ({why})",
-                    at(t)
-                ),
-                None => format!("the hub has not answered yet ({why})"),
+                Some(t) => format!("the hub is not answering; it last answered {}", at(t)),
+                None => "the hub has not answered yet".to_string(),
             },
             level: "fail",
         };
@@ -244,10 +265,15 @@ pub fn build(i: &Input<'_>) -> View {
         .collect();
     let running_total = running.len();
     running.truncate(RUNNING_CAP);
-    let waiting = items("waiting")
-        .iter()
+    let not_started: Vec<Value> = items("waiting")
+        .into_iter()
         .filter(|t| !is_chat(s(t, "key")))
+        .collect();
+    let held = not_started
+        .iter()
+        .filter(|t| s(t, "status") == "held")
         .count();
+    let waiting = not_started.len() - held;
 
     let host_wait = st
         .pointer("/host/waiting")
@@ -318,9 +344,11 @@ pub fn build(i: &Input<'_>) -> View {
         as_of: when.stamp(i.now),
         facts,
         heartbeat: heartbeat(i, &when),
+        heartbeat_why: i.link.map(|l| clip(&l.last_error, 200)).unwrap_or_default(),
         more_running: running_total - running.len(),
         running,
         waiting,
+        held,
         full_page: i.full_page,
     }
 }
@@ -408,6 +436,9 @@ pub fn render(v: &View) -> String {
         &v.heartbeat.text,
         v.heartbeat.level,
     );
+    if !v.heartbeat_why.is_empty() {
+        row("Why the last report failed", &v.heartbeat_why, "muted");
+    }
     h.push_str("</dl></div>\n");
 
     h.push_str("<h2>Running now</h2>\n<div class=\"card\">\n");
@@ -447,10 +478,20 @@ pub fn render(v: &View) -> String {
         h.push_str("</ul>\n");
     }
     h.push_str("</div>\n");
+    let mut counts: Vec<String> = Vec::new();
     if v.waiting > 0 {
+        counts.push(format!(
+            "{} to start",
+            plural(v.waiting, "task is waiting", "tasks are waiting")
+        ));
+    }
+    if v.held > 0 {
+        counts.push(plural(v.held, "task is on hold", "tasks are on hold"));
+    }
+    if !counts.is_empty() {
         h.push_str(&format!(
-            "<p class=\"note\">{} to start.</p>\n",
-            esc(&plural(v.waiting, "task is waiting", "tasks are waiting"))
+            "<p class=\"note\">{}.</p>\n",
+            esc(&counts.join("; "))
         ));
     }
 

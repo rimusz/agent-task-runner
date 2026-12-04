@@ -141,8 +141,8 @@ fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
         }]
     );
     assert_eq!(v.more_running, 0);
-    // Tasks that wait are a count, never a list; a chat turn is not a task.
-    assert_eq!(v.waiting, 2);
+    // Tasks that wait are counts, never a list; a chat turn is not a task.
+    assert_eq!((v.waiting, v.held), (1, 1));
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
         "<h2>Running now</h2>",
         "<a href=\"https://github.com/acme/app/issues/7\" rel=\"noreferrer noopener\">Add the widget</a>",
         "<div class=\"sub\">app #7 · iOS · for 12 min</div>",
-        "<p class=\"note\">2 tasks are waiting to start.</p>",
+        "<p class=\"note\">1 task is waiting to start; 1 task is on hold.</p>",
         "The queue, usage and logs are on the hub dashboard.",
         "<meta http-equiv=\"refresh\" content=\"10\">",
     ] {
@@ -275,19 +275,29 @@ fn the_heartbeat_line_says_never_late_failing_and_no_hub() {
     assert_eq!(
         text(&c),
         (
-            "the hub is not answering; it last answered 12 h 55 min ago, at Dec 3 22:10 UTC (02:10 Dubai) (POST http://127.0.0.1:7421/hub/report: connection refused)".to_string(),
+            "the hub is not answering; it last answered 12 h 55 min ago, at Dec 3 22:10 UTC (02:10 Dubai)".to_string(),
             "fail"
         )
+    );
+    // The error has a row of its own, first line only.
+    assert_eq!(
+        c.view().heartbeat_why,
+        "POST http://127.0.0.1:7421/hub/report: connection refused"
+    );
+    let page = render(&c.view());
+    assert!(
+        page.contains("<dt>Why the last report failed</dt><dd class=\"muted\">POST http://127.0.0.1:7421/hub/report: connection refused</dd>"),
+        "{page}"
     );
     failing.last_ok.clear();
     c.link = Some(failing);
     assert_eq!(
         text(&c),
-        (
-            "the hub has not answered yet (POST http://127.0.0.1:7421/hub/report: connection refused)".to_string(),
-            "fail"
-        )
+        ("the hub has not answered yet".to_string(), "fail")
     );
+    // No failure, no such row.
+    assert!(Case::new().view().heartbeat_why.is_empty());
+    assert!(!render(&Case::new().view()).contains("Why the last report failed"));
 
     // No hub set: the machine goes by its own name and says so.
     c.link = None;
@@ -330,6 +340,27 @@ fn slots_and_compute_read_sensibly_when_the_machine_reports_less() {
         fact(&c.view(), "Slots"),
         "in use: coding 0 of 2, testing 1 of 1"
     );
+    // Research has a limit of its own, outside the total.
+    c.status["host"]["slots"]["research"] = json!({"inflight": 2, "max": 3});
+    assert_eq!(
+        fact(&c.view(), "Slots"),
+        "in use: coding 0 of 2, testing 1 of 1; research 2 of 3"
+    );
+    c.status["host"]["slots"]["total"] = json!({"inflight": 1, "max": 4});
+    assert_eq!(
+        fact(&c.view(), "Slots"),
+        "1 of 4 in use (coding 0 of 2, testing 1 of 1); research 2 of 3"
+    );
+    c.status["host"]["slots"] = json!({"research": {"inflight": 0, "max": 3}});
+    assert_eq!(fact(&c.view(), "Slots"), "research 0 of 3");
+    // Research without a limit shows only while some runs.
+    c.status["host"]["slots"] = json!({
+        "total": {"inflight": 0, "max": 4},
+        "research": {"inflight": 1, "max": 0},
+    });
+    assert_eq!(fact(&c.view(), "Slots"), "0 of 4 in use; research 1");
+    c.status["host"]["slots"]["research"]["inflight"] = json!(0);
+    assert_eq!(fact(&c.view(), "Slots"), "0 of 4 in use");
     // No limit at all.
     c.status["host"]["slots"] = json!({});
     assert_eq!(fact(&c.view(), "Slots"), "1 in use, no limit set");
@@ -375,9 +406,19 @@ fn running_rows_cap_at_five_and_name_untitled_work_without_a_task_name() {
     let page = render(&v);
     assert!(page.contains("<li class=\"sub\">and 3 more</li>"), "{page}");
     assert!(!page.contains("cli-ops") && !page.contains("javascript:"));
-    // One task waiting reads as one.
-    c.status["groups"]["waiting"] = json!([{"key": "app-8", "status": "queued"}]);
-    assert!(render(&c.view()).contains("1 task is waiting to start."));
+    // Counts read as numbers of tasks, and only the ones that are not zero.
+    c.status["groups"]["waiting"] = json!([
+        {"key": "app-8", "status": "queued"},
+        {"key": "app-9", "status": "queued"},
+    ]);
+    assert!(render(&c.view()).contains("<p class=\"note\">2 tasks are waiting to start.</p>"));
+    c.status["groups"]["waiting"] = json!([
+        {"key": "app-8", "status": "held"},
+        {"key": "app-9", "status": "held"},
+    ]);
+    assert!(render(&c.view()).contains("<p class=\"note\">2 tasks are on hold.</p>"));
+    c.status["groups"]["waiting"] = json!([]);
+    assert!(!render(&c.view()).contains("<p class=\"note\">"));
 }
 
 #[test]
