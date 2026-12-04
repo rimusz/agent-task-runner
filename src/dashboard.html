@@ -494,6 +494,7 @@ function paint(d) {
   const tzPrefix = d.timezone && !now.includes(d.timezone) ? d.timezone + " · " : "";
   $("meta").textContent = tzPrefix + now +
     " · " + (d.listen || "") + (d.intake_paused ? " · intake paused" : "") +
+    ((d.github_intake && d.github_intake.state === "off") ? " · GitHub intake off" : "") +
     (d.driver ? " · driver " + d.driver : "") +
     ((d.class_lists && d.class_lists.length) ? " · " + d.class_lists.map(c => c.line).join(" · ") : "") +
     (d.host && d.host.line ? " · " + d.host.line : "") + hubPlacementText(d.hub_placement) +
