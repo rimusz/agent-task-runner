@@ -54,7 +54,7 @@ fn service_install_dry_run_writes_launcher_and_unit_under_home() {
         let got = pair.installed(Kind::Worker).unwrap();
         assert_eq!(
             (got.exit_timeout, got.throttle_interval),
-            (Some(90), Some(10)),
+            (Some(60), Some(10)),
             "{text}"
         );
     } else {
@@ -93,7 +93,7 @@ fn service_install_dry_run_writes_launcher_and_unit_under_home() {
         assert!(text.contains("<string>dev.atr.hub</string>"), "{text}");
         assert_eq!(
             (hub.exit_timeout, hub.throttle_interval),
-            (Some(90), Some(10)),
+            (Some(60), Some(10)),
             "{text}"
         );
         assert!(worker.missing_launchd_keys().is_empty());

@@ -2073,10 +2073,14 @@ fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
 /// A plist an older atr wrote has neither: launchd then ends a stopping
 /// service after its own, shorter time. One line per installed plist, a
 /// warning when a key is missing; a value the operator set is shown as it
-/// is. Silent for a systemd unit and without a service file. Reads the plist
-/// only; never asks launchd.
+/// is, and an `ExitTimeOut` over what launchd applies
+/// ([`crate::service::LAUNCHD_EXIT_TIMEOUT_CAP_SECS`]) says so without being
+/// a warning. Silent for a systemd unit and without a service file. Reads
+/// the plist only; never asks launchd.
 fn launchd_keys_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
-    use crate::service::{Kind, EXIT_TIMEOUT_SECS, THROTTLE_INTERVAL_SECS};
+    use crate::service::{
+        Kind, EXIT_TIMEOUT_SECS, LAUNCHD_EXIT_TIMEOUT_CAP_SECS, THROTTLE_INTERVAL_SECS,
+    };
     for kind in [Kind::Worker, Kind::Hub] {
         let Some(installed) = pair.installed(kind).filter(|i| i.launchd) else {
             continue;
@@ -2089,12 +2093,18 @@ fn launchd_keys_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
         let missing = installed.missing_launchd_keys();
         if missing.is_empty() {
             let secs = |v: Option<u32>| v.map(|n| format!("{n}s")).unwrap_or_default();
+            // The plist may ask for more than launchd gives.
+            let capped = installed
+                .exit_timeout
+                .filter(|n| *n > LAUNCHD_EXIT_TIMEOUT_CAP_SECS)
+                .map(|_| format!(" (launchd applies {LAUNCHD_EXIT_TIMEOUT_CAP_SECS}s at most)"))
+                .unwrap_or_default();
             push(
                 checks,
                 name,
                 Status::Ok,
                 format!(
-                    "{}: ExitTimeOut {}, ThrottleInterval {}",
+                    "{}: ExitTimeOut {}{capped}, ThrottleInterval {}",
                     pair.name(kind),
                     secs(installed.exit_timeout),
                     secs(installed.throttle_interval)
@@ -2106,7 +2116,7 @@ fn launchd_keys_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
         let mut why = Vec::new();
         if missing.contains(&"ExitTimeOut") {
             why.push(format!(
-                "without ExitTimeOut launchd kills a stopping service after its own, shorter time (atr writes {EXIT_TIMEOUT_SECS}s)"
+                "without ExitTimeOut launchd kills a stopping service after its own, shorter time (5s on macOS 27; atr writes {EXIT_TIMEOUT_SECS}s)"
             ));
         }
         if missing.contains(&"ThrottleInterval") {
@@ -2885,7 +2895,7 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "dev.atr.serve: ExitTimeOut 90s, ThrottleInterval 10s"
+            "dev.atr.serve: ExitTimeOut 60s, ThrottleInterval 10s"
         );
 
         // An older plist: one warning that names both keys and the fix.
@@ -2903,7 +2913,8 @@ mod tests {
             "{}",
             c[0].detail
         );
-        assert!(c[0].detail.contains("atr writes 90s"), "{}", c[0].detail);
+        assert!(c[0].detail.contains("atr writes 60s"), "{}", c[0].detail);
+        assert!(c[0].detail.contains("5s on macOS 27"), "{}", c[0].detail);
         assert!(c[0].detail.contains("atr writes 10s"), "{}", c[0].detail);
         let hint = c[0].hint.as_deref().unwrap();
         assert!(hint.contains("atr service install"), "{hint}");
@@ -2923,22 +2934,38 @@ mod tests {
         );
         assert!(!c[0].detail.contains("ExitTimeOut"), "{}", c[0].detail);
 
-        // The hub's plist has its own line; an operator's own value is shown.
+        // The hub's plist has its own line. An operator's own value is
+        // shown; one over what launchd applies says so and is no warning
+        // (a plist with 90 or 120 gets 60 seconds, which is what atr writes).
         put(Kind::Worker, &text(Kind::Worker, "worker"));
-        put(
-            Kind::Hub,
-            &text(Kind::Hub, "hub").replace("<integer>90</integer>", "<integer>120</integer>"),
-        );
-        let c = lines(&pair);
-        assert_eq!(c.len(), 2);
-        assert_eq!(
-            (c[1].name.as_str(), c[1].status),
-            ("launchd keys (hub)", Status::Ok)
-        );
-        assert_eq!(
-            c[1].detail,
-            "dev.atr.hub: ExitTimeOut 120s, ThrottleInterval 10s"
-        );
+        for (set, shown) in [
+            (30, "ExitTimeOut 30s, ThrottleInterval 10s"),
+            (60, "ExitTimeOut 60s, ThrottleInterval 10s"),
+            (
+                90,
+                "ExitTimeOut 90s (launchd applies 60s at most), ThrottleInterval 10s",
+            ),
+            (
+                120,
+                "ExitTimeOut 120s (launchd applies 60s at most), ThrottleInterval 10s",
+            ),
+        ] {
+            put(
+                Kind::Hub,
+                &text(Kind::Hub, "hub").replace(
+                    "<integer>60</integer>",
+                    &format!("<integer>{set}</integer>"),
+                ),
+            );
+            let c = lines(&pair);
+            assert_eq!(c.len(), 2);
+            assert_eq!(
+                (c[1].name.as_str(), c[1].status),
+                ("launchd keys (hub)", Status::Ok),
+                "{set}"
+            );
+            assert_eq!(c[1].detail, format!("dev.atr.hub: {shown}"));
+        }
         put(Kind::Hub, &without(&text(Kind::Hub, "hub"), "ExitTimeOut"));
         let c = lines(&pair);
         assert_eq!(c[1].status, Status::Warn);

@@ -15,11 +15,12 @@
     <key>KeepAlive</key>
     <true/>
     <!-- Seconds launchd waits after the SIGTERM of a stop (restart, upgrade,
-         logout, shutdown) before it sends SIGKILL. Without the key launchd
-         uses its own, shorter time. atr serve uses the time to stop its
+         logout, shutdown) before it sends SIGKILL. Without the key that is
+         5 seconds (macOS 27). 60 is the most launchd applies there: a
+         larger number is cut to 60. atr serve uses the time to stop its
          agent CLIs, release the runner lock and close the state db. -->
     <key>ExitTimeOut</key>
-    <integer>90</integer>
+    <integer>60</integer>
     <!-- Seconds between two starts at the least. KeepAlive starts atr again
          whenever it exits; a service that cannot start (a config that does
          not load, a missing binary) is then tried once every 10 seconds. -->

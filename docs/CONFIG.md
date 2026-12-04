@@ -51,7 +51,7 @@ Both LaunchAgents (`dev.atr.serve` and `dev.atr.hub`) carry two launchd keys.
 
 | Key | Value | What it does |
 |---|---|---|
-| `ExitTimeOut` | `90` | The seconds launchd waits after the SIGTERM of a stop (`atr service restart`, `atr upgrade`, a logout, a shutdown) before it sends SIGKILL. On SIGTERM `atr serve` stops the agent CLIs of its running tasks, releases the runner lock and exits; a SIGKILL in the middle of that can leave agent processes and the lock behind for the next start to clean up. Without the key launchd uses its own, shorter time (about 20 seconds). |
+| `ExitTimeOut` | `60` | The seconds launchd waits after the SIGTERM of a stop (`atr service restart`, `atr upgrade`, a logout, a shutdown) before it sends SIGKILL. On SIGTERM `atr serve` stops the agent CLIs of its running tasks, releases the runner lock and exits; a SIGKILL in the middle of that can leave agent processes and the lock behind for the next start to clean up. Without the key launchd waits 5 seconds. 60 is the most launchd applies: a plist with a larger number gets 60. |
 | `ThrottleInterval` | `10` | The least seconds between two starts. `KeepAlive` makes launchd start atr again whenever it exits, so a service that cannot start (a config that does not load, a state db of a newer schema) is tried once every 10 seconds and no faster. 10 is also launchd's documented default; the plist states it so the pace does not depend on that default. |
 
 A plist written by an older atr has neither key. `atr doctor` prints a
@@ -60,7 +60,17 @@ hub's) with the two values, and warns when a key is missing. atr never
 rewrites an installed plist by itself: run `atr service install` again. It
 writes both plists, keeps the old file as `<plist>.bak` and reloads the
 services, the worker only when it is idle. A value you set by hand is shown as
-it is, and the next `atr service install` writes atr's values over it.
+it is, and the next `atr service install` writes atr's values over it. For an
+`ExitTimeOut` over 60 the line adds `(launchd applies 60s at most)`; that is
+not a warning.
+
+The 60 second limit and the 5 seconds without the key were measured on macOS
+27.2.1 (2026-12-04) with a process that ignores SIGTERM: plists with 90 and
+with 120 both showed `exit timeout = 60` in `launchctl print` and were killed
+after 60 seconds, one with 30 after 30. Other macOS versions were not
+measured. `atr serve` itself needs far less: a worker with a running task
+stopped in 0.1 seconds in the same run, and everything a stopping atr does has
+to fit in these 60 seconds.
 
 A task that was running when the worker stopped is queued again at the next
 start ([TROUBLESHOOTING.md](TROUBLESHOOTING.md), `interrupted by atr restart;

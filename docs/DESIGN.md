@@ -433,7 +433,8 @@ writes and loads these names, on a single host too (`--role both` keeps one
 process). Restart and upgrade go worker first, hub last, and wait for an idle
 worker (`src/idle.rs`). Pass `--legacy-label <old-label>` to boot out the
 LaunchAgent of an older product name before installing. Both plists set
-`ExitTimeOut` 90 (launchd waits that long after SIGTERM before SIGKILL) and
+`ExitTimeOut` 60 (launchd waits that long after SIGTERM before SIGKILL; 60 is
+the most it applies, and without the key it is 5 seconds) and
 `ThrottleInterval` 10 (the least seconds between two starts of a service that
 keeps exiting); `atr doctor` warns about an installed plist without them.
 

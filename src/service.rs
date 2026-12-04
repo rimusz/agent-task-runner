@@ -32,9 +32,15 @@ const SERVE_SH_TEMPLATE: &str = include_str!("../contrib/atr-serve.sh");
 
 /// `ExitTimeOut` of both LaunchAgents (#288): the seconds launchd waits after
 /// the SIGTERM of a stop before it sends SIGKILL. A plist without the key
-/// gets launchd's own, shorter time, which can end `atr serve` while it still
-/// stops its agent CLIs and releases the runner lock.
-pub const EXIT_TIMEOUT_SECS: u32 = 90;
+/// gets launchd's own time (5 seconds on macOS 27.2.1), which can end
+/// `atr serve` while it still stops its agent CLIs and releases the runner
+/// lock. The value is [`LAUNCHD_EXIT_TIMEOUT_CAP_SECS`]: more is not applied.
+pub const EXIT_TIMEOUT_SECS: u32 = LAUNCHD_EXIT_TIMEOUT_CAP_SECS;
+/// The longest `ExitTimeOut` launchd applies. Measured on macOS 27.2.1 on
+/// 2026-12-04 (the staging of #290): plists with 90 and with 120 both showed
+/// `exit timeout = 60` in `launchctl print` and got SIGKILL 60 seconds after
+/// the SIGTERM; 30 was applied as 30.
+pub const LAUNCHD_EXIT_TIMEOUT_CAP_SECS: u32 = 60;
 /// `ThrottleInterval` of both LaunchAgents (#288): the least seconds between
 /// two starts of a service that keeps exiting.
 pub const THROTTLE_INTERVAL_SECS: u32 = 10;
@@ -1514,8 +1520,8 @@ mod tests {
     /// #288: both LaunchAgents say how long a stop may take and how fast a
     /// service that keeps exiting is started again.
     #[test]
-    fn generated_plists_set_exit_timeout_90_and_throttle_interval_10() {
-        assert_eq!((EXIT_TIMEOUT_SECS, THROTTLE_INTERVAL_SECS), (90, 10));
+    fn generated_plists_set_exit_timeout_60_and_throttle_interval_10() {
+        assert_eq!((EXIT_TIMEOUT_SECS, THROTTLE_INTERVAL_SECS), (60, 10));
         let home = Path::new("/Users/me");
         let pair = mac_pair(home);
         for (kind, role) in [
@@ -1525,7 +1531,7 @@ mod tests {
         ] {
             let text = pair.render(kind, role, Path::new("/opt/bin/atr"));
             assert!(
-                text.contains("<key>ExitTimeOut</key>\n    <integer>90</integer>"),
+                text.contains("<key>ExitTimeOut</key>\n    <integer>60</integer>"),
                 "{text}"
             );
             assert!(
@@ -1541,6 +1547,9 @@ mod tests {
             let got = parse_installed(&text);
             assert!(got.launchd);
             assert_eq!(got.exit_timeout, Some(EXIT_TIMEOUT_SECS));
+            // Never more than launchd applies: the number in the plist is
+            // the time a stopping service really gets.
+            assert!(got.exit_timeout <= Some(LAUNCHD_EXIT_TIMEOUT_CAP_SECS));
             assert_eq!(got.throttle_interval, Some(THROTTLE_INTERVAL_SECS));
             assert!(got.missing_launchd_keys().is_empty());
             // What was there before is still there.
@@ -1563,7 +1572,7 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(lint.status.success(), "{lint:?}\n{text}");
-                assert_eq!(plutil_raw(&file, "ExitTimeOut"), "90");
+                assert_eq!(plutil_raw(&file, "ExitTimeOut"), "60");
                 assert_eq!(plutil_raw(&file, "ThrottleInterval"), "10");
                 let kind_of = Command::new("/usr/bin/plutil")
                     .args(["-type", "ExitTimeOut"])
@@ -1592,7 +1601,7 @@ mod tests {
         };
         let no_throttle = cut(&new, "ThrottleInterval");
         let got = parse_installed(&no_throttle);
-        assert_eq!(got.exit_timeout, Some(90));
+        assert_eq!(got.exit_timeout, Some(60));
         assert_eq!(got.throttle_interval, None);
         assert_eq!(got.missing_launchd_keys(), vec!["ThrottleInterval"]);
 
@@ -1609,12 +1618,12 @@ mod tests {
         assert_eq!(got.config.as_deref(), Some(pair.worker_cfg.as_path()));
 
         // A value the operator set by hand is read, not judged.
-        let own = new.replace("<integer>90</integer>", "<integer> 120 </integer>");
+        let own = new.replace("<integer>60</integer>", "<integer> 120 </integer>");
         let got = parse_installed(&own);
         assert_eq!(got.exit_timeout, Some(120));
         assert!(got.missing_launchd_keys().is_empty());
         // A value of another type is not a number of seconds.
-        let odd = new.replace("<integer>90</integer>", "<string>90</string>");
+        let odd = new.replace("<integer>60</integer>", "<string>60</string>");
         assert_eq!(parse_installed(&odd).exit_timeout, None);
         // The key named only in a comment is not the key.
         let commented = old.replace(
