@@ -13,8 +13,9 @@ Nothing is hardcoded except built-in OpenCode presets.
 ## Operator UX
 
 `atr init` is the whole setup: write config / prompt / launcher, detect CLIs,
-install `dev.atr.serve` (macOS LaunchAgent) or the systemd user unit, run
-doctor. Example config is neutral. Unknown TOML keys are ignored (doctor warns
+install the two user services (worker `dev.atr.serve` and hub `dev.atr.hub`
+on macOS, `atr.service` and `atr-hub.service` on Linux; see
+[11. Service](#11-service)), run doctor. Example config is neutral. Unknown TOML keys are ignored (doctor warns
 with the nearest valid name) so rollbacks work. `[[provider]]` can be name+kind; kind fills CLI flags.
 `atr providers` edits TOML with comments kept and SIGHUPs serve. `atr doctor`
 prints one ok/warn/FAIL line per check. `atr upgrade` / `rollback` / `service`
@@ -28,7 +29,7 @@ API key in `shadow.env` only and write base URL + `{env:VAR}` into
 
 ## Paths and names
 
-- Binary and service: `atr`. LaunchAgent label: `dev.atr.serve`.
+- Binary: `atr`. LaunchAgent labels: `dev.atr.serve` (worker) and `dev.atr.hub` (hub); systemd units `atr.service` and `atr-hub.service`.
 - Config default: `~/.config/atr/config.toml` on every OS. Override with
   `--config` or `ATR_CONFIG`.
 - State DB defaults to `~/.local/share/atr/state.db` (an existing
@@ -435,7 +436,10 @@ LaunchAgent of an older product name before installing.
 ## 12. Tests and CI
 
 Tests use fake CLI scripts that emit the real JSON shapes. CI: rustfmt,
-clippy, test, cargo-deny, and gitleaks. The task prompt goes through a file
+clippy, test, cargo-deny, and gitleaks. A test run cannot reach a live atr or
+write into the checkout: cargo starts every test binary through
+`tests/run-isolated.sh` with an empty `HOME`, and CI fails when the checkout is
+not clean after the tests (details in `skills/atr-dev/SKILL.md`). The task prompt goes through a file
 or stdin. Grok's standing rules are the exception: `--rules` is the text of
 `system.md`, one argv element.
 

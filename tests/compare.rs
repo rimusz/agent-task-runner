@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::Harness;
+use common::{Harness, Stall, PATIENT_MS};
 use jiff::{SignedDuration, Timestamp};
 
 fn providers(claude: &str, claude_on: bool) -> Vec<(&str, bool, &str)> {
@@ -17,8 +17,19 @@ fn providers(claude: &str, claude_on: bool) -> Vec<(&str, bool, &str)> {
     ]
 }
 
+/// The tests here wait for a status or for the judge. On a loaded host
+/// those waits (15 to 40s) ended with the arms still running (#280), so the
+/// run timers a test is not about cannot end a run and each wait has
+/// [`PATIENT_MS`]. Only the `stall` CLI is ended by a timer, the heartbeat,
+/// which counts from its first line.
 async fn harness(claude: &str, claude_on: bool) -> Harness {
-    Harness::with_providers(&providers(claude, claude_on), "127.0.0.1:0").await
+    let h = Harness::with_providers(&providers(claude, claude_on), "127.0.0.1:0").await;
+    h.patient(if claude == "stall" {
+        Stall::Expected
+    } else {
+        Stall::Never
+    });
+    h
 }
 
 fn create(h: &Harness, key: &str) -> Vec<String> {
@@ -65,9 +76,9 @@ fn has_arm_unavailable(h: &Harness, key: &str) -> bool {
 async fn assert_arm_failed_without_failover(h: &Harness, key: &str) {
     let a = format!("{key}-a");
     let b = format!("{key}-b");
-    let st = h.wait_status(&a, &["failed"], 30000).await;
+    let st = h.wait_status(&a, &["failed"], PATIENT_MS).await;
     assert_eq!(st, "failed");
-    h.wait_status(&b, &["waiting"], 30000).await;
+    h.wait_status(&b, &["waiting"], PATIENT_MS).await;
     let pa = run_providers(h, &a);
     assert!(!pa.is_empty(), "arm a never ran");
     assert!(
@@ -102,7 +113,7 @@ async fn compare_creates_parent_and_two_pinned_arms() {
     assert_eq!(parent.role, "compare");
     assert_eq!(parent.output_kind, "pr");
     for (k, p) in [("demo-c1-a", "claude"), ("demo-c1-b", "grok")] {
-        h.wait_status(k, &["waiting"], 15000).await;
+        h.wait_status(k, &["waiting"], PATIENT_MS).await;
         let t = h.shared.db.get_task(k).unwrap().unwrap();
         assert_eq!(t.role, "arm");
         assert_eq!(t.parent_key.as_deref(), Some("demo-c1"));
@@ -186,9 +197,9 @@ async fn strict_arm_does_not_fail_over_on_spawn_error() {
 async fn strict_arm_fails_when_pinned_provider_is_disabled() {
     let h = harness("success", false).await;
     create(&h, "demo-c9");
-    let st = h.wait_status("demo-c9-a", &["failed"], 15000).await;
+    let st = h.wait_status("demo-c9-a", &["failed"], PATIENT_MS).await;
     assert_eq!(st, "failed");
-    h.wait_status("demo-c9-b", &["waiting"], 15000).await;
+    h.wait_status("demo-c9-b", &["waiting"], PATIENT_MS).await;
     let runs = h.shared.db.list_runs(Some("demo-c9-a")).unwrap();
     assert_eq!(runs.len(), 1, "only the marker run: {runs:?}");
     assert_eq!(runs[0].outcome.as_deref(), Some("arm_unavailable"));
@@ -202,7 +213,7 @@ async fn strict_arm_waits_while_pinned_provider_cools_down() {
     let until = atr::rfc3339::auto(Timestamp::now() + SignedDuration::from_mins(10));
     h.shared.db.set_cooldown("claude", &until).unwrap();
     create(&h, "demo-c10");
-    h.wait_status("demo-c10-b", &["waiting"], 15000).await;
+    h.wait_status("demo-c10-b", &["waiting"], PATIENT_MS).await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     h.shared.kick.notify_waiters();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -213,7 +224,7 @@ async fn strict_arm_waits_while_pinned_provider_cools_down() {
     let past = atr::rfc3339::auto(Timestamp::now() - SignedDuration::from_mins(1));
     h.shared.db.set_cooldown("claude", &past).unwrap();
     h.shared.kick.notify_waiters();
-    h.wait_status("demo-c10-a", &["waiting"], 15000).await;
+    h.wait_status("demo-c10-a", &["waiting"], PATIENT_MS).await;
     assert_eq!(run_providers(&h, "demo-c10-a"), vec!["claude".to_string()]);
 }
 
@@ -221,7 +232,7 @@ async fn strict_arm_waits_while_pinned_provider_cools_down() {
 async fn normal_tasks_still_fail_over() {
     let h = harness("rate_limit", true).await;
     h.submit("demo-c11", "soft pin");
-    h.wait_status("demo-c11", &["waiting"], 15000).await;
+    h.wait_status("demo-c11", &["waiting"], PATIENT_MS).await;
     let p = run_providers(&h, "demo-c11");
     assert!(p.contains(&"grok".to_string()), "{p:?}");
 }
@@ -263,6 +274,7 @@ async fn harness2(claude: &str, grok: &str) -> Harness {
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     std::fs::write(h.fake_dir.join("gh-allow-pr"), "").unwrap();
+    h.patient(Stall::Never);
     h
 }
 
@@ -279,7 +291,9 @@ fn set_verify(h: &Harness, cmd: &str) {
     let mut cfg = h.shared.config.write().unwrap();
     cfg.verify.enabled = true;
     cfg.verify.max_retries = 0;
-    cfg.verify.timeout = std::time::Duration::from_secs(5);
+    // `true`, `false` and one `test`: the timeout is not what these tests
+    // are about, and 5s was within reach of `sh` on a loaded host.
+    cfg.verify.timeout = std::time::Duration::from_millis(PATIENT_MS);
     cfg.verify.commands = vec![cmd.to_string()];
 }
 
@@ -306,7 +320,7 @@ fn add_compare(h: &Harness, key: &str) -> Vec<String> {
 }
 
 async fn wait_decided(h: &Harness, key: &str) -> atr::compare::Decision {
-    h.wait_until(key, 40000, |h| {
+    h.wait_until(key, PATIENT_MS, |h| {
         h.shared
             .db
             .get_task(key)
@@ -395,7 +409,7 @@ async fn smaller_passing_diff_wins_and_becomes_the_pr() {
 
     // A follow-up on the parent resumes the winner's provider in its tree.
     h.submit("demo-w1", "one more thing");
-    h.wait_until("demo-w1", 20000, |h| {
+    h.wait_until("demo-w1", PATIENT_MS, |h| {
         h.shared.db.list_runs(Some("demo-w1")).unwrap().len() == 1
             && h.shared.db.get_task("demo-w1").unwrap().unwrap().status == "waiting"
     })

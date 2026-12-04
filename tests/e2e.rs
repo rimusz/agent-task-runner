@@ -1,7 +1,7 @@
 mod common;
 
 use atr::SubmitOutcome;
-use common::Harness;
+use common::{Harness, Stall, PATIENT_MS};
 use jiff::{SignedDuration, Timestamp};
 use std::time::Duration;
 
@@ -897,8 +897,15 @@ async fn failover_handoff_includes_diff_and_summary() {
         "127.0.0.1:0",
     )
     .await;
+    // Three runs in a row: claude stalls, its stall resume stalls, grok
+    // finishes. On a loaded host they did not fit the 10s wait: 0 of 50
+    // parallel runs passed, each with the task still running (#280). The
+    // claude runs must end by the heartbeat, after the edit, so the 2s
+    // startup budget and the 8s run cap of the harness are taken out of
+    // reach as well.
+    h.patient(Stall::Expected);
     h.submit("demo-90", "please add a handoff note to the readme");
-    h.wait_status("demo-90", &["waiting"], 10000).await;
+    h.wait_status("demo-90", &["waiting"], PATIENT_MS).await;
     let task = h.shared.db.get_task("demo-90").unwrap().unwrap();
     assert_eq!(task.provider.as_deref(), Some("grok"));
     let wt = std::path::Path::new(task.worktree.as_ref().unwrap());
