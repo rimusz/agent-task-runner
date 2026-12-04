@@ -3104,6 +3104,10 @@ default_agent = "nixer"
     #[test]
     fn tincan_ping_queued_slow_is_ok_and_refused_or_unknown_warns() {
         let tmp = tempfile::tempdir().unwrap();
+        // A script that exits by itself gets the real doctor budget. It costs
+        // nothing when the script answers at once, and a slow first exec
+        // cannot turn its answer into a timeout (#230).
+        let exits_itself = std::time::Duration::from_secs(20);
 
         // 1. Accepted/queued timeout matching real `tincan 0.31.0` stderr.
         let queued_slow = write_exec_script(
@@ -3115,13 +3119,7 @@ exit 1
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &queued_slow,
-            "nixer",
-            std::time::Duration::from_secs(20),
-            &[],
-        );
+        push_tincan_ping(&mut checks, &queued_slow, "nixer", exits_itself, &[]);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
         assert!(checks[0].detail.starts_with("slow"), "{}", checks[0].detail);
@@ -3138,19 +3136,37 @@ exit 1
         assert_eq!(report.problems(), 0);
 
         // 2. Accepted/queued message printed before outer kill timeout.
+        //
+        // The kill is on a wall clock from spawn, and on a loaded host the
+        // first exec of a freshly written script can take longer than a
+        // short budget. So the script leaves a marker once its line is
+        // written, and only a run that got that far is judged. A run killed
+        // before the marker is repeated with twice the budget (#230).
+        let printed = tmp.path().join("slow-killed.printed");
         let slow_killed = write_exec_script(
             tmp.path(),
             "slow-killed",
-            "#!/bin/sh\necho 'request queued' >&2\nsleep 30\nexit 0\n",
+            &format!(
+                "#!/bin/sh\necho 'request queued' >&2\n: > '{}'\nsleep 30\nexit 0\n",
+                printed.display()
+            ),
         );
-        let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &slow_killed,
-            "nixer",
-            std::time::Duration::from_millis(200),
-            &[],
-        );
+        let started = std::time::Instant::now();
+        let mut budget = std::time::Duration::from_millis(200);
+        let checks = loop {
+            let _ = std::fs::remove_file(&printed);
+            let mut checks = Vec::new();
+            push_tincan_ping(&mut checks, &slow_killed, "nixer", budget, &[]);
+            if printed.exists() {
+                break checks;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(120),
+                "the script never printed before the kill (last budget {budget:?}): {:?}",
+                checks[0]
+            );
+            budget *= 2;
+        };
         assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
         assert!(checks[0].detail.starts_with("slow"), "{}", checks[0].detail);
         assert!(checks[0].hint.is_none(), "{:?}", checks[0].hint);
@@ -3162,13 +3178,7 @@ exit 1
             "#!/bin/sh\necho 'tincan: relay: no such agent: nixer (HTTP 404)' >&2\nexit 1\n",
         );
         let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &unknown,
-            "nixer",
-            std::time::Duration::from_secs(2),
-            &[],
-        );
+        push_tincan_ping(&mut checks, &unknown, "nixer", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -3200,13 +3210,7 @@ exit 1
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &refused,
-            "nixer",
-            std::time::Duration::from_secs(2),
-            &[],
-        );
+        push_tincan_ping(&mut checks, &refused, "nixer", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -3224,13 +3228,7 @@ exit 1
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &send_timeout,
-            "nixer",
-            std::time::Duration::from_secs(2),
-            &[],
-        );
+        push_tincan_ping(&mut checks, &send_timeout, "nixer", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -3259,13 +3257,7 @@ exit 1
         // 7. Plain non-zero exit still warns.
         let bad = write_exec_script(tmp.path(), "bad-tincan", "#!/bin/sh\nexit 2\n");
         let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &bad,
-            "nixer",
-            std::time::Duration::from_secs(2),
-            &[],
-        );
+        push_tincan_ping(&mut checks, &bad, "nixer", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -3297,13 +3289,7 @@ exit 0
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(
-            &mut checks,
-            &legacy,
-            "nixer",
-            std::time::Duration::from_secs(2),
-            &[],
-        );
+        push_tincan_ping(&mut checks, &legacy, "nixer", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
         assert_eq!(checks[0].detail, "reachable");
     }
