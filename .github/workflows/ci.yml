@@ -95,6 +95,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test --all -- --test-threads=4
+      - name: tests left the checkout clean
+        run: |
+          out=$(git status --porcelain)
+          if [ -n "$out" ]; then
+            echo "$out"
+            echo "::error::cargo test changed files in the checkout"
+            exit 1
+          fi
 
   macos:
     needs: changes
@@ -110,6 +118,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test --all -- --test-threads=4
+      - name: tests left the checkout clean
+        run: |
+          out=$(git status --porcelain)
+          if [ -n "$out" ]; then
+            echo "$out"
+            echo "::error::cargo test changed files in the checkout"
+            exit 1
+          fi
 
   deny:
     needs: changes
