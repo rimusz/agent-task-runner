@@ -348,6 +348,7 @@ impl Shared {
             };
             let issue_for_scope = issue.or_else(|| existing.as_ref().and_then(|t| t.issue));
             match crate::proof_scope::prepare(crate::proof_scope::PrepareOpts {
+                key,
                 repo: &repo_for_scope,
                 labels: &labels_for_scope,
                 body,
