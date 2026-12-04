@@ -2,20 +2,46 @@ use atr::{serve_background, Shared};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// Bearer token for the harness HTTP write routes.
 #[allow(dead_code)]
 pub const HTTP_TOKEN: &str = "e2e-http-write-token";
 
-struct Watchdog(Arc<AtomicBool>);
+/// The wait of a test that calls [`Harness::patient`], in milliseconds. It
+/// is a deadline for a broken test, not a budget: every wait returns the
+/// moment its condition holds, and no loaded host should reach this.
+#[allow(dead_code)]
+pub const PATIENT_MS: u64 = 300_000;
+
+/// How long a harness test may run before the watchdog ends the process.
+const WATCHDOG_SECS: u64 = 90;
+/// The same for a test that called [`Harness::patient`]: above a few
+/// [`PATIENT_MS`] waits in a row.
+const PATIENT_WATCHDOG_SECS: u64 = 1200;
+
+struct Watchdog {
+    done: Arc<AtomicBool>,
+    limit_secs: Arc<AtomicU64>,
+}
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.done.store(true, Ordering::Relaxed);
     }
+}
+
+/// What a patient test still wants from the heartbeat timer.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stall {
+    /// No CLI of this test stalls: the heartbeat timer must not end a run.
+    Never,
+    /// A CLI of this test stalls on purpose: keep the harness's 2s heartbeat.
+    Expected,
 }
 
 pub struct Harness {
@@ -100,16 +126,19 @@ impl Harness {
         let shared = Shared::from_config(cfg_path, cfg).unwrap();
         let addr = serve_background(shared.clone()).await.unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let limit_secs = Arc::new(AtomicU64::new(WATCHDOG_SECS));
+        let (flag, limit) = (stop.clone(), limit_secs.clone());
         std::thread::spawn(move || {
-            for _ in 0..90 {
+            let mut waited = 0;
+            while waited < limit.load(Ordering::Relaxed) {
                 if flag.load(Ordering::Relaxed) {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(Duration::from_secs(1));
+                waited += 1;
             }
             if !flag.load(Ordering::Relaxed) {
-                eprintln!("e2e harness watchdog: test exceeded 90s");
+                eprintln!("e2e harness watchdog: test exceeded {waited}s");
                 std::process::abort();
             }
         });
@@ -119,8 +148,45 @@ impl Harness {
             addr,
             fake_dir,
             repo,
-            _watchdog: Watchdog(stop),
+            _watchdog: Watchdog {
+                done: stop,
+                limit_secs,
+            },
         }
+    }
+
+    /// For a test that must pass on a loaded host (#280). The harness gives
+    /// every run 2s to print its first line and 8s in all, and a fake CLI is
+    /// bash plus two or three python starts. On a host with a load average
+    /// of 50 and more it can need longer than that (#278 saw runs end
+    /// `unavailable` before the script had started), and then the task goes
+    /// somewhere the test did not expect. A timer the test is not about
+    /// must not be able to end a run:
+    ///
+    /// - the startup budget and the run cap get five minutes;
+    /// - the heartbeat too with [`Stall::Never`]. [`Stall::Expected`] keeps
+    ///   the 2s heartbeat: it only counts from a CLI's first line, so a
+    ///   slow start cannot set it off;
+    /// - the watchdog allows the test [`PATIENT_WATCHDOG_SECS`], so the test
+    ///   can wait on its conditions with [`PATIENT_MS`].
+    ///
+    /// Call it before the first submit.
+    pub fn patient(&self, stall: Stall) {
+        let long = Duration::from_millis(PATIENT_MS);
+        {
+            let mut cfg = self.shared.config.write().unwrap();
+            for p in &mut cfg.providers {
+                p.health.startup_timeout = long;
+                p.run_timeout = long;
+                if stall == Stall::Never {
+                    p.heartbeat_timeout = long;
+                    p.health.heartbeat_timeout = long;
+                }
+            }
+        }
+        self._watchdog
+            .limit_secs
+            .store(PATIENT_WATCHDOG_SECS, Ordering::Relaxed);
     }
 
     pub fn submit(&self, key: &str, body: &str) -> atr::SubmitOutcome {
