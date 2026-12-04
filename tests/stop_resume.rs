@@ -76,6 +76,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","se
     }
 }
 
+/// The `[host]` load gate is off, as in the other tests that wait for a
+/// task to start: on a busy host it keeps a queued task queued.
 fn write_config(dir: &Path, port: u16) {
     std::fs::write(
         dir.join("config.toml"),
@@ -93,6 +95,8 @@ kill_grace = "200ms"
 token_file = "{d}/http.token"
 [log]
 path = "{d}/atr.log"
+[host]
+enabled = false
 [[provider]]
 name = "claude"
 kind = "claude"

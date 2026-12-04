@@ -9,7 +9,9 @@ use std::time::Instant;
 
 /// A git repo, a config and an agent CLI under `dir`. The CLI notes each
 /// start in `<dir>/starts`, keeps its prompt as `<dir>/prompt-<n>`, and
-/// stays live until `<dir>/release` exists.
+/// stays live until `<dir>/release` exists. The `[host]` load gate is off:
+/// on a busy host (a CI runner in the middle of the test run) it keeps a
+/// queued task queued, and these tests are about the stop, not about it.
 fn world(dir: &Path, extra: &str) -> (PathBuf, Arc<Shared>) {
     use std::os::unix::fs::PermissionsExt;
     let repo = dir.join("app");
@@ -56,6 +58,8 @@ display_timezone = "UTC"
 kill_grace = "200ms"
 [cache]
 worktree_pool = false
+[host]
+enabled = false
 [github]
 poll_interval = "60s"
 cli = "{gh}"
