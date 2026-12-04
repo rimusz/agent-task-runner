@@ -492,6 +492,7 @@ atr service restart             # worker first, hub last; refuses while the work
 atr service restart --only hub  # never interrupts a task
 atr reset --dry-run
 atr tasks rm my-task --dry-run
+atr gc --dry-run                # what gc would remove, and what it keeps and why
 atr gc --tasks --dry-run
 atr slots
 atr slots release my-task

@@ -1446,8 +1446,9 @@ impl Default for RawLog {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawGc {
-    /// Local `HH:MM` in display_timezone. Empty disables automatic gc.
-    #[serde(default)]
+    /// Local `HH:MM` in display_timezone. `""` or `"off"` disables automatic
+    /// gc. Absent means `03:00`.
+    #[serde(default = "default_gc_daily")]
     pub daily: String,
     #[serde(default = "default_gc_worktree")]
     pub worktree_retention: String,
@@ -1460,17 +1461,47 @@ pub struct RawGc {
     /// Delete finished CLI session files from known paths only.
     #[serde(default)]
     pub session_files: bool,
+    /// What happens to a per-task worktree when its task ends:
+    /// `delivered` (remove a clean tree whose work is delivered), `save`
+    /// (also save the leftovers of a failed or cancelled task under
+    /// `refs/atr/leftover/...`, then remove), `off`.
+    #[serde(default = "default_gc_on_task_end")]
+    pub on_task_end: String,
+    /// Remove a clean pool slot nothing holds after this many unused days.
+    /// `0` never removes a pool slot.
+    #[serde(default = "default_gc_pool_idle_days")]
+    pub pool_idle_days: u32,
+    /// Directories (relative to the slot) whose git-ignored files are
+    /// removed from an idle pool slot. Empty cleans nothing.
+    #[serde(default = "default_gc_pool_clean")]
+    pub pool_clean: Vec<String>,
+    /// Run `git gc --auto` in a repo after gc worked on its pool slots.
+    #[serde(default = "default_true")]
+    pub pool_git_gc: bool,
+    /// Run gc at once when the worktree_root volume has less free space
+    /// than this, with or without `daily`. `0` is off.
+    #[serde(default)]
+    pub min_free_gb: u64,
+    /// `atr doctor` warns when worktree_root holds more than this. `0` is off.
+    #[serde(default = "default_gc_warn_size_gb")]
+    pub warn_size_gb: u64,
 }
 
 impl Default for RawGc {
     fn default() -> Self {
         Self {
-            daily: String::new(),
+            daily: default_gc_daily(),
             worktree_retention: default_gc_worktree(),
             shadow_min_age: default_gc_shadow(),
             event_retention: default_gc_events(),
             run_retention: default_gc_runs(),
             session_files: false,
+            on_task_end: default_gc_on_task_end(),
+            pool_idle_days: default_gc_pool_idle_days(),
+            pool_clean: default_gc_pool_clean(),
+            pool_git_gc: true,
+            min_free_gb: 0,
+            warn_size_gb: default_gc_warn_size_gb(),
         }
     }
 }

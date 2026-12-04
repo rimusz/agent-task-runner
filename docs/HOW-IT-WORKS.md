@@ -57,6 +57,14 @@ stop the dev server attributed to that task and remove the lock directory if
 this task owns it. A stale lock (dead pid, or an owner task that is terminal or
 gone) is cleared on the status, self-heal, and gc passes. An empty path is left
 unset.
+When a task ends (success, failure, cancel or timeout), atr removes the task's
+own worktree if it is clean and all of its work is delivered
+(`[gc] on_task_end`). A tree with uncommitted files or unpushed commits, and
+the tree of a `needs_attention` or `held` task, stays. Pool slots are reused
+instead: the daily gc run (`[gc] daily`, default `03:00`) removes a slot only
+after `[gc] pool_idle_days` without use, when it is clean and no task holds
+it. The task branch stays in the repo either way, and a follow-up continues on
+it. See [CONFIG.md](CONFIG.md#cleanup-gc).
 New starts — after `[retry]` backoff, `after:` deps, and the
 `[host]` gate — go through `try_start_run` so `max_parallel` counts live
 owned open runs across processes in a `BEGIN IMMEDIATE` transaction

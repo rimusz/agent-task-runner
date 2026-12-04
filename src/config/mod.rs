@@ -17,16 +17,18 @@ use std::time::Duration;
 use defaults::{
     default_agent_name, default_assistant_timeout, default_at, default_avoidable_miss_warn_rate,
     default_branch, default_branch_prefix, default_cache_warn, default_checklist_bytes,
-    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_events,
-    default_gc_runs, default_gc_shadow, default_gc_worktree, default_gh, default_gh_coding_labels,
-    default_gh_coding_output, default_gh_label, default_handoff_bytes, default_headline_min_input,
-    default_heartbeat, default_host_build_jobs_load, default_host_cooldown, default_host_dir,
-    default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
-    default_host_settle, default_host_verify_wait, default_kill_grace, default_lessons_bytes,
-    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
-    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
-    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
-    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_daily,
+    default_gc_events, default_gc_on_task_end, default_gc_pool_clean, default_gc_pool_idle_days,
+    default_gc_runs, default_gc_shadow, default_gc_warn_size_gb, default_gc_worktree, default_gh,
+    default_gh_coding_labels, default_gh_coding_output, default_gh_label, default_handoff_bytes,
+    default_headline_min_input, default_heartbeat, default_host_build_jobs_load,
+    default_host_cooldown, default_host_dir, default_host_external_ttl, default_host_load,
+    default_host_mem, default_host_pressure, default_host_settle, default_host_verify_wait,
+    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
+    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
+    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
+    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
+    default_permission_mode_flag, default_planner_chars, default_planner_mode,
     default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
@@ -834,25 +836,99 @@ impl Default for LogConfig {
     }
 }
 
+/// `[gc] on_task_end`: what happens to a per-task worktree when its task ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskEndGc {
+    /// Keep the tree until `worktree_retention`.
+    Off,
+    /// Remove a clean tree whose work is delivered. Anything else stays.
+    Delivered,
+    /// `Delivered`, and a failed or cancelled task's leftovers are saved
+    /// under `refs/atr/leftover/...` before its tree is removed.
+    Save,
+}
+
+impl TaskEndGc {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "delivered" => Ok(Self::Delivered),
+            "save" => Ok(Self::Save),
+            "off" => Ok(Self::Off),
+            other => bail!("[gc] on_task_end must be delivered, save or off (got {other:?})"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Delivered => "delivered",
+            Self::Save => "save",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GcConfig {
+    /// Local `HH:MM`. `""` and `"off"` mean no automatic gc.
     pub daily: String,
     pub worktree_retention: Duration,
     pub shadow_min_age: Duration,
     pub event_retention: Duration,
     pub run_retention: Duration,
     pub session_files: bool,
+    pub on_task_end: TaskEndGc,
+    /// `0` never removes a pool slot.
+    pub pool_idle_days: u32,
+    /// Plain relative directories; only git-ignored files in them are removed.
+    pub pool_clean: Vec<String>,
+    pub pool_git_gc: bool,
+    /// `0` is off.
+    pub min_free_gb: u64,
+    /// `0` is off.
+    pub warn_size_gb: u64,
+}
+
+impl GcConfig {
+    /// The daily gc time, or `None` when automatic gc is off (`""`, `"off"`)
+    /// or the value is not `HH:MM`.
+    pub fn daily_time(&self) -> Option<(u32, u32)> {
+        let spec = self.daily.trim();
+        if self.daily_off() {
+            return None;
+        }
+        let (h, m) = spec.split_once(':')?;
+        let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+        (h < 24 && m < 60).then_some((h, m))
+    }
+
+    /// `daily` was turned off on purpose (not a typo).
+    pub fn daily_off(&self) -> bool {
+        let spec = self.daily.trim();
+        spec.is_empty() || spec.eq_ignore_ascii_case("off")
+    }
+
+    /// How long a pool slot must be unused before gc may remove it.
+    pub fn pool_idle(&self) -> Option<Duration> {
+        (self.pool_idle_days > 0)
+            .then(|| Duration::from_secs(u64::from(self.pool_idle_days) * 86400))
+    }
 }
 
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
-            daily: String::new(),
+            daily: default_gc_daily(),
             worktree_retention: Duration::from_secs(14 * 86400),
             shadow_min_age: Duration::from_secs(7 * 86400),
             event_retention: Duration::from_secs(30 * 86400),
             run_retention: Duration::from_secs(30 * 86400),
             session_files: false,
+            on_task_end: TaskEndGc::Delivered,
+            pool_idle_days: default_gc_pool_idle_days(),
+            pool_clean: default_gc_pool_clean(),
+            pool_git_gc: true,
+            min_free_gb: 0,
+            warn_size_gb: default_gc_warn_size_gb(),
         }
     }
 }
@@ -1684,6 +1760,26 @@ impl Config {
                     &raw.gc.run_retention
                 })?,
                 session_files: raw.gc.session_files,
+                on_task_end: TaskEndGc::parse(&raw.gc.on_task_end)?,
+                pool_idle_days: raw.gc.pool_idle_days,
+                pool_clean: raw
+                    .gc
+                    .pool_clean
+                    .iter()
+                    .filter_map(|e| {
+                        let ok = crate::worktree::normalize_slot_ignore(e);
+                        if ok.is_none() {
+                            tracing::warn!(
+                                entry = %e,
+                                "[gc] pool_clean: ignoring entry (want a plain path relative to the worktree root)"
+                            );
+                        }
+                        ok
+                    })
+                    .collect(),
+                pool_git_gc: raw.gc.pool_git_gc,
+                min_free_gb: raw.gc.min_free_gb,
+                warn_size_gb: raw.gc.warn_size_gb,
             },
             presets,
             providers,

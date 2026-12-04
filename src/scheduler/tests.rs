@@ -3377,3 +3377,53 @@ fn slots_release_refuses_a_live_holder() {
     );
     assert!(!shared.db.release_parked_slot("gh-1").unwrap());
 }
+
+/// #282: a task whose tree gc removed continues on its own branch. A first
+/// run, and a run whose start commit is pinned, start where they always did.
+#[test]
+fn resume_branch_is_for_a_task_that_ran_before_and_starts_at_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    crate::worktree::init_sample_repo(&repo).unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("demo-1", &repo.display().to_string(), None)
+        .unwrap();
+    let ask = |start: &str| execute::resume_branch(&db, &repo, "atr", "demo-1", start, "main");
+
+    assert_eq!(ask("main"), None, "no branch yet");
+    let st = crate::util::git_command()
+        .current_dir(&repo)
+        .args(["branch", "atr/demo-1", "main"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(
+        ask("main"),
+        None,
+        "a first run resets a leftover branch of the same name"
+    );
+    let run = db.start_run("demo-1", "claude", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    assert_eq!(
+        ask("main"),
+        None,
+        "the branch has no commit of its own: start from the base"
+    );
+    let git = |args: &[&str]| {
+        let st = crate::util::git_command()
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    };
+    git(&["checkout", "-q", "atr/demo-1"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "task work"]);
+    git(&["checkout", "-q", "main"]);
+    assert_eq!(ask("main").as_deref(), Some("atr/demo-1"));
+    assert_eq!(
+        ask("0123abcd"),
+        None,
+        "a proof lane starts at the pull request head"
+    );
+}

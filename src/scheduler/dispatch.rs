@@ -301,13 +301,22 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         }
         let shared = shared.clone();
         tokio::spawn(async move {
-            let _slot = InflightSlot {
-                shared: shared.clone(),
-                key: key.clone(),
-            };
-            if let Err(e) = run_claimed(shared.clone(), key.clone(), provider).await {
-                fail_claimed(&shared, &key, &e);
+            {
+                let _slot = InflightSlot {
+                    shared: shared.clone(),
+                    key: key.clone(),
+                };
+                if let Err(e) = run_claimed(shared.clone(), key.clone(), provider).await {
+                    fail_claimed(&shared, &key, &e);
+                }
             }
+            // The run is over, whatever way it ended: remove the task's own
+            // worktree if nothing in it is undelivered (#282). After the
+            // in-flight slot is dropped, so a follow-up or a retry is not
+            // refused while git looks at the tree. gc reads the task again
+            // under the tree gate, so a run that starts now keeps its tree.
+            let _ =
+                tokio::task::spawn_blocking(move || crate::gc::on_task_end(&shared, &key)).await;
         });
     }
     Ok(())

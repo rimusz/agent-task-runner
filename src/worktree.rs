@@ -494,8 +494,9 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     (changed > 0 || unpushed > 0).then_some(Undelivered { changed, unpushed })
 }
 
-/// Commits on HEAD that no remote-tracking ref and no other local branch has.
-fn unpushed_commits(wt: &Path, key: &str) -> u64 {
+/// `git rev-list` arguments that count the commits on HEAD no
+/// remote-tracking ref and no other local branch has.
+fn unpushed_args(key: &str) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "rev-list".into(),
         "--count".into(),
@@ -515,8 +516,13 @@ fn unpushed_commits(wt: &Path, key: &str) -> u64 {
     args.push(format!("--exclude={glob}"));
     args.push(format!("--exclude=*/{glob}"));
     args.push("--branches".into());
+    args
+}
+
+/// Commits on HEAD that no remote-tracking ref and no other local branch has.
+fn unpushed_commits(wt: &Path, key: &str) -> u64 {
     capture_git()
-        .args(&args)
+        .args(unpushed_args(key))
         .current_dir(wt)
         .output()
         .ok()
@@ -528,6 +534,183 @@ fn unpushed_commits(wt: &Path, key: &str) -> u64 {
                 .ok()
         })
         .unwrap_or(0)
+}
+
+/// What gc must know before it removes a tree, read strictly (#282): every
+/// git call has to succeed, so "git could not answer" is never taken for
+/// "nothing to lose".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeFacts {
+    /// Changed paths that are work: tracked edits, and untracked files that
+    /// are not under a `[cache] slot_ignore_untracked` entry.
+    pub changed: usize,
+    /// Untracked tool-cache paths. Not work, but `git worktree remove`
+    /// refuses a tree that has them unless it is forced.
+    pub cache_paths: usize,
+    /// Commits on HEAD that no remote-tracking ref and no other local branch
+    /// has (the task's own branch does not count as delivery).
+    pub unpushed: u64,
+    /// Commits on HEAD that no branch, tag, remote or `refs/atr/` ref has.
+    /// Removing the tree would leave them reachable from nothing.
+    pub unreachable: u64,
+}
+
+impl TreeFacts {
+    /// Nothing in the tree is lost or left undelivered when it goes.
+    pub fn delivered(&self) -> bool {
+        self.changed == 0 && self.unpushed == 0 && self.unreachable == 0
+    }
+
+    /// Clean, and every commit stays on some ref (a pool slot's rule).
+    pub fn nothing_lost(&self) -> bool {
+        self.changed == 0 && self.unreachable == 0
+    }
+
+    /// `2 uncommitted files, 1 unpushed commit`.
+    pub fn describe(&self) -> String {
+        let mut text = Undelivered {
+            changed: self.changed,
+            unpushed: self.unpushed,
+        }
+        .describe();
+        if self.unpushed == 0 && self.unreachable > 0 {
+            if !text.is_empty() {
+                text.push_str(", ");
+            }
+            text.push_str(&format!(
+                "{} commit{} on no branch",
+                self.unreachable,
+                if self.unreachable == 1 { "" } else { "s" }
+            ));
+        }
+        text
+    }
+}
+
+/// [`TreeFacts`] for the tree of task `key`, with the process-wide ignore list.
+pub fn tree_facts(wt: &Path, key: &str) -> Result<TreeFacts> {
+    tree_facts_ignoring(wt, key, &slot_ignore_untracked())
+}
+
+/// [`tree_facts`] with an explicit ignore list. Read-only: git is told not to
+/// take optional locks, so looking never rewrites the index.
+pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<TreeFacts> {
+    if !dest_is_git(wt) {
+        bail!("{} is not a git worktree", wt.display());
+    }
+    let out = |args: &[String]| -> Result<String> {
+        let o = capture_git()
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(wt)
+            .output()
+            .with_context(|| format!("git {}", args.join(" ")))?;
+        if !o.status.success() {
+            bail!(
+                "git {} failed in {}: {}",
+                args.join(" "),
+                wt.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let count = |args: &[String]| -> Result<u64> {
+        let text = out(args)?;
+        text.trim()
+            .parse::<u64>()
+            .with_context(|| format!("git {}: not a number: {text:?}", args.join(" ")))
+    };
+    let owned = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).collect() };
+    let status = out(&owned(&[
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+    ]))?;
+    let changed = changed_paths(&status, ignore).len();
+    let all = changed_paths(&status, &[]).len();
+    // An empty key asks about a tree no single task owns (an idle pool slot).
+    let unpushed = if key.is_empty() {
+        0
+    } else {
+        count(&unpushed_args(key))?
+    };
+    let unreachable = count(&owned(&[
+        "rev-list",
+        "--count",
+        "HEAD",
+        "--not",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--glob=refs/atr/*",
+    ]))?;
+    Ok(TreeFacts {
+        changed,
+        cache_paths: all - changed,
+        unpushed,
+        unreachable,
+    })
+}
+
+/// `<prefix>/<key>` when the repo still has that local branch. A task that
+/// comes back after gc removed its tree continues there, not from the base
+/// branch (#282): the branch outlives the tree.
+pub fn task_branch(repo: &Path, branch_prefix: &str, key: &str) -> Option<String> {
+    let branch = format!("{branch_prefix}/{key}");
+    resolve_commit(repo, &format!("refs/heads/{branch}")).map(|_| branch)
+}
+
+/// True when every commit of `rev` is already in `base`: there is nothing
+/// of its own to continue from.
+pub fn is_merged_into(repo: &Path, rev: &str, base: &str) -> bool {
+    quiet_git()
+        .args(["merge-base", "--is-ancestor", rev, base])
+        .current_dir(repo)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The repository a linked worktree belongs to: its common git dir.
+/// `None` for a main checkout (`.git` is a directory) or a path git does not
+/// know.
+pub fn linked_common_dir(dest: &Path) -> Option<PathBuf> {
+    if !dest.join(".git").is_file() {
+        return None;
+    }
+    let out = capture_git()
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(dest)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(text);
+    let p = if p.is_absolute() { p } else { dest.join(p) };
+    p.canonicalize().ok()
+}
+
+/// Serializes gc's "look, then remove" with the scheduler's "take a tree".
+///
+/// The scheduler holds it shared while it creates, resets or reuses a
+/// worktree for a task that is already `running` in the state db. gc holds
+/// it alone while it reads the task again and removes the tree. So gc never
+/// removes a tree a run was just given, and a run that waited for gc gets a
+/// new tree.
+static TREE_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Held by the scheduler while it prepares a task's worktree.
+pub fn tree_gate_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    TREE_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by gc from its last look at the state db until the tree is gone.
+pub fn tree_gate_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TREE_GATE.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn dest_is_git(dest: &Path) -> bool {
@@ -1105,6 +1288,16 @@ pub fn remove_worktree(repo: &Path, dest: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// [`remove_worktree`] for a linked worktree, run from the repository the
+/// tree itself names. Refuses anything that is not a linked worktree (a main
+/// checkout, a plain folder), so it cannot be pointed at a repo by mistake.
+pub fn remove_linked(dest: &Path, force: bool) -> Result<()> {
+    let Some(common) = linked_common_dir(dest) else {
+        bail!("{} is not a linked git worktree", dest.display());
+    };
+    remove_worktree(&common, dest, force)
+}
+
 pub fn init_sample_repo(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     let git = |args: &[&str]| -> Result<()> {
@@ -1223,6 +1416,131 @@ mod tests {
             undelivered_ignoring(&wt, "k", &ignore).map(|u| u.changed),
             Some(1)
         );
+    }
+
+    /// #282: gc reads a tree strictly before it removes one.
+    #[test]
+    fn tree_facts_count_work_caches_and_commits_no_ref_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let wt = ensure_worktree(&repo, &dir.path().join("work"), "k", "atr", "main").unwrap();
+        git_in(&wt, &["config", "user.email", "atr@example.test"]);
+        git_in(&wt, &["config", "user.name", "atr"]);
+        let ignore = vec![".boost".to_string()];
+        let facts = |key: &str| tree_facts_ignoring(&wt, key, &ignore).unwrap();
+        assert_eq!(facts("k"), TreeFacts::default());
+        assert!(facts("k").delivered() && facts("k").nothing_lost());
+
+        std::fs::create_dir_all(wt.join(".boost")).unwrap();
+        std::fs::write(wt.join(".boost/index"), "cache\n").unwrap();
+        std::fs::write(wt.join("notes.txt"), "work\n").unwrap();
+        let f = facts("k");
+        assert_eq!((f.changed, f.cache_paths), (1, 1));
+        assert!(!f.delivered() && !f.nothing_lost());
+        assert_eq!(f.describe(), "1 uncommitted file");
+
+        git_in(&wt, &["add", "notes.txt"]);
+        git_in(&wt, &["commit", "-qm", "work"]);
+        let f = facts("k");
+        assert_eq!((f.changed, f.unpushed, f.unreachable), (0, 1, 0));
+        assert!(!f.delivered(), "only the task's own branch has the commit");
+        assert!(f.nothing_lost(), "the branch keeps it when the tree goes");
+        // An empty key asks about no task: nothing counts as unpushed.
+        assert_eq!(facts("").unpushed, 0);
+
+        git_in(&wt, &["checkout", "-q", "--detach"]);
+        git_in(
+            &wt,
+            &["commit", "-q", "--allow-empty", "-m", "on no branch"],
+        );
+        let f = facts("k");
+        assert_eq!((f.unpushed, f.unreachable), (2, 1));
+        assert!(!f.nothing_lost());
+        assert_eq!(facts("").describe(), "1 commit on no branch");
+        // A leftover ref makes the commit reachable again.
+        git_in(&wt, &["update-ref", "refs/atr/leftover/k-1", "HEAD"]);
+        assert_eq!(facts("k").unreachable, 0);
+
+        // Not a git tree: an error, never "clean".
+        assert!(tree_facts(dir.path(), "k").is_err());
+        assert!(tree_facts(&dir.path().join("missing"), "k").is_err());
+    }
+
+    /// #282: only a linked worktree can be removed this way.
+    #[test]
+    fn remove_linked_refuses_a_main_checkout_and_a_plain_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        assert_eq!(linked_common_dir(&repo), None);
+        assert!(remove_linked(&repo, true).is_err());
+        assert!(repo.join("README.md").exists());
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("keep.txt"), "x\n").unwrap();
+        assert!(remove_linked(&plain, true).is_err());
+        assert!(plain.join("keep.txt").exists());
+
+        let wt = ensure_worktree(&repo, &dir.path().join("work"), "k", "atr", "main").unwrap();
+        assert_eq!(
+            linked_common_dir(&wt),
+            Some(repo.join(".git").canonicalize().unwrap())
+        );
+        std::fs::write(wt.join("notes.txt"), "work\n").unwrap();
+        assert!(
+            remove_linked(&wt, false).is_err(),
+            "git refuses a dirty tree"
+        );
+        assert!(wt.join("notes.txt").exists());
+        std::fs::remove_file(wt.join("notes.txt")).unwrap();
+        remove_linked(&wt, false).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(task_branch(&repo, "atr", "k").as_deref(), Some("atr/k"));
+        assert_eq!(task_branch(&repo, "atr", "other"), None);
+        assert!(
+            is_merged_into(&repo, "atr/k", "main"),
+            "no commit of its own"
+        );
+        assert!(!is_merged_into(&repo, "no-such-branch", "main"));
+    }
+
+    /// #282: a task whose tree gc removed comes back on its own branch.
+    #[test]
+    fn a_removed_tree_is_made_again_on_the_task_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let wt = ensure_worktree(&repo, &root, "k", "atr", "main").unwrap();
+        git_in(&wt, &["config", "user.email", "atr@example.test"]);
+        git_in(&wt, &["config", "user.name", "atr"]);
+        std::fs::write(wt.join("feature.txt"), "work\n").unwrap();
+        git_in(&wt, &["add", "feature.txt"]);
+        git_in(&wt, &["commit", "-qm", "work"]);
+        let tip = git_out(&wt, &["rev-parse", "HEAD"]);
+        remove_linked(&wt, false).unwrap();
+
+        let branch = task_branch(&repo, "atr", "k").unwrap();
+        let again = ensure_worktree(&repo, &root, "k", "atr", &branch).unwrap();
+        assert_eq!(again, wt);
+        assert_eq!(git_out(&again, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(current_branch(&again).as_deref(), Some("atr/k"));
+        assert!(again.join("feature.txt").exists());
+
+        // The same for a pool slot the task comes back to.
+        remove_linked(&again, false).unwrap();
+        let slot =
+            acquire_pool_worktree(&repo, &root, "claude", 0, "k", "atr", &branch, true, false)
+                .unwrap();
+        assert_eq!(git_out(&slot, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(current_branch(&slot).as_deref(), Some("atr/k"));
+        // And without the branch name, as before: from the base.
+        remove_linked(&slot, false).unwrap();
+        let fresh =
+            acquire_pool_worktree(&repo, &root, "claude", 0, "k", "atr", "main", true, false)
+                .unwrap();
+        assert!(!fresh.join("feature.txt").exists());
     }
 
     #[test]

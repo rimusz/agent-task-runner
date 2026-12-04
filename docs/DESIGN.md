@@ -287,9 +287,15 @@ byte-identical and before any variable content.
 ANSI colour in the file). `[gc]` (and `atr gc [--dry-run] [--force]
 [--older-than <dur>] [--history-older-than <dur>] [--tasks]`):
 
+- A task's own worktree when the task ends (`on_task_end`, #282): removed
+  at once when it is clean and its work is delivered. `needs_attention`,
+  `held`, dirty and undelivered trees stay.
 - Worktrees of tasks `waiting`/`failed`/`done`/`cancelled` older than
   `worktree_retention`. Skip dirty trees unless `--force`. Never prune a
   shadow worktree younger than `shadow_min_age`.
+- Pool slots unused for `pool_idle_days`: removed when clean and not held;
+  otherwise only git-ignored build output under `pool_clean` goes. Then
+  `git gc --auto` in the repo.
 - Delete `events` older than `event_retention` and finished `runs` older than
   `run_retention`. **Keep `usage` rows** so aggregates survive.
 - `--tasks` deletes finished/failed/cancelled task rows (and their history).
@@ -299,7 +305,8 @@ ANSI colour in the file). `[gc]` (and `atr gc [--dry-run] [--force]
   per-kind directories, and only files whose name contains a finished
   session id.
 
-Daily automatic gc inside `atr serve` at `[gc] daily` (local `HH:MM`).
+Daily automatic gc inside `atr serve` at `[gc] daily` (local `HH:MM`,
+default `03:00`), and at once when free space is below `[gc] min_free_gb`.
 
 Once `[log] path` is set, the LaunchAgent template must **not** capture
 stdout/stderr to unrotated `~/Library/Logs/atr*.log`. The shipped plist runs
