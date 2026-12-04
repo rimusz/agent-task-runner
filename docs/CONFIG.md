@@ -404,6 +404,36 @@ plus provider usage). GitHub token-expiry
 alerts, Telegram health alerts, the daily summary, and replies to
 interactive commands are never filtered.
 
+`events` and `alerts` both apply. A name that is missing from a non-empty
+`events` list is dropped even when `alerts = "failures"` would keep it. With
+`events = ["failed", "needs_attention", "stalled"]` and `alerts = "failures"`,
+`held` alerts are not sent. Add `held` to `events`, or empty the list, to get
+them.
+
+To turn on the morning digest and failure-only alerts on a running host:
+
+```sh
+atr config set telegram.daily_summary "04:00 UTC"
+atr config set telegram.alerts failures
+atr doctor
+```
+
+`atr config set` reloads the service (SIGHUP), so no restart is needed.
+`atr doctor` then prints two lines while Telegram is enabled:
+
+```text
+ok    telegram alerts        failures only: failed, needs_attention, held, cap_reached (no resumes left)
+ok    telegram digest        daily at 04:00 UTC; last sent 2026-12-03
+```
+
+`telegram alerts` names what gets through both filters, and what the `events`
+filter drops in failure mode. It is a warning when nothing can be sent.
+`telegram digest` is `off (daily_summary is empty)` when unset, and a warning
+when the value is not `HH:MM` or `HH:MM <timezone>` (that value sends no
+digest). The digest goes out once per day, at the first check at or after the
+set time. A host that gets the key after that time sends that day's digest
+within a minute. The log line is `telegram daily digest: sending`.
+
 The bot accepts updates only from a **private** chat whose `chat.id` is in
 `allowed_chat_ids` and whose `from.id` is in `allowed_user_ids` (or
 `allowed_chat_ids` when that list is empty). Groups, supergroups and

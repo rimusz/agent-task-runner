@@ -43,6 +43,8 @@ broken. Each non-ok line prints a `fix:` hint.
 | `repo_path`, `listen`, `system_prompt` | — | path missing / port busy | Fix the path, or stop whatever holds the port |
 | `telegram reachability` | 3+ failed polls | unreachable 15+ min | network/DNS/proxy to api.telegram.org |
 | `telegram`, `telegram token`, `telegram chat` | config incomplete | token set but unusable / no chat | `atr telegram setup`, then `atr telegram test` |
+| `telegram alerts` | `events` and `alerts = "failures"` have nothing in common, so no task alert can be sent (`ok` lines name what is delivered and what the `events` filter drops) | — | Add `failed`, `needs_attention`, `held` to `telegram.events`, or empty the list |
+| `telegram digest` | `daily_summary` is not `HH:MM` or `HH:MM <timezone>`, so no digest is sent (`ok` shows the time and the last day sent, or `off`) | — | `atr config set telegram.daily_summary "04:00 UTC"` |
 | `tincan` | — | enabled but `tincan` binary missing | install Agent Tincan or set `notify.tincan.bin` |
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
 | `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
@@ -363,6 +365,13 @@ owner's env var, ok/warn/fail and days left without printing values.
   If `events` is set, only those task kinds are sent (`failed`,
   `needs_attention`, `stalled`, …). Token-expiry, health, daily summary and
   command replies are never filtered.
+- No morning digest, or success pings still arrive: `atr doctor` →
+  `telegram digest` and `telegram alerts`. `off (daily_summary is empty)`
+  means the digest is not scheduled; a warning means the time does not parse.
+  `all: every task event` means `alerts = "failures"` is not set. Set them
+  with `atr config set telegram.daily_summary "04:00 UTC"` and
+  `atr config set telegram.alerts failures` ([CONFIG.md](CONFIG.md#telegram)).
+  `atr logs` shows `telegram daily digest: sending` once a day.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.

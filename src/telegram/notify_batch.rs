@@ -266,7 +266,16 @@ pub(super) fn maybe_daily(shared: &Shared) {
     }
     let _ = shared.db.meta_set("telegram_daily", &today);
     let text = super::format::daily_summary_text_for(shared, &tz);
-    for chunk in status::split_telegram_text(&text, status::TG_MSG_LIMIT) {
+    let chunks = status::split_telegram_text(&text, status::TG_MSG_LIMIT);
+    // One line per day, so the log shows the digest fired (the send result
+    // itself is in the Telegram health state).
+    tracing::info!(
+        day = %today,
+        at = %spec,
+        messages = chunks.len(),
+        "telegram daily digest: sending"
+    );
+    for chunk in chunks {
         send_all(shared, &chunk, None);
     }
 }

@@ -2168,6 +2168,114 @@ fn telegram_check(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
             None,
         );
     }
+    telegram_alerts_check(checks, cfg);
+    let last_sent = (cfg.state_db.exists())
+        .then(|| crate::db::Db::open(&cfg.state_db).ok())
+        .flatten()
+        .and_then(|db| db.meta_get("telegram_daily").ok().flatten());
+    telegram_digest_check(checks, cfg, last_sent.as_deref());
+}
+
+/// Which task events reach Telegram. `[telegram] events` and `alerts` both
+/// apply, so a name missing from `events` is dropped even when
+/// `alerts = "failures"` would keep it. The line names what gets through.
+fn telegram_alerts_check(checks: &mut Vec<Check>, cfg: &Config) {
+    use crate::config::TelegramAlerts;
+    use crate::notify::{alerts_allow, names_allow, Event};
+    let tg = &cfg.telegram;
+    let name = |e: Event| match (tg.alerts, e) {
+        (TelegramAlerts::Failures, Event::CapReached) => "cap_reached (no resumes left)",
+        _ => e.as_str(),
+    };
+    let delivered: Vec<&str> = Event::ALL
+        .iter()
+        .copied()
+        .filter(|e| names_allow(&tg.events, *e) && alerts_allow(tg.alerts, *e, true))
+        .map(name)
+        .collect();
+    // Failure events that `alerts = "failures"` keeps but `events` drops.
+    let dropped: Vec<&str> = Event::ALL
+        .iter()
+        .copied()
+        .filter(|e| {
+            tg.alerts == TelegramAlerts::Failures
+                && alerts_allow(tg.alerts, *e, true)
+                && !names_allow(&tg.events, *e)
+        })
+        .map(|e| e.as_str())
+        .collect();
+    if delivered.is_empty() {
+        push(
+            checks,
+            "telegram alerts",
+            Status::Warn,
+            format!(
+                "no task alert can be sent: alerts = \"failures\" and events = [{}] have nothing in common",
+                tg.events.join(", ")
+            ),
+            Some(
+                "add failed, needs_attention and held to telegram.events, or empty the list".into(),
+            ),
+        );
+        return;
+    }
+    let detail = match (tg.alerts, tg.events.is_empty()) {
+        (TelegramAlerts::All, true) => {
+            "all: every task event, success pings included (alerts = \"all\", events empty)".into()
+        }
+        (TelegramAlerts::All, false) => format!(
+            "alerts = \"all\", events filter keeps: {}",
+            delivered.join(", ")
+        ),
+        (TelegramAlerts::Failures, _) if dropped.is_empty() => {
+            format!("failures only: {}", delivered.join(", "))
+        }
+        (TelegramAlerts::Failures, _) => format!(
+            "failures only: {}; the events filter drops: {}",
+            delivered.join(", "),
+            dropped.join(", ")
+        ),
+    };
+    push(checks, "telegram alerts", Status::Ok, detail, None);
+}
+
+/// The morning digest (`[telegram] daily_summary`). An entry that does not
+/// parse sends nothing and logs nothing, so it is a warning here.
+/// `last_sent` is the day stored when the last digest went out.
+fn telegram_digest_check(checks: &mut Vec<Check>, cfg: &Config, last_sent: Option<&str>) {
+    let spec = cfg.telegram.daily_summary.trim();
+    if spec.is_empty() {
+        push(
+            checks,
+            "telegram digest",
+            Status::Ok,
+            "off (daily_summary is empty)".into(),
+            None,
+        );
+        return;
+    }
+    match crate::telegram::parse_daily_spec(spec, &cfg.display_timezone) {
+        Some((h, m, tz)) => push(
+            checks,
+            "telegram digest",
+            Status::Ok,
+            format!(
+                "daily at {h:02}:{m:02} {}; last sent {}",
+                tz.label,
+                last_sent.unwrap_or("never")
+            ),
+            None,
+        ),
+        None => push(
+            checks,
+            "telegram digest",
+            Status::Warn,
+            format!(
+                "daily_summary = {spec:?} is not \"HH:MM\" or \"HH:MM <timezone>\"; no digest is sent"
+            ),
+            Some("atr config set telegram.daily_summary \"04:00 UTC\"".into()),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2919,6 +3027,142 @@ allowed_chat_ids = []
         assert_eq!(tok.status, Status::Fail);
         assert_eq!(chat.status, Status::Fail);
         assert!(tok.hint.as_deref().unwrap_or("").contains("telegram setup"));
+    }
+
+    fn tg_lines(telegram: &str, last_sent: Option<&str>) -> (Check, Check) {
+        let (_dir, cfg, _path) = mini_cfg(telegram);
+        let mut checks = Vec::new();
+        telegram_alerts_check(&mut checks, &cfg);
+        telegram_digest_check(&mut checks, &cfg, last_sent);
+        assert_eq!(checks.len(), 2, "{checks:?}");
+        assert_eq!(checks[0].name, "telegram alerts");
+        assert_eq!(checks[1].name, "telegram digest");
+        (checks[0].clone(), checks[1].clone())
+    }
+
+    #[test]
+    fn telegram_default_is_all_events_and_no_digest() {
+        let (alerts, digest) = tg_lines("[telegram]\nenabled = true\n", None);
+        assert_eq!(alerts.status, Status::Ok);
+        assert!(alerts.detail.starts_with("all: every task event"));
+        assert!(alerts.detail.contains("success pings included"));
+        assert_eq!(digest.status, Status::Ok);
+        assert_eq!(digest.detail, "off (daily_summary is empty)");
+    }
+
+    #[test]
+    fn telegram_failures_mode_and_digest_time_are_named() {
+        let (alerts, digest) = tg_lines(
+            "[telegram]\nenabled = true\nalerts = \"failures\"\ndaily_summary = \"04:00 UTC\"\n",
+            Some("2026-12-03"),
+        );
+        assert_eq!(alerts.status, Status::Ok);
+        assert_eq!(
+            alerts.detail,
+            "failures only: failed, needs_attention, held, cap_reached (no resumes left)"
+        );
+        assert_eq!(digest.status, Status::Ok);
+        assert_eq!(digest.detail, "daily at 04:00 UTC; last sent 2026-12-03");
+    }
+
+    /// The live Mini filter: `events` has no `held`, so failure mode loses it.
+    #[test]
+    fn telegram_failures_mode_names_what_the_events_filter_drops() {
+        let (alerts, digest) = tg_lines(
+            r#"[telegram]
+enabled = true
+alerts = "failures"
+events = ["failed", "needs_attention", "stalled"]
+daily_summary = "04:00 UTC"
+"#,
+            None,
+        );
+        assert_eq!(alerts.status, Status::Ok);
+        assert_eq!(
+            alerts.detail,
+            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held"
+        );
+        assert_eq!(digest.detail, "daily at 04:00 UTC; last sent never");
+    }
+
+    #[test]
+    fn telegram_events_filter_without_failures_mode_lists_what_it_keeps() {
+        let (alerts, _) = tg_lines(
+            "[telegram]\nenabled = true\nevents = [\"failed\", \"needs_attention\", \"stalled\"]\n",
+            None,
+        );
+        assert_eq!(alerts.status, Status::Ok);
+        assert_eq!(
+            alerts.detail,
+            "alerts = \"all\", events filter keeps: failed, needs_attention, stalled, cap_reached"
+        );
+    }
+
+    #[test]
+    fn telegram_filters_with_nothing_in_common_warn() {
+        let (alerts, _) = tg_lines(
+            "[telegram]\nenabled = true\nalerts = \"failures\"\nevents = [\"finished\"]\n",
+            None,
+        );
+        assert_eq!(alerts.status, Status::Warn);
+        assert!(alerts.detail.contains("no task alert can be sent"));
+        assert!(alerts.hint.as_deref().unwrap_or("").contains("held"));
+    }
+
+    #[test]
+    fn telegram_digest_that_does_not_parse_warns() {
+        for bad in ["4am", "25:00", "04:00 Nope/Zone", "04:00 UTC extra"] {
+            let (_, digest) = tg_lines(
+                &format!("[telegram]\nenabled = true\ndaily_summary = \"{bad}\"\n"),
+                None,
+            );
+            assert_eq!(digest.status, Status::Warn, "{bad}");
+            assert!(digest.detail.contains("no digest is sent"), "{bad}");
+            assert!(digest
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("telegram.daily_summary"));
+        }
+    }
+
+    #[test]
+    fn telegram_digest_without_a_zone_uses_the_display_timezone() {
+        let (_, digest) = tg_lines(
+            "[ui]\ntimezone = \"Asia/Dubai\"\n[telegram]\nenabled = true\ndaily_summary = \"08:00\"\n",
+            None,
+        );
+        assert_eq!(digest.status, Status::Ok);
+        assert_eq!(digest.detail, "daily at 08:00 Asia/Dubai; last sent never");
+    }
+
+    #[tokio::test]
+    async fn telegram_enabled_doctor_has_alerts_and_digest_lines() {
+        let (dir, mut cfg, path) = mini_cfg(
+            "[telegram]\nenabled = true\nbot_token_env = \"ATR_DOCTOR_TG_MISSING\"\nallowed_chat_ids = [42]\nalerts = \"failures\"\ndaily_summary = \"04:00 UTC\"\n",
+        );
+        // Own state DB: the last-sent day is read from it.
+        cfg.state_db = dir.path().join("state.db");
+        let db = crate::db::Db::open(&cfg.state_db).unwrap();
+        db.meta_set("telegram_daily", "2026-12-03").unwrap();
+        drop(db);
+        let report = run(&cfg, &path, false).await;
+        let find = |n: &str| report.checks.iter().find(|c| c.name == n).cloned();
+        assert!(find("telegram alerts")
+            .unwrap()
+            .detail
+            .starts_with("failures only"));
+        assert_eq!(
+            find("telegram digest").unwrap().detail,
+            "daily at 04:00 UTC; last sent 2026-12-03"
+        );
+        // Off: neither line.
+        let (_dir, cfg, path) = mini_cfg("[telegram]\nenabled = false\n");
+        let report = run(&cfg, &path, false).await;
+        assert!(report
+            .checks
+            .iter()
+            .all(|c| c.name != "telegram alerts" && c.name != "telegram digest"));
     }
 
     #[tokio::test]
