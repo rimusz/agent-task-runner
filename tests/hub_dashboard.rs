@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 
 const REPO: &str = "acme/app";
 
+/// How long a wait may take before the test gives up. Every wait here is on
+/// a condition (a node answers, a page says something) and returns the
+/// moment it holds, so this is only the limit for a broken test: far above
+/// what a loaded host needs (#280).
+const WAIT_LIMIT: Duration = Duration::from_secs(300);
+
 /// A running `atr serve`, stopped when dropped.
 struct Serve {
     child: Child,
@@ -122,28 +128,63 @@ reported_usage = "claude_stream"
         .env_remove("ATR_FAKE_GH_STATE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        // A start error (a config that does not load, a port that is taken)
+        // goes to stderr only. It used to go to /dev/null, and a node that
+        // had exited at once looked like one that "never listened".
+        .stderr(std::fs::File::create(dir.join(STDERR_FILE)).unwrap())
         .spawn()
         .expect("start atr serve");
-    let s = Serve {
+    let mut s = Serve {
         child,
         base: format!("http://127.0.0.1:{port}"),
     };
-    wait(&format!("{role} to listen"), dir, || {
-        ureq::get(&format!("{}/health", s.base)).call().is_ok()
-    });
+    // The node is ready when it answers. A node that has exited never will:
+    // say so at once, with its exit status, instead of waiting out the limit.
+    // Each try has its own limit: a port that something else holds can take
+    // the connection and never answer.
+    let probe = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+    let start = Instant::now();
+    while probe.get(&format!("{}/health", s.base)).call().is_err() {
+        if let Some(status) = s.child.try_wait().expect("look at atr serve") {
+            panic!("{role} exited before it listened: {status}\n{}", said(dir));
+        }
+        if start.elapsed() > WAIT_LIMIT {
+            panic!(
+                "{role} is still running but did not listen in {WAIT_LIMIT:?}\n{}",
+                said(dir)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     s
 }
 
-/// Poll until `ready`; on timeout fail with the tail of that node's log.
+/// Where a node's stderr goes, inside its own folder.
+const STDERR_FILE: &str = "serve.stderr";
+
+/// What a node wrote: the end of its stderr and of its log.
+fn said(node: &Path) -> String {
+    let tail = |file: &str| {
+        let text = std::fs::read_to_string(node.join(file)).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().rev().take(40).collect();
+        let lines: Vec<&str> = lines.into_iter().rev().collect();
+        lines.join("\n")
+    };
+    format!(
+        "--- stderr ---\n{}\n--- atr.log ---\n{}",
+        tail(STDERR_FILE),
+        tail("atr.log")
+    )
+}
+
+/// Poll until `ready`; at the limit fail with what that node wrote.
 fn wait(what: &str, node: &Path, ready: impl Fn() -> bool) {
     let start = Instant::now();
     while !ready() {
-        if start.elapsed() > Duration::from_secs(90) {
-            let log = std::fs::read_to_string(node.join("atr.log")).unwrap_or_default();
-            let tail: Vec<&str> = log.lines().rev().take(40).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            panic!("timed out waiting for {what}\n{}", tail.join("\n"));
+        if start.elapsed() > WAIT_LIMIT {
+            panic!("timed out waiting for {what}\n{}", said(node));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -575,4 +616,43 @@ status_url = "http://127.0.0.1:{wport}/status"
         page.contains("<span class=\"pill ok\">Up</span>"),
         "the worker itself is still up\n{page}"
     );
+}
+
+/// #280: a node that cannot start is reported at once, with its own error.
+/// Its stderr used to go to /dev/null, and the test waited 90 s for a
+/// process that had already exited and then said only that the node never
+/// listened. Here the node's port is taken, which is one such start error.
+#[test]
+fn a_node_that_cannot_start_is_reported_at_once_with_its_error() {
+    let root = tempfile::tempdir().unwrap();
+    let gh: PathBuf = root.path().join("gh");
+    install("fake-gh-hub.sh", &gh);
+    let wdir = root.path().join("w1");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+
+    let started = Instant::now();
+    let body = format!(
+        "[[repo]]\nname = \"app\"\npath = \"{}/app\"\ngithub = \"{REPO}\"\nlabel = \"atr:w1\"\n",
+        wdir.display()
+    );
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        serve(&wdir, "worker", port, &gh, &body)
+    }));
+    let Err(panic) = panic else {
+        panic!("a second listener on port {port} started");
+    };
+    let said = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(
+        said.starts_with("worker exited before it listened: "),
+        "{said}"
+    );
+    assert!(said.contains("--- stderr ---"), "{said}");
+    assert!(
+        said.to_lowercase().contains("address already in use"),
+        "{said}"
+    );
+    // It did not wait out the limit for a process that was gone.
+    assert!(started.elapsed() < WAIT_LIMIT, "{:?}", started.elapsed());
+    drop(taken);
 }
