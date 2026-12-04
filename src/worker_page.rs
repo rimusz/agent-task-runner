@@ -292,6 +292,17 @@ pub fn build(i: &Input<'_>) -> View {
                 "warn",
                 "GitHub sign-in is failing on this machine",
             )
+        } else if st.pointer("/github_intake/state").and_then(Value::as_str) == Some("off") {
+            // The hub dashboard's words; without a hub only the fact.
+            (
+                "Limited",
+                "info",
+                if i.link.is_some() {
+                    "GitHub intake is off on this machine, so the hub cannot hand it work"
+                } else {
+                    "GitHub intake is off on this machine, so labelled issues are not picked up"
+                },
+            )
         } else if st.get("intake_paused").and_then(Value::as_bool) == Some(true) {
             ("Paused", "info", "new work is paused on this machine")
         } else if host_wait {
