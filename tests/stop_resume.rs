@@ -317,6 +317,11 @@ fn a_task_stopped_mid_turn_20_times_is_queued_and_resumed_every_time() {
     let dir = tmp.path();
     setup(dir);
 
+    // How many turns the CLI had started before the `atr serve` of this
+    // round was started. It is read while no `atr serve` runs: a serve that
+    // listens may have started the next turn already, and a count taken
+    // then would make the round wait for a turn that never comes.
+    let mut before = 0usize;
     let mut s = start_serve(dir);
     atr(dir, &["submit", KEY, "--body", "do the work"]);
     let mut slowest = Duration::ZERO;
@@ -330,7 +335,6 @@ fn a_task_stopped_mid_turn_20_times_is_queued_and_resumed_every_time() {
         //  - a little later, with output streaming;
         //  - as soon as the task is claimed (`running`), which can be
         //    before the CLI exists: workspace setup, or the spawn itself.
-        let before = starts(dir).len();
         match round % 3 {
             0 => wait("the task to be claimed", dir, || {
                 task_status(&s.base).as_deref() == Some("running") || starts(dir).len() > before
@@ -379,13 +383,14 @@ fn a_task_stopped_mid_turn_20_times_is_queued_and_resumed_every_time() {
             wait("the agent CLI to be gone", dir, || pid_gone(pid));
         }
 
+        before = starts(dir).len();
         s = start_serve(dir);
     }
 
     // Every round with a CLI start cut a turn, and each such turn is one
     // `restarted` run. Rounds that stopped before the CLI existed may have
     // cut no turn.
-    let n_starts = starts(dir).len();
+    let n_starts = before;
     assert!(
         n_starts >= 14,
         "only {n_starts} turns were started in 20 rounds"
