@@ -125,6 +125,10 @@ pub struct RawConfig {
     /// Opt-in hub mode (`docs/HUB.md`). Off unless `enabled = true`.
     #[serde(default)]
     pub hub: crate::hub_config::RawHub,
+    /// Worker side of hub mode: push task reports and a heartbeat to the hub
+    /// (`docs/HUB.md`). Off unless `hub_url` is set.
+    #[serde(default)]
+    pub hub_report: crate::hub_report::RawHubReport,
     /// Hub worker list (`[[worker]]`).
     #[serde(rename = "worker", default)]
     pub workers: Vec<crate::hub_config::RawWorker>,
