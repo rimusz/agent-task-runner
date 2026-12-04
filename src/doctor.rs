@@ -509,6 +509,12 @@ pub async fn run_with_listen(
     }
     mcp_check(&mut checks, cfg);
     path_check(&mut checks);
+    host_slots_check(
+        &mut checks,
+        cfg,
+        crate::host::sample().cores,
+        crate::compute::total_memory_mb(),
+    );
     shared_config_check(&mut checks, cfg);
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
@@ -1770,6 +1776,94 @@ pub(crate) fn cache_miss_checks_with_db(
     }
 }
 
+/// `8 cores, 32 GiB` for a slot-cap line. Empty when neither is known.
+fn host_size(cores: Option<u64>, total_memory_mb: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = cores.filter(|c| *c > 0) {
+        parts.push(format!("{c} cores"));
+    }
+    if let Some(mb) = total_memory_mb.filter(|mb| *mb > 0) {
+        parts.push(format!("{} GiB", (mb + 512) / 1024));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+const SLOT_CAPS_HINT: &str = "atr config set host.max_coding <n> (also host.max_testing, host.max_total, host.max_research, host.max_heavy); see docs/CONFIG.md, Host resource gate";
+
+/// This host's `[host]` task caps. They default to `0` (off), so a host can
+/// run with only the load/memory gate and nothing says so. On a hub that
+/// also runs tasks here (a `local = true` worker) that is a warning: the hub
+/// places work by the free slots a worker reports. A hub-only config runs no
+/// tasks, and its remote workers each get a `hub slots <worker>` line.
+fn host_slots_check(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    cores: u32,
+    total_memory_mb: Option<u64>,
+) {
+    let caps = crate::slots::Caps::of(&cfg.host);
+    if !caps.none_set() {
+        push(checks, "host slots", Status::Ok, caps.summary(), None);
+        return;
+    }
+    let hub_runs_tasks_here = cfg.hub.enabled && cfg.workers.iter().any(|w| w.enabled && w.local);
+    let status = if hub_runs_tasks_here {
+        Status::Warn
+    } else {
+        Status::Ok
+    };
+    push(
+        checks,
+        "host slots",
+        status,
+        format!(
+            "no caps set{}; only the load/memory gate limits how many tasks run at once",
+            host_size(Some(cores as u64), total_memory_mb)
+        ),
+        Some(SLOT_CAPS_HINT.into()),
+    );
+}
+
+/// One `hub slots <worker>` line from a remote worker's `/status`: the caps
+/// that worker enforces, or a warning when it reports none.
+fn hub_worker_slots_check(checks: &mut Vec<Check>, worker: &str, status: &serde_json::Value) {
+    let name = format!("hub slots {worker}");
+    let host = status.get("host");
+    let Some(caps) = host.and_then(crate::slots::Caps::from_status_host) else {
+        push(
+            checks,
+            &name,
+            Status::Warn,
+            "its /status has no host.slots, so the hub treats every slot there as free".into(),
+            Some("upgrade atr on that host".into()),
+        );
+        return;
+    };
+    if !caps.none_set() {
+        push(checks, &name, Status::Ok, caps.summary(), None);
+        return;
+    }
+    let size = host_size(
+        host.and_then(|h| h.pointer("/compute/cores"))
+            .and_then(|v| v.as_u64()),
+        host.and_then(|h| h.pointer("/compute/total_memory_mb"))
+            .and_then(|v| v.as_u64()),
+    );
+    push(
+        checks,
+        &name,
+        Status::Warn,
+        format!(
+            "no caps set on that host{size}; the hub places work there by load and memory only"
+        ),
+        Some(format!("on that host: {SLOT_CAPS_HINT}")),
+    );
+}
+
 /// `[shared_config]`: what the hub publishes, or what this worker applied.
 /// Silent when the feature is off. Reads the config and the cache file only.
 fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -1984,6 +2078,7 @@ fn hub_check(
                         None,
                     );
                 }
+                hub_worker_slots_check(checks, &w.name, &st);
             }
             Err(e) if w.daytime_only && !w.in_window(hm) => push(
                 checks,
@@ -2534,6 +2629,131 @@ window = "00:00-00:01"
         assert!(matches!(rs.status, Status::Warn | Status::Fail), "{rs:?}");
         // Tincan is off in this config: the end-wake warns.
         assert_eq!(get("hub end-wake").status, Status::Warn);
+    }
+
+    #[test]
+    fn host_slots_names_the_caps_and_warns_only_on_a_hub_with_none() {
+        let line = |cfg: &Config| {
+            let mut checks = Vec::new();
+            host_slots_check(&mut checks, cfg, 14, Some(49152));
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "host slots");
+            checks.remove(0)
+        };
+        // Standalone host, defaults: informational, not a problem.
+        let (_dir, plain, _path) = mini_cfg("");
+        let c = line(&plain);
+        assert_eq!(c.status, Status::Ok);
+        assert_eq!(
+            c.detail,
+            "no caps set (14 cores, 48 GiB); only the load/memory gate limits how many tasks run at once"
+        );
+        // A hub-only config (every worker remote) runs no tasks here: the
+        // same informational line. Its workers get `hub slots <name>`.
+        let mut hub_only = hub_cfg("");
+        hub_only.workers.retain(|w| !w.local);
+        assert_eq!(line(&hub_only).status, Status::Ok);
+        // A hub that also runs tasks here (a local worker) with no caps: a
+        // warning with the keys to set.
+        let hub = hub_cfg("");
+        let c = line(&hub);
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.starts_with("no caps set (14 cores, 48 GiB)"));
+        let hint = c.hint.as_deref().unwrap_or("");
+        for key in [
+            "host.max_coding",
+            "host.max_testing",
+            "host.max_total",
+            "host.max_research",
+            "host.max_heavy",
+        ] {
+            assert!(hint.contains(key), "{hint}");
+        }
+        // Caps set: ok on both, and the line names each cap.
+        let mut capped = hub_cfg("");
+        capped.host.max_testing = 1;
+        capped.host.max_coding = 3;
+        capped.host.max_total = 3;
+        capped.host.max_research = 3;
+        let c = line(&capped);
+        assert_eq!(c.status, Status::Ok);
+        assert_eq!(
+            c.detail,
+            "testing 1, coding 3, research 3, total 3, heavy off"
+        );
+    }
+
+    #[test]
+    fn hub_check_adds_a_slots_line_per_remote_worker() {
+        let cfg = hub_cfg("");
+        let slots = |max: u64| {
+            serde_json::json!({
+                "testing": {"inflight": 0, "max": max.min(1)},
+                "coding": {"inflight": 1, "max": max},
+                "research": {"inflight": 0, "max": max},
+                "total": {"inflight": 1, "max": max},
+            })
+        };
+        let run = |host: serde_json::Value| {
+            let mut checks = Vec::new();
+            hub_check(&mut checks, &cfg, &|w| {
+                if w.name == "m1" {
+                    Ok(serde_json::json!({"github_auth": {"level": "ok"},
+                        "capabilities": {"ios": true, "android": true},
+                        "host": host.clone()}))
+                } else {
+                    anyhow::bail!("timed out")
+                }
+            });
+            checks
+        };
+        // No caps on the worker: a warning that names its size.
+        let checks = run(serde_json::json!({
+            "slots": slots(0),
+            "heavy": {"atr": 1, "external": 0, "max": 0},
+            "compute": {"cores": 8, "total_memory_mb": 32768},
+        }));
+        let m1 = checks.iter().find(|c| c.name == "hub slots m1").unwrap();
+        assert_eq!(m1.status, Status::Warn);
+        assert_eq!(
+            m1.detail,
+            "no caps set on that host (8 cores, 32 GiB); the hub places work there by load and memory only"
+        );
+        assert!(m1
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("on that host: atr config set host.max_coding"));
+        // The worker line itself is unchanged.
+        assert_eq!(
+            checks
+                .iter()
+                .find(|c| c.name == "hub worker m1")
+                .unwrap()
+                .status,
+            Status::Ok
+        );
+        // The hub's own (local) worker and an unreachable worker get no slots line.
+        assert!(checks.iter().all(|c| c.name != "hub slots mini"));
+        assert!(checks.iter().all(|c| c.name != "hub slots rsmbp"));
+
+        // Caps set on the worker: ok, with the caps.
+        let checks = run(serde_json::json!({
+            "slots": slots(3),
+            "heavy": {"atr": 1, "external": 0, "max": 3},
+        }));
+        let m1 = checks.iter().find(|c| c.name == "hub slots m1").unwrap();
+        assert_eq!(m1.status, Status::Ok);
+        assert_eq!(
+            m1.detail,
+            "testing 1, coding 3, research 3, total 3, heavy 3"
+        );
+
+        // An old worker with no `host.slots`: unknown is a warning too.
+        let checks = run(serde_json::json!({"waiting": false}));
+        let m1 = checks.iter().find(|c| c.name == "hub slots m1").unwrap();
+        assert_eq!(m1.status, Status::Warn);
+        assert!(m1.detail.contains("no host.slots"), "{}", m1.detail);
     }
 
     #[test]

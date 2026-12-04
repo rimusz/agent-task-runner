@@ -1186,6 +1186,34 @@ the host still has room. `max_research` is its own cap. On the measured Mini
 `max_coding = 3`, `max_total = 3` (either 3 coding, or 1 testing + 2 coding),
 and `max_research = 3` beside that mix.
 
+The caps are per host. Each host reads them from its own config, so set them
+on every host that runs tasks (the hub host and each worker):
+
+```sh
+atr config set host.max_testing 1
+atr config set host.max_coding 3
+atr config set host.max_total 3
+atr config set host.max_research 3
+atr doctor
+```
+
+`atr config set` reloads the service (SIGHUP), so no restart is needed, and a
+running task is never stopped by a new cap. `atr doctor` prints one
+`host slots` line:
+
+```text
+ok    host slots             testing 1, coding 3, research 3, total 3, heavy off
+```
+
+With no cap set the line is `no caps set (14 cores, 48 GiB); only the
+load/memory gate limits how many tasks run at once`. That is a warning on a
+hub that also runs tasks itself (`[hub] enabled = true` with a `local = true`
+worker) and informational everywhere else, including a hub-only config, which
+runs no tasks. On a hub, doctor also prints one `hub slots <worker>` line per
+reachable remote worker, read from that worker's `/status`. It is a warning when the worker reports no caps,
+because the hub then treats every slot there as free. `atr worker list` prints
+`slots: no caps set` for such a worker.
+
 Classification uses what atr already stores (first match):
 
 1. **Exempt** (no slot): TUI keys `cli-*`, Telegram assistant keys `tg<chat>`,

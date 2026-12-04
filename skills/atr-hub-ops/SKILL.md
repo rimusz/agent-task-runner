@@ -23,7 +23,7 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 2. Hub host: second config (own `state_db`, `listen`), `[hub] enabled = true`, one `[[worker]]` per runner with `status_url` (all remote is fine), `[notify.tincan] enabled = true`. Service env `ATR_ROLE=hub`, `ATR_CONFIG=<hub config>`. Details and plist/unit notes: `docs/hub-and-workers.md#install`.
 3. Each worker: `[hub_report] hub_url = "<hub listener URL>"` and `worker = "<its [[worker]] name>"` (on the hub's own host `http://127.0.0.1:<hub port>`), then restart or SIGHUP it.
 4. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host, and `[dashboard] public_url` set to that address (Telegram `/ui` sends it). The same address is the `hub_url` of the workers on other hosts.
-5. Verify: `atr worker list` (each worker up, auth ok, `heartbeat … ago`), `atr doctor`, and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
+5. Verify: `atr worker list` (each worker up, auth ok, `heartbeat … ago`, `slots testing x/y, coding x/y, …`), `atr doctor` (`host slots` and one `hub slots <worker>` per remote worker; `no caps set` means that host's `[host] max_*` caps are all 0, set them there with `atr config set host.max_coding <n>` and the other keys), and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
 
 ## Daily commands
 

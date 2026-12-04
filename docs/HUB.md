@@ -92,6 +92,8 @@ Research does not count against `max_total` (testing + coding only). A max of `0
 
 On the measured Mini (M4 Pro, 48 GiB) and M1 Pro (32 GiB) a safe worker config is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, `max_research = 3`. See [CONFIG.md](CONFIG.md#host-resource-gate).
 
+The caps live in each worker's own `[host]` table; the hub only reads them. `atr doctor` on the hub prints `host slots` for the hub's own config (a warning with no caps only when the hub has a `local = true` worker, since a hub-only process runs no tasks) and one `hub slots <worker>` line per reachable remote worker (`testing 1, coding 3, research 3, total 3, heavy off`). A worker with no cap set is a warning there, and `atr worker list` prints `slots: no caps set` for it. Fix it on that worker with `atr config set host.max_coding <n>` (and `host.max_testing`, `host.max_total`, `host.max_research`, `host.max_heavy`); no restart is needed.
+
 ## Compute-aware placement
 
 Every worker reports live compute on `/status`: `host.compute` (cores,

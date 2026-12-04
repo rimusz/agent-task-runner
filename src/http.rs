@@ -2231,6 +2231,50 @@ token_file = "{token}"
         }
     }
 
+    /// #147 / #214: with `max_coding` full, one more coding task stays
+    /// queued and every surface names why. Research still has room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_coding_slot_keeps_the_next_coding_task_queued_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = "[host]\nenabled = true\nmax_load = 0\nmin_memory_mb = 0\nsettle = \"0s\"\nmax_coding = 1\nmax_total = 1\nmax_research = 1\n";
+        let s = shared(dir.path(), extra);
+        // One coding task is live.
+        s.db.upsert_task_spec("code-1", "", Some(1), Some("git"), Some("pr"), None, None)
+            .unwrap();
+        s.db.start_run("code-1", "claude", "m").unwrap();
+        s.db.set_status("code-1", "running").unwrap();
+        // The next coding task has no slot.
+        s.db.upsert_task_spec("code-2", "", Some(2), Some("git"), Some("pr"), None, None)
+            .unwrap();
+        crate::scheduler::dispatch_available(&s).await.unwrap();
+        let t = s.db.get_task("code-2").unwrap().unwrap();
+        assert_eq!(t.status, "queued");
+        let st = s.status_json();
+        let text = st.to_string();
+        assert!(text.contains("waiting: coding slot full (1/1)"), "{text}");
+        assert_eq!(st["host"]["slots"]["coding"]["inflight"], 1);
+        assert_eq!(st["host"]["slots"]["coding"]["max"], 1);
+        assert_eq!(st["host"]["slots"]["research"]["max"], 1);
+        let dash = crate::dashboard::snapshot(&s);
+        let reason = dash["queued"][0]["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("coding slot full (1/1)"), "{dash}");
+        let table = crate::app::format_status_table(&s, None);
+        assert!(
+            table.contains("slots testing 0, coding 1/1, research 0/1, total 1/1"),
+            "{table}"
+        );
+        // Research does not count against the coding or total cap.
+        let counts = crate::slots::live_counts(&s.config.read().unwrap(), &s.db, []);
+        assert_eq!(
+            crate::slots::wait_reason(
+                &s.config.read().unwrap().host,
+                crate::slots::TaskSlot::Research,
+                &counts
+            ),
+            None
+        );
+    }
+
     /// #185: with the heavy-run cap filled by an external marker, a further
     /// coding task stays queued and every surface names why.
     #[tokio::test(flavor = "multi_thread")]
