@@ -625,23 +625,31 @@ impl Ops for SystemOps {
             // live Mini (2026-12-04) and worked a few seconds later.
             let domain = format!("gui/{uid}");
             let plist = file.display().to_string();
-            let mut st = None;
+            let mut last = String::new();
+            let mut loaded = false;
             for attempt in 0..3 {
                 if attempt > 0 {
                     std::thread::sleep(Duration::from_secs(3));
                 }
-                let got = Command::new("launchctl")
+                // Captured: a first try that fails and a second that works
+                // must not leave "Bootstrap failed" on the operator's screen.
+                let out = Command::new("launchctl")
                     .args(["bootstrap", &domain, &plist])
-                    .status()
+                    .output()
                     .with_context(|| "launchctl bootstrap")?;
-                st = Some(got);
-                if got.success() {
+                if out.status.success() {
+                    loaded = true;
                     break;
                 }
+                last = format!(
+                    "{}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
             }
-            if let Some(st) = st.filter(|s| !s.success()) {
+            if !loaded {
                 bail!(
-                    "launchctl bootstrap {domain} {plist} failed three times ({st}). The user must be logged in to the desktop for {domain} to exist; over SSH see {HEADLESS_DOC}"
+                    "launchctl bootstrap {domain} {plist} failed three times ({last}). The user must be logged in to the desktop for {domain} to exist; over SSH see {HEADLESS_DOC}"
                 );
             }
             let _ = launchctl(&["enable", &target]);

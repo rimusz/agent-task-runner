@@ -474,21 +474,23 @@ fn backup(pair: &Pair, cfg: &Config, plan: &Plan) -> Result<(PathBuf, Manifest)>
         crate::upgrade::snapshot_state_db(&cfg.state_db, &dir.join(SAVED_STATE_DB))?;
         m.state_db_saved = true;
     }
-    // A hub state db left by an earlier, rolled-back migration: its lanes are
-    // not this hub's to resume. Keep it, out of the way.
-    if plan.hub_state_db.exists() {
-        for suf in ["", "-wal", "-shm"] {
-            let mut from = plan.hub_state_db.clone().into_os_string();
-            from.push(suf);
-            let from = PathBuf::from(from);
-            if from.exists() {
-                fs::rename(&from, dir.join(format!("old-hub-state.db{suf}")))
-                    .with_context(|| format!("move {} aside", from.display()))?;
-            }
-        }
-    }
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&m)?)?;
     Ok((dir, m))
+}
+
+/// A hub state db left by an earlier, rolled-back migration: its lanes are
+/// not the new hub's to resume. Keep it, out of the way, in the backup.
+fn set_old_hub_db_aside(hub_state_db: &Path, dir: &Path) -> Result<()> {
+    for suf in ["", "-wal", "-shm"] {
+        let mut from = hub_state_db.to_path_buf().into_os_string();
+        from.push(suf);
+        let from = PathBuf::from(from);
+        if from.exists() {
+            fs::rename(&from, dir.join(format!("old-hub-state.db{suf}")))
+                .with_context(|| format!("move {} aside", from.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The newest migration backup that has not been rolled back.
@@ -626,8 +628,13 @@ fn load_pair(
     ops.load(&pair.name(Kind::Hub), &file)?;
     if !ops.wait_up(hub_listen, UP_WAIT) {
         out.push(format!(
-            "warning: the hub did not answer on {hub_listen} within {}s (see the hub's log and ~/Library/Logs/atr.hub.boot.err)",
-            UP_WAIT.as_secs()
+            "warning: the hub did not answer on {hub_listen} within {}s (see the hub's log and {})",
+            UP_WAIT.as_secs(),
+            if pair.is_macos() {
+                "~/Library/Logs/atr.hub.boot.err"
+            } else {
+                "`journalctl --user -u atr-hub`"
+            }
         ));
     }
     Ok(out)
@@ -762,16 +769,28 @@ pub fn install(pair: &Pair, opts: &InstallOpts, bin: &Path, ops: &dyn Ops) -> Re
         return Ok(out.join("\n"));
     }
 
-    crate::service::worker_gate(
-        pair,
-        ops,
-        opts.force,
-        "splitting the service",
-        crate::service::FORCE_HINT,
-    )?;
+    let gate = || {
+        crate::service::worker_gate(
+            pair,
+            ops,
+            opts.force,
+            "splitting the service",
+            crate::service::FORCE_HINT,
+        )
+    };
+    gate()?;
     let (dir, manifest) = backup(pair, &cfg, &plan)?;
+    // The state db snapshot can take a while on a big db. Ask again right
+    // before anything is changed: a task that arrived meanwhile is not
+    // interrupted, and a backup of a move that never happened is not kept
+    // (`atr service unsplit` would offer it).
+    if let Err(e) = gate() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
 
     let apply = || -> Result<Vec<String>> {
+        set_old_hub_db_aside(&plan.hub_state_db, &dir)?;
         write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)?;
         // Before the hub starts: a new hub reads this at start and claims nothing.
         let hub_db = Db::open(&plan.hub_state_db)?;
@@ -1170,6 +1189,72 @@ label = "atr:go"
             assert!(!pair.hub_cfg.exists() && ops.calls().is_empty());
             assert_eq!(fs::read_to_string(&pair.worker_cfg).unwrap(), before);
         }
+    }
+
+    /// The snapshot takes time. Work that arrives while it is taken still
+    /// holds the move, and no backup of a move that never happened is left.
+    #[test]
+    fn work_that_arrives_during_the_backup_still_holds_the_move() {
+        struct BusyOnSecondLook {
+            inner: RecOps,
+            looks: std::sync::atomic::AtomicUsize,
+            db: PathBuf,
+        }
+        impl Ops for BusyOnSecondLook {
+            fn load(&self, name: &str, file: &Path) -> Result<()> {
+                self.inner.load(name, file)
+            }
+            fn stop(&self, name: &str) {
+                self.inner.stop(name)
+            }
+            fn kick(&self, name: &str) -> Result<()> {
+                self.inner.kick(name)
+            }
+            fn up(&self, listen: &str) -> bool {
+                if listen != "127.0.0.1:47532" {
+                    return false;
+                }
+                // The gate asks once per look. The first look finds an idle
+                // worker; a task arrives before the second.
+                if self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    let db = Db::open(&self.db).unwrap();
+                    db.upsert_task("late-1", "/repo", None).unwrap();
+                    db.set_status("late-1", "queued").unwrap();
+                }
+                true
+            }
+            fn wait_up(&self, _: &str, _: Duration) -> bool {
+                true
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47532", BOTH);
+        let before = fs::read_to_string(&pair.worker_cfg).unwrap();
+        let cfg = load_config(&pair.worker_cfg).unwrap();
+        drop(Db::open(&cfg.state_db).unwrap());
+        let ops = BusyOnSecondLook {
+            inner: RecOps::default(),
+            looks: Default::default(),
+            db: cfg.state_db.clone(),
+        };
+        // `plan` probes the hub's port through `up` too; only the worker's
+        // listen address counts as a look.
+        let err = install_with_ops(&pair, &InstallOpts::default(), Path::new(BIN), &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("late-1"), "{err}");
+        assert_eq!(
+            ops.looks.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the gate looked before and after the backup"
+        );
+        assert!(ops.inner.calls().is_empty());
+        assert!(!pair.hub_cfg.exists());
+        assert_eq!(fs::read_to_string(&pair.worker_cfg).unwrap(), before);
+        assert!(
+            latest_backup(&pair).is_none(),
+            "no backup of a move that never happened"
+        );
     }
 
     #[test]

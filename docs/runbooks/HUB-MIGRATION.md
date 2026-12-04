@@ -30,7 +30,7 @@ Hub assignment stays rule-based. atr does not call an LLM to pick a worker.
 1. **Checks, and stops if one fails. Nothing is changed.**
    - The worker is idle: no running task, no queued task and no open session (an `atr` / `atr ask` chat or an assistant turn that has not ended). A queued task counts because a restarted service starts it at once.
    - The hub in this process follows no open cycle (`atr hub cycles` prints `no open hub cycles`). The new hub starts on an empty state db and could not follow one. In-flight hub lanes are not carried over; the command refuses while any exist.
-2. **Saves** to `~/.config/atr/split-backup/<UTC time>/`: `config.toml`, the service file (`dev.atr.serve.plist` or `atr.service`), and a snapshot of the state db. `shadow.env` is not copied.
+2. **Saves** to `~/.config/atr/split-backup/<UTC time>/`: `config.toml`, the service file (`dev.atr.serve.plist` or `atr.service`), and a snapshot of the state db. `shadow.env` is not copied. The idle check runs again after the snapshot, right before anything is changed.
 3. **Writes `~/.config/atr/hub.toml`** from `config.toml`:
    - its own `listen` (the worker's port plus one, on loopback) and its own state db in its own folder (`<state folder>/hub/hub-state.db`);
    - its own log file (`atr-hub.log` beside the worker's);
