@@ -580,12 +580,13 @@ pub(crate) fn pids_using_worktree(dest: &Path) -> Vec<u32> {
     pids
 }
 
-fn warn_if_worktree_busy(dest: &Path) {
+fn warn_if_worktree_busy(dest: &Path, key: &str) {
     let pids = pids_using_worktree(dest);
     if pids.is_empty() {
         return;
     }
     tracing::warn!(
+        task = %key,
         worktree = %dest.display(),
         pids = ?pids,
         "resetting worktree while processes from a previous run are still alive"
@@ -628,9 +629,9 @@ pub fn acquire_pool_worktree(
             let _ = ensure_atr_exclude(&dest);
             return Ok(dest);
         }
-        warn_if_worktree_busy(&dest);
+        warn_if_worktree_busy(&dest, key);
         detach_branch_elsewhere(repo, &dest, &branch);
-        reset_pool_slot(&dest, &branch, main)?;
+        reset_pool_slot(&dest, key, &branch, main)?;
         ensure_atr_exclude(&dest)?;
         return Ok(dest);
     }
@@ -650,7 +651,7 @@ pub fn acquire_pool_worktree(
     let status = git_worktree_add(repo, &dest, &["--detach"], main)?;
     if !status.success() {
         if dest.join(".git").exists() {
-            reset_pool_slot(&dest, &branch, main)?;
+            reset_pool_slot(&dest, key, &branch, main)?;
             ensure_atr_exclude(&dest)?;
             return Ok(dest);
         }
@@ -660,7 +661,7 @@ pub fn acquire_pool_worktree(
             dest.display()
         );
     }
-    reset_pool_slot(&dest, &branch, main)?;
+    reset_pool_slot(&dest, key, &branch, main)?;
     ensure_atr_exclude(&dest)?;
     Ok(dest)
 }
@@ -710,7 +711,9 @@ fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
     flush(current, &current_branch);
 }
 
-fn reset_pool_slot(dest: &Path, branch: &str, main: &str) -> Result<()> {
+/// `key` is the task the slot is being prepared for; it only names the task
+/// in the log lines.
+fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<()> {
     let dest_s = dest.to_string_lossy();
     let run = |args: &[&str]| -> Result<()> {
         let st = quiet_git()
@@ -728,12 +731,17 @@ fn reset_pool_slot(dest: &Path, branch: &str, main: &str) -> Result<()> {
     // then clean, before switching.
     match save_leftovers(dest, branch) {
         Ok(Some(r)) => tracing::warn!(
+            task = %key,
             worktree = %dest.display(),
             leftover_ref = %r,
             "saved uncommitted leftovers before reusing slot (git show {r})"
         ),
         Ok(None) => {}
-        Err(e) => tracing::warn!(worktree = %dest.display(), "could not save leftovers: {e:#}"),
+        Err(e) => tracing::warn!(
+            task = %key,
+            worktree = %dest.display(),
+            "could not save leftovers: {e:#}"
+        ),
     }
     let _ = quiet_git()
         .args(["reset", "--hard"])

@@ -344,12 +344,14 @@ with it.
 
 | OS | Where |
 |---|---|
-| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err` |
+| macOS | `~/Library/Logs/atr/atr.log` (`[log] path`), startup errors in `~/Library/Logs/atr.boot.err`. The hub service: `atr-hub.log` beside it, and `~/Library/Logs/atr.hub.boot.err`. The `.boot.err` files are the service's stderr: after a start they also get a copy of each log line. atr cuts each at 1 MiB and keeps the last part as `<file>.1`; a start error from before the last cut is in the `.1` file. `atr doctor` shows their size as `boot log` and warns over 2 MiB ([CONFIG.md](CONFIG.md#service-stderr-file)) |
 | Linux | `journalctl --user -u atr -f`, plus `[log] path` (default `~/.local/share/atr/atr.log`) |
 | Both | `atr logs -f` follows `[log] path` |
 | TUI | Tracing never writes to the TUI (composer / transcript). Follow `[log] path`. |
 
 Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
+
+Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=nixer-app-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
 
 ## 4. Service
 

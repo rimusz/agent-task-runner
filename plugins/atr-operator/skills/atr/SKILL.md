@@ -312,6 +312,8 @@ Opt-in (`[hub] enabled = true`, off by default). One atr (the hub) assigns GitHu
 | `atr worker add --name N --local` | the hub's own process as a worker |
 | `atr worker remove --name N` | delete the entry only |
 
+Every hub key is in `config/example.toml` (and in a config `atr init` wrote) as a commented example line, grouped by the file it goes in: `hub.toml` for `[hub]`, `[[worker]]`, `[hub.allowed_workers]`, `[hub.cost.*]`, `[hub.router]`; the worker's `config.toml` for `[hub_report]` and `[dashboard] worker_page`. Reference: `docs/CONFIG.md`, Hub mode.
+
 `atr doctor` adds hub lines (workers reachable, end-wake needs `[notify.tincan]`, a hub `[[repo]] label` must not hold an intake label, `[hub.allowed_workers]` entries that cannot work). `[hub.allowed_workers]` keeps a repo on named workers (key: `[[repo]]` name, GitHub slug, or `coding`/`proof`/`research`; `atr worker list` prints `allowed: <repo> -> <workers>`). The hub also skips a worker whose `/status` shows GitHub intake off or no `[[repo]]`/label for that repo, and an issue nobody can take waits with `hub waiting: owner/repo#N — <reason per worker>` in `atr status`. On the hub host the poller ignores hub intake labels of a hub-routed repo. A worker with `[hub_report] hub_url = "<hub URL>"` and `worker = "<its [[worker]] name>"` pushes task reports (queued, started, finished, failed) and a heartbeat (default every `30s`) to the hub's `POST /hub/report`; the hub then reads that worker's `/status` at once. Outcomes still come only from `/status`, the hub keeps polling it every `status_poll_interval`, and a worker still polls GitHub for its own labels. `atr status` shows `hub report: …` on the worker and `hub heartbeats: …` on the hub; `atr doctor` adds `hub report` / `hub heartbeat <worker>`. A hub restart resumes in-flight lanes from its state db. The hub works only on issues and PRs that are open on GitHub: one that is merged or closed is never claimed, a task left on a worker for it is not adopted, nothing is retried or moved, and no end-wake is sent; an open cycle whose issue is merged or closed is dropped (`issue_closed` event, no wake, labels untouched). Settings: `docs/CONFIG.md#hub-mode-hub-and-worker`. Design and follow-ups: `docs/HUB.md`.
 
 ## Troubleshooting
@@ -319,6 +321,7 @@ Opt-in (`[hub] enabled = true`, off by default). One atr (the hub) assigns GitHu
 | Symptom | What to check |
 |---|---|
 | `cli … missing` | Binary not on `PATH`. Install the CLI or set `[[provider]] cli`. |
+| `atr doctor` warns `boot log … is N MiB` (macOS) | `~/Library/Logs/atr.boot.err` (`atr.hub.boot.err` for the hub) is the service's stderr: start errors, then a copy of each log line. A running atr cuts it at 1 MiB and keeps the last part in `<file>.1`. Over 2 MiB means the running atr is older than that limit or the service is stopped: `atr service restart`. Never delete the file while the service runs; atr cuts it in place. |
 | key unset / `auth` warn | `opencode auth login`, or put `MOONSHOT_API_KEY` / … in `shadow.env`. Restart serve. |
 | `opencode models` empty | Not logged in, or custom provider id mismatch. `opencode models --refresh`. |
 | Model not found | Use exact `provider/model` from `opencode models`. |

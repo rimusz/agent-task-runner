@@ -20,6 +20,13 @@
 #
 # Like gh, `issue list` returns open issues only, and `issue view` reports
 # `state` (OPEN, CLOSED or MERGED) for any number.
+#
+# `api repos/<owner>/<repo>/issues/<N>` answers like the REST API, which is
+# what a worker asks before it starts a proof lane: `state` is `open` or
+# `closed`, and a merged one is `closed` with `pull_request.merged_at` set.
+# `api repos/<owner>/<repo>/pulls/<N>` answers for a merged one only; anything
+# else here is an issue, not a pull request, so that is a 404 as on GitHub.
+# Every other `api` path (comments, files) answers `[]`.
 set -euo pipefail
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -71,6 +78,9 @@ issue_json() {
   printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","labels":%s}' \
     "$n" "$title" "$(state_of "$dir" "$n")" "$(labels_json "$dir/$n.labels")"
 }
+
+# When a merged one merged. The fixture keeps no clock.
+MERGED_AT="2026-01-01T00:00:00Z"
 
 cmd="${1:-}"
 sub="${2:-}"
@@ -176,11 +186,51 @@ if [[ "$cmd" == "issue" && "$sub" == "comment" ]]; then
   exit 0
 fi
 
+# `gh api repos/<owner>/<repo>/issues/<N>` and `.../pulls/<N>` (#256).
+if [[ "$cmd" == "api" ]]; then
+  path=""
+  for a in "${@:2}"; do
+    case "$a" in
+      repos/*|/repos/*) path="${a#/}" ;;
+    esac
+  done
+  if [[ "$path" =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)$ ]]; then
+    dir=$(repo_dir "${BASH_REMATCH[1]}")
+    what="${BASH_REMATCH[2]}"
+    n="${BASH_REMATCH[3]}"
+    if [[ ! -f "$dir/$n.labels" ]]; then
+      echo "gh: Not Found (HTTP 404)" >&2
+      exit 1
+    fi
+    state=$(state_of "$dir" "$n")
+    title="issue $n"
+    if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
+    if [[ "$what" == "pulls" ]]; then
+      if [[ "$state" != "MERGED" ]]; then
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
+      fi
+      printf '{"number":%s,"title":"%s","state":"closed","merged":true,"merged_at":"%s"}\n' \
+        "$n" "$title" "$MERGED_AT"
+      exit 0
+    fi
+    case "$state" in
+      OPEN) rest='"state":"open"' ;;
+      MERGED) rest="\"state\":\"closed\",\"pull_request\":{\"merged_at\":\"$MERGED_AT\"}" ;;
+      *) rest='"state":"closed"' ;;
+    esac
+    printf '{"number":%s,"title":"%s",%s,"labels":%s}\n' \
+      "$n" "$title" "$rest" "$(labels_json "$dir/$n.labels")"
+    exit 0
+  fi
+fi
+
 # Not a pull request: the hub falls back to `issue view`.
 if [[ "$cmd" == "pr" && "$sub" == "view" ]]; then
   echo "fake-gh-hub: no pull request $3" >&2
   exit 1
 fi
 
-# `pr list`, `api` (comments) and anything else: nothing there.
+# `pr list`, any other `api` path (comments, files) and anything else:
+# nothing there.
 echo '[]'
