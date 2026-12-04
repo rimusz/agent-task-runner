@@ -238,7 +238,7 @@ atr config get telegram.assistant.providers
 
 `providers` wins over `provider` (doctor warns when both are set); names must be `[[provider]]` names. See [CONFIG.md](CONFIG.md).
 
-**Dashboard.** While atr is running, open the dashboard: `http://127.0.0.1:7421/` (the hub service) after `atr service install`, or `http://127.0.0.1:7420/` when atr runs as one process ([Dashboard](#dashboard) below). It is read-only: what is running, what is queued, recent results, and usage. No buttons. Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter are merged, with one reset date (the later one when they differ). Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
+**Dashboard.** While atr is running, open the dashboard with `atr ui`: `http://127.0.0.1:7421/` (the hub service) after `atr service install`, or `http://127.0.0.1:7420/` when atr runs as one process ([Dashboard](#dashboard) below). It is read-only: what is running, what is queued, recent results, and usage. No buttons. Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter are merged, with one reset date (the later one when they differ). Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
 
 **Terminal.**
 
@@ -627,15 +627,7 @@ a dashboard banner.
 
 ## Dashboard
 
-The dashboard is read-only and refreshes on its own. Which address has it depends on how atr runs:
-
-| atr runs as | Dashboard (tasks, queue, usage) | `http://127.0.0.1:7420/` |
-|---|---|---|
-| two services (`atr service install`, the default) | the hub service: `http://127.0.0.1:7421/`, or `ATR_CONFIG=~/.config/atr/hub.toml atr ui` | the worker's own small page (name, up or draining, load, slots, what runs now, last heartbeat to the hub), on that machine only |
-| one process with a hub (`--role both`, `[hub] enabled`) | `http://127.0.0.1:7420/`: one dashboard for every worker | the dashboard; this machine's own page is `http://127.0.0.1:7420/machine`, on that machine only |
-| one process, no hub | `http://127.0.0.1:7420/` | this machine's page, the dashboard |
-
-`atr ui` opens the `listen` address of the config it reads, so on a host with two services a plain `atr ui` opens the worker's small page. Use the ports `atr service install` printed if they are not 7420 and 7421. Reaching the dashboard from another machine: [REMOTE-ACCESS.md](REMOTE-ACCESS.md). More: [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
+While atr is running, run `atr ui`, or open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. On a host with a hub service (`atr service install`) the dashboard is on the hub's port (`7421` by default): `atr ui` opens that one and prints which page it opened; on a worker-only host it opens the worker's own small page ([CONFIG.md](CONFIG.md#dashboard) has the table). Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard). On a hub, `/` is one dashboard for every worker and this machine's own page is `http://127.0.0.1:7420/machine` (on that machine only); a `--role worker` machine serves only its own small page there (name, up or draining, load, slots, what runs now, last heartbeat to the hub), on that machine only. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
 
 ## Troubleshooting
 

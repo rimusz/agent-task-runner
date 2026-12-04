@@ -91,11 +91,10 @@ Or run `atr` / `atr tui` / `atr ask` on a TTY: if there is no config yet, atr of
 
 ```bash
 atr doctor             # shows anything that needs fixing
-atr ui                 # opens this machine's page at http://127.0.0.1:7420/
-ATR_CONFIG=~/.config/atr/hub.toml atr ui   # the dashboard with every task and usage (the hub service, port 7421)
+atr ui                 # opens the dashboard and says which page it is
 ```
 
-What those pages show: [Dashboard](#dashboard).
+What that page shows: [Dashboard](#dashboard).
 
 ## Your first task
 
@@ -166,14 +165,11 @@ On a Mini (M4 Pro, 48 GiB) or an M1 Pro (32 GiB) a safe set is `max_testing = 1`
 
 ## Dashboard
 
-The dashboard is a read-only page. It shows running, queued, and finished tasks, and usage: tokens, cost, and [tokens saved](#prompt-caching-and-token-savings) from the prompt cache. A banner is red when a GitHub token is failing and amber when one expires within 14 days.
+`atr ui` opens this read-only page. `atr serve` serves it at `http://127.0.0.1:7420/` by default. With the two services of `atr service install`, the worker's port has only a small page about that machine (up or draining, load, slots, what runs now; local only) and the hub service serves the page for every machine on its own port (`7421` by default; `atr service install` prints it). `atr ui` opens the hub's page on such a host, and prints which page it opened.
 
-Where it is depends on how atr runs:
+It shows running, queued, and finished tasks, and usage: tokens, cost, and [tokens saved](#prompt-caching-and-token-savings) from the prompt cache. A banner is red when a GitHub token is failing and amber when one expires within 14 days.
 
-- **`atr service install` (two services, the default).** The hub service serves the dashboard on its own port, `http://127.0.0.1:7421/` by default (`atr service install` prints it; `ATR_CONFIG=~/.config/atr/hub.toml atr ui` opens it). The worker's port, `http://127.0.0.1:7420/`, has only a small page about that machine (up or draining, load, slots, what runs now), and only for someone on that machine. That small page is what a plain `atr ui` opens.
-- **One process** (`atr serve` by hand, or `atr service install --role both`). The dashboard is at `http://127.0.0.1:7420/` and `atr ui` opens it.
-
-From another device on your tailnet, reach it with Tailscale Serve on the port that has the dashboard. See [docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md).
+From another device on your tailnet, reach it with a Tailscale bind. See [docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md).
 
 With several machines, [hub mode](docs/hub-and-workers.md) gives one dashboard for all of them: a plain "All good / Needs attention / Down" line, a card per machine, every task grouped by state with the reason, and provider usage. A worker keeps only a small page of its own, for someone at that machine. See [docs/hub-and-workers.md](docs/hub-and-workers.md#hub-dashboard).
 
