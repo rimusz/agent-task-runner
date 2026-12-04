@@ -343,6 +343,9 @@ pub struct Reporter {
     /// RFC 3339 of the last delivered report; empty = none yet.
     last_ok_at: String,
     failures: u32,
+    /// What the hub last said about draining this worker; `None` = it never
+    /// said (no answer yet, or a hub older than #242).
+    drain: Option<bool>,
 }
 
 impl Reporter {
@@ -405,8 +408,9 @@ impl Reporter {
         let target = self.target.clone();
         let was_failing = self.failures > 0;
         match result {
-            Ok(_) => {
+            Ok(reply) => {
                 self.queue.drain(..sent.min(self.queue.len()));
+                self.drain = reply.get("drain").and_then(Value::as_bool);
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -440,6 +444,7 @@ impl Reporter {
             },
             failures: self.failures,
             pending_events: self.queue.len(),
+            drain: self.drain,
         };
         // In the state db, not in memory: `atr status` and `atr doctor` are
         // other processes and must see the same delivery state as `/status`.
@@ -588,6 +593,10 @@ pub struct Link {
     pub failures: u32,
     #[serde(default)]
     pub pending_events: usize,
+    /// The hub's last word on draining this worker (`[[worker]] drain` in the
+    /// hub's config). `None` = the hub never said.
+    #[serde(default)]
+    pub drain: Option<bool>,
 }
 
 /// How this host's reports to its hub are going, from the state db (the
@@ -736,6 +745,8 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "events": events.len(),
             "poll": poll,
             "open_lanes": open_lanes,
+            // So the worker's own page can say it is draining (#242).
+            "drain": worker.drain,
         }),
     }
 }
@@ -848,6 +859,7 @@ pub fn worker_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
         "last_error": link.last_error,
         "failures": link.failures,
         "pending_events": link.pending_events,
+        "drain": link.drain,
     }))
 }
 

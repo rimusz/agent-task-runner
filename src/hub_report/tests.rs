@@ -708,3 +708,40 @@ fn receive_strips_control_characters_from_what_it_stores_and_logs() {
     assert_eq!(h.version, "0.1.75?INFO forged");
     assert!(h.detail.contains("a?[31mb"), "{}", h.detail);
 }
+
+/// #242: the worker's own page says "Draining", so the hub tells the worker
+/// in its answer and the worker keeps the last word it got.
+#[test]
+fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(
+        d.path(),
+        "[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\ndrain = true\n[[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
+    );
+    let report = |worker: &str| Report {
+        worker: worker.into(),
+        interval_secs: 30,
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, report("mini")).body["drain"], true);
+    assert_eq!(receive(&hub, report("m1")).body["drain"], false);
+
+    let cfg = hub.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let link = || delivery(&cfg, &hub.db).unwrap();
+    let mut rep = Reporter::default();
+    assert_eq!(link().drain, None, "nothing heard yet");
+    let first = rep.step(&hub, &cfg, &tgt).unwrap();
+    let answer = deliver(&hub, &tgt, first);
+    rep.settle(&hub, 0, &answer);
+    assert_eq!(link().drain, Some(true));
+    assert_eq!(hub.status_json()["hub_report"]["drain"], true);
+    // The hub stops answering: the last word stays.
+    rep.settle(&hub, 0, &Err(anyhow::anyhow!("connection refused")));
+    assert_eq!(link().drain, Some(true));
+    rep.settle(&hub, 0, &Ok(json!({"ok": true, "drain": false})));
+    assert_eq!(link().drain, Some(false));
+    // A hub from before #242 does not say: unknown, never "draining".
+    rep.settle(&hub, 0, &Ok(json!({"ok": true})));
+    assert_eq!(link().drain, None);
+}

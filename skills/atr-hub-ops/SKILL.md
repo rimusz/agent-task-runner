@@ -16,7 +16,7 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 - Open cycles older than `[hub] cycle_max_age` (6h) close as `expired` and release labels; label changes or new PR head SHAs supersede the open cycle and start a fresh one.
 - Only open issues/PRs: one that GitHub has merged or closed is never claimed, a task left on a worker for it is not adopted, nothing is retried, moved or end-woken. An open cycle whose issue is merged or closed is dropped (`issue_closed` in `hub_events`, no wake, labels untouched). So "no end-wake and no cycle" for a merged PR is intended; the leftover task stays on its worker (`atr cancel <key>` there). `gh` failing is never read as closed: nothing new is adopted until GitHub answers, held cycles go on.
 - Hub state (lanes, wakes, events, worker heartbeats) is in its SQLite DB; restarting the hub is safe. On start it logs `hub: started; resuming in-flight lanes …` and follows every open lane on.
-- One dashboard: the hub's `/` shows every machine (up/down/draining, last heartbeat, free slots, what it runs), every task grouped Running / Waiting / Held / Stuck / Done today with a plain reason, and provider usage. It is built only from each worker's `/status`. `--role worker` serves no page; a hub's own machine page is `/machine` on that host only.
+- One dashboard: the hub's `/` shows every machine (up/down/draining, last heartbeat, free slots, what it runs), every task grouped Running / Waiting / Held / Stuck / Done today with a plain reason, and provider usage. It is built only from each worker's `/status`. `--role worker` serves only its own small page, `http://127.0.0.1:<port>/` on that host (never on the tailnet); a hub's own machine page is `/machine` on that host only.
 
 ## Install
 
@@ -60,7 +60,7 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 6. Move a running lane: `/hub reassign <owner/repo> <issue>`; the old task keeps running until cancelled on its host.
 7. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
 8. A new hub is silent about tasks that were already on a worker: intended. On a new `state_db` the first read of each worker records its tasks as history (log `hub: first read of this worker; …`); a recorded task is followed only once its status changes. `atr serve --role hub --import-history` (one start only) adopts them instead and can send end-wakes for them. A hub config needs a `[[provider]]` table or it does not start (`config has no [[provider]] entries`).
-9. A worker answers 404 at `/`: intended in `--role worker`. `curl http://127.0.0.1:7420/status` on that host must still answer; `[dashboard] worker_page = true` gives a local-only page there.
+9. A worker answers 404 at `/` from another machine or through Tailscale Serve: intended. On that host `http://127.0.0.1:7420/` is the worker's own small page (up or draining, load, slots, what runs now, last heartbeat to the hub) and `curl http://127.0.0.1:7420/status` must still answer. `/machine` is 404 unless `[dashboard] worker_page = true` (full page, local only).
 10. No usage bars: the worker's plan meters come from its `/status` (refreshed in the background at most every five minutes); an older worker, `ATR_PLAN_USAGE=off`, or a CLI with no plan meter shows none.
 
 ## Keep a repo on named workers

@@ -72,7 +72,9 @@ still read):
 **`/` answers 404 or shows a different page than before.** What `/` serves
 depends on the process: a hub shows one dashboard for every worker (this
 machine's own page moved to `http://127.0.0.1:<port>/machine`, on the machine
-itself only), and `atr serve --role worker` serves no page, only `/status`.
+itself only), and `atr serve --role worker` serves only its own small page, at
+`http://127.0.0.1:<port>/` on the machine itself (404 from anywhere else, and
+404 at `/machine`), plus `/status` for the hub.
 See [hub-and-workers.md](hub-and-workers.md#who-serves-what).
 
 `atr status` (or `--json`) shows providers, then tasks grouped as failing,

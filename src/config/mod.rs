@@ -800,8 +800,9 @@ pub struct DashboardConfig {
     pub enabled: bool,
     pub bind: String,
     pub public_url: String,
-    /// `atr serve --role worker` serves no page unless this is set; with it
-    /// the machine page answers on loopback only. See `dashboard::Access`.
+    /// `atr serve --role worker` serves its own small page at `/` either way
+    /// (`crate::worker_page`). With this set, this machine's full page also
+    /// answers at `/machine`, local requests only. See `dashboard::Surface`.
     pub worker_page: bool,
 }
 

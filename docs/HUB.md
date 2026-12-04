@@ -224,7 +224,7 @@ On the hub (`POST /hub/report`):
 
 **The report is a doorbell, not a verdict.** A lane passes or fails only from what the worker's own `/status` shows. So the route needs no token: a forged report can make the hub poll early or show a wrong heartbeat age, and nothing else. A pass started by a report never counts a "worker unreachable" miss; only the timed poll does, so three misses still mean three polls `status_poll_interval` apart.
 
-**Where the heartbeat shows.** `atr worker list` (and Telegram `/workers`) appends `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago` to each worker, `· heartbeat LATE 9m ago` after three missed intervals (at least 90 seconds), and `· no heartbeat yet` for a worker that never reported. `atr status` prints one `hub heartbeats: …` line, `/status` and `dashboard.json` carry `hub_heartbeats`, the header of the hub machine's own page (`/machine`) shows `hb 12s` per worker, and `atr doctor` warns on a late one (`hub heartbeat <worker>`). The [hub dashboard](hub-and-workers.md#hub-dashboard) card's "Last heartbeat" is a different reading: the last time that worker's `/status` answered. On the worker, `atr status` prints `hub report: as m1 to <url> — last ok 12s ago` (or `FAILING (…)`), `/status` carries `hub_report`, and `atr doctor` has a `hub report` line.
+**Where the heartbeat shows.** `atr worker list` (and Telegram `/workers`) appends `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago` to each worker, `· heartbeat LATE 9m ago` after three missed intervals (at least 90 seconds), and `· no heartbeat yet` for a worker that never reported. `atr status` prints one `hub heartbeats: …` line, `/status` and `dashboard.json` carry `hub_heartbeats`, the header of the hub machine's own page (`/machine`) shows `hb 12s` per worker, and `atr doctor` warns on a late one (`hub heartbeat <worker>`). The [hub dashboard](hub-and-workers.md#hub-dashboard) card's "Last heartbeat" is a different reading: the last time that worker's `/status` answered. On the worker, `atr status` prints `hub report: as m1 to <url> — last ok 12s ago` (or `FAILING (…)`), `/status` carries `hub_report`, `atr doctor` has a `hub report` line, and [the worker's own page](#the-workers-own-page) has a `Last heartbeat to the hub` row.
 
 **One process as hub and worker** (`local = true`): it reports to itself in process. No `[hub_report]` and no HTTP are needed, and a local lane's result is read within seconds too.
 
@@ -242,6 +242,31 @@ Pushing covers the worker-to-hub direction only. The hub still has no write path
 | Its own task table (local SQLite, every 2 seconds) | Yes, to find what to report. No network. |
 
 And the hub still polls each worker's `/status` every `status_poll_interval` (default `2m`). That poll is the safety net for a lost report, a worker that does not report, and "worker unreachable".
+
+## The worker's own page
+
+Every worker (`atr serve --role worker`, the worker service that `atr service install` sets up) serves one small read-only page at `/` of its own port: `http://127.0.0.1:7420/` with the default `listen`. It is on by default and needs no setting. A single host with a hub and a worker has it on the worker's port, and so does every worker host of a larger swarm, the worker on the hub host included.
+
+What it shows, in plain words:
+
+| On the page | Where it comes from |
+|---|---|
+| The machine's name | `[hub_report] worker`, the name the hub knows it by. Without it, the computer's name. When the two differ the computer's name has a row of its own. |
+| `Up` (`idle` or `working`), `Draining`, `Paused`, `Busy` or `Needs attention` | `Draining`: the hub drains this worker (`atr worker drain`, `[[worker]] drain`); the hub says so in its answer to the worker's report. `Paused`: `atr pause` on this machine. `Busy`: the host gate (load or memory) holds new work. `Needs attention`: GitHub sign-in is failing here. |
+| atr version, running since | This process. |
+| Load, memory | The `host.compute` numbers that `/status` carries. |
+| Slots | `host.slots`: in use and maximum, in total and per type. |
+| Its hub, last heartbeat to the hub | `[hub_report]`: the hub's address and the last report the hub answered. `late: …` after three missed intervals (at least 90 seconds), `the hub is not answering; …` with the error when the last report failed, `this machine does not report to a hub` without `[hub_report]`. |
+| Running now | Each running task: its title (a link to the pull request or the issue), `repo #N`, the lane, and for how long. Five at most, then `and N more`. |
+| `N tasks are waiting to start.` | A count, never a list. |
+
+Times read `11:05 UTC (15:05 Dubai)`: UTC first, then the city of `display_timezone` in brackets (no brackets when it is `UTC`). The page has no task names, no raw states and no JSON. It does not show the queue, finished or failed tasks, provider usage or logs: those are on the hub dashboard. It is HTML made by atr with no script, and it reloads itself every 10 seconds.
+
+**Only on the machine itself.** The page answers only a request for which all three hold: the connection comes from this machine (a loopback peer address), `Host` is `127.0.0.1`, `localhost` or `::1`, and it carries no proxy header (`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`, `Tailscale-User-Login`). Tailscale Serve connects to loopback and adds those headers, so `https://<host>.<tailnet>.ts.net/` answers 404 for `/` even when Serve maps the worker's whole port; `/status` still answers there. With `listen = "0.0.0.0:<port>"` the page still answers `127.0.0.1` only. A worker whose `listen` is one other address has no loopback side, so nothing can read its page. A worker never opens the extra `[dashboard] bind` listener. The [hub dashboard](hub-and-workers.md#hub-dashboard) stays the only page on the tailnet.
+
+**The full page.** A worker answers 404 at `/machine` and `/dashboard.json`. `[dashboard] worker_page = true` keeps this machine's full page at `http://127.0.0.1:<port>/machine` (with its `/dashboard.json`) under the same rule, and the small page then links to it. `atr service install` does not set it. `[dashboard] enabled = false` turns the small page off as well.
+
+**`Draining` needs a hub of this version or newer.** The hub's answer to `POST /hub/report` carries `drain`, and the worker keeps the last answer (`hub_report.drain` in its `/status`). After `atr worker drain` the word changes at the worker's next heartbeat (`heartbeat_interval`, default `30s`). A worker that reports to an older hub, or to none, never says `Draining`.
 
 ## Observed lanes
 
@@ -357,8 +382,8 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `hub_heartbeats` (hub only): one object per `[[worker]]` that has reported: `worker`, `at`, `age_secs`, `stale`, `interval_secs`, `version`, `running`, `queued`, `last_event`, `last_event_at`, `last_event_age_secs`, `reports`, and `detail` (the heartbeat body). `null` when the hub is off.
-- `hub_report` (a host that reports): `target`, `worker`, `interval_secs`, `last_ok`, `last_ok_age_secs`, `last_error`, `failures`, `pending_events`. `null` otherwise.
-- The hub's page at `/` is the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (`GET /hub.json` is its data, hubs only). It is built from these same `/status` reads; a worker needs to expose nothing else, and in `--role worker` it serves no page.
+- `hub_report` (a host that reports): `target`, `worker`, `interval_secs`, `last_ok`, `last_ok_age_secs`, `last_error`, `failures`, `pending_events`, and `drain` (what the hub last answered about draining this worker: `true`, `false`, or `null` when it never said). `null` otherwise.
+- The hub's page at `/` is the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (`GET /hub.json` is its data, hubs only). It is built from these same `/status` reads; a worker needs to expose nothing else. In `--role worker` it serves no full page, only [its own small page](#the-workers-own-page) on the machine itself.
 - `capabilities`: `{ios, android}`. `ios` = `xcrun simctl help` works (macOS only), `android` = `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT` `platform-tools`. Cached for ten minutes.
 - `shared_config`: `null` unless `[shared_config]` is on. On a worker `{mode: "worker", hub_url, worker, version, revision, pulled, error, problems}` (the version of the hub's lists it applied); on the hub `{mode: "hub", version, revision, updated, classes, repos, workers, flagged}` with each worker's `state` (`local`, `in sync`, `drift`, `not following`, `unreachable`, `not checked`). See [hub-and-workers.md](hub-and-workers.md#shared-config).
 

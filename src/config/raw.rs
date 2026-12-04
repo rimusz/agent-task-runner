@@ -1071,7 +1071,8 @@ pub struct RawDashboard {
     /// Link Telegram `/ui` sends, e.g. a Tailscale Serve `https://…ts.net/`.
     #[serde(default)]
     pub public_url: String,
-    /// Keep this machine's page in `atr serve --role worker` (loopback only).
+    /// Keep this machine's full page in `atr serve --role worker`, at
+    /// `/machine` (loopback only). The worker's small page at `/` needs no key.
     #[serde(default)]
     pub worker_page: bool,
 }

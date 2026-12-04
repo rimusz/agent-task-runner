@@ -1,6 +1,9 @@
 //! #209: the real `atr serve` in each role, end to end. A worker serves
-//! `/status` and no page; a hub hands it an issue through a fake `gh` and
+//! `/status` and no full page; a hub hands it an issue through a fake `gh` and
 //! shows machines and tasks on one dashboard built from that `/status`.
+//!
+//! #242: a worker serves its own small page at `/`, to this machine only,
+//! also when its hub runs on the same host.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -158,6 +161,39 @@ fn json(url: &str) -> serde_json::Value {
     ureq::get(url).call().unwrap().into_json().unwrap()
 }
 
+fn text(url: &str) -> String {
+    ureq::get(url).call().unwrap().into_string().unwrap()
+}
+
+/// The same GET as it arrives through Tailscale Serve (or any proxy): the
+/// proxy connects to loopback and adds who asked.
+fn proxied_code(url: &str) -> u16 {
+    match ureq::get(url)
+        .set("X-Forwarded-For", "100.64.0.9")
+        .set("Tailscale-User-Login", "a@example.com")
+        .call()
+    {
+        Ok(r) => r.status(),
+        Err(ureq::Error::Status(c, _)) => c,
+        Err(e) => panic!("GET {url}: {e}"),
+    }
+}
+
+/// `atr --config <node>/config.toml <args>`, as the operator of that node.
+fn atr(node: &Path, args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_atr"))
+        .arg("--config")
+        .arg(node.join("config.toml"))
+        .args(args)
+        .env("HOME", node.join("home"))
+        .env_remove("ATR_CONFIG")
+        .env_remove("ATR_ROLE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run atr");
+    assert!(out.status.success(), "atr {args:?}: {out:?}");
+}
+
 fn card(v: &serde_json::Value, name: &str) -> serde_json::Value {
     v["workers"]
         .as_array()
@@ -207,10 +243,17 @@ fn worker_serves_status_only_and_the_hub_shows_every_machine_and_task() {
     // The agent stays on its task until the test lets it go.
     std::fs::write(wdir.join("fake/claude.behavior"), "hold").unwrap();
 
-    // A worker has no page of any kind; what the hub reads is all it serves.
-    for path in ["", "machine", "dashboard.json", "hub.json"] {
+    // A worker has no full page; besides its own small page (below), what
+    // the hub reads is all it serves.
+    for path in ["machine", "dashboard.json", "hub.json"] {
         assert_eq!(code(&format!("{}/{path}", worker.base)), 404, "/{path}");
     }
+    let small = || text(&format!("{}/", worker.base));
+    let page = small();
+    assert!(page.contains("<title>atr worker "), "{page}");
+    assert!(page.contains("<span class=\"pill ok\">Up</span>"), "{page}");
+    assert!(page.contains("Nothing is running."), "{page}");
+    assert_eq!(proxied_code(&format!("{}/", worker.base)), 404);
     let st = json(&format!("{}/status", worker.base));
     assert_eq!(st["version"], atr::VERSION);
     assert!(st["tasks"].is_array() && st["running"].is_array(), "{st}");
@@ -288,6 +331,16 @@ status_url = "http://127.0.0.1:{dead}/status"
     assert!(r["details"].to_string().contains("app-7"), "{r}");
     assert_eq!(card(&v, "w1")["running"][0]["title"], "Add the widget");
     assert_eq!(card(&v, "w1")["note"], "working");
+    // The worker's own page says the same, in words, without the task name.
+    let page = small();
+    for want in [
+        "<span class=\"note\">working</span>",
+        "<a href=\"https://github.com/acme/app/issues/7\" rel=\"noreferrer noopener\">Add the widget</a>",
+        "<div class=\"sub\">app #7",
+    ] {
+        assert!(page.contains(want), "missing {want:?} in\n{page}");
+    }
+    assert!(!page.contains("app-7") && !page.contains("Nothing is running."));
 
     // A second issue has nowhere to go while w1 is busy: it waits, with why.
     seed(&gh, 8, "Second thing");
@@ -320,4 +373,134 @@ status_url = "http://127.0.0.1:{dead}/status"
     let note = card(&v, "w1")["note"].as_str().unwrap().to_string();
     assert!(note.starts_with("not answering; last answered "), "{note}");
     assert_eq!(v["overall"]["summary"], "No machine is answering the hub.");
+}
+
+/// #242: the layout `atr service install` writes, a hub and its worker on one
+/// host. The worker keeps its own small page on its own port, for this
+/// machine only; the hub's port has the dashboard; the worker's page tells
+/// when the hub last heard from it and when the hub drains it.
+#[test]
+fn a_worker_beside_its_hub_serves_its_own_small_page_on_loopback_only() {
+    let root = tempfile::tempdir().unwrap();
+    let gh: PathBuf = root.path().join("gh");
+    install("fake-gh-hub.sh", &gh);
+    let (wdir, hdir) = (root.path().join("w1"), root.path().join("hub"));
+    let (wport, hport) = (free_port(), free_port());
+
+    // The worker starts first, as the installer does: its hub is not up yet.
+    let worker = serve(
+        &wdir,
+        "worker",
+        wport,
+        &gh,
+        &format!(
+            r#"[[repo]]
+name = "app"
+path = "{w}/app"
+github = "{REPO}"
+label = "atr:w1"
+[hub_report]
+hub_url = "http://127.0.0.1:{hport}"
+worker = "w1"
+heartbeat_interval = "5s"
+"#,
+            w = wdir.display()
+        ),
+    );
+    let small = || text(&format!("{}/", worker.base));
+    let hub_cfg = format!(
+        r#"[[repo]]
+name = "app"
+path = "{h}/app"
+github = "{REPO}"
+label = "atr:hub-host"
+[hub]
+enabled = true
+intake_labels = ["atr:code"]
+coding_labels = ["atr:code"]
+poll_interval = "5s"
+status_poll_interval = "5s"
+placement = false
+[hub.router]
+enabled = false
+[[worker]]
+name = "w1"
+status_url = "http://127.0.0.1:{wport}/status"
+"#,
+        h = hdir.display()
+    );
+    let hub = serve(&hdir, "hub", hport, &gh, &hub_cfg);
+
+    // The worker's page: its hub name, plain words, UTC with Dubai in
+    // brackets, and the heartbeat once the hub has answered.
+    wait("the hub to answer the worker's heartbeat", &wdir, || {
+        small().contains("<dd class=\"ok\">")
+    });
+    let page = small();
+    for want in [
+        "<title>atr worker w1</title>",
+        "<h1>w1</h1>",
+        "<span class=\"pill ok\">Up</span>",
+        "<span class=\"note\">idle</span>",
+        &format!("<dt>atr version</dt><dd>{}</dd>", atr::VERSION),
+        "<dt>Running since</dt>",
+        "<dt>Load</dt>",
+        "<dt>Memory</dt>",
+        "<dt>Slots</dt>",
+        &format!("<dt>Its hub</dt><dd>http://127.0.0.1:{hport}</dd>"),
+        "<dt>Last heartbeat to the hub</dt><dd class=\"ok\">",
+        "Nothing is running.",
+        "The queue, usage and logs are on the hub dashboard.",
+    ] {
+        assert!(page.contains(want), "missing {want:?} in\n{page}");
+    }
+    let stamp = page
+        .split("As of ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .unwrap_or_default();
+    assert!(
+        stamp.contains(" UTC (") && stamp.ends_with(" Dubai)"),
+        "{stamp:?} in\n{page}"
+    );
+    assert!(
+        !page.contains("<script") && !page.contains("{\"") && !page.contains("/machine"),
+        "{page}"
+    );
+
+    // Only this machine reads it: a request that came through Tailscale Serve
+    // gets no page, and neither port serves the worker's full page.
+    assert_eq!(proxied_code(&format!("{}/", worker.base)), 404);
+    for path in ["machine", "dashboard.json", "hub.json"] {
+        assert_eq!(code(&format!("{}/{path}", worker.base)), 404, "/{path}");
+    }
+    // The hub's port keeps the one dashboard, also through the proxy.
+    assert!(text(&format!("{}/", hub.base)).contains("<title>atr hub</title>"));
+    assert_eq!(proxied_code(&format!("{}/", hub.base)), 200);
+    assert_eq!(proxied_code(&format!("{}/hub.json", hub.base)), 200);
+    // What the hub reads from the worker still passes a proxy.
+    assert_eq!(proxied_code(&format!("{}/status", worker.base)), 200);
+
+    // The operator drains the worker on the hub: its own page says so.
+    atr(&hdir, &["worker", "drain", "--name", "w1"]);
+    wait("the worker's page to say Draining", &wdir, || {
+        small().contains("<span class=\"pill info\">Draining</span>")
+    });
+    assert!(small().contains("finishing its work; the hub gives it nothing new"));
+    atr(&hdir, &["worker", "undrain", "--name", "w1"]);
+    wait("the worker's page to say Up again", &wdir, || {
+        small().contains("<span class=\"pill ok\">Up</span>")
+    });
+
+    // The hub goes away: the page says so, with the last heartbeat it got.
+    drop(hub);
+    wait("the worker's page to say the hub is gone", &wdir, || {
+        small().contains("the hub is not answering; it last answered ")
+    });
+    let page = small();
+    assert!(page.contains("<dd class=\"fail\">"), "{page}");
+    assert!(
+        page.contains("<span class=\"pill ok\">Up</span>"),
+        "the worker itself is still up\n{page}"
+    );
 }

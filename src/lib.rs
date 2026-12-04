@@ -93,6 +93,7 @@ pub mod usage;
 pub mod util;
 pub mod verify;
 pub mod worker_cmd;
+pub mod worker_page;
 pub mod worktree;
 
 pub use app::{

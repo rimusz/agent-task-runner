@@ -17,6 +17,11 @@ pub fn mark_started() {
     let _ = STARTED.set(Timestamp::now());
 }
 
+/// When this process started serving, if it has.
+pub fn started() -> Option<Timestamp> {
+    STARTED.get().copied()
+}
+
 pub fn extra_bind(listen: &str, bind: &str) -> Option<String> {
     let bind = bind.trim();
     if bind.is_empty() || is_loopback_host(bind) {
@@ -65,10 +70,12 @@ pub enum Surface {
     Hub,
     /// Plain atr (no hub, not `--role worker`): `/` is this machine's page.
     Machine,
-    /// `--role worker` with `[dashboard] worker_page = true`: this machine's
-    /// page, local requests only.
-    MachineLocal,
-    /// No page: `[dashboard] enabled = false`, or `--role worker` (the default there).
+    /// `--role worker` (#242): `/` is the worker's own small page
+    /// (`crate::worker_page`), local requests only. `full` is
+    /// `[dashboard] worker_page = true`: this machine's full page also answers
+    /// at `/machine`, local requests only. Without it the full page is 404.
+    Worker { full: bool },
+    /// No page: `[dashboard] enabled = false`.
     Off,
 }
 
@@ -78,10 +85,8 @@ pub fn surface(cfg: &Config, role: crate::app::Role) -> Surface {
     } else if cfg.hub.enabled && role.runs_hub() {
         Surface::Hub
     } else if role == crate::app::Role::Worker {
-        if cfg.dashboard.worker_page {
-            Surface::MachineLocal
-        } else {
-            Surface::Off
+        Surface::Worker {
+            full: cfg.dashboard.worker_page,
         }
     } else {
         Surface::Machine
@@ -116,12 +121,19 @@ pub fn is_local_request(headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
+/// [`is_local_request`], and the connection itself came from this machine
+/// when the listener knows its peer (`atr serve` does). A `listen` on another
+/// interface therefore never serves a local-only page, whatever `Host` says.
+pub fn is_local(headers: &axum::http::HeaderMap, peer: Option<std::net::SocketAddr>) -> bool {
+    peer.is_none_or(|p| p.ip().to_canonical().is_loopback()) && is_local_request(headers)
+}
+
 fn not_here(text: &'static str) -> Response {
     (StatusCode::NOT_FOUND, text).into_response()
 }
 
-const NO_PAGE_WORKER: &str =
-    "no dashboard on a worker: open the hub dashboard (this machine still answers /status)";
+const NO_FULL_PAGE_WORKER: &str = "no full dashboard on a worker: open the hub dashboard (this worker's own small page is http://127.0.0.1:<port>/ on the machine itself, and it still answers /status)";
+const WORKER_LOCAL_ONLY: &str = "a worker's page answers on the machine itself only (http://127.0.0.1:<port>/); open the hub dashboard (this machine still answers /status)";
 const LOCAL_ONLY: &str = "this machine's page answers on the machine itself only (http://127.0.0.1:<port>/machine); the hub dashboard shows every machine";
 
 fn machine_page() -> Response {
@@ -146,33 +158,30 @@ fn surface_of(shared: &Shared) -> Surface {
     surface(&crate::util::read_or_recover(&shared.config), shared.role())
 }
 
-fn off_text(shared: &Shared) -> &'static str {
-    if shared.role() == crate::app::Role::Worker {
-        NO_PAGE_WORKER
-    } else {
-        "dashboard disabled"
-    }
-}
+const OFF: &str = "dashboard disabled";
 
-/// `GET /`: the hub dashboard on a hub, else this machine's page.
-pub async fn page(shared: &Shared, headers: &axum::http::HeaderMap) -> Response {
-    match surface_of(shared) {
+/// `GET /`: the hub dashboard on a hub, a worker's own small page on a
+/// worker (local requests only), else this machine's page. `local` is
+/// [`is_local`] for the request.
+pub async fn page(shared: std::sync::Arc<Shared>, local: bool) -> Response {
+    match surface_of(&shared) {
         Surface::Hub => crate::hub::dash::page().await,
         Surface::Machine => machine_page(),
-        Surface::MachineLocal if is_local_request(headers) => machine_page(),
-        Surface::MachineLocal => not_here(LOCAL_ONLY),
-        Surface::Off => not_here(off_text(shared)),
+        Surface::Worker { full } if local => crate::worker_page::response(shared, full).await,
+        Surface::Worker { .. } => not_here(WORKER_LOCAL_ONLY),
+        Surface::Off => not_here(OFF),
     }
 }
 
-/// `GET /machine`: this machine's own page. On a hub and on a worker it
-/// answers local requests only.
-pub async fn machine(shared: &Shared, headers: &axum::http::HeaderMap) -> Response {
+/// `GET /machine`: this machine's own full page. On a hub, and on a worker
+/// that keeps it (`[dashboard] worker_page`), it answers local requests only.
+pub async fn machine(shared: &Shared, local: bool) -> Response {
     match surface_of(shared) {
         Surface::Machine => machine_page(),
-        Surface::Hub | Surface::MachineLocal if is_local_request(headers) => machine_page(),
-        Surface::Hub | Surface::MachineLocal => not_here(LOCAL_ONLY),
-        Surface::Off => not_here(off_text(shared)),
+        Surface::Worker { full: false } => not_here(NO_FULL_PAGE_WORKER),
+        Surface::Hub | Surface::Worker { full: true } if local => machine_page(),
+        Surface::Hub | Surface::Worker { full: true } => not_here(LOCAL_ONLY),
+        Surface::Off => not_here(OFF),
     }
 }
 
@@ -184,14 +193,10 @@ pub async fn hub_json(shared: std::sync::Arc<Shared>) -> Response {
     }
 }
 
-pub async fn json(
-    shared: std::sync::Arc<Shared>,
-    query: Option<&str>,
-    headers: &axum::http::HeaderMap,
-) -> Response {
+pub async fn json(shared: std::sync::Arc<Shared>, query: Option<&str>, local: bool) -> Response {
     let allowed = match surface_of(&shared) {
         Surface::Hub | Surface::Machine => true,
-        Surface::MachineLocal => is_local_request(headers),
+        Surface::Worker { full } => full && local,
         Surface::Off => false,
     };
     if !allowed {
@@ -1563,17 +1568,22 @@ kind = "claude"
 
     #[tokio::test]
     async fn disabled_returns_404() {
-        let (shared, _dir) = harness();
-        shared.config.write().unwrap().dashboard.enabled = false;
-        let local = axum::http::HeaderMap::new();
-        let resp = page(&shared, &local).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = machine(&shared, &local).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = json(shared.clone(), None, &local).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = hub_json(shared.clone()).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // In every role, the worker's own small page included.
+        for role in [None, Some(crate::app::Role::Worker)] {
+            let (shared, _dir) = harness();
+            shared.config.write().unwrap().dashboard.enabled = false;
+            if let Some(role) = role {
+                shared.role.set(role).unwrap();
+            }
+            let resp = page(shared.clone(), true).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{role:?}");
+            let resp = machine(&shared, true).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let resp = json(shared.clone(), None, true).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let resp = hub_json(shared.clone()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[test]
@@ -1585,16 +1595,19 @@ kind = "claude"
         // Plain atr: unchanged.
         assert_eq!(surface(&cfg, Role::Both), Surface::Machine);
         assert_eq!(surface(&cfg, Role::Hub), Surface::Machine);
-        // A worker serves no page unless asked, and then only locally.
-        assert_eq!(surface(&cfg, Role::Worker), Surface::Off);
+        // A worker serves its own small page; the full one only when asked.
+        assert_eq!(surface(&cfg, Role::Worker), Surface::Worker { full: false });
         cfg.dashboard.worker_page = true;
-        assert_eq!(surface(&cfg, Role::Worker), Surface::MachineLocal);
+        assert_eq!(surface(&cfg, Role::Worker), Surface::Worker { full: true });
         assert_eq!(surface(&cfg, Role::Both), Surface::Machine);
-        // A hub shows the hub dashboard; a worker on a hub host does not.
+        // A hub shows the hub dashboard; a worker on a hub host keeps its own
+        // small page (#242).
         cfg.hub.enabled = true;
         assert_eq!(surface(&cfg, Role::Both), Surface::Hub);
         assert_eq!(surface(&cfg, Role::Hub), Surface::Hub);
-        assert_eq!(surface(&cfg, Role::Worker), Surface::MachineLocal);
+        assert_eq!(surface(&cfg, Role::Worker), Surface::Worker { full: true });
+        cfg.dashboard.worker_page = false;
+        assert_eq!(surface(&cfg, Role::Worker), Surface::Worker { full: false });
         cfg.dashboard.enabled = false;
         for r in [Role::Both, Role::Hub, Role::Worker] {
             assert_eq!(surface(&cfg, r), Surface::Off);
@@ -1633,6 +1646,30 @@ kind = "claude"
             ("host", "localhost"),
             ("forwarded", "for=100.64.0.9"),
         ])));
+
+        // With the connection's peer known, it must be this machine too: a
+        // `Host: 127.0.0.1` sent from another machine is not local.
+        let lo = h(&[("host", "127.0.0.1:7420")]);
+        let peer = |a: &str| Some(a.parse::<std::net::SocketAddr>().unwrap());
+        assert!(is_local(&lo, None));
+        assert!(is_local(&lo, peer("127.0.0.1:50000")));
+        assert!(is_local(&lo, peer("[::1]:50000")));
+        assert!(is_local(&lo, peer("[::ffff:127.0.0.1]:50000")));
+        assert!(!is_local(&lo, peer("100.64.0.9:50000")));
+        assert!(!is_local(&lo, peer("192.168.1.20:50000")));
+        assert!(!is_local(&lo, peer("[fd7a:115c:a1e0::1]:50000")));
+        // A local peer does not make a proxied request local.
+        assert!(!is_local(
+            &h(&[("host", "m1.tail1234.ts.net")]),
+            peer("127.0.0.1:50000")
+        ));
+        assert!(!is_local(
+            &h(&[
+                ("host", "127.0.0.1:7420"),
+                ("x-forwarded-for", "100.64.0.9")
+            ]),
+            peer("127.0.0.1:50000")
+        ));
     }
 
     #[test]
