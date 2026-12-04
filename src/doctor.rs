@@ -518,6 +518,7 @@ pub async fn run_with_listen(
     );
     shared_config_check(&mut checks, cfg);
     services_check(&mut checks, &crate::service::Pair::for_config(config_path));
+    boot_log_check(&mut checks, &crate::service::Pair::for_config(config_path));
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -1925,6 +1926,66 @@ fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     }
 }
 
+/// The file each installed LaunchAgent sends its stderr to (#263): its size,
+/// and a warning when it is over [`crate::bootlog::WARN_BYTES`], which a
+/// running `atr serve` never lets it reach. Silent without a service file or
+/// without such a file (systemd logs to the journal). Reads sizes only.
+fn boot_log_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
+    use crate::bootlog::{human, kept_path, MAX_BYTES, WARN_BYTES};
+    use crate::service::Kind;
+    for kind in [Kind::Worker, Kind::Hub] {
+        let Some(path) = pair.installed(kind).and_then(|i| i.stderr) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = match kind {
+            Kind::Worker => "boot log",
+            Kind::Hub => "boot log (hub)",
+        };
+        let size = meta.len();
+        if size > WARN_BYTES {
+            push(
+                checks,
+                name,
+                Status::Warn,
+                format!(
+                    "{} is {}; a running atr keeps it under {}",
+                    path.display(),
+                    human(size),
+                    human(MAX_BYTES)
+                ),
+                Some(format!(
+                    "`atr service restart` (an atr from before this limit is still running, or the service is stopped); atr then keeps the last {} in {}",
+                    human(MAX_BYTES),
+                    kept_path(&path).display()
+                )),
+            );
+        } else {
+            push(
+                checks,
+                name,
+                Status::Ok,
+                format!(
+                    "{} {} (cut at {}, the last part kept in {})",
+                    path.display(),
+                    human(size),
+                    human(MAX_BYTES),
+                    kept_path(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                None,
+            );
+        }
+    }
+}
+
 /// `[shared_config]`: what the hub publishes, or what this worker applied.
 /// Silent when the feature is off. Reads the config and the cache file only.
 fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -2482,6 +2543,102 @@ mod tests {
         let c = line(&pair);
         assert_eq!(c[0].status, Status::Warn);
         assert!(c[0].detail.contains("expected a worker and a hub"));
+    }
+
+    /// #263: one line per installed LaunchAgent's stderr file, a warning
+    /// when it is larger than a running atr would leave it.
+    #[test]
+    fn boot_log_line_shows_the_size_and_warns_over_the_limit() {
+        use crate::service::{render_plist_role, Kind, Pair};
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/atr/config.toml");
+        let pair = Pair::at(home.path(), &cfg, &cfg).on_macos(true);
+        let install = |kind: Kind, role: &str| {
+            let f = pair.file(kind);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            let text = render_plist_role(
+                home.path(),
+                Path::new("/opt/atr"),
+                &pair.name(kind),
+                pair.config(kind),
+                kind,
+                role,
+            );
+            std::fs::write(f, text).unwrap();
+        };
+        let logs = home.path().join("Library/Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let fill = |name: &str, bytes: u64| {
+            let f = std::fs::File::create(logs.join(name)).unwrap();
+            f.set_len(bytes).unwrap();
+        };
+        let lines = |pair: &Pair| {
+            let mut checks = Vec::new();
+            boot_log_check(&mut checks, pair);
+            checks
+        };
+        // A file with no service installed is not this check's business.
+        fill("atr.boot.err", 10 * 1024 * 1024);
+        assert!(lines(&pair).is_empty());
+
+        // Installed, file missing (the service never started): silent.
+        install(Kind::Worker, "worker");
+        std::fs::remove_file(logs.join("atr.boot.err")).unwrap();
+        assert!(lines(&pair).is_empty());
+
+        fill("atr.boot.err", 300 * 1024);
+        let c = lines(&pair);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].name.as_str(), c[0].status), ("boot log", Status::Ok));
+        assert!(
+            c[0].detail.contains("atr.boot.err 300 KiB"),
+            "{}",
+            c[0].detail
+        );
+        assert!(c[0].detail.contains("cut at 1 MiB"), "{}", c[0].detail);
+        assert!(c[0].detail.contains("atr.boot.err.1"), "{}", c[0].detail);
+
+        // At the warning size it is still fine; one byte more warns.
+        fill("atr.boot.err", crate::bootlog::WARN_BYTES);
+        assert_eq!(lines(&pair)[0].status, Status::Ok);
+        fill("atr.boot.err", 4_838_238);
+        let c = lines(&pair);
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(c[0].detail.contains("is 4.6 MiB"), "{}", c[0].detail);
+        assert!(
+            c[0].hint
+                .as_deref()
+                .unwrap()
+                .contains("atr service restart"),
+            "{:?}",
+            c[0].hint
+        );
+
+        // The hub service has its own file and its own line.
+        install(Kind::Hub, "hub");
+        fill("atr.hub.boot.err", 2048);
+        let c = lines(&pair);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (c[1].name.as_str(), c[1].status),
+            ("boot log (hub)", Status::Ok)
+        );
+        assert!(
+            c[1].detail.contains("atr.hub.boot.err 2 KiB"),
+            "{}",
+            c[1].detail
+        );
+
+        // A systemd unit has no such file: no line.
+        let linux = Pair::at(home.path(), &cfg, &cfg).on_macos(false);
+        let f = linux.file(Kind::Worker);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(
+            f,
+            crate::service::render_unit(linux.config(Kind::Worker), Kind::Worker, "worker"),
+        )
+        .unwrap();
+        assert!(lines(&linux).is_empty());
     }
 
     #[test]

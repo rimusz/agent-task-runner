@@ -319,6 +319,7 @@ Opt-in (`[hub] enabled = true`, off by default). One atr (the hub) assigns GitHu
 | Symptom | What to check |
 |---|---|
 | `cli … missing` | Binary not on `PATH`. Install the CLI or set `[[provider]] cli`. |
+| `atr doctor` warns `boot log … is N MiB` (macOS) | `~/Library/Logs/atr.boot.err` (`atr.hub.boot.err` for the hub) is the service's stderr: start errors, then a copy of each log line. A running atr cuts it at 1 MiB and keeps the last part in `<file>.1`. Over 2 MiB means the running atr is older than that limit or the service is stopped: `atr service restart`. Never delete the file while the service runs; atr cuts it in place. |
 | key unset / `auth` warn | `opencode auth login`, or put `MOONSHOT_API_KEY` / … in `shadow.env`. Restart serve. |
 | `opencode models` empty | Not logged in, or custom provider id mismatch. `opencode models --refresh`. |
 | Model not found | Use exact `provider/model` from `opencode models`. |

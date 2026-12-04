@@ -112,6 +112,7 @@ What `atr service install` writes (do not copy plists by hand):
 | `ATR_ROLE` | `worker` | `hub` |
 | `ATR_CONFIG` | `~/.config/atr/config.toml` | `~/.config/atr/hub.toml` |
 | boot errors (macOS) | `~/Library/Logs/atr.boot.err` | `~/Library/Logs/atr.hub.boot.err` |
+| older part of that file, kept at each 1 MiB cut | `atr.boot.err.1` | `atr.hub.boot.err.1` |
 
 `atr doctor` prints one `services` line with what is installed and in which role. On a Mac without a screen: [Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh).
 
