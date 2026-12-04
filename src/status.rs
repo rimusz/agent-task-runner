@@ -7,7 +7,7 @@
 use crate::db::Task;
 use jiff::Timestamp;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const CLI_CAP_FAILING: usize = 20;
 pub const CLI_CAP_RUNNING: usize = 20;
@@ -230,6 +230,25 @@ pub fn is_live(
     live_open: &HashSet<String>,
 ) -> bool {
     status == "running" || inflight.contains(key) || live_open.contains(key)
+}
+
+/// Every task key that counts as running, sorted: in flight in this process,
+/// an open run with a live owner in the state db, or a stored `running`
+/// status. The in-flight map lives in the service only, so `atr status` (its
+/// own process) sees the last two; the answer is the same list either way.
+pub fn running_keys(
+    tasks: &[Task],
+    inflight: &HashSet<String>,
+    live_open: &HashSet<String>,
+) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = inflight.union(live_open).cloned().collect();
+    keys.extend(
+        tasks
+            .iter()
+            .filter(|t| t.status == "running")
+            .map(|t| t.key.clone()),
+    );
+    keys
 }
 
 pub fn classify(status: &str, live: bool) -> Bucket {

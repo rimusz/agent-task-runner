@@ -271,6 +271,7 @@ atr config set github.label for:atr
 
 - **failing** — stored `failed`, `needs_attention`, `cancelled`
 - **running** — stored `running`, or in-flight, or an open run whose owner is still alive
+  The `running:` line above the sections names the same tasks, as does `running` in `--json` and `/status` (sorted by key). It is read from the state db as well as the service's memory, so `atr status`, which is its own process, shows what the service is running. With `--repo` both are that repo's tasks; with `--all` both include hidden `role=reflect` tasks, which otherwise appear in the `running:` line only. `--since` never hides a task that is running now.
 - **waiting** — `queued` or `held` (hold reason, retry time, or `after` deps). atr's stored `waiting` is a finished, resumable session and is listed under **done**, not here
 - **done** — stored `waiting` or `done`. Rows show the last outcome (`success`, `checked`, …) or `idle` for a parked session, never the stored `waiting` label. `atr tasks` and `/tasks` also show parked sessions as `idle`. `--json` and the database keep `waiting`.
 
