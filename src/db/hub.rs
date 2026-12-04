@@ -426,6 +426,66 @@ impl Db {
         Ok(rows)
     }
 
+    /// Every `hub_baseline` row as `(worker, task_key, stamp)`. An empty
+    /// `task_key` is a marker row; see `crate::hub::baseline`.
+    pub fn hub_baseline_rows(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, task_key, stamp FROM hub_baseline ORDER BY worker, task_key",
+        )?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Write baseline rows in one transaction, replacing rows with the same
+    /// `(worker, task_key)`.
+    pub fn hub_baseline_put(&self, rows: &[(String, String, String)]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let now = now_rfc3339();
+        for (worker, key, stamp) in rows {
+            tx.execute(
+                "INSERT INTO hub_baseline (worker, task_key, stamp, at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(worker, task_key) DO UPDATE SET stamp = excluded.stamp,
+                     at = excluded.at",
+                params![worker, key, stamp, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drop one recorded task: it has changed since the hub first saw it.
+    pub fn hub_baseline_forget(&self, worker: &str, task_key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_baseline WHERE worker = ?1 AND task_key = ?2 AND task_key != ''",
+            params![worker, task_key],
+        )?;
+        Ok(())
+    }
+
+    /// Drop every recorded task (markers stay). Returns the rows removed.
+    pub fn hub_baseline_forget_tasks(&self) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM hub_baseline WHERE task_key != ''", [])?)
+    }
+
+    /// True when this state db has held a hub cycle before: any lane, wake
+    /// or lifecycle event row.
+    pub fn hub_has_run(&self) -> Result<bool> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM hub_lanes) + (SELECT COUNT(*) FROM hub_wakes)
+                  + (SELECT COUNT(*) FROM hub_events)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn hub_set_wake(
         &self,
         repo: &str,

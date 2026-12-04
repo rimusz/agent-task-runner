@@ -707,7 +707,15 @@ struct Rig {
 
 const REPO: &str = "acme/nixer-app";
 
+/// A hub that has run before: both workers are already known, so what they
+/// show is adopted. [`new_rig`] is the first start on an empty state db.
 fn rig(hub_extra: &str) -> Rig {
+    let r = new_rig(hub_extra);
+    super::import_history(&r.db, &r.cfg).unwrap();
+    r
+}
+
+fn new_rig(hub_extra: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::parse_config_toml(&format!(
         r#"
@@ -3454,4 +3462,239 @@ fn smart_router_strict_provider_model_pin_bypasses_router() {
     assert_eq!(d["bypassed"], true);
     assert_eq!(d["provider"], "claude");
     assert_eq!(d["model"], "claude-opus-5-5");
+}
+
+// ------------------------------------------------- first start (#234)
+
+fn fresh_task(key: &str, st: &str, outcome: &str) -> Value {
+    let mut t = cli_task(key, "nixer-app", st, outcome);
+    t["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
+    t
+}
+
+/// What the workers held when the Mini hub first started on v0.1.75: a
+/// passed pair, failed lanes, lanes parked on `needs_attention`, idle ones.
+/// All updated inside the 24 hour window, so nothing but the baseline
+/// keeps them from being adopted.
+fn leftover_tasks(r: &Rig) {
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                fresh_task("mini-343-1111111-ios", "waiting", "success"),
+                fresh_task("mini-344-2222222-ios", "failed", "failed"),
+                fresh_task("mini-356-3333333-ios", "needs_attention", ""),
+                fresh_task("mini-345-4444444-ios", "waiting", ""),
+            ],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![
+                fresh_task("m1pro-343-1111111-android", "done", "success"),
+                fresh_task("m1pro-347-5555555-android", "waiting", "failed"),
+                fresh_task("m1pro-363-6666666-android", "needs_attention", ""),
+                fresh_task("m1pro-354-7777777-android", "waiting", ""),
+            ],
+        )),
+    );
+}
+
+fn nothing_happened(r: &Rig) {
+    assert!(
+        r.act.wakes.lock().unwrap().is_empty(),
+        "no end-wake: {:?}",
+        r.act.wakes.lock().unwrap()
+    );
+    assert!(r.db.hub_all_lanes().unwrap().is_empty(), "no cycle");
+    assert!(r.act.retries.lock().unwrap().is_empty());
+    assert!(r.gh.edits.lock().unwrap().is_empty());
+    assert!(r.gh.comments.lock().unwrap().is_empty());
+}
+
+#[test]
+fn leftover_tasks_would_wake_a_hub_that_adopts_them() {
+    // The control for the tests below: without the baseline these tasks
+    // open cycles and wake (the v0.1.75 replay).
+    let r = rig("");
+    leftover_tasks(&r);
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    for n in [343, 344, 347, 356, 363] {
+        assert!(
+            wakes.iter().any(|w| w.1.contains(&format!("#{n} "))),
+            "#{n} in {wakes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_state_db_does_not_adopt_or_wake_for_tasks_the_workers_already_show() {
+    let r = new_rig("");
+    leftover_tasks(&r);
+    r.hub().outcome_tick().unwrap();
+    nothing_happened(&r);
+    // Later polls, a pushed report, an intake pass and a restart (a new Hub
+    // over the same db) change nothing.
+    r.hub().outcome_tick_pushed().unwrap();
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    for _ in 0..3 {
+        r.hub().outcome_tick().unwrap();
+    }
+    nothing_happened(&r);
+    // Even when the end-wake channel is down nothing is queued for later.
+    assert!(r.db.hub_unwoken_issues().unwrap().is_empty());
+    assert!(r.db.hub_wake(REPO, 363).unwrap().is_none());
+}
+
+#[test]
+fn a_new_state_db_follows_a_recorded_task_once_its_status_changes() {
+    let r = new_rig("");
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![fresh_task("mini-50-aaaaaaa-ios", "running", "")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![fresh_task(
+                "m1pro-51-bbbbbbb-android",
+                "needs_attention",
+                "",
+            )],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    nothing_happened(&r);
+    // The lane that was running at first start ends: that is news.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![fresh_task("mini-50-aaaaaaa-ios", "failed", "failed")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0].1.contains("#50 failed"), "{}", wakes[0].1);
+    assert!(r.lanes(51).is_empty(), "the parked lane is still history");
+    // The parked one is answered and runs again, then parks again.
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![fresh_task("m1pro-51-bbbbbbb-android", "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.lanes(51).len(), 1);
+    assert_eq!(r.lanes(51)[0].state, "assigned");
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![fresh_task(
+                "m1pro-51-bbbbbbb-android",
+                "needs_attention",
+                "",
+            )],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 2, "{wakes:?}");
+    assert!(wakes[1].1.contains("#51 failed"), "{}", wakes[1].1);
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_new_state_db_adopts_a_task_that_appears_after_the_first_read() {
+    let r = new_rig("");
+    leftover_tasks(&r);
+    r.hub().outcome_tick().unwrap();
+    nothing_happened(&r);
+    // A new round of an old lane is a new task key.
+    let mut tasks = vec![fresh_task(
+        "m1pro-363-6666666-android-r2",
+        "needs_attention",
+        "",
+    )];
+    tasks.push(fresh_task(
+        "m1pro-363-6666666-android",
+        "needs_attention",
+        "",
+    ));
+    r.st.set("m1", Some(status(&[], tasks)));
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(
+        wakes[0].1.contains("m1pro-363-6666666-android-r2"),
+        "{}",
+        wakes[0].1
+    );
+    assert_eq!(r.lanes(363).len(), 1);
+}
+
+#[test]
+fn a_worker_that_was_down_at_first_start_is_recorded_when_it_first_answers() {
+    let r = new_rig("");
+    leftover_tasks(&r);
+    let m1 = r.st.by_worker.lock().unwrap().get("m1").cloned().flatten();
+    r.st.set("m1", None);
+    for _ in 0..4 {
+        r.hub().outcome_tick().unwrap();
+    }
+    nothing_happened(&r);
+    r.st.set("m1", m1);
+    r.hub().outcome_tick().unwrap();
+    r.hub().outcome_tick().unwrap();
+    nothing_happened(&r);
+}
+
+#[test]
+fn import_history_adopts_what_the_workers_show_even_after_a_silent_start() {
+    let r = new_rig("");
+    leftover_tasks(&r);
+    r.hub().outcome_tick().unwrap();
+    nothing_happened(&r);
+    // `atr serve --import-history`: the recorded tasks are dropped.
+    assert_eq!(super::import_history(&r.db, &r.cfg).unwrap(), 8);
+    r.hub().outcome_tick().unwrap();
+    let n = r.act.wakes.lock().unwrap().len();
+    assert!(n >= 5, "history is adopted and woken for: {n}");
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), n, "once each");
+    // The flag on a brand-new db: nothing is recorded in the first place.
+    let r = new_rig("");
+    assert_eq!(super::import_history(&r.db, &r.cfg).unwrap(), 0);
+    leftover_tasks(&r);
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), n);
+}
+
+#[test]
+fn a_state_db_that_already_holds_cycles_keeps_adopting_after_an_upgrade() {
+    // A hub that ran on 0.1.75 has lanes and wakes but no baseline rows.
+    let r = new_rig("");
+    r.db.hub_set_wake(REPO, 1, "passed", "sent", 1).unwrap();
+    leftover_tasks(&r);
+    r.hub().outcome_tick().unwrap();
+    assert!(r.act.wakes.lock().unwrap().len() >= 5);
+    assert!(r
+        .db
+        .hub_baseline_rows()
+        .unwrap()
+        .iter()
+        .all(|(_, key, _)| key.is_empty()));
 }

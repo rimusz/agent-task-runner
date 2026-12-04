@@ -1694,7 +1694,6 @@ fn migrate_v8_adds_hub_heartbeats_to_a_v7_database_and_keeps_its_lanes() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 8);
     assert_eq!(ver, CURRENT_SCHEMA_VERSION);
     // The in-flight lane is still there, and heartbeats can be stored.
     let lanes = db.hub_lanes_for("acme/app", 7).unwrap();
@@ -1732,6 +1731,73 @@ fn migrate_v8_adds_hub_heartbeats_to_a_v7_database_and_keeps_its_lanes() {
     // Reopening is a no-op and keeps the row (a hub restart).
     let db = Db::open(&path).unwrap();
     assert_eq!(db.hub_heartbeats().unwrap().len(), 1);
+}
+
+#[test]
+fn migrate_v9_adds_hub_baseline_to_a_v8_database_and_keeps_its_lanes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v8.db");
+    let db = Db::open(&path).unwrap();
+    assert!(!db.hub_has_run().unwrap(), "a new db has held no cycle");
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 7,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "m1".into(),
+        label: "atr:m1:ios".into(),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 7, std::slice::from_ref(&lane))
+        .unwrap();
+    drop(db);
+    {
+        // A database written by a v8 binary (0.1.75): no `hub_baseline`.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE hub_baseline", []).unwrap();
+        conn.pragma_update(None, "user_version", 8i64).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let ver: i64 = db
+        .lock()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 9);
+    assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+    assert_eq!(db.hub_lanes_for("acme/app", 7).unwrap().len(), 1);
+    assert!(
+        db.hub_has_run().unwrap(),
+        "the lane says this hub ran before"
+    );
+    assert!(db.hub_baseline_rows().unwrap().is_empty());
+    let row = |w: &str, k: &str, s: &str| (w.to_string(), k.to_string(), s.to_string());
+    db.hub_baseline_put(&[
+        row("m1", "", "recorded"),
+        row("m1", "acme-7-ios", "needs_attention"),
+        row("m1", "acme-8-ios", "waiting"),
+    ])
+    .unwrap();
+    // A second write of the same task replaces its stamp.
+    db.hub_baseline_put(&[row("m1", "acme-8-ios", "done")])
+        .unwrap();
+    db.hub_baseline_forget("m1", "acme-7-ios").unwrap();
+    // The marker row is never dropped by a task forget.
+    db.hub_baseline_forget("m1", "").unwrap();
+    assert_eq!(
+        db.hub_baseline_rows().unwrap(),
+        vec![row("m1", "", "recorded"), row("m1", "acme-8-ios", "done")]
+    );
+    drop(db);
+    // Reopening is a no-op and keeps the rows (a hub restart).
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.hub_baseline_rows().unwrap().len(), 2);
+    assert_eq!(db.hub_baseline_forget_tasks().unwrap(), 1);
+    assert_eq!(
+        db.hub_baseline_rows().unwrap(),
+        vec![row("m1", "", "recorded")]
+    );
 }
 
 #[test]
