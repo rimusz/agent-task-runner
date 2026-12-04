@@ -1206,15 +1206,22 @@ tasks have started. These keys keep that in check:
 caps). The hub uses those for placement. The host line adds
 `heavy 2/3 (1 external)` when `max_heavy` is set or a marker is live. A held
 queued task's `why` in `atr status`, `/status`, and the dashboard's queued
-table names the reason (`waiting: CPU load …`, `waiting: coding slot full
-(3/3)`, `waiting: heavy runs full (…)`).
+table names the reason (`waiting: CPU load …`, `waiting for a coding slot: 3
+of 3 in use by <tasks>`, `waiting: heavy runs full (…)`).
 
 `max_total`, `max_testing`, `max_coding`, and `max_research` default to `0`,
 which does not limit concurrency, so an existing config keeps today's
 behaviour. A task that would pass a cap stays `queued` (it is not failed).
 `atr status` adds `host.slots` and, when any cap is set, a `slots …` fragment
-on the host line. A queued task's `why` names the full slot
-(`testing slot full (1/1)`).
+on the host line. A queued task's `why` names the full slot and the tasks in
+it: `waiting for a testing slot: 1 of 1 in use by app-40-ios` (the first three
+holders, then `and N more`; `waiting for a testing or coding slot: …` when
+`max_total` is the cap that is full). `atr tasks <key>` shows the same text
+as a `wait` line, and the serve log has one INFO line when the wait starts,
+with the setting: `waiting for a testing slot: 1 of 1 in use by app-40-ios
+([host] max_testing = 1; it starts when a slot is free, another provider does
+not help) task=app-41-android`. The cap is per host and per task type, so a
+free provider does not start the task.
 
 Research does **not** count against `max_total`. It is a light, API-bound
 turn (about the same steady RAM as one coding CLI, well under 1 GiB). Folding

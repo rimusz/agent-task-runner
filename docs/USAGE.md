@@ -503,7 +503,10 @@ atr selfheal status --json
 a live task, or `held by` a finished one whose tree still has undelivered work
 (`--json` for scripts). A queued task that waits on those shows
 `waiting for a worktree slot: held by <task> (<reason>)` in `atr status` and as
-a `wait` line in `atr tasks`. `atr slots release <task>` frees a held slot: the
+a `wait` line in `atr tasks`. (A task behind a `[host]` slot cap such as
+`max_testing` shows `waiting for a testing slot: 1 of 1 in use by <task>` in
+the same two places; that is a different limit, see
+[CONFIG.md](CONFIG.md#host-resource-gate).) `atr slots release <task>` frees a held slot: the
 uncommitted and unpushed work is saved under
 `refs/atr/leftover/<slot>-<unix-ts>` first, then the tree is cleaned. The task
 keeps its status. A slot a live task is using is refused. See
