@@ -2368,13 +2368,19 @@ token_file = "{token}"
         assert_eq!(t.status, "queued");
         let st = s.status_json();
         let text = st.to_string();
-        assert!(text.contains("waiting: coding slot full (1/1)"), "{text}");
+        assert!(
+            text.contains("waiting for a coding slot: 1 of 1 in use by code-1"),
+            "{text}"
+        );
         assert_eq!(st["host"]["slots"]["coding"]["inflight"], 1);
         assert_eq!(st["host"]["slots"]["coding"]["max"], 1);
         assert_eq!(st["host"]["slots"]["research"]["max"], 1);
         let dash = crate::dashboard::snapshot(&s);
         let reason = dash["queued"][0]["reason"].as_str().unwrap_or("");
-        assert!(reason.contains("coding slot full (1/1)"), "{dash}");
+        assert_eq!(
+            reason, "waiting for a coding slot: 1 of 1 in use by code-1",
+            "{dash}"
+        );
         let table = crate::app::format_status_table(&s, None);
         assert!(
             table.contains("slots testing 0, coding 1/1, research 0/1, total 1/1"),
