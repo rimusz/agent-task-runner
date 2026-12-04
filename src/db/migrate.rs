@@ -39,6 +39,30 @@ impl Db {
             Self::migrate_v8(&conn)?;
             conn.pragma_update(None, "user_version", 8i64)?;
         }
+        if version < 9 {
+            Self::migrate_v9(&conn)?;
+            conn.pragma_update(None, "user_version", 9i64)?;
+        }
+        Ok(())
+    }
+
+    /// `hub_baseline`: what each worker already showed the first time this
+    /// hub read it (#234). Rows with an empty `task_key` are markers (the
+    /// worker has been read; an empty `worker` too means this state db has
+    /// been looked at). An extra table, so an older binary never reads or
+    /// drops it.
+    fn migrate_v9(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_baseline (
+                worker TEXT NOT NULL,
+                task_key TEXT NOT NULL,
+                stamp TEXT NOT NULL DEFAULT '',
+                at TEXT NOT NULL,
+                PRIMARY KEY (worker, task_key)
+            );
+            "#,
+        )?;
         Ok(())
     }
 

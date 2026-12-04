@@ -104,6 +104,8 @@ Use the ports the command printed if they are not 7420 and 7421.
 - `atr worker list` on the hub config shows this host's worker `up`, `running 0`, and `· heartbeat <N>s ago` with N under about 30.
 - `· no heartbeat yet`: the worker has no `[hub_report]`, or its `hub_url` / `worker` is wrong. On the worker, `atr status` prints `hub report: … FAILING (…)` with the reason. A missing heartbeat does not block anything: lanes are still followed by the `/status` poll.
 
+The hub's log must show the first-start lines and no old lane ([First start on an empty hub state db](#first-start-on-an-empty-hub-state-db)).
+
 Then one test task, end to end. After `atr worker list` shows the worker `up`, have a human apply the intake label to one scratch issue in a repo the hub watches. The hub claims on its poll (`poll_interval`, default `60s`) and the worker shows the task within `ack_timeout` (default `3m`).
 
 ```sh
@@ -113,6 +115,24 @@ atr status --running
 ```
 
 Pass means: the cycle shows this host's worker, the worker shows the task, the task reaches a terminal state, and `atr hub cycles` no longer shows it open.
+
+## First start on an empty hub state db
+
+The new hub starts with an empty state db, while its workers still list old tasks on `/status`. The hub does not replay them: on its first good read of each worker it records every task that worker shows as history, opens no cycle for them and sends no end-wake ([HUB.md](../HUB.md#first-start-on-a-new-state-db)). Expect these lines in the hub's log and nothing else about old lanes:
+
+```text
+hub: started; no in-flight lanes in the state db
+hub: new state db; tasks a worker already shows are recorded as history and not adopted or woken for (start once with --import-history to adopt them)
+hub: first read of this worker; its existing tasks are recorded as history, no cycle or wake for them until their status changes worker=mini tasks=13 in_flight=0
+```
+
+There must be no `hub: observed lane` and no `hub: end-wake sent` line for a task that was on a worker before the hub started, and `ATR_CONFIG=~/.config/atr/hub.toml atr hub cycles --all` prints no cycle for one. A recorded task is followed again once its status changes (it runs again), and tasks that start after the first read are followed as usual.
+
+The state db the command creates for the hub holds one row, the stored pause. It has no lanes, wakes or events, so it still counts as new.
+
+On v0.1.75 this was different: the first start adopted every task that was live or updated in the last 24 hours and sent end-wakes for them (#234). Do not pass `--import-history` during this migration; that flag asks for the old behaviour on purpose.
+
+`atr hub reset` is not a way to quiet a hub after such a replay: it drops the issue's lane rows **and** its wake record, so a task that is still `needs_attention` on a worker can be adopted and woken for again on the next poll.
 
 ## Undo
 
@@ -166,6 +186,8 @@ That domain exists only while the user is logged in at the desktop. On a Mac wit
 
    A session prints `type = login` and `creator = loginwindow[…]`. Without one it prints `Could not find domain for user gui: <uid>`.
 3. **Run the atr commands from SSH.** `atr service install`, `atr service restart` and `atr upgrade` call `launchctl bootstrap gui/<uid> <plist>` and `launchctl kickstart gui/<uid>/<label>`. They name the desktop domain, so the service starts inside the desktop session whichever shell ran the command. You do not need a Terminal window on the Mac's screen for these.
+
+   Checked on the Mini (`ai-stack`, user `tom`, automatic login, `gui/502`) on 2026-12-04, for #234: a LaunchAgent bootstrapped over SSH ran with `managername = Aqua` (`launchctl print "gui/$(id -u)/<label>" | grep -i managername`), and a throwaway Aqua LaunchAgent bootstrapped over SSH could reach the login keychain (its keychain probe exited 44, item not found, so the keychain was reachable and not locked).
 4. **Check the services:**
 
    ```sh
@@ -192,6 +214,7 @@ A service that loads and exits at once writes its reason to `~/Library/Logs/atr.
 
 - **The dashboard address changes.** In role `worker` the worker's port serves no page; the hub's port serves the one dashboard for every worker. Whatever Tailscale Serve maps to the worker's port keeps `/status`, `/mcp` and the write routes, but `/` there answers 404. Put the hub's port on the tailnet too (for example `tailscale serve --bg --https=8443 http://127.0.0.1:7421`) and set `[dashboard] public_url` in `hub.toml`. A host that never ran a hub keeps its own page on its port, local only (`[dashboard] worker_page = true` is written for it). See [hub-and-workers.md](../hub-and-workers.md#who-serves-what).
 - **Telegram and Slack stay on the worker.** `/status`, `/add`, `/code` and task cards work as before. The hub commands in Telegram (`/workers`, `/hub cycles`, `/hub reset`) read the worker's config and state, where the hub is now off. Use the CLI with `ATR_CONFIG=~/.config/atr/hub.toml`, or move the bot: set `[telegram] enabled = false` in `config.toml` and `true` in `hub.toml`, then `atr service restart`. Never enable one bot token in both files.
+- **A `hub.toml` written by hand needs every `[[provider]]` table.** The hub never runs a provider, but it loads the same config as a worker, and that load refuses a file with none: `atr serve` exits at start, and so does every command run on that config, with `config has no [[provider]] entries; order must be set in TOML`. The command writes `hub.toml` from `config.toml`, so the tables are there. Check a hand-written one with `ATR_CONFIG=~/.config/atr/hub.toml atr providers`.
 - **Hub commands need the hub config.** `atr worker …` and `atr hub …` with the default config read `config.toml`, where the hub is now off. Use `ATR_CONFIG=~/.config/atr/hub.toml`. `atr upgrade`, `atr service restart` and `atr service install` work the same with either config.
 - **`atr pause` pauses the process whose config you pass.** After the move, `atr pause` pauses the worker's own intake; `ATR_CONFIG=~/.config/atr/hub.toml atr pause` pauses the hub.
 - **The hub's state must not share a folder with the worker's.** atr keeps runner-lock reap files beside the state db. Before v0.1.76 a hub-role process read them, found none of those tasks in its own db, and stopped the processes they named: the worker's. This only happens when the worker sets `[host] runner_lock_path`. From v0.1.76 a hub-role process never reaps or clears a runner lock, and the command gives the hub its own folder.

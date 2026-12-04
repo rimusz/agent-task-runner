@@ -58,8 +58,9 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 5. Stuck cycle (issue never re-claimed): `atr hub reset <repo>#<n>` or `/hub reset <owner/repo> <issue>`, then re-apply the intake label.
 6. Move a running lane: `/hub reassign <owner/repo> <issue>`; the old task keeps running until cancelled on its host.
 7. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
-8. A worker answers 404 at `/`: intended in `--role worker`. `curl http://127.0.0.1:7420/status` on that host must still answer; `[dashboard] worker_page = true` gives a local-only page there.
-9. No usage bars: the worker's plan meters come from its `/status` (refreshed in the background at most every five minutes); an older worker, `ATR_PLAN_USAGE=off`, or a CLI with no plan meter shows none.
+8. A new hub is silent about tasks that were already on a worker: intended. On a new `state_db` the first read of each worker records its tasks as history (log `hub: first read of this worker; …`); a recorded task is followed only once its status changes. `atr serve --role hub --import-history` (one start only) adopts them instead and can send end-wakes for them. A hub config needs a `[[provider]]` table or it does not start (`config has no [[provider]] entries`).
+9. A worker answers 404 at `/`: intended in `--role worker`. `curl http://127.0.0.1:7420/status` on that host must still answer; `[dashboard] worker_page = true` gives a local-only page there.
+10. No usage bars: the worker's plan meters come from its `/status` (refreshed in the background at most every five minutes); an older worker, `ATR_PLAN_USAGE=off`, or a CLI with no plan meter shows none.
 
 ## Keep a repo on named workers
 

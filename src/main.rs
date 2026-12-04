@@ -51,6 +51,10 @@ enum Cmd {
     Serve {
         #[arg(long, value_enum, env = "ATR_ROLE", default_value = "both")]
         role: app::Role,
+        /// Hub only, one-off: adopt the tasks the workers already show
+        /// (and wake for them) instead of recording them as history.
+        #[arg(long)]
+        import_history: bool,
     },
     /// MCP server on stdio (local agents). HTTP is POST /mcp on `atr serve`.
     Mcp,
@@ -1012,11 +1016,26 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             print!("{text}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Serve { role } => {
+        Cmd::Serve {
+            role,
+            import_history,
+        } => {
             let shared = Shared::open(path)?;
             {
                 let log = shared.config.read().unwrap().log.clone();
                 atr::logrotate::init_tracing(Some(&log));
+            }
+            if import_history {
+                let cfg = shared.config.read().unwrap().clone();
+                if cfg.hub.enabled && role != app::Role::Worker {
+                    let dropped = atr::hub::import_history(&shared.db, &cfg)?;
+                    tracing::warn!(
+                        dropped,
+                        "hub: --import-history: tasks the workers show now are adopted, and may be woken for"
+                    );
+                } else {
+                    tracing::warn!("--import-history ignored: this process does not run a hub");
+                }
             }
             app::serve(shared, role).await?;
             Ok(ExitCode::SUCCESS)

@@ -155,7 +155,10 @@ atr worker drain --name m1      # no new lanes; in-flight finish
 atr worker undrain --name m1
 atr hub cycles [--all] [--json]
 atr hub reset <repo>#<n>
+atr serve --role hub --import-history   # one start only: adopt the tasks workers already show
 ```
+
+A hub on a new state db records what each worker already shows as history and does not open cycles or send end-wakes for it; `--import-history` adopts those tasks instead ([HUB.md](HUB.md#first-start-on-a-new-state-db)).
 
 `list` checks every worker live and, on a hub, shows the heartbeat each worker pushed: `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago`, `· heartbeat LATE 9m ago`, or `· no heartbeat yet` (a worker reports once its config has `[hub_report]`; see [HUB.md](HUB.md#worker-reports-and-heartbeats)).
 
