@@ -207,6 +207,76 @@ pub fn shareable_url(public_url: &str, listen: &str) -> (String, bool) {
     (dashboard_url(listen), true)
 }
 
+/// Whose dashboard a host hands out as a link (Telegram `/ui`, the `/help`
+/// button): the `public_url` to send and the `listen` of the process that
+/// serves the dashboard (#258).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSource {
+    /// `[dashboard] public_url` to send. Empty = none set.
+    pub public_url: String,
+    /// `listen` of the process whose `/` is the dashboard.
+    pub listen: String,
+    /// `Some`: both come from the hub service's config beside this process's
+    /// own (`hub.toml`), not from the process that answers.
+    pub hub_config: Option<std::path::PathBuf>,
+}
+
+impl LinkSource {
+    /// [`shareable_url`] for this source.
+    pub fn shareable(&self) -> (String, bool) {
+        shareable_url(&self.public_url, &self.listen)
+    }
+}
+
+/// The dashboard link source for the process on `config_path` in `role`.
+///
+/// On a host that runs a hub as its own service, the Telegram bot lives in
+/// the worker (one bot token has one poller), but the dashboard is the hub's:
+/// the worker's port serves only its own small page, on the machine itself.
+/// So a process that is not the hub reads the `hub.toml` beside its config
+/// and, when the hub and its dashboard are on there, uses that file's
+/// `public_url` and `listen`. A `hub.toml` with no `public_url` falls back to
+/// this process's own key, for a host that was set up before this rule.
+pub fn link_source(
+    cfg: &crate::config::Config,
+    config_path: &std::path::Path,
+    role: crate::app::Role,
+) -> LinkSource {
+    let own = || LinkSource {
+        public_url: cfg.dashboard.public_url.trim().to_string(),
+        listen: cfg.listen.clone(),
+        hub_config: None,
+    };
+    let is_the_hub =
+        crate::service::is_hub_config_path(config_path) || (cfg.hub.enabled && role.runs_hub());
+    let hub_path = config_path.with_file_name(crate::service::HUB_CONFIG_NAME);
+    if is_the_hub || !hub_path.exists() {
+        return own();
+    }
+    match crate::config::load_config(&hub_path) {
+        Ok(h) if h.hub.enabled && h.dashboard.enabled => {
+            let hub_url = h.dashboard.public_url.trim();
+            LinkSource {
+                public_url: if hub_url.is_empty() {
+                    cfg.dashboard.public_url.trim().to_string()
+                } else {
+                    hub_url.to_string()
+                },
+                listen: h.listen,
+                hub_config: Some(hub_path),
+            }
+        }
+        Ok(_) => own(),
+        Err(e) => {
+            tracing::warn!(
+                "dashboard link: {} could not be read ({e:#}); using this process's own [dashboard] public_url",
+                hub_path.display()
+            );
+            own()
+        }
+    }
+}
+
 fn listen_port(listen: &str) -> String {
     match listen.trim().rsplit_once(':') {
         Some((_, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => p.to_string(),
@@ -607,5 +677,156 @@ mod tests {
             super::shareable_url(" https://x.ts.net/ ", "127.0.0.1:7420"),
             ("https://x.ts.net/".to_string(), false)
         );
+    }
+
+    // ---- #258: whose dashboard a link points at ----
+
+    const LINK_PROVIDER: &str =
+        "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+    const HUB_ON: &str = "[hub]\nenabled = true\n[[worker]]\nname = \"here\"\nstatus_url = \"http://127.0.0.1:47420/status\"\n";
+
+    /// Write a config in `dir` that listens on `port`; `extra` holds tables.
+    fn link_cfg(dir: &std::path::Path, name: &str, port: u16, extra: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let state = dir.join(format!("{name}.db"));
+        std::fs::write(
+            &path,
+            format!(
+                "listen = \"127.0.0.1:{port}\"\nstate_db = \"{}\"\n{extra}\n{LINK_PROVIDER}",
+                state.display()
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn link_of(path: &std::path::Path, role: crate::app::Role) -> super::LinkSource {
+        let cfg = crate::config::load_config(path).unwrap();
+        super::link_source(&cfg, path, role)
+    }
+
+    fn public(url: &str) -> String {
+        format!("[dashboard]\npublic_url = \"{url}\"\n")
+    }
+
+    /// The split host: the bot is in the worker, the link is the hub's.
+    #[test]
+    fn link_source_reads_public_url_and_listen_from_the_hub_config() {
+        use crate::app::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = link_cfg(
+            dir.path(),
+            "config.toml",
+            47420,
+            &public("https://worker.example.ts.net/"),
+        );
+        let hub = link_cfg(
+            dir.path(),
+            "hub.toml",
+            47421,
+            &format!("{}{HUB_ON}", public(" https://hub.example.ts.net:8443/ ")),
+        );
+        for role in [Role::Worker, Role::Both] {
+            let s = link_of(&worker, role);
+            assert_eq!(s.public_url, "https://hub.example.ts.net:8443/", "{role:?}");
+            assert_eq!(s.listen, "127.0.0.1:47421");
+            assert_eq!(s.hub_config.as_deref(), Some(hub.as_path()));
+            assert_eq!(
+                s.shareable(),
+                ("https://hub.example.ts.net:8443/".to_string(), false)
+            );
+        }
+        // The hub process itself reads its own file, with no second lookup.
+        let s = link_of(&hub, Role::Hub);
+        assert_eq!(s.public_url, "https://hub.example.ts.net:8443/");
+        assert_eq!(s.listen, "127.0.0.1:47421");
+        assert_eq!(s.hub_config, None);
+    }
+
+    /// A hub.toml with no `public_url`: the worker's own key is still the
+    /// link (a host set up before #258), but the port is the hub's.
+    #[test]
+    fn link_source_falls_back_to_the_workers_public_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = link_cfg(
+            dir.path(),
+            "config.toml",
+            47420,
+            &public("https://set-on-the-worker.example.ts.net/"),
+        );
+        link_cfg(dir.path(), "hub.toml", 47421, HUB_ON);
+        let s = link_of(&worker, crate::app::Role::Worker);
+        assert_eq!(s.public_url, "https://set-on-the-worker.example.ts.net/");
+        assert_eq!(s.listen, "127.0.0.1:47421");
+        assert!(s.hub_config.is_some());
+        // Neither file has one: nothing to send, the hub's port to look up.
+        let bare = link_cfg(dir.path(), "config.toml", 47420, "");
+        let s = link_of(&bare, crate::app::Role::Worker);
+        assert_eq!(s.public_url, "");
+        assert_eq!(s.listen, "127.0.0.1:47421");
+    }
+
+    /// No hub service on this host, or a hub.toml that serves no dashboard:
+    /// this process's own keys, as before.
+    #[test]
+    fn link_source_is_this_process_without_a_usable_hub_config() {
+        use crate::app::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let own = public("https://own.example.ts.net/");
+        let worker = link_cfg(dir.path(), "config.toml", 47420, &own);
+        let mine = |s: super::LinkSource| {
+            assert_eq!(s.public_url, "https://own.example.ts.net/");
+            assert_eq!(s.listen, "127.0.0.1:47420");
+            assert_eq!(s.hub_config, None);
+        };
+        // No hub.toml.
+        mine(link_of(&worker, Role::Worker));
+        mine(link_of(&worker, Role::Both));
+        let hub_url = public("https://hub.example.ts.net/");
+        // hub.toml with the hub off.
+        link_cfg(dir.path(), "hub.toml", 47421, &hub_url);
+        mine(link_of(&worker, Role::Worker));
+        // hub.toml with the dashboard off.
+        link_cfg(
+            dir.path(),
+            "hub.toml",
+            47421,
+            &format!("[dashboard]\nenabled = false\npublic_url = \"https://hub.example.ts.net/\"\n{HUB_ON}"),
+        );
+        mine(link_of(&worker, Role::Worker));
+        // hub.toml that does not parse.
+        std::fs::write(dir.path().join("hub.toml"), "listen = [not toml").unwrap();
+        mine(link_of(&worker, Role::Worker));
+    }
+
+    /// One process that is the hub (`--role both`, `[hub] enabled`): its own
+    /// port is the dashboard, whatever lies beside its config.
+    #[test]
+    fn link_source_of_a_single_process_hub_is_its_own() {
+        use crate::app::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let both = link_cfg(
+            dir.path(),
+            "config.toml",
+            47420,
+            &format!(
+                "{}[hub]\nenabled = true\n[[worker]]\nname = \"here\"\nlocal = true\n",
+                public("https://own.example.ts.net/")
+            ),
+        );
+        link_cfg(
+            dir.path(),
+            "hub.toml",
+            47421,
+            &format!("{}{HUB_ON}", public("https://hub.example.ts.net/")),
+        );
+        let s = link_of(&both, Role::Both);
+        assert_eq!(s.public_url, "https://own.example.ts.net/");
+        assert_eq!(s.listen, "127.0.0.1:47420");
+        assert_eq!(s.hub_config, None);
+        // The same file under `--role worker` serves no hub dashboard.
+        let s = link_of(&both, Role::Worker);
+        assert_eq!(s.public_url, "https://hub.example.ts.net/");
+        assert_eq!(s.listen, "127.0.0.1:47421");
     }
 }

@@ -375,6 +375,31 @@ bind = "<tailscale-ip>"
 public_url = "https://ai-stack.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
 ```
 
+Which file the key is read from depends on the host. The link is always to
+the dashboard, and on a host that runs a hub as its own service (a `hub.toml`
+beside the config, what `atr service install` sets up) the dashboard is the
+hub's, while the Telegram bot runs in the worker:
+
+| Host | `/ui` and the `/help` Dashboard button send |
+|---|---|
+| A hub service beside the worker | `[dashboard] public_url` from `hub.toml`. When `hub.toml` has none: the worker's own `public_url` (a host set up before this rule), else the Tailscale Serve address of the **hub's** port, else the hub's local address, marked local-only |
+| One process (no hub, or `--role both`) | that config's `public_url`, else the Serve address of its own port, else its local address |
+| A worker whose hub is on another machine (no `hub.toml`) | the worker's own `public_url`: set it to the hub dashboard's address |
+
+So on a host with both services set the key in `hub.toml`:
+
+```toml
+# ~/.config/atr/hub.toml
+[dashboard]
+public_url = "https://<host>.<tailnet>.ts.net:8443/"
+```
+
+`hub.toml` is read at every `/ui`, so a change there needs no restart of the
+worker. A `hub.toml` that cannot be read, or has `[hub] enabled = false` or
+`[dashboard] enabled = false`, is ignored (the worker's log says why when it
+cannot be read) and the worker's own key is used. The Tincan `dashboard=`
+field of a task ping still comes from the config of the process that sends it.
+
 If `bind` is not the listen host, serve also tries an extra read-only listener
 on `{bind}:{port}` so submit/cancel stay on loopback.
 

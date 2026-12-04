@@ -101,7 +101,7 @@ status_url = "https://m1.example.ts.net/status"
 
 A hub with only remote workers is valid (no `local = true` needed). `[notify.tincan] enabled = true` is required for the end-wake.
 
-Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address so Telegram `/ui` sends it.
+Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address in `hub.toml` so Telegram `/ui` sends it: the bot runs in the worker, and on a host with a hub service it reads the link from the `hub.toml` beside its own config (the worker's own `public_url` is used only when `hub.toml` has none). A worker on another machine has no `hub.toml`; there the key goes in its own `config.toml`.
 
 What `atr service install` writes (do not copy plists by hand):
 
