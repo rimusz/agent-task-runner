@@ -48,14 +48,14 @@ Issues **#213**, **#214**, and **#215** are live host-config gaps (Slack not ena
 All of these are required before `launchctl bootout` of `dev.atr.serve`.
 
 1. **Nixer hub pause is over.** The pause is `E-ATR-NIXER-PAUSE`. Rimas must say, in this change window, that the pause is over. There is no atr command in this repo that reports that pause. TODO(verify): the place Rimas records "pause over" if it is not this runbook's approval thread.
-2. **Mini is idle.** No running atr task and no live Nixer proof run. **No open hub cycle** either: `atr hub cycles` on the current config prints `no open hub cycles`. The new hub starts with an empty `hub-state.db`, so a cycle that is open in the old combined `state.db` would not be followed by it. (A hub *restart* on the same `state_db` does resume open lanes; this switch moves the hub to a new one.)
+2. **Mini is idle.** No running atr task and no live Nixer proof run. **No open hub cycle** either: `atr hub cycles` on the current config prints `no open hub cycles`. The new hub starts with an empty `hub-state.db`, so a cycle that is open in the old combined `state.db` would not be followed by it. (A hub *restart* on the same `state_db` does resume open lanes; this switch moves the hub to a new one.) Tasks the workers already hold are not replayed either: see [First start on an empty hub-state.db](#first-start-on-an-empty-hub-statedb).
 3. **Versions.** The Mini binary already contains `atr serve --role` (PR #184). Record `atr --version` on each host you touch. TODO(verify): the installed version string on ai-stack, rs-mbp-m1, and Rs-MBP at switch time (this repo cannot see the hosts).
 4. **Backups** of the plist and state (commands below) exist on the Mini before any bootout.
-5. **Desktop session.** Run `launchctl` from a Terminal in the Aqua session on the Mini, not over SSH. The plist sets `LimitLoadToSessionType` to `Aqua`, and [INSTALL.md](../INSTALL.md) says the same. Cursor needs the login keychain.
+5. **A logged-in desktop session for the service user.** The plist sets `LimitLoadToSessionType` to `Aqua`, so the job only loads into the GUI domain of a user who is logged in at the desktop, and Cursor needs that user's login keychain. On the Mini (`tom`, auto-login) that session exists without anyone at the screen, and `launchctl` can be run over SSH against it: see [Running launchctl over SSH](#running-launchctl-over-ssh).
 
 ### Idle check (Mini, user `tom`)
 
-Run these in the Aqua session. Paths assume the default config (`~/.config/atr/config.toml`), which is what `dev.atr.serve` uses today.
+Run these on the Mini as `tom` (a desktop Terminal or SSH). Paths assume the default config (`~/.config/atr/config.toml`), which is what `dev.atr.serve` uses today.
 
 ```sh
 atr --version
@@ -104,6 +104,12 @@ On the Mini, while `dev.atr.serve` is still the only job:
 listen = "127.0.0.1:7421"
 state_db = "~/.local/share/atr/hub-state.db"
 
+# Required, even though a hub runs no tasks: copy every [[provider]] table
+# from the worker config (~/.config/atr/config.toml) as it is.
+[[provider]]
+name = "claude"
+kind = "claude"
+
 [hub]
 enabled = true
 intake_labels = ["atr:code"]
@@ -121,6 +127,14 @@ status_url = "http://127.0.0.1:7420/status"
 ```
 
 Use the live worker name already stored on the Mini if it is not `mini`. TODO(verify): live `[[worker]]` names, `status_url`s, `[hub] intake_labels`, `proof_class_label`, and `[hub.allowed_workers]` from the current single-process config. Copy those tables into `hub.toml`. Do not invent Tailscale hostnames. Remote workers stay `https://<host>.<tailnet>.ts.net/status` ([HUB.md](../HUB.md)).
+
+**`[[provider]]` is required.** A config with no `[[provider]]` table does not load: `atr serve` exits at start, and every other command run with `ATR_CONFIG` on that file (`atr pause`, `atr doctor`, `atr worker list`) fails the same way, with
+
+```text
+config has no [[provider]] entries; order must be set in TOML
+```
+
+The hub never runs a provider, but it loads the same config as a worker, and that load refuses a file with no provider. Copy all `[[provider]]` tables from the worker config into `hub.toml` unchanged (the example above shows one; the live Mini has four). Check before the switch, with the hub not running: `ATR_CONFIG="$HOME/.config/atr/hub.toml" atr providers` must list them and not print the error.
 
 `[notify.tincan] enabled = true` is required for the end-wake. `atr doctor` warns when it is missing ([hub-and-workers.md](../hub-and-workers.md)).
 
@@ -179,7 +193,7 @@ Keep both on loopback. Tailscale Serve, if used, proxies to loopback. Do not bin
 
 ### Bootout and bootstrap
 
-Only in the idle window, from the Aqua Terminal, after the backups:
+Only in the idle window, after the backups. A desktop Terminal works, and so does SSH on a Mini with a logged-in desktop session ([Running launchctl over SSH](#running-launchctl-over-ssh)):
 
 ```sh
 # Stop the combined process. The plist file stays on disk.
@@ -196,7 +210,41 @@ launchctl enable "gui/$(id -u)/dev.atr.hub"
 launchctl kickstart -k "gui/$(id -u)/dev.atr.hub"
 ```
 
-`bootout` / `bootstrap` with the plist path is what `install_launchd` runs. `bootout gui/<uid>/<label>` is what `uninstall` and `stop_legacy_launchd` run. Both forms appear in `src/service.rs`. If bootstrap fails, [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) says to use a desktop Terminal, not SSH.
+`bootout` / `bootstrap` with the plist path is what `install_launchd` runs. `bootout gui/<uid>/<label>` is what `uninstall` and `stop_legacy_launchd` run. Both forms appear in `src/service.rs`.
+
+**If `bootstrap` right after `bootout` fails with rc 5, retry once.** On the Mini on 2026-12-04, `bootstrap` of `dev.atr.serve` straight after its `bootout` returned rc 5 (`Input/output error`), and the same line a few seconds later succeeded. launchd was most likely still removing the job. Wait a few seconds and run the same `bootstrap` line again. If the retry fails too, stop and read `launchctl print "gui/$(id -u)/dev.atr.serve"`: a job that is still listed has not been booted out yet.
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.atr.serve.plist" \
+  || { sleep 5; launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.atr.serve.plist"; }
+```
+
+### Running launchctl over SSH
+
+The Mini is headless, but `tom` is logged in at the desktop (auto-login), so the user's GUI domain `gui/$(id -u)` (`gui/502` on ai-stack) exists and has an Aqua session with the login keychain unlocked. `launchctl bootstrap "gui/$(id -u)" <plist>` run over SSH loads the job into that domain, not into the SSH session:
+
+- The job runs with `managername = Aqua` (`launchctl print "gui/$(id -u)/<label>" | grep -i managername`), which is what `LimitLoadToSessionType` = `Aqua` asks for.
+- The job can reach the login keychain. Checked on ai-stack on 2026-12-04 with a throwaway Aqua LaunchAgent bootstrapped over SSH: its keychain probe exited 44 (item not found), so the keychain was reachable and not locked. The throwaway job was then booted out.
+
+So on this Mini the whole switch can be done over SSH. Always name the domain as `gui/$(id -u)`, as in the commands above.
+
+This does not hold on a Mac where the service user is **not** logged in at the desktop: that user has no `gui/<uid>` domain to load an Aqua job into, and `bootstrap` fails. Log that user in at the desktop first (or turn on auto-login) and then run the same commands. What still does not work over SSH is anything that needs the keychain **in the SSH shell itself**, such as `atr doctor` reading the Cursor login ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md)); the running service is not affected by that.
+
+### First start on an empty hub-state.db
+
+The new hub starts with an empty `hub-state.db`, while its workers still list old tasks on `/status`. The hub does not replay them: on its first good read of each worker it records every task that worker shows as history, opens no cycle for them and sends no end-wake ([HUB.md](../HUB.md#first-start-on-a-new-state-db)). Expect these log lines and nothing else about old lanes:
+
+```text
+hub: started; no in-flight lanes in the state db
+hub: new state db; tasks a worker already shows are recorded as history and not adopted or woken for (start once with --import-history to adopt them)
+hub: first read of this worker; its existing tasks are recorded as history, no cycle or wake for them until their status changes worker=mini tasks=13 in_flight=0
+```
+
+There must be no `hub: observed lane` and no `hub: end-wake sent` line for a task that was on a worker before the hub started, and `atr hub cycles --all` prints no cycle for one. A recorded task is followed again once its status changes (it runs again), and tasks that start after the first read are followed as usual.
+
+On v0.1.75 this was different: the first start adopted every task that was live or updated in the last 24 hours and sent end-wakes for them (#234). Do not pass `--import-history` during this migration; that flag asks for the old behaviour on purpose.
+
+`atr hub reset` is not a way to quiet a hub after such a replay: it drops the issue's lane rows **and** its wake record, so a task that is still `needs_attention` on a worker can be adopted and woken for again on the next poll.
 
 Check both jobs:
 
@@ -340,4 +388,6 @@ TODO(verify): run the Mini `atr upgrade` only when the worker is idle. A hub-onl
 - **Rs-MBP asleep** is normal. Do not treat it as a failed worker overnight if `daytime_only` is set. If it is enabled and not `daytime_only`, an unreachable `/status` fails lanes after 3 polls.
 - **Rollback does not rewind GitHub labels** that the hub already wrote. `atr hub reset <owner/repo>#<n>` drops hub rows and leaves labels ([hub-and-workers.md](../hub-and-workers.md)). Run it with `ATR_CONFIG` on `hub.toml` before booting the hub out, if you need a clean issue.
 - **Secrets.** `shadow.env` stays on the host. Do not print it, and do not copy it into the backup directory if that directory is synced. The plist backup contains no tokens when the plist matches `contrib/dev.atr.serve.plist`.
-- **SSH.** Bootstrap from SSH fails the keychain requirement even when `launchctl` returns success. Use the Aqua session.
+- **SSH.** `launchctl bootstrap "gui/$(id -u)" …` over SSH is fine on a Mini whose service user is logged in at the desktop: the job runs in that user's Aqua session with the login keychain ([Running launchctl over SSH](#running-launchctl-over-ssh)). It fails on a Mac with no desktop login for that user.
+- **`bootstrap` rc 5 straight after `bootout`.** `Bootstrap failed: 5: Input/output error` right after booting the same label out is launchd still removing the job. Retry once after a few seconds.
+- **Hub config without `[[provider]]`.** The hub exits at start with `config has no [[provider]] entries; order must be set in TOML`, and so does every command run on that config. Copy the worker's `[[provider]]` tables into `hub.toml` first.
