@@ -3059,3 +3059,317 @@ enabled = true
 
     crate::plan_usage::cache_clear();
 }
+
+// --- #212: a queued task blocked by held worktree slots ---
+
+fn slot_cfg(dir: &std::path::Path, extra: &str) -> Config {
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    crate::config::parse_config_toml(&format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[host]
+enabled = false
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+max_parallel = 1
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "{cli}"
+max_parallel = 1
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+        cli = existing_true_cli(),
+    ))
+    .unwrap()
+}
+
+/// A repo with `holder` parked on the only claude slot with an edit in it,
+/// and `gh-2` queued for the same repo.
+fn held_slot_fixture(
+    dir: &std::path::Path,
+    extra: &str,
+    holder_status: &str,
+) -> (
+    std::sync::Arc<Shared>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let shared = Shared::from_config(dir.join("c.toml"), slot_cfg(dir, extra)).unwrap();
+    let repo = dir.join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    let wt = park_with_edit(&shared, dir, &repo, "gh-1", holder_status);
+    shared
+        .db
+        .upsert_task("gh-2", &repo.display().to_string(), None)
+        .unwrap();
+    shared.db.set_status("gh-2", "queued").unwrap();
+    shared.db.enqueue_message("gh-2", "do it", "test").unwrap();
+    (shared, repo, wt)
+}
+
+fn slot_pick(shared: &Shared, key: &str) -> pick::SlotPick {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let task = shared.db.get_task(key).unwrap().unwrap();
+    pick_with_slots(
+        &cfg,
+        &shared.db,
+        &HashMap::new(),
+        &task,
+        &crate::clock::Clock::system(),
+    )
+    .unwrap()
+}
+
+const HELD_BY_GH1: &str =
+    "waiting for a worktree slot: held by gh-1 (needs_attention, 1 uncommitted file)";
+
+/// The wait names the holder and why, in `atr status`, `atr tasks`, the
+/// dashboard and `atr doctor`, and the task is never claimed meanwhile.
+#[tokio::test]
+async fn held_slot_wait_is_visible_and_the_task_is_not_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    // Only claude may run it, so there is nowhere to fall back to.
+    let extra = "[labels.\"atr:code\"]\nproviders = [\"claude\"]\nstrict = true\n";
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    shared.db.set_task_labels("gh-2", "atr:code").unwrap();
+
+    let sp = slot_pick(&shared, "gh-2");
+    assert!(sp.pick.provider.is_none());
+    let block = sp.blocked.expect("blocked on slots");
+    assert_eq!(block.provider, "claude");
+    assert!(block.held());
+    assert_eq!(block.reason(), HELD_BY_GH1);
+
+    dispatch_available(&shared).await.unwrap();
+    let t = shared.db.get_task("gh-2").unwrap().unwrap();
+    assert_eq!(t.status, "queued", "never claimed while its slots are held");
+    assert!(shared.db.list_runs(Some("gh-2")).unwrap().is_empty());
+    assert!(crate::util::lock_or_recover(&shared.inflight).is_empty());
+    assert_eq!(
+        crate::util::lock_or_recover(&shared.slot_wait)
+            .get("gh-2")
+            .map(|w| w.reason.clone())
+            .as_deref(),
+        Some(HELD_BY_GH1)
+    );
+
+    let status = shared.status_json();
+    let why = status["groups"]["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "gh-2")
+        .expect("gh-2 in the waiting group")["why"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(why, HELD_BY_GH1);
+
+    let detail = crate::app::task_detail_text(&shared, "gh-2", false).unwrap();
+    assert!(
+        detail.contains(&format!("wait\t{HELD_BY_GH1}\n")),
+        "{detail}"
+    );
+    let holder = crate::app::task_detail_text(&shared, "gh-1", false).unwrap();
+    assert!(!holder.contains("wait\t"), "{holder}");
+
+    let snap = crate::dashboard::snapshot(&shared);
+    let row = snap["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "gh-2")
+        .unwrap();
+    assert_eq!(row["reason"], HELD_BY_GH1);
+
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut checks = Vec::new();
+    crate::doctor::held_slots_check_with_db(&mut checks, &cfg, &shared.db);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "worktree slots");
+    assert_eq!(checks[0].detail, format!("gh-2 {HELD_BY_GH1}"));
+    assert!(checks[0]
+        .hint
+        .as_deref()
+        .unwrap()
+        .contains("atr slots release"));
+}
+
+/// Blocked only by held slots: the next provider the normal rules allow runs it.
+#[test]
+fn held_slots_fall_back_to_the_next_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), "", "waiting");
+    let sp = slot_pick(&shared, "gh-2");
+    assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("grok"));
+    assert_eq!(sp.passed, vec!["claude".to_string()]);
+    assert!(sp.blocked.is_none());
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let task = shared.db.get_task("gh-2").unwrap().unwrap();
+    assert_eq!(
+        slot_wait_reason(
+            &cfg,
+            &shared.db,
+            &HashMap::new(),
+            &task,
+            &crate::clock::Clock::system()
+        ),
+        None,
+        "a task that can run elsewhere is not shown as waiting for a slot"
+    );
+
+    // A class list is honoured: it moves to the next listed provider only.
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[labels.\"atr:code\"]\nproviders = [\"claude\", \"grok\"]\nstrict = true\n";
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    shared.db.set_task_labels("gh-2", "atr:code").unwrap();
+    let sp = slot_pick(&shared, "gh-2");
+    assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("grok"));
+
+    // A soft `--provider claude` is a preference: it moves on too.
+    shared.db.set_task_labels("gh-2", "").unwrap();
+    shared.db.set_provider_hint("gh-2", "claude").unwrap();
+    let sp = slot_pick(&shared, "gh-2");
+    assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("grok"));
+}
+
+/// A model pin never moves, and slots owned only by live tasks free
+/// themselves: both wait, with the reason.
+#[test]
+fn strict_pin_and_live_holders_wait_instead_of_falling_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), "", "needs_attention");
+    shared.db.set_provider_hint("gh-2", "claude").unwrap();
+    shared
+        .db
+        .set_model_override("gh-2", "claude-opus-5-5")
+        .unwrap();
+    let sp = slot_pick(&shared, "gh-2");
+    assert!(sp.pick.provider.is_none());
+    assert!(sp.passed.is_empty());
+    assert_eq!(sp.blocked.unwrap().reason(), HELD_BY_GH1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), "", "running");
+    let sp = slot_pick(&shared, "gh-2");
+    assert!(sp.pick.provider.is_none(), "a live holder: wait for it");
+    let block = sp.blocked.unwrap();
+    assert!(!block.held());
+    assert_eq!(
+        block.reason(),
+        "waiting for a worktree slot: held by gh-1 (running)"
+    );
+}
+
+/// An untracked tool dir such as `.boost/` does not hold the slot.
+#[test]
+fn untracked_tool_dir_does_not_hold_a_pool_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, repo, wt) = held_slot_fixture(dir.path(), "", "waiting");
+    git_ok(&wt, &["checkout", "-q", "--", "."]);
+    std::fs::create_dir_all(wt.join(".boost")).unwrap();
+    std::fs::write(wt.join(".boost/state.json"), "{}\n").unwrap();
+    assert!(!shared.db.pool_slot_holds_work("gh-1", &wt).unwrap());
+    let sp = slot_pick(&shared, "gh-2");
+    assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("claude"));
+    assert!(sp.passed.is_empty());
+    assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-3"), Some(0));
+}
+
+/// `atr slots` lists the holder; `atr slots release` saves its work under
+/// `refs/atr/leftover/...`, cleans the tree and frees the slot.
+#[test]
+fn slots_release_saves_the_work_and_frees_the_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, repo, wt) = held_slot_fixture(dir.path(), "", "needs_attention");
+    let wt_s = wt.display().to_string();
+
+    let views = crate::poolslots::list(&shared.db).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, "claude-0");
+    assert_eq!(views[0].repo, "app");
+    assert_eq!(views[0].holder.task, "gh-1");
+    assert!(views[0].holder.parked);
+    assert_eq!(views[0].why, "needs_attention, 1 uncommitted file");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let text = crate::poolslots::list_text(&views, &cfg.display_timezone);
+    assert!(
+        text.contains("claude-0\tapp\theld by gh-1 (needs_attention, 1 uncommitted file) since "),
+        "{text}"
+    );
+    assert!(text.contains("atr slots release <task>"), "{text}");
+    let json = crate::poolslots::list_json(&views);
+    assert_eq!(json["slots"][0]["task"], "gh-1");
+    assert_eq!(json["slots"][0]["held"], true);
+    assert_eq!(json["slots"][0]["path"], wt_s.as_str());
+
+    let err = crate::poolslots::release(&shared, "gh-2").unwrap_err();
+    assert!(err.to_string().contains("holds no worktree slot"), "{err}");
+    let err = crate::poolslots::release(&shared, "nope").unwrap_err();
+    assert!(err.to_string().contains("no held worktree slot"), "{err}");
+
+    let done = crate::poolslots::release(&shared, "gh-1").unwrap();
+    assert_eq!(done.slot, "claude-0");
+    assert_eq!(done.task, "gh-1");
+    let saved = done.saved.clone().expect("the edit is saved");
+    assert!(saved.starts_with("refs/atr/leftover/claude-0-"), "{saved}");
+    let out = std::process::Command::new("git")
+        .args(["show", &format!("{saved}:README.md")])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "undelivered edit\n",
+        "the saved ref is readable from the repo"
+    );
+    assert!(done.text().contains(&saved), "{}", done.text());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "test repo\n",
+        "the tree is clean again"
+    );
+
+    // The task keeps its status and history; it no longer points at the tree.
+    let holder = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(holder.status, "needs_attention");
+    assert_eq!(holder.worktree, None);
+    assert!(crate::poolslots::list(&shared.db).unwrap().is_empty());
+    let sp = slot_pick(&shared, "gh-2");
+    assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("claude"));
+    assert!(sp.blocked.is_none());
+    assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-2"), Some(0));
+}
+
+/// Release never touches a slot a live task is using.
+#[test]
+fn slots_release_refuses_a_live_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo, wt) = held_slot_fixture(dir.path(), "", "running");
+    let views = crate::poolslots::list(&shared.db).unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(!views[0].holder.parked);
+    assert_eq!(views[0].why, "running");
+    let err = crate::poolslots::release(&shared, "gh-1").unwrap_err();
+    assert!(err.to_string().contains("in use by gh-1"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "undelivered edit\n",
+        "a live task's tree is left alone"
+    );
+    assert_eq!(
+        shared.db.get_task("gh-1").unwrap().unwrap().worktree,
+        Some(wt.display().to_string())
+    );
+    assert!(!shared.db.release_parked_slot("gh-1").unwrap());
+}

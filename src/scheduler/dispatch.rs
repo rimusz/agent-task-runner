@@ -37,8 +37,40 @@ pub fn serve_dispatches(key: &str) -> bool {
     !crate::tui::is_tui_key(key)
 }
 
+/// How long a task found blocked on worktree pool slots waits before the
+/// dispatcher looks at its slots again. The check runs git in each held tree.
+pub(super) const SLOT_RECHECK: Duration = Duration::from_secs(3);
+
+/// Remember that `key` is waiting for a worktree slot. Logs once per reason,
+/// not once per tick.
+fn note_slot_wait(shared: &Shared, key: &str, block: &crate::poolslots::SlotBlock) {
+    let reason = block.reason();
+    let mut map = crate::util::lock_or_recover(&shared.slot_wait);
+    if map.get(key).is_none_or(|w| w.reason != reason) {
+        tracing::info!(
+            task = %key,
+            provider = %block.provider,
+            "{reason} (`atr slots` lists them; `atr slots release <task>` frees one)"
+        );
+    }
+    map.insert(
+        key.to_string(),
+        crate::app::SlotWait {
+            next_check: std::time::Instant::now() + SLOT_RECHECK,
+            reason,
+        },
+    );
+}
+
 pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<()> {
     let keys = order_runnable(shared)?;
+    if only.is_none() {
+        // Forget slot waits of tasks that are no longer runnable.
+        let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
+        if !waits.is_empty() {
+            waits.retain(|k, _| keys.iter().any(|r| r == k));
+        }
+    }
     let mut external_heavy: Option<u32> = None;
     for key in keys {
         if only.is_some_and(|want| want != key) {
@@ -167,15 +199,38 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 }
             }
         }
-        let pick = pick_detail(&cfg, &shared.db, &inflight, &task, &Clock::system())?;
+        // Worktree pool slots are checked before the claim (#212): a task
+        // whose slots are all owned stays `queued` with a visible reason
+        // instead of being claimed and re-queued every pass.
+        let slot_recheck_due = crate::util::lock_or_recover(&shared.slot_wait)
+            .get(&key)
+            .is_none_or(|w| w.next_check <= std::time::Instant::now());
+        if !slot_recheck_due {
+            continue;
+        }
+        let slot_pick = pick_with_slots(&cfg, &shared.db, &inflight, &task, &Clock::system())?;
+        let pick = slot_pick.pick;
         if let Some(reason) = pick.route_reason.as_deref() {
             if task.route_reason != reason {
                 let _ = shared.db.set_task_route_reason(&key, reason);
             }
         }
+        if let Some(block) = slot_pick.blocked.as_ref() {
+            note_slot_wait(shared, &key, block);
+            continue;
+        }
+        crate::util::lock_or_recover(&shared.slot_wait).remove(&key);
         let Some(mut provider) = pick.provider else {
             continue;
         };
+        if !slot_pick.passed.is_empty() {
+            tracing::info!(
+                task = %key,
+                provider = %provider.name,
+                passed = %slot_pick.passed.join(","),
+                "worktree slots held by finished tasks; using the next provider"
+            );
+        }
         if let Some(m) = pick.routed_model {
             if task.model_override.is_empty() && !m.is_empty() {
                 provider.model = m;

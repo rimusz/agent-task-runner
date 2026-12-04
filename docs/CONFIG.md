@@ -15,7 +15,7 @@ with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
 ## Plan usage (read-only)
 
-`atr usage --plan`, MCP `plan_usage`, and the dashboard usage cell read vendor plan meters. There is no config key. GETs are an allow-list in `src/plan_usage.rs`. The only POST is Cursor token refresh, `https://api2.cursor.sh/oauth/token`.
+`atr usage --plan`, MCP `plan_usage`, and the dashboard usage cell read vendor plan meters. So does a `GET /status`: when the five-minute cache is stale it starts one refresh in the background and answers at once with what it has, so a worker with no page open still reports its meters to the hub (the hub's router and the hub dashboard's usage bars read them from `/status`). `ATR_PLAN_USAGE=off` in the service environment turns every read off. There is no config key. GETs are an allow-list in `src/plan_usage.rs`. The only POST is Cursor token refresh, `https://api2.cursor.sh/oauth/token`.
 
 | Provider | Source |
 |---|---|
@@ -90,7 +90,17 @@ timezone = "Asia/Dubai"        # optional IANA override; wins over display_timez
 worktree_pool = true
 headline_min_input = 40000
 avoidable_miss_warn_rate = 0.25
+slot_ignore_untracked = [".boost", ".boostgraph"]
 ```
+
+`slot_ignore_untracked` lists untracked paths (relative to the worktree root)
+that are tool caches, not task work. A finished task whose pool tree holds
+nothing else does not keep its slot, and those paths are left out of the
+`refs/atr/leftover/...` snapshot when the slot is reused. A tracked file under
+one of them still counts once it changes. The default is `.boost` and
+`.boostgraph`; `[]` turns the rule off. An entry that is absolute or contains
+`..` is skipped with a warning. See
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) for held slots and `atr slots`.
 
 Per provider: `cache_window` (Claude default `5m`, others `60m`),
 `system_prompt_flag`, `keep_alive` (Ollama default `24h`). `avoidable_miss_warn_rate`
@@ -320,6 +330,21 @@ If `bind` is not the listen host, serve also tries an extra read-only listener
 on `{bind}:{port}` so submit/cancel stay on loopback.
 
 The recommended way to reach the dashboard and `/mcp` from other devices is Tailscale Serve with `listen` left on loopback. See [REMOTE-ACCESS.md](REMOTE-ACCESS.md). The dashboard has no auth of its own.
+
+What `/` shows depends on the process:
+
+| Process | `/` | This machine's own page |
+|---|---|---|
+| Plain atr (no hub, `atr serve` or `--role both`) | this machine's page | `/` (and `/machine`), as before |
+| Hub (`[hub] enabled = true`, role `hub` or `both`) | the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (data: `GET /hub.json`) | `/machine`, answered only on the machine itself |
+| Worker (`atr serve --role worker` / `ATR_ROLE=worker`) | 404 | off; `/status` still answers for the hub |
+
+```toml
+[dashboard]
+worker_page = true   # default false; --role worker only
+```
+
+`worker_page = true` keeps a worker's own page (and its `/dashboard.json`), answered only on the machine itself: a loopback request that did not pass a proxy. A request that came through Tailscale Serve gets 404, and a worker ignores a non-loopback `bind` (it logs a warning). The key does nothing in the other roles. `enabled = false` turns every page off in every role, the hub dashboard included.
 
 When `listen` is loopback, atr rejects a `Host` header that is not `localhost`, `127.0.0.1`, or `::1` (DNS rebinding). Tailscale Serve still connects to loopback and sets `Host` to this machine's MagicDNS name. That exact `*.ts.net` name (from `tailscale status --json`, field `Self.DNSName`) is allowed. Any other proxy name must be listed exactly, with no wildcard:
 
@@ -1227,7 +1252,7 @@ poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
-listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
+listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
 ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
@@ -1247,6 +1272,22 @@ drain = false                 # true = no new lanes, in-flight lanes finish (atr
 name = "m1"
 status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
 ```
+
+On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
+(off unless `hub_url` is set; see
+[HUB.md](HUB.md#worker-reports-and-heartbeats)):
+
+```toml
+[hub_report]
+hub_url = ""                  # base URL of the hub's listener, e.g. "https://mini.example.ts.net"; empty = off
+worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
+heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
+```
+
+`hub_url` must start with `http://` or `https://` and hold no user, query or
+fragment. A trailing `/hub/report` is accepted. A process that is both the hub
+and its `local = true` worker reports in process and needs none of this. The
+hub needs no key: it accepts reports from any `[[worker]]` it lists.
 
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 

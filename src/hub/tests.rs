@@ -1574,6 +1574,139 @@ fn unreachable_worker_fails_a_lane_after_the_miss_limit() {
 }
 
 #[test]
+fn a_pushed_pass_records_outcomes_but_never_counts_a_miss() {
+    let r = rig("");
+    two_lane_issue(&r, 18);
+    r.st.set("m1", None);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-18-ios", 18, "done", "success")],
+        )),
+    );
+    let lane = |r: &Rig, name: &str| r.lanes(18).into_iter().find(|l| l.lane == name).unwrap();
+    // More early passes (a worker's pushed reports) than the miss limit: the
+    // unreachable worker's lane is left alone, the reachable one is recorded.
+    for _ in 0..(MISS_LIMIT + 2) {
+        r.hub().outcome_tick_pushed().unwrap();
+    }
+    assert_eq!(
+        (
+            lane(&r, "android").state.as_str(),
+            lane(&r, "android").misses
+        ),
+        ("assigned", 0)
+    );
+    assert_eq!(lane(&r, "ios").state, "passed");
+    assert_eq!(lane(&r, "ios").task_key, "nixer-app-18-ios");
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    // The scheduled poll still counts.
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(lane(&r, "android").misses, 1);
+}
+
+/// A hub restart: a new `Hub` (fresh memos, nothing in memory) over the same
+/// state db file (in `dir`, the first rig's directory), opened again.
+fn restarted(dir: &std::path::Path, r: &Rig) -> Rig {
+    let n = Rig {
+        _dir: tempfile::tempdir().unwrap(),
+        cfg: r.cfg.clone(),
+        db: Db::open(&dir.join("s.db")).unwrap(),
+        gh: MockGh {
+            issues: Mutex::new(r.gh.issues.lock().unwrap().clone()),
+            ..MockGh::default()
+        },
+        st: MockStatus::default(),
+        act: MockAct::default(),
+        memo: placement::Memo::new(),
+        router_memo: router::Memo::new(),
+    };
+    n.st.set("mini", Some(status(&[], vec![])));
+    n.st.set("m1", Some(status(&[], vec![])));
+    n
+}
+
+#[test]
+fn hub_restart_resumes_in_flight_lanes_and_wakes_exactly_once() {
+    let r = rig("");
+    let dir = r._dir.path().to_path_buf();
+    two_lane_issue(&r, 30);
+    let running = |key: &str| Some(status(&[], vec![task(key, 30, "running", "")]));
+    r.st.set("mini", running("nixer-app-30-ios"));
+    r.st.set("m1", running("nixer-app-30-android"));
+    r.hub().outcome_tick().unwrap();
+    assert!(r
+        .lanes(30)
+        .iter()
+        .all(|l| l.state == "assigned" && !l.task_key.is_empty()));
+    let labels = r.gh.labels(30);
+
+    // Restart while both lanes run. The first pass after the start picks
+    // them up from the db: still assigned, same workers, same task keys.
+    let r2 = restarted(&dir, &r);
+    r2.st.set("mini", running("nixer-app-30-ios"));
+    r2.st.set("m1", running("nixer-app-30-android"));
+    r2.hub().outcome_tick().unwrap();
+    assert_eq!(r2.lanes(30).len(), 2);
+    assert_eq!(r2.lanes(30), r.lanes(30));
+    // Not claimed a second time, no label edit, no wake.
+    assert_eq!(r2.hub().intake_tick().unwrap(), 0);
+    assert!(r2.gh.edits.lock().unwrap().is_empty());
+    assert_eq!(r2.gh.labels(30), labels);
+    assert!(r2.act.wakes.lock().unwrap().is_empty());
+
+    // The hub is down while both lanes finish. After the next start the
+    // outcomes are read from /status and the one end-wake goes out.
+    let r3 = restarted(&dir, &r2);
+    let done = |key: &str| Some(status(&[], vec![task(key, 30, "done", "success")]));
+    r3.st.set("mini", done("nixer-app-30-ios"));
+    r3.st.set("m1", done("nixer-app-30-android"));
+    r3.hub().outcome_tick().unwrap();
+    assert_eq!(r3.lanes(30).len(), 2);
+    assert!(r3.lanes(30).iter().all(|l| l.state == "passed"));
+    let wakes = r3.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0].1.contains("passed"), "{}", wakes[0].1);
+
+    // Another restart never repeats the wake or reopens the cycle.
+    let r4 = restarted(&dir, &r3);
+    r4.st.set("mini", done("nixer-app-30-ios"));
+    r4.st.set("m1", done("nixer-app-30-android"));
+    r4.hub().outcome_tick().unwrap();
+    r4.hub().outcome_tick_pushed().unwrap();
+    assert_eq!(r4.hub().intake_tick().unwrap(), 0);
+    assert!(r4.act.wakes.lock().unwrap().is_empty());
+    assert!(r4.lanes(30).iter().all(|l| l.state == "passed"));
+}
+
+#[test]
+fn hub_restart_keeps_the_miss_count_and_the_ack_clock() {
+    let r = rig("ack_timeout = \"3m\"");
+    let dir = r._dir.path().to_path_buf();
+    two_lane_issue(&r, 31);
+    r.st.set("m1", None);
+    r.hub().outcome_tick().unwrap();
+    let android = |r: &Rig| {
+        r.lanes(31)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+    };
+    assert_eq!(android(&r).misses, 1);
+    let claimed = android(&r).created.clone();
+
+    // Misses and the claim time are in the db, so a restart neither forgives
+    // an unreachable worker nor restarts the ack deadline.
+    let r2 = restarted(&dir, &r);
+    r2.st.set("m1", None);
+    r2.hub().outcome_tick().unwrap();
+    assert_eq!(android(&r2).misses, 2);
+    assert_eq!(android(&r2).created, claimed);
+    assert_eq!(android(&r2).state, "assigned");
+}
+
+#[test]
 fn retry_once_false_fails_immediately() {
     let r = rig("retry_once = false");
     two_lane_issue(&r, 17);

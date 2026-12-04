@@ -35,6 +35,33 @@ impl Db {
             Self::migrate_v7(&conn)?;
             conn.pragma_update(None, "user_version", 7i64)?;
         }
+        if version < 8 {
+            Self::migrate_v8(&conn)?;
+            conn.pragma_update(None, "user_version", 8i64)?;
+        }
+        Ok(())
+    }
+
+    /// `hub_heartbeats`: the last report each worker pushed to this hub
+    /// (`POST /hub/report`, #211). An extra table, so an older binary that
+    /// opens this database never reads or drops it.
+    fn migrate_v8(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_heartbeats (
+                worker TEXT PRIMARY KEY,
+                at TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT '',
+                interval_secs INTEGER NOT NULL DEFAULT 0,
+                running INTEGER NOT NULL DEFAULT 0,
+                queued INTEGER NOT NULL DEFAULT 0,
+                detail TEXT NOT NULL DEFAULT '',
+                last_event TEXT NOT NULL DEFAULT '',
+                last_event_at TEXT NOT NULL DEFAULT '',
+                reports INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )?;
         Ok(())
     }
 

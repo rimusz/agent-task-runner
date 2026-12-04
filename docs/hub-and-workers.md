@@ -12,25 +12,29 @@ flowchart LR
   GH -->|worker label| W2[Worker m1]
   Hub -->|GET /status| W1
   Hub -->|GET /status| W2
+  W1 -->|POST /hub/report| Hub
+  W2 -->|POST /hub/report| Hub
   W1 -.->|GET /shared-config, opt-in| Hub
   W2 -.->|GET /shared-config, opt-in| Hub
   Hub -->|one end-wake| Tincan
+  You[You, on the tailnet] -->|one dashboard| Hub
 ```
 
 - **Hub**: one atr process. Reads intake labels, picks a named worker, writes its label, then follows that worker's `/status`. It has no LLM, runs no tasks and holds no worker token. It can also own the provider class lists and the repo list for every machine ([Shared config](#shared-config)).
-- **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub.
+- **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub, and with `[hub_report]` pushes task reports (queued, started, finished, failed) and a heartbeat to it.
 - **Single host (default)**: one `atr serve` is both (`--role both`). Nothing to change; it behaves as before.
+- **One dashboard**: the hub's page shows every machine, every task and provider usage, built from the same `/status` reads. Workers serve no page of their own. See [Hub dashboard](#hub-dashboard).
 - **Split**: run the hub as its own service with `atr serve --role hub` (no scheduler, no GitHub polling of its own, no task runner), and each worker with `--role worker` (or the default `both`). A hub fix or restart then never waits for a runner to go idle.
 
 ### Assignment, ack, reassign
 
 1. The hub claims an issue and records one lane row per lane in its database (`hub_lanes`), then writes the worker label (one edit).
-2. The **ack** is the worker showing a task for that lane in its `/status`. The hub waits `[hub] ack_timeout` (default `3m`, `0` = off).
+2. The **ack** is the worker showing a task for that lane in its `/status`. The hub waits `[hub] ack_timeout` (default `3m`, `0` = off). A worker with `[hub_report]` reports the new task at once, so the hub reads its `/status` within seconds instead of at the next poll.
 3. No task in time: the lane times out with `no ack`, and the hub **reassigns** it to the next eligible worker (swaps the label, records `ack_timeout_reassigned` in `hub_events`, and notifies the repo's `notify_agent`). If no worker can take it (or it was already moved once), the hub **releases** the worker label, fails the lane (`ack_timeout_released`), removes any kept class label, and sends an urgent end-wake.
 4. Open cycle max age: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale labels, records `cycle_expired`, and sends an urgent end-wake.
 5. Label changes (e.g. re-labelling `atr:test` or adding `atr:<worker>:<lane>`) and new PR head SHAs supersede the open cycle (`cycle_superseded`) and start a fresh one.
 6. Worker down: 3 polls in a row without `/status` fail the lane (moved if another worker is healthy).
-7. Hub restart: lane rows, wakes, notes and events are in SQLite, so a restart resumes following in-flight lanes and never repeats a wake.
+7. Hub restart: lane rows, wakes, notes, events and worker heartbeats are in SQLite. On start the hub logs `hub: started; resuming in-flight lanes from the state db: …` and runs an outcome pass at once, so it goes on following every open lane on the same worker with the same task. A task that finished while the hub was down is read on that first pass, the end-wake goes out once, and nothing is claimed twice. Miss counts and the ack clock carry over. A worker that could not deliver a report keeps it and sends it when the hub answers again.
 
 ## Install
 
@@ -42,10 +46,23 @@ Both services run on the same binary. Use separate config files and ports for hu
 atr init                      # config, GitHub token on this host (tokens never leave it)
 atr repos add rimusz/<repo> --path ~/<checkout> --label atr:<name>,atr:<name>:ios,atr:<name>:android
 atr service install           # launchd (macOS) or systemd --user (Linux): `atr serve`
-tailscale serve --bg --https=443 http://127.0.0.1:7420   # /status on the tailnet, see REMOTE-ACCESS.md
+# Only /status goes on the tailnet. Nothing else on port 7420 is reachable from other machines.
+tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status
 ```
 
-Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`.
+Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`. That one path is all the hub needs: assignment, the ack, outcomes and the hub dashboard all come from it. Set `ATR_ROLE` = `worker` on the service (below) so the machine serves no dashboard at all; what each role serves is in [Who serves what](#who-serves-what).
+
+A worker that already runs `tailscale serve --bg --https=443 http://127.0.0.1:7420` (the whole port) keeps working. To narrow it: `tailscale serve --https=443 off`, then the `--set-path /status` command above, then `tailscale serve status` (it must list `/status` only) and `atr worker list` on the hub.
+
+To push task reports and a heartbeat to the hub, add to the worker's config (then `atr service restart`, or SIGHUP):
+
+```toml
+[hub_report]
+hub_url = "https://<hub-host>.<tailnet>.ts.net"   # the hub's listener; on the hub's own host: http://127.0.0.1:7421
+worker = "<name>"                                 # this host's [[worker]] name in the hub's config
+```
+
+`hub_url` is the hub's listener as this worker reaches it: for a worker on another host, the tailnet address of the hub dashboard (see [Hub](#hub) below). Without `[hub_report]` the hub still follows the worker by polling `/status`.
 
 ### Hub
 
@@ -72,6 +89,8 @@ status_url = "https://m1.example.ts.net/status"
 
 A hub with only remote workers is valid (no `local = true` needed). `[notify.tincan] enabled = true` is required for the end-wake.
 
+Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address so Telegram `/ui` sends it.
+
 launchd: copy `contrib/dev.atr.serve.plist` to `~/Library/LaunchAgents/dev.atr.hub.plist`, change `Label` to `dev.atr.hub`, set `ATR_CONFIG` to the hub config and add `ATR_ROLE` = `hub` in `EnvironmentVariables` (the wrapper passes the env to `atr serve`). On the worker service set `ATR_ROLE` = `worker` the same way. Then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.atr.hub.plist`.
 
 systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CONFIG=%h/.config/atr/hub.toml` and `ExecStart=<atr> serve`.
@@ -89,9 +108,33 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 | `[hub.router] quota_threshold` | `0.90` | Fallback per-window quota skip threshold (`0..=1`) when a provider does not set `skip_at`. |
 | `[hub.router.tiers]` | `easy = ["spark"]` | Optional `easy` / `normal` / `hard` preferred provider lists (reorders only within the class list). |
 | `[[worker]] drain` | `false` | No new lanes; in-flight lanes still finish. |
+| `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
+| `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
+| `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
+| `[dashboard] worker_page` | `false` | `--role worker` only: keep this machine's own page, answered on the machine itself only. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
+
+## Reports, heartbeats and what is still polled
+
+| Direction | How | When |
+|---|---|---|
+| worker to hub: a task was queued, started, finished or failed | push, `POST /hub/report` | within about 2 seconds |
+| worker to hub: heartbeat (running tasks, slots, version) | push, same route | every `[hub_report] heartbeat_interval` (30s) |
+| hub to worker: outcomes | `GET /status` | at once after a task report, and every `[hub] status_poll_interval` (2m) as the safety net |
+| hub to worker: hand-over | a GitHub label | the worker's own poller, every `[github] poll_interval` |
+| hub: intake | GitHub poll | every `[hub] poll_interval` (60s) |
+
+So a **worker-only host still polls GitHub** for its own labels (`atr:<name>`, `:ios`, `:android`) on its `[[repo]]` list, with its own token. That is how a task starts and how follow-up comments arrive. It never polls intake labels and never polls the hub. A report only makes the hub read `/status` sooner: the verdict always comes from `/status`. Details: [HUB.md](HUB.md#worker-reports-and-heartbeats).
+
+`atr worker list` on the hub shows each worker's heartbeat age and last report:
+
+```
+m1         atr:m1       remote ios+android [up, running 1, auth ok] · heartbeat 12s ago, last report start nixer-app-12-ios 40s ago
+```
+
+`heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
 
 ## Keep a repo on named workers
 
@@ -132,6 +175,66 @@ What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo))
 - on the hub host, the poller ignores hub intake labels on a hub-routed repo, so a leftover `label = "atr:code"` cannot start the task there;
 - the hub and a worker may use different `[[repo]] name`s for the same GitHub repo.
 
+## Hub dashboard
+
+One read-only page for the whole swarm, served by the hub at `/` on its own port (`atr ui` on the hub host, or the hub's Tailscale Serve address). It refreshes every 10 seconds, follows the device's light or dark setting (the one button on the page switches it), and reads well on a phone.
+
+![Hub dashboard: a "Needs attention" top line, one card per machine, tasks grouped by state with reasons, and provider usage bars](images/hub-dashboard.png)
+
+| Phone, dark | All good |
+|---|---|
+| ![The same page on a phone in dark mode](images/hub-dashboard-phone.png) | ![Top of the page when everything is fine](images/hub-dashboard-ok.png) |
+
+The screenshots use sample data.
+
+What is on it, top to bottom:
+
+1. **Is everything OK?** One of three answers in plain words, with a one-line count and the list of what is wrong:
+   - **All good**: every machine that should be up answers, and nothing is stuck.
+   - **Needs attention**: a machine is not answering, GitHub sign-in fails on a machine, a machine's shared lists differ from the hub's, a task is stuck, or new work is paused on the hub.
+   - **Down**: no machine answers, or none is set up. If the page itself cannot reach the hub it says so and shows when it last could.
+2. **Machines**: one card each, with the name, a state, the last heartbeat as "12 s ago", free slots, CPU load and free memory, and what it is running now. When the hub publishes shared lists (`[shared_config] serve = true`), the card also says whether that machine has them (`same as the hub`, `older than the hub's`, `its own (does not follow the hub)`); the last two put the page on `Needs attention`. States: `Up`, `Down` (not answering), `Draining`, `Resting` (outside its `daytime_only` window; not a problem, even when the laptop is asleep), `Paused`, `Busy` (runner lock held or the host is under load), `Needs attention` (GitHub sign-in failing), `Limited` (the hub cannot hand it work, with the reason: for example GitHub intake is off on that machine), `Off` (`enabled = false`).
+3. **Tasks** across all machines, in five groups, each row with the machine, a reason in plain words and links to the issue and pull request:
+   - **Running**: the latest progress line and for how long.
+   - **Waiting**: queued on a machine ("waiting for nixer-app #371 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mini: busy (coding); m1: outside its daytime window").
+   - **Held**: on hold, with the hold reason.
+   - **Stuck**: needs you or failed in the last 24 hours, or handed to a machine that stopped answering. Older failures are counted, not listed.
+   - **Done today**: finished today in the display timezone.
+   A row that the hub moved says so ("Earlier: the machine did not start it in time, so the hub moved it").
+4. **Provider usage**: one bar per plan limit with the percent used and the reset time. Machines that report the same number (one account) share a bar; machines that differ get a bar each. Above 70% the bar says `getting full`, above 90% `almost used up`.
+5. **Behind the scenes** (closed until clicked): what the hub did in the last day, how it is set up, and the hub's own log.
+
+Times are in UTC with the display timezone's city in brackets, for example `11:05 UTC (15:05 Dubai)` (`display_timezone` on the hub; with `UTC` there are no brackets). Task names, raw states, labels and routing reasons are not in the main view; **Details** on a card or a row shows them.
+
+**Where the data comes from.** Only each worker's `/status`, the hub's own lane rows and events, and the hub's log. The **last heartbeat** on a card is the last time that worker's `/status` answered the hub. It is not the heartbeat a worker pushes with `[hub_report]`: that one is shown by `atr worker list` (see [Reports, heartbeats and what is still polled](#reports-heartbeats-and-what-is-still-polled)). The hub's loop reads every worker each `status_poll_interval`; while the page is open the hub reads each worker again at most every 10 seconds, in parallel, with a 4 second timeout. Reading `/status` also keeps that worker's plan usage numbers fresh (at most one vendor read per five minutes; `ATR_PLAN_USAGE=off` turns it off), so the usage bars do not depend on any other page being open.
+
+The data is `GET /hub.json` on the hub (404 anywhere else). The page and that URL are read-only and need no token, like the rest of the dashboard: anyone who can reach the hub's listener can read task titles, machine state and usage. Secrets are redacted.
+
+### Who serves what
+
+| Process | `/` | `/machine` | `/dashboard.json` | `/status` |
+|---|---|---|---|---|
+| Hub (`[hub] enabled`, role `hub` or `both`) | hub dashboard | this machine's own page, only when opened on the machine itself | yes | yes |
+| Worker (`--role worker`) | 404 | 404 | 404 | yes |
+| Worker with `[dashboard] worker_page = true` | this machine's page, only on the machine itself | same | only on the machine itself | yes |
+| Plain atr (no hub, role `both`) | this machine's page, as before | same page | yes | yes |
+
+"On the machine itself" means a request to `127.0.0.1` that did not come through a proxy: a request that arrives through Tailscale Serve (it carries `X-Forwarded-For` and the tailnet `Host`) gets 404, and a worker never opens the extra `[dashboard] bind` listener. That is a guard against showing the page by accident, not a login; the tailnet and the `--set-path /status` rule are what limit who can reach a worker.
+
+`POST /hub/report` (a worker's pushed report) is answered only by an atr with `[hub] enabled`; any other atr answers 404. Workers on other hosts reach it at the same tailnet address as the hub dashboard.
+
+**What a worker must expose to the hub:** `GET /status` and nothing else. Reporting is an outgoing call from the worker and opens nothing on it. It holds the worker's version, its tasks (with titles, reasons and links), the running list, `host.compute` (load, memory), `host.slots` (used and maximum per type), provider state and plan usage, `runner_lock` and `capabilities`. It has no secrets and needs no token.
+
+### Moving an existing swarm to the one dashboard
+
+1. Upgrade the workers, then the hub ([Upgrade order](#upgrade-order)).
+2. Open the hub's page and check that every machine has a card with a recent heartbeat.
+3. On each worker host set `ATR_ROLE` = `worker` in the service (plist `EnvironmentVariables` or `Environment=` in the unit) and restart it. Its page is gone; `curl http://127.0.0.1:7420/status` still answers.
+4. On each worker host narrow Tailscale Serve to `/status` (commands under [Worker](#worker-every-host-that-runs-tasks)).
+5. A host that is hub and worker in one process (role `both`) shows the hub dashboard at `/`; its own page is `http://127.0.0.1:<port>/machine` on that host.
+
+Until step 3 a worker host that runs the default role `both` with no hub keeps serving its page as before, so nothing changes by upgrading alone.
+
 ## Smart router
 
 When `[hub] enabled = true` (or `[hub.router] enabled = true`), the hub chooses provider, model, and worker per task from three local/read-only inputs (no new vendor API calls beyond the existing `plan_usage` meters):
@@ -168,7 +271,7 @@ hard = ["claude", "agy", "grok", "spark"]
 ## Operate
 
 ```sh
-atr worker list                 # live check: up/down, [draining], slots, auth; `allowed:` lines for [hub.allowed_workers]
+atr worker list                 # live check: up/down, [draining], slots, auth, heartbeat age and last report; `allowed:` lines for [hub.allowed_workers]
 atr worker add --name m1 --status-url https://m1.example.ts.net/status
 atr worker drain --name m1      # no new lanes; in-flight lanes finish
 atr worker undrain --name m1
@@ -208,6 +311,8 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 3. `atr upgrade` on the worker host, then `atr worker undrain`.
 4. Repeat for the next worker; upgrade the **hub last** (`atr upgrade` on the hub host). A hub restart is safe at any time: lanes persist.
 
+Mixed versions are fine during an upgrade. A worker that reports to a hub older than the report route gets `404`, logs one warning and keeps working; the hub follows an older worker by polling.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -217,10 +322,16 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
-| Missing heartbeat | The hub reads `/status` over HTTP every `status_poll_interval`; there is no push channel. `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |
+| `no heartbeat yet` or `heartbeat LATE` in `atr worker list` | That worker is not reporting. On the worker: `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `HTTP 404 unknown worker`: `[hub_report] worker` is not a `[[worker]]` name on the hub. `HTTP 404 … not a hub`: `hub_url` points at an atr without `[hub] enabled`, or at an older atr. `HTTP 403 host header denied`: the hub's name is not this machine's MagicDNS name and not in the hub's `allowed_hosts`. Connection refused: the hub is down or `hub_url` is wrong. Lanes are still followed by the `/status` poll meanwhile. |
+| Worker `/status` not reachable from the hub | `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |
 | Reassign did nothing | Only lanes the hub claimed (not observed ones) and not on the local worker move; `/hub reassign` replies "no assigned lane". |
 | Drained worker still shows tasks | Intended: drain stops new lanes only. Cancel tasks on that host if you must stop them. |
 | No end-wake | `[notify.tincan] enabled = true` is required; `atr doctor`. |
+| A machine's card says `Down` | The hub could not read its `/status`. **Details** on the card shows the error. From the hub host: `curl <status_url>`. Check the worker service is running and `tailscale serve status` on the worker lists `/status`. |
+| A worker answers 404 at `/` | Intended in `--role worker`: open the hub dashboard. For a local page on that machine set `[dashboard] worker_page = true` and open `http://127.0.0.1:<port>/` there. |
+| `/machine` answers 404 on the hub | It answers only on the hub host itself (`http://127.0.0.1:<port>/machine`), never through Tailscale Serve. |
+| Hub page shows this machine's old page | The process is not a hub: `[hub] enabled = true` is missing, or it runs with `--role worker`. |
+| No usage bars for a provider | That CLI reports no plan usage (listed under "No usage numbers for"), the worker runs an older atr, or `ATR_PLAN_USAGE=off` is set there. Numbers appear a few minutes after the first read. |
 | `atr worker list` shows `config DRIFT: has <old> (hub <new>)` | The worker has not applied the hub's current lists. It clears by itself within the worker's `poll_interval`. If it stays, the line names why (`last pull failed: …`): run `atr config pull` on that worker; check `hub_url`, that the hub answers `curl <hub_url>/shared-config`, and that the hub name is in the hub's `allowed_hosts` when it is not a `.ts.net` name. |
 | `config NOT FOLLOWING: keeps its own lists` | That worker has no `[shared_config] hub_url` (or runs an atr older than this feature). Set it and restart or SIGHUP the worker. |
 | `GET …/shared-config: 404` on a worker | The hub does not serve: set `[shared_config] serve = true` in the **hub's** config. |
@@ -264,7 +375,7 @@ Restart (or SIGHUP) both. `GET /shared-config` is read-only JSON, served like `/
 2. The hub's **version** is a hash of the lists (12 hex characters); the same lists always give the same version. A revision number counts each change (`rev 7 a1b2c3d4e5f6`); the hub keeps it in its state db (`meta` keys `shared_config_version`, `shared_config_revision`, `shared_config_updated`).
 3. Each worker asks the hub on start and every `poll_interval`. A new version is saved next to the worker's state db (`<state db name>.shared-config.json`) and the worker reloads its config. No restart.
 4. A worker that restarts while the hub is down uses that saved copy.
-5. The worker reports the version it applied in its `/status`. The hub compares: `atr worker list`, `atr status`, the dashboard banner and `/config shared` name every worker that differs.
+5. The worker reports the version it applied in its `/status`. The hub compares: `atr worker list`, `atr status`, the [hub dashboard](#hub-dashboard) (the top line and a `Shared lists` line on that machine's card) and `/config shared` name every worker that differs.
 
 ### What a worker does with it
 
@@ -302,7 +413,10 @@ SQLite `state_db` of the hub process:
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) |
 | `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
+| `hub_heartbeats` | one row per worker that has reported: when the last report arrived, its atr version and interval, running and queued counts, the heartbeat body, the last task report, and a report count |
 
 ## Not built yet
 
-Tracked in issue #177 and its scope comments: one hub dashboard for all workers (health cards, task groups, usage bars) replacing the per-machine pages. Each machine still serves its own dashboard. For the shared config: workers do not clone a repo the hub adds (they report the missing checkout), and the version reaches a worker by its own poll, not by a push.
+- **Worker logs on the hub dashboard.** `/status` carries no log lines, so the page shows the hub's own log only. Read a worker's log on that machine with `atr logs`. A worker's pushed reports carry task keys and counts, no log lines.
+- **Shared config.** Workers do not clone a repo the hub adds (they report the missing checkout), and the version reaches a worker by its own poll, not by a push.
+- **Difficulty and routing on the main view.** The routing reason is under **Details** on a task row; there is no per-task override from the page (it is read-only).

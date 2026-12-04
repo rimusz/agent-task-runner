@@ -371,6 +371,13 @@ enum Cmd {
         #[arg(long, requires = "tasks", value_parser = ["failed", "done"])]
         status: Option<String>,
     },
+    /// Worktree pool slots in use, and the finished tasks still holding one.
+    Slots {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: Option<SlotsCmd>,
+    },
     /// Cancel a task. A live run is only killed with --force.
     Cancel {
         key: String,
@@ -750,6 +757,18 @@ enum ClassCmd {
     },
     /// Remove a class list (other keys of that [labels.<name>] stay).
     Remove { label: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum SlotsCmd {
+    /// Free the slot a finished task holds. Its uncommitted and unpushed
+    /// work is saved under `refs/atr/leftover/<slot>-<unix-ts>` first; the
+    /// task keeps its status.
+    Release {
+        /// Task keys (or slot paths) from `atr slots`.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1330,8 +1349,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         None
                     };
-                    let rows = atr::worker_cmd::list(
+                    // Heartbeats workers pushed to this hub, from its state db.
+                    let hub_db = cfg
+                        .hub
+                        .enabled
+                        .then(|| atr::db::Db::open(&cfg.state_db).ok())
+                        .flatten();
+                    let rows = atr::worker_cmd::list_with_heartbeats(
                         &cfg,
+                        hub_db.as_ref(),
                         &|w| {
                             if w.local {
                                 return local
@@ -1801,6 +1827,43 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Cmd::Slots { json, cmd } => {
+            let shared = Shared::open(path)?;
+            match cmd {
+                None => {
+                    let views = atr::poolslots::list(&shared.db)?;
+                    if json {
+                        println!("{}", atr::poolslots::list_json(&views));
+                    } else {
+                        let tz = shared
+                            .config
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .display_timezone
+                            .clone();
+                        print!("{}", atr::poolslots::list_text(&views, &tz));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Some(SlotsCmd::Release { targets }) => {
+                    let mut failed = false;
+                    for target in &targets {
+                        match atr::poolslots::release(&shared, target) {
+                            Ok(done) => print!("{}", done.text()),
+                            Err(e) => {
+                                eprintln!("{target}: {e:#}");
+                                failed = true;
+                            }
+                        }
+                    }
+                    Ok(if failed {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
+            }
+        }
         Cmd::Cancel { key, force } => {
             if let Ok(cfg) = load_config(&path) {
                 match http_cancel(
@@ -2207,6 +2270,25 @@ mod tests {
         let err = Cli::try_parse_from(["atr", "status", "--watch", "--json"]).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("--watch") && msg.contains("--json"), "{msg}");
+    }
+
+    #[test]
+    fn slots_parses_list_and_release() {
+        let cli = Cli::try_parse_from(["atr", "slots", "--json"]).expect("slots");
+        match cli.cmd {
+            Some(Cmd::Slots { json, cmd: None }) => assert!(json),
+            other => panic!("expected Slots, got {other:?}"),
+        }
+        let cli =
+            Cli::try_parse_from(["atr", "slots", "release", "gh-1", "gh-2"]).expect("release");
+        match cli.cmd {
+            Some(Cmd::Slots {
+                cmd: Some(SlotsCmd::Release { targets }),
+                ..
+            }) => assert_eq!(targets, vec!["gh-1", "gh-2"]),
+            other => panic!("expected Slots Release, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["atr", "slots", "release"]).is_err());
     }
 
     #[test]

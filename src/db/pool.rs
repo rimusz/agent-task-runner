@@ -141,6 +141,187 @@ impl Db {
             .is_some_and(|(status, wt)| holds_undelivered(&status, wt.as_deref(), task_key, path)))
     }
 
+    /// Who holds each of `candidates`, when none of them is free for
+    /// `task_key` (#212). `None` means a slot is free and allocation would
+    /// succeed. Read-only: the same rules as [`Db::allocate_pool_slot`] and
+    /// [`Db::worktree_blocked_by`], with no row written.
+    pub fn pool_slot_holders(
+        &self,
+        task_key: &str,
+        candidates: &[(u32, &Path)],
+        inflight: &[String],
+    ) -> Result<Option<Vec<SlotHolder>>> {
+        if candidates.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let conn = self.lock();
+        let rows = load_pool_slots(&conn)?;
+        let mut out: Vec<Option<SlotHolder>> = Vec::with_capacity(candidates.len());
+        for (slot, path) in candidates {
+            let mut found = None;
+            for r in &rows {
+                if r.task_key == task_key || !crate::config::paths_eq(Path::new(&r.path), path) {
+                    continue;
+                }
+                let (hold, status) = pool_slot_hold(&conn, &r.task_key, path, inflight)?;
+                if hold != Hold::No {
+                    found = Some(SlotHolder {
+                        slot: *slot,
+                        path: path.to_string_lossy().into_owned(),
+                        task: r.task_key.clone(),
+                        status,
+                        parked: hold == Hold::Parked,
+                        acquired: r.acquired.clone(),
+                    });
+                    break;
+                }
+            }
+            out.push(found);
+        }
+        // Paths with no holding row: a live or parked task may still be on
+        // them (upgrade, or a crash before the row was written).
+        let open: Vec<&Path> = candidates
+            .iter()
+            .zip(&out)
+            .filter(|(_, h)| h.is_none())
+            .map(|((_, p), _)| *p)
+            .collect();
+        if !open.is_empty() {
+            let live = live_worktrees(&conn, inflight)?;
+            let parked = undelivered_holders(&conn, &open)?;
+            for ((slot, path), holder) in candidates.iter().zip(out.iter_mut()) {
+                if holder.is_some() {
+                    continue;
+                }
+                let on_path = |list: &[(String, String)]| {
+                    list.iter()
+                        .find(|(key, wt)| {
+                            key != task_key && crate::config::paths_eq(Path::new(wt), path)
+                        })
+                        .map(|(key, _)| key.clone())
+                };
+                let (task, is_parked) = match on_path(&live) {
+                    Some(k) => (k, false),
+                    None => match on_path(&parked) {
+                        Some(k) => (k, true),
+                        None => return Ok(None),
+                    },
+                };
+                *holder = Some(SlotHolder {
+                    slot: *slot,
+                    path: path.to_string_lossy().into_owned(),
+                    status: task_status(&conn, &task)?,
+                    task,
+                    parked: is_parked,
+                    acquired: String::new(),
+                });
+            }
+        }
+        Ok(Some(out.into_iter().flatten().collect()))
+    }
+
+    /// Every pool slot that is owned right now: live tasks, and parked tasks
+    /// whose tree still has undelivered work (`atr slots`).
+    pub fn held_pool_slots(&self) -> Result<Vec<SlotHolder>> {
+        let conn = self.lock();
+        let mut out: Vec<SlotHolder> = Vec::new();
+        for r in load_pool_slots(&conn)? {
+            let path = Path::new(&r.path);
+            let (hold, status) = pool_slot_hold(&conn, &r.task_key, path, &[])?;
+            if hold == Hold::No {
+                continue;
+            }
+            out.push(SlotHolder {
+                slot: r.slot,
+                path: r.path.clone(),
+                task: r.task_key.clone(),
+                status,
+                parked: hold == Hold::Parked,
+                acquired: r.acquired.clone(),
+            });
+        }
+        // Parked tasks on a pool path that has no row yet.
+        let mut stmt = conn.prepare(
+            "SELECT key, status, worktree FROM tasks
+             WHERE status IN ('waiting', 'needs_attention')
+               AND worktree IS NOT NULL AND worktree != ''",
+        )?;
+        let parked = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // One `git` call per tree, not per finished task that once used it:
+        // a tree on another task's branch is not held for this one.
+        let mut branches: HashMap<String, Option<String>> = HashMap::new();
+        for (key, status, wt) in parked {
+            let path = Path::new(&wt);
+            if !crate::worktree::is_pool_worktree(path)
+                || out
+                    .iter()
+                    .any(|h| crate::config::paths_eq(Path::new(&h.path), path))
+            {
+                continue;
+            }
+            let branch = branches
+                .entry(wt.clone())
+                .or_insert_with(|| crate::worktree::current_branch(path));
+            if branch
+                .as_deref()
+                .is_some_and(|b| b != key && !b.ends_with(&format!("/{key}")))
+                || !holds_undelivered(&status, Some(&wt), &key, path)
+            {
+                continue;
+            }
+            let slot = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.rsplit('-').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            out.push(SlotHolder {
+                slot,
+                path: wt,
+                task: key,
+                status,
+                parked: true,
+                acquired: String::new(),
+            });
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// Operator release (#212): a parked task gives up the pool tree it
+    /// holds. Clears its stored worktree and its slot rows in one step, only
+    /// while it is still `waiting` / `needs_attention` with no live run.
+    /// Returns false when the task moved on (queued, running) meanwhile.
+    pub fn release_parked_slot(&self, task_key: &str) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if task_open_run_live(&tx, task_key)? {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let n = tx.execute(
+            "UPDATE tasks SET worktree = NULL
+             WHERE key = ?1 AND status IN ('waiting', 'needs_attention')",
+            params![task_key],
+        )?;
+        if n > 0 {
+            tx.execute(
+                "DELETE FROM pool_slots WHERE task_key = ?1",
+                params![task_key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
     /// Pool slot rows (path, task_key) for cleanup.
     pub fn list_pool_slots(&self) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
@@ -159,18 +340,37 @@ impl Db {
     }
 }
 
+/// One owned pool slot and the task that owns it (#212).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotHolder {
+    pub slot: u32,
+    pub path: String,
+    pub task: String,
+    pub status: String,
+    /// Finished (`waiting` / `needs_attention`) with undelivered work in the
+    /// tree. False for a live owner: running, in flight, or queued to
+    /// continue on this path.
+    pub parked: bool,
+    /// When the slot row was written. Empty when there is no row yet.
+    pub acquired: String,
+}
+
 struct PoolSlotRow {
     path: String,
     task_key: String,
+    slot: u32,
+    acquired: String,
 }
 
 fn load_pool_slots(conn: &Connection) -> Result<Vec<PoolSlotRow>> {
-    let mut stmt = conn.prepare("SELECT path, task_key FROM pool_slots")?;
+    let mut stmt = conn.prepare("SELECT path, task_key, slot, acquired FROM pool_slots")?;
     let rows = stmt
         .query_map([], |r| {
             Ok(PoolSlotRow {
                 path: r.get(0)?,
                 task_key: r.get(1)?,
+                slot: r.get(2)?,
+                acquired: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -193,6 +393,15 @@ fn owned_candidate(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    No,
+    /// Running, in flight, a live open run, or queued to continue here.
+    Live,
+    /// `waiting` / `needs_attention` with undelivered work in the tree.
+    Parked,
+}
+
 /// True when this task must keep the slot: running, in this process's
 /// inflight set, a live open run, queued to continue on this exact path, or
 /// parked (`waiting` / `needs_attention`) with undelivered work in it.
@@ -202,6 +411,16 @@ fn pool_slot_held(
     path: &Path,
     inflight: &[String],
 ) -> Result<bool> {
+    Ok(pool_slot_hold(conn, task_key, path, inflight)?.0 != Hold::No)
+}
+
+/// How `task_key` holds `path`, and its status (empty when the task is gone).
+fn pool_slot_hold(
+    conn: &Connection,
+    task_key: &str,
+    path: &Path,
+    inflight: &[String],
+) -> Result<(Hold, String)> {
     let row = conn
         .query_row(
             "SELECT status, worktree FROM tasks WHERE key = ?1",
@@ -210,27 +429,38 @@ fn pool_slot_held(
         )
         .optional()?;
     let Some((status, worktree)) = row else {
-        return Ok(false);
+        return Ok((Hold::No, String::new()));
     };
     if status == "running" || inflight.iter().any(|k| k == task_key) {
-        return Ok(true);
+        return Ok((Hold::Live, status));
     }
     if task_open_run_live(conn, task_key)? {
-        return Ok(true);
+        return Ok((Hold::Live, status));
     }
     if status == "queued" {
         if let Some(wt) = worktree.as_deref().filter(|w| !w.is_empty()) {
             if crate::config::paths_eq(Path::new(wt), path) {
-                return Ok(true);
+                return Ok((Hold::Live, status));
             }
         }
     }
-    Ok(holds_undelivered(
-        &status,
-        worktree.as_deref(),
-        task_key,
-        path,
-    ))
+    let hold = if holds_undelivered(&status, worktree.as_deref(), task_key, path) {
+        Hold::Parked
+    } else {
+        Hold::No
+    };
+    Ok((hold, status))
+}
+
+fn task_status(conn: &Connection, task_key: &str) -> Result<String> {
+    Ok(conn
+        .query_row(
+            "SELECT status FROM tasks WHERE key = ?1",
+            params![task_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 /// Statuses whose tree may still hold work atr has not delivered.

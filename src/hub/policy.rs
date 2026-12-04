@@ -555,6 +555,13 @@ pub(super) const FAIL_OUTCOMES: [&str; 9] = [
     "cancelled",
 ];
 
+/// True when a finished run's outcome means the task failed, for a task whose
+/// status is `done` or `waiting` (parked). Shared with the worker-side
+/// reporter so a pushed `finish`/`fail` agrees with what the hub will read.
+pub fn is_fail_outcome(outcome: &str) -> bool {
+    FAIL_OUTCOMES.contains(&outcome)
+}
+
 /// The lane's task on a worker, read from its `/status`: `(task key, outcome)`.
 ///
 /// `/status` lists tasks newest first. The first match is the current head,
