@@ -124,10 +124,12 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
 
 If nobody fits, the issue stays unclaimed (its intake label stays) and the
 hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
-m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
-`hub waiting: owner/repo#N — …` lines, and `/status` / `dashboard.json` carry
+m1: outside its daytime window)`. The hub's `/status` and `dashboard.json` carry
 `hub_placement` (`workers` with state, reason, load, coding headroom;
-`waiting` issues with reasons). A worker that reports no compute (older atr)
+`waiting` issues with reasons), the hub dashboard shows the same under
+**Waiting**, and the hub's log has `hub: waiting` lines with the reason (one per poll).
+`atr status` is meant to print them as `hub workers: …` and
+`hub waiting: owner/repo#N — …` lines. Today `atr status` does not print them (#252): the reasons are kept in the serving process, and the command builds its own, empty copy. Until that is fixed read them from the hub's live `/status` (`hub_placement`), the hub dashboard, or the hub's log (`hub: waiting`). A worker that reports no compute (older atr)
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
 
@@ -158,8 +160,10 @@ worker's `/status` and skips one that would never start it:
 
 A proof worker that watches only one lane label gets only that lane. A worker
 whose `/status` has no `repos` list (older atr) is trusted as configured. The
-reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
-limits (rsmbp: GitHub intake off; …)`) and in `hub_placement`. Before this
+reason (`no worker under limits (rsmbp: GitHub intake off; …)`) shows in
+`hub_placement` on the hub's `/status`, on the hub dashboard and in the hub's
+log; not yet in `atr status` (#252, see
+[Compute-aware placement](#compute-aware-placement)). Before this
 check such a lane was assigned, never acknowledged, and moved or released
 after `ack_timeout`.
 
@@ -270,7 +274,17 @@ Times read `11:05 UTC (15:05 Dubai)`: UTC first, then the city of `display_timez
 
 ## Observed lanes
 
-The hub also records proof lanes it did not claim, when `/status` shows them. A lane is adopted when its current task is `needs_attention`, `running`, `queued`, or `held`, or when that task's `updated` (RFC 3339, on `/status` tasks) is at most 24 hours old. `failed`, `waiting`, and `done` without a recent `updated` are left alone: `/status` keeps them forever, and waking each one would replay history. The other lane of an adopted issue is recorded in the same pass, so a parked success sits next to a `needs_attention` sibling.
+The hub also records proof lanes it did not claim, when `/status` shows them. It decides per issue, from the newest task of each lane:
+
+| What `/status` shows for the issue | Adopted? |
+|---|---|
+| a lane whose task is `needs_attention`, `running`, `queued` or `held` | yes |
+| nothing live, and a lane that ended in a failure with `updated` (RFC 3339, on `/status` tasks) at most 24 hours old | yes |
+| nothing live, only successes that ended in the last 24 hours, for **both** the iOS and the Android lane | yes |
+| nothing live, and a success for one lane only (the other lane has no task, or only one older than 24 hours) | no. There is nothing to wake for until the other lane is there |
+| only tasks whose `updated` is older than 24 hours | no. `/status` keeps them forever, and waking each one would replay history |
+
+When an issue is adopted, every lane it has a task for is recorded in the same pass, so a parked success sits next to a `needs_attention` sibling.
 
 A task whose issue or pull request is merged or closed on GitHub is not adopted (see [Merged and closed issues](#merged-and-closed-issues)).
 
@@ -280,7 +294,13 @@ Adopting does not edit GitHub, does not retry, and does not move the lane. The d
 
 A hub whose `state_db` has never held a cycle does not know which of those tasks are old. So the first time it reads a worker's `/status`, it records every task that worker shows (table `hub_baseline`) and treats them as history: no lane, no cycle, no retry, no end-wake, whatever their state (`done`, `failed`, `needs_attention`, idle, or still running). This happens once per worker, on its first good read, so a worker that was down when the hub first started is recorded when it first answers. A worker added to the hub later is recorded the same way.
 
-A recorded task is followed again as soon as its status changes: a lane that was running at the first read and then ends, or a parked task that is answered and runs again. A task that appears after the first read (a new key, such as a later `-rN` round) is adopted as described above. Issues the hub claims itself are never affected.
+A recorded task stops being history as soon as its status changes; the log says `hub: a recorded task changed status; it is followed from now on`. From then on it is looked at like any other task the hub finds on a worker, by the table above. So that line does not always mean a cycle opens:
+
+- a lane that was running at the first read and then **fails** is adopted, and woken for;
+- a lane that was running at the first read and then **parks after a success** is adopted only when the other lane of that issue is there too. Alone it is not adopted: no cycle, no wake;
+- a parked task that is answered and runs again is adopted while it runs.
+
+A task that appears after the first read (a new key, such as a later `-rN` round) is adopted by the same table. Issues the hub claims itself are never affected.
 
 The hub log says what it did: `hub: new state db; …`, then one `hub: first read of this worker; …` line per worker with the number of tasks recorded.
 

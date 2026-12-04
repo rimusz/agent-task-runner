@@ -185,9 +185,11 @@ Then check:
 ```sh
 atr doctor            # no `hub allowed_workers` or `hub repo …` warning
 atr worker list       # allowed: rimusz/agent-task-runner -> rsmbp
-atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reason per worker>
 atr hub cycles        # which worker each lane is on
+curl -s http://127.0.0.1:7421/status | jq .hub_placement   # every worker's state, and each waiting issue with a reason per worker
 ```
+
+`atr status` is meant to print the same as `hub workers: …` and `hub waiting: owner/repo#N — <reason per worker>` lines. Today `atr status` does not print them (#252): the reasons are kept in the serving process, and the command builds its own, empty copy. Until that is fixed read them from the hub's live `/status` (`hub_placement`), the hub dashboard, or the hub's log (`hub: waiting`).
 
 What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
 
@@ -349,7 +351,7 @@ To try a version that is not released yet with the whole chain (a hub, workers o
 | Symptom | Cause and fix |
 |---|---|
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
-| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding` | No allowed worker can take it; the reason names each worker. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
+| Issue stays unclaimed; the waiting reason (hub dashboard, `hub_placement` in the hub's `/status`, `hub: waiting` in its log; not yet in `atr status`, #252) says `rsmbp: GitHub intake off` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding` | No allowed worker can take it; the reason names each worker. A worker that is not allowed for the repo is named by its temporary state when it has one (`draining`, `GitHub intake off`) and by `not allowed …` only otherwise (#253). Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
