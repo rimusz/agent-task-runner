@@ -163,6 +163,16 @@ limits (rsmbp: GitHub intake off; …)`) and in `hub_placement`. Before this
 check such a lane was assigned, never acknowledged, and moved or released
 after `ack_timeout`.
 
+**A wait that waiting will not end** starts `no worker can take it (…)`
+instead of `no worker under limits (…)`: every worker is out for a reason that
+needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
+`GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
+…`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
+only busy, over a limit, behind a runner lock, short of provider quota or
+outside its daytime window keeps the old start. The hub dashboard counts the
+first kind as a problem (`Needs attention`, `1 issue cannot be taken by any
+machine: …`); it also counts a `Limited` machine (GitHub intake off) as one.
+
 **`[hub.allowed_workers]` is the policy on top.** A repo with a list is only
 ever placed on the workers in it, and waits when none can take it. A worker
 label added by hand during an open cycle that names a worker outside the list

@@ -1030,7 +1030,7 @@ impl Hub<'_> {
         };
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
-                let why = placement::wait_reason(&views, &names);
+                let why = placement::wait_line(&views, &names);
                 self.memo.note_wait(repo, issue.number, &why);
                 if let Some(t) = tier {
                     self.router_memo.note_wait(
