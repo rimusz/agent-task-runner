@@ -483,8 +483,15 @@ pub fn auto_login_from(ok: bool, stdout: &str, stderr: &str) -> AutoLogin {
 }
 
 /// Run [`AUTO_LOGIN_CHECK`]. Reads a preference file; asks launchd nothing.
+/// `defaults` is run by name, as `launchctl` is, and by its path when PATH
+/// does not have it.
 pub fn auto_login() -> AutoLogin {
-    auto_login_with(Path::new("/usr/bin/defaults"))
+    match read_auto_login(Path::new("defaults")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            auto_login_with(Path::new("/usr/bin/defaults"))
+        }
+        other => auto_login_answer(other),
+    }
 }
 
 /// [`auto_login`] with `defaults` as the program to run. The tests pass a
@@ -492,6 +499,10 @@ pub fn auto_login() -> AutoLogin {
 /// another user would, so each answer goes through the real spawn and the
 /// real reading of the output.
 pub fn auto_login_with(defaults: &Path) -> AutoLogin {
+    auto_login_answer(read_auto_login(defaults))
+}
+
+fn read_auto_login(defaults: &Path) -> std::io::Result<AutoLogin> {
     let out = crate::util::retry_exec_busy(|| {
         Command::new(defaults)
             .args([
@@ -501,15 +512,16 @@ pub fn auto_login_with(defaults: &Path) -> AutoLogin {
             ])
             .stdin(Stdio::null())
             .output()
-    });
-    match out {
-        Ok(out) => auto_login_from(
-            out.status.success(),
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
-        Err(e) => AutoLogin::Unknown(format!("cannot run `defaults`: {e}")),
-    }
+    })?;
+    Ok(auto_login_from(
+        out.status.success(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    ))
+}
+
+fn auto_login_answer(read: std::io::Result<AutoLogin>) -> AutoLogin {
+    read.unwrap_or_else(|e| AutoLogin::Unknown(format!("cannot run `defaults`: {e}")))
 }
 
 /// This user's login name: the system's record, else `$USER`.
@@ -1582,11 +1594,26 @@ fn sh_word(p: &Path) -> String {
     }
 }
 
+/// How long the restore block waits for a booted-out job to be gone before
+/// it gives up without a copy. `launchctl bootout` returns while the job is
+/// still exiting; launchd kills it at `ExitTimeOut` (60 s at the most), so a
+/// job that is still there after this long is not going to leave by itself.
+pub(crate) const RESTORE_GONE_WAIT_SECS: u32 = 90;
+
 /// The commands that put `copy` back as the state db `db` (#289): stop every
 /// installed service of the pair that runs on that db, copy the file with
 /// the db's `-wal` and `-shm` removed, start the services again. These are
 /// the hand steps of docs/USAGE.md with the names and paths of this host;
 /// `atr service upgrade` prints them and never runs them.
+///
+/// On launchd the lines are one block to paste as a whole. `bootout` returns
+/// before atr has exited, so the block polls `launchctl print` until the job
+/// is no longer found and copies only then: a copy over a db the old process
+/// still has open is the thing to avoid. A job that is still loaded after
+/// [`RESTORE_GONE_WAIT_SECS`] gets a message and no copy. A `bootstrap`
+/// right after a `bootout` can fail once (rc 5), so it is tried a second
+/// time. `systemctl stop` returns when the unit has stopped, so the systemd
+/// lines need neither.
 pub(crate) fn restore_commands(pair: &Pair, db: &Path, copy: &Path, uid: u32) -> Vec<String> {
     let kinds: Vec<Kind> = [Kind::Worker, Kind::Hub]
         .into_iter()
@@ -1596,39 +1623,66 @@ pub(crate) fn restore_commands(pair: &Pair, db: &Path, copy: &Path, uid: u32) ->
                     .is_ok_and(|c| paths_eq(&c.state_db, db))
         })
         .collect();
-    let mut out = Vec::new();
-    for kind in &kinds {
-        let name = pair.name(*kind);
-        out.push(if pair.is_macos() {
-            format!("launchctl bootout gui/{uid}/{name}")
-        } else {
-            format!("systemctl --user stop {name}")
-        });
-    }
-    if kinds.is_empty() {
-        out.push(
-            "# no installed service runs on this state db: stop the atr that has it open first"
-                .into(),
-        );
-    }
     let side = |suffix: &str| {
         let mut p = db.as_os_str().to_os_string();
         p.push(suffix);
         sh_word(Path::new(&p))
     };
-    out.push(format!("cp {} {}", sh_word(copy), sh_word(db)));
-    out.push(format!("rm -f {} {}", side("-wal"), side("-shm")));
-    for kind in &kinds {
-        let name = pair.name(*kind);
-        out.push(if pair.is_macos() {
-            format!(
-                "launchctl bootstrap gui/{uid} {}",
-                sh_word(&pair.file(*kind))
-            )
-        } else {
-            format!("systemctl --user start {name}")
-        });
+    let cp = format!("cp {} {}", sh_word(copy), sh_word(db));
+    let rm = format!("rm -f {} {}", side("-wal"), side("-shm"));
+    if kinds.is_empty() {
+        return vec![
+            "# no installed service runs on this state db: stop the atr that has it open first"
+                .into(),
+            cp,
+            rm,
+        ];
     }
+    let mut out = Vec::new();
+    if !pair.is_macos() {
+        for kind in &kinds {
+            out.push(format!("systemctl --user stop {}", pair.name(*kind)));
+        }
+        out.push(cp);
+        out.push(rm);
+        for kind in &kinds {
+            out.push(format!("systemctl --user start {}", pair.name(*kind)));
+        }
+        return out;
+    }
+    let names: Vec<String> = kinds.iter().map(|kind| pair.name(*kind)).collect();
+    for name in &names {
+        out.push(format!("launchctl bootout gui/{uid}/{name}"));
+    }
+    let found: Vec<String> = names
+        .iter()
+        .map(|name| format!("launchctl print gui/{uid}/{name} >/dev/null 2>&1"))
+        .collect();
+    let loaded = found.join(" || ");
+    let waited = if found.len() == 1 {
+        loaded.clone()
+    } else {
+        format!("{{ {loaded}; }}")
+    };
+    let wait = RESTORE_GONE_WAIT_SECS;
+    out.push(format!(
+        "n=0; while {waited} && [ \"$n\" -lt {wait} ]; do sleep 1; n=$((n+1)); done"
+    ));
+    out.push(format!("if {loaded}; then"));
+    out.push(format!(
+        "  echo \"{} is still loaded {wait} s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone.\" >&2; false",
+        names.join(" or ")
+    ));
+    out.push("else".into());
+    out.push(format!("  {cp} && {rm}"));
+    for kind in &kinds {
+        let load = format!(
+            "launchctl bootstrap gui/{uid} {}",
+            sh_word(&pair.file(*kind))
+        );
+        out.push(format!("  {load} || {{ sleep 3; {load}; }}"));
+    }
+    out.push("fi".into());
     out
 }
 
@@ -2691,12 +2745,35 @@ mod tests {
         let la = home.path().join("Library/LaunchAgents");
         let live = |cfg: &Path| crate::config::load_config(cfg).unwrap().state_db;
         let (live_worker, live_hub) = (live(&pair.worker_cfg), live(&pair.hub_cfg));
+        let block = |name: &str, copy: &str, db: &Path| {
+            let job = format!("launchctl print gui/{uid}/{name} >/dev/null 2>&1");
+            let load = format!(
+                "launchctl bootstrap gui/{uid} {}/{name}.plist",
+                la.display()
+            );
+            [
+                format!("  {}:", db.display()),
+                format!("    launchctl bootout gui/{uid}/{name}"),
+                format!(
+                    "    n=0; while {job} && [ \"$n\" -lt 90 ]; do sleep 1; n=$((n+1)); done"
+                ),
+                format!("    if {job}; then"),
+                format!("      echo \"{name} is still loaded 90 s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone.\" >&2; false"),
+                "    else".to_string(),
+                format!(
+                    "      cp {}/{copy} {db} && rm -f {db}-wal {db}-shm",
+                    backup.display(),
+                    db = db.display()
+                ),
+                format!("      {load} || {{ sleep 3; {load}; }}"),
+                "    fi\n".to_string(),
+            ]
+            .join("\n")
+        };
         let want = format!(
-            "`atr rollback` does not read this folder. To put a state db back, run its commands below (tasks since the copy are lost):\n  # {w}\n  launchctl bootout gui/{uid}/dev.atr.serve\n  cp {b}/worker/state.db {w}\n  rm -f {w}-wal {w}-shm\n  launchctl bootstrap gui/{uid} {la}/dev.atr.serve.plist\n  # {h}\n  launchctl bootout gui/{uid}/dev.atr.hub\n  cp {b}/hub/hub-state.db {h}\n  rm -f {h}-wal {h}-shm\n  launchctl bootstrap gui/{uid} {la}/dev.atr.hub.plist\n",
-            w = live_worker.display(),
-            h = live_hub.display(),
-            b = backup.display(),
-            la = la.display(),
+            "`atr rollback` does not read this folder. To put a state db back, paste the lines under it as one block (tasks since the copy are lost):\n{}{}",
+            block("dev.atr.serve", "worker/state.db", &live_worker),
+            block("dev.atr.hub", "hub/hub-state.db", &live_hub),
         );
         assert!(out.contains(&want), "{out}\n--- wanted ---\n{want}");
         assert!(at("To put a state db back") < at("reloaded dev.atr.serve"));
@@ -2726,27 +2803,40 @@ mod tests {
         let copy = home.join("bk/worker/state.db");
         let q = |p: &Path| format!("'{}'", p.display());
         let side = |p: &Path, suf: &str| format!("'{}{suf}'", p.display());
+        let cmds = restore_commands(&pair, &worker_db, &copy, 501);
+        let job = "launchctl print gui/501/dev.atr.serve >/dev/null 2>&1";
+        let load = format!(
+            "launchctl bootstrap gui/501 {}",
+            q(&pair.file(Kind::Worker))
+        );
         assert_eq!(
-            restore_commands(&pair, &worker_db, &copy, 501),
+            cmds,
             vec![
                 "launchctl bootout gui/501/dev.atr.serve".to_string(),
-                format!("cp {} {}", q(&copy), q(&worker_db)),
+                format!("n=0; while {job} && [ \"$n\" -lt 90 ]; do sleep 1; n=$((n+1)); done"),
+                format!("if {job}; then"),
+                "  echo \"dev.atr.serve is still loaded 90 s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone.\" >&2; false".to_string(),
+                "else".to_string(),
                 format!(
-                    "rm -f {} {}",
+                    "  cp {} {} && rm -f {} {}",
+                    q(&copy),
+                    q(&worker_db),
                     side(&worker_db, "-wal"),
                     side(&worker_db, "-shm")
                 ),
-                format!(
-                    "launchctl bootstrap gui/501 {}",
-                    q(&pair.file(Kind::Worker))
-                ),
+                format!("  {load} || {{ sleep 3; {load}; }}"),
+                "fi".to_string(),
             ]
         );
         // The hub's db belongs to the hub service only.
         let cmds = restore_commands(&pair, &hub_db, &copy, 501);
         assert_eq!(cmds[0], "launchctl bootout gui/501/dev.atr.hub");
-        assert_eq!(cmds.len(), 4);
-        assert!(cmds[3].ends_with("dev.atr.hub.plist'"), "{cmds:?}");
+        assert_eq!(cmds.len(), 8);
+        assert!(cmds[6].ends_with("dev.atr.hub.plist'; }"), "{cmds:?}");
+        assert!(
+            cmds.iter().all(|c| !c.contains("dev.atr.serve")),
+            "{cmds:?}"
+        );
 
         // systemd: the units by name.
         let linux = pair.clone().on_macos(false);
@@ -2765,18 +2855,20 @@ mod tests {
         install_older(&single, &[(Kind::Worker, "both")]);
         let single_db = db(&single.worker_cfg);
         let cmds = restore_commands(&single, &single_db, Path::new("/bk/state.db"), 501);
+        assert_eq!(cmds.len(), 8, "{cmds:?}");
+        assert_eq!(cmds[0], "launchctl bootout gui/501/dev.atr.serve");
         assert_eq!(
-            cmds,
-            vec![
-                "launchctl bootout gui/501/dev.atr.serve".to_string(),
-                format!("cp /bk/state.db {}", single_db.display()),
-                format!("rm -f {0}-wal {0}-shm", single_db.display()),
-                format!(
-                    "launchctl bootstrap gui/501 {}",
-                    single.file(Kind::Worker).display()
-                ),
-            ]
+            cmds[5],
+            format!(
+                "  cp /bk/state.db {0} && rm -f {0}-wal {0}-shm",
+                single_db.display()
+            )
         );
+        let load = format!(
+            "launchctl bootstrap gui/501 {}",
+            single.file(Kind::Worker).display()
+        );
+        assert_eq!(cmds[6], format!("  {load} || {{ sleep 3; {load}; }}"));
 
         // A db no installed service runs on: the copy lines and a note, no
         // service is named.
@@ -2784,6 +2876,266 @@ mod tests {
         assert_eq!(cmds.len(), 3, "{cmds:?}");
         assert!(cmds[0].starts_with("# no installed service"), "{cmds:?}");
         assert!(cmds.iter().all(|c| !c.contains("launchctl")), "{cmds:?}");
+    }
+
+    /// What a run of a restore block did, with `launchctl`, `sleep` and `cp`
+    /// replaced by the shell functions of tests/fixtures/restore-block-harness.sh.
+    struct BlockRun {
+        status: i32,
+        stderr: String,
+        calls: Vec<String>,
+        violations: String,
+    }
+
+    impl BlockRun {
+        fn count(&self, start: &str) -> usize {
+            self.calls.iter().filter(|c| c.starts_with(start)).count()
+        }
+    }
+
+    /// Runs `block` in `shell` the way a paste does: the lines as printed,
+    /// one after the other, in one shell. Real launchd is out of reach three
+    /// times over: `launchctl` is a shell function, the first `launchctl` in
+    /// PATH is a file that only notes that it was reached, and the callers
+    /// use a uid no user of the host has.
+    fn run_restore_block(shell: &str, block: &str, late: u32, rc5: u32) -> BlockRun {
+        use std::os::unix::fs::PermissionsExt;
+        let w = tempfile::tempdir().unwrap();
+        let bin = w.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let guard = bin.join("launchctl");
+        fs::write(
+            &guard,
+            "#!/bin/sh\necho \"the real launchctl was reached: $*\" >> \"$W/violations\"\nexit 99\n",
+        )
+        .unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!(
+            "{}\n{block}\n",
+            include_str!("../tests/fixtures/restore-block-harness.sh")
+        );
+        let out = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+            .env("W", w.path())
+            .env("LATE", late.to_string())
+            .env("RC5", rc5.to_string())
+            .output()
+            .unwrap();
+        let read = |name: &str| fs::read_to_string(w.path().join(name)).unwrap_or_default();
+        BlockRun {
+            status: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            calls: read("calls").lines().map(str::to_string).collect(),
+            violations: read("violations"),
+        }
+    }
+
+    /// The shells an operator pastes into: `sh` everywhere, and dash (the
+    /// `sh` of Debian and Ubuntu), zsh and bash where the host has them.
+    fn paste_shells() -> Vec<&'static str> {
+        ["/bin/sh", "/bin/dash", "/bin/zsh", "/bin/bash"]
+            .into_iter()
+            .filter(|s| Path::new(s).exists())
+            .collect()
+    }
+
+    /// #289: `launchctl bootout` returns before atr has exited, and a
+    /// `bootstrap` right after it can fail with rc 5. The printed block is
+    /// run here as a paste into a shell, against a `launchctl` that does
+    /// both: the copy happens only once `launchctl print` no longer finds
+    /// the job, a job that never leaves gets a message and no copy, and the
+    /// bootstrap is tried a second time, once.
+    #[test]
+    fn the_restore_block_copies_only_when_the_job_is_gone_and_tries_the_bootstrap_twice() {
+        const UID: u32 = 4_242_001;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("my home");
+        fs::create_dir_all(&home).unwrap();
+        let pair = upgrade_host(&home, "127.0.0.1:47463", "127.0.0.1:47464", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let db = crate::config::load_config(&pair.worker_cfg)
+            .unwrap()
+            .state_db;
+        let side = |suffix: &str| PathBuf::from(format!("{}{suffix}", db.display()));
+        let copy = home.join("bk/worker/state.db");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, "the copy").unwrap();
+        let live = || {
+            fs::write(&db, "live").unwrap();
+            fs::write(side("-wal"), "wal").unwrap();
+            fs::write(side("-shm"), "shm").unwrap();
+        };
+        let restored = || {
+            fs::read_to_string(&db).unwrap() == "the copy"
+                && !side("-wal").exists()
+                && !side("-shm").exists()
+        };
+        let untouched = || {
+            fs::read_to_string(&db).unwrap() == "live"
+                && side("-wal").exists()
+                && side("-shm").exists()
+        };
+        // As `atr service upgrade` prints them: four spaces in.
+        let printed = |cmds: &[String]| {
+            cmds.iter()
+                .map(|c| format!("    {c}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let cmds = restore_commands(&pair, &db, &copy, UID);
+        let block = printed(&cmds);
+        let job = format!("gui/{UID}/dev.atr.serve");
+        let plist = pair.file(Kind::Worker).display().to_string();
+        let shells = paste_shells();
+        assert!(shells.contains(&"/bin/sh"), "{shells:?}");
+
+        for shell in shells {
+            // The job is still there for three looks after the bootout, and
+            // the first bootstrap fails with rc 5.
+            live();
+            let run = run_restore_block(shell, &block, 3, 1);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 0, "{at}");
+            assert!(restored(), "{at}");
+            let want = [
+                format!("launchctl bootout {job}"),
+                format!("launchctl print {job}"),
+                "sleep 1".into(),
+                format!("launchctl print {job}"),
+                "sleep 1".into(),
+                format!("launchctl print {job}"),
+                "sleep 1".into(),
+                // Gone: the look that ends the wait, and the one that decides.
+                format!("launchctl print {job}"),
+                format!("launchctl print {job}"),
+                "cp".into(),
+                format!("launchctl bootstrap gui/{UID} {plist}"),
+                "sleep 3".into(),
+                format!("launchctl bootstrap gui/{UID} {plist}"),
+            ];
+            assert_eq!(run.calls, want, "{at}");
+            assert_eq!(run.stderr.matches("Bootstrap failed: 5").count(), 1, "{at}");
+
+            // The job never leaves: a message, no copy, no start, and the
+            // block ends with a failure. It looked once a second for 90 s.
+            live();
+            let run = run_restore_block(shell, &block, u32::MAX, 0);
+            let at = format!("{shell}: {} calls\n{}", run.calls.len(), run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_ne!(run.status, 0, "{at}");
+            assert!(untouched(), "{at}");
+            assert!(
+                run.stderr.contains(
+                    "dev.atr.serve is still loaded 90 s after the bootout: nothing was copied and nothing was started."
+                ),
+                "{at}"
+            );
+            assert_eq!(
+                run.count("sleep 1"),
+                RESTORE_GONE_WAIT_SECS as usize,
+                "{at}"
+            );
+            assert_eq!(run.count("cp"), 0, "{at}");
+            assert_eq!(run.count("launchctl bootstrap"), 0, "{at}");
+
+            // The bootstrap fails twice: it is tried twice and no more, and
+            // the block ends with its rc 5. The db was put back before.
+            live();
+            let run = run_restore_block(shell, &block, 1, 2);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 5, "{at}");
+            assert!(restored(), "{at}");
+            assert_eq!(run.count("launchctl bootstrap"), 2, "{at}");
+
+            // The service was not loaded: the bootout says so, nothing is
+            // waited for, the copy and one bootstrap follow.
+            live();
+            let run = run_restore_block(shell, &block, 0, 0);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 0, "{at}");
+            assert!(restored(), "{at}");
+            assert_eq!(run.count("sleep"), 0, "{at}");
+            assert_eq!(run.count("launchctl bootstrap"), 1, "{at}");
+            assert!(run.stderr.contains("Boot-out failed: 3"), "{at}");
+
+            // The stand-in catches what this is about: the block without
+            // the wait and without the second try copies over a db that is
+            // still open and ends with rc 5.
+            live();
+            let bare = printed(&[
+                cmds[0].clone(),
+                format!("cp {} {}", sh_word(&copy), sh_word(&db)),
+                format!(
+                    "launchctl bootstrap gui/{UID} {}",
+                    sh_word(&pair.file(Kind::Worker))
+                ),
+            ]);
+            let run = run_restore_block(shell, &bare, 3, 1);
+            assert_eq!(
+                run.violations,
+                "cp while the job was still loaded\nbootstrap while the job was still loaded\n",
+                "{shell}: {:?}",
+                run.calls
+            );
+            assert_eq!(run.status, 5, "{shell}");
+        }
+
+        // A worker and a hub on one db: both are booted out, and the copy
+        // waits until neither is found.
+        let two = tempfile::tempdir().unwrap();
+        let both = upgrade_host(two.path(), "127.0.0.1:47465", "127.0.0.1:47466", true);
+        let shared = fs::read_to_string(&both.worker_cfg)
+            .unwrap()
+            .replace("127.0.0.1:47465", "127.0.0.1:47466");
+        fs::write(&both.hub_cfg, shared).unwrap();
+        install_older(&both, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let db2 = crate::config::load_config(&both.worker_cfg)
+            .unwrap()
+            .state_db;
+        let cmds = restore_commands(&both, &db2, &copy, UID);
+        assert_eq!(cmds.len(), 10, "{cmds:?}");
+        for shell in paste_shells() {
+            fs::write(&db2, "live").unwrap();
+            let run = run_restore_block(shell, &printed(&cmds), 2, 1);
+            let at = format!("{shell}: {:?}\n{}", run.calls, run.stderr);
+            assert_eq!(run.violations, "", "{at}");
+            assert_eq!(run.status, 0, "{at}");
+            assert_eq!(fs::read_to_string(&db2).unwrap(), "the copy", "{at}");
+            assert_eq!(run.count("launchctl bootout"), 2, "{at}");
+            assert_eq!(run.count("sleep 1"), 2, "{at}");
+            // Two services, and the first bootstrap of the first failed once.
+            assert_eq!(run.count("launchctl bootstrap"), 3, "{at}");
+            assert!(
+                run.calls
+                    .iter()
+                    .any(|c| c == &format!("launchctl print gui/{UID}/dev.atr.hub")),
+                "{at}"
+            );
+        }
+
+        // systemd: `stop` returns when the unit has stopped, so the lines
+        // are the plain four, and the copy comes after the stop.
+        let linux = pair.clone().on_macos(false);
+        install_older(&linux, &[(Kind::Worker, "worker")]);
+        let cmds = restore_commands(&linux, &db, &copy, UID);
+        live();
+        let run = run_restore_block("/bin/sh", &printed(&cmds), 1, 0);
+        assert_eq!(run.violations, "", "{:?}", run.calls);
+        assert_eq!(
+            run.calls,
+            vec![
+                "systemctl --user stop atr",
+                "cp",
+                "systemctl --user start atr"
+            ]
+        );
+        assert!(restored());
     }
 
     /// #289: the worker is reloaded only when it is idle, and a refusal

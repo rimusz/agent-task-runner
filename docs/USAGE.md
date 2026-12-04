@@ -532,16 +532,31 @@ reaper covers orphans after serve died.
 
 `atr service upgrade` brings the installed service files (the LaunchAgent plists on macOS, the systemd user units on Linux) up to what the installed atr writes. A new atr can add a key to them, and nothing else rewrites a file that is already installed: `atr upgrade` replaces the binary and restarts the services, it does not touch their files. The command keeps each service's role (`ATR_ROLE`) and config (`ATR_CONFIG`) as the installed file has them, so it never splits a single process and never moves a service to another config. A file that is already up to date is left alone and its service keeps running. A file that differs is written again, with the old one kept beside it as `<file>.bak`, and its service is loaded again, because launchd reads a plist only when it loads it. The worker comes first and the hub last, and the worker is reloaded only when it has no running, queued or open-session work (`--force` interrupts it); when only the hub's file changes, the worker is not asked and keeps running. `--dry-run` prints what would be written and changes nothing.
 
-Before the first reload it saves the state db of both services to `~/.local/share/atr/service-upgrade-backup/` (`worker/state.db`, `hub/hub-state.db`, each with its config, and a `backup.json` that lists them), the same consistent copy `atr upgrade` takes, and prints each file: the reload starts the installed binary, and a newer binary migrates the db it opens. This folder is not the one `atr rollback` reads (`~/.local/share/atr/backup/`, which keeps the previous binary with the state dbs of that moment), and each run replaces it. No atr command restores from it. After the list of files the command prints, for each state db, the commands that put it back, with the service names and the paths of that host: stop the service that runs on the db, copy the file over the state db, delete the db's `-wal` and `-shm` files, and start the service. It only prints them. On a default macOS install they are, for the worker's db:
+Before the first reload it saves the state db of both services to `~/.local/share/atr/service-upgrade-backup/` (`worker/state.db`, `hub/hub-state.db`, each with its config, and a `backup.json` that lists them), the same consistent copy `atr upgrade` takes, and prints each file: the reload starts the installed binary, and a newer binary migrates the db it opens. This folder is not the one `atr rollback` reads (`~/.local/share/atr/backup/`, which keeps the previous binary with the state dbs of that moment), and each run replaces it. No atr command restores from it. After the list of files the command prints, for each state db, the commands that put it back, with the service names and the paths of that host: stop the service that runs on the db, wait until it is gone, copy the file over the state db, delete the db's `-wal` and `-shm` files, and start the service. It only prints them. Paste the lines under a db as one block. On a default macOS install they are, for the worker's db:
 
 ```bash
-launchctl bootout gui/501/dev.atr.serve               # Linux: systemctl --user stop atr
-cp ~/.local/share/atr/service-upgrade-backup/worker/state.db ~/.local/share/atr/state.db
-rm -f ~/.local/share/atr/state.db-wal ~/.local/share/atr/state.db-shm
-launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.atr.serve.plist   # Linux: systemctl --user start atr
+launchctl bootout gui/501/dev.atr.serve
+n=0; while launchctl print gui/501/dev.atr.serve >/dev/null 2>&1 && [ "$n" -lt 90 ]; do sleep 1; n=$((n+1)); done
+if launchctl print gui/501/dev.atr.serve >/dev/null 2>&1; then
+  echo "dev.atr.serve is still loaded 90 s after the bootout: nothing was copied and nothing was started. Run these lines again when it is gone." >&2; false
+else
+  cp ~/.local/share/atr/service-upgrade-backup/worker/state.db ~/.local/share/atr/state.db && rm -f ~/.local/share/atr/state.db-wal ~/.local/share/atr/state.db-shm
+  launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.atr.serve.plist || { sleep 3; launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.atr.serve.plist; }
+fi
 ```
 
-`501` is your user id (`id -u`); the printed commands have the real one and full paths. Tasks since the copy are lost. The hub's db has its own four lines (`dev.atr.hub` or `atr-hub`, `hub/hub-state.db`, the `state_db` of `hub.toml`). When one process runs both roles there is one service and one db. If `launchctl bootstrap` answers `Bootstrap failed: 5: Input/output error`, launchd is still removing the job: run the line again a few seconds later.
+`501` is your user id (`id -u`); the printed commands have the real one and full paths. Tasks since the copy are lost. The hub's db has its own block (`dev.atr.hub`, `hub/hub-state.db`, the `state_db` of `hub.toml`). When one process runs both roles there is one service and one db.
+
+Why the block is more than four lines: `launchctl bootout` returns before atr has exited. A worker with a running task can take until launchd's exit timeout (60 s at the most) to go, and a copy made in that time lands on a db the old process still has open. So the block asks `launchctl print` once a second until the job is no longer found, for 90 s at the most, and copies only then. If the job is still loaded after that, it says so, copies nothing and starts nothing. A `launchctl bootstrap` right after a `bootout` can answer `Bootstrap failed: 5: Input/output error` once, so the block runs it a second time 3 s later; if that fails too, run that line again by hand.
+
+On Linux `systemctl --user stop` returns when the unit has stopped, so the lines are the plain four:
+
+```bash
+systemctl --user stop atr
+cp ~/.local/share/atr/service-upgrade-backup/worker/state.db ~/.local/share/atr/state.db
+rm -f ~/.local/share/atr/state.db-wal ~/.local/share/atr/state.db-shm
+systemctl --user start atr
+```
 
 `atr service uninstall` stops and removes the worker and the hub service (`--only hub` or `--only worker` for one) and the `.bak` copy an install or an upgrade left beside each service file, for example `~/Library/LaunchAgents/dev.atr.serve.plist.bak`. It prints every file it removed. Configs, state dbs and logs stay.
 

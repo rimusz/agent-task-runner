@@ -596,13 +596,13 @@ impl Saved {
                 ));
             }
             out.push(
-                "`atr rollback` does not read this folder. To put a state db back, run its commands below (tasks since the copy are lost):"
+                "`atr rollback` does not read this folder. To put a state db back, paste the lines under it as one block (tasks since the copy are lost):"
                     .to_string(),
             );
             for d in &self.dbs {
-                out.push(format!("  # {}", d.db.display()));
+                out.push(format!("  {}:", d.db.display()));
                 for cmd in restore(&d.db, &dir.join(&d.file)) {
-                    out.push(format!("  {cmd}"));
+                    out.push(format!("    {cmd}"));
                 }
             }
         }
