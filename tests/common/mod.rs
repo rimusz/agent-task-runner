@@ -32,6 +32,12 @@ pub struct Harness {
 #[allow(dead_code)]
 impl Harness {
     pub async fn with_providers(providers: &[(&str, bool, &str)], listen: &str) -> Self {
+        // #229: with the real HOME a harness test works on the user's live
+        // atr install (pid file, state db, backups).
+        assert!(
+            !atr::service::home_is_real(),
+            "HOME is this user's real home. Run the tests with `cargo test` from the checkout (the runner in .cargo/config.toml gives each test binary an empty HOME), or set HOME to an empty temp dir"
+        );
         // Keep plan_usage off the real home session files during e2e.
         std::env::set_var("ATR_PLAN_USAGE", "off");
         let dir = TempDir::new().unwrap();
