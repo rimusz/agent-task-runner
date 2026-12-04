@@ -913,7 +913,21 @@ enum ServiceCmd {
         #[arg(long)]
         legacy_label: Option<String>,
     },
-    /// Stop and remove the worker and the hub service.
+    /// Write the installed service files again as this atr writes them (new
+    /// plist or unit keys), keeping each service's role and config, and
+    /// reload the ones that changed: the worker first, the hub last. Saves
+    /// the state dbs first. Refuses while the worker has work in flight.
+    /// (Not `atr upgrade`, which replaces the binary.)
+    Upgrade {
+        /// Print what would be written and reloaded; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Reload the worker even when it has running or queued work (interrupts it).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop and remove the worker and the hub service, and the `.bak` copy
+    /// of each service file.
     Uninstall {
         /// Remove only this one.
         #[arg(long, value_enum)]
@@ -2115,6 +2129,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         dry_run,
                     },
                 )?,
+                ServiceCmd::Upgrade { dry_run, force } => {
+                    atr::service::upgrade_cmd(&path, atr::service::UpgradeOpts { force, dry_run })?
+                }
                 ServiceCmd::Uninstall { only } => {
                     atr::service::uninstall_with_ops(&pair, only, &atr::service::SystemOps)?
                 }

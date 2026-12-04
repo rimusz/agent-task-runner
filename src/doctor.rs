@@ -661,6 +661,12 @@ pub async fn run_with_listen(
         cfg,
         &crate::service::Pair::for_config(config_path),
     );
+    desktop_login_check(
+        &mut checks,
+        &crate::service::Pair::for_config(config_path),
+        crate::service::auto_login,
+        crate::service::user_name().as_deref(),
+    );
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -2214,6 +2220,84 @@ fn boot_log_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     }
 }
 
+/// A Mac that nobody logs in to (#289). The LaunchAgents atr installs are
+/// limited to the desktop session (`LimitLoadToSessionType` `Aqua`), so after
+/// a reboot they start when the user logs in at the desktop and not before.
+/// With automatic login that happens by itself; without it atr stays down
+/// until someone logs in. One line when an installed plist is Aqua-only: a
+/// warning when automatic login is off, is set for another user, or cannot
+/// be read. Silent for a systemd unit, without a service file, and for a
+/// plist that is not limited to Aqua. `auto_login` is asked only then; it
+/// reads a preference and never asks launchd.
+fn desktop_login_check(
+    checks: &mut Vec<Check>,
+    pair: &crate::service::Pair,
+    auto_login: impl FnOnce() -> crate::service::AutoLogin,
+    user: Option<&str>,
+) {
+    use crate::service::{AutoLogin, Kind, AUTO_LOGIN_CHECK};
+    if !pair.is_macos() {
+        return;
+    }
+    let names: Vec<String> = [Kind::Worker, Kind::Hub]
+        .into_iter()
+        .filter(|k| pair.aqua_only(*k))
+        .map(|k| pair.name(k))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let (services, load, start) = if names.len() == 1 {
+        (names[0].clone(), "loads", "starts")
+    } else {
+        (names.join(" and "), "load", "start")
+    };
+    // No name on record for this user: any automatic login is taken as theirs.
+    let known = user.is_some();
+    let user = user.unwrap_or("this user");
+    let hint = || {
+        Some(format!(
+            "on a Mac nobody logs in to, turn on automatic login for {user} (System Settings, Users & Groups; macOS does not offer it with FileVault on), then check: `{AUTO_LOGIN_CHECK}` prints {user}. On a Mac you log in to yourself nothing needs fixing. See docs/INSTALL.md, Headless Mac"
+        ))
+    };
+    match auto_login() {
+        AutoLogin::User(name) if name == user || !known => push(
+            checks,
+            "desktop login",
+            Status::Ok,
+            format!("automatic login is on for {name}: {services} {start} after a reboot by {}", if names.len() == 1 { "itself" } else { "themselves" }),
+            None,
+        ),
+        AutoLogin::User(name) => push(
+            checks,
+            "desktop login",
+            Status::Warn,
+            format!(
+                "automatic login is on for {name}, not for {user}: {services} {load} only in the desktop (Aqua) session of {user}, so after a reboot nothing of atr runs until {user} logs in at the desktop"
+            ),
+            hint(),
+        ),
+        AutoLogin::Off => push(
+            checks,
+            "desktop login",
+            Status::Warn,
+            format!(
+                "{services} {load} only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until {user} logs in at the desktop (an SSH login does not count)"
+            ),
+            hint(),
+        ),
+        AutoLogin::Unknown(why) => push(
+            checks,
+            "desktop login",
+            Status::Warn,
+            format!(
+                "{services} {load} only in the desktop (Aqua) session, and whether automatic login is on could not be read ({why}): without it nothing of atr runs after a reboot until {user} logs in at the desktop"
+            ),
+            hint(),
+        ),
+    }
+}
+
 /// `[shared_config]`: what the hub publishes, or what this worker applied.
 /// Silent when the feature is off. Reads the config and the cache file only.
 fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -2964,6 +3048,146 @@ mod tests {
         )
         .unwrap();
         assert!(lines(&linux).is_empty());
+    }
+
+    /// #289: LaunchAgents limited to the Aqua session start only after a
+    /// desktop login, so a Mac without automatic login gets a warning with
+    /// the exact check.
+    #[test]
+    fn desktop_login_line_warns_when_the_plists_are_aqua_only_and_auto_login_is_off() {
+        use crate::service::{render_plist_role, AutoLogin, Kind, Pair, AUTO_LOGIN_CHECK};
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/atr/config.toml");
+        let pair = Pair::at(home.path(), &cfg, &cfg).on_macos(true);
+        let text = |kind: Kind, role: &str| {
+            render_plist_role(
+                home.path(),
+                Path::new("/opt/atr"),
+                &pair.name(kind),
+                pair.config(kind),
+                kind,
+                role,
+            )
+        };
+        let put = |pair: &Pair, kind: Kind, text: &str| {
+            let f = pair.file(kind);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        let lines = |pair: &Pair, auto: AutoLogin| {
+            let mut checks = Vec::new();
+            desktop_login_check(&mut checks, pair, || auto, Some("tom"));
+            checks
+        };
+
+        // No service installed: no line, and automatic login is not even read.
+        let mut checks = Vec::new();
+        desktop_login_check(
+            &mut checks,
+            &pair,
+            || panic!("asked for automatic login without a service"),
+            Some("tom"),
+        );
+        assert!(checks.is_empty());
+
+        // What atr writes is Aqua-only. Automatic login off: a warning.
+        put(&pair, Kind::Worker, &text(Kind::Worker, "worker"));
+        assert!(pair.aqua_only(Kind::Worker));
+        let c = lines(&pair, AutoLogin::Off);
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].status),
+            ("desktop login", Status::Warn)
+        );
+        assert!(
+            c[0].detail.starts_with(
+                "dev.atr.serve loads only in the desktop (Aqua) session and automatic login is off"
+            ),
+            "{}",
+            c[0].detail
+        );
+        assert!(c[0].detail.contains("until tom logs in"), "{}", c[0].detail);
+        let hint = c[0].hint.as_deref().unwrap();
+        assert!(hint.contains(AUTO_LOGIN_CHECK), "{hint}");
+        assert!(
+            hint.contains("defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser"),
+            "{hint}"
+        );
+        assert!(hint.contains("automatic login for tom"), "{hint}");
+
+        // Both services: one line that names both.
+        put(&pair, Kind::Hub, &text(Kind::Hub, "hub"));
+        let c = lines(&pair, AutoLogin::Off);
+        assert_eq!(c.len(), 1);
+        assert!(
+            c[0].detail
+                .starts_with("dev.atr.serve and dev.atr.hub load only in the desktop"),
+            "{}",
+            c[0].detail
+        );
+
+        // Automatic login on for this user: fine.
+        let c = lines(&pair, AutoLogin::User("tom".into()));
+        assert_eq!(c[0].status, Status::Ok);
+        assert_eq!(
+            c[0].detail,
+            "automatic login is on for tom: dev.atr.serve and dev.atr.hub start after a reboot by themselves"
+        );
+        // On for somebody else: this user's services still wait for a login.
+        let c = lines(&pair, AutoLogin::User("jerry".into()));
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(
+            c[0].detail.contains("on for jerry, not for tom"),
+            "{}",
+            c[0].detail
+        );
+        // The user's own name is not on record: an automatic login is not
+        // called somebody else's.
+        let mut checks = Vec::new();
+        desktop_login_check(&mut checks, &pair, || AutoLogin::User("tom".into()), None);
+        assert_eq!(checks[0].status, Status::Ok);
+        // Not readable: said, with the same check to run by hand.
+        let c = lines(&pair, AutoLogin::Unknown("cannot run `defaults`".into()));
+        assert_eq!(c[0].status, Status::Warn);
+        assert!(c[0].detail.contains("could not be read"), "{}", c[0].detail);
+        assert!(c[0].hint.as_deref().unwrap().contains(AUTO_LOGIN_CHECK));
+
+        // A plist that is not limited to Aqua loads without a desktop login.
+        let home2 = tempfile::tempdir().unwrap();
+        let cfg2 = home2.path().join(".config/atr/config.toml");
+        let open = Pair::at(home2.path(), &cfg2, &cfg2).on_macos(true);
+        let any_session = text(Kind::Worker, "worker").replace(
+            "<key>LimitLoadToSessionType</key>\n    <array>\n        <string>Aqua</string>\n    </array>\n",
+            "",
+        );
+        assert!(!any_session.contains("Aqua"), "{any_session}");
+        put(&open, Kind::Worker, &any_session);
+        assert!(!open.aqua_only(Kind::Worker));
+        assert!(lines(&open, AutoLogin::Off).is_empty());
+        let both_types = text(Kind::Worker, "worker").replace(
+            "<string>Aqua</string>",
+            "<string>Aqua</string>\n        <string>Background</string>",
+        );
+        put(&open, Kind::Worker, &both_types);
+        assert!(lines(&open, AutoLogin::Off).is_empty());
+
+        // systemd has no desktop session to wait for.
+        let linux = Pair::at(home.path(), &cfg, &cfg).on_macos(false);
+        let f = linux.file(Kind::Worker);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(
+            f,
+            crate::service::render_unit(linux.config(Kind::Worker), Kind::Worker, "worker"),
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        desktop_login_check(
+            &mut checks,
+            &linux,
+            || panic!("asked for automatic login on Linux"),
+            Some("tom"),
+        );
+        assert!(checks.is_empty());
     }
 
     #[test]

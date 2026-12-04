@@ -118,7 +118,111 @@ fn service_install_dry_run_writes_launcher_and_unit_under_home() {
         Some("both")
     );
 
-    // Uninstall removes both.
-    atr::service::uninstall_for(&cfg_path).unwrap();
+    // #289: `atr service upgrade` writes a file an older atr left again,
+    // keeps its role, and saves the state dbs into its own folder under
+    // HOME. Nothing is loaded (ATR_INIT_SKIP_LOAD).
+    let worker_file = pair.file(Kind::Worker);
+    let current = std::fs::read_to_string(&worker_file).unwrap();
+    let older = current
+        .replace("    <key>RunAtLoad</key>\n    <true/>\n", "")
+        .replace("Restart=on-failure\n", "");
+    assert_ne!(older, current);
+    std::fs::write(&worker_file, &older).unwrap();
+    drop(atr::db::Db::open(&cfg.state_db).unwrap());
+    let opts = atr::service::UpgradeOpts::default();
+    let dry = atr::service::UpgradeOpts {
+        dry_run: true,
+        force: false,
+    };
+    let out = atr::service::upgrade_cmd(&cfg_path, dry).unwrap();
+    assert!(out.starts_with("dry run: nothing was changed"), "{out}");
+    assert!(!out.contains("ATR_INIT_SKIP_LOAD"), "{out}");
+    assert_eq!(std::fs::read_to_string(&worker_file).unwrap(), older);
+    let out = atr::service::upgrade_cmd(&cfg_path, opts).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&worker_file).unwrap(),
+        current,
+        "{out}"
+    );
+    assert!(
+        out.ends_with("nothing was loaded (ATR_INIT_SKIP_LOAD): the files were written only"),
+        "{out}"
+    );
+    assert_eq!(
+        pair.installed(Kind::Worker).unwrap().role.as_deref(),
+        Some("both"),
+        "{out}"
+    );
+    let bak = atr::service::bak_path(&worker_file);
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), older);
+    let saved = atr::service::service_upgrade_backup_dir();
+    assert!(saved.starts_with(home.path()), "{}", saved.display());
+    assert!(saved.join("worker/state.db").exists(), "{out}");
+    assert!(saved.join("backup.json").exists(), "{out}");
+    assert!(
+        !home.path().join(".local/share/atr/backup").exists(),
+        "the folder `atr rollback` reads was written to"
+    );
+    let out = atr::service::upgrade_cmd(&cfg_path, opts).unwrap();
+    assert!(out.contains("nothing changed, nothing reloaded"), "{out}");
+    assert!(!out.contains("ATR_INIT_SKIP_LOAD"), "{out}");
+
+    // Uninstall removes both, and the copy the upgrade kept (#289).
+    assert!(bak.exists());
+    let out = atr::service::uninstall_for(&cfg_path).unwrap();
     assert!(!pair.file(Kind::Hub).exists() && !pair.file(Kind::Worker).exists());
+    assert!(!bak.exists(), "{out}");
+    assert!(out.contains(&bak.display().to_string()), "{out}");
+    let left: Vec<_> = std::fs::read_dir(worker_file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(left.is_empty(), "left in the service folder: {left:?}");
+}
+
+/// #289: the real binary has the command. A temp HOME with no service file:
+/// it says so and loads nothing (ATR_INIT_SKIP_LOAD as well, so nothing could).
+#[test]
+fn service_upgrade_command_exists_and_does_nothing_without_a_service() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("cfg/config.toml");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_atr"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("ATR_INIT_SKIP_LOAD", "1")
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let (ok, out) = run(&["service", "upgrade"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("no atr service is installed"), "{out}");
+    let (ok, out) = run(&["service", "upgrade", "--dry-run"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("no atr service is installed"), "{out}");
+    let (ok, help) = run(&["service", "upgrade", "--help"]);
+    assert!(ok, "{help}");
+    assert!(
+        help.contains("--dry-run") && help.contains("--force"),
+        "{help}"
+    );
+    assert!(help.contains("worker first"), "{help}");
+    let (_, help) = run(&["service", "uninstall", "--help"]);
+    assert!(help.contains(".bak"), "{help}");
+    assert!(
+        !home.path().join("Library").exists() && !home.path().join(".config").exists(),
+        "wrote into HOME without a service to upgrade"
+    );
 }

@@ -564,6 +564,40 @@ impl Saved {
         out.extend(self.notes.iter().cloned());
         out.join("\n")
     }
+
+    /// The lines `atr service upgrade` prints (#289): each saved state db by
+    /// file. There is no command that restores from this folder: the note
+    /// says where the steps are.
+    pub(crate) fn service_upgrade_lines(&self, dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.dbs.is_empty() {
+            out.push(format!(
+                "state dbs saved before the reload ({}):",
+                dir.display()
+            ));
+            for d in &self.dbs {
+                let schema = d
+                    .schema
+                    .map(|n| format!("schema {n}, "))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "  {} ({schema}{}) -> {}",
+                    d.db.display(),
+                    d.config
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    dir.join(&d.file).display()
+                ));
+            }
+            out.push(
+                "to put one back, stop its service first: docs/USAGE.md, `atr service upgrade` (`atr rollback` does not read this folder)"
+                    .to_string(),
+            );
+        }
+        out.extend(self.notes.iter().cloned());
+        out
+    }
 }
 
 /// Copy one state db into the backup dir as `rel`.
@@ -687,6 +721,87 @@ fn backup_current(
     )
     .with_context(|| format!("write {}", dir.join(MANIFEST_NAME).display()))?;
     Ok(saved)
+}
+
+/// The state dbs of both services of the host, saved by `atr service
+/// upgrade` (#289) before it reloads one: `worker/<state db>` and
+/// `hub/<state db>`, each with the config it belongs to, and a `backup.json`
+/// like the one of [`backup_current`]. The same consistent copy (`VACUUM
+/// INTO` on a read-only connection), so a db a service has open is saved
+/// whole and nothing is migrated by the copy.
+///
+/// `dir` is that command's own folder and must not be [`backup_dir`]: the
+/// backup of `atr upgrade` holds the previous binary with the dbs of the
+/// schema it reads, and a copy taken after the new binary migrated them
+/// would be put back under the old binary by `atr rollback`.
+pub(crate) fn backup_state_dbs(pair: &crate::service::Pair, dir: &Path) -> Result<Saved> {
+    use crate::service::Kind;
+    drop_state_db_backup(dir);
+    fs::create_dir_all(dir)?;
+    let mut saved = Saved::default();
+    for (kind, sub) in [(Kind::Worker, "worker"), (Kind::Hub, "hub")] {
+        // The config the installed service really runs on.
+        let cfg_path = pair.live_config(kind);
+        if !cfg_path.exists() {
+            continue;
+        }
+        let name = |p: &Path, fallback: &str| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| format!("{sub}/{n}"))
+                .unwrap_or_else(|| format!("{sub}/{fallback}"))
+        };
+        let cfg_file = name(&cfg_path, "config.toml");
+        copy_file(&cfg_path, &dir.join(&cfg_file))?;
+        saved.configs.push(SavedConfig {
+            path: cfg_path.clone(),
+            file: cfg_file,
+        });
+        match load_config(&cfg_path) {
+            Ok(cfg) => {
+                let same_db = saved
+                    .dbs
+                    .iter()
+                    .any(|d| crate::config::paths_eq(&d.db, &cfg.state_db));
+                if cfg.state_db.exists() && !same_db {
+                    let file = name(&cfg.state_db, "state.db");
+                    let schema = save_db(&cfg.state_db, dir, &file)?;
+                    saved.dbs.push(SavedDb {
+                        config: cfg_path,
+                        db: cfg.state_db,
+                        file,
+                        schema,
+                    });
+                }
+            }
+            Err(e) => saved.notes.push(format!(
+                "state db of {} NOT saved: the config does not load ({e:#})",
+                cfg_path.display()
+            )),
+        }
+    }
+    let manifest = Manifest {
+        atr: env!("ATR_VERSION").to_string(),
+        at: crate::db::now_rfc3339(),
+        configs: saved.configs.clone(),
+        dbs: saved.dbs.clone(),
+    };
+    fs::write(
+        dir.join(MANIFEST_NAME),
+        serde_json::to_string_pretty(&manifest)?,
+    )
+    .with_context(|| format!("write {}", dir.join(MANIFEST_NAME).display()))?;
+    Ok(saved)
+}
+
+/// Remove what [`backup_state_dbs`] wrote into `dir`, and `dir` itself when
+/// nothing else is in it.
+pub(crate) fn drop_state_db_backup(dir: &Path) {
+    let _ = fs::remove_file(dir.join(MANIFEST_NAME));
+    for sub in ["hub", "worker"] {
+        let _ = fs::remove_dir_all(dir.join(sub));
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 fn latest_version(base: &str, repo: &str) -> Result<String> {
