@@ -526,3 +526,38 @@ fn a_touched_note_keeps_one_row_and_moves_its_time() {
     );
     assert!(r.db.hub_noted(REPO, 9, "gh_closed", "").unwrap());
 }
+
+#[test]
+fn a_closed_issue_with_only_a_passed_lane_loses_its_cycle() {
+    // #295: one passed proof lane, no second lane, so no verdict and no wake.
+    for state in [GhState::Closed, GhState::Merged] {
+        let r = rig("");
+        r.gh.pr(REPO, 295, &[], "abc1234");
+        let lane = HubLane {
+            repo: REPO.into(),
+            issue: 295,
+            lane: "ios".into(),
+            intake: String::new(),
+            kind: "proof".into(),
+            worker: "mini".into(),
+            label: String::new(),
+            state: "passed".into(),
+            tries: 0,
+            misses: 0,
+            task_key: "mini-295-abc1234-ios".into(),
+            detail: String::new(),
+            created: crate::rfc3339::millis(jiff::Timestamp::now()),
+            head_sha: "abc1234".into(),
+            labels_sig: String::new(),
+            route_reason: String::new(),
+        };
+        r.db.hub_insert_lane_if_absent(&lane).unwrap();
+        // Open: the cycle stays.
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(r.lanes(295).len(), 1);
+        r.gh.close(295, state);
+        r.hub().outcome_tick().unwrap();
+        assert_untouched(&r, 295, 0);
+        assert_eq!(event_kinds(&r, 295), vec!["issue_closed"], "{state:?}");
+    }
+}
