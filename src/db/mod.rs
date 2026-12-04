@@ -384,7 +384,7 @@ pub struct HubHeartbeat {
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 
