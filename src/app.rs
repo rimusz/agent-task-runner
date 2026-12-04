@@ -2184,6 +2184,70 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    // #246: `updated` is the last write to the row; the done list, `/status`
+    // and the task detail show `finished_at`.
+    #[test]
+    fn status_shows_when_a_task_finished_not_when_its_row_was_last_written() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let db = &shared.db;
+        for (key, finished) in [
+            ("fin-early", "2026-12-03T09:00:00.000Z"),
+            ("fin-late", "2026-12-03T10:00:00.000Z"),
+        ] {
+            db.upsert_task(key, "/repo", None).unwrap();
+            assert!(db.claim_task(key).unwrap());
+            db.set_status(key, "waiting").unwrap();
+            db.set_finished_at(key, finished).unwrap();
+        }
+        // The earlier one was written last (a title, a label, a cursor).
+        db.set_task_title("fin-late", "late").unwrap();
+        db.set_task_title("fin-early", "early").unwrap();
+        db.upsert_task("queued-1", "/repo", None).unwrap();
+
+        let v = shared.status_json();
+        let task = |key: &str| {
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["key"] == key)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(task("fin-early")["finished_at"], "2026-12-03T09:00:00.000Z");
+        assert_ne!(
+            task("fin-early")["updated"],
+            task("fin-early")["finished_at"]
+        );
+        assert!(task("queued-1")["finished_at"].is_null(), "{v}");
+        let done = v["groups"]["done"].as_array().unwrap();
+        let order: Vec<&str> = done.iter().map(|t| t["key"].as_str().unwrap()).collect();
+        assert_eq!(order, ["fin-late", "fin-early"], "newest finish first");
+        assert_eq!(done[0]["finished_at"], "2026-12-03 10:00 UTC");
+        assert!(v["groups"]["waiting"][0]["finished_at"].is_null(), "{v}");
+
+        let text = format_status_table(&shared, None);
+        let row = |key: &str| {
+            text.lines()
+                .find(|l| l.split_whitespace().next() == Some(key))
+                .unwrap_or_else(|| panic!("no {key} in\n{text}"))
+                .to_string()
+        };
+        assert!(row("fin-late").ends_with("2026-12-03 10:00 UTC"), "{text}");
+        assert!(row("fin-early").ends_with("2026-12-03 09:00 UTC"), "{text}");
+
+        let detail = task_verbose_text(&shared, "fin-late").unwrap();
+        assert!(
+            detail.contains("finished\t2026-12-03 10:00 UTC\n"),
+            "{detail}"
+        );
+        let queued = task_verbose_text(&shared, "queued-1").unwrap();
+        assert!(!queued.contains("finished\t"), "{queued}");
+        std::mem::forget(dir);
+    }
+
     #[test]
     fn tasks_list_includes_timezone_updated() {
         let dir = tempfile::tempdir().unwrap();
@@ -2348,70 +2412,6 @@ cli = "/bin/true"
             !text.contains("github auth:"),
             "GitHub not configured must not appear in status text:\n{text}"
         );
-        std::mem::forget(dir);
-    }
-
-    // #246: `updated` is the last write to the row; the done list, `/status`
-    // and the task detail show `finished_at`.
-    #[test]
-    fn status_shows_when_a_task_finished_not_when_its_row_was_last_written() {
-        let _plan_cache = crate::plan_usage::test_cache_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let shared = test_shared(&dir);
-        let db = &shared.db;
-        for (key, finished) in [
-            ("fin-early", "2026-12-03T09:00:00.000Z"),
-            ("fin-late", "2026-12-03T10:00:00.000Z"),
-        ] {
-            db.upsert_task(key, "/repo", None).unwrap();
-            assert!(db.claim_task(key).unwrap());
-            db.set_status(key, "waiting").unwrap();
-            db.set_finished_at(key, finished).unwrap();
-        }
-        // The earlier one was written last (a title, a label, a cursor).
-        db.set_task_title("fin-late", "late").unwrap();
-        db.set_task_title("fin-early", "early").unwrap();
-        db.upsert_task("queued-1", "/repo", None).unwrap();
-
-        let v = shared.status_json();
-        let task = |key: &str| {
-            v["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["key"] == key)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(task("fin-early")["finished_at"], "2026-12-03T09:00:00.000Z");
-        assert_ne!(
-            task("fin-early")["updated"],
-            task("fin-early")["finished_at"]
-        );
-        assert!(task("queued-1")["finished_at"].is_null(), "{v}");
-        let done = v["groups"]["done"].as_array().unwrap();
-        let order: Vec<&str> = done.iter().map(|t| t["key"].as_str().unwrap()).collect();
-        assert_eq!(order, ["fin-late", "fin-early"], "newest finish first");
-        assert_eq!(done[0]["finished_at"], "2026-12-03 10:00 UTC");
-        assert!(v["groups"]["waiting"][0]["finished_at"].is_null(), "{v}");
-
-        let text = format_status_table(&shared, None);
-        let row = |key: &str| {
-            text.lines()
-                .find(|l| l.split_whitespace().next() == Some(key))
-                .unwrap_or_else(|| panic!("no {key} in\n{text}"))
-                .to_string()
-        };
-        assert!(row("fin-late").ends_with("2026-12-03 10:00 UTC"), "{text}");
-        assert!(row("fin-early").ends_with("2026-12-03 09:00 UTC"), "{text}");
-
-        let detail = task_verbose_text(&shared, "fin-late").unwrap();
-        assert!(
-            detail.contains("finished\t2026-12-03 10:00 UTC\n"),
-            "{detail}"
-        );
-        let queued = task_verbose_text(&shared, "queued-1").unwrap();
-        assert!(!queued.contains("finished\t"), "{queued}");
         std::mem::forget(dir);
     }
 
