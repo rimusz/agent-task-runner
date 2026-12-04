@@ -372,6 +372,23 @@ pub(super) fn default_gc_events() -> String {
 pub(super) fn default_gc_runs() -> String {
     "30d".into()
 }
+/// Automatic gc is on when the key is absent. An explicit `""` or `"off"`
+/// turns it off, so a config written before #282 (`daily = ""`) stays off.
+pub(super) fn default_gc_daily() -> String {
+    "03:00".into()
+}
+pub(super) fn default_gc_on_task_end() -> String {
+    "delivered".into()
+}
+pub(super) fn default_gc_pool_idle_days() -> u32 {
+    7
+}
+pub(super) fn default_gc_pool_clean() -> Vec<String> {
+    vec!["target".into()]
+}
+pub(super) fn default_gc_warn_size_gb() -> u64 {
+    20
+}
 
 pub(super) fn default_lessons_ttl() -> String {
     "30d".into()

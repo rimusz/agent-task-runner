@@ -420,10 +420,25 @@ max_research = 0
 max_heavy = 0
 
 [gc]
-# Local HH:MM in display_timezone. Empty disables automatic gc in serve.
-daily = ""
+# Local HH:MM in display_timezone. "" or "off" disables automatic gc in
+# serve. gc never removes undelivered work: `atr gc --dry-run` shows what a
+# run would remove and what it keeps. See docs/CONFIG.md, "Cleanup".
+daily = "03:00"
+# A task's own worktree when the task ends: "delivered" removes it when it
+# is clean and its work is pushed, "save" also saves a failed task's
+# leftovers under refs/atr/leftover/ first, "off" keeps it.
+on_task_end = "delivered"
 worktree_retention = "14d"
 shadow_min_age = "7d"
+# Remove a clean pool slot nothing holds after this many unused days (0 = never).
+pool_idle_days = 7
+# Build output (git-ignored files only) removed from idle pool slots.
+pool_clean = ["target"]
+pool_git_gc = true
+# Run gc at once when worktree_root has less free space than this (0 = off).
+min_free_gb = 0
+# `atr doctor` warns when worktree_root holds more than this (0 = off).
+warn_size_gb = 20
 event_retention = "30d"
 run_retention = "30d"
 session_files = false

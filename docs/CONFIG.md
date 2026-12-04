@@ -1178,6 +1178,87 @@ CLI. The sweep line is FAIL when the last sweep is older than
 `2 × interval + 1m` (serve down or the loop stopped), and the listener line
 is FAIL when `listen` does not answer. Exit 1 on any FAIL.
 
+### Cleanup (`[gc]`)
+
+```toml
+[gc]
+daily = "03:00"
+on_task_end = "delivered"
+worktree_retention = "14d"
+shadow_min_age = "7d"
+pool_idle_days = 7
+pool_clean = ["target"]
+pool_git_gc = true
+min_free_gb = 0
+warn_size_gb = 20
+event_retention = "30d"
+run_retention = "30d"
+session_files = false
+```
+
+gc never removes work that is not delivered. A tree with uncommitted files,
+a tree whose commits are only on the task's own branch, the tree of a
+`needs_attention` or `held` task, and a pool slot a task holds
+(`atr slots`) all stay. `atr gc --dry-run` lists what a run would remove and
+what it keeps, with the reason for each.
+
+- **`daily`.** `atr serve` runs gc once a day at this time (`HH:MM` in
+  `display_timezone`). The default is `03:00`. `""` or `"off"` turns the
+  daily run off; a config that already has `daily = ""` stays off. A run
+  that removes nothing still logs one line:
+  `gc daily: nothing to remove (kept 2 worktrees, 3 pool slots; ...)`.
+- **`on_task_end`.** What happens to a task's own worktree
+  (`<worktree_root>/<repo>/<key>`, used when `[cache] worktree_pool = false`)
+  when the task ends: success, failure, cancel or timeout.
+  - `delivered` (default): the tree is removed at once when it is clean and
+    all of its work is delivered, that is, no uncommitted file and no commit
+    that only the task's own branch has. A tree that does not pass stays.
+  - `save`: the same, and for a `failed` or `cancelled` task the leftovers
+    are first saved as a commit under `refs/atr/leftover/<task>-<unix-ts>`
+    in the repo, then the tree is removed. A finished (`waiting`) task with
+    undelivered work still keeps its tree.
+  - `off`: trees stay until `worktree_retention`.
+
+  The branch `<prefix>/<key>` stays in the repo. A follow-up or a retry of
+  the task gets a new tree on that branch, so it continues where it left
+  off. Shadow tasks, compare arms and TUI sessions are not touched here.
+- **`worktree_retention`.** The older rule, still applied by every gc run:
+  the tree of a finished, failed or cancelled task that is clean and older
+  than this is removed. `atr gc --force` also removes dirty ones.
+  `shadow_min_age` keeps a shadow task's tree at least that long.
+- **`pool_idle_days`.** A pool slot (`.atr/wt/<provider>-<n>`) that nothing
+  has used for this many days is removed when its tree is clean and every
+  commit in it is on some branch or ref. The next task that needs the slot
+  creates it again, and a task that comes back to its own removed slot
+  continues on its branch. A slot is never removed while a task holds it,
+  is queued, running or `needs_attention` on it, or when this state db has
+  no task for it. `0` never removes a pool slot.
+- **`pool_clean`.** Directories, relative to the slot, that hold build
+  output. In an idle slot that is not clean (so it stays), gc removes the
+  files git ignores under these directories and nothing else
+  (`git clean -X`): a tracked file or an untracked file that is not ignored
+  is work and stays. `[]` cleans nothing.
+- **`pool_git_gc`.** After gc removed or cleaned a slot it runs
+  `git gc --auto` in that repo. git repacks only when its own thresholds
+  say so and keeps every ref.
+- **`min_free_gb`.** When the volume of `worktree_root` has less free space
+  than this, gc runs at once, with or without `daily`, and at most once an
+  hour while it stays low. Such a run also removes the `pool_clean` build
+  output from every slot that is not held or in use, idle or not. `0`
+  (default) is off.
+- **`warn_size_gb`.** `atr doctor` warns on the `worktrees` line when
+  `worktree_root` holds more than this. `0` is off.
+- **`event_retention`, `run_retention`.** Events and finished runs older
+  than this are deleted. Usage rows are kept.
+- **`session_files`.** Also delete finished CLI session files, from known
+  per-CLI directories only. Off by default.
+
+`atr doctor` has two lines for this: `gc` (the daily time and the last day
+it ran, or `off`) and `worktrees` (how much `worktree_root` holds, split
+into pool slots and task worktrees, how many worktrees of finished tasks
+and saved `refs/atr/leftover/*` refs are left, and the free space). The
+sizes are counted at most once a day, and again after a gc run.
+
 ### Host resource gate
 
 ```toml

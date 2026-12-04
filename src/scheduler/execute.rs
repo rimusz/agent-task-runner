@@ -160,6 +160,10 @@ pub(super) async fn run_claimed_with_proof_timings(
     // True when the tree was created or reset for this run, false when the
     // task got its own earlier tree back as it was.
     let mut fresh_tree = false;
+    // gc removes a tree only under the exclusive side of this gate, after it
+    // read the task again (#282). This task is already `running`, so gc
+    // leaves its tree alone from here on. No `.await` while it is held.
+    let tree_gate = worktree::tree_gate_shared();
     let wt = match ws_kind {
         crate::task::WorkspaceKind::None => {
             worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
@@ -236,7 +240,25 @@ pub(super) async fn run_claimed_with_proof_timings(
                 // reuse the tree as-is, including detached HEAD. Reset only
                 // when this slot is going to a different task.
                 let keep = worktree::keep_pool_worktree(&dest, &key, &branch_prefix, existing_wt);
-                fresh_tree = !keep;
+                // The task comes back to its own slot and gc removed the
+                // idle tree meanwhile: continue on the task's branch.
+                let own_slot_gone = !keep
+                    && !dest.exists()
+                    && existing_wt
+                        .is_some_and(|w| crate::config::paths_eq(std::path::Path::new(w), &dest));
+                let resume = own_slot_gone
+                    .then(|| {
+                        resume_branch(
+                            &shared.db,
+                            &repo,
+                            &branch_prefix,
+                            &key,
+                            &start_rev,
+                            &base_branch,
+                        )
+                    })
+                    .flatten();
+                fresh_tree = !keep && resume.is_none();
                 worktree::acquire_pool_worktree(
                     &repo,
                     &cfg.worktree_root,
@@ -244,22 +266,38 @@ pub(super) async fn run_claimed_with_proof_timings(
                     slot,
                     &key,
                     &branch_prefix,
-                    &start_rev,
+                    resume.as_deref().unwrap_or(&start_rev),
                     !keep,
                     false,
                 )?
             } else {
-                fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
+                let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
+                // gc removes the tree of a finished task (#282). The branch
+                // stays, and a follow-up continues there.
+                let resume = (!exists)
+                    .then(|| {
+                        resume_branch(
+                            &shared.db,
+                            &repo,
+                            &branch_prefix,
+                            &key,
+                            &start_rev,
+                            &base_branch,
+                        )
+                    })
+                    .flatten();
+                fresh_tree = !exists && resume.is_none();
                 worktree::ensure_worktree(
                     &repo,
                     &cfg.worktree_root,
                     &key,
                     &branch_prefix,
-                    &start_rev,
+                    resume.as_deref().unwrap_or(&start_rev),
                 )?
             }
         }
     };
+    drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
         if fresh_tree {
             // `protect_tests` compares with the commit the tree started at.
@@ -1585,6 +1623,36 @@ pub(super) fn grok_fork_from(
     } else {
         Ok(None)
     }
+}
+
+/// The task's own branch, for a task that ran before and comes back after gc
+/// removed its tree (#282). `None` for a first run (a leftover branch of the
+/// same name is reset, as before), when the branch has no commit the base
+/// lacks, and when the start commit is pinned (a proof lane starts at the
+/// pull request head, not where the task left off).
+pub(super) fn resume_branch(
+    db: &Db,
+    repo: &std::path::Path,
+    branch_prefix: &str,
+    key: &str,
+    start_rev: &str,
+    base_branch: &str,
+) -> Option<String> {
+    if start_rev != base_branch {
+        return None;
+    }
+    let ran_before = db.list_runs(Some(key)).is_ok_and(|runs| !runs.is_empty());
+    if !ran_before {
+        return None;
+    }
+    let branch = worktree::task_branch(repo, branch_prefix, key)?;
+    if worktree::is_merged_into(repo, &branch, start_rev) {
+        // The task committed nothing of its own (or it was merged): a new
+        // tree from the base branch is the same or newer.
+        return None;
+    }
+    tracing::info!(task = %key, branch = %branch, "worktree is gone; continuing on the task branch");
+    Some(branch)
 }
 
 pub(super) fn spawn_workspace_changed(previous: Option<&str>, next: &std::path::Path) -> bool {

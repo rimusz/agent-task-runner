@@ -694,6 +694,10 @@ impl Shared {
                 let cfg = crate::util::read_or_recover(&self.config).clone();
                 crate::runnerlock::release_for_task(&cfg, key);
             }
+            // The task is over: its own worktree goes when nothing in it is
+            // undelivered (#282). A cancel of a live in-process run gets
+            // the same from the scheduler when that run returns.
+            let _ = crate::gc::on_task_end(self, key);
             Ok(())
         } else {
             bail!("unknown task {key}")

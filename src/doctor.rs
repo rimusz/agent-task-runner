@@ -386,6 +386,129 @@ pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db
     );
 }
 
+/// `gc` (when automatic gc runs) and `worktrees` (what `worktree_root`
+/// holds) (#282).
+fn gc_checks(checks: &mut Vec<Check>, cfg: &Config) {
+    let db = cfg
+        .state_db
+        .exists()
+        .then(|| crate::db::Db::open(&cfg.state_db).ok())
+        .flatten();
+    let last = db
+        .as_ref()
+        .and_then(|db| db.meta_get("gc_daily").ok().flatten());
+    gc_schedule_check(checks, cfg, last.as_deref());
+    if let Some(db) = &db {
+        let usage = crate::gc::usage(cfg, db);
+        worktrees_check(checks, cfg, &usage, crate::gc::free_mb(cfg));
+    }
+}
+
+pub(crate) fn gc_schedule_check(checks: &mut Vec<Check>, cfg: &Config, last_day: Option<&str>) {
+    let low = if cfg.gc.min_free_gb > 0 {
+        format!(
+            "; also at once when free space is below {} GB",
+            cfg.gc.min_free_gb
+        )
+    } else {
+        String::new()
+    };
+    if cfg.gc.daily_off() {
+        push(
+            checks,
+            "gc",
+            Status::Ok,
+            format!(
+                "off ([gc] daily is empty): only `atr gc` removes old worktrees and history{low}"
+            ),
+            None,
+        );
+        return;
+    }
+    match cfg.gc.daily_time() {
+        Some((h, m)) => push(
+            checks,
+            "gc",
+            Status::Ok,
+            format!(
+                "daily at {h:02}:{m:02} {}; last ran {}{low}",
+                cfg.display_timezone.label,
+                last_day.unwrap_or("never")
+            ),
+            None,
+        ),
+        None => push(
+            checks,
+            "gc",
+            Status::Warn,
+            format!(
+                "[gc] daily = {:?} is not \"HH:MM\"; no automatic gc runs",
+                cfg.gc.daily.trim()
+            ),
+            Some("atr config set gc.daily \"03:00\" (or \"off\")".into()),
+        ),
+    }
+}
+
+/// What `worktree_root` holds. Warns above `[gc] warn_size_gb`, and when
+/// free space is below `[gc] min_free_gb`.
+pub(crate) fn worktrees_check(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    usage: &crate::gc::Usage,
+    free_mb: Option<u64>,
+) {
+    let at_least = if usage.partial { "at least " } else { "" };
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut detail = format!(
+        "{at_least}{} in {}: {} {}, {} {}",
+        crate::gc::human(usage.total_bytes),
+        cfg.worktree_root.display(),
+        plural(usage.pool_slots, "pool slot", "pool slots"),
+        crate::gc::human(usage.pool_bytes),
+        plural(usage.task_trees, "task worktree", "task worktrees"),
+        crate::gc::human(usage.task_bytes),
+    );
+    detail.push_str(&format!(
+        "; leftovers: {} of finished tasks, {}",
+        plural(usage.leftover_trees, "worktree", "worktrees"),
+        plural(usage.leftover_refs, "saved ref", "saved refs"),
+    ));
+    if let Some(free) = free_mb {
+        detail.push_str(&format!(
+            "; {} free",
+            crate::gc::human(free.saturating_mul(1024 * 1024))
+        ));
+    }
+    let gb = 1024 * 1024 * 1024;
+    let too_big = cfg.gc.warn_size_gb > 0 && usage.total_bytes > cfg.gc.warn_size_gb * gb;
+    let low = crate::gc::below_min(cfg, free_mb).is_some();
+    if !too_big && !low {
+        push(checks, "worktrees", Status::Ok, detail, None);
+        return;
+    }
+    let mut why = Vec::new();
+    if too_big {
+        why.push(format!("over [gc] warn_size_gb={}", cfg.gc.warn_size_gb));
+    }
+    if low {
+        why.push(format!(
+            "free space below [gc] min_free_gb={}",
+            cfg.gc.min_free_gb
+        ));
+    }
+    push(
+        checks,
+        "worktrees",
+        Status::Warn,
+        format!("{detail} ({})", why.join(", ")),
+        Some(
+            "`atr gc --dry-run` lists what gc would remove and what it keeps, with the reason; `atr slots` shows held pool slots (`atr slots release <task>` saves the work and frees one); saved refs: `git for-each-ref refs/atr/leftover`"
+                .into(),
+        ),
+    );
+}
+
 fn push(checks: &mut Vec<Check>, name: &str, status: Status, detail: String, hint: Option<String>) {
     checks.push(Check {
         name: name.to_string(),
@@ -463,6 +586,19 @@ pub async fn run_with_listen(
     reported_usage_check(&mut checks, cfg);
     provider_model_checks(&mut checks, cfg);
     held_slots_check(&mut checks, cfg);
+    {
+        // Counts files under worktree_root at most once a day: off the
+        // async threads.
+        let c2 = cfg.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            gc_checks(&mut out, &c2);
+            out
+        })
+        .await
+        .unwrap_or_default();
+        checks.extend(found);
+    }
     skip_at_check(&mut checks, cfg);
     telegram_check(&mut checks, cfg, config_path);
     // telegram agent: one check only while the agent is on.
@@ -3593,6 +3729,128 @@ daily_summary = "04:00 UTC"
                 .unwrap_or("")
                 .contains("telegram.daily_summary"));
         }
+    }
+
+    fn gc_line(gc: &str, last: Option<&str>) -> Check {
+        let (_dir, mut cfg, _path) = mini_cfg(&format!("[gc]\n{gc}\n"));
+        cfg.display_timezone = crate::tz::DisplayTz::parse("UTC").unwrap();
+        let mut checks = Vec::new();
+        gc_schedule_check(&mut checks, &cfg, last);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].name, "gc");
+        checks.remove(0)
+    }
+
+    /// #282: the `gc` line says when automatic gc runs, or that it does not.
+    #[test]
+    fn gc_line_shows_the_daily_time_off_and_a_value_that_does_not_parse() {
+        let on = gc_line("", Some("2026-12-03"));
+        assert_eq!(on.status, Status::Ok);
+        assert_eq!(on.detail, "daily at 03:00 UTC; last ran 2026-12-03");
+        assert_eq!(
+            gc_line("daily = \"04:30\"\nmin_free_gb = 15", None).detail,
+            "daily at 04:30 UTC; last ran never; also at once when free space is below 15 GB"
+        );
+        for off in ["daily = \"\"", "daily = \"off\""] {
+            let line = gc_line(off, None);
+            assert_eq!(line.status, Status::Ok, "{off}");
+            assert!(
+                line.detail.starts_with("off ([gc] daily is empty)"),
+                "{off}"
+            );
+        }
+        let bad = gc_line("daily = \"3am\"", None);
+        assert_eq!(bad.status, Status::Warn);
+        assert!(
+            bad.detail.contains("no automatic gc runs"),
+            "{}",
+            bad.detail
+        );
+        assert!(bad.hint.unwrap().contains("gc.daily"));
+    }
+
+    /// #282: the `worktrees` line warns above `warn_size_gb` and when free
+    /// space is below `min_free_gb`, and names the leftovers.
+    #[test]
+    fn worktrees_line_warns_on_size_and_low_disk_and_counts_leftovers() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let line = |gc: &str, total_gb: u64, free_mb: Option<u64>| {
+            let (_dir, mut cfg, _path) = mini_cfg(&format!("[gc]\n{gc}\n"));
+            cfg.worktree_root = std::path::PathBuf::from("/data/atr-work");
+            let usage = crate::gc::Usage {
+                at: "2026-12-04T03:00:00.000Z".into(),
+                total_bytes: total_gb * GB,
+                pool_slots: 5,
+                pool_bytes: (total_gb - 2) * GB,
+                task_trees: 7,
+                task_bytes: 2 * GB,
+                leftover_trees: 4,
+                leftover_refs: 9,
+                partial: false,
+            };
+            let mut checks = Vec::new();
+            worktrees_check(&mut checks, &cfg, &usage, free_mb);
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "worktrees");
+            checks.remove(0)
+        };
+        let ok = line("", 12, Some(80 * 1024));
+        assert_eq!(ok.status, Status::Ok);
+        assert_eq!(
+            ok.detail,
+            "12.0 GB in /data/atr-work: 5 pool slots 10.0 GB, 7 task worktrees 2.0 GB; leftovers: 4 worktrees of finished tasks, 9 saved refs; 80.0 GB free"
+        );
+        assert!(ok.hint.is_none());
+
+        // The default limit is 20 GB.
+        let big = line("", 37, Some(80 * 1024));
+        assert_eq!(big.status, Status::Warn);
+        assert!(
+            big.detail.ends_with("(over [gc] warn_size_gb=20)"),
+            "{}",
+            big.detail
+        );
+        let hint = big.hint.unwrap();
+        assert!(
+            hint.contains("atr gc --dry-run") && hint.contains("atr slots"),
+            "{hint}"
+        );
+        assert_eq!(line("warn_size_gb = 0", 37, None).status, Status::Ok);
+        assert_eq!(line("warn_size_gb = 50", 37, None).status, Status::Ok);
+
+        let low = line("min_free_gb = 10", 12, Some(4 * 1024));
+        assert_eq!(low.status, Status::Warn);
+        assert!(
+            low.detail
+                .ends_with("(free space below [gc] min_free_gb=10)"),
+            "{}",
+            low.detail
+        );
+        assert_eq!(line("min_free_gb = 10", 12, None).status, Status::Ok);
+    }
+
+    /// #282: the full doctor run has both lines once a state db exists.
+    #[tokio::test]
+    async fn doctor_has_gc_and_worktrees_lines() {
+        let (dir, mut cfg, path) = mini_cfg("");
+        cfg.state_db = dir.path().join("state.db");
+        cfg.worktree_root = dir.path().join("work");
+        let db = crate::db::Db::open(&cfg.state_db).unwrap();
+        db.meta_set("gc_daily", "2026-12-03").unwrap();
+        drop(db);
+        let report = run(&cfg, &path, false).await;
+        let find = |n: &str| report.checks.iter().find(|c| c.name == n).cloned();
+        let gc = find("gc").expect("gc line");
+        assert_eq!(gc.status, Status::Ok);
+        assert!(gc.detail.starts_with("daily at 03:00"), "{}", gc.detail);
+        assert!(gc.detail.contains("last ran 2026-12-03"), "{}", gc.detail);
+        let trees = find("worktrees").expect("worktrees line");
+        assert_eq!(trees.status, Status::Ok);
+        assert!(
+            trees.detail.contains("0 pool slots") && trees.detail.contains("0 task worktrees"),
+            "{}",
+            trees.detail
+        );
     }
 
     #[test]

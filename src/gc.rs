@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+mod disk;
+mod pool;
+mod task_end;
+
+pub use disk::{below_min, free_mb, human, usage, Usage};
+pub use task_end::{on_task_end, Outcome};
+
 #[derive(Debug, Default, Clone)]
 pub struct GcReport {
     pub worktrees: Vec<String>,
@@ -27,9 +34,61 @@ pub struct GcReport {
     pub task_gc: bool,
     pub tasks: Vec<String>,
     pub skipped_live: Vec<String>,
+    /// `[gc] on_task_end`; empty when the pass did not run.
+    pub ended_how: String,
+    /// Per-task worktrees of finished tasks: clean, work delivered.
+    pub ended: Vec<String>,
+    /// The same after their leftovers were saved: (worktree, leftover ref).
+    pub ended_saved: Vec<(String, String)>,
+    /// Per-task worktrees that stay: (worktree, reason).
+    pub ended_kept: Vec<(String, String)>,
+    /// `[gc] pool_idle_days=7`; empty when the pass did not run.
+    pub pool_how: String,
+    /// Idle pool slots removed.
+    pub pool_removed: Vec<String>,
+    /// Build output removed from pool slots: `<dir> (<size>)`.
+    pub pool_cleaned: Vec<String>,
+    /// Pool slots that stay although gc looked: (slot, reason).
+    pub pool_kept: Vec<(String, String)>,
+    /// Free pool slots used within `pool_idle_days`.
+    pub pool_recent: usize,
+    /// Repositories where `git gc --auto` ran.
+    pub git_gc: Vec<String>,
+    /// Set when free disk space was below `[gc] min_free_gb`.
+    pub low_disk: Option<String>,
 }
 
 impl GcReport {
+    /// True when this run removed (or, in a dry run, would remove) nothing.
+    pub fn nothing_removed(&self) -> bool {
+        self.worktrees.is_empty()
+            && self.ended.is_empty()
+            && self.ended_saved.is_empty()
+            && self.pool_removed.is_empty()
+            && self.pool_cleaned.is_empty()
+            && self.events == 0
+            && self.runs == 0
+            && self.sessions == 0
+            && self.tasks.is_empty()
+    }
+
+    /// What stays, in a few words: `2 worktrees, 3 pool slots`.
+    pub fn kept_summary(&self) -> String {
+        let trees = self.ended_kept.len()
+            + self
+                .skipped_dirty
+                .iter()
+                .chain(&self.skipped_shadow)
+                .filter(|p| !self.ended_kept.iter().any(|(k, _)| &k == p))
+                .count();
+        let slots = self.pool_kept.len() + self.pool_recent;
+        format!(
+            "{trees} worktree{}, {slots} pool slot{}",
+            if trees == 1 { "" } else { "s" },
+            if slots == 1 { "" } else { "s" }
+        )
+    }
+
     pub fn text(&self, dry_run: bool) -> String {
         let verb = if dry_run { "would delete" } else { "deleted" };
         let mut out = if dry_run {
@@ -37,6 +96,25 @@ impl GcReport {
         } else {
             String::from("gc\n")
         };
+        if let Some(low) = &self.low_disk {
+            out.push_str(&format!("{low}\n"));
+        }
+        if !self.ended_how.is_empty() {
+            out.push_str(&format!(
+                "{} {verb} worktrees of finished tasks: {}\n",
+                self.ended_how,
+                self.ended.len() + self.ended_saved.len()
+            ));
+            for p in &self.ended {
+                out.push_str(&format!("  worktree\t{p}\n"));
+            }
+            for (p, r) in &self.ended_saved {
+                out.push_str(&format!("  worktree\t{p}\tleftovers saved as {r}\n"));
+            }
+            for (p, why) in &self.ended_kept {
+                out.push_str(&format!("  keep\t{p}\t{why}\n"));
+            }
+        }
         out.push_str(&format!(
             "{} {verb} worktrees: {}\n",
             self.worktree_how,
@@ -50,6 +128,28 @@ impl GcReport {
         }
         for p in &self.skipped_shadow {
             out.push_str(&format!("  skip shadow-young\t{p}\n"));
+        }
+        if !self.pool_how.is_empty() {
+            out.push_str(&format!(
+                "{} {verb} idle pool slots: {}\n",
+                self.pool_how,
+                self.pool_removed.len()
+            ));
+            for p in &self.pool_removed {
+                out.push_str(&format!("  slot\t{p}\n"));
+            }
+            for p in &self.pool_cleaned {
+                out.push_str(&format!("  build output\t{p}\n"));
+            }
+            for (p, why) in &self.pool_kept {
+                out.push_str(&format!("  keep\t{p}\t{why}\n"));
+            }
+            if self.pool_recent > 0 {
+                out.push_str(&format!("  in use lately\t{} slot(s)\n", self.pool_recent));
+            }
+            for p in &self.git_gc {
+                out.push_str(&format!("  git gc --auto\t{p}\n"));
+            }
         }
         out.push_str(&format!(
             "{} {verb} events: {}\n",
@@ -111,44 +211,90 @@ pub fn run(
     history_older_than: Option<Duration>,
     tasks: Option<&TaskGc>,
 ) -> Result<GcReport> {
+    run_opts(
+        shared,
+        &Opts {
+            dry_run,
+            force,
+            older_than,
+            history_older_than,
+            tasks,
+            free_mb: None,
+        },
+    )
+}
+
+/// One gc run.
+#[derive(Debug, Clone, Default)]
+pub struct Opts<'a> {
+    pub dry_run: bool,
+    /// Remove dirty per-task worktrees past their retention too. Never
+    /// applies to pool slots or to held work.
+    pub force: bool,
+    pub older_than: Option<Duration>,
+    pub history_older_than: Option<Duration>,
+    pub tasks: Option<&'a TaskGc>,
+    /// Free space on the `worktree_root` volume in MB, when the caller
+    /// already knows it. `None` asks the filesystem.
+    pub free_mb: Option<u64>,
+}
+
+pub fn run_opts(shared: &Shared, opts: &Opts) -> Result<GcReport> {
     let mut cfg = shared.config.read().unwrap().clone();
     let worktree_how = retention_how(
         "--older-than",
-        older_than,
+        opts.older_than,
         "worktree_retention",
         cfg.gc.worktree_retention,
     );
     let event_how = retention_how(
         "--history-older-than",
-        history_older_than,
+        opts.history_older_than,
         "event_retention",
         cfg.gc.event_retention,
     );
     let run_how = retention_how(
         "--history-older-than",
-        history_older_than,
+        opts.history_older_than,
         "run_retention",
         cfg.gc.run_retention,
     );
-    if let Some(d) = older_than {
+    if let Some(d) = opts.older_than {
         cfg.gc.worktree_retention = d;
     }
-    if let Some(d) = history_older_than {
+    if let Some(d) = opts.history_older_than {
         cfg.gc.event_retention = d;
         cfg.gc.run_retention = d;
     }
+    let free = opts.free_mb.or_else(|| disk::free_mb(&cfg));
+    let low = disk::below_min(&cfg, free);
     let mut report = run_with(
         &cfg,
         &shared.db,
-        dry_run,
-        force,
+        opts.dry_run,
+        opts.force,
         &crate::service::home_dir(),
-        tasks,
+        opts.tasks,
+        // A hub-only process runs no tasks and owns no worktree.
+        shared.role().runs_tasks(),
+        low.is_some(),
     )?;
     report.worktree_how = worktree_how;
     report.event_how = event_how;
     report.run_how = run_how;
     report.session_files = cfg.gc.session_files;
+    report.low_disk = low.map(|free| {
+        format!(
+            "free space {} is below [gc] min_free_gb={}: build output of every free pool slot goes too",
+            disk::human(free.saturating_mul(1024 * 1024)),
+            cfg.gc.min_free_gb
+        )
+    });
+    if !opts.dry_run && shared.role().runs_tasks() {
+        // The stored size of worktree_root is out of date now: the next
+        // `atr doctor` counts again.
+        disk::forget(&shared.db);
+    }
     Ok(report)
 }
 
@@ -167,6 +313,7 @@ fn retention_how(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_with(
     cfg: &Config,
     db: &Db,
@@ -174,9 +321,19 @@ pub fn run_with(
     force: bool,
     home: &Path,
     tasks: Option<&TaskGc>,
+    trees: bool,
+    low_disk: bool,
 ) -> Result<GcReport> {
     let mut report = GcReport::default();
-    prune_worktrees(cfg, db, dry_run, force, &mut report)?;
+    if trees {
+        if cfg.gc.on_task_end != crate::config::TaskEndGc::Off {
+            report.ended_how = format!("[gc] on_task_end={}", cfg.gc.on_task_end.as_str());
+            task_end::prune(cfg, db, dry_run, &mut report);
+        }
+        prune_worktrees(cfg, db, dry_run, force, &mut report)?;
+        report.pool_how = format!("[gc] pool_idle_days={}", cfg.gc.pool_idle_days);
+        pool::prune(cfg, db, dry_run, low_disk, &mut report)?;
+    }
     report.events = db.prune_events(&cutoff(cfg.gc.event_retention), dry_run)?;
     report.runs = db.prune_runs(&cutoff(cfg.gc.run_retention), dry_run)?;
     if !dry_run {
@@ -264,6 +421,10 @@ pub(crate) fn prune_worktrees(
         }
         if t.shadow && updated > shadow_min {
             report.skipped_shadow.push(dest.display().to_string());
+            continue;
+        }
+        if report.ended.iter().any(|p| Path::new(p) == dest) {
+            // A dry run already listed it as a finished task's clean tree.
             continue;
         }
         if !force && (is_dirty(&dest) || db.pool_slot_holds_work(&t.key, &dest)?) {
@@ -441,18 +602,64 @@ pub async fn daily_loop(shared: Arc<Shared>) {
             let cfg = crate::util::read_or_recover(&shared.config).clone();
             crate::runnerlock::maintain_for(&shared, &cfg);
         }
-        maybe_daily(&shared);
+        // git and the filesystem: off the async threads.
+        let s = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || tick(&s)).await;
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
-fn maybe_daily(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
-    let spec = cfg.gc.daily.trim();
-    if spec.is_empty() {
-        return;
+/// Once a minute: tasks that ended without a run, the disk threshold, and
+/// the daily run.
+fn tick(shared: &Shared) {
+    if shared.role().runs_tasks() {
+        task_end::sweep_recent(shared, task_end::RECENT);
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        if maybe_low_disk(shared, disk::free_mb(&cfg), Timestamp::now()) {
+            return;
+        }
     }
-    let Some((h, m)) = parse_hhmm(spec) else {
+    maybe_daily(shared);
+}
+
+/// Run gc at once when free space is below `[gc] min_free_gb`, with or
+/// without `daily`. At most one such run per [`disk::PRESSURE_EVERY`].
+/// Returns true when gc ran.
+fn maybe_low_disk(shared: &Shared, free_mb: Option<u64>, now: Timestamp) -> bool {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    if !disk::pressure_due(&cfg, &shared.db, free_mb, now) {
+        return false;
+    }
+    disk::note_pressure_run(&shared.db, now);
+    let free = free_mb.unwrap_or(0);
+    tracing::warn!(
+        "gc: free space {} is below [gc] min_free_gb={}; running gc now",
+        disk::human(free.saturating_mul(1024 * 1024)),
+        cfg.gc.min_free_gb
+    );
+    let opts = Opts {
+        free_mb,
+        ..Opts::default()
+    };
+    match run_opts(shared, &opts) {
+        Ok(r) => {
+            log_run("gc (low disk)", &r);
+            let after = disk::free_mb(&cfg);
+            if disk::below_min(&cfg, after).is_some() {
+                tracing::warn!(
+                    "gc: free space is still below [gc] min_free_gb={} after gc; `atr doctor` line `worktrees` shows what holds the disk, `atr slots` what is held",
+                    cfg.gc.min_free_gb
+                );
+            }
+        }
+        Err(e) => tracing::warn!("low-disk gc failed: {e:#}"),
+    }
+    true
+}
+
+fn maybe_daily(shared: &Shared) {
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let Some((h, m)) = cfg.gc.daily_time() else {
         return;
     };
     let (ch, cm) = cfg.display_timezone.now_local_hm();
@@ -465,15 +672,27 @@ fn maybe_daily(shared: &Shared) {
     }
     let _ = shared.db.meta_set("gc_daily", &today);
     match run(shared, false, false, None, None, None) {
-        Ok(r) => tracing::info!("{}", r.text(false).trim()),
+        Ok(r) => log_run("gc daily", &r),
         Err(e) => tracing::warn!("daily gc failed: {e:#}"),
     }
 }
 
-fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
-    let (a, b) = s.split_once(':')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
+/// The log line of an automatic run. A run that removed nothing still says
+/// so, with what a dry run would list as kept, so the log shows that gc ran
+/// and why the disk did not change.
+fn log_run(what: &str, report: &GcReport) {
+    if report.nothing_removed() {
+        tracing::info!(
+            "{what}: nothing to remove (kept {}; `atr gc --dry-run` lists them)",
+            report.kept_summary()
+        );
+    } else {
+        tracing::info!("{what}: {}", report.text(false).trim());
+    }
 }
+
+#[cfg(test)]
+mod tree_tests;
 
 #[cfg(test)]
 mod tests {
@@ -494,6 +713,9 @@ repo_path = "{root}/repo"
 system_prompt_file = "{root}/p.md"
 display_timezone = "UTC"
 [gc]
+# These tests are about the retention rules. `on_task_end` (tree_tests.rs)
+# would remove a finished task's clean tree before retention is asked.
+on_task_end = "off"
 worktree_retention = "1d"
 shadow_min_age = "7d"
 event_retention = "2d"
