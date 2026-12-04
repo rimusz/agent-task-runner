@@ -262,18 +262,39 @@ fn auth_failure(cfg: &crate::config::Config, headers: &HeaderMap) -> Option<Resp
     None
 }
 
+/// The TCP peer, when the listener records it (`serve_app`; a test that
+/// serves a bare `Router` has none).
+type Peer = Option<axum::extract::ConnectInfo<std::net::SocketAddr>>;
+
+fn is_local(headers: &HeaderMap, peer: Peer) -> bool {
+    crate::dashboard::is_local(headers, peer.map(|p| p.0))
+}
+
+/// Serve `app` so that its handlers see who connected: a local-only page
+/// then checks the connection, not only the `Host` header.
+pub async fn serve_app(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+}
+
 async fn dashboard_page(
     State(shared): State<Arc<Shared>>,
-    headers: axum::http::HeaderMap,
+    peer: Peer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    crate::dashboard::page(&shared, &headers).await
+    let local = is_local(&headers, peer);
+    crate::dashboard::page(shared, local).await
 }
 
 async fn machine_page(
     State(shared): State<Arc<Shared>>,
-    headers: axum::http::HeaderMap,
+    peer: Peer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    crate::dashboard::machine(&shared, &headers).await
+    crate::dashboard::machine(&shared, is_local(&headers, peer)).await
 }
 
 async fn hub_json(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
@@ -283,9 +304,11 @@ async fn hub_json(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
 async fn dashboard_json(
     State(shared): State<Arc<Shared>>,
     uri: axum::http::Uri,
-    headers: axum::http::HeaderMap,
+    peer: Peer,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    crate::dashboard::json(shared, uri.query(), &headers).await
+    let local = is_local(&headers, peer);
+    crate::dashboard::json(shared, uri.query(), local).await
 }
 
 async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
@@ -939,8 +962,9 @@ cli = "/bin/true"
     async fn listen(shared: Arc<Shared>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // As `atr serve` does: handlers see who connected.
         tokio::spawn(async move {
-            axum::serve(listener, router(shared)).await.ok();
+            serve_app(listener, router(shared)).await.ok();
         });
         format!("http://{addr}")
     }
@@ -1247,20 +1271,86 @@ token_file = "{token}"
         assert!(s.hub_view.snapshot()["gone"].error.contains("GET http://"));
     }
 
+    /// #242: a worker serves its own small page to this machine, 404s the
+    /// full page, and keeps what the hub reads.
     #[tokio::test(flavor = "multi_thread")]
-    async fn worker_role_serves_status_and_no_dashboard() {
+    async fn worker_role_serves_its_small_page_locally_and_no_full_dashboard() {
         let dir = tempfile::tempdir().unwrap();
-        let s = shared(dir.path(), "");
+        // No host gate: under a loaded test run the page would say `Busy`.
+        let s = shared(dir.path(), "[host]\nenabled = false\n");
         s.role.set(crate::app::Role::Worker).unwrap();
+        s.config.write().unwrap().display_timezone =
+            crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();
+        s.db.upsert_task("app-8", "app", Some(8)).unwrap();
+        crate::dashboard::mark_started();
         let base = listen(s.clone()).await;
-        for path in ["", "machine", "dashboard.json", "hub.json"] {
+
+        // The small page, on loopback.
+        let r = ureq::get(&format!("{base}/")).call().unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.content_type().starts_with("text/html"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        let csp = r.header("content-security-policy").unwrap().to_string();
+        assert!(csp.starts_with("default-src 'none'"), "{csp}");
+        let page = r.into_string().unwrap();
+        for want in [
+            "<title>atr worker ",
+            "<span class=\"pill ok\">Up</span>",
+            "<span class=\"note\">idle</span>",
+            " UTC (",
+            " Dubai)",
+            &format!("<dt>atr version</dt><dd>{}</dd>", crate::VERSION),
+            "<dt>Running since</dt>",
+            "<dt>Load</dt>",
+            "<dt>Memory</dt>",
+            "<dt>Slots</dt>",
+            "<dt>Last heartbeat to the hub</dt><dd class=\"muted\">this machine does not report to a hub</dd>",
+            "<h2>Running now</h2>",
+            "Nothing is running.",
+            "1 task is waiting to start.",
+            "The queue, usage and logs are on the hub dashboard.",
+        ] {
+            assert!(page.contains(want), "missing {want:?} in\n{page}");
+        }
+        // No queue, no task names, no script, no JSON, no way to the full page.
+        for banned in [
+            "app-8",
+            "queued",
+            "<script",
+            "{\"",
+            "/machine",
+            "dashboard.json",
+        ] {
+            assert!(!page.contains(banned), "{banned:?} in\n{page}");
+        }
+
+        // Through Tailscale Serve (or any proxy) there is no page at all.
+        let (code, body) = status_body(
+            ureq::get(&format!("{base}/"))
+                .set("X-Forwarded-For", "100.64.0.9")
+                .call()
+                .unwrap_err(),
+        );
+        assert_eq!(code, 404);
+        assert!(body.contains("on the machine itself only"), "{body}");
+        assert!(!body.contains("<html"), "{body}");
+        let err = ureq::get(&format!("{base}/"))
+            .set("Tailscale-User-Login", "a@example.com")
+            .call()
+            .unwrap_err();
+        assert_eq!(status(err), 404);
+
+        // The full page and its data: 404, on loopback too.
+        for path in ["machine", "dashboard.json", "hub.json"] {
             let (code, body) =
                 status_body(ureq::get(&format!("{base}/{path}")).call().unwrap_err());
             assert_eq!(code, 404, "{path}");
-            if path.is_empty() {
+            if path == "machine" {
                 assert!(body.contains("open the hub dashboard"), "{body}");
             }
+            assert_eq!(proxied(&format!("{base}/{path}")), 404, "proxied {path}");
         }
+
         // What the hub reads stays: version, tasks, compute, slots.
         let st: serde_json::Value = ureq::get(&format!("{base}/status"))
             .call()
@@ -1280,15 +1370,42 @@ token_file = "{token}"
             200
         );
 
-        // Opt in: the page comes back, on the machine itself only.
+        // Opt in: the full page comes back at /machine, on the machine itself
+        // only. `/` stays the small page, now with a way to the full one.
         s.config.write().unwrap().dashboard.worker_page = true;
         for path in ["", "machine", "dashboard.json"] {
             let r = ureq::get(&format!("{base}/{path}")).call().unwrap();
             assert_eq!(r.status(), 200, "{path}");
             assert_eq!(proxied(&format!("{base}/{path}")), 404, "proxied {path}");
         }
+        let small = ureq::get(&format!("{base}/"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(small.contains("<title>atr worker ") && small.contains("href=\"/machine\""));
+        let full = ureq::get(&format!("{base}/machine"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(full.contains("dashboard.json") && !full.contains("<title>atr worker "));
         let err = ureq::get(&format!("{base}/hub.json")).call().unwrap_err();
         assert_eq!(status(err), 404);
+
+        // `[dashboard] enabled = false` turns the small page off as well.
+        s.config.write().unwrap().dashboard.enabled = false;
+        for path in ["", "machine", "dashboard.json"] {
+            let err = ureq::get(&format!("{base}/{path}")).call().unwrap_err();
+            assert_eq!(status(err), 404, "{path}");
+        }
+        assert_eq!(
+            ureq::get(&format!("{base}/status"))
+                .call()
+                .unwrap()
+                .status(),
+            200
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

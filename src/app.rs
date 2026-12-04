@@ -1172,11 +1172,9 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
             cfg.dashboard.bind,
             port
         ),
-        crate::dashboard::Surface::MachineLocal => {
-            tracing::info!("worker page http://127.0.0.1:{port}/ (local only)")
-        }
-        crate::dashboard::Surface::Off if role == Role::Worker => tracing::info!(
-            "no dashboard in the worker role; /status stays for the hub ([dashboard] worker_page = true keeps a local page)"
+        crate::dashboard::Surface::Worker { full } => tracing::info!(
+            "worker page http://127.0.0.1:{port}/ (local only{}); /status stays for the hub",
+            if full { ", full page at /machine" } else { "" }
         ),
         crate::dashboard::Surface::Off => {}
     }
@@ -1202,7 +1200,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
             Ok(extra_l) => {
                 let dash = shared.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = axum::serve(extra_l, crate::http::dashboard_only(dash)).await {
+                    if let Err(e) = http::serve_app(extra_l, http::dashboard_only(dash)).await {
                         tracing::warn!("dashboard bind: {e:#}");
                     }
                 });
@@ -1235,7 +1233,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     tracing::info!(?role, "atr serve role");
     let _stop = ServeShutdown(shared.clone());
     tokio::select! {
-        r = axum::serve(listener, http::router(http)) => r?,
+        r = http::serve_app(listener, http::router(http)) => r?,
         _ = gated(role.runs_tasks(), scheduler::reconcile_loop(rec)) => {}
         _ = gated(role.runs_tasks(), scheduler::scheduler_loop(sched)) => {}
         _ = gated(role.runs_tasks(), crate::github::poll_loop(gh)) => {}
@@ -1296,7 +1294,7 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let (_cfg, listener, addr) = prepare_serve(&shared, false).await?;
     let http = shared.clone();
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, http::router(http)).await {
+        if let Err(e) = http::serve_app(listener, http::router(http)).await {
             tracing::error!("http: {e:#}");
         }
     });

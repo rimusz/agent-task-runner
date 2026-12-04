@@ -23,7 +23,7 @@ flowchart LR
 - **Hub**: one atr process. Reads intake labels, picks a named worker, writes its label, then follows that worker's `/status`. It has no LLM, runs no tasks and holds no worker token. It can also own the provider class lists and the repo list for every machine ([Shared config](#shared-config)).
 - **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub, and with `[hub_report]` pushes task reports (queued, started, finished, failed) and a heartbeat to it.
 - **Single host**: the same two services on one machine. `atr service install` sets up the hub (`dev.atr.hub` / `atr-hub.service`) and the worker (`dev.atr.serve` / `atr.service`) there too; the hub reaches its worker on loopback. One process that is both is `atr service install --role both`, or `atr serve` run by hand (default `--role both`).
-- **One dashboard**: the hub's page shows every machine, every task and provider usage, built from the same `/status` reads. Workers serve no page of their own. See [Hub dashboard](#hub-dashboard).
+- **One dashboard**: the hub's page shows every machine, every task and provider usage, built from the same `/status` reads. A worker keeps only a small page of its own, for someone at that machine ([HUB.md](HUB.md#the-workers-own-page)). See [Hub dashboard](#hub-dashboard).
 - **Why two services**: the hub runs as `atr serve --role hub` (no scheduler, no GitHub polling of its own, no task runner) and each worker as `--role worker`. A hub fix or restart then never waits for a runner to go idle.
 
 ### Assignment, ack, reassign
@@ -60,7 +60,7 @@ atr service install --role worker   # launchd (macOS) or systemd --user (Linux),
 tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status
 ```
 
-Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`. That one path is all the hub needs: assignment, the ack, outcomes and the hub dashboard all come from it. `--role worker` writes `ATR_ROLE` = `worker` into the service, so the machine serves no dashboard at all; what each role serves is in [Who serves what](#who-serves-what).
+Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`. That one path is all the hub needs: assignment, the ack, outcomes and the hub dashboard all come from it. `--role worker` writes `ATR_ROLE` = `worker` into the service, so the machine serves no dashboard on the tailnet: only the worker's own small page, at `http://127.0.0.1:7420/` on the machine itself. What each role serves is in [Who serves what](#who-serves-what).
 
 A worker that already runs `tailscale serve --bg --https=443 http://127.0.0.1:7420` (the whole port) keeps working. To narrow it: `tailscale serve --https=443 off`, then the `--set-path /status` command above, then `tailscale serve status` (it must list `/status` only) and `atr worker list` on the hub.
 
@@ -131,7 +131,7 @@ What `atr service install` writes (do not copy plists by hand):
 | `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
 | `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
 | `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
-| `[dashboard] worker_page` | `false` | `--role worker` only: keep this machine's own page, answered on the machine itself only. |
+| `[dashboard] worker_page` | `false` | `--role worker` only: keep this machine's full page at `/machine`, answered on the machine itself only. The worker's own small page at `/` needs no setting. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
 | `atr serve --import-history` | off | Hub, one start only: adopt the tasks the workers already show, and wake for them, instead of recording them as history. See [HUB.md](HUB.md#first-start-on-a-new-state-db). |
 
@@ -236,11 +236,11 @@ The data is `GET /hub.json` on the hub (404 anywhere else). The page and that UR
 | Process | `/` | `/machine` | `/dashboard.json` | `/status` |
 |---|---|---|---|---|
 | Hub (`[hub] enabled`, role `hub` or `both`) | hub dashboard | this machine's own page, only when opened on the machine itself | yes | yes |
-| Worker (`--role worker`) | 404 | 404 | 404 | yes |
-| Worker with `[dashboard] worker_page = true` | this machine's page, only on the machine itself | same | only on the machine itself | yes |
+| Worker (`--role worker`) | the [worker's own small page](HUB.md#the-workers-own-page), only on the machine itself | 404 | 404 | yes |
+| Worker with `[dashboard] worker_page = true` | the worker's own small page, only on the machine itself | this machine's full page, only on the machine itself | only on the machine itself | yes |
 | Plain atr (no hub, role `both`) | this machine's page, as before | same page | yes | yes |
 
-"On the machine itself" means a request to `127.0.0.1` that did not come through a proxy: a request that arrives through Tailscale Serve (it carries `X-Forwarded-For` and the tailnet `Host`) gets 404, and a worker never opens the extra `[dashboard] bind` listener. That is a guard against showing the page by accident, not a login; the tailnet and the `--set-path /status` rule are what limit who can reach a worker.
+"On the machine itself" means a request to `127.0.0.1`, made from that machine, that did not come through a proxy: a request that arrives through Tailscale Serve (it carries `X-Forwarded-For` and the tailnet `Host`) gets 404, so does a connection from another machine whatever `Host` it sends, and a worker never opens the extra `[dashboard] bind` listener. That is a guard against showing the page by accident, not a login; the tailnet and the `--set-path /status` rule are what limit who can reach a worker.
 
 `POST /hub/report` (a worker's pushed report) is answered only by an atr with `[hub] enabled`; any other atr answers 404. Workers on other hosts reach it at the same tailnet address as the hub dashboard.
 
@@ -250,7 +250,7 @@ The data is `GET /hub.json` on the hub (404 anywhere else). The page and that UR
 
 1. Upgrade the workers, then the hub ([Upgrade order](#upgrade-order)).
 2. Open the hub's page and check that every machine has a card with a recent heartbeat.
-3. On each worker host run `atr service install --role worker` (it writes `ATR_ROLE` = `worker` into the service and reloads it when idle). Its page is gone; `curl http://127.0.0.1:7420/status` still answers.
+3. On each worker host run `atr service install --role worker` (it writes `ATR_ROLE` = `worker` into the service and reloads it when idle). Its full page is gone: `http://127.0.0.1:7420/` on that host is now the worker's own small page, and `curl http://127.0.0.1:7420/status` still answers.
 4. On each worker host narrow Tailscale Serve to `/status` (commands under [Worker](#worker-every-host-that-runs-tasks)).
 5. A host that is hub and worker in one process (role `both`) shows the hub dashboard at `/`; its own page is `http://127.0.0.1:<port>/machine` on that host.
 
@@ -355,7 +355,9 @@ Mixed versions are fine during an upgrade. A worker that reports to a hub older 
 | A new hub says nothing about a lane that was already on a worker | Intended. On a new `state_db` the hub records what each worker already shows as history (log: `hub: first read of this worker; …`) and follows a recorded task only once its status changes. To adopt the existing tasks, start the hub once with `--import-history` ([HUB.md](HUB.md#first-start-on-a-new-state-db)). |
 | Hub does not start: `config has no [[provider]] entries; order must be set in TOML` | Every atr config needs at least one `[[provider]]`, the hub's too, even though a hub runs no tasks. Copy the `[[provider]]` tables from a worker config into the hub config. |
 | A machine's card says `Down` | The hub could not read its `/status`. **Details** on the card shows the error. From the hub host: `curl <status_url>`. Check the worker service is running and `tailscale serve status` on the worker lists `/status`. |
-| A worker answers 404 at `/` | Intended in `--role worker`: open the hub dashboard. For a local page on that machine set `[dashboard] worker_page = true` and open `http://127.0.0.1:<port>/` there. |
+| A worker answers 404 at `/` | Intended for a request from another machine or through Tailscale Serve: open the hub dashboard. The worker's own small page answers only `http://127.0.0.1:<port>/` on that machine ([HUB.md](HUB.md#the-workers-own-page)). 404 there too: `[dashboard] enabled = false` is set, or the atr is older than this page. |
+| A worker answers 404 at `/machine` | Intended: the queue, usage and logs are on the hub dashboard. For this machine's full page set `[dashboard] worker_page = true` and open `http://127.0.0.1:<port>/machine` there. |
+| A worker's own page never says `Draining` | The word comes from the hub's answer to the worker's report: the worker needs `[hub_report]`, and the hub must be this version or newer. It changes at the next heartbeat (default `30s`). |
 | `/machine` answers 404 on the hub | It answers only on the hub host itself (`http://127.0.0.1:<port>/machine`), never through Tailscale Serve. |
 | Hub page shows this machine's old page | The process is not a hub: `[hub] enabled = true` is missing, or it runs with `--role worker`. |
 | No usage bars for a provider | That CLI reports no plan usage (listed under "No usage numbers for"), the worker runs an older atr, or `ATR_PLAN_USAGE=off` is set there. Numbers appear a few minutes after the first read. |

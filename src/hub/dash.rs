@@ -204,9 +204,11 @@ pub struct Input<'a> {
 
 // ------------------------------------------------------------------ time
 
-struct When<'a> {
-    tz: &'a DisplayTz,
-    now: Timestamp,
+/// Times as the pages show them. Shared with the worker's own page
+/// (`crate::worker_page`), so both read the same.
+pub(crate) struct When<'a> {
+    pub(crate) tz: &'a DisplayTz,
+    pub(crate) now: Timestamp,
 }
 
 /// `Asia/Dubai` -> `Dubai`; `None` for UTC (nothing to add in brackets).
@@ -244,7 +246,7 @@ pub fn span_text(secs: i64) -> String {
 
 impl When<'_> {
     /// `11:05 UTC (15:05 Dubai)`; the UTC date goes in front when it is not today.
-    fn stamp(&self, t: Timestamp) -> String {
+    pub(crate) fn stamp(&self, t: Timestamp) -> String {
         let utc = t.to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let today = self.now.to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let date = if utc.date() == today.date() {
@@ -260,11 +262,11 @@ impl When<'_> {
         s
     }
 
-    fn secs_since(&self, t: Timestamp) -> i64 {
+    pub(crate) fn secs_since(&self, t: Timestamp) -> i64 {
         (self.now - t).as_secs().max(0)
     }
 
-    fn ago(&self, t: Timestamp) -> String {
+    pub(crate) fn ago(&self, t: Timestamp) -> String {
         let s = self.secs_since(t);
         if s < 5 {
             "just now".into()
@@ -288,11 +290,11 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     crate::status::first_line(text, max)
 }
 
-fn http_url(u: &str) -> Option<&str> {
+pub(crate) fn http_url(u: &str) -> Option<&str> {
     let u = u.trim();
     (u.starts_with("https://") || u.starts_with("http://")).then_some(u)
 }
@@ -369,7 +371,7 @@ fn lane_word(lane: &str) -> &'static str {
     }
 }
 
-fn key_lane(key: &str) -> &'static str {
+pub(crate) fn key_lane(key: &str) -> &'static str {
     if key.ends_with("-ios") || key.contains("-ios-r") {
         "iOS"
     } else if key.ends_with("-android") || key.contains("-android-r") {

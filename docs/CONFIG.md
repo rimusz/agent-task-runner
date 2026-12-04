@@ -339,14 +339,14 @@ What `/` shows depends on the process:
 |---|---|---|
 | Plain atr (no hub, `atr serve` or `--role both`) | this machine's page | `/` (and `/machine`), as before |
 | Hub (`[hub] enabled = true`, role `hub` or `both`) | the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (data: `GET /hub.json`) | `/machine`, answered only on the machine itself |
-| Worker (`atr serve --role worker` / `ATR_ROLE=worker`) | 404 | off; `/status` still answers for the hub |
+| Worker (`atr serve --role worker` / `ATR_ROLE=worker`) | the [worker's own small page](HUB.md#the-workers-own-page), answered only on the machine itself | off (`/machine` is 404); `/status` still answers for the hub |
 
 ```toml
 [dashboard]
 worker_page = true   # default false; --role worker only
 ```
 
-`worker_page = true` keeps a worker's own page (and its `/dashboard.json`), answered only on the machine itself: a loopback request that did not pass a proxy. A request that came through Tailscale Serve gets 404, and a worker ignores a non-loopback `bind` (it logs a warning). The key does nothing in the other roles. `enabled = false` turns every page off in every role, the hub dashboard included.
+A worker's own small page at `/` (name, up or draining, version, load and memory, slots, what runs now, last heartbeat to the hub) is on by default and needs no key. `worker_page = true` also keeps this machine's full page on a worker, at `/machine` (with its `/dashboard.json`). Both are answered only on the machine itself: a request from this machine to `127.0.0.1` that did not pass a proxy. A request that came through Tailscale Serve gets 404, and a worker ignores a non-loopback `bind` (it logs a warning). The key does nothing in the other roles. `enabled = false` turns every page off in every role, the hub dashboard and the worker's small page included.
 
 When `listen` is loopback, atr rejects a `Host` header that is not `localhost`, `127.0.0.1`, or `::1` (DNS rebinding). Tailscale Serve still connects to loopback and sets `Host` to this machine's MagicDNS name. That exact `*.ts.net` name (from `tailscale status --json`, field `Self.DNSName`) is allowed. Any other proxy name must be listed exactly, with no wildcard:
 

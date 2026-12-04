@@ -318,11 +318,15 @@ pub fn plan(pair: &Pair, port_free: impl Fn(&str) -> bool) -> Result<Plan> {
         // Same in the hub's copy, where the labels are not polled at all:
         // `atr doctor` on hub.toml would warn about a leftover intake label.
         strip_intake_labels(&mut hub, &cfg, &own);
-    } else if cfg.dashboard.enabled && !cfg.dashboard.worker_page {
-        // A host that never ran a hub loses nothing it had: its own page stays
-        // at the same address, on the machine itself.
-        set(&mut worker, "dashboard", "worker_page", true);
-        notes.push("worker: [dashboard] worker_page = true (this machine's page stays on its port, local only)".into());
+    }
+    // Nothing to write for the worker's page (#242): every worker serves its
+    // own small page at `/`, on the machine itself only. The queue, usage and
+    // logs are the hub's page from here on.
+    // (A `listen` on one other address has no loopback side to serve it.)
+    if cfg.dashboard.enabled && local_host(&host) == "127.0.0.1" {
+        notes.push(format!(
+            "worker: http://127.0.0.1:{port}/ is now this worker's own small page, on this machine only; the full dashboard is the hub's, http://{hub_listen}/"
+        ));
     }
     let hub_url = format!("http://{hub_listen}");
     if cfg.hub_report.hub_url.trim().is_empty() {
@@ -966,7 +970,16 @@ label = "atr:go"
         assert!(crate::config::valid_repo_name(&plan.worker_name));
         let w = parse_config_toml(&plan.worker_text).unwrap();
         assert!(!w.hub.enabled);
-        assert!(w.dashboard.worker_page, "its own page stays on its port");
+        // #242: the worker's own small page needs no setting, and the full
+        // page is the hub's, so the installer does not turn `worker_page` on.
+        assert!(w.dashboard.enabled && !w.dashboard.worker_page);
+        assert!(
+            plan.notes.iter().any(|n| n.contains(
+                "http://127.0.0.1:7420/ is now this worker's own small page, on this machine only"
+            ) && n.contains("http://127.0.0.1:7422/")),
+            "{:?}",
+            plan.notes
+        );
         assert_eq!(w.hub_report.worker, plan.worker_name);
         assert_eq!(w.hub_report.hub_url, "http://127.0.0.1:7422");
     }

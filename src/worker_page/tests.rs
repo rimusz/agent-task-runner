@@ -1,0 +1,440 @@
+use super::*;
+use serde_json::json;
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+fn dubai() -> DisplayTz {
+    DisplayTz::parse("Asia/Dubai").unwrap()
+}
+
+/// A worker's `/status`, with only what the page reads.
+fn status() -> Value {
+    json!({
+        "version": "0.1.76",
+        "intake_paused": false,
+        "github_auth": {"level": "ok"},
+        "running": ["app-7-ios"],
+        "tasks": [],
+        "groups": {
+            "running": [
+                {"key": "app-7-ios", "status": "running", "title": "Add the widget",
+                 "repo": "app", "issue": 7, "elapsed_s": 750,
+                 "issue_url": "https://github.com/acme/app/issues/7"},
+            ],
+            "waiting": [
+                {"key": "app-8", "status": "queued", "title": "Second thing", "repo": "app", "issue": 8},
+                {"key": "app-9", "status": "held", "title": "Third thing", "repo": "app", "issue": 9},
+                {"key": "cli-chat", "status": "queued", "title": ""},
+            ],
+            "failing": [
+                {"key": "app-3", "status": "failed", "title": "An old failure", "repo": "app", "issue": 3},
+            ],
+            "done": [],
+        },
+        "host": {
+            "waiting": "",
+            "compute": {"cores": 10, "load1": 4.5, "available_memory_mb": 22528, "total_memory_mb": 49152},
+            "slots": {
+                "total": {"inflight": 1, "max": 4},
+                "coding": {"inflight": 0, "max": 2},
+                "testing": {"inflight": 1, "max": 1},
+                "research": {"inflight": 0, "max": 0},
+            },
+        },
+    })
+}
+
+fn link(last_ok: &str) -> Link {
+    Link {
+        target: "http://127.0.0.1:7421/hub/report".into(),
+        worker: "mini".into(),
+        last_ok: last_ok.into(),
+        ..Link::default()
+    }
+}
+
+struct Case {
+    status: Value,
+    link: Option<Link>,
+    full_page: bool,
+}
+
+impl Case {
+    fn new() -> Self {
+        Self {
+            status: status(),
+            link: Some(link("2026-12-04T11:04:48Z")),
+            full_page: false,
+        }
+    }
+
+    fn view(&self) -> View {
+        let tz = dubai();
+        build(&Input {
+            now: at("2026-12-04T11:05:00Z"),
+            tz: &tz,
+            host: "Mac-mini.local",
+            status: &self.status,
+            link: self.link.as_ref(),
+            interval_secs: 30,
+            started: Some(at("2026-12-04T09:00:00Z")),
+            full_page: self.full_page,
+        })
+    }
+}
+
+fn fact(v: &View, label: &str) -> String {
+    v.facts
+        .iter()
+        .find(|(l, _)| *l == label)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| panic!("no {label:?} in {:?}", v.facts))
+}
+
+#[test]
+fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
+    let v = Case::new().view();
+    assert_eq!(v.name, "mini", "the name the hub knows it by");
+    assert_eq!((v.word, v.level, v.note.as_str()), ("Up", "ok", "working"));
+    assert_eq!(v.as_of, "11:05 UTC (15:05 Dubai)");
+    assert_eq!(
+        v.facts.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+        vec![
+            "Computer",
+            "atr version",
+            "Running since",
+            "Load",
+            "Memory",
+            "Slots",
+            "Its hub"
+        ]
+    );
+    assert_eq!(fact(&v, "Computer"), "Mac-mini.local");
+    assert_eq!(fact(&v, "atr version"), "0.1.76");
+    assert_eq!(
+        fact(&v, "Running since"),
+        "09:00 UTC (13:00 Dubai), 2 h 5 min ago"
+    );
+    assert_eq!(fact(&v, "Load"), "45% (4.5 on 10 cores)");
+    assert_eq!(fact(&v, "Memory"), "22 of 48 GB free");
+    assert_eq!(
+        fact(&v, "Slots"),
+        "1 of 4 in use (coding 0 of 2, testing 1 of 1)"
+    );
+    assert_eq!(fact(&v, "Its hub"), "http://127.0.0.1:7421");
+    assert_eq!(
+        v.heartbeat,
+        Line {
+            text: "12 s ago, at 11:04 UTC (15:04 Dubai)".into(),
+            level: "ok"
+        }
+    );
+    assert_eq!(
+        v.running,
+        vec![Running {
+            title: "Add the widget".into(),
+            what: "app #7 · iOS".into(),
+            since: "12 min".into(),
+            url: "https://github.com/acme/app/issues/7".into(),
+        }]
+    );
+    assert_eq!(v.more_running, 0);
+    // Tasks that wait are counts, never a list; a chat turn is not a task.
+    assert_eq!((v.waiting, v.held), (1, 1));
+}
+
+#[test]
+fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
+    let page = render(&Case::new().view());
+    for want in [
+        "<title>atr worker mini</title>",
+        "<h1>mini</h1>",
+        "<span class=\"pill ok\">Up</span>",
+        "As of 11:05 UTC (15:05 Dubai). This page reloads every 10 seconds.",
+        "<dt>Slots</dt><dd>1 of 4 in use (coding 0 of 2, testing 1 of 1)</dd>",
+        "<dt>Last heartbeat to the hub</dt><dd class=\"ok\">12 s ago, at 11:04 UTC (15:04 Dubai)</dd>",
+        "<h2>Running now</h2>",
+        "<a href=\"https://github.com/acme/app/issues/7\" rel=\"noreferrer noopener\">Add the widget</a>",
+        "<div class=\"sub\">app #7 · iOS · for 12 min</div>",
+        "<p class=\"note\">1 task is waiting to start; 1 task is on hold.</p>",
+        "The queue, usage and logs are on the hub dashboard.",
+        "<meta http-equiv=\"refresh\" content=\"10\">",
+    ] {
+        assert!(page.contains(want), "missing {want:?} in\n{page}");
+    }
+    // Nothing of the queue, of finished or failed work, or of how atr names
+    // and stores things.
+    for banned in [
+        "Second thing",
+        "Third thing",
+        "An old failure",
+        "app-7-ios",
+        "app-8",
+        "queued",
+        "held",
+        "failed",
+        "inflight",
+        "elapsed_s",
+        "github_auth",
+        "{\"",
+        "\":",
+        "<script",
+        "/machine",
+        "/dashboard.json",
+    ] {
+        assert!(!page.contains(banned), "{banned:?} in\n{page}");
+    }
+}
+
+#[test]
+fn draining_comes_from_the_hub_and_wins_over_everything_else() {
+    let mut c = Case::new();
+    c.link.as_mut().unwrap().drain = Some(true);
+    c.status["intake_paused"] = json!(true);
+    let v = c.view();
+    assert_eq!(
+        (v.word, v.level, v.note.as_str()),
+        (
+            "Draining",
+            "info",
+            "finishing its work; the hub gives it nothing new"
+        )
+    );
+    assert!(render(&v).contains("<span class=\"pill info\">Draining</span>"));
+    // The hub says "not draining", or never said: not draining.
+    for drain in [Some(false), None] {
+        let mut c = Case::new();
+        c.link.as_mut().unwrap().drain = drain;
+        assert_eq!(c.view().word, "Up", "{drain:?}");
+    }
+}
+
+#[test]
+fn other_states_read_as_they_do_on_the_hub_dashboard() {
+    let mut c = Case::new();
+    c.status["groups"]["running"] = json!([]);
+    let v = c.view();
+    assert_eq!((v.word, v.note.as_str()), ("Up", "idle"));
+    assert!(render(&v).contains("Nothing is running."));
+
+    c.status["host"]["waiting"] = json!("load 12.0 > 8.0");
+    let v = c.view();
+    assert_eq!(
+        (v.word, v.level, v.note.as_str()),
+        (
+            "Busy",
+            "ok",
+            "under heavy load; new work waits until it calms down"
+        )
+    );
+    c.status["intake_paused"] = json!(true);
+    let v = c.view();
+    assert_eq!(
+        (v.word, v.level, v.note.as_str()),
+        ("Paused", "info", "new work is paused on this machine")
+    );
+    c.status["github_auth"]["level"] = json!("fail");
+    let v = c.view();
+    assert_eq!(
+        (v.word, v.level, v.note.as_str()),
+        (
+            "Needs attention",
+            "warn",
+            "GitHub sign-in is failing on this machine"
+        )
+    );
+}
+
+#[test]
+fn the_heartbeat_line_says_never_late_failing_and_no_hub() {
+    let text = |c: &Case| (c.view().heartbeat.text, c.view().heartbeat.level);
+    let mut c = Case::new();
+    c.link = Some(link(""));
+    assert_eq!(text(&c), ("nothing sent yet".to_string(), "muted"));
+
+    // Three missed 30 s heartbeats (at least 90 s) is late.
+    c.link = Some(link("2026-12-04T11:03:30Z"));
+    assert_eq!(text(&c).1, "ok", "90 s is not late yet");
+    c.link = Some(link("2026-12-04T10:55:00Z"));
+    assert_eq!(
+        text(&c),
+        (
+            "late: 10 min ago, at 10:55 UTC (14:55 Dubai)".to_string(),
+            "warn"
+        )
+    );
+
+    // The last report failed: say so, with the last one that got through.
+    let mut failing = link("2026-12-03T22:10:00Z");
+    failing.last_error =
+        "POST http://127.0.0.1:7421/hub/report: connection refused\nsecond line".into();
+    failing.failures = 4;
+    c.link = Some(failing.clone());
+    assert_eq!(
+        text(&c),
+        (
+            "the hub is not answering; it last answered 12 h 55 min ago, at Dec 3 22:10 UTC (02:10 Dubai)".to_string(),
+            "fail"
+        )
+    );
+    // The error has a row of its own, first line only.
+    assert_eq!(
+        c.view().heartbeat_why,
+        "POST http://127.0.0.1:7421/hub/report: connection refused"
+    );
+    let page = render(&c.view());
+    assert!(
+        page.contains("<dt>Why the last report failed</dt><dd class=\"muted\">POST http://127.0.0.1:7421/hub/report: connection refused</dd>"),
+        "{page}"
+    );
+    failing.last_ok.clear();
+    c.link = Some(failing);
+    assert_eq!(
+        text(&c),
+        ("the hub has not answered yet".to_string(), "fail")
+    );
+    // No failure, no such row.
+    assert!(Case::new().view().heartbeat_why.is_empty());
+    assert!(!render(&Case::new().view()).contains("Why the last report failed"));
+
+    // No hub set: the machine goes by its own name and says so.
+    c.link = None;
+    let v = c.view();
+    assert_eq!(v.name, "Mac-mini.local");
+    assert_eq!(
+        (v.heartbeat.text.as_str(), v.heartbeat.level),
+        ("this machine does not report to a hub", "muted")
+    );
+    assert!(v
+        .facts
+        .iter()
+        .all(|(l, _)| *l != "Computer" && *l != "Its hub"));
+}
+
+#[test]
+fn a_utc_display_zone_adds_nothing_in_brackets() {
+    let tz = DisplayTz::parse("UTC").unwrap();
+    let st = status();
+    let v = build(&Input {
+        now: at("2026-12-04T11:05:00Z"),
+        tz: &tz,
+        host: "box",
+        status: &st,
+        link: None,
+        interval_secs: 30,
+        started: None,
+        full_page: false,
+    });
+    assert_eq!(v.as_of, "11:05 UTC");
+    assert!(v.facts.iter().all(|(l, _)| *l != "Running since"));
+}
+
+#[test]
+fn slots_and_compute_read_sensibly_when_the_machine_reports_less() {
+    let mut c = Case::new();
+    // No total limit: the kinds that have one.
+    c.status["host"]["slots"]["total"] = json!({"inflight": 1, "max": 0});
+    assert_eq!(
+        fact(&c.view(), "Slots"),
+        "in use: coding 0 of 2, testing 1 of 1"
+    );
+    // Research has a limit of its own, outside the total.
+    c.status["host"]["slots"]["research"] = json!({"inflight": 2, "max": 3});
+    assert_eq!(
+        fact(&c.view(), "Slots"),
+        "in use: coding 0 of 2, testing 1 of 1; research 2 of 3"
+    );
+    c.status["host"]["slots"]["total"] = json!({"inflight": 1, "max": 4});
+    assert_eq!(
+        fact(&c.view(), "Slots"),
+        "1 of 4 in use (coding 0 of 2, testing 1 of 1); research 2 of 3"
+    );
+    c.status["host"]["slots"] = json!({"research": {"inflight": 0, "max": 3}});
+    assert_eq!(fact(&c.view(), "Slots"), "research 0 of 3");
+    // Research without a limit shows only while some runs.
+    c.status["host"]["slots"] = json!({
+        "total": {"inflight": 0, "max": 4},
+        "research": {"inflight": 1, "max": 0},
+    });
+    assert_eq!(fact(&c.view(), "Slots"), "0 of 4 in use; research 1");
+    c.status["host"]["slots"]["research"]["inflight"] = json!(0);
+    assert_eq!(fact(&c.view(), "Slots"), "0 of 4 in use");
+    // No limit at all.
+    c.status["host"]["slots"] = json!({});
+    assert_eq!(fact(&c.view(), "Slots"), "1 in use, no limit set");
+    // One core, and memory the host could not read.
+    c.status["host"]["compute"] = json!({"cores": 1, "load1": 0.25});
+    assert_eq!(fact(&c.view(), "Load"), "25% (0.2 on 1 core)");
+    assert_eq!(fact(&c.view(), "Memory"), "not known");
+    c.status["host"] = json!({});
+    assert_eq!(fact(&c.view(), "Load"), "not known");
+}
+
+#[test]
+fn running_rows_cap_at_five_and_name_untitled_work_without_a_task_name() {
+    let mut c = Case::new();
+    let mut rows = vec![
+        // No title: an issue reads as `repo #N`.
+        json!({"key": "app-11-android", "status": "running", "title": "", "repo": "app", "issue": 11}),
+        // A chat turn holds a slot; it is not shown by its session name.
+        json!({"key": "cli-ops", "status": "running", "title": ""}),
+        // A pull request link wins over the issue link.
+        json!({"key": "app-12", "status": "running", "title": "With a PR", "repo": "app", "issue": 12,
+               "pr_url": "https://github.com/acme/app/pull/40", "issue_url": "https://github.com/acme/app/issues/12"}),
+        // Only http links are links.
+        json!({"key": "app-13", "status": "running", "title": "Odd link", "repo": "app", "issue": 13,
+               "issue_url": "javascript:alert(1)"}),
+    ];
+    for n in 20..24 {
+        rows.push(json!({"key": format!("app-{n}"), "status": "running", "title": format!("Task {n}"), "repo": "app", "issue": n}));
+    }
+    c.status["groups"]["running"] = json!(rows);
+    let v = c.view();
+    assert_eq!((v.running.len(), v.more_running), (5, 3));
+    assert_eq!(
+        (v.running[0].title.as_str(), v.running[0].what.as_str()),
+        ("app #11 · Android", "")
+    );
+    assert_eq!(
+        (v.running[1].title.as_str(), v.running[1].what.as_str()),
+        ("A chat session", "")
+    );
+    assert_eq!(v.running[2].url, "https://github.com/acme/app/pull/40");
+    assert_eq!(v.running[3].url, "");
+    let page = render(&v);
+    assert!(page.contains("<li class=\"sub\">and 3 more</li>"), "{page}");
+    assert!(!page.contains("cli-ops") && !page.contains("javascript:"));
+    // Counts read as numbers of tasks, and only the ones that are not zero.
+    c.status["groups"]["waiting"] = json!([
+        {"key": "app-8", "status": "queued"},
+        {"key": "app-9", "status": "queued"},
+    ]);
+    assert!(render(&c.view()).contains("<p class=\"note\">2 tasks are waiting to start.</p>"));
+    c.status["groups"]["waiting"] = json!([
+        {"key": "app-8", "status": "held"},
+        {"key": "app-9", "status": "held"},
+    ]);
+    assert!(render(&c.view()).contains("<p class=\"note\">2 tasks are on hold.</p>"));
+    c.status["groups"]["waiting"] = json!([]);
+    assert!(!render(&c.view()).contains("<p class=\"note\">"));
+}
+
+#[test]
+fn every_value_is_escaped_and_the_full_page_link_shows_only_when_kept() {
+    let mut c = Case::new();
+    c.status["groups"]["running"][0]["title"] = json!("<script>alert('x')</script> & \"more\"");
+    c.status["groups"]["running"][0]["issue_url"] =
+        json!("https://example.com/?a=1&b=\"><img src=x>");
+    c.link.as_mut().unwrap().worker = "<b>mini</b>".into();
+    let page = render(&c.view());
+    assert!(!page.contains("<script") && !page.contains("<img") && !page.contains("<b>"));
+    assert!(page.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;more&quot;"));
+    assert!(page.contains("href=\"https://example.com/?a=1&amp;b=&quot;&gt;&lt;img src=x&gt;\""));
+    assert!(page.contains("<h1>&lt;b&gt;mini&lt;/b&gt;</h1>"));
+    assert!(!page.contains("href=\"/machine\""));
+
+    c.full_page = true;
+    assert!(render(&c.view()).contains("<a href=\"/machine\">This machine's full page</a>"));
+}

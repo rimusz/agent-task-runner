@@ -10,6 +10,7 @@ atr serves one HTTP listener (`listen`, default `127.0.0.1:7420`):
 |---|---|
 | `GET /`, `/dashboard.json`, `/health`, `/tasks/<key>/result` (dashboard) | **None** (read-only) |
 | `GET /hub.json` (hub dashboard data; hubs only), `GET /machine` (this machine's page) | **None** (read-only) |
+| `GET /` on a worker (`--role worker`): the worker's own small page | **None** (read-only); answered only on the machine itself |
 | `GET /status`, `/tasks/<key>`, `/tasks/<key>/result` | **None** (read-only) |
 | `POST /tasks`, `/tasks/<key>/messages`, `/tasks/<key>/cancel`, `/tasks/<key>/retry`, `/intake/pause`, `/intake/resume`, `/hooks` | Bearer token |
 | `POST /mcp` | Bearer token |
@@ -18,7 +19,7 @@ Every state-changing route uses the same token as `/mcp` (see [MCP over HTTP](#m
 
 `GET /status` includes, besides tasks and providers, `runner_lock` (`{configured, held, stale, since, owner}` from `[host] runner_lock_path`) and `capabilities` (`{ios, android}`). The JSON is secret-free. A stale runner lock (dead pid, or an owner task that is terminal or gone) is cleared when status is read: leftover dev-server pids from that lock are stopped and the directory is removed. [hub mode](HUB.md) reads `/status` from each worker over the tailnet. Hub mode never calls a worker's `POST /mcp` and never copies a token.
 
-In hub mode `/` on the hub is one dashboard for every worker, and a worker (`atr serve --role worker`) serves no page: only its `/status` has to be reachable, which Tailscale Serve can do alone with `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status`. On a hub, and on a worker with `[dashboard] worker_page = true`, this machine's own page answers only requests made on the machine itself, never one that came through Serve. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
+In hub mode `/` on the hub is one dashboard for every worker, and a worker (`atr serve --role worker`) serves no page on the tailnet: only its `/status` has to be reachable, which Tailscale Serve can do alone with `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status`. A worker's own small page (`/`), and this machine's full page on a hub or on a worker with `[dashboard] worker_page = true` (`/machine`), answer only requests made on the machine itself, never one that came through Serve or from another machine. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
 
 The dashboard is read-only (no forms; the hub page's one button switches light and dark on your device) and has no login: anyone who can reach the listener can view task titles, status and usage. Keep the tailnet to your own devices, or restrict the host with [Tailscale ACLs](https://tailscale.com/kb/1018/acls). Secrets (Telegram and GitHub tokens) are redacted from the dashboard data.
 
