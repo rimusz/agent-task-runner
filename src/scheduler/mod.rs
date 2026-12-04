@@ -6,6 +6,8 @@ mod reconcile;
 mod review;
 
 #[cfg(test)]
+mod host_slot_tests;
+#[cfg(test)]
 mod proof_target_tests;
 #[cfg(test)]
 mod swarm_tests;
