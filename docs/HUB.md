@@ -214,7 +214,7 @@ The worker looks at its own task table every 2 seconds and sends one `POST <hub_
 
 A task gets one report per look, for the state it is in at that moment. An idle worker starts a new task inside the same 2 second look, so its first report is `start` and no `queue` is sent; on a busy worker the task waits and `queue` comes first. Whichever comes first is the ack for the lane: the hub reads `/status` and records the task.
 
-Only top-level work tasks are reported (no plan, review or compare-arm tasks, no chat sessions). The first report after a start is marked `boot`. If the hub does not answer, the worker keeps up to 100 task reports and retries every 15 seconds or `heartbeat_interval`, whichever is shorter. It logs one warning, then one line when the hub answers again. Nothing else on the worker waits for the hub.
+Only top-level work tasks are reported (no plan, review or compare-arm tasks, no chat sessions). The first report after a start is marked `boot`. If the hub does not answer, the worker keeps up to 100 task reports and retries every 15 seconds or `heartbeat_interval`, whichever is shorter. It logs one warning at the first failed report (`hub report failed: keeping task events from now on (up to 100) and retrying: ...`), then one line when the hub answers again, with the number of kept task reports that went out with that report: `hub report: the hub answers again, sent 3 kept event(s)`. Past 100 the oldest are dropped; that is logged once (`more than 100 task events are waiting for the hub, dropping the oldest`) and the line at the end names how many. While the hub is down, `pending_events` in `atr status --json` (`hub_report`) is the live count. Nothing else on the worker waits for the hub.
 
 On the hub (`POST /hub/report`):
 

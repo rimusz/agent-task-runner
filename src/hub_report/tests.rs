@@ -745,3 +745,194 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     rep.settle(&hub, 0, &Ok(json!({"ok": true})));
     assert_eq!(link().drain, None);
 }
+
+/// Everything `f` logs on this thread, one line per event, `DEBUG` and up.
+fn capture_logs(f: impl FnOnce()) -> String {
+    use std::io::Write;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(Buf(buf.clone()))
+        .with_max_level(tracing::Level::DEBUG)
+        .with_target(false)
+        .with_ansi(false)
+        .compact()
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let bytes = buf.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn lines_with<'a>(logs: &'a str, needle: &str) -> Vec<&'a str> {
+    logs.lines().filter(|l| l.contains(needle)).collect()
+}
+
+/// #248, as seen in the rehearsal: the outage starts with nothing to keep, a
+/// task finishes and two are created while the hub is down, and the log has
+/// to say how many events were kept once they are sent.
+#[test]
+fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went_out() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    let down = || Err(anyhow::anyhow!("connection refused"));
+    let retry_now = |rep: &mut Reporter| {
+        rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
+    };
+
+    s.db.upsert_task("nixer-app-7", "nixer-app", Some(7))
+        .unwrap();
+    s.db.set_status("nixer-app-7", "running").unwrap();
+    let boot = rep.step(&s, &cfg, &tgt).expect("boot report");
+    rep.settle(&s, boot.events.len(), &Ok(Value::Null));
+
+    let logs = capture_logs(|| {
+        // The hub goes down between two heartbeats: nothing is waiting.
+        rep.last_ok = Some(Instant::now() - Duration::from_secs(31));
+        let r = rep.step(&s, &cfg, &tgt).expect("heartbeat is due");
+        assert!(r.events.is_empty());
+        rep.settle(&s, 0, &down());
+
+        // While it is down a task finishes and two are created.
+        s.db.set_status("nixer-app-7", "done").unwrap();
+        s.db.upsert_task("nixer-app-8", "nixer-app", Some(8))
+            .unwrap();
+        s.db.upsert_task("nixer-app-9", "nixer-app", Some(9))
+            .unwrap();
+        retry_now(&mut rep);
+        let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
+        assert_eq!(r.events.len(), 3);
+        rep.settle(&s, r.events.len(), &down());
+        assert_eq!(delivery(&cfg, &s.db).unwrap().pending_events, 3);
+
+        // The hub is back: the three kept events go out with the next report.
+        retry_now(&mut rep);
+        let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
+        assert_eq!(
+            kinds(&r.events),
+            vec![
+                pair("finish", "nixer-app-7"),
+                pair("queue", "nixer-app-8"),
+                pair("queue", "nixer-app-9")
+            ]
+        );
+        rep.settle(&s, r.events.len(), &Ok(Value::Null));
+        assert_eq!(delivery(&cfg, &s.db).unwrap().pending_events, 0);
+
+        // A later good report is not a recovery: no second line.
+        rep.last_ok = Some(Instant::now() - Duration::from_secs(31));
+        let r = rep.step(&s, &cfg, &tgt).expect("heartbeat is due");
+        rep.settle(&s, r.events.len(), &Ok(Value::Null));
+    });
+
+    // One warning for the whole outage, with no count in it.
+    let warns = lines_with(&logs, "WARN");
+    assert_eq!(warns.len(), 1, "{logs}");
+    assert!(
+        warns[0].contains(
+            "hub report failed: keeping task events from now on (up to 100) and retrying: \
+             connection refused"
+        ),
+        "{logs}"
+    );
+    assert!(!logs.contains("kept 0"), "{logs}");
+    // The later failure is quiet (debug) and carries the count so far.
+    let again = lines_with(&logs, "hub report failed again");
+    assert_eq!(again.len(), 1, "{logs}");
+    assert!(
+        again[0].contains("DEBUG") && again[0].contains("(3 task event(s) kept so far)"),
+        "{logs}"
+    );
+    // One line when the hub is back, with the count that was sent.
+    let back = lines_with(&logs, "the hub answers again");
+    assert_eq!(back.len(), 1, "{logs}");
+    assert!(
+        back[0].contains("INFO")
+            && back[0].ends_with("hub report: the hub answers again, sent 3 kept event(s)"),
+        "{logs}"
+    );
+}
+
+#[test]
+fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropped_events() {
+    assert_eq!(
+        recovered_line(0, 0),
+        "hub report: the hub answers again, sent 0 kept event(s)"
+    );
+
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&s, &cfg, &tgt).expect("boot report");
+    rep.settle(&s, boot.events.len(), &Ok(Value::Null));
+
+    let logs = capture_logs(|| {
+        rep.last_ok = Some(Instant::now() - Duration::from_secs(31));
+        let r = rep.step(&s, &cfg, &tgt).expect("heartbeat is due");
+        rep.settle(&s, r.events.len(), &Err(anyhow::anyhow!("timed out")));
+
+        // More tasks than the worker keeps, created over two looks.
+        for n in 0..MAX_QUEUED_EVENTS + 2 {
+            s.db.upsert_task(&format!("nixer-app-{n:03}"), "nixer-app", Some(n as i64))
+                .unwrap();
+        }
+        assert!(rep.step(&s, &cfg, &tgt).is_none(), "waits before the retry");
+        s.db.upsert_task("nixer-app-200", "nixer-app", Some(200))
+            .unwrap();
+        rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
+        let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
+        assert_eq!(r.events.len(), MAX_QUEUED_EVENTS);
+        // The oldest went first: the newest task is still in the report.
+        assert_eq!(r.events.last().unwrap().task, "nixer-app-200");
+        rep.settle(&s, r.events.len(), &Ok(Value::Null));
+
+        // The count starts again with the next outage.
+        rep.last_ok = Some(Instant::now() - Duration::from_secs(31));
+        let r = rep.step(&s, &cfg, &tgt).expect("heartbeat is due");
+        rep.settle(&s, r.events.len(), &Err(anyhow::anyhow!("timed out")));
+        rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
+        let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
+        rep.settle(&s, r.events.len(), &Ok(Value::Null));
+    });
+
+    // Dropping is said once, when it starts, not once per look.
+    let dropping = lines_with(&logs, "dropping the oldest");
+    assert_eq!(dropping.len(), 1, "{logs}");
+    assert!(
+        dropping[0].contains("WARN")
+            && dropping[0].contains("more than 100 task events are waiting for the hub"),
+        "{logs}"
+    );
+    let back = lines_with(&logs, "the hub answers again");
+    assert_eq!(back.len(), 2, "{logs}");
+    assert!(
+        back[0].ends_with(
+            "sent 100 kept event(s); 3 older event(s) were dropped (at most 100 are kept)"
+        ),
+        "{logs}"
+    );
+    assert!(back[1].ends_with("sent 0 kept event(s)"), "{logs}");
+}
