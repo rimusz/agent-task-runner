@@ -22,9 +22,9 @@ flowchart LR
 
 - **Hub**: one atr process. Reads intake labels, picks a named worker, writes its label, then follows that worker's `/status`. It has no LLM, runs no tasks and holds no worker token. It can also own the provider class lists and the repo list for every machine ([Shared config](#shared-config)).
 - **Worker**: an atr process that runs tasks. Watches only its own labels (`atr:<name>`, `:ios`, `:android`) with its own GitHub token. Serves `/status` for the hub, and with `[hub_report]` pushes task reports (queued, started, finished, failed) and a heartbeat to it.
-- **Single host (default)**: one `atr serve` is both (`--role both`). Nothing to change; it behaves as before.
+- **Single host**: the same two services on one machine. `atr service install` sets up the hub (`dev.atr.hub` / `atr-hub.service`) and the worker (`dev.atr.serve` / `atr.service`) there too; the hub reaches its worker on loopback. One process that is both is `atr service install --role both`, or `atr serve` run by hand (default `--role both`).
 - **One dashboard**: the hub's page shows every machine, every task and provider usage, built from the same `/status` reads. Workers serve no page of their own. See [Hub dashboard](#hub-dashboard).
-- **Split**: run the hub as its own service with `atr serve --role hub` (no scheduler, no GitHub polling of its own, no task runner), and each worker with `--role worker` (or the default `both`). A hub fix or restart then never waits for a runner to go idle.
+- **Why two services**: the hub runs as `atr serve --role hub` (no scheduler, no GitHub polling of its own, no task runner) and each worker as `--role worker`. A hub fix or restart then never waits for a runner to go idle.
 
 ### Assignment, ack, reassign
 
@@ -38,19 +38,28 @@ flowchart LR
 
 ## Install
 
-Both services run on the same binary. Use separate config files and ports for hub and worker on one host (they cannot share a `state_db` or a `listen` address).
+Both services run on the same binary and are installed by one command:
+
+| `atr service install …` | Installs | Use on |
+|---|---|---|
+| (no `--role`) | the hub and the worker. A host with no `hub.toml` is moved to the pair first, with a backup ([runbook](runbooks/HUB-MIGRATION.md)) | the hub's host, and any single host |
+| `--role worker` | only the worker, `ATR_ROLE=worker` | a host whose hub is on another machine. A bare install picks this by itself when `[hub_report] hub_url` points at another machine |
+| `--role hub` | only the hub, on the `hub.toml` beside the config | the hub's host, to rewrite just the hub service |
+| `--role both` | one process that is hub and worker | a host that should stay as it was before v0.1.76 |
+
+`--dry-run` prints what would be written and changes nothing. The hub's config is always `hub.toml` beside the worker's `config.toml`; the two never share a `state_db`, a state folder or a `listen` address. Install refuses while the worker has running, queued or open-session work, because it restarts it (`--force` interrupts it).
 
 ### Worker (every host that runs tasks)
 
 ```sh
 atr init                      # config, GitHub token on this host (tokens never leave it)
 atr repos add rimusz/<repo> --path ~/<checkout> --label atr:<name>,atr:<name>:ios,atr:<name>:android
-atr service install           # launchd (macOS) or systemd --user (Linux): `atr serve`
+atr service install --role worker   # launchd (macOS) or systemd --user (Linux), ATR_ROLE=worker
 # Only /status goes on the tailnet. Nothing else on port 7420 is reachable from other machines.
 tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status
 ```
 
-Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`. That one path is all the hub needs: assignment, the ack, outcomes and the hub dashboard all come from it. Set `ATR_ROLE` = `worker` on the service (below) so the machine serves no dashboard at all; what each role serves is in [Who serves what](#who-serves-what).
+Keep `listen` on loopback. The hub reads `https://<host>.<tailnet>.ts.net/status`. That one path is all the hub needs: assignment, the ack, outcomes and the hub dashboard all come from it. `--role worker` writes `ATR_ROLE` = `worker` into the service, so the machine serves no dashboard at all; what each role serves is in [Who serves what](#who-serves-what).
 
 A worker that already runs `tailscale serve --bg --https=443 http://127.0.0.1:7420` (the whole port) keeps working. To narrow it: `tailscale serve --https=443 off`, then the `--set-path /status` command above, then `tailscale serve status` (it must list `/status` only) and `atr worker list` on the hub.
 
@@ -66,7 +75,9 @@ worker = "<name>"                                 # this host's [[worker]] name 
 
 ### Hub
 
-On the always-on host, a second config (`~/.config/atr/hub.toml`) with its own `state_db`, `listen` (for example `127.0.0.1:7421`), `[hub]` and one `[[worker]]` per runner. On the same Mini the worker service is a normal remote worker reached by its loopback or tailnet `/status`:
+On the always-on host, run `atr service install`. With no `hub.toml` yet it writes `~/.config/atr/hub.toml` from `config.toml` (its own `listen`, for example `127.0.0.1:7421`, its own state folder, `[hub]`, and this host's worker as a `[[worker]]`), turns the hub off in `config.toml`, and installs both services, the worker first. What it writes, the backup, the stored pause and the undo (`atr service unsplit`) are in the [runbook](runbooks/HUB-MIGRATION.md). A hub on a host that never ran one starts paused: `ATR_CONFIG=~/.config/atr/hub.toml atr resume` starts it claiming.
+
+Then edit the hub tables in `hub.toml` (or `ATR_CONFIG=~/.config/atr/hub.toml atr worker add …`). On the same Mini the worker service is a normal remote worker reached by its loopback or tailnet `/status`:
 
 ```toml
 [hub]
@@ -91,9 +102,17 @@ A hub with only remote workers is valid (no `local = true` needed). `[notify.tin
 
 Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address so Telegram `/ui` sends it.
 
-launchd: copy `contrib/dev.atr.serve.plist` to `~/Library/LaunchAgents/dev.atr.hub.plist`, change `Label` to `dev.atr.hub`, set `ATR_CONFIG` to the hub config and add `ATR_ROLE` = `hub` in `EnvironmentVariables` (the wrapper passes the env to `atr serve`). On the worker service set `ATR_ROLE` = `worker` the same way. Then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.atr.hub.plist`.
+What `atr service install` writes (do not copy plists by hand):
 
-systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CONFIG=%h/.config/atr/hub.toml` and `ExecStart=<atr> serve`.
+| | Worker | Hub |
+|---|---|---|
+| launchd | `~/Library/LaunchAgents/dev.atr.serve.plist`, label `dev.atr.serve` | `~/Library/LaunchAgents/dev.atr.hub.plist`, label `dev.atr.hub` |
+| systemd | `~/.config/systemd/user/atr.service` | `~/.config/systemd/user/atr-hub.service` |
+| `ATR_ROLE` | `worker` | `hub` |
+| `ATR_CONFIG` | `~/.config/atr/config.toml` | `~/.config/atr/hub.toml` |
+| boot errors (macOS) | `~/Library/Logs/atr.boot.err` | `~/Library/Logs/atr.hub.boot.err` |
+
+`atr doctor` prints one `services` line with what is installed and in which role. On a Mac without a screen: [Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh).
 
 ## Config keys
 
@@ -230,7 +249,7 @@ The data is `GET /hub.json` on the hub (404 anywhere else). The page and that UR
 
 1. Upgrade the workers, then the hub ([Upgrade order](#upgrade-order)).
 2. Open the hub's page and check that every machine has a card with a recent heartbeat.
-3. On each worker host set `ATR_ROLE` = `worker` in the service (plist `EnvironmentVariables` or `Environment=` in the unit) and restart it. Its page is gone; `curl http://127.0.0.1:7420/status` still answers.
+3. On each worker host run `atr service install --role worker` (it writes `ATR_ROLE` = `worker` into the service and reloads it when idle). Its page is gone; `curl http://127.0.0.1:7420/status` still answers.
 4. On each worker host narrow Tailscale Serve to `/status` (commands under [Worker](#worker-every-host-that-runs-tasks)).
 5. A host that is hub and worker in one process (role `both`) shows the hub dashboard at `/`; its own page is `http://127.0.0.1:<port>/machine` on that host.
 
@@ -311,6 +330,8 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 2. Wait until `atr worker list` shows it idle (running 0).
 3. `atr upgrade` on the worker host, then `atr worker undrain`.
 4. Repeat for the next worker; upgrade the **hub last** (`atr upgrade` on the hub host). A hub restart is safe at any time: lanes persist.
+
+`atr upgrade` and `atr service restart` manage both services of a host: they restart the worker first and the hub last, and they refuse, touching nothing, while that host's worker has running, queued or open-session work (a queued task would start the moment the service came back). `atr upgrade` checks before it downloads. `atr service restart --only hub` restarts just the hub and never interrupts a task. `atr upgrade --no-restart` swaps the binary and leaves both services on the old version until `atr service restart`. `--force` on `atr service restart` restarts a busy worker and interrupts its task. No `launchctl kickstart` by hand.
 
 Mixed versions are fine during an upgrade. A worker that reports to a hub older than the report route gets `404`, logs one warning and keeps working; the hub follows an older worker by polling.
 

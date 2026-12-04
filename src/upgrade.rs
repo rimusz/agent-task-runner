@@ -54,6 +54,10 @@ pub(crate) struct Env {
     pub current: String,
     /// Override for `<bin> skills install`. `None` execs `bin`.
     pub skills_install: Option<fn(&Path) -> Result<String>>,
+    /// Asked once a new version is going to be installed, before anything is
+    /// downloaded or replaced. An error stops the upgrade with nothing
+    /// changed: the worker has work in flight and must not be restarted.
+    pub gate: Option<Box<dyn Fn() -> Result<()>>>,
 }
 
 /// Result of an upgrade attempt.
@@ -89,6 +93,7 @@ impl Env {
             _tmp_guard: Some(td),
             current: env!("ATR_VERSION").to_string(),
             skills_install: None,
+            gate: None,
         })
     }
 }
@@ -96,18 +101,56 @@ impl Env {
 const SKILL_RESYNC_SKIP: &str =
     "skill resync skipped (non-default config dir; set ATR_SKILL_HOME to install)";
 
-pub fn upgrade(version: Option<&str>, force: bool, config_path: &Path) -> Result<String> {
-    let env = Env::real()?;
+/// Printed when the binary was swapped and the services were left alone.
+pub const NO_RESTART_NOTE: &str =
+    "services not restarted (--no-restart): they run the old version until `atr service restart`";
+
+/// `atr upgrade`. Restarts the worker and then the hub, so it refuses up
+/// front while the worker has running, queued or open-session work (#231).
+/// `no_restart` swaps the binary only.
+pub fn upgrade(
+    version: Option<&str>,
+    force: bool,
+    no_restart: bool,
+    config_path: &Path,
+) -> Result<String> {
+    let mut env = Env::real()?;
+    if !no_restart {
+        let path = config_path.to_path_buf();
+        env.gate = Some(Box::new(move || {
+            crate::service::restart_gate(
+                &path,
+                "upgrading",
+                "or run `atr upgrade --no-restart` to swap the binary and restart later",
+            )
+        }));
+    }
     let msg = match upgrade_with_resync(version, force, config_path, &env)? {
         Outcome::UpToDate(msg) => return Ok(msg),
         Outcome::Upgraded(msg) => msg,
     };
-    match crate::service::restart() {
-        Ok(note) if note == crate::service::RESTART_SKIPPED_NOTE => eprintln!("{note}"),
-        Ok(_) => {}
-        Err(e) => eprintln!("restart after upgrade: {e:#}"),
+    if no_restart {
+        return Ok(format!("{msg}\n{NO_RESTART_NOTE}"));
     }
-    Ok(msg)
+    Ok(restart_after(msg, config_path, "upgrade"))
+}
+
+/// Restart the services after the binary changed; a restart that is held
+/// back (the worker picked up work meanwhile) is said, not hidden.
+fn restart_after(msg: String, config_path: &Path, what: &str) -> String {
+    match crate::service::restart_for(config_path) {
+        Ok(note) if note == crate::service::RESTART_SKIPPED_NOTE => {
+            eprintln!("{note}");
+            msg
+        }
+        Ok(note) => format!("{msg}\n{note}"),
+        Err(e) => {
+            eprintln!("restart after {what}: {e:#}");
+            format!(
+                "{msg}\nservices NOT restarted ({e:#}); run `atr service restart` when the worker is idle"
+            )
+        }
+    }
 }
 
 /// Like [`upgrade_with`], then execs the newly installed binary's
@@ -260,6 +303,9 @@ pub(crate) fn upgrade_with(
         }
     };
     validate_release_version(&ver)?;
+    if let Some(gate) = &env.gate {
+        gate()?;
+    }
     let tag = format!("v{ver}");
     let tmp = &env.tmp;
     fs::create_dir_all(tmp)?;
@@ -287,13 +333,13 @@ pub(crate) fn upgrade_with(
 }
 
 pub fn rollback(config_path: &Path) -> Result<String> {
+    crate::service::restart_gate(
+        config_path,
+        "rolling back",
+        "or stop the task first (`atr cancel <key>`)",
+    )?;
     let msg = rollback_and_resync(config_path, &current_bin(), &backup_dir(), None)?;
-    match crate::service::restart() {
-        Ok(note) if note == crate::service::RESTART_SKIPPED_NOTE => eprintln!("{note}"),
-        Ok(_) => {}
-        Err(e) => eprintln!("restart after rollback: {e:#}"),
-    }
-    Ok(msg)
+    Ok(restart_after(msg, config_path, "rollback"))
 }
 
 pub(crate) fn rollback_and_resync(
@@ -356,6 +402,15 @@ fn snapshot_sqlite_db(src: &Path, dest: &Path) -> Result<()> {
     conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])
         .with_context(|| format!("vacuum into {}", dest.display()))?;
     Ok(())
+}
+
+/// A consistent copy of a state db: `VACUUM INTO` for SQLite (safe while the
+/// service has it open), a plain copy otherwise.
+pub(crate) fn snapshot_state_db(src: &Path, dest: &Path) -> Result<()> {
+    if is_sqlite_file(src) && snapshot_sqlite_db(src, dest).is_ok() {
+        return Ok(());
+    }
+    copy_file(src, dest)
 }
 
 fn backup_current(cfg: Option<&Config>, config_path: &Path, bin: &Path, dir: &Path) -> Result<()> {
@@ -669,6 +724,7 @@ mod tests {
             _tmp_guard: None,
             current: "0.1.13".into(),
             skills_install: None,
+            gate: None,
         }
     }
 
@@ -901,6 +957,62 @@ mod tests {
         );
         assert_eq!(fs::read(&env.bin).unwrap(), b"REINSTALLED");
         assert_eq!(fs::read(env.backup.join("atr")).unwrap(), b"OLD-BINARY");
+    }
+
+    /// #231: a worker with work in flight stops the upgrade before the
+    /// binary is touched, and nothing is downloaded.
+    #[test]
+    fn upgrade_gate_refusal_changes_nothing() {
+        if host_asset() == "unknown" {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut routes = release(dir.path(), "9.9.9", b"NEW-BINARY", None);
+        // No asset routes: a download attempt would fail with another error.
+        routes.retain(|k, _| !k.contains("/download/"));
+        let base = serve(routes);
+        let mut env = env_in(dir.path(), base);
+        env.gate = Some(Box::new(|| {
+            bail!("worker is not idle: 1 queued (nixer-app-12)")
+        }));
+        let err = upgrade_with(None, false, &write_cfg(dir.path()), &env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("1 queued (nixer-app-12)"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(&env.bin).unwrap(), b"OLD-BINARY");
+        assert!(!env.backup.join("atr").exists());
+        assert!(!env.tmp.exists(), "nothing was downloaded");
+    }
+
+    /// Already up to date: nothing would restart, so the gate is not asked.
+    #[test]
+    fn upgrade_gate_is_not_asked_when_up_to_date() {
+        if host_asset() == "unknown" {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut routes = release(dir.path(), "0.1.13", b"SAME", None);
+        routes.retain(|k, _| !k.contains("/download/"));
+        let base = serve(routes);
+        let mut env = env_in(dir.path(), base);
+        env.gate = Some(Box::new(|| bail!("must not be asked")));
+        let out = upgrade_with(None, false, &write_cfg(dir.path()), &env).unwrap();
+        assert!(matches!(out, Outcome::UpToDate(_)), "{out:?}");
+    }
+
+    #[test]
+    fn upgrade_gate_ok_installs() {
+        if host_asset() == "unknown" {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve(release(dir.path(), "9.9.9", b"NEW-BINARY", None));
+        let mut env = env_in(dir.path(), base);
+        env.gate = Some(Box::new(|| Ok(())));
+        let out = upgrade_with(None, false, &write_cfg(dir.path()), &env).unwrap();
+        assert!(matches!(out, Outcome::Upgraded(_)), "{out:?}");
+        assert_eq!(fs::read(&env.bin).unwrap(), b"NEW-BINARY");
     }
 
     fn skill_stub(ok: bool) -> Vec<u8> {

@@ -36,6 +36,10 @@
         <string>__HOME__</string>
         <key>ATR_CONFIG</key>
         <string>__ATR_CONFIG__</string>
+        <!-- hub, worker or both. `atr service install` writes dev.atr.hub
+             (hub) and dev.atr.serve (worker); `--role both` is one process. -->
+        <key>ATR_ROLE</key>
+        <string>__ATR_ROLE__</string>
         <key>PATH</key>
         <string>__ATR_BIN_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:__HOME__/.local/bin:__HOME__/.cargo/bin</string>
         <key>RUST_LOG</key>

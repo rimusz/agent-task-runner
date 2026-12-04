@@ -408,15 +408,23 @@ enum Cmd {
         cmd: SkillsCmd,
     },
     /// Download a GitHub release, verify sha256, swap the binary, refresh
-    /// the atr skill, restart. Without a version, does nothing if already
-    /// on the latest release.
+    /// the atr skill, restart the worker and then the hub. Without a version,
+    /// does nothing if already on the latest release. Refuses, before it
+    /// downloads anything, while the worker has running, queued or
+    /// open-session work.
     Upgrade {
         version: Option<String>,
         /// Reinstall even if already on the latest release.
         #[arg(long)]
         force: bool,
+        /// Swap the binary now and restart nothing (no idle check). The
+        /// services keep running the old version until `atr service restart`.
+        #[arg(long)]
+        no_restart: bool,
     },
-    /// Restore the previous binary, config, and database; refresh the atr skill.
+    /// Restore the previous binary, config, and database; refresh the atr
+    /// skill; restart the worker and then the hub. Refuses while the worker
+    /// has work in flight.
     Rollback,
     /// Full reset: stop and remove the service, delete atr's config, data, logs, and skills.
     Reset {
@@ -854,14 +862,51 @@ enum ProvidersCmd {
 
 #[derive(Subcommand, Debug)]
 enum ServiceCmd {
-    /// Write and load the user service (`dev.atr.serve` / `atr.service`).
+    /// Write and load the user services: a hub (`dev.atr.hub` / `atr-hub.service`,
+    /// ATR_ROLE=hub) and a worker (`dev.atr.serve` / `atr.service`, ATR_ROLE=worker).
+    /// A host that is still one process is moved to the pair, with a backup
+    /// (`atr service unsplit` undoes it). Refuses while the worker has work in flight.
     Install {
-        /// Boot out this older LaunchAgent label before installing the current one.
+        /// What to install. Default `split` (hub and worker); a host whose
+        /// `[hub_report]` points at a hub on another machine gets `worker`.
+        /// `both` is the single process of older versions.
+        #[arg(long, value_enum)]
+        role: Option<atr::service::InstallRole>,
+        /// Print what would be written and loaded; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Reload the worker even when it has running or queued work (interrupts it).
+        #[arg(long)]
+        force: bool,
+        /// Boot out the LaunchAgent of an older product name before installing.
+        /// Never pass `dev.atr.serve` or `dev.atr.hub`: this deletes that plist.
         #[arg(long)]
         legacy_label: Option<String>,
     },
-    Uninstall,
-    Restart,
+    /// Stop and remove the worker and the hub service.
+    Uninstall {
+        /// Remove only this one.
+        #[arg(long, value_enum)]
+        only: Option<atr::service::Kind>,
+    },
+    /// Restart the worker first, then the hub. Refuses while the worker has
+    /// running, queued or open-session work.
+    Restart {
+        /// Restart only this one (`hub` never interrupts a task).
+        #[arg(long, value_enum)]
+        only: Option<atr::service::Kind>,
+        /// Restart the worker even when it has work in flight (interrupts it).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Undo the last move to a hub and a worker: restore the saved config and
+    /// service file, remove the hub service, start the single process again.
+    /// (Not `atr rollback`, which restores the previous binary.)
+    Unsplit {
+        /// Roll back even when the worker has work in flight (interrupts it).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1960,8 +2005,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Upgrade { version, force } => {
-            let msg = atr::upgrade::upgrade(version.as_deref(), force, &path)?;
+        Cmd::Upgrade {
+            version,
+            force,
+            no_restart,
+        } => {
+            let msg = atr::upgrade::upgrade(version.as_deref(), force, no_restart, &path)?;
             println!("{msg}");
             Ok(ExitCode::SUCCESS)
         }
@@ -1974,13 +2023,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = load_config(&path).ok();
             let home = atr::service::home_dir();
             let skill_home = atr::skill::skill_home().unwrap_or_else(|| home.clone());
-            let plan = atr::reset::plan(
-                &home,
-                &skill_home,
-                &atr::service::service_file_path(),
-                &path,
-                cfg.as_ref(),
-            );
+            // Uninstall stops the worker and the hub; a host that has only
+            // the hub service installed still needs it.
+            let pair = atr::service::Pair::for_config(&atr::default_config_path());
+            let mut service_file = pair.file(atr::service::Kind::Worker);
+            if !service_file.exists() && pair.file(atr::service::Kind::Hub).exists() {
+                service_file = pair.file(atr::service::Kind::Hub);
+            }
+            let plan = atr::reset::plan(&home, &skill_home, &service_file, &path, cfg.as_ref());
             print!("{}", atr::reset::render(&plan));
             if dry_run {
                 println!("dry run: nothing changed");
@@ -2003,12 +2053,32 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Service { cmd } => {
             let cfg = load_config(&path).ok();
+            let pair = atr::service::Pair::for_config(&path);
             let msg = match cmd {
-                ServiceCmd::Install { legacy_label } => {
-                    atr::service::install(cfg.as_ref(), true, legacy_label.as_deref())?
+                ServiceCmd::Install {
+                    role,
+                    dry_run,
+                    force,
+                    legacy_label,
+                } => atr::service::install_cmd(
+                    cfg.as_ref(),
+                    &path,
+                    &atr::service::InstallOpts {
+                        role,
+                        legacy_label,
+                        force,
+                        dry_run,
+                    },
+                )?,
+                ServiceCmd::Uninstall { only } => {
+                    atr::service::uninstall_with_ops(&pair, only, &atr::service::SystemOps)?
                 }
-                ServiceCmd::Uninstall => atr::service::uninstall()?,
-                ServiceCmd::Restart => atr::service::restart()?,
+                ServiceCmd::Restart { only, force } => {
+                    atr::service::restart_cmd(&path, atr::service::RestartOpts { only, force })?
+                }
+                ServiceCmd::Unsplit { force } => {
+                    atr::split::rollback(&pair, force, &atr::service::SystemOps)?
+                }
             };
             println!("{msg}");
             Ok(ExitCode::SUCCESS)

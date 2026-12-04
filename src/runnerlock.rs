@@ -247,6 +247,27 @@ pub fn status_snapshot(db: &Db, cfg: &Config) -> RunnerLock {
     verdict.lock
 }
 
+/// [`maintain`] for a serve process. A hub-only process (`--role hub`) runs no
+/// tasks, so it owns no runner lock and no persisted pids, and it must not
+/// judge anyone else's: its state db has none of the worker's tasks, so every
+/// reap file of a worker that keeps its state db in the same folder would look
+/// abandoned and the worker's live task processes would be stopped (#231).
+pub fn maintain_for(shared: &crate::app::Shared, cfg: &Config) {
+    if shared.role().runs_tasks() {
+        maintain(cfg, &shared.db);
+    }
+}
+
+/// [`status_snapshot`] for a serve process: a hub-only process reports no
+/// runner lock and never clears one (see [`maintain_for`]).
+pub fn status_for(shared: &crate::app::Shared, cfg: &Config) -> RunnerLock {
+    if shared.role().runs_tasks() {
+        status_snapshot(&shared.db, cfg)
+    } else {
+        crate::hostcaps::runner_lock(Path::new(""))
+    }
+}
+
 /// Reap persisted pids whose task is no longer in flight, then clear a stale lock.
 pub fn maintain(cfg: &Config, db: &Db) {
     let _g = lock_ops();
@@ -284,7 +305,7 @@ pub fn shutdown_serve(shared: &crate::app::Shared) {
         }
         release_for_task(&cfg, key);
     }
-    maintain(&cfg, &shared.db);
+    maintain_for(shared, &cfg);
 }
 
 fn reap_abandoned_locked(cfg: &Config, db: &Db) {
@@ -1786,6 +1807,48 @@ except Exception:
         maintain(&w.cfg, &w.shared.db);
         assert!(crate::db::pid_alive(i64::from(pid)));
         assert!(reap_path(&w.cfg, &w.key).exists());
+    }
+
+    /// #231: a hub service beside a worker (state dbs in one folder) sees the
+    /// worker's reap files but none of its tasks. It must leave them alone.
+    #[test]
+    fn hub_role_never_reaps_a_workers_persisted_pids() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "running").unwrap();
+        w.shared.db.start_run(&w.key, "claude", "").unwrap();
+        let pid = spawn_sleeper(&w.kills);
+        let mut seen = BTreeMap::new();
+        seen.insert(pid, pid_identity(pid));
+        write_persist(&w.cfg, &w.key, &seen, None);
+        write_lock(&w.lock, &w.key, pid, &[pid]);
+
+        // The hub: same config, its own state db in the same folder.
+        let hub_toml = fs::read_to_string(&w.shared.config_path)
+            .unwrap()
+            .replace("state.db", "hub-state.db");
+        let hub_path = w.shared.config_path.with_file_name("hub.toml");
+        fs::write(&hub_path, hub_toml).unwrap();
+        let hub = crate::app::Shared::open(hub_path.clone()).unwrap();
+        hub.role.set(crate::app::Role::Hub).unwrap();
+        let hub_cfg = hub.config.read().unwrap().clone();
+        assert_eq!(reap_dir(&hub_cfg), reap_dir(&w.cfg));
+
+        maintain_for(&hub, &hub_cfg);
+        let snap = status_for(&hub, &hub_cfg);
+        assert!(!snap.configured && !snap.stale, "{snap:?}");
+        assert_eq!(hub.status_json()["runner_lock"]["configured"], false);
+        shutdown_serve(&hub);
+        assert!(
+            crate::db::pid_alive(i64::from(pid)),
+            "hub stopped a worker pid"
+        );
+        assert!(reap_path(&w.cfg, &w.key).exists());
+        assert!(w.lock.exists(), "hub removed the worker's runner lock");
+
+        // The same calls in a process that runs tasks still reap (role both).
+        let both = crate::app::Shared::open(hub_path.clone()).unwrap();
+        maintain_for(&both, &hub_cfg);
+        wait_dead(pid);
     }
 
     #[test]

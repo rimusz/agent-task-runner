@@ -475,8 +475,9 @@ You need Grok Build 1.0.52 or newer; `atr doctor` checks it. Everything else in 
 ### Maintenance
 
 ```bash
-atr upgrade               # no-op if already on the latest release
+atr upgrade               # no-op if already on the latest release; restarts the worker, then the hub
 atr upgrade --force       # reinstall the latest release anyway
+atr upgrade --no-restart  # swap the binary only; `atr service restart` later
 atr rollback
 atr skills install
 atr providers detect
@@ -485,7 +486,9 @@ atr providers add claude --kind claude
 atr providers move claude --to 1
 atr providers enable cursor
 atr providers disable grok
-atr service restart
+atr service install --dry-run   # hub + worker services; prints what it would write
+atr service restart             # worker first, hub last; refuses while the worker has work
+atr service restart --only hub  # never interrupts a task
 atr reset --dry-run
 atr tasks rm my-task --dry-run
 atr gc --tasks --dry-run

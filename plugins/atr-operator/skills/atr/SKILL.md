@@ -90,7 +90,7 @@ atr telegram setup
 atr doctor
 ```
 
-`atr init` writes `~/.config/atr` (config, `system-prompt.md`, `atr-serve.sh`), detects CLIs, installs this skill into each CLI’s skill dir, and runs doctor. On a TTY it asks whether to install the user service (LaunchAgent `dev.atr.serve` on macOS, systemd user unit `atr.service` on Linux) so Telegram / GitHub / queued `atr add` keep running; `--yes` installs it, `--no-service` skips. Saying no is not a dead end: `atr tui` / `atr ask` still work; install later with `atr service install` or `atr serve`. It never overwrites existing files without `--force` (it merges missing keys). It will not replace a loaded `dev.atr.serve` job or install a service for a non-default config unless you pass `--force-service`. On macOS the service must run in the desktop session so Cursor can use the login keychain. Headless Linux: `sudo loginctl enable-linger "$USER"` so the user unit survives logout.
+`atr init` writes `~/.config/atr` (config, `system-prompt.md`, `atr-serve.sh`), detects CLIs, installs this skill into each CLI’s skill dir, and runs doctor. On a TTY it asks whether to install the user services so Telegram / GitHub / queued `atr add` keep running; `--yes` installs them, `--no-service` skips. There are two: a worker that runs tasks (LaunchAgent `dev.atr.serve` on macOS, systemd user unit `atr.service` on Linux, `ATR_ROLE=worker`, `config.toml`) and a hub that serves the one dashboard and assigns work (`dev.atr.hub` / `atr-hub.service`, `ATR_ROLE=hub`, `hub.toml` beside the config, own port and state folder). A hub on a host that never ran one starts paused (`ATR_CONFIG=~/.config/atr/hub.toml atr resume` starts it claiming). `atr service install --role worker` installs only the worker (a host whose hub is on another machine; a bare install picks it when `[hub_report] hub_url` points elsewhere), `--role both` one process that is both, `--dry-run` prints what would be written. `atr doctor` has a `services` line. Saying no is not a dead end: `atr tui` / `atr ask` still work; install later with `atr service install` or `atr serve`. It never overwrites existing files without `--force` (it merges missing keys). It will not replace a loaded `dev.atr.serve` job or install a service for a non-default config unless you pass `--force-service`. On macOS the services run in the desktop session so Cursor can use the login keychain; the user must be logged in to the desktop (a Mac without a screen: `docs/runbooks/HUB-MIGRATION.md#headless-mac-over-ssh`). Headless Linux: `sudo loginctl enable-linger "$USER"` so the user unit survives logout.
 
 Override config with `--config` or `ATR_CONFIG`. SQLite defaults to `~/.local/share/atr/state.db`.
 
@@ -253,8 +253,14 @@ One `ok` / `warn` / `FAIL` line per check, then `N problems`. Checks CLIs (path 
 
 ```bash
 atr upgrade [version] [--force]   # download, sha256, backup, swap, refresh atr skill, restart; no-op if already latest
+atr upgrade --no-restart          # swap the binary only; restart later
 atr rollback            # previous binary / db / config; refresh atr skill
+atr service restart [--only hub|worker] [--force]
+atr service install [--role split|worker|hub|both] [--dry-run] [--force]
+atr service unsplit     # undo the move to a hub and a worker service
 ```
+
+`atr upgrade`, `atr rollback`, `atr service restart` and `atr service install` restart the worker first and the hub last. They refuse, and change nothing, while the worker has running, queued or open-session work (`worker is not idle: …`): a restart would interrupt it and a queued task would start at once. Wait for `atr status` to show nothing running or queued; `--force` (restart / install) interrupts it. `atr service restart --only hub` never interrupts a task. On a host still running one process, `atr service install --dry-run` shows the move to two services, `atr service install` does it with a backup, `atr service unsplit` undoes it (`docs/runbooks/HUB-MIGRATION.md`). Hub commands (`atr worker …`, `atr hub …`) then need `ATR_CONFIG=~/.config/atr/hub.toml`.
 
 Release repo is `[update] github_repo` (default `rimusz/agent-task-runner`).
 

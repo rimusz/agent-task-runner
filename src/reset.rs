@@ -39,6 +39,7 @@ pub fn atr_roots(home: &Path, skill_home: &Path) -> Vec<PathBuf> {
         home.join("atr-work"),
         home.join("Library/Logs/atr"),
         home.join("Library/Logs/atr.boot.err"),
+        home.join("Library/Logs/atr.hub.boot.err"),
     ];
     v.extend(SKILL_DIRS.iter().map(|d| skill_home.join(d)));
     v
