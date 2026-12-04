@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::db::{now_rfc3339, Db, Task, VerifyCheck};
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -283,12 +283,21 @@ pub async fn run_with_pre_run(
     // A proof lane's PR head is often behind the base branch. Diff and restore
     // against that commit (named in the task key), not the base tip, or every
     // test file the branch has not caught up with is a false tests_modified.
-    let base =
-        crate::worktree::start_rev(worktree, &task.key, &crate::output::base_branch(cfg, task));
+    // A lane on a pull request with no sha in its key uses the head recorded
+    // when its tree was reset.
+    let base_branch = crate::output::base_branch(cfg, task);
+    let base = crate::worktree::baseline_rev(worktree, &task.key, &base_branch);
     let raw_changed = if skip {
         Vec::new()
     } else {
-        changed_protected_tests(worktree, &base, globs)
+        // Test files the base branch itself changed (a fast-forward or merge
+        // of the base during the run) are not the agent's edits (#235).
+        let changed = changed_protected_tests(worktree, &base, globs);
+        let upstream = base_branch_moves(worktree, &base, &base_branch, &changed);
+        changed
+            .into_iter()
+            .filter(|f| !upstream.contains(f))
+            .collect()
     };
     let (changed, restore_overrides) = match pre_run {
         Some(snap) if !raw_changed.is_empty() => snap.filter_edited_in_run(worktree, raw_changed),
@@ -553,6 +562,121 @@ pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) ->
     files
 }
 
+/// Tips of the base branch: the local branch and every remote's copy of it.
+fn base_branch_tips(worktree: &Path, base_branch: &str) -> Vec<String> {
+    let mut tips: Vec<String> = Vec::new();
+    if let Some(sha) = crate::worktree::resolve_commit(worktree, base_branch) {
+        tips.push(sha);
+    }
+    let pattern = format!("refs/remotes/*/{base_branch}");
+    if let Ok(out) = crate::util::git_capture()
+        .current_dir(worktree)
+        .args(["for-each-ref", "--format=%(objectname)", &pattern])
+        .output()
+    {
+        if out.status.success() {
+            for sha in String::from_utf8_lossy(&out.stdout).lines() {
+                let sha = sha.trim().to_string();
+                if !sha.is_empty() && !tips.contains(&sha) {
+                    tips.push(sha);
+                }
+            }
+        }
+    }
+    tips
+}
+
+fn merge_base(worktree: &Path, a: &str, b: &str) -> Option<String> {
+    let out = crate::util::git_capture()
+        .current_dir(worktree)
+        .args(["merge-base", a, b])
+        .output()
+        .ok()?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !sha.is_empty()).then_some(sha)
+}
+
+/// `git diff --name-only <revs> -- <files>` as a set, `None` when git fails.
+fn diff_names(worktree: &Path, revs: &[&str], files: &[String]) -> Option<HashSet<String>> {
+    let mut cmd = crate::util::git_capture();
+    cmd.current_dir(worktree)
+        .args(["diff", "--name-only", "--no-renames"])
+        .args(revs)
+        .arg("--");
+    for f in files {
+        cmd.arg(f);
+    }
+    let out = cmd.output().ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().replace('\\', "/"))
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+}
+
+/// The files in `changed` (protected tests that differ from `start`) whose
+/// difference is the base branch's own change, not an edit by the agent.
+///
+/// A run may bring the base branch into its tree: a fast-forward when the
+/// local base was behind its remote, a merge, a rebase. Every test file the
+/// base branch changed in between then differs from `start`, and running the
+/// old tests against the new code fails, so each one looked like a weakened
+/// test (#235: 28 files on `nixer-app-363-android`).
+///
+/// A file counts as the base branch's when, for the newest base commit `up`
+/// that `HEAD` contains, the file on disk equals `up`'s version and `start`
+/// itself did not change it since the commit `start` and `up` share. The
+/// second half keeps a real edit caught: putting a test the pull request
+/// rewrote back to the base version is still an agent edit.
+fn base_branch_moves(
+    worktree: &Path,
+    start: &str,
+    base_branch: &str,
+    changed: &[String],
+) -> HashSet<String> {
+    let mut moved = HashSet::new();
+    if changed.is_empty() {
+        return moved;
+    }
+    let Some(start_sha) = crate::worktree::resolve_commit(worktree, start) else {
+        return moved;
+    };
+    for tip in base_branch_tips(worktree, base_branch) {
+        let Some(up) = merge_base(worktree, "HEAD", &tip) else {
+            continue;
+        };
+        if up == start_sha {
+            continue;
+        }
+        let Some(shared) = merge_base(worktree, &start_sha, &up) else {
+            continue;
+        };
+        // `up` is behind `start`: the tree took nothing from the base branch.
+        if shared == up {
+            continue;
+        }
+        let Some(differs_from_up) = diff_names(worktree, &[&up], changed) else {
+            continue;
+        };
+        let start_side = if shared == start_sha {
+            HashSet::new()
+        } else {
+            match diff_names(worktree, &[&shared, &start_sha], changed) {
+                Some(s) => s,
+                None => continue,
+            }
+        };
+        for f in changed {
+            if !differs_from_up.contains(f) && !start_side.contains(f) {
+                moved.insert(f.clone());
+            }
+        }
+    }
+    moved
+}
+
 /// Added/deleted line counts for `files` against `base` via `git diff --numstat`.
 /// Binary files (`-`) count as 0; any file absent from `git diff --numstat` falls back to `(0, 0)`.
 pub fn diff_numstat_for(worktree: &Path, base: &str, files: &[String]) -> Vec<(String, u64, u64)> {
@@ -635,6 +759,27 @@ fn write_or_remove(path: &Path, bytes: Option<&[u8]>) {
     }
 }
 
+/// An index file of atr's own inside the worktree's git dir, so a checkout
+/// for the check never stages anything in the agent's index.
+fn scratch_index_path(worktree: &Path) -> Option<std::path::PathBuf> {
+    let out = crate::util::git_capture()
+        .current_dir(worktree)
+        .args(["rev-parse", "--git-path", "atr-protect-index"])
+        .output()
+        .ok()?;
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || rel.is_empty() {
+        return None;
+    }
+    let path = if Path::new(&rel).is_absolute() {
+        std::path::PathBuf::from(rel)
+    } else {
+        worktree.join(rel)
+    };
+    let _ = std::fs::remove_file(&path);
+    Some(path)
+}
+
 struct TestRestore {
     worktree: std::path::PathBuf,
     saved: Vec<(String, Option<Vec<u8>>)>,
@@ -653,6 +798,7 @@ impl TestRestore {
         overrides: &HashMap<String, Option<Vec<u8>>>,
     ) -> Self {
         let mut saved = Vec::new();
+        let scratch_index = scratch_index_path(worktree);
         for rel in files {
             let p = worktree.join(rel);
             let bytes = std::fs::read(&p).ok();
@@ -660,11 +806,20 @@ impl TestRestore {
             if let Some(pre) = overrides.get(rel) {
                 write_or_remove(&p, pre.as_deref());
             } else {
-                let _ = crate::util::git_command()
-                    .current_dir(worktree)
-                    .args(["checkout", base, "--", rel])
-                    .status();
+                // `git checkout <rev> -- <path>` also stages that blob. With
+                // the real index the put-back below left it staged (`MM` in
+                // `git status`, #235), so give git a throwaway index instead.
+                let mut cmd = crate::util::git_command();
+                cmd.current_dir(worktree)
+                    .args(["checkout", base, "--", rel]);
+                if let Some(idx) = scratch_index.as_ref() {
+                    cmd.env("GIT_INDEX_FILE", idx);
+                }
+                let _ = cmd.status();
             }
+        }
+        if let Some(idx) = scratch_index.as_ref() {
+            let _ = std::fs::remove_file(idx);
         }
         Self {
             worktree: worktree.to_path_buf(),
@@ -1558,6 +1713,185 @@ cli = "/bin/true"
             std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
             "AGENT\n",
             "protect_tests restores the proof blob only for the check"
+        );
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// #235, `nixer-app-363-android`: the slot was reset to a local `develop`
+    /// that was behind its remote, the run fast-forwarded to `origin/develop`,
+    /// and every test file `develop` had changed in between was reported as
+    /// an agent test edit. The check for it also left the old blobs staged.
+    #[tokio::test]
+    async fn protect_tests_does_not_blame_the_run_for_a_base_branch_fast_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("app");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/check.sh"), "OLD\n").unwrap();
+        std::fs::write(repo.join("tests/gone.sh"), "OLD\n").unwrap();
+        std::fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "develop before"]);
+        git(&repo, &["branch", "-M", "develop"]);
+        let before = git_out(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        // The remote's develop moved on: new code, a rewritten test and a
+        // removed one. The local branch did not follow.
+        std::fs::write(repo.join("tests/check.sh"), "NEW\n").unwrap();
+        std::fs::remove_file(repo.join("tests/gone.sh")).unwrap();
+        std::fs::write(repo.join("app.txt"), "v2\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "develop after"]);
+        let after = git_out(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/develop", &after],
+        );
+        git(&repo, &["reset", "--hard", &before]);
+
+        // What atr does to a reused slot, then what the run did.
+        git(
+            &repo,
+            &["checkout", "-B", "annie/app-363-android", "develop"],
+        );
+        git(&repo, &["reset", "--hard", "develop"]);
+        git(&repo, &["merge", "--ff-only", "origin/develop"]);
+        assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]).trim(), after);
+        // The M1 tree as it was found: the index still holds the old blob of
+        // a file whose content on disk equals HEAD (`MM`, empty `diff HEAD`).
+        git(&repo, &["checkout", &before, "--", "tests/check.sh"]);
+        std::fs::write(repo.join("tests/check.sh"), "NEW\n").unwrap();
+        let stale = git_out(&repo, &["status", "--porcelain"]);
+        assert_eq!(stale, "MM tests/check.sh\n");
+        assert!(git_out(&repo, &["diff", "HEAD"]).is_empty());
+
+        // Old tests against the new code fail; the current ones pass. That
+        // is the shape that used to end in tests_modified.
+        let both = "grep -q NEW tests/check.sh && grep -q v2 app.txt && test ! -e tests/gone.sh";
+        let cfg = protect_cfg(dir.path(), &repo, &[both]);
+        let globs = crate::config::default_test_globs();
+        assert_eq!(
+            changed_protected_tests(&repo, "develop", &globs),
+            vec!["tests/check.sh".to_string(), "tests/gone.sh".to_string()],
+            "both files differ from the stale local develop"
+        );
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let key = "app-363-android";
+        db.upsert_task(key, &repo.to_string_lossy(), Some(363))
+            .unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.into();
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run(&cfg, &db, key, &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert!(v.passed, "{v:?}");
+        assert!(v.tests_modified.is_empty(), "{v:?}");
+        assert!(v.reason.is_none(), "{v:?}");
+        assert_eq!(
+            git_out(&repo, &["status", "--porcelain"]),
+            stale,
+            "verify must leave the index as it found it"
+        );
+
+        // The stale index is put right when the tree is reused.
+        assert!(crate::worktree::refresh_stale_index(&repo));
+        assert!(git_out(&repo, &["status", "--porcelain"]).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
+            "NEW\n"
+        );
+
+        // A real edit on top of the fast-forward is still caught, and the
+        // check for it stages nothing.
+        std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
+        let agent = "grep -q AGENT tests/check.sh";
+        let cfg = protect_cfg(dir.path(), &repo, &[agent]);
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run(&cfg, &db, key, &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert_eq!(v.reason.as_deref(), Some("tests_modified"), "{v:?}");
+        assert_eq!(v.tests_modified, vec!["tests/check.sh".to_string()]);
+        assert_eq!(
+            git_out(&repo, &["status", "--porcelain"]),
+            " M tests/check.sh\n",
+            "the check may not stage the base blob"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
+            "AGENT\n"
+        );
+    }
+
+    /// The other half of the rule: a lane on a pull request head that merges
+    /// the base branch gets the base branch's test changes for free, but
+    /// putting a test the pull request rewrote back to the base version is an
+    /// edit, even though the file then equals the base branch.
+    #[tokio::test]
+    async fn protect_tests_still_flags_a_pull_request_test_put_back_to_the_base_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        std::fs::write(repo.join("tests/other.sh"), "O1\n").unwrap();
+        git(&repo, &["add", "tests/other.sh"]);
+        git(&repo, &["commit", "-m", "develop adds another test"]);
+        git(&repo, &["checkout", "-b", "pr"]);
+        std::fs::write(repo.join("tests/check.sh"), "PR\n").unwrap();
+        git(&repo, &["commit", "-am", "pull request tightens the test"]);
+        let head = git_out(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&repo, &["checkout", "develop"]);
+        std::fs::write(repo.join("tests/other.sh"), "O2\n").unwrap();
+        git(&repo, &["commit", "-am", "develop moves on"]);
+
+        let key = "app-7-android";
+        git(&repo, &["checkout", "--detach", &head]);
+        crate::worktree::record_proof_start(&repo, key, &head).unwrap();
+        assert_eq!(crate::worktree::baseline_rev(&repo, key, "develop"), head);
+        git(&repo, &["merge", "--no-edit", "develop"]);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tests/other.sh")).unwrap(),
+            "O2\n"
+        );
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task(key, &repo.to_string_lossy(), Some(7))
+            .unwrap();
+        let mut task = git_task(&repo);
+        task.key = key.into();
+
+        // Merge only: `tests/other.sh` differs from the head, and the check
+        // fails with the head's version of it. Not an agent edit.
+        let cfg = protect_cfg(
+            dir.path(),
+            &repo,
+            &["grep -q O2 tests/other.sh && grep -q PR tests/check.sh"],
+        );
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run(&cfg, &db, key, &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert!(v.passed, "{v:?}");
+        assert!(v.tests_modified.is_empty(), "{v:?}");
+
+        // Now the agent weakens the pull request's test back to develop's.
+        std::fs::write(repo.join("tests/check.sh"), "DEVELOP\n").unwrap();
+        let cfg = protect_cfg(dir.path(), &repo, &["grep -q DEVELOP tests/check.sh"]);
+        let run_id = db.start_run(key, "claude", "").unwrap();
+        let v = run(&cfg, &db, key, &repo, &repo, run_id, &task)
+            .await
+            .unwrap();
+        assert_eq!(v.reason.as_deref(), Some("tests_modified"), "{v:?}");
+        assert_eq!(
+            v.tests_modified,
+            vec!["tests/check.sh".to_string()],
+            "only the agent's edit, not the merged base change"
         );
     }
 
