@@ -79,7 +79,8 @@ pub struct RawHub {
     /// The Tincan agent that gets the one end-wake per issue.
     #[serde(default = "default_notify_agent")]
     pub notify_agent: String,
-    /// Reserved for pushed worker events (not built yet; see docs/HUB.md).
+    /// Reserved and unused. Workers push their reports over HTTP
+    /// (`[hub_report]`, `src/hub_report.rs`), not over Tincan.
     #[serde(default)]
     pub listen_agent: String,
     /// Post a one-line `atr-hub: assigned ...` comment on the issue.

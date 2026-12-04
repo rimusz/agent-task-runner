@@ -157,6 +157,8 @@ atr hub cycles [--all] [--json]
 atr hub reset <repo>#<n>
 ```
 
+`list` checks every worker live and, on a hub, shows the heartbeat each worker pushed: `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago`, `· heartbeat LATE 9m ago`, or `· no heartbeat yet` (a worker reports once its config has `[hub_report]`; see [HUB.md](HUB.md#worker-reports-and-heartbeats)).
+
 `add` first fetches the worker's `/status`: it must answer, `github_auth.level` must be `ok`, and the capabilities (`--capabilities ios,android`, default what the worker reports) must be reported live. On a failed check it exits non-zero and writes nothing; `--disabled` writes the entry with `enabled = false` instead. `--local` registers this atr itself and needs no URL.
 
 ### Shared config (one class and repo list for all machines)
@@ -192,6 +194,12 @@ resume a session are left running (the reply says `not_resumable`).
 ```bash
 atr telegram setup
 atr telegram test
+```
+
+**Slack.** The same bot over Slack DMs, plus an alerts channel (`[slack]`, off by default; setup in [CONFIG.md](CONFIG.md#slack-slack)). `atr slack test` checks the bot token, posts one test message to the alerts channel, and checks the app-level token for Socket Mode. It exits 1 on any failure and never prints a token.
+
+```bash
+atr slack test
 ```
 
 ```
@@ -478,9 +486,21 @@ atr service restart
 atr reset --dry-run
 atr tasks rm my-task --dry-run
 atr gc --tasks --dry-run
+atr slots
+atr slots release my-task
 atr selfheal status
 atr selfheal status --json
 ```
+
+`atr slots` lists the worktree pool slots that are owned right now: `in use by`
+a live task, or `held by` a finished one whose tree still has undelivered work
+(`--json` for scripts). A queued task that waits on those shows
+`waiting for a worktree slot: held by <task> (<reason>)` in `atr status` and as
+a `wait` line in `atr tasks`. `atr slots release <task>` frees a held slot: the
+uncommitted and unpushed work is saved under
+`refs/atr/leftover/<slot>-<unix-ts>` first, then the tree is cleaned. The task
+keeps its status. A slot a live task is using is refused. See
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 `atr selfheal status` shows whether the reaper / settle / cleanup / health
 loop is on, the last `{health_dir}/health.json` line, and recent actions
@@ -595,7 +615,7 @@ a dashboard banner.
 
 ## Dashboard
 
-While atr is running, open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard).
+While atr is running, open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard). On a hub, `/` is one dashboard for every worker and this machine's own page is `http://127.0.0.1:7420/machine` (on that machine only); a `--role worker` machine serves no page. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
 
 ## Troubleshooting
 

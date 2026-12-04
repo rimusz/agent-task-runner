@@ -15,7 +15,7 @@ with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
 ## Plan usage (read-only)
 
-`atr usage --plan`, MCP `plan_usage`, and the dashboard usage cell read vendor plan meters. There is no config key. GETs are an allow-list in `src/plan_usage.rs`. The only POST is Cursor token refresh, `https://api2.cursor.sh/oauth/token`.
+`atr usage --plan`, MCP `plan_usage`, and the dashboard usage cell read vendor plan meters. So does a `GET /status`: when the five-minute cache is stale it starts one refresh in the background and answers at once with what it has, so a worker with no page open still reports its meters to the hub (the hub's router and the hub dashboard's usage bars read them from `/status`). `ATR_PLAN_USAGE=off` in the service environment turns every read off. There is no config key. GETs are an allow-list in `src/plan_usage.rs`. The only POST is Cursor token refresh, `https://api2.cursor.sh/oauth/token`.
 
 | Provider | Source |
 |---|---|
@@ -90,7 +90,17 @@ timezone = "Asia/Dubai"        # optional IANA override; wins over display_timez
 worktree_pool = true
 headline_min_input = 40000
 avoidable_miss_warn_rate = 0.25
+slot_ignore_untracked = [".boost", ".boostgraph"]
 ```
+
+`slot_ignore_untracked` lists untracked paths (relative to the worktree root)
+that are tool caches, not task work. A finished task whose pool tree holds
+nothing else does not keep its slot, and those paths are left out of the
+`refs/atr/leftover/...` snapshot when the slot is reused. A tracked file under
+one of them still counts once it changes. The default is `.boost` and
+`.boostgraph`; `[]` turns the rule off. An entry that is absolute or contains
+`..` is skipped with a warning. See
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) for held slots and `atr slots`.
 
 Per provider: `cache_window` (Claude default `5m`, others `60m`),
 `system_prompt_flag`, `keep_alive` (Ollama default `24h`). `avoidable_miss_warn_rate`
@@ -320,6 +330,21 @@ If `bind` is not the listen host, serve also tries an extra read-only listener
 on `{bind}:{port}` so submit/cancel stay on loopback.
 
 The recommended way to reach the dashboard and `/mcp` from other devices is Tailscale Serve with `listen` left on loopback. See [REMOTE-ACCESS.md](REMOTE-ACCESS.md). The dashboard has no auth of its own.
+
+What `/` shows depends on the process:
+
+| Process | `/` | This machine's own page |
+|---|---|---|
+| Plain atr (no hub, `atr serve` or `--role both`) | this machine's page | `/` (and `/machine`), as before |
+| Hub (`[hub] enabled = true`, role `hub` or `both`) | the [hub dashboard](hub-and-workers.md#hub-dashboard) for every worker (data: `GET /hub.json`) | `/machine`, answered only on the machine itself |
+| Worker (`atr serve --role worker` / `ATR_ROLE=worker`) | 404 | off; `/status` still answers for the hub |
+
+```toml
+[dashboard]
+worker_page = true   # default false; --role worker only
+```
+
+`worker_page = true` keeps a worker's own page (and its `/dashboard.json`), answered only on the machine itself: a loopback request that did not pass a proxy. A request that came through Tailscale Serve gets 404, and a worker ignores a non-loopback `bind` (it logs a warning). The key does nothing in the other roles. `enabled = false` turns every page off in every role, the hub dashboard included.
 
 When `listen` is loopback, atr rejects a `Host` header that is not `localhost`, `127.0.0.1`, or `::1` (DNS rebinding). Tailscale Serve still connects to loopback and sets `Host` to this machine's MagicDNS name. That exact `*.ts.net` name (from `tailscale status --json`, field `Self.DNSName`) is allowed. Any other proxy name must be listed exactly, with no wildcard:
 
@@ -610,7 +635,37 @@ Setup:
    ```
    Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
 9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Only allow-listed users in direct messages (`channel_type = "im"`) are served; non-listed users, public/private channels, group DMs (`mpim`), and bot messages are ignored.
-10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, and alerts channel without printing either token.
+10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, alerts channel, and what the running service sees (`socket ok`, or `service ok` in alerts-only mode), without printing either token.
+
+Go live on a running host (one host only, normally the hub):
+
+```sh
+# 1. tokens: add ATR_SLACK_BOT_TOKEN and ATR_SLACK_APP_TOKEN to ~/.config/atr/shadow.env (mode 0600)
+# 2. config
+atr config set slack.allowed_user_ids '["U01234567"]'
+atr config set slack.alerts.channel C01234567
+atr config set slack.enabled true
+# 3. tokens, alerts channel and Socket Mode, straight from shadow.env
+atr slack test
+# 4. the service reads shadow.env only when it starts
+atr service restart
+# 5. what the running service sees
+atr doctor
+```
+
+`atr slack test` calls `auth.test` with the bot token, posts one test message to `[slack.alerts] channel` (`atr: test alert from `atr slack test` on <host>…`), and, when `allowed_user_ids` is set, checks the app-level token with `apps.connections.open`. It prints one `ok` / `FAIL` line per step with a `fix:` line for the usual errors (`not_in_channel`: invite the bot to the channel; `channel_not_found`: use the channel ID; `not_allowed_token_type`: the two tokens are swapped), and exits 1 on any failure. It reads the tokens from the shell or `shadow.env`, so it works before the restart and before `enabled = true`. It never prints a token.
+
+`atr serve` gets the tokens from its environment, which `atr-serve.sh` fills from `shadow.env` once, at start. `atr config set` reloads the config but not the environment, so **a token added to `shadow.env` needs `atr service restart`**. Until then the `slack` doctor line is not `ok`:
+
+```text
+FAIL  slack   ATR_SLACK_BOT_TOKEN in shadow.env, ATR_SLACK_APP_TOKEN in shadow.env, reachable (Acme/atrbot), allow-list=1 user(s), alerts=C01234567, service: ATR_SLACK_APP_TOKEN is not set in the atr serve environment; restart atr serve after editing shadow.env
+warn  slack   …, service: no Slack state recorded by atr serve yet
+ok    slack   …, alerts=C01234567, socket ok
+```
+
+The `service:` part comes from `slack-health.json`, which `atr serve` writes (the same state as `slack_health` in `/status`). `socket ok` means the service completed a Socket Mode handshake. `service ok` is the alerts-only form (no `allowed_user_ids`, so no socket): the service has the bot token.
+
+After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, a DM from anyone else gets none, a side-effect command such as `/pause` shows Confirm / Cancel first, and one real task alert reaches the channel.
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
@@ -1227,7 +1282,7 @@ poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
-listen_agent = ""             # reserved for pushed events (not built; see HUB.md)
+listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
 ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
@@ -1247,6 +1302,22 @@ drain = false                 # true = no new lanes, in-flight lanes finish (atr
 name = "m1"
 status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
 ```
+
+On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
+(off unless `hub_url` is set; see
+[HUB.md](HUB.md#worker-reports-and-heartbeats)):
+
+```toml
+[hub_report]
+hub_url = ""                  # base URL of the hub's listener, e.g. "https://mini.example.ts.net"; empty = off
+worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
+heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
+```
+
+`hub_url` must start with `http://` or `https://` and hold no user, query or
+fragment. A trailing `/hub/report` is accepted. A process that is both the hub
+and its `local = true` worker reports in process and needs none of this. The
+hub needs no key: it accepts reports from any `[[worker]]` it lists.
 
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 

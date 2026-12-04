@@ -39,13 +39,30 @@ pub struct Shared {
     pub last_host_start: Mutex<Option<std::time::Instant>>,
     /// Last time the host gate blocked a start. Drives `gate_cooldown`.
     pub host_gate_tripped_at: Mutex<Option<std::time::Instant>>,
+    /// Worker -> hub reports: on a hub, the "a worker reported" signal the hub
+    /// loop waits on.
+    pub hub_link: crate::hub_report::Runtime,
     /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
     pub http_bound: AtomicBool,
     /// Same-host swarm awareness tracker (read paths, overlap dedupe, rate limit).
     pub swarm: Arc<crate::swarm::SwarmTracker>,
+    /// Queued tasks the dispatcher found blocked on worktree pool slots:
+    /// when to look again, and the reason already logged (#212).
+    pub slot_wait: Mutex<HashMap<String, SlotWait>>,
+    /// `atr serve --role`, set once by [`serve`]. Unset (tests, CLI, TUI) reads as `Both`.
+    pub role: std::sync::OnceLock<Role>,
+    /// Last `/status` the hub read from each worker (hub dashboard, heartbeats).
+    pub hub_view: crate::hub::dash::Cache,
     /// Shared config: this worker's pull result, and what the hub last saw of
     /// each worker's applied version.
     pub shared_cfg: crate::shared_config::Runtime,
+}
+
+/// One queued task waiting for a worktree pool slot.
+#[derive(Debug, Clone)]
+pub struct SlotWait {
+    pub next_check: std::time::Instant,
+    pub reason: String,
 }
 
 /// Result of [`Shared::interrupt_live`].
@@ -173,6 +190,7 @@ impl Shared {
 
     pub fn from_config(config_path: PathBuf, config: Config) -> Result<Arc<Self>> {
         crate::dashboard::mark_started();
+        crate::worktree::set_slot_ignore_untracked(&config.cache.slot_ignore_untracked);
         let db = Db::open(&config.state_db)?;
         let paused = db.meta_get("intake_paused").ok().flatten().as_deref() == Some("1");
         Ok(Arc::new(Shared {
@@ -184,14 +202,24 @@ impl Shared {
             intake_paused: AtomicBool::new(paused),
             last_host_start: Mutex::new(None),
             host_gate_tripped_at: Mutex::new(None),
+            hub_link: crate::hub_report::Runtime::default(),
             http_bound: AtomicBool::new(false),
             swarm: Arc::new(crate::swarm::SwarmTracker::new()),
+            slot_wait: Mutex::new(HashMap::new()),
+            role: std::sync::OnceLock::new(),
+            hub_view: crate::hub::dash::Cache::default(),
             shared_cfg: crate::shared_config::Runtime::default(),
         }))
     }
 
+    /// The role this process serves with (`Both` outside `atr serve`).
+    pub fn role(&self) -> Role {
+        self.role.get().copied().unwrap_or_default()
+    }
+
     pub fn reload(&self) -> Result<Config> {
         let cfg = load_config(&self.config_path)?;
+        crate::worktree::set_slot_ignore_untracked(&cfg.cache.slot_ignore_untracked);
         *crate::util::write_or_recover(&self.config) = cfg.clone();
         self.kick.notify_waiters();
         tracing::info!("config reloaded from {}", self.config_path.display());
@@ -921,6 +949,13 @@ impl Shared {
                     why = reason;
                 }
             }
+            if why.is_empty() {
+                if let Some(reason) =
+                    crate::scheduler::slot_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
+                    why = reason;
+                }
+            }
             if why.is_empty() && !t.loop_flows_note.is_empty() {
                 why = t.loop_flows_note.clone();
             }
@@ -1009,6 +1044,8 @@ impl Shared {
             "plan_usage": crate::plan_usage::cached_rows(),
             "runner_lock": crate::runnerlock::status_snapshot(&self.db, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
+            "hub_heartbeats": crate::hub_report::hub_status_json(&cfg, &self.db),
+            "hub_report": crate::hub_report::worker_status_json(&cfg, &self.db),
             "retry": {
                 "enabled": cfg.retry.enabled,
                 "max_attempts": cfg.retry.max_attempts,
@@ -1122,29 +1159,56 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     tracing::info!(%addr, "atr listening");
     // A previous serve may have been SIGKILLed after the lock dir was removed.
     crate::runnerlock::maintain(&cfg, &shared.db);
-    if cfg.dashboard.enabled {
-        let port = addr.port();
-        tracing::info!(
+    let _ = shared.role.set(role);
+    let port = addr.port();
+    match crate::dashboard::surface(&cfg, role) {
+        crate::dashboard::Surface::Hub => tracing::info!(
+            "hub dashboard http://{}:{port}/ (this machine's own page: /machine, local only)",
+            cfg.dashboard.bind
+        ),
+        crate::dashboard::Surface::Machine => tracing::info!(
             bind = %cfg.dashboard.bind,
             "dashboard http://{}:{}/",
             cfg.dashboard.bind,
             port
-        );
-        if let Some(extra) = crate::dashboard::extra_bind(&cfg.listen, &cfg.dashboard.bind) {
-            match TcpListener::bind(&extra).await {
-                Ok(extra_l) => {
-                    let dash = shared.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            axum::serve(extra_l, crate::http::dashboard_only(dash)).await
-                        {
-                            tracing::warn!("dashboard bind: {e:#}");
-                        }
-                    });
-                    tracing::info!(%extra, "dashboard extra bind");
-                }
-                Err(e) => tracing::warn!(%extra, "dashboard bind failed: {e}"),
+        ),
+        crate::dashboard::Surface::MachineLocal => {
+            tracing::info!("worker page http://127.0.0.1:{port}/ (local only)")
+        }
+        crate::dashboard::Surface::Off if role == Role::Worker => tracing::info!(
+            "no dashboard in the worker role; /status stays for the hub ([dashboard] worker_page = true keeps a local page)"
+        ),
+        crate::dashboard::Surface::Off => {}
+    }
+    // A worker never opens the extra (non-loopback) dashboard listener.
+    let extra_bind = match crate::dashboard::surface(&cfg, role) {
+        crate::dashboard::Surface::Hub | crate::dashboard::Surface::Machine => {
+            crate::dashboard::extra_bind(&cfg.listen, &cfg.dashboard.bind)
+        }
+        _ => {
+            if crate::dashboard::extra_bind(&cfg.listen, &cfg.dashboard.bind).is_some()
+                && cfg.dashboard.enabled
+            {
+                tracing::warn!(
+                    bind = %cfg.dashboard.bind,
+                    "[dashboard] bind is ignored in the worker role: the page is local only"
+                );
             }
+            None
+        }
+    };
+    if let Some(extra) = extra_bind {
+        match TcpListener::bind(&extra).await {
+            Ok(extra_l) => {
+                let dash = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(extra_l, crate::http::dashboard_only(dash)).await {
+                        tracing::warn!("dashboard bind: {e:#}");
+                    }
+                });
+                tracing::info!(%extra, "dashboard extra bind");
+            }
+            Err(e) => tracing::warn!(%extra, "dashboard bind failed: {e}"),
         }
     }
 
@@ -1159,6 +1223,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let hup = shared.clone();
     let rec = shared.clone();
     let kw = shared.clone();
+    let report = shared.clone();
     let heal = shared.clone();
     let hub = shared.clone();
     let check = shared.clone();
@@ -1183,6 +1248,10 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = crate::selfcheck::run_loop(check) => {}
         _ = sighup_loop(hup) => {}
         _ = gated(role.runs_tasks(), crate::keepwarm::keepwarm_loop(kw)) => {}
+        _ = gated(
+            role.runs_tasks(),
+            crate::hub_report::report_loop(report, role.runs_hub()),
+        ) => {}
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
@@ -1274,6 +1343,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let auth = shared.clone();
     tokio::spawn(async move {
         crate::auth_probe::daily_loop(auth).await;
+    });
+    let report = shared.clone();
+    tokio::spawn(async move {
+        crate::hub_report::report_loop(report, true).await;
     });
     let hub = shared.clone();
     tokio::spawn(async move {
@@ -1475,6 +1548,9 @@ pub fn print_tasks(
             if t.shadow { "shadow" } else { "-" },
             tz.format_str(&t.updated)
         );
+        if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+            println!("wait\t{}\t{wait}", t.key);
+        }
         if verbose {
             if !t.route_reason.is_empty() {
                 println!("route\t{}\t{}", t.key, t.route_reason);
@@ -1485,6 +1561,22 @@ pub fn print_tasks(
         }
     }
     Ok(())
+}
+
+/// Why a queued task is waiting for a worktree pool slot, if that is the
+/// reason it has not started (#212).
+fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<String> {
+    if t.status != "queued" {
+        return None;
+    }
+    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    crate::scheduler::slot_wait_reason(
+        cfg,
+        &shared.db,
+        &inflight,
+        t,
+        &crate::clock::Clock::system(),
+    )
 }
 
 pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
@@ -1509,6 +1601,9 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     ));
     if !t.model_override.is_empty() {
         buf.push_str(&format!("model\t{}\n", t.model_override));
+    }
+    if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+        buf.push_str(&format!("wait\t{wait}\n"));
     }
     if !t.route_reason.is_empty() {
         buf.push_str(&format!("route\t{}\n", t.route_reason));
@@ -1593,7 +1688,8 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
     let Some(t) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
     };
-    let tz = &crate::util::read_or_recover(&shared.config).display_timezone;
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let tz = &cfg.display_timezone;
     let mut out = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         t.key,
@@ -1604,6 +1700,9 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
         if t.shadow { "shadow" } else { "-" },
         tz.format_str(&t.updated)
     );
+    if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+        out.push_str(&format!("wait\t{wait}\n"));
+    }
     if !t.route_reason.is_empty() {
         out.push_str(&format!("route\t{}\n", t.route_reason));
     }
@@ -1863,6 +1962,10 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         .and_then(|x| x.as_str())
     {
         out.push_str(line);
+        out.push('\n');
+    }
+    for line in crate::hub_report::status_lines(v) {
+        out.push_str(&line);
         out.push('\n');
     }
     if let Some(hp) = v.get("hub_placement") {

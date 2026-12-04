@@ -342,6 +342,90 @@ impl Db {
         Ok(())
     }
 
+    /// Store the latest report of one worker. An empty `last_event` keeps the
+    /// one already recorded (a plain heartbeat carries no task report).
+    pub fn hub_record_heartbeat(&self, h: &HubHeartbeat) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_heartbeats (worker, at, version, interval_secs, running, queued,
+                 detail, last_event, last_event_at, reports)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+             ON CONFLICT(worker) DO UPDATE SET at = excluded.at, version = excluded.version,
+                 interval_secs = excluded.interval_secs, running = excluded.running,
+                 queued = excluded.queued, detail = excluded.detail,
+                 last_event = CASE WHEN excluded.last_event = '' THEN hub_heartbeats.last_event
+                     ELSE excluded.last_event END,
+                 last_event_at = CASE WHEN excluded.last_event = ''
+                     THEN hub_heartbeats.last_event_at ELSE excluded.last_event_at END,
+                 reports = hub_heartbeats.reports + 1",
+            params![
+                h.worker,
+                h.at,
+                h.version,
+                h.interval_secs,
+                h.running,
+                h.queued,
+                h.detail,
+                h.last_event,
+                h.last_event_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The last report of every worker that ever sent one, by worker name.
+    pub fn hub_heartbeats(&self) -> Result<Vec<HubHeartbeat>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, at, version, interval_secs, running, queued, detail, last_event,
+                 last_event_at, reports
+             FROM hub_heartbeats ORDER BY worker",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(HubHeartbeat {
+                    worker: r.get(0)?,
+                    at: r.get(1)?,
+                    version: r.get(2)?,
+                    interval_secs: r.get(3)?,
+                    running: r.get(4)?,
+                    queued: r.get(5)?,
+                    detail: r.get(6)?,
+                    last_event: r.get(7)?,
+                    last_event_at: r.get(8)?,
+                    reports: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// What the worker-side reporter needs of every task, in one read: key,
+    /// status, repo, issue, role, parent and the id of its newest run.
+    pub fn task_report_rows(&self) -> Result<Vec<TaskReportRow>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT t.key, t.status, COALESCE(t.repo, ''), t.issue, t.role,
+                 COALESCE(t.parent_key, ''),
+                 COALESCE((SELECT MAX(r.id) FROM runs r WHERE r.task_key = t.key), 0)
+             FROM tasks t",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(TaskReportRow {
+                    key: r.get(0)?,
+                    status: r.get(1)?,
+                    repo: r.get(2)?,
+                    issue: r.get(3)?,
+                    role: r.get(4)?,
+                    parent: r.get(5)?,
+                    last_run: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn hub_set_wake(
         &self,
         repo: &str,

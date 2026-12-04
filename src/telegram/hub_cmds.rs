@@ -43,8 +43,9 @@ pub(super) fn workers(shared: &Shared, chat: i64) -> Outgoing {
         );
     }
     let local = shared.status_json();
-    let rows = crate::worker_cmd::list(
+    let rows = crate::worker_cmd::list_with_heartbeats(
         &cfg,
+        Some(&shared.db),
         &|w: &WorkerEntry| {
             if w.local {
                 return Ok(local.clone());

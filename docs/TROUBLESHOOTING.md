@@ -33,6 +33,8 @@ broken. Each non-ok line prints a `fix:` hint.
 | `gh token` | token lacks Contents/Issues/PRs/Metadata | no token anywhere | Fine-grained PAT, see [GITHUB.md](GITHUB.md) |
 | `github token api [owner]` (one per token) | token expires within 14 days, or api.github.com unreachable | 401 (revoked/expired), or no access to a watched repo, or no token | Make a new PAT, set `ATR_GH_TOKEN` in `~/.config/atr/shadow.env`, `atr service restart` |
 | `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
+| `hub report` (a worker with `[hub_report]`) | the last report to the hub failed, or none got through in three heartbeat intervals | — | Check `[hub_report] hub_url` and `worker`, that the hub is up with `[hub] enabled`, and that it lists this host as a `[[worker]]`. The hub still follows this worker by polling `/status`. See [hub-and-workers.md](hub-and-workers.md#troubleshooting) |
+| `hub heartbeat <worker>` (a hub) | a worker that reported before has missed three heartbeat intervals | — | Is that worker's `atr serve` up, and can it reach the hub's URL? `atr status` on the worker prints `hub report: …` |
 | `shadow token` | — | shadow on, no token | Any of `ATR_GH_TOKEN` / `ATR_SHADOW_GH_TOKEN` in `shadow.env` |
 | `shadow.env mode` | group/other can read it | — | `chmod 600 ~/.config/atr/shadow.env` |
 | `shared config`, `shared config drift` (only with `[shared_config]`) | worker: nothing pulled yet from the hub, the saved copy is old (the hub has not answered), or this host cannot follow part of the lists (no `[[provider]]` / no `[[repo]]` checkout for a shared entry, a local-only list). Hub: `serve` is on but `[hub]` is off | — | `atr config pull` on the worker prints why a pull fails; `atr config shared` lists what differs. See [hub-and-workers.md](hub-and-workers.md#shared-config) |
@@ -47,6 +49,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
 | `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
 | `mcp token`, `mcp http` | — | MCP on but no token | create `~/.config/atr/mcp.token` (0600) |
+| `slack` | `atr serve` has recorded no Slack state yet, or Socket Mode failed 3+ times in a row | a token is missing (in `shadow.env`, or in the running service's environment), Slack rejects the bot token, the two tokens are swapped, no allow-list and no alerts channel, or Socket Mode down 15+ min | `atr slack test`, then `atr service restart` (the service reads `shadow.env` only at start). See [6c. Slack](#6c-slack) |
 | `atr on PATH` | `atr` not on PATH | — | re-run `install.sh` or add `~/.local/bin` to PATH |
 | `probe <name>` (`--probe` only) | replied, but the provider has no resume flag, so follow-ups start fresh | could not start, signed out / limit / error, timed out, no session id in the output, or the resumed turn did not recall the code word | Run the CLI by hand and sign in; a recall FAIL means follow-ups and retries lose context |
 
@@ -63,6 +66,12 @@ still read):
   no record yet (serve not started since upgrade). Not a problem; it shows `ok`.
 
 ## 2. `atr status` and the dashboard
+
+**`/` answers 404 or shows a different page than before.** What `/` serves
+depends on the process: a hub shows one dashboard for every worker (this
+machine's own page moved to `http://127.0.0.1:<port>/machine`, on the machine
+itself only), and `atr serve --role worker` serves no page, only `/status`.
+See [hub-and-workers.md](hub-and-workers.md#who-serves-what).
 
 `atr status` (or `--json`) shows providers, then tasks grouped as failing,
 running, waiting, and done (finished rows show the last outcome or `idle`
@@ -199,14 +208,48 @@ the slot for a task it resumes. A finished task left pointing at the folder
 does not hold it, unless it is `waiting` / `needs_attention` with undelivered
 work there (see below).
 
-**`worktree slots full; waiting` while every slot's owner is `idle` or
-`needs_attention`.** A parked task whose pool tree still has undelivered work
-(uncommitted edits, or commits not on any remote or other local branch) keeps
-its slot so the next task cannot `reset --hard` over it. Deliver it (follow up
-so it opens the PR, or push the branch), or release it with `atr cancel <key>`
-(the next task saves any uncommitted leftovers under `refs/atr/leftover/...`
-before reusing the slot). A clean tree, or one whose branch is pushed, is free
-again on the next pass. Raising `max_parallel` for the provider also adds slots.
+**A task stays `queued` and `why` is `waiting for a worktree slot: held by
+<task> (<reason>)`.** A parked task (`idle` or `needs_attention`) whose pool
+tree still has undelivered work (uncommitted edits, or commits not on any
+remote or other local branch) keeps its slot so the next task cannot
+`reset --hard` over it. `atr status`, `atr tasks`, the dashboard and
+`atr doctor` (`worktree slots`) name the holder and what it holds, for example
+`held by nixer-app-359 (needs_attention, 27 uncommitted files)`. The log has
+the same line once per change, not once per pass. `atr slots` lists every
+owned slot.
+
+A task blocked only by held slots runs on the next provider the normal rules
+allow (the class list, then the global order; a strict list stays inside the
+list). It waits when it is pinned to that provider with a model, when no other
+provider is usable, or when the slots are owned by live tasks, which free them
+on their own.
+
+To free a held slot:
+
+- Deliver the work: follow up so the task opens its PR, or push its branch.
+  A clean tree, or one whose branch is pushed, is free on the next pass.
+- `atr slots release <task>` frees it now and loses nothing. The uncommitted
+  and unpushed work is saved as a commit under
+  `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), the
+  tree is cleaned, and the task keeps its status and history but no longer
+  points at the tree. The command prints the ref and how to inspect or restore
+  it. A slot a live task is using is refused.
+- `atr cancel <key>` also releases it (the next task saves any uncommitted
+  leftovers before reusing the slot).
+- Raising `max_parallel` for the provider adds slots.
+
+Untracked tool caches such as `.boost/` do not hold a slot:
+`[cache] slot_ignore_untracked` (default `.boost`, `.boostgraph`).
+
+`worktree slots full; waiting` in the log is the same wait, seen only when a
+slot was taken between the check and the start, or for a shadow task.
+
+**`WARN ignoring unusable --model ... model=opus`.** The provider's `model` in
+the config is an alias (`opus`, `sonnet`, `flash`) or not a model id for that
+kind. atr passes only full ids, so that run gets no `--model` and the CLI uses
+its own default. It is logged once per provider and model for each `atr serve`,
+and `atr doctor` warns as `model <provider>`. Set a full id:
+`atr providers model claude claude-opus-5-5`.
 
 **GitHub coding issue finished green but sits `idle` with no PR.** It ran
 with `reply` output, which posts nothing for a GitHub source. Coding labels
@@ -402,6 +445,15 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Session keys are `cli-<name>` (default `cli-default` — internal TUI session, not a model). Serve never starts those tasks. Chrome omits the default key. Restarting serve while a TUI turn is running does not kill that turn (the owner pid + start token is still alive). A `held` or retry-waiting task owned by a live TUI is not reaped or reconciled away. Chrome shows `· serve` for a live foreground `atr serve` as well as the user service. If the status line says `provider at limit`, a serve (or another TUI) already holds that provider's `max_parallel` slots — wait; do not expect a second Claude/Grok/… process to start. Retry and host-gate starts use the same cross-process `max_parallel` slot as any other start.
 - No enabled provider: atr prints which CLIs it saw and how to sign in / `atr providers detect` / enable. `atr ask` exits non-zero; the TUI asks whether to continue anyway.
 - `atr serve` is still an explicit subcommand; a bare `atr` is the TUI.
+
+## 6c. Slack
+
+- `atr doctor` → `slack` line; `atr slack test` checks the bot token, posts one test message to `[slack.alerts] channel`, and checks the app-level token. Setup and go-live steps: [CONFIG.md](CONFIG.md#slack-slack).
+- `slack` says `service: ATR_SLACK_…_TOKEN is not set in the atr serve environment`, or alerts and DMs do nothing after the tokens were added: `atr serve` reads `shadow.env` only when it starts. `atr service restart`. `atr config set` and SIGHUP reload the config, not the environment.
+- `slack` says `service: no Slack state recorded by atr serve yet`: the service is not running, was not restarted since Slack was enabled, or has not connected yet. Check `atr service restart`, then `atr logs`.
+- `atr slack test` says `not_in_channel`: invite the bot to the alerts channel (`/invite @<bot name>` in that channel). `channel_not_found`: `[slack.alerts] channel` must be the channel ID (`C…`), and the bot must be in a private channel before it can see it. `not_allowed_token_type` or `invalid_auth`: the bot token (`xoxb-`) and the app-level token (`xapp-`) are swapped or wrong.
+- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose.
+- Confirm / Cancel buttons do nothing: turn on **Interactivity** in the Slack app.
 
 ## 7. Notify hook
 

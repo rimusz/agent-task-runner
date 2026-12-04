@@ -329,6 +329,63 @@ fn unknown_keys_check(checks: &mut Vec<Check>, cfg: &Config) {
     );
 }
 
+/// A configured `model` atr drops before spawning (a bare alias such as
+/// `opus`): the CLI then runs on its own default, which is easy to miss.
+fn provider_model_checks(checks: &mut Vec<Check>, cfg: &Config) {
+    for p in cfg.providers.iter().filter(|p| p.enabled) {
+        let Some(why) = crate::tui::unusable_model_reason(&p.kind, &p.model) else {
+            continue;
+        };
+        push(
+            checks,
+            &format!("model {}", p.name),
+            Status::Warn,
+            format!("{why}; no --model is passed, so the CLI picks its default"),
+            Some(format!("atr providers model {} <full model id>", p.name)),
+        );
+    }
+}
+
+/// Queued tasks that cannot start because finished tasks with undelivered
+/// work hold every worktree pool slot they could use (#212).
+fn held_slots_check(checks: &mut Vec<Check>, cfg: &Config) {
+    if !cfg.cache.worktree_pool || !cfg.state_db.exists() {
+        return;
+    }
+    let Ok(db) = crate::db::Db::open(&cfg.state_db) else {
+        return;
+    };
+    held_slots_check_with_db(checks, cfg, &db);
+}
+
+pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db: &crate::db::Db) {
+    let inflight = std::collections::HashMap::new();
+    let clock = crate::clock::Clock::system();
+    let blocked: Vec<String> = db
+        .list_tasks()
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t.status == "queued")
+        .filter_map(|t| {
+            crate::scheduler::slot_wait_reason(cfg, db, &inflight, t, &clock)
+                .map(|why| format!("{} {why}", t.key))
+        })
+        .collect();
+    if blocked.is_empty() {
+        return;
+    }
+    push(
+        checks,
+        "worktree slots",
+        Status::Warn,
+        blocked.join("; "),
+        Some(
+            "deliver the holder's work (follow up so it opens the PR, or push its branch), or free the slot with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)"
+                .into(),
+        ),
+    );
+}
+
 fn push(checks: &mut Vec<Check>, name: &str, status: Status, detail: String, hint: Option<String>) {
     checks.push(Check {
         name: name.to_string(),
@@ -403,6 +460,8 @@ pub async fn run_with_listen(
     shadow_overlap_check(&mut checks, cfg);
     listen_check(&mut checks, cfg, listen);
     reported_usage_check(&mut checks, cfg);
+    provider_model_checks(&mut checks, cfg);
+    held_slots_check(&mut checks, cfg);
     skip_at_check(&mut checks, cfg);
     telegram_check(&mut checks, cfg, config_path);
     // telegram agent: one check only while the agent is on.
@@ -471,6 +530,20 @@ pub async fn run_with_listen(
                 "check task failed".into(),
                 None,
             ),
+        }
+    }
+
+    // Worker -> hub reports (#211): this worker's last delivery, and on a
+    // hub each worker's last heartbeat. Both read from the state db.
+    // Nothing is opened (or created) unless this host is a hub or reports to one.
+    if (cfg.hub.enabled || !cfg.hub_report.hub_url.is_empty()) && cfg.state_db.exists() {
+        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
+            for (name, ok, detail, hint) in
+                crate::hub_report::doctor_findings(cfg, &db, jiff::Timestamp::now())
+            {
+                let status = if ok { Status::Ok } else { Status::Warn };
+                push(&mut checks, &name, status, detail, hint);
+            }
         }
     }
 
@@ -3626,6 +3699,47 @@ priority = 10
             .unwrap();
         assert!(matches!(code.status, Status::Ok), "{}", code.detail);
         assert!(code.detail.contains("(strict)"), "{}", code.detail);
+    }
+
+    /// #212: a bare alias in `model` is dropped before spawn; doctor says so.
+    #[test]
+    fn warns_when_a_provider_model_is_an_alias() {
+        let cfg = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+model = "opus"
+[[provider]]
+name = "claude-full"
+kind = "claude"
+cli = "/bin/true"
+model = "claude-opus-5-5"
+[[provider]]
+name = "claude-off"
+kind = "claude"
+cli = "/bin/true"
+model = "sonnet"
+enabled = false
+"#,
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        provider_model_checks(&mut checks, &cfg);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].name, "model claude");
+        assert!(matches!(checks[0].status, Status::Warn));
+        assert!(
+            checks[0].detail.contains("`opus` is a Claude alias")
+                && checks[0].detail.contains("the CLI picks its default"),
+            "{}",
+            checks[0].detail
+        );
+        assert_eq!(
+            checks[0].hint.as_deref(),
+            Some("atr providers model claude <full model id>")
+        );
     }
 
     #[test]
