@@ -165,7 +165,7 @@ On a Mini (M4 Pro, 48 GiB) or an M1 Pro (32 GiB) a safe set is `max_testing = 1`
 
 ## Dashboard
 
-`atr ui` opens this read-only page. `atr serve` serves it at `http://127.0.0.1:7420/` by default. With the two services of `atr service install`, the worker keeps this machine's page on that port (local only) and the hub service serves the page for every machine on its own port (`7421` by default; `atr service install` prints it). `atr ui` opens the hub's page on such a host, and prints which page it opened.
+`atr ui` opens this read-only page. `atr serve` serves it at `http://127.0.0.1:7420/` by default. With the two services of `atr service install`, the worker's port has only a small page about that machine (up or draining, load, slots, what runs now; local only) and the hub service serves the page for every machine on its own port (`7421` by default; `atr service install` prints it). `atr ui` opens the hub's page on such a host, and prints which page it opened.
 
 It shows running, queued, and finished tasks, and usage: tokens, cost, and [tokens saved](#prompt-caching-and-token-savings) from the prompt cache. A banner is red when a GitHub token is failing and amber when one expires within 14 days.
 

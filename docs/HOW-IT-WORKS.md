@@ -565,7 +565,7 @@ kept, and the notification lists each arm's outcome and verify failure tail.
 
 ## MCP tool reference
 
-Agents can drive atr over MCP. The [README](../README.md#using-atr-from-other-agents)
+Agents can drive atr over MCP. The [usage guide](USAGE.md#using-atr-from-other-agents)
 covers the idea; this page has the adapters and the tool list.
 
 **Stdio** — `atr mcp`. atr writes only JSON-RPC to stdout.

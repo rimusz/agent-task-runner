@@ -143,7 +143,7 @@ atr repos disable website
 
 ### Hub workers
 
-Hub mode (opt-in, [HUB.md](HUB.md)) keeps a `[[worker]]` list. Edit it with comments preserved, a `config.toml.bak` backup and a SIGHUP to the daemon:
+Hub mode (opt-in, [HUB.md](HUB.md)) keeps a `[[worker]]` list. Edit it with comments preserved, a backup beside the file (`<file>.bak`) and a SIGHUP to the daemon. On a host with two services (the default of `atr service install`) the list is in the hub's config, so put `ATR_CONFIG=~/.config/atr/hub.toml` in front of these commands:
 
 ```bash
 atr worker list [--json] [--no-check]
@@ -238,7 +238,7 @@ atr config get telegram.assistant.providers
 
 `providers` wins over `provider` (doctor warns when both are set); names must be `[[provider]]` names. See [CONFIG.md](CONFIG.md).
 
-**Dashboard.** While atr is running, open `http://127.0.0.1:7420/`. It is read-only: what is running, what is queued, recent results, and usage. No buttons. Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter are merged, with one reset date (the later one when they differ). Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
+**Dashboard.** While atr is running, open the dashboard with `atr ui`: `http://127.0.0.1:7421/` (the hub service) after `atr service install`, or `http://127.0.0.1:7420/` when atr runs as one process ([Dashboard](#dashboard) below). It is read-only: what is running, what is queued, recent results, and usage. No buttons. Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter are merged, with one reset date (the later one when they differ). Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
 
 **Terminal.**
 
@@ -488,8 +488,10 @@ atr providers move claude --to 1
 atr providers enable cursor
 atr providers disable grok
 atr service install --dry-run   # hub + worker services; prints what it would write
+atr service install --role worker   # only the worker: a host whose hub is on another machine
 atr service restart             # worker first, hub last; refuses while the worker has work
 atr service restart --only hub  # never interrupts a task
+atr service unsplit             # undo the move to two services, from its backup
 atr reset --dry-run
 atr tasks rm my-task --dry-run
 atr gc --tasks --dry-run
