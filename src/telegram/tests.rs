@@ -883,10 +883,88 @@ fn ui_sends_public_url_as_html_link() {
     assert!(is_driveable_command("/ui"));
 }
 
+/// A `hub.toml` beside the harness config: the host runs a hub service.
+fn write_hub_config(shared: &Shared, dashboard: &str) -> std::path::PathBuf {
+    let path = shared.config_path.with_file_name("hub.toml");
+    let dir = path.parent().unwrap().display().to_string();
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+listen = "127.0.0.1:47421"
+state_db = "{dir}/hub.db"
+{dashboard}
+[hub]
+enabled = true
+[[worker]]
+name = "here"
+status_url = "http://127.0.0.1:47420/status"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// #258: on a host that runs a hub service the bot is in the worker, and
+/// `/ui` sends the hub's `public_url`, not the worker's.
+#[test]
+fn ui_sends_the_hub_public_url_on_a_host_with_a_hub_service() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().dashboard.public_url = "https://worker.t.ts.net/".into();
+    // No hub.toml yet: this process's own key, as before.
+    let out = handle_update(&shared, &tg_msg("/ui")).unwrap();
+    assert!(out[0].text.contains("https://worker.t.ts.net/"));
+
+    write_hub_config(
+        &shared,
+        "[dashboard]\npublic_url = \"https://hub.t.ts.net:8443/\"",
+    );
+    let out = handle_update(&shared, &tg_msg("/ui")).unwrap();
+    let t = &out[0].text;
+    assert!(
+        t.contains(r#"<a href="https://hub.t.ts.net:8443/">"#),
+        "{t}"
+    );
+    assert!(!t.contains("worker.t.ts.net"), "{t}");
+    assert!(!t.contains("Local only"), "{t}");
+    let kb = out[0].markup.as_ref().unwrap().to_string();
+    assert!(
+        kb.contains("Open Dashboard") && kb.contains("https://hub.t.ts.net:8443/"),
+        "{kb}"
+    );
+    // The `/help` button is the same link.
+    let help = handle_update(&shared, &tg_msg("/help")).unwrap();
+    let kb = help[0].markup.as_ref().unwrap().to_string();
+    assert!(kb.contains("https://hub.t.ts.net:8443/"), "{kb}");
+    assert!(!kb.contains("worker.t.ts.net"), "{kb}");
+
+    // A hub.toml without the key: the worker's own key still works.
+    write_hub_config(&shared, "");
+    let out = handle_update(&shared, &tg_msg("/ui")).unwrap();
+    assert!(out[0].text.contains("https://worker.t.ts.net/"));
+}
+
 #[test]
 fn ui_reply_escapes_and_flags_local() {
-    let t = ui_reply("https://x/?a=1&b=\"2\"", "127.0.0.1:7420");
+    let t = ui_reply("https://x/?a=1&b=\"2\"", false, false);
     assert!(t.contains("a=1&amp;b=&quot;2&quot;"), "{t}");
+    assert!(!t.contains("Local only"), "{t}");
+    let t = ui_reply("http://127.0.0.1:7420/", true, false);
+    assert!(
+        t.ends_with("Local only. Set [dashboard] public_url or use Tailscale Serve."),
+        "{t}"
+    );
+    let t = ui_reply("http://127.0.0.1:7421/", true, true);
+    assert!(t.contains("public_url in hub.toml"), "{t}");
+    assert!(ui_markup("http://127.0.0.1:7421/", true).is_none());
+    assert!(ui_markup("http://x.ts.net/", false).is_none());
+    assert!(ui_markup("https://x.ts.net/", false).is_some());
 }
 
 #[test]

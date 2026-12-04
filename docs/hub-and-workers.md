@@ -101,7 +101,7 @@ status_url = "https://m1.example.ts.net/status"
 
 A hub with only remote workers is valid (no `local = true` needed). `[notify.tincan] enabled = true` is required for the end-wake.
 
-Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address so Telegram `/ui` sends it. `/ui` reads the config of the process that runs the bot: after `atr service install` that is the worker's `config.toml` (the hub's `hub.toml` has Telegram off), so set the key there. Without it `/ui` sends the Serve address of the worker's port, where `/` answers 404.
+Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address in `hub.toml` so Telegram `/ui` sends it: the bot runs in the worker, and on a host with a hub service it reads the link from the `hub.toml` beside its own config (the worker's own `public_url` is used only when `hub.toml` has none). A worker on another machine has no `hub.toml`; there the key goes in its own `config.toml`.
 
 What `atr service install` writes (do not copy plists by hand):
 
@@ -190,7 +190,7 @@ atr hub cycles        # which worker each lane is on
 curl -s http://127.0.0.1:7421/status | jq .hub_placement   # every worker's state, and each waiting issue with a reason per worker
 ```
 
-`atr status` is meant to print the same as `hub workers: …` and `hub waiting: owner/repo#N — <reason per worker>` lines. Today `atr status` does not print them (#252): the reasons are kept in the serving process, and the command builds its own, empty copy. Until that is fixed read them from the hub's live `/status` (`hub_placement`), the hub dashboard, or the hub's log (`hub: waiting`).
+`atr status` reads the `hub workers:` and `hub waiting:` lines from the running hub (they exist only in its memory). If the hub service is stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead.
 
 What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
 

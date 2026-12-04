@@ -582,8 +582,19 @@ pub fn lane_outcome(
     lane_outcome_since(status, repo_name, issue, lane, None)
 }
 
-/// Like [`lane_outcome`], ignoring tasks whose `updated` timestamp is strictly
-/// older than `since` (prevents stale prior-cycle runs from closing a fresh cycle).
+/// When a `/status` task last finished or, while it is queued, running or
+/// held, was last written: `finished_at` (#246), else `updated`. A worker
+/// older than #246 reports no `finished_at`, and its `updated` also moves on
+/// label polls, so that fallback can read an old finish as a new one.
+pub(crate) fn task_time(t: &Value) -> Option<jiff::Timestamp> {
+    ["finished_at", "updated"]
+        .iter()
+        .find_map(|f| crate::rfc3339::parse(t.get(*f)?.as_str()?))
+}
+
+/// Like [`lane_outcome`], ignoring tasks that finished (or, if not finished,
+/// were last written: [`task_time`]) strictly before `since`. This keeps a
+/// stale prior-cycle run from closing a fresh cycle.
 pub fn lane_outcome_since(
     status: &Value,
     repo_name: &str,
@@ -613,12 +624,8 @@ pub fn lane_outcome_any(
             return false;
         }
         if let Some(cutoff) = since_ts {
-            if let Some(updated) = t
-                .get("updated")
-                .and_then(|u| u.as_str())
-                .and_then(crate::rfc3339::parse)
-            {
-                if updated < cutoff {
+            if let Some(at) = task_time(t) {
+                if at < cutoff {
                     return false;
                 }
             }
@@ -781,10 +788,10 @@ pub(super) struct ObservedTask {
     pub(super) key: String,
     pub(super) worker: String,
     pub(super) label: String,
-    /// `needs_attention` / in flight: owed a wake even with no `updated`.
+    /// `needs_attention` / in flight: owed a wake even with no time field.
     pub(super) live: bool,
-    /// `updated` within [`OBSERVED_FRESH_HOURS`], so a missed finish or fail
-    /// is still caught.
+    /// Finished ([`task_time`]) within [`OBSERVED_FRESH_HOURS`], so a missed
+    /// finish or fail is still caught.
     pub(super) fresh: bool,
     /// Terminal failure (`failed` / fail outcome on `done` or `waiting`).
     /// A lone fresh failure still opens a cycle so the missed wake is sent.

@@ -224,7 +224,9 @@ enabled = true
 bind = "127.0.0.1"
 # The link Telegram /ui sends, for example the Tailscale Serve address of the
 # dashboard. Empty: atr looks for a Tailscale Serve address, then uses the
-# local one.
+# local one. On a host that also runs a hub service (a hub.toml beside this
+# file) set it in hub.toml: the dashboard is the hub's, so /ui reads that
+# file first and this one only when hub.toml has none.
 # public_url = "https://my-host.my-tailnet.ts.net/"
 # Only for `atr serve --role worker`: true keeps this machine's full page at
 # /machine, on the machine itself only.
@@ -241,6 +243,9 @@ bind = "127.0.0.1"
 # Guide: docs/hub-and-workers.md. Every key: docs/CONFIG.md, Hub mode.
 #
 # ---- In hub.toml (the hub's config) ----
+#
+# Also in hub.toml: the [dashboard] public_url line shown above, with the
+# address of the hub's dashboard (the link Telegram /ui sends).
 #
 # [hub]
 # enabled = true

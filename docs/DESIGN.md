@@ -140,7 +140,7 @@ live run, unless the sender asks to interrupt (see §8).
 
 ## 2. State (SQLite, WAL)
 
-`tasks(key, repo, issue, status[queued|running|waiting|done|failed|held], provider, session_id, worktree, created, updated, workspace_kind, output_kind, output_spec, source_kind, result_text, result_diff, result_pr_url, deps, retry_attempt, retry_next_at, retry_reason, hold_reason, hold_notified)`
+`tasks(key, repo, issue, status[queued|running|waiting|done|failed|held], provider, session_id, worktree, created, updated, finished_at, workspace_kind, output_kind, output_spec, source_kind, result_text, result_diff, result_pr_url, deps, retry_attempt, retry_next_at, retry_reason, hold_reason, hold_notified)`
 Human output (`atr tasks`, `atr status`, Telegram `/tasks` / `/status`) maps stored `waiting` to `idle` for finished, resumable sessions. JSON, MCP, and the DB keep `waiting`.
 Opening an older DB `ALTER`s these columns in and backfills: empty `repo` →
 `workspace_kind=none`, else `git`; `output_kind=reply`; `source_kind=github`

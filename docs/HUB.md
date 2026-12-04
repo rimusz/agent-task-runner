@@ -138,6 +138,16 @@ The hub's `/status` and `dashboard.json` carry
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
 
+The placement view (worker states and waiting reasons) is worked out on every
+hub pass and kept in the memory of the serving hub, not in the state db.
+`atr status` is a process of its own, so on a hub it reads those two parts
+(`hub_placement`, `hub_routing`) from the serving hub's `/status` at its
+`listen` address; `--json` carries them too. When no hub answers there it
+prints `hub workers: unknown (atr serve does not answer on 127.0.0.1:7421:
+…)` and the rest of the status as usual, and `hub_placement.unread` holds the
+same text in `--json`. With two services on one host, read the hub with
+`ATR_CONFIG=~/.config/atr/hub.toml atr status`.
+
 The hub log says a wait once, not on every poll: `hub: waiting` (with the
 reason) and `hub: cycle still open; not claiming again` are INFO lines when
 the wait starts and when its reason changes, then one reminder every 10
@@ -303,10 +313,10 @@ The hub also records proof lanes it did not claim, when `/status` shows them. It
 | What `/status` shows for the issue | Adopted? |
 |---|---|
 | a lane whose task is `needs_attention`, `running`, `queued` or `held` | yes |
-| nothing live, and a lane that ended in a failure with `updated` (RFC 3339, on `/status` tasks) at most 24 hours old | yes |
-| nothing live, only successes that ended in the last 24 hours, for **both** the iOS and the Android lane | yes |
-| nothing live, and a success for one lane only (the other lane has no task, or only one older than 24 hours) | no. There is nothing to wake for until the other lane is there |
-| only tasks whose `updated` is older than 24 hours | no. `/status` keeps them forever, and waking each one would replay history |
+| nothing live, and a lane that ended in a failure at most 24 hours ago (`finished_at`, RFC 3339, on `/status` tasks; `updated` from a worker older than #246, which has no `finished_at`) | yes |
+| nothing live, only successes that finished in the last 24 hours, for **both** the iOS and the Android lane | yes |
+| nothing live, and a success for one lane only (the other lane has no task, or only one that finished more than 24 hours ago) | no. There is nothing to wake for until the other lane is there |
+| only tasks that finished more than 24 hours ago | no. `/status` keeps them forever, and waking each one would replay history |
 
 When an issue is adopted, every lane it has a task for is recorded in the same pass, so a parked success sits next to a `needs_attention` sibling.
 
@@ -424,6 +434,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 
 - `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
+- `tasks[].finished_at`: RFC 3339, when the task reached the status it rests in (`waiting`, `done`, `failed`, `cancelled`, `needs_attention`); `null` while it is queued, running or held. The hub reads this, not `updated`, as the finish time: for the 24 hour adoption window above, to tell this cycle's run from an earlier one (a task that finished before the hub handed the lane over is not this cycle's result), and for the times on the hub dashboard. `tasks[].updated` is the last write to the task's row for any reason (a changed label, a comment cursor, a cleared owner, a released worktree slot). A worker older than #246 sends no `finished_at`; the hub then falls back to its `updated`.
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `hub_heartbeats` (hub only): one object per `[[worker]]` that has reported: `worker`, `at`, `age_secs`, `stale`, `interval_secs`, `version`, `running`, `queued`, `last_event`, `last_event_at`, `last_event_age_secs`, `reports`, and `detail` (the heartbeat body). `null` when the hub is off.
 - `hub_report` (a host that reports): `target`, `worker`, `interval_secs`, `last_ok`, `last_ok_age_secs`, `last_error`, `failures`, `pending_events`, and `drain` (what the hub last answered about draining this worker: `true`, `false`, or `null` when it never said). `null` otherwise.

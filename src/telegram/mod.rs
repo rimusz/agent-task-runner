@@ -150,14 +150,27 @@ pub(crate) fn current_slack_channel() -> Option<String> {
     }
 }
 
-pub(super) fn ui_reply(public_url: &str, listen: &str) -> String {
-    let (url, local) = crate::ui::shareable_url(public_url, listen);
-    let href = html_escape(&url).replace('"', "&quot;");
+/// Whose dashboard `/ui` and the `/help` button link to: the hub's on a host
+/// that runs a hub service beside this process (#258), else this process's.
+pub(super) fn dashboard_link_source(shared: &Shared) -> crate::ui::LinkSource {
+    let cfg = shared.config.read().unwrap().clone();
+    crate::ui::link_source(&cfg, &shared.config_path, shared.role())
+}
+
+/// `/ui` text for a link from [`crate::ui::shareable_url`]. `local`: nothing
+/// shareable was found. `hub`: the dashboard is the hub service's, so the key
+/// to set is in `hub.toml`.
+pub(super) fn ui_reply(url: &str, local: bool, hub: bool) -> String {
+    let href = html_escape(url).replace('"', "&quot;");
     let mut s = format!(
         "{HTML_MARK}📊 <a href=\"{href}\">atr dashboard</a>\n{}",
-        html_escape(&url)
+        html_escape(url)
     );
-    if local {
+    if local && hub {
+        s.push_str(
+            "\nLocal only. Set [dashboard] public_url in hub.toml or put the hub's port on Tailscale Serve.",
+        );
+    } else if local {
         s.push_str("\nLocal only. Set [dashboard] public_url or use Tailscale Serve.");
     }
     s
@@ -165,8 +178,7 @@ pub(super) fn ui_reply(public_url: &str, listen: &str) -> String {
 
 /// `[Open Dashboard ↗]` URL button; only for a shareable (non-local) URL,
 /// since Telegram rejects localhost button URLs.
-pub(super) fn ui_markup(public_url: &str, listen: &str) -> Option<Value> {
-    let (url, local) = crate::ui::shareable_url(public_url, listen);
+pub(super) fn ui_markup(url: &str, local: bool) -> Option<Value> {
     if local || !url.starts_with("https://") {
         return None;
     }

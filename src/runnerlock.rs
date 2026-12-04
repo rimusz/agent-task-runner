@@ -1053,9 +1053,7 @@ mod tests {
             .unwrap()
             .join("runner-reap")
             .join(sanitize(&key));
-        let cli = write_agent(
-            &root, &lock, &reap, &pidfile, &errfile, &orphan, &worktree, &key, mode,
-        );
+        let cli = write_agent(&root, &lock, &reap, &pidfile, &errfile, &orphan, &key, mode);
         let host = if lock_on {
             format!("runner_lock_path = \"{}\"\n", lock.display())
         } else {
@@ -1114,6 +1112,10 @@ unhealthy_cooldown = "20s"
         }
     }
 
+    /// Marker the `wall` agent leaves in the world's temp dir once the
+    /// stand-in is recorded and the lock dir is removed.
+    const LOCK_GONE: &str = "lock-gone";
+
     /// These tests fork and call `ps`. Running them together on a loaded
     /// macOS runner made `setsid` return EPERM often enough to fail CI.
     fn heavy_tests() -> std::sync::MutexGuard<'static, ()> {
@@ -1128,7 +1130,6 @@ unhealthy_cooldown = "20s"
         pidfile: &Path,
         errfile: &Path,
         orphan: &Path,
-        worktree: &Path,
         task: &str,
         mode: &str,
     ) -> PathBuf {
@@ -1140,10 +1141,17 @@ lock = pathlib.Path({lock:?})
 reap = pathlib.Path({reap:?})
 pidfile = pathlib.Path({pidfile:?})
 errfile = pathlib.Path({errfile:?})
+lock_gone = pathlib.Path({lock_gone:?})
 orphan_dir = pathlib.Path({orphan:?})
-worktree = pathlib.Path({worktree:?})
 task = {task:?}
 mode = {mode:?}
+
+# On macOS a pipe that another atr thread is opening for `ps` can leak into
+# this process at spawn (no pipe2 there). The stand-in forked below would keep
+# it open for its whole life, and atr waits for end-of-file on that pipe: one
+# run in a few hundred stood still for the stand-in's 600s (#276). Close what
+# was inherited, as a daemon does.
+os.closerange(3, 4096)
 
 def fail(msg):
     try:
@@ -1180,7 +1188,12 @@ try:
                     os.close(devnull)
                 signal.signal(signal.SIGHUP, signal.SIG_IGN)
                 pidfile.write_text(str(os.getpid()) + "\n")
-                time.sleep(600)
+                # Lives until it is reaped, or until the test's temp dir is
+                # gone: a run that ended before this pid was recorded in the
+                # lock leaves nothing behind.
+                end = time.time() + 600
+                while time.time() < end and orphan_dir.exists():
+                    time.sleep(0.2)
             finally:
                 os._exit(0)
         try:
@@ -1213,23 +1226,24 @@ try:
             if tok and tok[0] == orphan:
                 return True
         return False
-    if mode in ("delete", "wall"):
+    if mode == "delete":
         for _ in range(160):
             if persisted():
                 break
             time.sleep(0.05)
         shutil.rmtree(lock, ignore_errors=True)
+    if mode == "wall":
+        # No limit of its own: the run cap ends a run that is still waiting
+        # here, and the test repeats it with a longer cap.
+        while not persisted():
+            time.sleep(0.05)
+        shutil.rmtree(lock, ignore_errors=True)
+        lock_gone.write_text("x\n")
     print("ready", flush=True)
     if mode == "exit0":
         sys.exit(0)
     if mode == "exit1":
         sys.exit(1)
-    if mode == "wall":
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            (worktree / "activity").write_text("x")
-            time.sleep(0.05)
-        sys.exit(0)
     time.sleep(600)
 except SystemExit:
     raise
@@ -1240,8 +1254,8 @@ except Exception:
             reap = reap,
             pidfile = pidfile,
             errfile = errfile,
+            lock_gone = root.join(LOCK_GONE),
             orphan = orphan,
-            worktree = worktree,
             task = task,
             mode = mode,
         );
@@ -1448,20 +1462,44 @@ except Exception:
     #[test]
     fn wall_clock_reaps_orphan_after_lock_dir_is_gone() {
         let _heavy = heavy_tests();
-        let w = world(
-            "wall",
-            true,
-            Limits {
-                startup: "10s",
-                heartbeat: "300ms",
-                run: "3s",
-            },
-        );
-        let res = run(&w);
-        assert_eq!(res.outcome, "run_timeout", "{}", agent_note(&w, &res));
-        let orphan = orphan_pid(&w);
-        wait_dead(orphan);
-        assert!(!w.lock.exists());
+        // The run cap is on a wall clock from spawn, and on a loaded host
+        // the agent can need longer than a short cap to start python, fork
+        // the stand-in and see it recorded. A run the cap ended before the
+        // agent removed the lock dir is not this case: only a run that left
+        // the marker is judged, the others are repeated with a longer cap
+        // (#276). The startup budget is above every cap, so no other timer
+        // ends a run early.
+        let caps = ["3s", "6s", "12s", "24s", "48s", "96s"];
+        for run_cap in caps {
+            let w = world(
+                "wall",
+                true,
+                Limits {
+                    startup: "300s",
+                    heartbeat: "300ms",
+                    run: run_cap,
+                },
+            );
+            // The heartbeat must find the worktree busy in every 300ms
+            // window until the cap. The agent used to rewrite a file every
+            // 50ms for that, and a loaded host that held it back for one
+            // window made the run `stalled`. A file dated in the future is
+            // newer than every window, whenever the agent gets to run.
+            let busy = fs::File::create(w.worktree.join("activity")).unwrap();
+            busy.set_modified(std::time::SystemTime::now() + Duration::from_secs(24 * 3600))
+                .unwrap();
+            drop(busy);
+            let res = run(&w);
+            assert_eq!(res.outcome, "run_timeout", "{}", agent_note(&w, &res));
+            if !w._dir.path().join(LOCK_GONE).exists() {
+                continue;
+            }
+            let orphan = orphan_pid(&w);
+            wait_dead(orphan);
+            assert!(!w.lock.exists());
+            return;
+        }
+        panic!("the agent never removed the lock dir before the run cap (caps {caps:?})");
     }
 
     #[test]

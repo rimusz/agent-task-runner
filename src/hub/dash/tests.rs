@@ -868,6 +868,58 @@ fn no_enabled_machine_is_down_with_a_next_step() {
         .contains("atr worker add"));
 }
 
+// #246: `updated` is the last write to the worker's row (its label poll
+// rewrote it every few seconds); `finished_at` is when the task finished.
+#[test]
+fn finished_rows_use_the_finish_time_not_the_last_write() {
+    let poll = "2026-12-03T11:04:55Z";
+    let fin = |key: &str, issue: i64, st: &str, finished_at: &str| {
+        let mut t = task(key, issue, st, poll);
+        t["finished_at"] = json!(finished_at);
+        t
+    };
+    let done = fin("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
+    // Yesterday in Dubai, though its row was written a moment ago.
+    let done_yesterday = fin("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
+    let failed = fin("nixer-app-404", 404, "failed", "2026-12-03T08:05:00Z");
+    let old_failed = fin("nixer-app-300", 300, "failed", "2026-11-20T08:05:00Z");
+    // Not finished: no finish time, `updated` is when it was queued.
+    let mut queued = task("nixer-app-401", 401, "queued", "2026-12-03T11:00:00Z");
+    queued["finished_at"] = Value::Null;
+    // A worker from before #246 has no such field: `updated`, as before.
+    let legacy = task("nixer-app-407", 407, "done", "2026-12-03T09:30:00Z");
+    let v = Fix::new("")
+        .snap(
+            "mini",
+            up(
+                status(vec![done, done_yesterday, failed, old_failed, queued]),
+                2,
+            ),
+        )
+        .snap("m1", up(status(vec![legacy]), 2))
+        .build();
+
+    let d = rows(&v, "done");
+    let since = |what: &str| {
+        d.iter()
+            .find(|r| r["what"] == what)
+            .unwrap_or_else(|| panic!("no {what} in {d:?}"))["since"]
+            .clone()
+    };
+    assert_eq!(d.len(), 2, "{d:?}");
+    assert_eq!(since("nixer-app #406"), "07:00 UTC (11:00 Dubai)");
+    assert_eq!(since("nixer-app #407"), "09:30 UTC (13:30 Dubai)");
+
+    let s = rows(&v, "stuck");
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0]["what"], "nixer-app #404");
+    assert_eq!(s[0]["since"], "3 h ago");
+    assert_eq!(v["tasks"]["older_failed"], 1);
+
+    let w = rows(&v, "waiting");
+    assert_eq!(w[0]["since"], "5 min ago");
+}
+
 #[test]
 fn group_rows_are_capped_and_the_total_is_kept() {
     let tasks: Vec<Value> = (0..(GROUP_CAP as i64 + 5))
