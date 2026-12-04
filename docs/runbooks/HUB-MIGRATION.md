@@ -55,7 +55,7 @@ A host whose `[hub_report] hub_url` points at another machine gets the worker se
 1. **Rimas has said the Nixer pause is over** (`E-ATR-NIXER-PAUSE`), in this change window. No atr command reports that pause.
 2. **Versions.** `atr --version` on the host is the release that has this command (v0.1.76 or newer).
 3. **A desktop session exists** for the user on a Mac. See [Headless Mac over SSH](#headless-mac-over-ssh).
-4. **You know the pause state.** `atr status` prints `intake=on` or `intake=paused`.
+4. **You know the pause state.** `atr status` prints `intake=on` or `intake=paused`. Next to it, `github=on`, `github=off` or `github=paused` is the GitHub label poller: `intake=on  github=off` means nothing is paused but `[github] enabled = false`, so no issue is picked up.
 
 ## Run it
 

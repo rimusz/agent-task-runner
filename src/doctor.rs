@@ -453,6 +453,7 @@ pub async fn run_with_listen(
     assistant_providers_check(&mut checks, cfg);
     class_list_checks(&mut checks, cfg);
 
+    github_intake_check(&mut checks, cfg);
     github_auth_checks(&mut checks, cfg, config_path);
     github_token_api_check(&mut checks, cfg, config_path).await;
     repo_path_check(&mut checks, cfg);
@@ -1108,6 +1109,26 @@ fn opencode_auth_probe(checks: &mut Vec<Check>, p: &crate::config::Provider) {
         }
         Err(_) => {}
     }
+}
+
+/// Whether the `[github]` label poller picks up issues, in the words
+/// `atr status` and the serve log use (#245). Off and paused are choices,
+/// not faults, so the line is always `ok`.
+fn github_intake_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let paused = cfg.state_db.exists()
+        && crate::db::Db::open(&cfg.state_db)
+            .ok()
+            .and_then(|db| db.meta_get("intake_paused").ok().flatten())
+            .as_deref()
+            == Some("1");
+    let p = crate::github::poller_state(cfg, paused);
+    push(
+        checks,
+        "github intake",
+        Status::Ok,
+        format!("{}: {}", p.state, p.reason),
+        None,
+    );
 }
 
 fn github_auth_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
@@ -3874,6 +3895,50 @@ cli = "/bin/true"
         assert_eq!(checks[0].name, "labels a");
         assert_eq!(checks[0].detail, "o/a: for:atr, for:agnt");
         assert_eq!(checks[0].status, Status::Ok);
+    }
+
+    /// #245: doctor names the poller state in the words `atr status` uses.
+    #[test]
+    fn doctor_says_whether_github_intake_is_on_off_or_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let cfg_for = |github: &str| {
+            crate::config::parse_config_toml(&format!(
+                "state_db = \"{}\"\nrepo_path = \"{}\"\n{github}\n[[repo]]\nname = \"a\"\npath = \"/tmp/a\"\ngithub = \"o/a\"\nlabel = \"for:atr\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+                db.display(),
+                dir.path().display()
+            ))
+            .unwrap()
+        };
+        let line = |cfg: &Config| {
+            let mut checks = Vec::new();
+            github_intake_check(&mut checks, cfg);
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].name, "github intake");
+            assert_eq!(checks[0].status, Status::Ok, "off and paused are choices");
+            checks.remove(0).detail
+        };
+        let on = cfg_for("[github]\nenabled = true");
+        // No state db yet: not paused, and the check does not create one.
+        assert_eq!(
+            line(&on),
+            "on: [github] enabled = true; watching 1 repo(s) every 1m"
+        );
+        assert!(!db.exists());
+        assert_eq!(
+            line(&cfg_for("[github]\nenabled = false")),
+            "off: [github] enabled = false"
+        );
+        assert_eq!(line(&cfg_for("")), "off: [github] enabled = false");
+
+        let state = crate::db::Db::open(&db).unwrap();
+        state.meta_set("intake_paused", "1").unwrap();
+        assert_eq!(
+            line(&on),
+            "paused: intake is paused (atr resume starts it again)"
+        );
+        state.meta_set("intake_paused", "0").unwrap();
+        assert!(line(&on).starts_with("on: "));
     }
 
     fn overlap_checks(shadow_enabled: bool, shadow_repo: &str) -> Vec<Check> {
