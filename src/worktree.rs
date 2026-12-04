@@ -49,6 +49,91 @@ pub fn start_rev(repo: &Path, key: &str, base: &str) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
+/// The commit `protect_tests` compares a task's test files with: the sha in
+/// the key, else the pull request head recorded when the tree was last reset
+/// ([`record_proof_start`]), else the base branch.
+pub fn baseline_rev(repo: &Path, key: &str, base: &str) -> String {
+    crate::hub::proof_lane_sha_token(key)
+        .and_then(|token| resolve_commit(repo, token))
+        .or_else(|| resolve_commit(repo, &proof_start_ref(key)))
+        .unwrap_or_else(|| base.to_string())
+}
+
+/// `refs/atr/proof-start/<key>`: every worktree of a repo sees the same refs,
+/// so the scheduler writes it in the repo and verify reads it in the worktree.
+fn proof_start_ref(key: &str) -> String {
+    let safe: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("refs/atr/proof-start/{safe}")
+}
+
+/// Remember the pull request head a proof lane's tree was reset to (#235).
+pub fn record_proof_start(repo: &Path, key: &str, sha: &str) -> Result<()> {
+    git_ok(repo, &["update-ref", &proof_start_ref(key), sha])
+}
+
+/// Forget [`record_proof_start`]: the tree was reset to something else.
+pub fn clear_proof_start(repo: &Path, key: &str) {
+    let name = proof_start_ref(key);
+    if resolve_commit(repo, &name).is_some() {
+        let _ = quiet_git()
+            .args(["update-ref", "-d", &name])
+            .current_dir(repo)
+            .status();
+    }
+}
+
+/// Make the index match `HEAD` again when it only holds stale blobs (#235).
+///
+/// Older atr versions ran `git checkout <base> -- <test file>` for the
+/// `protect_tests` check and then put the file back, which left the base blob
+/// staged: `git status` shows `MM` although `git diff HEAD` is empty. A reused
+/// tree in that state would make the next agent commit a revert of those
+/// files. Only a tree whose tracked files all equal `HEAD`, and whose staged
+/// differences are all plain modifications, is touched; the files on disk
+/// never are. Returns true when the index was refreshed.
+pub fn refresh_stale_index(dest: &Path) -> bool {
+    if !dest_is_git(dest) {
+        return false;
+    }
+    let same_as_head = quiet_git()
+        .args(["diff", "--quiet", "HEAD", "--"])
+        .current_dir(dest)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !same_as_head {
+        return false;
+    }
+    let Ok(staged) = capture_git()
+        .args(["diff", "--cached", "--name-status", "--no-renames"])
+        .current_dir(dest)
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&staged.stdout);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
+    if !staged.status.success() || lines.peek().is_none() || !lines.all(|l| l.starts_with("M\t")) {
+        return false;
+    }
+    if git_ok(dest, &["read-tree", "HEAD"]).is_err() {
+        return false;
+    }
+    let _ = quiet_git()
+        .args(["update-index", "-q", "--refresh"])
+        .current_dir(dest)
+        .status();
+    true
+}
+
 pub fn resolve_commit(repo: &Path, rev: &str) -> Option<String> {
     let spec = format!("{rev}^{{commit}}");
     let out = capture_git()
@@ -156,6 +241,20 @@ fn git_worktree_add(
     Ok(status)
 }
 
+/// The per-task tree [`ensure_worktree`] uses (no pool).
+fn task_tree_path(repo: &Path, root: &Path, key: &str) -> PathBuf {
+    let repo_name = repo
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".into());
+    root.join(repo_name).join(key)
+}
+
+/// True when [`ensure_worktree`] would hand back an existing tree as it is.
+pub fn task_tree_exists(repo: &Path, root: &Path, key: &str) -> bool {
+    dest_is_git(&task_tree_path(repo, root, key))
+}
+
 pub fn ensure_worktree(
     repo: &Path,
     root: &Path,
@@ -164,11 +263,7 @@ pub fn ensure_worktree(
     main: &str,
 ) -> Result<PathBuf> {
     crate::intake::validate_task_key(key).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let repo_name = repo
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
-    let dest = root.join(repo_name).join(key);
+    let dest = task_tree_path(repo, root, key);
     if dest.join(".git").exists() || dest.join(".git").is_file() {
         let _ = ensure_atr_exclude(&dest);
         return Ok(dest);
@@ -1657,6 +1752,81 @@ mod tests {
             "index and worktree must match the proof commit, not develop: {}",
             String::from_utf8_lossy(&dirty.stdout)
         );
+    }
+
+    #[test]
+    fn proof_start_is_kept_per_task_key_and_seen_from_every_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let first = head_sha(&repo);
+        std::fs::write(repo.join("README.md"), "second\n").unwrap();
+        git_in(&repo, &["commit", "-am", "second"]);
+        let second = head_sha(&repo);
+        let wt =
+            ensure_worktree(&repo, &dir.path().join("work"), "acme-7-ios", "atr", "main").unwrap();
+
+        assert_eq!(baseline_rev(&wt, "acme-7-ios", "main"), "main");
+        record_proof_start(&repo, "acme-7-ios", &first).unwrap();
+        assert_eq!(baseline_rev(&wt, "acme-7-ios", "main"), first);
+        assert_eq!(baseline_rev(&repo, "acme-7-ios", "main"), first);
+        assert_eq!(
+            baseline_rev(&wt, "acme-8-ios", "main"),
+            "main",
+            "another task has no note"
+        );
+        // A sha in the key wins over the note.
+        let keyed = format!("m1-7-{}-ios", &second[..8]);
+        record_proof_start(&repo, &keyed, &first).unwrap();
+        assert_eq!(baseline_rev(&wt, &keyed, "main"), second);
+        // Keys may hold characters a ref name may not.
+        record_proof_start(&repo, "acme:7#x.lock-ios", &second).unwrap();
+        assert_eq!(baseline_rev(&wt, "acme:7#x.lock-ios", "main"), second);
+
+        clear_proof_start(&repo, "acme-7-ios");
+        assert_eq!(baseline_rev(&wt, "acme-7-ios", "main"), "main");
+        clear_proof_start(&repo, "acme-7-ios");
+    }
+
+    #[test]
+    fn stale_index_is_refreshed_only_when_nothing_on_disk_differs_from_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git_in(&repo, &["add", "a.txt"]);
+        git_in(&repo, &["commit", "-m", "one"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git_in(&repo, &["commit", "-am", "two"]);
+        let status = |repo: &Path| git_out(repo, &["status", "--porcelain"]);
+
+        assert!(!refresh_stale_index(&repo), "a clean tree is left alone");
+
+        // Old blob staged, file on disk equal to HEAD: the stale shape.
+        git_in(&repo, &["checkout", "HEAD~1", "--", "a.txt"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        assert_eq!(status(&repo), "MM a.txt");
+        assert!(refresh_stale_index(&repo));
+        assert_eq!(status(&repo), "");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "two\n"
+        );
+
+        // Real work on disk: nothing is touched, staged or not.
+        std::fs::write(repo.join("a.txt"), "three\n").unwrap();
+        assert!(!refresh_stale_index(&repo));
+        git_in(&repo, &["add", "a.txt"]);
+        assert!(!refresh_stale_index(&repo));
+        assert_eq!(status(&repo), "M  a.txt");
+        git_in(&repo, &["reset", "--hard"]);
+
+        // A staged new file is somebody's work even if it left the disk.
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        git_in(&repo, &["add", "new.txt"]);
+        std::fs::remove_file(repo.join("new.txt")).unwrap();
+        assert!(!refresh_stale_index(&repo));
+        assert_eq!(status(&repo), "AD new.txt");
     }
 
     #[test]

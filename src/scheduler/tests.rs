@@ -2686,6 +2686,7 @@ system_prompt_file = "{pf}"
 worktree_pool = false
 [github]
 poll_interval = "60s"
+cli = "{gh}"
 [verify]
 enabled = true
 protect_tests = true
@@ -2700,6 +2701,9 @@ name = "claude"
 kind = "claude"
 cli = "{cli}"
 "#,
+            // A proof lane asks GitHub about its issue before it starts
+            // (#235). This `gh` answers nothing, so the lane starts as before.
+            gh = existing_true_cli(),
             db = dir.path().join("s.db").display(),
             wt = dir.path().join("wt").display(),
             repo = repo.display(),

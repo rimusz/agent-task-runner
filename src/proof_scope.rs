@@ -584,7 +584,7 @@ fn resolve_pr(pr: Option<u64>, labels: &str, body: &str, issue: Option<i64>) -> 
     issue.filter(|n| *n > 0).map(|n| n as u64)
 }
 
-fn github_slug(cfg: &Config, repo: &str) -> Option<String> {
+pub(crate) fn github_slug(cfg: &Config, repo: &str) -> Option<String> {
     let repo = repo.trim();
     if repo.is_empty() {
         return None;
