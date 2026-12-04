@@ -34,8 +34,113 @@ pub(crate) struct User {
     pub(crate) kind: Option<String>,
 }
 
+/// Whether the `[github]` label poller is picking up issues, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Poller {
+    /// `on`, `off` (config) or `paused` (`atr pause`).
+    pub state: &'static str,
+    /// The setting or command that decides it, in plain words.
+    pub reason: String,
+}
+
+impl Poller {
+    pub fn is_on(&self) -> bool {
+        self.state == "on"
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"state": self.state, "reason": self.reason})
+    }
+}
+
+/// The poller's state for this config and pause flag. `off` wins over
+/// `paused`: with GitHub intake off, `atr resume` would start nothing.
+pub fn poller_state(cfg: &crate::config::Config, paused: bool) -> Poller {
+    let on = cfg.intake_allows(crate::task::SourceKind::Github);
+    // An explicit `[[source]]` for GitHub wins over `[github] enabled`.
+    let setting = if cfg
+        .sources
+        .iter()
+        .any(|s| s.kind == crate::task::SourceKind::Github)
+    {
+        format!("[[source]] kind = \"github\" enabled = {on}")
+    } else {
+        format!("[github] enabled = {on}")
+    };
+    if !on {
+        return Poller {
+            state: "off",
+            reason: setting,
+        };
+    }
+    if paused {
+        return Poller {
+            state: "paused",
+            reason: "intake is paused (atr resume starts it again)".into(),
+        };
+    }
+    let repos = cfg
+        .enabled_watch_repos()
+        .into_iter()
+        .filter(|r| !r.github.is_empty() && !r.label.is_empty())
+        .filter(|r| !crate::shadow::owns_repo(cfg, r))
+        .count();
+    let watching = match repos {
+        0 => "no [[repo]] has a github slug and a label, so nothing is polled".to_string(),
+        n => format!(
+            "watching {n} repo(s) every {}",
+            crate::duration::format_duration(cfg.github_poll_interval.max(MIN_POLL))
+        ),
+    };
+    Poller {
+        state: "on",
+        reason: format!("{setting}; {watching}"),
+    }
+}
+
+/// The one log line for a poller that started or stopped. `None` when the
+/// state is the one already logged. `prev` is `None` at process start.
+pub fn poller_change_line(prev: Option<&Poller>, now: &Poller) -> Option<String> {
+    if prev.map(|p| p.state) == Some(now.state) {
+        return None;
+    }
+    let reason = match (prev.map(|p| p.state), now.state) {
+        (Some("paused"), "on") => format!("intake resumed; {}", now.reason),
+        _ => now.reason.clone(),
+    };
+    let verb = match (prev, now.state) {
+        (_, "on") => "started",
+        (None, _) => "not started",
+        (Some(_), _) => "stopped",
+    };
+    Some(format!("github poller {verb}: {reason}"))
+}
+
+/// The shortest gap between two polls, whatever `poll_interval` says.
+const MIN_POLL: Duration = Duration::from_secs(5);
+
+fn poller_now(shared: &Shared) -> Poller {
+    let cfg = crate::util::read_or_recover(&shared.config);
+    poller_state(&cfg, shared.intake_paused.load(Ordering::Relaxed))
+}
+
+/// Log the poller's state when it differs from the one logged last.
+/// Returns true when it just turned on.
+fn note_poller(shared: &Shared, seen: &mut Option<Poller>) -> bool {
+    let now = poller_now(shared);
+    let Some(line) = poller_change_line(seen.as_ref(), &now) else {
+        return false;
+    };
+    tracing::info!("{line}");
+    let started = seen.is_some() && now.is_on();
+    *seen = Some(now);
+    started
+}
+
 pub async fn poll_loop(shared: Arc<Shared>) {
+    let mut seen: Option<Poller> = None;
     loop {
+        note_poller(&shared, &mut seen);
         let (enabled, interval) = {
             let cfg = shared.config.read().unwrap();
             (
@@ -55,7 +160,20 @@ pub async fn poll_loop(shared: Arc<Shared>) {
                 tracing::warn!("github poll failed: {e:#}");
             }
         }
-        tokio::time::sleep(interval.max(Duration::from_secs(5))).await;
+        // Sleep the interval, but look at once when the config was reloaded
+        // or intake was paused or resumed: the start/stop line is logged
+        // then, and a poller that just turned on polls without waiting.
+        let wake = tokio::time::Instant::now() + interval.max(MIN_POLL);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake) => break,
+                _ = shared.github_wake.notified() => {
+                    if note_poller(&shared, &mut seen) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1391,5 +1509,201 @@ echo '[]'
         assert!(msg.contains("gh pr list failed"), "{msg}");
         assert!(!msg.contains(&fake_token), "{msg}");
         assert_eq!(task_keys(&s), vec!["demo-7"]);
+    }
+
+    fn capture_info(f: impl FnOnce()) -> String {
+        use std::io::Write;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Buf(buf.clone()))
+            .with_max_level(tracing::Level::INFO)
+            .with_target(false)
+            .with_ansi(false)
+            .compact()
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn poller_state_names_the_setting_that_decides() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let mut cfg = s.config.read().unwrap().clone();
+        let on = poller_state(&cfg, false);
+        assert_eq!(on.state, "on");
+        assert_eq!(
+            on.reason,
+            "[github] enabled = true; watching 1 repo(s) every 1m"
+        );
+        assert_eq!(
+            on.json(),
+            serde_json::json!({"state": "on", "reason": on.reason})
+        );
+
+        let paused = poller_state(&cfg, true);
+        assert_eq!(paused.state, "paused");
+        assert_eq!(
+            paused.reason,
+            "intake is paused (atr resume starts it again)"
+        );
+
+        cfg.github.enabled = false;
+        let off = poller_state(&cfg, false);
+        assert_eq!(
+            (off.state, off.reason.as_str()),
+            ("off", "[github] enabled = false")
+        );
+        // Off is a config fact: paused or not, resume would start nothing.
+        assert_eq!(poller_state(&cfg, true), off);
+
+        // An explicit [[source]] wins both ways.
+        let dir2 = tempfile::tempdir().unwrap();
+        let s2 = shared(
+            dir2.path(),
+            "[[source]]\nkind = \"github\"\nenabled = false\n",
+        );
+        let cfg2 = s2.config.read().unwrap().clone();
+        assert!(cfg2.github.enabled);
+        assert_eq!(
+            poller_state(&cfg2, false).reason,
+            "[[source]] kind = \"github\" enabled = false"
+        );
+
+        // On with nothing to poll says so.
+        let dir3 = tempfile::tempdir().unwrap();
+        let s3 = shared(dir3.path(), "");
+        let mut cfg3 = s3.config.read().unwrap().clone();
+        cfg3.github.label.clear();
+        assert_eq!(
+            poller_state(&cfg3, false).reason,
+            "[github] enabled = true; no [[repo]] has a github slug and a label, so nothing is polled"
+        );
+    }
+
+    #[test]
+    fn poller_change_line_is_one_line_per_start_or_stop() {
+        let p = |state: &'static str, reason: &str| Poller {
+            state,
+            reason: reason.into(),
+        };
+        let on = p("on", "[github] enabled = true; watching 1 repo(s) every 1m");
+        let off = p("off", "[github] enabled = false");
+        let paused = p("paused", "intake is paused (atr resume starts it again)");
+        let line = |prev: Option<&Poller>, now: &Poller| poller_change_line(prev, now);
+
+        // Process start.
+        assert_eq!(
+            line(None, &on).unwrap(),
+            "github poller started: [github] enabled = true; watching 1 repo(s) every 1m"
+        );
+        assert_eq!(
+            line(None, &off).unwrap(),
+            "github poller not started: [github] enabled = false"
+        );
+        // A reload that turns it off, and on again.
+        assert_eq!(
+            line(Some(&on), &off).unwrap(),
+            "github poller stopped: [github] enabled = false"
+        );
+        assert_eq!(
+            line(Some(&off), &on).unwrap(),
+            "github poller started: [github] enabled = true; watching 1 repo(s) every 1m"
+        );
+        // Pause and resume.
+        assert_eq!(
+            line(Some(&on), &paused).unwrap(),
+            "github poller stopped: intake is paused (atr resume starts it again)"
+        );
+        assert_eq!(
+            line(Some(&paused), &on).unwrap(),
+            "github poller started: intake resumed; [github] enabled = true; watching 1 repo(s) every 1m"
+        );
+        // Nothing changed: nothing logged, also when only the reason differs
+        // (another repo, another interval).
+        assert_eq!(line(Some(&on), &on), None);
+        assert_eq!(line(Some(&off), &off), None);
+        assert_eq!(line(Some(&on), &p("on", "other words")), None);
+    }
+
+    #[test]
+    fn a_reload_that_turns_github_off_logs_one_stop_and_one_start_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let cfg_path = dir.path().join("config.toml");
+        let text = std::fs::read_to_string(&cfg_path).unwrap();
+        let flip = |on: bool| {
+            let (from, to) = if on {
+                ("[github]\nenabled = false", "[github]\nenabled = true")
+            } else {
+                ("[github]\nenabled = true", "[github]\nenabled = false")
+            };
+            let now = std::fs::read_to_string(&cfg_path).unwrap();
+            assert!(now.contains(from), "{now}");
+            std::fs::write(&cfg_path, now.replace(from, to)).unwrap();
+        };
+        assert!(text.contains("[github]\nenabled = true"), "{text}");
+
+        let log = capture_info(|| {
+            let mut seen = None;
+            // Start, then two looks with nothing changed.
+            assert!(!note_poller(&s, &mut seen), "a start at boot polls anyway");
+            assert!(!note_poller(&s, &mut seen));
+            // SIGHUP after `[github] enabled = false`.
+            flip(false);
+            s.reload().unwrap();
+            assert!(!note_poller(&s, &mut seen));
+            assert!(!note_poller(&s, &mut seen));
+            // And back on: the loop is told to poll at once.
+            flip(true);
+            s.reload().unwrap();
+            assert!(note_poller(&s, &mut seen));
+            // Pause and resume.
+            s.set_intake_paused(true);
+            assert!(!note_poller(&s, &mut seen));
+            s.set_intake_paused(false);
+            assert!(note_poller(&s, &mut seen));
+        });
+        let lines: Vec<&str> = log
+            .lines()
+            .filter_map(|l| l.find("github poller").map(|i| &l[i..]))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "github poller started: [github] enabled = true; watching 1 repo(s) every 1m",
+                "github poller stopped: [github] enabled = false",
+                "github poller started: [github] enabled = true; watching 1 repo(s) every 1m",
+                "github poller stopped: intake is paused (atr resume starts it again)",
+                "github poller started: intake resumed; [github] enabled = true; watching 1 repo(s) every 1m",
+            ],
+            "{log}"
+        );
+        assert!(
+            log.lines()
+                .all(|l| !l.contains("github poller") || l.contains("INFO")),
+            "{log}"
+        );
     }
 }
