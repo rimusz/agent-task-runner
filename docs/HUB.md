@@ -131,6 +131,12 @@ m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
 
+The hub log says a wait once, not on every poll: `hub: waiting` (with the
+reason) and `hub: cycle still open; not claiming again` are INFO lines when
+the wait starts and when its reason changes, then one reminder every 10
+minutes with `waited=<time>`. The passes in between log the same line at
+DEBUG (`RUST_LOG=debug`). `atr status` shows the current reason all the time.
+
 The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
 if the host got busy between assignment and start, instead of overloading it.
