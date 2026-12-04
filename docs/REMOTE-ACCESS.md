@@ -48,6 +48,15 @@ On macOS with the Tailscale app, the CLI is `/Applications/Tailscale.app/Content
 
 The dashboard is then at `https://<host>.<tailnet>.ts.net/` (for example `https://ai-stack.tailxxxx.ts.net/`). The very first request can take a few seconds while Tailscale issues the certificate. To open it from an iPhone or another Mac, the Tailscale app must be on and signed in to the same tailnet.
 
+**A host with two services** (what `atr service install` sets up: a worker on `7420` and a hub on `7421`). Port `7420` is the worker: through Serve its `/` answers 404, and it keeps `/status`, `/mcp` and the write routes. The dashboard is the hub's port, so serve that one too, on a second HTTPS port:
+
+```bash
+tailscale serve --bg 7420                                      # worker: /status, /mcp, POST /tasks
+tailscale serve --bg --https=8443 http://127.0.0.1:7421        # hub: the dashboard, at https://<host>.<tailnet>.ts.net:8443/
+```
+
+Use the ports `atr service install` printed. A worker whose hub is on another machine needs only `/status` on the tailnet ([hub-and-workers.md](hub-and-workers.md#worker-every-host-that-runs-tasks)).
+
 Check and turn off:
 
 ```bash
@@ -57,7 +66,7 @@ tailscale serve --https=443 off   # stop serving
 
 Serve sets `Host` to the MagicDNS name (`<host>.<tailnet>.ts.net`) while the TCP connection stays on `127.0.0.1`. atr allows that one name automatically when `listen` is loopback, and still denies every other non-loopback `Host` (DNS rebinding). A second name, if a proxy uses one, goes in `allowed_hosts` (exact hostnames only). Leave `listen` on loopback.
 
-`atr ui --print` still prints the local `http://127.0.0.1:7420/` address; it does not know about Serve. Telegram `/ui` does: it sends `[dashboard] public_url` if set, else the detected Serve URL. To pin it:
+`atr ui --print` still prints the local `http://127.0.0.1:7420/` address; it does not know about Serve. Telegram `/ui` does: it sends `[dashboard] public_url` if set, else the detected Serve URL for its own `listen` port. On a host with two services the bot runs in the worker, whose port has no dashboard on the tailnet, so pin the hub dashboard's address in the worker's `config.toml`. To pin it:
 
 ```toml
 [dashboard]

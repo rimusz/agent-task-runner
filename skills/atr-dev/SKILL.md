@@ -35,7 +35,9 @@ atr is a single Rust binary (`atr`, edition 2021, MSRV 1.89) that runs as a long
 | `src/hub/mod.rs` `GhState`, `GhSeen` | merged/closed issues (#233): `GhApi::state` (`io::gh_state_args`, one `gh issue view --json number,state`), `Hub::gh_state` (one read per issue and tick through `Hub::gh_seen`; build a `Hub` per tick with `GhSeen::default()`), `drop_if_closed` before every retry, move, expiry and wake, `drop_closed_cycles` on the scheduled pass only, `adoptable` for `adopt_observed` (closed answer kept `CLOSED_RECHECK_MINS` in `hub_notes` kind `gh_closed`). An `Err` from `state` is never "closed". Tests: `src/hub/tests/closed.rs` (mock) and `tests/hub_routing.rs` over `tests/fixtures/fake-gh-hub.sh` (`close <repo> <n> [merged]`, `reopen`) |
 | `tests/` | integration tests (`e2e.rs`, `init.rs`, `readme.rs` docs checks, `release_decide.rs`, shell tests, `fixtures/` fake CLIs), `run-isolated.sh` (the cargo runner, see "Test isolation") and `isolation.rs` (its tests) |
 | `contrib/` | service units, `release-decide.sh`, `next-version.sh` |
-| `docs/` | user docs (CONFIG, HOW-IT-WORKS, TROUBLESHOOTING, USAGE, INSTALL, DESIGN, RELEASING, …) |
+| `src/worker_page.rs` | a worker's own small page (#242): pure `build` over this process's `/status` and the `hub_report::Link`, `render` to HTML with no script and no JSON route; local requests only (`dashboard::is_local`) |
+| `docs/` | user docs (CONFIG, HOW-IT-WORKS, TROUBLESHOOTING, USAGE, INSTALL, DESIGN, RELEASING, …). Hub: `docs/HUB.md` (rules: labels, claim, placement, outcomes, end-wake), `docs/hub-and-workers.md` (operating it), `docs/runbooks/HUB-MIGRATION.md` (move a host to two services), `docs/runbooks/PRE-RELEASE-HUB-REHEARSAL.md` (try an unreleased commit with a temp hub and workers on several machines) |
+| `skills/atr-hub-ops/SKILL.md` | hub operator skill (install, drain, upgrade order, diagnose, rehearsal). Not embedded in the binary and has no copy to keep in sync |
 | `skills/atr/SKILL.md` | operator skill, embedded in the binary via `include_str!` (`src/skill.rs`) |
 | `plugins/atr-operator/` | Agent Plugin; its `skills/atr/SKILL.md` must stay byte-identical to `skills/atr/SKILL.md` |
 | `skills/atr-dev/SKILL.md` | this file (canonical); agent dirs symlink to it |
@@ -49,7 +51,7 @@ cargo build --release             # target/release/atr
 ./target/debug/atr doctor
 ```
 
-Use a throwaway config/home when trying the service so you do not touch a real install (`ATR_SKILL_HOME` redirects skill installs). Never put secrets in config or commits; secrets live in `~/.config/atr/shadow.env`. gitleaks runs in CI.
+Use a throwaway config/home when trying the service so you do not touch a real install (`ATR_SKILL_HOME` redirects skill installs). On a machine with a live atr, a scratch config must set `state_db`, `worktree_root`, `listen`, `[log] path` and `[mcp] token_file` inside its temp dir, and the command must run with `HOME` pointed there too: the pid file sits beside the state db, so an edit command on a config that leaves `state_db` at its default sends SIGHUP to the live service. Never put secrets in config or commits; secrets live in `~/.config/atr/shadow.env`. gitleaks runs in CI.
 
 ## Test, lint, format (same as CI)
 
@@ -87,7 +89,9 @@ Known flaky: none. Root-caused and fixed (do not reintroduce):
 
 If a test fails intermittently, find the cause; do not add sleeps, bump timeouts or `#[ignore]` it.
 
-CI (`.github/workflows/ci.yml`): docs-only diffs (`docs/`, `*.md`, LICENSE) skip the Rust jobs and run just the readme test; code diffs run fmt, clippy, tests on Linux + macOS, deny, coverage, cross builds. gitleaks and release-rule always run.
+CI (`.github/workflows/ci.yml`): docs-only diffs (`docs/`, `*.md`, LICENSE) skip the Rust jobs and run just the readme test (`readme`, only when `README.md` or `docs/` changed); code diffs run fmt, clippy, tests on Linux + macOS, deny, coverage, cross builds. gitleaks and release-rule (which also runs `tests/skills-sync.sh`) always run. A skipped job counts as passing. The `linux` and `macos` jobs fail when `git status --porcelain` is not empty after the tests (#229): a test that writes into the checkout fails CI even when it passes. `linux-cross` has a 20 minute cap and can hit it: that is the one job to re-run as it is (`gh run rerun <run id> --failed`), after checking that its log shows the time cap and not a build error.
+
+A change under `.github/workflows/` needs a token with the `workflow` scope to push; without it, put the YAML in the pull request description for someone who has it.
 
 ## Making changes
 
@@ -96,7 +100,8 @@ CI (`.github/workflows/ci.yml`): docs-only diffs (`docs/`, `*.md`, LICENSE) skip
 - **Doctor / status:** new health facts get a `doctor` line (ok/warn/fail) and, if useful, a `status` line and dashboard badge.
 - **Prompt text:** per-task additions go after `prompt::VARIABLE_MARKER` via `task::insert_before_messages`, never into the stable prefix (`tests/lessons.rs` asserts the prefix hash stays equal when lessons change).
 - **Dashboard:** keep it **read-only** (GET `dashboard.json` + `dashboard.html`, and on a hub GET `hub.json` + `hub_dashboard.html`; no mutating endpoints, no actions). The hub page's main view is plain words: no task keys, raw states, labels or column names outside a **Details** block, times as `HH:MM UTC (HH:MM <city>)`, every wording change covered in `src/hub/dash/tests.rs`. A worker (`--role worker`) serves only its own small page at `/` (#242, `src/worker_page.rs`: pure `build` over this process's `/status` and the `hub_report::Link`, `render` to HTML with no script and no JSON route; wording tests in `src/worker_page/tests.rs`). It answers local requests only (`dashboard::is_local`: loopback peer from `http::serve_app`'s connect info, loopback `Host`, no proxy header), shows no queue, usage or logs, and `/machine` + `/dashboard.json` stay 404 there unless `[dashboard] worker_page = true`. Do not add routes a hub would need beyond `/status`. Never expose secret values — env var names only. `plan_usage` may GET only the URLs in `ALLOWED_GET_URLS` (`src/plan_usage.rs`); a test rejects every other URL. Do not log, return, or store session tokens.
-- **Docs to update with behaviour changes:** `docs/CONFIG.md`, `docs/HOW-IT-WORKS.md`, `docs/TROUBLESHOOTING.md` (plus USAGE/README as relevant).
+- **Docs to update with behaviour changes:** `docs/CONFIG.md`, `docs/HOW-IT-WORKS.md`, `docs/TROUBLESHOOTING.md` (plus USAGE/README as relevant), and `CHANGELOG.md` under `## Unreleased`. A hub or worker change also goes into `docs/HUB.md` (the rule) and `docs/hub-and-workers.md` (how to operate it), the hub skill `skills/atr-hub-ops/SKILL.md`, and the hub part of the operator skill. Keep one source of truth and link to it: rules in `HUB.md`, operating steps in `hub-and-workers.md`, settings in `CONFIG.md`, one-off procedures in `docs/runbooks/`. `cargo test --test readme` checks that every `atr` command and flag in `README.md`, `docs/USAGE.md`, `docs/INSTALL.md` and `docs/USE-CASES.md` exists in `--help`; it does not read the other docs, `docs/runbooks/` or the skills, so check those by hand against `atr <command> --help`.
+- **What each process serves, and which config a command reads.** A default install is two services: the worker on `config.toml` (`listen` 7420) and the hub on `hub.toml` (the worker's port plus one). `atr ui`, `atr worker`, `atr hub`, `atr pause` and Telegram `/ui` act on the config they are given (`--config` / `ATR_CONFIG`, else `config.toml`), so docs must say `ATR_CONFIG=~/.config/atr/hub.toml` wherever the hub is meant. An edit command backs the file up as `<file>.bak`.
 - **Operator skill:** edit `skills/atr/SKILL.md` and copy it to `plugins/atr-operator/skills/atr/SKILL.md` — the two must be identical (`tests/skills-sync.sh` enforces this).
 - No hardcoded policy: provider order, models, driver, repos all come from config.
 - **TUI surface (host only):** `/provider` `/model` `/effort` `/context` `/repo` never become chat. Bare `/context` always opens the shared size catalog; apply is claude `--autocompact` / cursor model brackets only (grok/codex honesty note — no invented argv). Empty `/effort` opens the list only when that kind has real effort flags. Busy Enter is FIFO (park locally; host slashes still run; oldest parked line sends after idle). `/repo` binds spawn cwd or answer-only. Keep USAGE / HOW-IT-WORKS / TROUBLESHOOTING / operator skill honest on picker vs apply.
@@ -105,8 +110,10 @@ CI (`.github/workflows/ci.yml`): docs-only diffs (`docs/`, `*.md`, LICENSE) skip
 
 1. Branch from `main` (`git checkout -b <topic>`); small focused PRs.
 2. Run fmt/clippy/tests locally; open a PR to `main`.
-3. Merge only when CI is green (squash). Re-run a job only for the known flaky test.
-4. Never force-push, never rewrite pushed history, never delete `main`, `develop`, `rimas-develop` or release tags.
+3. Merge only when CI is green (squash): every job of the run on the head commit `completed`, none failed. Re-run a job only for the known `linux-cross` time cap (above), never to get past a failing test.
+4. A change that needs a running atr to be believed (service loading, hub and worker over HTTP, pages) carries a **Staging steps** block in the pull request description: a temp `HOME`, a config that is not `~/.config/atr/config.toml`, its own `state_db`, `worktree_root`, `listen` port and log, the fake `gh` / agent / `tincan` from `tests/fixtures/`, dummy tasks, the expected output of every step, and a last step that proves the live services still have the pids of step 0. Say plainly which steps you ran yourself. Start a temp atr with `( exec env -i HOME=<temp> "$BIN" --config <temp config> serve --role <role> ) >> log 2>&1 &` so the recorded pid is atr itself, not a wrapper shell.
+5. Before a release that touches the hub, workers, reports, placement or the service split: `docs/runbooks/PRE-RELEASE-HUB-REHEARSAL.md` (a temp hub and temp workers on several real machines, eight scenarios, GO / NO-GO).
+6. Never force-push, never rewrite pushed history, never delete `main`, `develop`, `rimas-develop` or release tags. To take in `main`, merge it into the branch.
 
 ## Release rule
 

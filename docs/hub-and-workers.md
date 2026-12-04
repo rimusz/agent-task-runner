@@ -101,7 +101,7 @@ status_url = "https://m1.example.ts.net/status"
 
 A hub with only remote workers is valid (no `local = true` needed). `[notify.tincan] enabled = true` is required for the end-wake.
 
-Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address so Telegram `/ui` sends it.
+Put the hub's port on the tailnet to open the dashboard from a phone or another Mac: `tailscale serve --bg --https=443 http://127.0.0.1:7421` on the hub host (when the worker service on the same host already uses 443, give the hub another port: `--https=8443`). The dashboard is then `https://<hub-host>.<tailnet>.ts.net/`. Set `[dashboard] public_url` to that address so Telegram `/ui` sends it. `/ui` reads the config of the process that runs the bot: after `atr service install` that is the worker's `config.toml` (the hub's `hub.toml` has Telegram off), so set the key there. Without it `/ui` sends the Serve address of the worker's port, where `/` answers 404.
 
 What `atr service install` writes (do not copy plists by hand):
 
@@ -198,7 +198,7 @@ What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo))
 
 ## Hub dashboard
 
-One read-only page for the whole swarm, served by the hub at `/` on its own port (`atr ui` on the hub host, or the hub's Tailscale Serve address). It refreshes every 10 seconds, follows the device's light or dark setting (the one button on the page switches it), and reads well on a phone.
+One read-only page for the whole swarm, served by the hub at `/` on its own port: `http://127.0.0.1:7421/` on the hub host with the default ports, or the hub's Tailscale Serve address. `atr ui` opens the `listen` address of the config it reads, so on a host with two services use `ATR_CONFIG=~/.config/atr/hub.toml atr ui`; a plain `atr ui` there opens the worker's own small page. It refreshes every 10 seconds, follows the device's light or dark setting (the one button on the page switches it), and reads well on a phone.
 
 ![Hub dashboard: a "Needs attention" top line, one card per machine, tasks grouped by state with reasons, and provider usage bars](images/hub-dashboard.png)
 
@@ -304,7 +304,11 @@ atr config class set atr:code claude grok --strict   # edit a shared class list 
 atr config pull                 # on a worker: pull the hub's lists now
 ```
 
-Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
+Each edit keeps comments, writes a backup beside the file (`<file>.bak`: `hub.toml.bak` for the hub's config) and SIGHUPs the hub.
+
+On a host with two services the `atr worker …`, `atr hub …` and `atr config shared|class` lines read the hub's config: put `ATR_CONFIG=~/.config/atr/hub.toml` in front of them. With the default config they read `config.toml`, where the hub is off. `atr slots` and `atr config pull` are worker commands and use the default config.
+
+A worker's task that stays `queued` with `waiting for a worktree slot: held by <task> (<reason>)` is not a hub matter: a finished task on that worker still has undelivered work in its worktree. On that worker, `atr slots` lists the holders and `atr slots release <task>` frees one without losing the work ([USAGE.md](USAGE.md#maintenance), [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
 ### Telegram (same actions, owner chats only)
 
@@ -335,6 +339,10 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 `atr upgrade` and `atr service restart` manage both services of a host: they restart the worker first and the hub last, and they refuse, touching nothing, while that host's worker has running, queued or open-session work (a queued task would start the moment the service came back). `atr upgrade` checks before it downloads. `atr service restart --only hub` restarts just the hub and never interrupts a task. `atr upgrade --no-restart` swaps the binary and leaves both services on the old version until `atr service restart`. `--force` on `atr service restart` restarts a busy worker and interrupts its task. No `launchctl kickstart` by hand.
 
 Mixed versions are fine during an upgrade. A worker that reports to a hub older than the report route gets `404`, logs one warning and keeps working; the hub follows an older worker by polling.
+
+### Rehearse before a release
+
+To try a version that is not released yet with the whole chain (a hub, workers on several real machines, placement, a hub restart in the middle of a task, a drained worker, a hub that is down), run the [pre-release hub rehearsal](runbooks/PRE-RELEASE-HUB-REHEARSAL.md). It uses temporary atr processes under `/tmp` on reserved ports, a fake GitHub and fake agents, and never touches the installed atr or its services. It ends with a GO / NO-GO list.
 
 ## Troubleshooting
 

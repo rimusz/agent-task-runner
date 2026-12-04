@@ -4,7 +4,7 @@ One always-on atr (the **hub**) hands labelled GitHub issues to atr **workers** 
 
 Hub mode is **opt-in**. With `[hub]` absent or `enabled = false`, atr behaves exactly as before: the hub loop is idle, `/status` only gains two read-only fields (below), and nothing is written to GitHub.
 
-Operating it (separate hub and worker services, the one hub dashboard, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove`.
+Operating it (separate hub and worker services, the one hub dashboard, drain, Telegram, upgrades, troubleshooting): [hub-and-workers.md](hub-and-workers.md). Settings: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker). Commands: `atr worker list | add | remove | drain | undrain` and `atr hub cycles | reset`. Moving a host to a hub service and a worker service: [runbooks/HUB-MIGRATION.md](runbooks/HUB-MIGRATION.md). Trying a version that is not released yet with a temporary hub and workers on several machines: [runbooks/PRE-RELEASE-HUB-REHEARSAL.md](runbooks/PRE-RELEASE-HUB-REHEARSAL.md).
 
 ## Who does what
 
@@ -29,7 +29,7 @@ sequenceDiagram
   Hub->>Nixer: one Tincan wake (all passed, or a final fail)
 ```
 
-**Hub** (any `atr serve` with `[hub] enabled = true`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
+**Hub** (any `atr serve` with `[hub] enabled = true`, unless it runs as `--role worker`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
 **Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller (lists both issues and pull requests via `gh issue list` and `gh pr list`). It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label. With `[hub_report]` set it also tells the hub when a task is queued, starts, finishes or fails, and sends a heartbeat (see [Worker reports and heartbeats](#worker-reports-and-heartbeats)).
 
@@ -78,7 +78,7 @@ From a worker's `/status` (no token) plus the hub's own unfinished lanes on it (
 | free | nothing running, no hub lane pending | anything |
 | coding-busy | running or holding a non-proof task | a proof lane, only when no worker is free |
 | proof-busy | a `-ios`/`-android` task running or a hub proof lane pending | nothing |
-| blocked | unreachable, disabled, outside its `daytime_only` window, GitHub auth failing, GitHub intake off, intake paused, host gate (load/memory) active, or `runner_lock` held | nothing |
+| blocked | unreachable, disabled, draining (`atr worker drain`), outside its `daytime_only` window, GitHub auth failing, GitHub intake off, intake paused, host gate (load/memory) active, or `runner_lock` held | nothing |
 
 Task-type slots come from that same `/status` (`host.slots`: testing, coding, research, total). The hub only hands a worker a task when that type still has room:
 
@@ -344,7 +344,7 @@ notify_agent = "nixer"
 [[worker]]
 name = "mini"
 label = "atr:mini"                # default atr:<name>
-local = true                      # exactly one, this process
+local = true                      # at most one: this process. A hub-only service (`atr serve --role hub`) has none
 capabilities = ["ios", "android"] # default both
 
 [[worker]]

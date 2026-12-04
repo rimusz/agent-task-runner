@@ -23,7 +23,7 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 1. Worker host: `atr init`, add repos with the worker's labels (`atr:<name>`, `:ios`, `:android`), `atr service install --role worker` (writes `ATR_ROLE=worker`; a bare install picks it when `[hub_report] hub_url` points at another machine), and expose only `/status` on the tailnet: `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status` (loopback `listen`). Nothing else has to be reachable from the hub.
 2. Hub host: `atr service install --dry-run`, then `atr service install`. It writes `~/.config/atr/hub.toml` from `config.toml` (own `listen`, own state folder, `[hub] enabled = true`, this host's worker as a `[[worker]]` on loopback), turns the hub off in `config.toml`, and installs `dev.atr.hub` (`ATR_ROLE=hub`) and `dev.atr.serve` (`ATR_ROLE=worker`), the worker first. It refuses while the worker has work or the old process follows a hub cycle, saves a backup, and `atr service unsplit` undoes it. A stored `atr pause` (and a host that never ran a hub) starts the hub paused: `ATR_CONFIG=~/.config/atr/hub.toml atr resume`. Then add the other workers to `hub.toml` (`ATR_CONFIG=~/.config/atr/hub.toml atr worker add …`), each with `status_url`, and set `[notify.tincan] enabled = true` there. Every hub command below needs `ATR_CONFIG=~/.config/atr/hub.toml`. Details: `docs/hub-and-workers.md#install`, `docs/runbooks/HUB-MIGRATION.md`.
 3. Each worker: `[hub_report] hub_url = "<hub listener URL>"` and `worker = "<its [[worker]] name>"` (on the hub's own host `http://127.0.0.1:<hub port>`), then restart or SIGHUP it.
-4. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host, and `[dashboard] public_url` set to that address (Telegram `/ui` sends it). The same address is the `hub_url` of the workers on other hosts.
+4. Hub dashboard on the tailnet: `tailscale serve --bg --https=443 http://127.0.0.1:<hub port>` on the hub host (`--https=8443` when the worker on that host already uses 443). Set `[dashboard] public_url` to that address in the config of the process that runs the Telegram bot: after the split that is the worker's `config.toml`, not `hub.toml` (Telegram is off there), and `/ui` reads its own process's config. The same address is the `hub_url` of the workers on other hosts.
 5. Verify: `atr worker list` (each worker up, auth ok, `heartbeat … ago`, `slots testing x/y, coding x/y, …`), `atr doctor` (`host slots` and one `hub slots <worker>` per remote worker; `no caps set` means that host's `[host] max_*` caps are all 0, set them there with `atr config set host.max_coding <n>` and the other keys), and the hub page: the top line says `All good` and every machine card has a heartbeat a few seconds old.
 
 ## Daily commands
@@ -38,7 +38,12 @@ atr hub reset <repo>#<n>
 atr config shared [--json]                              # shared class lists + repo list, version, worker drift
 atr config class set <label> <providers…> [--strict]    # hub: edit a shared class list
 atr config pull                                         # worker: pull the hub's lists now
+atr slots [--json]                                      # worker: worktree slots in use, and finished tasks still holding one
+atr slots release <task>                                # worker: free a held slot; its work is saved under refs/atr/leftover/ first
+atr service restart --only hub                          # hub host: restart just the hub; never interrupts a task
 ```
+
+On a host with two services every `atr worker …`, `atr hub …` and hub-side `atr config shared|class` line needs `ATR_CONFIG=~/.config/atr/hub.toml` in front; with the default config they read the worker's `config.toml`, where the hub is off. `atr slots` and `atr config pull` are worker commands (default config). An edit writes `<file>.bak` beside the file (`hub.toml.bak`) and SIGHUPs that process.
 
 Telegram (owner chats; changes ask Confirm): `/workers`, `/worker add|drain|undrain|remove`, `/hub cycles|reassign <owner/repo> <issue>|reset <owner/repo> <issue>`, `/status` (includes **Other hosts** with each remote worker's active/held/needs-you tasks and links, or `unreachable`), and `/approve <key>` (keeps agent test edits on a `needs_attention` task and re-runs). Alerts are 3–6 line plain-words cards with `Why:` and `Next:` commands (deduped for 6h per task+state; set `[telegram] alerts = "failures"` for fail-only mode and `daily_summary = "04:00 UTC"` for a morning digest).
 
@@ -50,7 +55,7 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 
 ## Diagnose
 
-0. Hub dashboard (`atr ui` on the hub host, or its tailnet address; JSON at `/hub.json`): the top line (`All good` / `Needs attention` / `Down`) lists what is wrong; a `Down` card's **Details** shows why the last `/status` read failed; **Stuck** lists what needs someone. `curl -s http://127.0.0.1:<hub port>/hub.json | jq .overall` gives the same answer to a script.
+0. Hub dashboard (`ATR_CONFIG=~/.config/atr/hub.toml atr ui` on the hub host, or its tailnet address; JSON at `/hub.json`; a plain `atr ui` on a two-service host opens the worker's small page instead): the top line (`All good` / `Needs attention` / `Down`) lists what is wrong; a `Down` card's **Details** shows why the last `/status` read failed; **Stuck** lists what needs someone. `curl -s http://127.0.0.1:<hub port>/hub.json | jq .overall` gives the same answer to a script.
 1. `atr worker list` — down/unreachable/auth fail/draining/slots, plus `heartbeat <age> ago, last report <kind> <task>`. `heartbeat LATE` or `no heartbeat yet`: that worker is not reporting; on it run `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `404 unknown worker` = wrong `[hub_report] worker`; `404 … not a hub` = wrong `hub_url` or an older hub. Lanes are still followed by polling.
 2. `/hub cycles` (Telegram) or `atr hub cycles` — each lane's worker, state, detail (`no ack`, `moved from …`, `worker … unreachable`) and `[route_reason]`.
 3. `atr tasks <key>` and `dashboard.json` (`route_reason`, `hub_routing`, `hub_placement`) — inspect the one-line smart-router decision (tier, quota windows checked, host load, or wait reason when all workers are over limits).
@@ -61,7 +66,19 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 7. Never copy a worker token to the hub; never edit `hub_lanes` by hand when `/hub reset` does it.
 8. A new hub is silent about tasks that were already on a worker: intended. On a new `state_db` the first read of each worker records its tasks as history (log `hub: first read of this worker; …`); a recorded task is followed only once its status changes. `atr serve --role hub --import-history` (one start only) adopts them instead and can send end-wakes for them. A hub config needs a `[[provider]]` table or it does not start (`config has no [[provider]] entries`).
 9. A worker answers 404 at `/` from another machine or through Tailscale Serve: intended. On that host `http://127.0.0.1:7420/` is the worker's own small page (up or draining, load, slots, what runs now, last heartbeat to the hub) and `curl http://127.0.0.1:7420/status` must still answer. `/machine` is 404 unless `[dashboard] worker_page = true` (full page, local only).
-10. No usage bars: the worker's plan meters come from its `/status` (refreshed in the background at most every five minutes); an older worker, `ATR_PLAN_USAGE=off`, or a CLI with no plan meter shows none.
+10. A task on a worker stays `queued` with `waiting for a worktree slot: held by <task> (<reason>)`: a finished task there still has undelivered work in its worktree and keeps the slot. The new task moves to the next provider its class list allows; with a model pin or no other provider it waits. On that worker: `atr slots`, then deliver the holder's work or `atr slots release <task>` (nothing is lost).
+11. A worker is `[draining]` and gets nothing: someone ran `atr worker drain`. Its own page says `Draining`. `atr worker undrain --name <n>` when its upgrade is done.
+12. No usage bars: the worker's plan meters come from its `/status` (refreshed in the background at most every five minutes); an older worker, `ATR_PLAN_USAGE=off`, or a CLI with no plan meter shows none.
+
+## Pre-release rehearsal
+
+Before a release that touches the hub, the workers, reports, placement or the service split, run the commit as a temporary hub and temporary workers on real machines: `docs/runbooks/PRE-RELEASE-HUB-REHEARSAL.md`. Follow it step by step; do not improvise.
+
+- **Safety first.** Never touch the live atr, its services (`dev.atr.serve`, `dev.atr.hub`) or `~/.config/atr` on any machine. Record the live atr's pid and start time before, compare after. Everything lives under `/tmp/atr-reh-<name>/`, on ports 17500 to 17519 only, with a temp `HOME` and `--config` on every command (the runbook's `start`, `stop` and `A` helpers). No real GitHub, Slack, Telegram or agent, no secret, no push, no merge. Clean up and prove it.
+- **Shape.** The lead machine runs the temp hub (on its tailnet address, not loopback) and the one fake GitHub (`tests/fixtures/fake-gh-hub.sh`); each worker's `gh` is a small shim that sends its arguments to the lead. Check the shim's sha256 and read it before `chmod +x`. Agents are `tests/fixtures/fake-agent.sh` with `success 90`.
+- **Eight scenarios**, each with an expected result and how to see it: a hub on an empty state db replays nothing; workers register with heartbeat ages and show on the one dashboard; placement (`[hub.allowed_workers]`, a worker with GitHub intake off makes the hub wait with the reason); merged and closed issues are left alone; the hub is killed mid-task and resumes with one end-wake; a drained worker says `Draining` on a page that is 404 from the tailnet; held worktree slots; the hub is down and the workers carry on.
+- **Relay.** Agents on different machines cannot message each other: a person or a bot relays, or you use plain files.
+- **End.** The GO / NO-GO list: all eight pass, live atr untouched on every host, clean-up verified. It does not cover real launchd services on the live hosts, real GitHub, real Slack or Telegram, or real agents.
 
 ## Keep a repo on named workers
 
