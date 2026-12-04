@@ -484,14 +484,24 @@ pub fn auto_login_from(ok: bool, stdout: &str, stderr: &str) -> AutoLogin {
 
 /// Run [`AUTO_LOGIN_CHECK`]. Reads a preference file; asks launchd nothing.
 pub fn auto_login() -> AutoLogin {
-    let out = Command::new("/usr/bin/defaults")
-        .args([
-            "read",
-            "/Library/Preferences/com.apple.loginwindow",
-            "autoLoginUser",
-        ])
-        .stdin(Stdio::null())
-        .output();
+    auto_login_with(Path::new("/usr/bin/defaults"))
+}
+
+/// [`auto_login`] with `defaults` as the program to run. The tests pass a
+/// stand-in that answers as a Mac with automatic login on, off, or for
+/// another user would, so each answer goes through the real spawn and the
+/// real reading of the output.
+pub fn auto_login_with(defaults: &Path) -> AutoLogin {
+    let out = crate::util::retry_exec_busy(|| {
+        Command::new(defaults)
+            .args([
+                "read",
+                "/Library/Preferences/com.apple.loginwindow",
+                "autoLoginUser",
+            ])
+            .stdin(Stdio::null())
+            .output()
+    });
     match out {
         Ok(out) => auto_login_from(
             out.status.success(),
@@ -1497,7 +1507,9 @@ pub fn upgrade_with_ops(
     }
 
     write_launcher_for(pair, bin)?;
-    let mut out = saved.service_upgrade_lines(backup);
+    let mut out = saved.service_upgrade_lines(backup, |db, copy| {
+        restore_commands(pair, db, copy, users_uid())
+    });
     for r in &plan {
         if !reloads(r) {
             out.push(format!(
@@ -1555,6 +1567,69 @@ pub fn upgrade_with_ops(
         }
     }
     Ok(out.join("\n"))
+}
+
+/// A path as one word of a shell command.
+fn sh_word(p: &Path) -> String {
+    let s = p.display().to_string();
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c));
+    if plain {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// The commands that put `copy` back as the state db `db` (#289): stop every
+/// installed service of the pair that runs on that db, copy the file with
+/// the db's `-wal` and `-shm` removed, start the services again. These are
+/// the hand steps of docs/USAGE.md with the names and paths of this host;
+/// `atr service upgrade` prints them and never runs them.
+pub(crate) fn restore_commands(pair: &Pair, db: &Path, copy: &Path, uid: u32) -> Vec<String> {
+    let kinds: Vec<Kind> = [Kind::Worker, Kind::Hub]
+        .into_iter()
+        .filter(|kind| {
+            pair.file(*kind).exists()
+                && crate::config::load_config(&pair.live_config(*kind))
+                    .is_ok_and(|c| paths_eq(&c.state_db, db))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for kind in &kinds {
+        let name = pair.name(*kind);
+        out.push(if pair.is_macos() {
+            format!("launchctl bootout gui/{uid}/{name}")
+        } else {
+            format!("systemctl --user stop {name}")
+        });
+    }
+    if kinds.is_empty() {
+        out.push(
+            "# no installed service runs on this state db: stop the atr that has it open first"
+                .into(),
+        );
+    }
+    let side = |suffix: &str| {
+        let mut p = db.as_os_str().to_os_string();
+        p.push(suffix);
+        sh_word(Path::new(&p))
+    };
+    out.push(format!("cp {} {}", sh_word(copy), sh_word(db)));
+    out.push(format!("rm -f {} {}", side("-wal"), side("-shm")));
+    for kind in &kinds {
+        let name = pair.name(*kind);
+        out.push(if pair.is_macos() {
+            format!(
+                "launchctl bootstrap gui/{uid} {}",
+                sh_word(&pair.file(*kind))
+            )
+        } else {
+            format!("systemctl --user start {name}")
+        });
+    }
+    out
 }
 
 fn users_uid() -> u32 {
@@ -2609,7 +2684,23 @@ mod tests {
         assert!(out.contains(&worker_db.display().to_string()), "{out}");
         assert!(out.contains(&hub_db.display().to_string()), "{out}");
         assert!(out.contains("dev.atr.serve.plist.bak"), "{out}");
-        assert!(out.contains("stop its service first"), "{out}");
+        // The commands that put each state db back, with the names and
+        // paths of this host: stop the service, copy, drop the -wal and
+        // -shm, start the service. Printed, never run.
+        let uid = users_uid();
+        let la = home.path().join("Library/LaunchAgents");
+        let live = |cfg: &Path| crate::config::load_config(cfg).unwrap().state_db;
+        let (live_worker, live_hub) = (live(&pair.worker_cfg), live(&pair.hub_cfg));
+        let want = format!(
+            "`atr rollback` does not read this folder. To put a state db back, run its commands below (tasks since the copy are lost):\n  # {w}\n  launchctl bootout gui/{uid}/dev.atr.serve\n  cp {b}/worker/state.db {w}\n  rm -f {w}-wal {w}-shm\n  launchctl bootstrap gui/{uid} {la}/dev.atr.serve.plist\n  # {h}\n  launchctl bootout gui/{uid}/dev.atr.hub\n  cp {b}/hub/hub-state.db {h}\n  rm -f {h}-wal {h}-shm\n  launchctl bootstrap gui/{uid} {la}/dev.atr.hub.plist\n",
+            w = live_worker.display(),
+            h = live_hub.display(),
+            b = backup.display(),
+            la = la.display(),
+        );
+        assert!(out.contains(&want), "{out}\n--- wanted ---\n{want}");
+        assert!(at("To put a state db back") < at("reloaded dev.atr.serve"));
+        assert!(!out.contains("docs/USAGE.md"), "{out}");
 
         // Again: everything is up to date, nothing is reloaded or saved.
         fs::remove_dir_all(&backup).unwrap();
@@ -2617,6 +2708,82 @@ mod tests {
         assert!(out.contains("nothing changed, nothing reloaded"), "{out}");
         assert_eq!(ops.calls().len(), 2, "{out}");
         assert!(!backup.exists(), "a backup of an upgrade that did nothing");
+    }
+
+    /// #289: the restore commands `atr service upgrade` prints are the ones
+    /// of this host: the service that runs on the db, by its real name and
+    /// file, on launchd and on systemd.
+    #[test]
+    fn restore_commands_name_the_services_and_files_of_this_host() {
+        // A side install with a space in the path, split in two services.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("my home");
+        fs::create_dir_all(&home).unwrap();
+        let pair = upgrade_host(&home, "127.0.0.1:47460", "127.0.0.1:47461", true);
+        install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let db = |cfg: &Path| crate::config::load_config(cfg).unwrap().state_db;
+        let (worker_db, hub_db) = (db(&pair.worker_cfg), db(&pair.hub_cfg));
+        let copy = home.join("bk/worker/state.db");
+        let q = |p: &Path| format!("'{}'", p.display());
+        let side = |p: &Path, suf: &str| format!("'{}{suf}'", p.display());
+        assert_eq!(
+            restore_commands(&pair, &worker_db, &copy, 501),
+            vec![
+                "launchctl bootout gui/501/dev.atr.serve".to_string(),
+                format!("cp {} {}", q(&copy), q(&worker_db)),
+                format!(
+                    "rm -f {} {}",
+                    side(&worker_db, "-wal"),
+                    side(&worker_db, "-shm")
+                ),
+                format!(
+                    "launchctl bootstrap gui/501 {}",
+                    q(&pair.file(Kind::Worker))
+                ),
+            ]
+        );
+        // The hub's db belongs to the hub service only.
+        let cmds = restore_commands(&pair, &hub_db, &copy, 501);
+        assert_eq!(cmds[0], "launchctl bootout gui/501/dev.atr.hub");
+        assert_eq!(cmds.len(), 4);
+        assert!(cmds[3].ends_with("dev.atr.hub.plist'"), "{cmds:?}");
+
+        // systemd: the units by name.
+        let linux = pair.clone().on_macos(false);
+        install_older(&linux, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
+        let cmds = restore_commands(&linux, &worker_db, &copy, 1000);
+        assert_eq!(cmds[0], "systemctl --user stop atr");
+        assert_eq!(cmds[3], "systemctl --user start atr");
+        let cmds = restore_commands(&linux, &hub_db, &copy, 1000);
+        assert_eq!(cmds[0], "systemctl --user stop atr-hub");
+        assert_eq!(cmds[3], "systemctl --user start atr-hub");
+
+        // One process for both roles: one service, one db, and no line for
+        // a hub service that is not installed.
+        let one = tempfile::tempdir().unwrap();
+        let single = pair_in(one.path(), "127.0.0.1:47462", "").on_macos(true);
+        install_older(&single, &[(Kind::Worker, "both")]);
+        let single_db = db(&single.worker_cfg);
+        let cmds = restore_commands(&single, &single_db, Path::new("/bk/state.db"), 501);
+        assert_eq!(
+            cmds,
+            vec![
+                "launchctl bootout gui/501/dev.atr.serve".to_string(),
+                format!("cp /bk/state.db {}", single_db.display()),
+                format!("rm -f {0}-wal {0}-shm", single_db.display()),
+                format!(
+                    "launchctl bootstrap gui/501 {}",
+                    single.file(Kind::Worker).display()
+                ),
+            ]
+        );
+
+        // A db no installed service runs on: the copy lines and a note, no
+        // service is named.
+        let cmds = restore_commands(&single, Path::new("/elsewhere/s.db"), &copy, 501);
+        assert_eq!(cmds.len(), 3, "{cmds:?}");
+        assert!(cmds[0].starts_with("# no installed service"), "{cmds:?}");
+        assert!(cmds.iter().all(|c| !c.contains("launchctl")), "{cmds:?}");
     }
 
     /// #289: the worker is reloaded only when it is idle, and a refusal

@@ -159,6 +159,39 @@ fn service_install_dry_run_writes_launcher_and_unit_under_home() {
     assert!(saved.starts_with(home.path()), "{}", saved.display());
     assert!(saved.join("worker/state.db").exists(), "{out}");
     assert!(saved.join("backup.json").exists(), "{out}");
+    // The commands that put the db back are in the output, with the label
+    // and the paths of this install. They are printed, not run: the plist
+    // is still the new one and the db was not copied back.
+    let state_db = atr::load_config(&cfg_path).unwrap().state_db;
+    let uid = unsafe { libc::getuid() };
+    let label = pair.name(Kind::Worker);
+    let (stop, start) = if cfg!(target_os = "macos") {
+        (
+            format!("  launchctl bootout gui/{uid}/{label}"),
+            format!("  launchctl bootstrap gui/{uid} {}", worker_file.display()),
+        )
+    } else {
+        (
+            format!("  systemctl --user stop {label}"),
+            format!("  systemctl --user start {label}"),
+        )
+    };
+    for line in [
+        stop,
+        format!(
+            "  cp {} {}",
+            saved.join("worker/state.db").display(),
+            state_db.display()
+        ),
+        format!("  rm -f {0}-wal {0}-shm", state_db.display()),
+        start,
+    ] {
+        assert!(
+            out.lines().any(|l| l == line),
+            "no line {line:?} in:\n{out}"
+        );
+    }
+    assert!(!out.contains("docs/USAGE.md"), "{out}");
     assert!(
         !home.path().join(".local/share/atr/backup").exists(),
         "the folder `atr rollback` reads was written to"

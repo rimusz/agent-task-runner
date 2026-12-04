@@ -566,9 +566,14 @@ impl Saved {
     }
 
     /// The lines `atr service upgrade` prints (#289): each saved state db by
-    /// file. There is no command that restores from this folder: the note
-    /// says where the steps are.
-    pub(crate) fn service_upgrade_lines(&self, dir: &Path) -> Vec<String> {
+    /// file, then for each the commands that put it back. `restore` gives
+    /// those commands for a db and its copy; no atr command restores from
+    /// this folder, so the operator runs them by hand.
+    pub(crate) fn service_upgrade_lines(
+        &self,
+        dir: &Path,
+        restore: impl Fn(&Path, &Path) -> Vec<String>,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         if !self.dbs.is_empty() {
             out.push(format!(
@@ -591,9 +596,15 @@ impl Saved {
                 ));
             }
             out.push(
-                "to put one back, stop its service first: docs/USAGE.md, `atr service upgrade` (`atr rollback` does not read this folder)"
+                "`atr rollback` does not read this folder. To put a state db back, run its commands below (tasks since the copy are lost):"
                     .to_string(),
             );
+            for d in &self.dbs {
+                out.push(format!("  # {}", d.db.display()));
+                for cmd in restore(&d.db, &dir.join(&d.file)) {
+                    out.push(format!("  {cmd}"));
+                }
+            }
         }
         out.extend(self.notes.iter().cloned());
         out

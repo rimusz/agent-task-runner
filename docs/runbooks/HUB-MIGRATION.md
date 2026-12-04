@@ -152,7 +152,7 @@ It leaves both state dbs as they are. It does not rewind GitHub labels the hub a
 - They refuse while the worker has running, queued or open-session work, and then touch nothing. `atr upgrade` checks before it downloads.
 - `atr service restart --only hub` restarts just the hub. That never interrupts a task: lanes are in the hub's state db and the hub goes on following them.
 - `atr upgrade --no-restart` swaps the binary and restarts nothing; `atr service restart` later does it when the worker is idle.
-- `atr service restart --force` restarts a busy worker. It interrupts the task: atr ends its agent CLI, and the next start queues the task again once on the same worktree (`interrupted by atr restart; resuming`).
+- `atr service restart --force` restarts a busy worker. It interrupts the task: atr ends its agent CLI, and the next start queues the task again on the same worktree (`interrupted by atr restart; resuming`). Look at `atr status` afterwards: a task that was not resumed shows `failed` or `needs_attention` ([CONFIG.md](../CONFIG.md#serve-restart-recovery)).
 - `atr service upgrade` writes the two service files again when a new atr changed what goes into them, and reloads the ones that changed, in the same order and with the same check. It keeps role and config, keeps the old file as `<file>.bak` and saves both state dbs to `~/.local/share/atr/service-upgrade-backup/` first. `atr service uninstall` removes the `.bak` copies with the services.
 
 Order across hosts, as before: drain each worker, wait until it is idle, `atr upgrade` on it, undrain, and upgrade the hub host last ([hub-and-workers.md](../hub-and-workers.md#upgrade-order)).
