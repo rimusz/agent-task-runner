@@ -330,6 +330,54 @@ pub fn worker_json(name: &str, v: &WorkerView, hub: &HubConfig) -> Value {
     })
 }
 
+/// How a wait reason starts when workers are only busy or over their limits.
+const UNDER_LIMITS: &str = "no worker under limits";
+
+/// How a wait reason starts when waiting will not end it (#254): every worker
+/// is out for a reason that needs a person (a setting, a label list, a drain,
+/// a machine that is down).
+pub const NO_TAKER: &str = "no worker can take it";
+
+/// True for a reason a worker is out that does not pass by itself. Being
+/// busy, over a load or memory limit, behind a runner lock, short on provider
+/// quota or outside working hours all pass; these do not.
+fn needs_a_person(reason: &str) -> bool {
+    const EXACT: [&str; 6] = [
+        "disabled",
+        "draining",
+        "unreachable",
+        "GitHub auth failing",
+        "GitHub intake off",
+        "intake paused",
+    ];
+    const STARTS: [&str; 4] = [
+        "not allowed for ",
+        "has no [[repo]] for ",
+        "its [[repo]] for ",
+        "does not watch ",
+    ];
+    EXACT.contains(&reason) || STARTS.iter().any(|p| reason.starts_with(p))
+}
+
+/// True when no worker could take the task even with every machine idle:
+/// each one is out for a reason that needs a person.
+pub fn nobody_can_take(views: &[WorkerView]) -> bool {
+    views
+        .iter()
+        .all(|v| matches!(&v.avail, Avail::Blocked(r) if needs_a_person(r)))
+}
+
+/// [`wait_reason`], starting with [`NO_TAKER`] instead of "no worker under
+/// limits" when [`nobody_can_take`] the task. `atr status`, `/status` and the
+/// hub dashboard tell the two apart by that start.
+pub fn wait_line(views: &[WorkerView], names: &[&str]) -> String {
+    let why = wait_reason(views, names);
+    match why.strip_prefix(UNDER_LIMITS) {
+        Some(rest) if nobody_can_take(views) => format!("{NO_TAKER}{rest}"),
+        _ => why,
+    }
+}
+
 /// `atr status` lines for a `hub_placement` object.
 pub fn status_lines(v: &Value) -> Vec<String> {
     let mut out = Vec::new();

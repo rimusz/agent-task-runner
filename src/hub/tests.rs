@@ -3052,6 +3052,163 @@ fn view_blocks_a_worker_whose_github_intake_is_off() {
     assert_eq!(view_for(&w, Some(&st), &[], (12, 0)).avail, Avail::Free);
 }
 
+/// #254: a wait that waiting will not end starts differently, so `atr status`
+/// and the dashboard can tell it from machines that are only busy.
+#[test]
+fn a_wait_nobody_can_end_by_waiting_says_no_worker_can_take_it() {
+    let names = ["mini", "m1"];
+    let idle = status(&[], vec![]);
+    let busy = status(&["other-1"], vec![]);
+    let mut off = idle.clone();
+    off["github_auth"] = json!({"level": "off", "configured": false});
+    let mut auth = idle.clone();
+    auth["github_auth"] = json!({"level": "fail"});
+    let mut paused = idle.clone();
+    paused["intake_paused"] = json!(true);
+    let mut gated = idle.clone();
+    gated["host"]["waiting"] = json!("load 30.1 > 12");
+    let mut locked = idle.clone();
+    locked["runner_lock"]["held"] = json!(true);
+    let view = |w: &WorkerEntry, st: Option<&Value>, hm| view_for(w, st, &[], hm);
+    let m1 = worker("m1", "runner_lock = true");
+    let noon = (12, 0);
+
+    // Every reason `view_for` gives that needs a person, each beside a
+    // draining worker: nobody can take the task.
+    for (st, why) in [
+        (Some(&off), "GitHub intake off"),
+        (Some(&auth), "GitHub auth failing"),
+        (Some(&paused), "intake paused"),
+        (None, "unreachable"),
+    ] {
+        let v = vec![
+            view(&worker("mini", "drain = true"), Some(&idle), noon),
+            view(&m1, st, noon),
+        ];
+        assert!(placement::nobody_can_take(&v), "{why}: {v:?}");
+        assert_eq!(
+            placement::wait_line(&v, &names),
+            format!("no worker can take it (mini: draining; m1: {why})")
+        );
+    }
+    let v = vec![view(&worker("mini", "enabled = false"), Some(&idle), noon)];
+    assert_eq!(
+        placement::wait_line(&v, &["mini"]),
+        "no worker can take it (mini: disabled)"
+    );
+
+    // One worker that is only busy, over a limit, behind a runner lock or
+    // outside its hours: the wait ends by itself and keeps the old words.
+    let laptop = worker("m1", "daytime_only = true\nwindow = \"09:00-17:00\"");
+    for (w, st, hm) in [
+        (&m1, &busy, noon),
+        (&m1, &gated, noon),
+        (&m1, &locked, noon),
+        (&laptop, &idle, (22, 0)),
+    ] {
+        let v = vec![
+            view(&worker("mini", "drain = true"), Some(&idle), noon),
+            view(w, Some(st), hm),
+        ];
+        assert!(!placement::nobody_can_take(&v), "{v:?}");
+        let line = placement::wait_line(&v, &names);
+        assert!(
+            line.starts_with("no worker under limits (mini: draining; m1: "),
+            "{line}"
+        );
+    }
+
+    // What `[hub.allowed_workers]` and a worker's own repo list rule out
+    // needs a person too.
+    let hub = hub_cfg("[hub.allowed_workers]\n\"acme/alpha\" = [\"m1\"]\n");
+    let mut v = vec![
+        view(&worker("mini", ""), Some(&idle), noon),
+        view(&m1, Some(&off), noon),
+    ];
+    placement::constrain(&mut v, &names, "acme/alpha", &IntakeKind::Coding, &hub);
+    assert!(placement::nobody_can_take(&v), "{v:?}");
+    let rsmbp = fleet_status("rsmbp", vec![]);
+    for label in ["atr:rsmbp", "atr:rsmbp:ios"] {
+        let repo = if label.ends_with("ios") {
+            ATR_REPO
+        } else {
+            REPO
+        };
+        let gap = watch_gap(&rsmbp, repo, label).unwrap();
+        let v = vec![WorkerView {
+            avail: Avail::Blocked(gap.clone()),
+            ..WorkerView::default()
+        }];
+        assert!(placement::nobody_can_take(&v), "{gap}");
+    }
+    let mut disabled_repo = rsmbp.clone();
+    disabled_repo["repos"][0]["enabled"] = json!(false);
+    let gap = watch_gap(&disabled_repo, ATR_REPO, "atr:rsmbp").unwrap();
+    assert!(placement::nobody_can_take(&[WorkerView {
+        avail: Avail::Blocked(gap),
+        ..WorkerView::default()
+    }]));
+}
+
+/// #254 through a whole intake pass: what the hub records for the dashboard.
+#[test]
+fn intake_records_a_wait_nobody_can_end_apart_from_a_busy_one() {
+    let r = fleet_rig(FLEET_ALLOWED);
+    let mut off = fleet_status("rsmbp", vec![]);
+    off["github_auth"] = json!({"level": "off", "configured": false});
+    r.st.set("rsmbp", Some(off));
+    r.st.set(
+        "mini",
+        Some(fleet_status(
+            "mini",
+            vec![cli_task("x-1", "scratch", "running", "")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(fleet_status(
+            "m1",
+            vec![cli_task("y-1", "scratch", "running", "")],
+        )),
+    );
+    // The atr repo may only run on rsmbp, whose GitHub intake is off.
+    r.gh.issue(ATR_REPO, 61, &["atr:code"]);
+    // nixer-app waits for mini and m1, which are busy.
+    r.gh.issue(REPO, 62, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
+    let reason = |issue: &str| {
+        st["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["issue"] == issue)
+            .unwrap_or_else(|| panic!("no wait for {issue} in {st}"))["reason"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let stuck = reason("acme/agent-task-runner#61");
+    assert!(
+        stuck.starts_with("no worker can take it (") && stuck.contains("rsmbp: GitHub intake off"),
+        "{stuck}"
+    );
+    let busy = reason("acme/nixer-app#62");
+    assert!(
+        busy.starts_with("no worker under limits (") && busy.contains("mini: busy (coding)"),
+        "{busy}"
+    );
+    // `atr status` prints the reason as recorded.
+    let lines = placement::status_lines(&st);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l
+                .starts_with("hub waiting: acme/agent-task-runner#61 — no worker can take it (")),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn watch_gap_reads_the_workers_own_repo_rows() {
     let st = fleet_status("rsmbp", vec![]);
