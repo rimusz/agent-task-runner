@@ -2,6 +2,12 @@
 
 Releases happen only when you ask for one. A push or merge to `main` just builds and tests (`ci.yml`); it never publishes a release.
 
+## Before a release
+
+- The `ci` run on the `main` commit you release must be green. `linux-cross` has a 20 minute cap; when only that job timed out, re-run that job and wait for it.
+- A change to the hub, the workers, reports, placement or the service split is worth a rehearsal on real machines first: [runbooks/PRE-RELEASE-HUB-REHEARSAL.md](runbooks/PRE-RELEASE-HUB-REHEARSAL.md). It runs the commit as a temporary hub and temporary workers, never touches the installed atr, and ends with a GO / NO-GO list.
+- After the release, the live hosts are upgraded workers first and the hub last: [hub-and-workers.md](hub-and-workers.md#upgrade-order).
+
 ## Cut a release
 
 Either:

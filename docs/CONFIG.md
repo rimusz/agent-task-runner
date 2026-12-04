@@ -89,7 +89,8 @@ Environment (not secrets):
 `atr config get github.label` and `atr config set github.label for:atr` (or
 Telegram `/config get` / `/config set`, which Confirm first) edit the same file
 with the same validation: secret keys are refused, the new file must parse,
-comments are kept, `config.toml.bak` is written and the running service is
+comments are kept, a backup is written beside the file (`config.toml.bak`;
+`hub.toml.bak` when the edit is on the hub's config) and the running service is
 reloaded with SIGHUP. `atr config migrate` converts shorthand
 `repo_path` + `[github].repo` into `[[repo]]` and leaves the old keys in place.
 
@@ -368,7 +369,8 @@ bind = "<tailscale-ip>"
 ```
 
 `public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
-`tailscale serve status --json`, then falls back to the local URL.
+`tailscale serve status --json`, then falls back to the local URL. Which
+file the key is read from depends on the host: see the table below.
 
 ```toml
 [dashboard]
@@ -1490,8 +1492,9 @@ label is never an intake label; `proof_class_label`, `coding_class_label`, and
 the end of the cycle removes it). A task carries at most one class label;
 `coding_labels`, `research_labels`, and `proof_labels` are a subset of
 `intake_labels` and disjoint; capabilities are `ios`/`android`; with the hub
-enabled there is exactly one enabled `local = true` worker and every remote
-worker has a `status_url`. An intake label in none of those lists is a proof
+enabled there is at least one enabled `[[worker]]`, at most one of them has
+`local = true` (a hub-only service has none), and every remote worker has a
+`status_url`. An intake label in none of those lists is a proof
 label, so with only `atr:go` the kind is proof (iOS and Android lanes). Unknown
 keys are ignored as everywhere else.
 
@@ -1507,7 +1510,7 @@ list` prints each host's slot line when any cap is set. The dashboard `host`
 object includes the same `slots` counts for this atr.
 
 `atr config get|set` reaches `hub.<key>` and `worker.<name>.<key>`. Edit the
-worker list with `atr worker list|add|remove` (see [USAGE.md](USAGE.md#hub-workers)), and inspect or close cycles with `atr hub cycles` / `atr hub reset <repo>#<n>`.
+worker list with `atr worker list|add|remove|drain|undrain` (see [USAGE.md](USAGE.md#hub-workers)), and inspect or close cycles with `atr hub cycles` / `atr hub reset <repo>#<n>`. On a host with two services these need the hub's config: `ATR_CONFIG=~/.config/atr/hub.toml`.
 `atr doctor` adds a `hub` line, an end-wake check (`[notify.tincan]` must be
 on), a warning when a hub repo's `[[repo]] label` holds an intake label, and one
 line per remote worker (`/status` reachable, GitHub auth, live capabilities); a
@@ -1755,7 +1758,7 @@ a service when `ATR_CONFIG` or the config path is not the default, unless you
 pass `--force-service`. A non-default config gets distinct LaunchAgent labels
 derived from the config path (`dev.atr.serve.<8 hex>`, `dev.atr.hub.<8 hex>`).
 `atr providers` and Telegram `/config set`
-keep comments, back up `config.toml.bak`, and SIGHUP the daemon. If the
+keep comments, back up the file as `<file>.bak` (`config.toml.bak`), and SIGHUP the daemon. If the
 LaunchAgent of an older product name is still loaded, pass its label with
 `atr service install --legacy-label <old-label>` so install can stop that job
 before writing the current ones (never `dev.atr.serve` or `dev.atr.hub`: the

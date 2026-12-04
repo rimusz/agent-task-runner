@@ -195,7 +195,9 @@ their dependency recovered, hub lanes it asked to reassign, idle dirty slots
 it cleaned (changes kept under `refs/atr/leftover/...`, `git show <ref>`),
 and the problems it alerted on (provider cooldown/degraded, unreachable
 worker, listener down, second stall). A `stale` sweep line means serve is
-down or its loop stopped: `atr service status`, `atr logs -f`. Alerts are
+down or its loop stopped: `atr doctor | grep services`, `atr logs -f`
+(there is no `atr service status`; [section 4](#4-service) has the `launchctl`
+and `systemctl` lines). Alerts are
 sent once per problem; set `[selfcheck] fix = false` to only alert.
 
 **Task is `idle` (stored `waiting`) with a finished `summary.md` and looks stuck.** A sealed
@@ -378,9 +380,14 @@ pass `--force` to interrupt it. `atr service restart --only hub` restarts just
 the hub, which runs no tasks. A `running` or `queued` row left by a service
 that is not listening does not hold the restart.
 
-On macOS the LaunchAgent must be loaded from the desktop session (not over SSH)
-so CLIs can use the login keychain. On headless Linux run
-`sudo loginctl enable-linger "$USER"` once.
+On macOS the LaunchAgents live in the user's desktop session, so CLIs can use
+the login keychain: the user must be logged in at the desktop (automatic login
+on a Mac with no screen). `atr service install`, `atr service restart` and
+`atr upgrade` can be run over SSH, because they load the service into that
+desktop session by name. What does not work over SSH is `atr serve` typed into
+the SSH shell, and a CLI's first sign-in. Details:
+[Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh). On
+headless Linux run `sudo loginctl enable-linger "$USER"` once.
 
 ## 5. GitHub token
 

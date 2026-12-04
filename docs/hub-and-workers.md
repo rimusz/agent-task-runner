@@ -307,7 +307,11 @@ atr config class set atr:code claude grok --strict   # edit a shared class list 
 atr config pull                 # on a worker: pull the hub's lists now
 ```
 
-Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
+Each edit keeps comments, writes a backup beside the file (`<file>.bak`: `hub.toml.bak` for the hub's config) and SIGHUPs the hub.
+
+On a host with two services the `atr worker …`, `atr hub …` and `atr config shared|class` lines read the hub's config: put `ATR_CONFIG=~/.config/atr/hub.toml` in front of them. With the default config they read `config.toml`, where the hub is off. `atr slots` and `atr config pull` are worker commands and use the default config.
+
+A worker's task that stays `queued` with `waiting for a worktree slot: held by <task> (<reason>)` is not a hub matter: a finished task on that worker still has undelivered work in its worktree. On that worker, `atr slots` lists the holders and `atr slots release <task>` frees one without losing the work ([USAGE.md](USAGE.md#maintenance), [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
 ### Telegram (same actions, owner chats only)
 
@@ -339,12 +343,18 @@ Each edit keeps comments, writes `config.toml.bak` and SIGHUPs the hub.
 
 Mixed versions are fine during an upgrade. A worker that reports to a hub older than the report route gets `404`, logs one warning and keeps working; the hub follows an older worker by polling.
 
+**State db schema 10.** The first start of a version that has #246 adds `tasks.finished_at` to each state db it opens (the worker's `state.db` and the hub's `hub-state.db`) and fills it for finished tasks. Back up both files before that upgrade. `atr upgrade` saves only the config it is run with and that config's state db (under `~/.local/share/atr/backup/`, what `atr rollback` restores), so on a host with two services the hub's `hub-state.db` is not in it: copy it yourself, with the hub stopped or with `sqlite3 <db> ".backup <copy>"`. An older atr does not know schema 10. It does not refuse such a db either: it opens it without a word and neither sets nor clears `finished_at`, so finish times can be wrong once a newer atr reads that db again. To go back to an older version, put the backups back as well (`atr rollback` does that for the worker; tasks since the upgrade are then gone from it). Mixed versions across machines are fine: a hub reads `finished_at` from a worker that has it and `updated` from one that does not.
+
+### Rehearse before a release
+
+To try a version that is not released yet with the whole chain (a hub, workers on several real machines, placement, a hub restart in the middle of a task, a drained worker, a hub that is down), run the [pre-release hub rehearsal](runbooks/PRE-RELEASE-HUB-REHEARSAL.md). It uses temporary atr processes under `/tmp` on reserved ports, a fake GitHub and fake agents, and never touches the installed atr or its services. It ends with a GO / NO-GO list.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
-| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding: <names>` | No allowed worker can take it. The reason names each worker that may take the issue with why it cannot right now; the workers `[hub.allowed_workers]` keeps off the repo come last, in one `not allowed for … : <names>` part, and are never the cause. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
+| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding: <names>` | No allowed worker can take it. The reason names each worker that may take the issue with why it cannot right now; the workers `[hub.allowed_workers]` keeps off the repo come last, in one `not allowed for … : <names>` part, and are never the cause. `atr status` on the hub prints the line; the hub dashboard (**Waiting**), `hub_placement` in the hub's `/status` and `hub: waiting` in its log have the same reason. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
