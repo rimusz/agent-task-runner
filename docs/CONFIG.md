@@ -13,6 +13,33 @@ Shipped example: [`config/example.toml`](../config/example.toml).
 `atr init` writes this file (or merges missing keys). Reload a running daemon
 with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
+### Service stderr file
+
+On macOS the LaunchAgent sends the service's stderr to
+`~/Library/Logs/atr.boot.err` (`atr.hub.boot.err` for the hub service). The
+file holds what atr prints before its log starts, for example why it could
+not start, and after that a copy of each line it logs. launchd never rotates
+it, so atr keeps it small itself:
+
+- Over 1 MiB, `atr serve` copies the last 1 MiB to `atr.boot.err.1`
+  (replacing the one before) and starts the file again, with one line at the
+  top that says so. It checks first thing at start, before the config is
+  read, and then once a minute. So the two files together stay near 2 MiB.
+- The launcher (`~/.config/atr/atr-serve.sh`) does the same before it starts
+  atr, for the file the plist names in `ATR_BOOT_LOG`. That covers a service
+  that cannot start atr at all.
+- `atr doctor` prints a `boot log` line per installed LaunchAgent with the
+  file's size (`boot log (hub)` for the hub's), and warns when it is over
+  2 MiB: the running atr is from before this limit, or the service is
+  stopped. `atr service restart` fixes the first.
+
+Nothing is set in the config for this. A LaunchAgent written by an older atr
+has no `ATR_BOOT_LOG`; the running `atr serve` still trims its own stderr
+file, and `atr service install` rewrites the plist and the launcher. On Linux
+the systemd unit sends stderr to the journal, which rotates itself: nothing
+is trimmed there. `[log] path` is separate and has its own rotation
+(`max_bytes`, `keep`).
+
 ## Plan usage (read-only)
 
 `atr usage --plan`, MCP `plan_usage`, and the dashboard usage cell read vendor plan meters. So does a `GET /status`: when the five-minute cache is stale it starts one refresh in the background and answers at once with what it has, so a worker with no page open still reports its meters to the hub (the hub's router and the hub dashboard's usage bars read them from `/status`). `ATR_PLAN_USAGE=off` in the service environment turns every read off. There is no config key. GETs are an allow-list in `src/plan_usage.rs`. The only POST is Cursor token refresh, `https://api2.cursor.sh/oauth/token`.
@@ -38,6 +65,7 @@ One provider's failure is an `error` on that row only. Rows are cached in memory
 | Secrets | `~/.config/atr/shadow.env` (mode 0600). Never in the plist or config |
 | State DB | `~/.local/share/atr/state.db` (an existing `~/.config/atr/state.db` is reused) |
 | Logs | `[log] path` (macOS init uses `~/Library/Logs/atr/atr.log`) |
+| Service stderr (macOS) | `~/Library/Logs/atr.boot.err` (worker), `atr.hub.boot.err` (hub), each with one older part beside it as `.1`. See [Service stderr file](#service-stderr-file) |
 | Worktrees | `{worktree_root}/{repo}/.atr/wt/<provider>-<n>` (pool; or `{repo}/{task-key}` if `worktree_pool = false`) |
 | Hub config | `~/.config/atr/hub.toml` (the hub service; written by `atr service install`) |
 | Hub state DB | `~/.local/share/atr/hub/hub-state.db` (its own folder, never the worker's) |
