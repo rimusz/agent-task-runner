@@ -851,18 +851,14 @@ fn worker_rows(
     out: &mut Groups,
     seen: &mut HashSet<(String, String)>,
 ) {
-    // `groups` carries display times; the RFC 3339 `updated` is on `tasks[]`.
+    // `groups` carries display times; the RFC 3339 ones are on `tasks[]`:
+    // `finished_at` for a task that rests, else `updated` (#246).
     let updated: HashMap<&str, Timestamp> = st
         .get("tasks")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|t| {
-            Some((
-                t.get("key")?.as_str()?,
-                crate::rfc3339::parse(s(t, "updated"))?,
-            ))
-        })
+        .filter_map(|t| Some((t.get("key")?.as_str()?, super::policy::task_time(t)?)))
         .collect();
     // A task this one waits for reads as `repo #N` when the machine lists it.
     let issue_names: HashMap<&str, String> = st
@@ -909,7 +905,7 @@ fn worker_rows(
             let at = updated
                 .get(key)
                 .copied()
-                .or_else(|| crate::rfc3339::parse(s(t, "updated")));
+                .or_else(|| super::policy::task_time(t));
             let status = s(t, "status");
             let why = clip(s(t, "why"), 160);
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {

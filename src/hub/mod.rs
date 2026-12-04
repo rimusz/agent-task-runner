@@ -1500,10 +1500,7 @@ impl Hub<'_> {
             .unwrap_or("")
             .trim()
             .to_string();
-        let updated = t
-            .get("updated")
-            .and_then(|v| v.as_str())
-            .and_then(crate::rfc3339::parse);
+        let updated = policy::task_time(t);
         Some(ObservedTask {
             repo: repo.github,
             issue: parsed.issue,

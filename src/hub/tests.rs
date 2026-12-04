@@ -2016,6 +2016,67 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
     assert!(matches!(new_res, LaneOutcome::Passed(_)));
 }
 
+// #246: a worker's `updated` moves on writes that are not a finish (its
+// label poll rewrote it every few seconds), so a run from the cycle before
+// read as this cycle's result. `finished_at` is what the hub compares.
+#[test]
+fn lane_outcome_since_reads_the_finish_time_not_the_last_write() {
+    let task = |finished_at: Value, updated: &str| {
+        serde_json::json!({
+            "tasks": [{
+                "key": "nixer-app-19-ios",
+                "repo": "nixer-app",
+                "issue": 19,
+                "role": "worker",
+                "status": "done",
+                "last_outcome": "success",
+                "updated": updated,
+                "finished_at": finished_at,
+            }]
+        })
+    };
+    let since = Some("2026-11-30T12:00:00Z");
+    let outcome = |st: &Value| lane_outcome_since(st, "nixer-app", 19, Some("ios"), since).1;
+    // Finished before the cycle began, row written after it.
+    let stale = task(json!("2026-11-30T10:00:00Z"), "2026-11-30T12:30:00Z");
+    assert_eq!(outcome(&stale), LaneOutcome::Pending);
+    // Finished in this cycle.
+    let fresh = task(json!("2026-11-30T12:10:00Z"), "2026-11-30T12:30:00Z");
+    assert!(matches!(outcome(&fresh), LaneOutcome::Passed(_)));
+    // A worker from before #246 reports no finish time: `updated`, as before.
+    let old_worker = task(Value::Null, "2026-11-30T12:30:00Z");
+    assert!(matches!(outcome(&old_worker), LaneOutcome::Passed(_)));
+    let mut no_field = task(Value::Null, "2026-11-30T10:00:00Z");
+    no_field["tasks"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("finished_at");
+    assert_eq!(outcome(&no_field), LaneOutcome::Pending);
+}
+
+#[test]
+fn a_task_that_finished_long_ago_is_not_adopted_because_its_row_was_written_today() {
+    let r = rig("");
+    let now = crate::rfc3339::millis(jiff::Timestamp::now());
+    // Failed in 2020; the worker's label poll rewrote `updated` just now.
+    let mut old = cli_task("mini-333-2f906b8e-ios", "nixer-app", "failed", "failed");
+    old["updated"] = json!(now);
+    old["finished_at"] = json!("2020-01-01T00:00:00Z");
+    r.st.set("mini", Some(status(&[], vec![old])));
+    r.st.set("m1", Some(status(&[], vec![])));
+    r.hub().outcome_tick().unwrap();
+    assert!(r.lanes(333).is_empty(), "history must not wake");
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+
+    // The same failure, finished now, is caught.
+    let mut fresh = cli_task("mini-334-2f906b8e-ios", "nixer-app", "failed", "failed");
+    fresh["updated"] = json!(now);
+    fresh["finished_at"] = json!(now);
+    r.st.set("mini", Some(status(&[], vec![fresh])));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+}
+
 fn backdate(r: &Rig, n: i64, lane: &str, secs: i64) {
     let mut l = r
         .lanes(n)

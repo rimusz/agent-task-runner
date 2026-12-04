@@ -43,6 +43,50 @@ impl Db {
             Self::migrate_v9(&conn)?;
             conn.pragma_update(None, "user_version", 9i64)?;
         }
+        if version < 10 {
+            Self::migrate_v10(&conn)?;
+            conn.pragma_update(None, "user_version", 10i64)?;
+        }
+        Ok(())
+    }
+
+    /// `tasks.finished_at`: when a task reached the status it rests in
+    /// (#246). `updated` was read as that time, but every label poll, cursor
+    /// move and owner or slot write moves it. Rows that already rest get the
+    /// end of their newest finished run; one with no run keeps the column
+    /// empty and readers fall back to `updated`. An extra column with a
+    /// default: an older binary neither selects nor needs it. Idempotent.
+    fn migrate_v10(conn: &Connection) -> Result<()> {
+        let have: bool = {
+            let mut st = conn.prepare("PRAGMA table_info(tasks)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in rows {
+                found |= name? == "finished_at";
+            }
+            found
+        };
+        if !have {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        let resting = RESTING_STATUSES
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute(
+            &format!(
+                r#"UPDATE tasks SET finished_at = COALESCE(
+                       (SELECT MAX(r.ended) FROM runs r
+                         WHERE r.task_key = tasks.key AND r.ended IS NOT NULL),
+                       '')
+                   WHERE finished_at = '' AND status IN ({resting})"#
+            ),
+            [],
+        )?;
         Ok(())
     }
 

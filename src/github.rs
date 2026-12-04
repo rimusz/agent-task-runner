@@ -522,6 +522,116 @@ cli = "/bin/true"
         );
     }
 
+    /// The done row of `key` in the `atr status` text.
+    fn done_row(s: &Shared, key: &str) -> String {
+        let text = crate::app::format_status_table(s, None);
+        text.lines()
+            .skip_while(|l| !l.starts_with("done ("))
+            .find(|l| l.split_whitespace().next() == Some(key))
+            .unwrap_or_else(|| panic!("no done row for {key} in\n{text}"))
+            .to_string()
+    }
+
+    /// The task's row in `/status` `tasks[]`.
+    fn status_task(s: &Shared, key: &str) -> serde_json::Value {
+        s.status_json()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == key)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {key} in /status"))
+    }
+
+    // #246: the worker label stays on the issue after the task finished, so
+    // every poll lists it again. The poll rewrote the task's `updated` each
+    // time, and `atr status` showed that as when the task finished: every
+    // finished task read as finished in the current minute.
+    #[tokio::test]
+    async fn a_finished_task_keeps_its_times_across_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        let issue = |labels: &str| {
+            std::fs::write(
+                fake.join("gh-issues.json"),
+                format!(
+                    r#"[{{"number":12,"title":"Fix login","body":"do the work","labels":[{labels}]}}]"#
+                ),
+            )
+            .unwrap();
+        };
+        issue(r#"{"name":"for:atr"}"#);
+        let s = shared(dir.path(), "");
+        poll_once(&s).await.unwrap();
+        // The run: claimed, then parked after a good turn.
+        assert!(s.db.claim_task("task-12").unwrap());
+        assert_eq!(s.db.get_task("task-12").unwrap().unwrap().finished_at, "");
+        s.db.set_status("task-12", "waiting").unwrap();
+        // It finished yesterday at 10:00.
+        let then = "2026-12-03T10:00:00.000Z";
+        s.db.set_timestamps("task-12", then, then).unwrap();
+        let before = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(
+            (before.updated.as_str(), before.finished_at.as_str()),
+            (then, then)
+        );
+        let row = done_row(&s, "task-12");
+        assert!(row.ends_with("2026-12-03 10:00 UTC"), "{row}");
+
+        for _ in 0..3 {
+            poll_once(&s).await.unwrap();
+        }
+        let after = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(after.updated, then, "a poll with nothing new wrote the row");
+        assert_eq!(after.finished_at, then);
+        assert_eq!(after.status, "waiting");
+        assert_eq!(done_row(&s, "task-12"), row);
+        let st = status_task(&s, "task-12");
+        assert_eq!(
+            (st["updated"].as_str(), st["finished_at"].as_str()),
+            (Some(then), Some(then))
+        );
+
+        // A label added on the issue is a change: the row is written, but
+        // the task did not finish again.
+        issue(r#"{"name":"for:atr"},{"name":"priority:high"}"#);
+        poll_once(&s).await.unwrap();
+        let relabelled = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(relabelled.labels, "for:atr,priority:high");
+        assert_ne!(relabelled.updated, then);
+        assert_eq!(relabelled.finished_at, then);
+        assert_eq!(done_row(&s, "task-12"), row);
+        let moved = relabelled.updated.clone();
+        poll_once(&s).await.unwrap();
+        assert_eq!(s.db.get_task("task-12").unwrap().unwrap().updated, moved);
+
+        // A comment is new work: queued again, no finish time until it ends.
+        std::fs::write(
+            fake.join("gh-comments.json"),
+            r#"[{"id":99,"body":"also tests","user":{"login":"alice","type":"User"}}]"#,
+        )
+        .unwrap();
+        poll_once(&s).await.unwrap();
+        let again = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(
+            (again.status.as_str(), again.finished_at.as_str()),
+            ("queued", "")
+        );
+        assert!(status_task(&s, "task-12")["finished_at"].is_null());
+        assert!(s.db.claim_task("task-12").unwrap());
+        s.db.set_status("task-12", "waiting").unwrap();
+        let second = s.db.get_task("task-12").unwrap().unwrap().finished_at;
+        assert!(second.as_str() > then, "{second}");
+        for _ in 0..2 {
+            poll_once(&s).await.unwrap();
+        }
+        assert_eq!(
+            s.db.get_task("task-12").unwrap().unwrap().finished_at,
+            second
+        );
+    }
+
     const LANE_EXTRA: &str = r#"
 [[repo]]
 name = "acme"
