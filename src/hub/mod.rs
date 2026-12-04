@@ -4,6 +4,7 @@
 //! I/O sits behind three small traits (`GhApi`, `StatusApi`, `Actions`), so the
 //! tests run with no network. See `docs/HUB.md`.
 
+mod baseline;
 pub mod dash;
 mod io;
 pub mod placement;
@@ -13,6 +14,7 @@ pub mod router;
 #[cfg(test)]
 mod tests;
 
+pub use baseline::import_history;
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
@@ -1400,17 +1402,31 @@ impl Hub<'_> {
     /// [`Self::on_failure`] treats the lane as already owned by the dispatcher.
     /// A task whose issue/PR GitHub has merged or closed starts no record
     /// (see [`Self::adoptable`]).
+    ///
+    /// Tasks a worker already showed the first time this hub read it are
+    /// history and are skipped until their status changes (`baseline`).
     fn adopt_observed(&self, statuses: &Statuses) -> Result<()> {
         let mut chosen: Vec<ObservedTask> = Vec::new();
         let mut seen: HashSet<(String, i64, String)> = HashSet::new();
+        let mut base = self.baseline()?;
         for w in self.workers() {
             let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
                 continue;
             };
-            let Some(tasks) = st.get("tasks").and_then(|v| v.as_array()) else {
-                continue;
-            };
+            let tasks = st
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if !base.knows(&w.name) {
+                self.meet_worker(w, tasks, &mut base)?;
+            }
             for t in tasks {
+                // Before the newest-per-lane pick, so history never hides a
+                // later task of the same lane.
+                if self.is_history(w, t, &mut base) {
+                    continue;
+                }
                 let Some(obs) = self.observed_task(w, t) else {
                     continue;
                 };

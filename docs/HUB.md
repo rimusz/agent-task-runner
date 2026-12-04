@@ -251,6 +251,18 @@ A task whose issue or pull request is merged or closed on GitHub is not adopted 
 
 Adopting does not edit GitHub, does not retry, and does not move the lane. The dispatcher already used `-rN`. A round of 2 or more is stored as already retried. A pass wake still waits until both iOS and Android have passed, so one observed success stays silent while the other lane is unseen or still running. A final fail does not wait. One wake is recorded, as for a claimed issue. A claim edit that fails afterwards restores the rows and the wake it replaced, so a later intake attempt cannot forget a wake already sent.
 
+### First start on a new state db
+
+A hub whose `state_db` has never held a cycle does not know which of those tasks are old. So the first time it reads a worker's `/status`, it records every task that worker shows (table `hub_baseline`) and treats them as history: no lane, no cycle, no retry, no end-wake, whatever their state (`done`, `failed`, `needs_attention`, idle, or still running). This happens once per worker, on its first good read, so a worker that was down when the hub first started is recorded when it first answers. A worker added to the hub later is recorded the same way.
+
+A recorded task is followed again as soon as its status changes: a lane that was running at the first read and then ends, or a parked task that is answered and runs again. A task that appears after the first read (a new key, such as a later `-rN` round) is adopted as described above. Issues the hub claims itself are never affected.
+
+The hub log says what it did: `hub: new state db; …`, then one `hub: first read of this worker; …` line per worker with the number of tasks recorded.
+
+To adopt what the workers show now instead, start the hub once with `atr serve --role hub --import-history`. That is what a hub did up to 0.1.75: every task that is live or was updated in the last 24 hours opens a cycle and can send an end-wake. The flag also drops tasks already recorded as history. Use it for one start only, and do not put it in the service definition.
+
+A `state_db` that already holds hub cycles (a hub upgraded from 0.1.75 or older) is not treated as new: nothing is recorded for the workers in its config, and it keeps adopting as before.
+
 ## Merged and closed issues
 
 The hub works only on issues and pull requests that are open on GitHub. For one that is merged or closed it does not claim, adopt, retry, move, reassign, expire or end-wake, and it tells the notify agent nothing.

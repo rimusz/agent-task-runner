@@ -114,6 +114,7 @@ systemd: a second user unit with `Environment=ATR_ROLE=hub`, `Environment=ATR_CO
 | `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
 | `[dashboard] worker_page` | `false` | `--role worker` only: keep this machine's own page, answered on the machine itself only. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
+| `atr serve --import-history` | off | Hub, one start only: adopt the tasks the workers already show, and wake for them, instead of recording them as history. See [HUB.md](HUB.md#first-start-on-a-new-state-db). |
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
@@ -330,6 +331,8 @@ Mixed versions are fine during an upgrade. A worker that reports to a hub older 
 | No end-wake | `[notify.tincan] enabled = true` is required; `atr doctor`. |
 | No end-wake, and the cycle is gone from `atr hub cycles` | Intended when the issue or pull request was merged or closed: the hub drops the cycle and wakes nobody. The dashboard's **Behind the scenes** list says `no longer open on GitHub; the hub dropped it and woke nobody (merged)`. The worker's task is not touched; `atr cancel <key>` on that host if it should stop. |
 | A task on a worker is `needs_attention` but the hub shows no cycle for it | Its issue or pull request is merged or closed on GitHub, so the hub does not follow it. After a reopen it is followed again within 10 minutes; to have the hub claim the issue, put the intake label back. |
+| A new hub says nothing about a lane that was already on a worker | Intended. On a new `state_db` the hub records what each worker already shows as history (log: `hub: first read of this worker; …`) and follows a recorded task only once its status changes. To adopt the existing tasks, start the hub once with `--import-history` ([HUB.md](HUB.md#first-start-on-a-new-state-db)). |
+| Hub does not start: `config has no [[provider]] entries; order must be set in TOML` | Every atr config needs at least one `[[provider]]`, the hub's too, even though a hub runs no tasks. Copy the `[[provider]]` tables from a worker config into the hub config. |
 | A machine's card says `Down` | The hub could not read its `/status`. **Details** on the card shows the error. From the hub host: `curl <status_url>`. Check the worker service is running and `tailscale serve status` on the worker lists `/status`. |
 | A worker answers 404 at `/` | Intended in `--role worker`: open the hub dashboard. For a local page on that machine set `[dashboard] worker_page = true` and open `http://127.0.0.1:<port>/` there. |
 | `/machine` answers 404 on the hub | It answers only on the hub host itself (`http://127.0.0.1:<port>/machine`), never through Tailscale Serve. |
@@ -416,6 +419,7 @@ SQLite `state_db` of the hub process:
 | `hub_wakes` | the one end-wake per issue: verdict, state (`pending`/`sent`/`gave_up`), attempts |
 | `hub_notes` | one-shot dedupe markers (class-label release, multi-class comment) and, as kind `gh_closed`, when GitHub last said an issue was merged or closed (asked again after 10 minutes) |
 | `hub_events` | lifecycle audit log (`ack_timeout_reassigned`, `ack_timeout_released`, `cycle_expired`, `cycle_superseded`, `cycle_reset`, `issue_closed`, `lane_moved`, `lane_reassigned`, `worker_not_allowed`) |
+| `hub_baseline` | what each worker already showed the first time this hub read it: one marker row per worker, and one row per task with the status it had then. A recorded task is not adopted until its status changes |
 | `hub_heartbeats` | one row per worker that has reported: when the last report arrived, its atr version and interval, running and queued counts, the heartbeat body, the last task report, and a report count |
 
 ## Not built yet
