@@ -243,12 +243,34 @@ pub fn sighup_daemon(cfg: &Config) -> Result<()> {
     if !pidfile_owner_alive(cfg) {
         bail!("daemon pid {pid} is not alive or start token mismatched");
     }
+    send_sighup(pid)
+}
+
+#[cfg(not(test))]
+fn send_sighup(pid: i32) -> Result<()> {
     let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
     if rc != 0 {
         bail!("SIGHUP {pid} failed");
     }
     Ok(())
 }
+
+/// Unit tests never send the signal (#229). A config-edit test that left
+/// `state_db` unset used to resolve the default `~/.local/share/atr/atr.pid`,
+/// which on a host with a live service is that service's pid file, and
+/// `cargo test` sent it a SIGHUP per edit. The pid is recorded instead.
+#[cfg(test)]
+fn send_sighup(pid: i32) -> Result<()> {
+    SIGHUPS_NOT_SENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(pid);
+    Ok(())
+}
+
+/// Pids a unit test would have sent SIGHUP to.
+#[cfg(test)]
+pub(crate) static SIGHUPS_NOT_SENT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
 pub fn backup_dir() -> PathBuf {
     crate::config::expand_path("~/.local/share/atr/backup")
@@ -431,6 +453,41 @@ mod tests {
         assert_eq!(
             parse_sha256_line(&format!("{h}  atr-0.1.1.tar.gz")),
             Some(h)
+        );
+    }
+
+    /// #229: a unit test must not be able to signal a process. The pid file
+    /// here names this test process itself: a real SIGHUP would end the whole
+    /// test binary.
+    #[test]
+    fn sighup_daemon_in_a_unit_test_records_the_pid_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            "repo_path = \"{root}\"\nstate_db = \"{root}/state.db\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            root = dir.path().display()
+        ))
+        .unwrap();
+        let me = std::process::id() as i32;
+        fs::write(pid_path(&cfg), format!("{me}\n")).unwrap();
+        assert!(pidfile_owner_alive(&cfg));
+        sighup_daemon(&cfg).unwrap();
+        assert!(
+            SIGHUPS_NOT_SENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&me),
+            "the stub must have taken the signal"
+        );
+    }
+
+    /// #229: with the real `HOME`, a test that leaves `state_db` (or any
+    /// other `~` path) unset works on the user's live atr install.
+    #[test]
+    fn unit_tests_do_not_run_in_the_real_home() {
+        assert!(
+            !crate::service::home_is_real(),
+            "HOME is this user's real home ({}). Run the tests with `cargo test` from the checkout (the runner in .cargo/config.toml gives each test binary an empty HOME), or set HOME to an empty temp dir",
+            crate::service::home_dir().display()
         );
     }
 

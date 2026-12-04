@@ -109,13 +109,32 @@ for line in sys.stdin:
   exit 0
 fi
 
+# State (behaviour files, invocation log) lives in the `fake/` folder beside
+# the harness `bin/` this script was copied into, or in $ATR_FAKE_DIR. There
+# is no shared default: a copy with neither refuses to run, so a run can never
+# write outside its test's temp dir (#229).
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 if [[ -d "$SELF_DIR/../fake" ]]; then
   DIR=$(cd "$SELF_DIR/../fake" && pwd)
+elif [[ -n "${ATR_FAKE_DIR:-}" ]]; then
+  DIR="$ATR_FAKE_DIR"
+  mkdir -p "$DIR"
 else
-  DIR="${ATR_FAKE_DIR:-/tmp/atr-fake}"
+  echo "fake-agent.sh: no $SELF_DIR/../fake and no ATR_FAKE_DIR; copy this script into <test temp dir>/bin and create <test temp dir>/fake" >&2
+  exit 97
 fi
-mkdir -p "$DIR"
+
+# The edit modes change files in the current directory. That is only allowed
+# inside a harness worktree (<test temp dir>/work/...). Side calls such as
+# `grok usage <sid>` run from the test's own cwd, which is the developer's
+# checkout: there an edit mode answers like `success` and writes nothing
+# (#229: `edit_success` used to append `shadow-edit` to the real README.md).
+in_harness_worktree() {
+  case "$(pwd -P)/" in
+    "$(cd "$SELF_DIR/.." && pwd -P)/work/"*) return 0 ;;
+  esac
+  return 1
+}
 
 if [[ "${ATR_SHADOW:-}" == "1" ]]; then
   {
@@ -328,6 +347,7 @@ PY
     sleep 1000
     ;;
   edit_stall)
+    in_harness_worktree || { emit_success; exit 0; }
     # Stall after a real worktree edit so failover handoff can include a diff.
     if [[ -f README.md ]]; then
       printf '\natr-handoff-note\n' >> README.md
@@ -410,6 +430,7 @@ PY
     exit 0
     ;;
   weaken_tests)
+    in_harness_worktree || { emit_success; exit 0; }
     mkdir -p tests .atr
     if [[ -f tests/check.sh ]]; then
       printf '#!/bin/sh\n# AGENT\nexit 0\n' > tests/check.sh
@@ -421,12 +442,8 @@ PY
   edit_lines)
     # Compare tests: commit $DIR/${KIND}.lines lines (default 1) to
     # CHANGE_${KIND}.md, then try to push (recorded in $DIR/${KIND}.push).
-    # Only inside the harness worktree root: side calls such as
-    # `grok usage <sid>` run from the test's cwd and must not touch git.
-    case "$(pwd -P)/" in
-      "$(cd "$SELF_DIR/.." && pwd -P)/work/"*) ;;
-      *) emit_success; exit 0 ;;
-    esac
+    # Not in a side call: those run from the test's cwd and must not touch git.
+    in_harness_worktree || { emit_success; exit 0; }
     n=1
     if [[ -f "$DIR/${KIND}.lines" ]]; then
       n=$(cat "$DIR/${KIND}.lines")
@@ -446,11 +463,7 @@ PY
     exit 0
     ;;
   edit_scratch)
-    # Only inside the harness worktree (side calls run from the test cwd).
-    case "$(pwd -P)/" in
-      "$(cd "$SELF_DIR/.." && pwd -P)/work/"*) ;;
-      *) emit_success; exit 0 ;;
-    esac
+    in_harness_worktree || { emit_success; exit 0; }
     # Local-model litter: a real fix plus throwaway helpers at the root and a
     # scratch-named file in a subfolder; one legit new file in a subfolder.
     printf '\nscratch-test fix\n' >> README.md
@@ -463,11 +476,7 @@ PY
     exit 0
     ;;
   edit_docs_unasked)
-    # Only inside the harness worktree (side calls run from the test cwd).
-    case "$(pwd -P)/" in
-      "$(cd "$SELF_DIR/.." && pwd -P)/work/"*) ;;
-      *) emit_success; exit 0 ;;
-    esac
+    in_harness_worktree || { emit_success; exit 0; }
     # Sandbox PR #32's shape: the real fix plus a rewritten README.
     printf 'def slugify(s):\n    return s.strip("-")\n' > textkit/slug.py
     printf '# atr-local-sandbox\n' > README.md
@@ -475,11 +484,7 @@ PY
     exit 0
     ;;
   edit_main)
-    # Only inside the harness worktree (side calls run from the test cwd).
-    case "$(pwd -P)/" in
-      "$(cd "$SELF_DIR/.." && pwd -P)/work/"*) ;;
-      *) emit_success; exit 0 ;;
-    esac
+    in_harness_worktree || { emit_success; exit 0; }
     # Escape test: edit the worktree AND the main checkout it was cut from
     # (what OpenCode 2.x did when its project dir came from a stale $PWD).
     main=$(cd "$(git rev-parse --git-common-dir)/.." && pwd -P)
@@ -489,6 +494,7 @@ PY
     exit 0
     ;;
   edit_success)
+    in_harness_worktree || { emit_success; exit 0; }
     if [[ -f README.md ]]; then
       printf '\nshadow-edit\n' >> README.md
     else
