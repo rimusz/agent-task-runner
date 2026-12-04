@@ -1227,9 +1227,10 @@ try:
                 return True
         return False
     if mode == "delete":
-        for _ in range(160):
-            if persisted():
-                break
+        # No limit of its own, as in `wall`: the lock dir must not go before
+        # atr has the stand-in on record, however long a loaded host takes.
+        # The startup budget of the run ends a wait that never ends.
+        while not persisted():
             time.sleep(0.05)
         shutil.rmtree(lock, ignore_errors=True)
     if mode == "wall":
@@ -1270,13 +1271,21 @@ except Exception:
         sh
     }
 
+    /// For an agent that ends by itself (`exit0`, `exit1`) or is ended by
+    /// the test: no timer may end its run. On a loaded host python, the
+    /// double fork and the first `ready` line need longer than a small
+    /// startup budget, and the run then ends `unavailable` (#280).
     fn fast() -> Limits {
         Limits {
-            startup: "8s",
-            heartbeat: "30s",
-            run: "30s",
+            startup: SLOW_START,
+            heartbeat: "300s",
+            run: "600s",
         }
     }
+
+    /// Startup budget for an agent on a loaded host: far above what its
+    /// start needs, so only the timer a test is about can end the run.
+    const SLOW_START: &str = "300s";
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -1331,7 +1340,7 @@ except Exception:
                     return pid;
                 }
             }
-            if start.elapsed() > Duration::from_secs(8) {
+            if start.elapsed() > Duration::from_secs(60) {
                 panic!("orphan pid was not written");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1349,7 +1358,10 @@ except Exception:
             if !crate::db::pid_alive(i64::from(pid)) {
                 return;
             }
-            if start.elapsed() > Duration::from_secs(3) {
+            // The kill was sent before this is called; the limit is for a
+            // pid that was never signalled, not for how fast a loaded host
+            // lets a killed process go.
+            if start.elapsed() > Duration::from_secs(60) {
                 panic!("pid {pid} still alive");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1419,13 +1431,19 @@ except Exception:
     #[test]
     fn heartbeat_reaps_setsid_orphan_after_lock_dir_is_gone() {
         let _heavy = heavy_tests();
+        // Only the heartbeat may end this run, and it counts from the
+        // agent's first line (`ready`), which comes after the stand-in is on
+        // record and the lock dir is gone. The 12s startup budget used to
+        // end the run first on a loaded host (`unavailable`), and so could
+        // the 20s run cap; the agent also removed the lock dir after 8s
+        // whether atr had the stand-in on record or not (#280).
         let w = world(
             "delete",
             true,
             Limits {
-                startup: "12s",
+                startup: SLOW_START,
                 heartbeat: "1s",
-                run: "20s",
+                run: "600s",
             },
         );
         let extra = spawn_sleeper(&w.kills);
@@ -1443,13 +1461,14 @@ except Exception:
     #[test]
     fn heartbeat_releases_owned_runner_lock() {
         let _heavy = heavy_tests();
+        // As above: only the heartbeat may end this run.
         let w = world(
             "keep",
             true,
             Limits {
-                startup: "8s",
+                startup: SLOW_START,
                 heartbeat: "1s",
-                run: "20s",
+                run: "600s",
             },
         );
         let res = run(&w);
@@ -1519,15 +1538,7 @@ except Exception:
     #[test]
     fn cancel_releases_lock_and_reaps_setsid_orphan() {
         let _heavy = heavy_tests();
-        let w = world(
-            "keep",
-            true,
-            Limits {
-                startup: "15s",
-                heartbeat: "30s",
-                run: "30s",
-            },
-        );
+        let w = world("keep", true, fast());
         let extra = spawn_sleeper(&w.kills);
         let db = Db::open(&w.cfg.state_db).unwrap();
         let provider = w.cfg.providers[0].clone();
@@ -1566,7 +1577,7 @@ except Exception:
             if w.lock.is_dir() && pid_ready && w.pidfile.exists() {
                 break;
             }
-            if start.elapsed() > Duration::from_secs(12) {
+            if start.elapsed() > Duration::from_secs(120) {
                 let finished = handle.is_finished();
                 let err = fs::read_to_string(&w.errfile).unwrap_or_default();
                 panic!(
