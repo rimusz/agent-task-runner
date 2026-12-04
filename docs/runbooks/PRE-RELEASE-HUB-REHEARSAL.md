@@ -62,7 +62,7 @@ What is fake, and where it comes from:
 |---|---|
 | GitHub | `tests/fixtures/fake-gh-hub.sh`, on the lead only. Issues and labels are files. Workers reach it through a small `gh` **shim** that sends its arguments to the lead (`POST http://<lead>:17501/gh`). |
 | Agent CLIs | `tests/fixtures/fake-agent.sh` copied as `claude` and `grok`, behaviour `success 90`: every task "works" for 90 seconds and then succeeds. |
-| Tincan (the end-wake) | `tests/fixtures/fake-tincan.sh` on the lead. It writes each call to a log; that log is how you count end-wakes. Under macOS `/bin/sh` it prints `printf: --: invalid option` and leaves its `---` separator lines out (#256); the `ask` lines that `wakes` counts are there. |
+| Tincan (the end-wake) | `tests/fixtures/fake-tincan.sh` on the lead. It writes each call to a log; that log is how you count end-wakes. |
 | Telegram, Slack | Off in every rehearsal config. The first run used a fake Telegram on the lead; nothing in the scenarios needs one. |
 | Repos | Two per machine, `acme/reh-alpha` and `acme/reh-beta`: an empty commit, no remote. |
 | Android tools | A no-op `adb` on each worker, so the worker reports the `android` capability and can take that proof lane. |
@@ -72,7 +72,7 @@ Each worker watches both repos with the labels `atr:<name>,atr:<name>:ios,atr:<n
 ### Why it is built this way
 
 - **One shared fake GitHub.** The fake `gh` keeps issues as files on the machine it runs on. With one copy per machine, the hub's label edit on the lead never reaches the workers and no task ever starts. So there is one copy, on the lead, and the workers' `gh` is the shim.
-- **The shim server answers `gh api repos/<slug>/issues/<n>` itself.** A proof lane asks GitHub for its issue with that call before every start. The fake `gh` answers `[]` to every `api` call, and atr then logs `proof lane: could not ask GitHub about acme/reh-alpha#1, starting at the base branch: unknown issue state` and starts anyway. That hides the closed-issue check you are here to see. The shim server below builds a real issue object (`state` `open` or `closed`) from the fake's files.
+- **The fake `gh` must answer `gh api repos/<slug>/issues/<n>`.** A proof lane asks GitHub for its issue with that call before every start. The fixture answers it with an issue object (`state` `open` or `closed`) since #268, and the shim server passes the call through like any other. A commit older than that answers `[]`: atr then logs `proof lane: could not ask GitHub about acme/reh-alpha#1, starting at the base branch: unknown issue state` and starts anyway, which hides the closed-issue check you are here to see. The first run hit exactly this; [scenario 1](#1-the-hub-starts-on-an-empty-state-db) checks for the line.
 - **The hub listens on its tailnet address, not on loopback.** A live hub stays on loopback behind Tailscale Serve. The rehearsal does not change any machine's Serve config, so the hub must listen where the workers can reach it: its tailnet address (or `0.0.0.0`). On loopback, every worker report fails with `Connection refused`.
 - **Workers listen on `0.0.0.0`.** The hub has to read `/status` from another machine, and the worker's own page needs a loopback side to be tested. atr logs `HTTP listen is not loopback` at start; that is expected here and nowhere else. `0.0.0.0` is every interface, the local network included: anyone there can read the rehearsal worker's `/status` (dummy task titles, no secret; the write routes still need the token in the stage folder). On a shared network set `listen = "<this machine's tailnet IPv4>:17510"` on that worker instead. It then has no loopback side, so the loopback lines of [scenario 6](#6-drain-a-worker-and-its-own-page) cannot be run on it; run those on a worker that sits on a trusted network.
 - **Agents on different machines cannot message each other.** There is no cross-machine agent-to-agent channel in this setup, and a dispatch or task id from one machine's coordinator means nothing on another machine. A person or a bot relays between the machines (the lead's tailnet IP, the shim's sha256, "start now", results), or you keep plain files and a script. Decide who relays before you start.
@@ -264,28 +264,14 @@ cat > "$R/shim-server.py" <<'PY'
 #               answer: body = stdout, X-Rc = exit code, X-Err = stderr (one line)
 #   GET  /shim  the worker-side gh shim, as text
 # usage: shim-server.py <fake gh> <shim file> <bind address> <port>
-import http.server, json, re, subprocess, sys, urllib.parse
+import http.server, subprocess, sys, urllib.parse
 
 FAKE, SHIM, BIND, PORT = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-ISSUE_API = re.compile(r"^repos/([^/]+/[^/]+)/issues/([0-9]+)$")
 
 
 def run(args):
     p = subprocess.run([FAKE] + args, capture_output=True, timeout=20)
     return p.returncode, p.stdout, p.stderr
-
-
-def issue_api(slug, number):
-    # `gh api repos/<slug>/issues/<n>`: the fake gh answers `[]` to every
-    # `api` call, so build the issue object GitHub would send from its state.
-    rc, out, err = run(["issue", "view", number, "--repo", slug, "--json", "number,state"])
-    if rc != 0:
-        return rc, out, err
-    state = json.loads(out).get("state", "OPEN")
-    item = {"number": int(number), "state": "open" if state == "OPEN" else "closed"}
-    if state == "MERGED":
-        item["pull_request"] = {"merged_at": "2026-01-01T00:00:00Z"}
-    return 0, json.dumps(item).encode(), b""
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -311,9 +297,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(413, b"too large\n")
         form = urllib.parse.parse_qs(self.rfile.read(size).decode(), keep_blank_values=True)
         args = form.get("a", [])
-        m = ISSUE_API.match(args[1]) if len(args) == 2 and args[0] == "api" else None
         try:
-            rc, out, err = issue_api(m.group(1), m.group(2)) if m else run(args)
+            rc, out, err = run(args)
         except Exception as e:  # a stuck or missing fake gh must not hang a worker
             rc, out, err = 1, b"", str(e).encode()
         line = " ".join(err.decode(errors="replace").split())[:300]
@@ -469,7 +454,7 @@ WARN HTTP listen is not loopback listen=0.0.0.0:17510
 WARN auth probe:
 - claude: logged out (no Claude credentials and CLAUDE_CODE_OAUTH_TOKEN is unset)
 - grok: logged out (no grok auth file)
-WARN hub report failed (kept 0 task event(s), retrying): POST http://<lead>:17500/hub/report: … Connection refused …
+WARN hub report failed: keeping task events from now on (up to 100) and retrying: POST http://<lead>:17500/hub/report: … Connection refused …
 ```
 
 - `auth probe`: the temp `HOME` has no agent sign-in. The fake agents need none.
@@ -501,7 +486,7 @@ Each worker picks its issue up within 5 seconds and the task runs for 90 seconds
 grep -c 'proof lane: could not ask GitHub' "$STAGE/w/atr.log"     # 0
 ```
 
-If that prints 1 or more, the shim server is not answering `gh api repos/<slug>/issues/<n>` with an issue object: fix that before going on.
+If that prints 1 or more, the fake `gh` on the lead does not answer `gh api repos/<slug>/issues/<n>` with an issue object: the commit under test is older than #268. Stop and take a commit that has it.
 
 Now start the hub, for the first time. The state db file must not exist yet. `atr doctor` on the hub's config creates it (the first run found that out), and the hub would then start on a file that is already there. To rehearse a true first start, check and delete it.
 
@@ -542,7 +527,7 @@ grep 'hub report' "$STAGE/w/atr.log" | tail -2
 Pass means:
 
 - `A worker list` prints `allowed: acme/reh-alpha -> reh-m1`, then both workers as `[up, running 0, …] · heartbeat <N>s ago` with N at most about 10. Run it again: the age has moved.
-- `cards` prints `All good` with a summary, and one line per machine with `Up` and a `last answer` a few seconds old. A `problem:` line is a finding: write it down with its text. The headline alone proves little: it stayed `All good` in the first run with a `Limited` machine and issues nobody could take (#254), so read the machine lines.
+- `cards` prints `All good` with a summary, and one line per machine with `Up` and a `last answer` a few seconds old. A `problem:` line is a finding: write it down with its text.
 - On each worker `A status` prints `hub report: as reh-m1 to http://<lead>:17500/hub/report — last ok <N>s ago`, and its log has `hub report: the hub answers again` after the one earlier warning.
 - In a browser on any tailnet device, `http://<lead tailnet IP>:17500/` shows the hub dashboard with one card per machine.
 
@@ -580,12 +565,11 @@ cards
 Pass:
 
 - issue 4 still reads `atr:code` only: nothing was claimed, and it did not spill over to the Mini;
-- `placement` prints `worker reh-m1 blocked GitHub intake off` and `waiting acme/reh-alpha#4 - no worker under limits (…)` with one reason per worker: `reh-m1: GitHub intake off` and `reh-mini: not allowed for acme/reh-alpha coding`. The hub's log has the same reason in its `hub: waiting` lines;
-- `cards` shows the M1 as `Limited` with `GitHub intake is off on this machine, so the hub cannot hand it work`, and a waiting row for the issue.
+- `placement` prints `worker reh-m1 blocked GitHub intake off` and `waiting acme/reh-alpha#4 - no worker can take it (reh-m1: GitHub intake off; not allowed for acme/reh-alpha coding: reh-mini)`. It starts `no worker can take it`, not `no worker under limits`, because waiting will not end it; the worker that may take the issue is named with its own reason, and the one the list keeps off the repo closes the line. The hub's log has the same reason in one `hub: waiting` line, written when the wait started, not once per poll;
+- `cards` prints `Needs attention`, a `problem:` line for the issue no machine can take, and the M1 as `Limited` with `GitHub intake is off on this machine, so the hub cannot hand it work`;
+- on the M1, `A status` prints `github intake: off  ([github] enabled = false)` and its log has `github poller not started: [github] enabled = false`.
 
-Do not look for this in `A status` on the hub: it does not print its `hub workers:` / `hub waiting:` lines today (#252). On the M1, `A status` still shows `intake=on` in its header while GitHub intake is off (#245); the worker's `/status` (`github_auth.level` is `off`) and the hub are right. A `SIGHUP` to the stage worker applies the change as well; the stop and start here is only the simpler thing to check.
-
-A worker that is not allowed for the repo is named by its temporary state when it has one: with the Mini drained, the same reason reads `reh-mini: draining`, not `not allowed …` (#253).
+Do not look for the waiting reason in `A status` on the hub: it does not print its `hub workers:` / `hub waiting:` lines today (#252). A `SIGHUP` to the stage worker applies the change as well (its log then says `github poller stopped: …`); the stop and start here is only the simpler thing to check.
 
 Turn it back on:
 
@@ -610,7 +594,7 @@ Pass: issue 5 lost `atr:go` and carries one `:ios` and one `:android` lane label
 
 If both lanes wait, run `placement`: a worker without the `ios` capability (`xcrun simctl help` fails there) or without the no-op `adb` cannot take that lane.
 
-Two proof lanes on one worker run one after the other here (`max_testing = 1`). The second one waits with a bare `queued`: neither the log nor `atr status` says it waits for a testing slot (#249).
+Two proof lanes on one worker run one after the other here (`max_testing = 1`). The second one says why it waits: `waiting for a testing slot: 1 of 1 in use by <the first lane's task>` in `A status` and once in the log.
 
 ### 4. Merged and closed issues are left alone
 
@@ -727,10 +711,10 @@ A slots                                      # claude-0 … held by reh-alpha-4 
 # lead
 "$GH" seed acme/reh-alpha 12 atr:code "falls back to the next provider"
 # M1, about 20 seconds later
-grep 'starting CLI' "$STAGE/w/atr.log" | tail -1 | cut -c1-120    # provider=grok: the claude slot is held, so it runs on grok
+grep 'starting CLI' "$STAGE/w/atr.log" | grep 'task=reh-alpha-12' | cut -c1-140    # provider=grok: the claude slot is held, so it runs on grok
 ```
 
-The `starting CLI` line has no task key (#251): it is the newest one, so it is this task's. While `reh-alpha-12` runs on grok, the claude slot is held and the grok slot is in use. A task on the fake grok takes about 180 seconds, not 90: the fake sleeps a second time when atr asks it for `grok usage` (#256). Seed one more right away:
+While `reh-alpha-12` runs on grok (90 seconds), the claude slot is held and the grok slot is in use. Seed one more right away:
 
 ```sh
 # lead
@@ -774,9 +758,9 @@ A worker list; A hub cycles --all | grep '#14'; wakes
 Pass:
 
 - with the hub down the worker's page says `the hub is not answering; it last answered <N> s ago, at HH:MM UTC (HH:MM Dubai)` with the reason below it, and the worker still shows `Up`;
-- the count of `hub report failed` lines went up by **one** for this outage, not by one every 10 seconds. The line says `kept 0 task event(s)` even when events are kept afterwards: the number is from the moment of the first failure (#248). What proves delivery is the hub's `last report finish …` once it is back;
+- the count of `hub report failed` lines went up by **one** for this outage, not by one every 10 seconds (`hub report failed: keeping task events from now on …`; the retries that fail are at DEBUG);
 - both tasks ran to the end without a hub;
-- after the hub is back, the worker's log has `hub report: the hub answers again`, `A worker list` shows a fresh heartbeat and `last report finish …`, the cycle of #14 is `[passed]` and `wakes` went up by one.
+- after the hub is back, the worker's log has `hub report: the hub answers again, sent <N> kept event(s)` with N at least 1, `A worker list` shows a fresh heartbeat and `last report finish …`, the cycle of #14 is `[passed]` and `wakes` went up by one.
 
 Issue 15 was never the hub's, and it is not a proof lane, so the hub opens no cycle for it. What matters is that the worker ran it with no hub at all.
 
@@ -888,25 +872,25 @@ Result: PASS
 
 The run also turned up eleven rough edges, none of which failed a scenario: #245 to #249 and #251 to #256, listed below.
 
-The steps in this runbook were tightened after that run, from its lessons. A few commands are not the ones typed that day (issue numbers, the hub being stopped for a moment in scenario 4, the `placement` helper), so the first rehearsal that follows this text to the letter should add its own line here.
+The steps in this runbook were tightened after that run, from its lessons, and then brought in line with the fixes below. A few commands are not the ones typed that day (issue numbers, the hub being stopped for a moment in scenario 4, the `placement` helper), and several expected lines are the fixed ones, which that run did not see. So the first rehearsal that follows this text to the letter should add its own line here.
 
 ### Known rough edges
 
-None of these failed a scenario. Each is an open issue; until it is fixed, expect it and do not report it again.
+What the first run found, and what became of it. Eight are fixed on `main`; the steps above expect the fixed behaviour, so a commit that has them must show it. Three are still open: expect them, and do not report them again.
 
-| Issue | What you will see |
-|---|---|
-| #245 | `atr status` on a worker says `intake=on` in its header while `[github] enabled = false`; only the `github auth:` line is gone. Nothing in the log says the GitHub poller stopped or started. |
-| #246 | Finished tasks show the current minute as their finish time in `atr status`, and `updated` in `/status` moves on every GitHub poll. Do not read `updated` as "when it finished". |
-| #247 | `atr status` can print `running: (none)` in its header while it lists a running task below. |
-| #248 | `hub report failed (kept 0 task event(s), retrying)`: the count is from the first failure and stays 0 in the log although events are kept and sent later. |
-| #249 | A task that waits for a testing slot (`max_testing = 1`) is a bare `queued`: no reason in the log or in `atr status`. |
-| #251 | `starting CLI provider=…` log lines have no task key. |
-| #252 | `atr status` on a hub prints no `hub workers:` / `hub waiting:` lines. Use the hub's `/status` (`hub_placement`), the dashboard or the hub's log. |
-| #253 | The waiting reason names a worker's temporary state (`draining`, `GitHub intake off`) even for a repo that worker is never allowed to take. |
-| #254 | The dashboard headline stays `All good` with a `Limited` machine and issues no machine can take. |
-| #255 | The hub's log is mostly `hub: waiting` and `hub: cycle still open; not claiming again`, one INFO line per poll. `grep` for what you need. |
-| #256 | Test fixtures: `fake-gh-hub.sh` answers `[]` to `gh api repos/<slug>/issues/<n>` (the shim server here answers it instead); the fake grok sleeps again on `grok usage`, so its tasks take twice as long; `fake-tincan.sh` leaves its `---` lines out under macOS `/bin/sh`. |
+| Issue | What the first run saw | Now |
+|---|---|---|
+| #245 | `atr status` on a worker said `intake=on` while `[github] enabled = false`, and the log said nothing about the GitHub poller. | Fixed (#266): `github intake: off  (…)` in `atr status`, `github poller started / stopped / not started: …` in the log. |
+| #246 | Finished tasks show the current minute as their finish time in `atr status`, and `updated` in `/status` moves on every GitHub poll. | **Open.** Do not read `updated` as "when it finished". |
+| #247 | `atr status` can print `running: (none)` in its header while it lists a running task below. | **Open.** Trust the list, or the worker's `/status`. |
+| #248 | `hub report failed (kept 0 task event(s), retrying)`: a count that was stale at once. | Fixed (#260): the warning has no count, and `the hub answers again, sent <N> kept event(s)` has it. |
+| #249 | A task waiting for a testing slot (`max_testing = 1`) was a bare `queued`. | Fixed (#274): `waiting for a testing slot: 1 of 1 in use by <task>`. |
+| #251 | `starting CLI provider=…` log lines had no task key. | Fixed (#264): `task=` and `slot=` on the line. |
+| #252 | `atr status` on a hub prints no `hub workers:` / `hub waiting:` lines. | **Open.** Use the hub's `/status` (`hub_placement`, the `placement` helper), the dashboard or the hub's log. |
+| #253 | The waiting reason named a worker's passing state (`draining`, `GitHub intake off`) even for a repo that worker is never allowed to take. | Fixed (#267): workers a list keeps off the repo close the line as `not allowed for … : <names>`. |
+| #254 | The dashboard headline stayed `All good` with a `Limited` machine and issues no machine could take. | Fixed (#270): `Needs attention`, and such a wait starts `no worker can take it (…)`. |
+| #255 | The hub's log was mostly `hub: waiting` and `hub: cycle still open; not claiming again`, one INFO line per poll. | Fixed (#262): once when a wait starts or its reason changes, then a reminder every 10 minutes. |
+| #256 | Fixtures: `fake-gh-hub.sh` answered `[]` to `gh api repos/<slug>/issues/<n>`; the fake grok slept again on `grok usage`, so its tasks took twice as long; `fake-tincan.sh` left its `---` lines out under macOS `/bin/sh`. | Fixed (#268). |
 
 ## Lessons from the first run
 
@@ -915,9 +899,9 @@ These are the things that cost time in the first run, each already built into th
 | What happened | What to do |
 |---|---|
 | With a fake `gh` on every machine, the hub's label edits never reached the workers. | One fake GitHub on the lead; workers use the shim. |
-| Workers logged `proof lane: could not ask GitHub about acme/reh-alpha#1, starting at the base branch: unknown issue state` and started anyway. | The shim server must answer `gh api repos/<slug>/issues/<n>` with an issue object. Check for the line after the first proof lane ([scenario 1](#1-the-hub-starts-on-an-empty-state-db)). |
+| Workers logged `proof lane: could not ask GitHub about acme/reh-alpha#1, starting at the base branch: unknown issue state` and started anyway. | The fake `gh` must answer `gh api repos/<slug>/issues/<n>` with an issue object; it does since #268. Check for the line after the first proof lane ([scenario 1](#1-the-hub-starts-on-an-empty-state-db)). |
 | Worker reports failed with `Connection refused` while the hub was up. | The hub must listen on its tailnet address or `0.0.0.0`, not on loopback. |
-| With the hub down a worker logged one `hub report failed (kept … task event(s), retrying)` warning, kept its events and delivered them later by itself. | Expected. Count the lines; more than one per outage is a finding. |
+| With the hub down a worker logged one `hub report failed …` warning, kept its events and delivered them later by itself. | Expected. Count the lines; more than one per outage is a finding. |
 | `auth probe: claude logged out, grok logged out` at every start. | Expected with a temp `HOME` and fake agents. |
 | An agent on one machine could not message an agent on another, and a dispatch id from one machine's coordinator did not reach across machines. | Name a person or a bot who relays, or use plain files and a script. |
 | `atr doctor` on the hub's config, run before the first start, created the state db. | Check that no `state.db` exists right before the first `start`; delete the stage file if it does. |
