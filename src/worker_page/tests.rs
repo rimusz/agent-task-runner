@@ -235,6 +235,24 @@ fn other_states_read_as_they_do_on_the_hub_dashboard() {
         (v.word, v.level, v.note.as_str()),
         ("Paused", "info", "new work is paused on this machine")
     );
+    // #245: GitHub intake off outranks a pause, as on the hub dashboard.
+    c.status["github_intake"] = json!({"state": "off", "reason": "[github] enabled = false"});
+    let v = c.view();
+    assert_eq!(
+        (v.word, v.level, v.note.as_str()),
+        (
+            "Limited",
+            "info",
+            "GitHub intake is off on this machine, so the hub cannot hand it work"
+        )
+    );
+    // A worker that reports to no hub: the fact, without the hub.
+    let link = c.link.take();
+    assert_eq!(
+        c.view().note,
+        "GitHub intake is off on this machine, so labelled issues are not picked up"
+    );
+    c.link = link;
     c.status["github_auth"]["level"] = json!("fail");
     let v = c.view();
     assert_eq!(

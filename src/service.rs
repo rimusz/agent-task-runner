@@ -364,6 +364,9 @@ pub struct Installed {
     pub config: Option<PathBuf>,
     /// `hub`, `worker` or `both`. `None`: not set, which `atr serve` reads as `both`.
     pub role: Option<String>,
+    /// A LaunchAgent's `StandardErrorPath`: the file launchd appends the
+    /// service's stderr to. `None` for a systemd unit (the journal).
+    pub stderr: Option<PathBuf>,
 }
 
 /// Read `ATR_CONFIG` / `ATR_ROLE` out of a plist or a unit file.
@@ -395,6 +398,9 @@ pub fn parse_installed(text: &str) -> Installed {
     Installed {
         config: get("ATR_CONFIG").map(|s| expand_path(&s)),
         role: get("ATR_ROLE").map(|s| s.to_ascii_lowercase()),
+        stderr: plist("StandardErrorPath")
+            .filter(|s| !s.is_empty() && s != "/dev/null")
+            .map(|s| expand_path(&s)),
     }
 }
 
@@ -1392,6 +1398,43 @@ mod tests {
     fn mac_pair(home: &Path) -> Pair {
         let cfg = home.join(".config/atr/config.toml");
         Pair::at(home, &cfg, &cfg).on_macos(true)
+    }
+
+    /// #263: each LaunchAgent names its stderr file twice, as launchd's
+    /// `StandardErrorPath` and as `ATR_BOOT_LOG` for the launcher that caps
+    /// it. The two must be the same file, per service.
+    #[test]
+    fn plist_tells_the_launcher_which_file_its_stderr_goes_to() {
+        let home = Path::new("/Users/me");
+        let pair = mac_pair(home);
+        for (kind, role, file) in [
+            (Kind::Worker, "worker", "atr.boot.err"),
+            (Kind::Hub, "hub", "atr.hub.boot.err"),
+        ] {
+            let text = pair.render(kind, role, Path::new("/opt/bin/atr"));
+            let want = home.join("Library/Logs").join(file);
+            assert_eq!(parse_installed(&text).stderr.as_deref(), Some(&*want));
+            let env = format!(
+                "<key>{}</key>\n        <string>{}</string>",
+                crate::bootlog::ENV_PATH,
+                want.display()
+            );
+            assert!(text.contains(&env), "{text}");
+            assert_eq!(text.matches(&*want.to_string_lossy()).count(), 2, "{text}");
+        }
+        // A plist written before this key still names its stderr file.
+        let old =
+            "<key>StandardErrorPath</key>\n<string>/Users/me/Library/Logs/atr.boot.err</string>";
+        assert_eq!(
+            parse_installed(old).stderr.as_deref(),
+            Some(Path::new("/Users/me/Library/Logs/atr.boot.err"))
+        );
+        // systemd sends stderr to the journal: no file, and no key.
+        let unit = render_unit(&pair.worker_cfg, Kind::Worker, "worker");
+        assert_eq!(parse_installed(&unit).stderr, None);
+        assert!(!unit.contains(crate::bootlog::ENV_PATH), "{unit}");
+        let null = "<key>StandardErrorPath</key><string>/dev/null</string>";
+        assert_eq!(parse_installed(null).stderr, None);
     }
 
     /// Issue #231: `--role hub` writes label `dev.atr.hub` with `ATR_ROLE=hub`.

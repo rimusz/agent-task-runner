@@ -112,6 +112,7 @@ What `atr service install` writes (do not copy plists by hand):
 | `ATR_ROLE` | `worker` | `hub` |
 | `ATR_CONFIG` | `~/.config/atr/config.toml` | `~/.config/atr/hub.toml` |
 | boot errors (macOS) | `~/Library/Logs/atr.boot.err` | `~/Library/Logs/atr.hub.boot.err` |
+| older part of that file, kept at each 1 MiB cut | `atr.boot.err.1` | `atr.hub.boot.err.1` |
 
 `atr doctor` prints one `services` line with what is installed and in which role. On a Mac without a screen: [Headless Mac over SSH](runbooks/HUB-MIGRATION.md#headless-mac-over-ssh).
 
@@ -213,13 +214,13 @@ The screenshots use sample data.
 What is on it, top to bottom:
 
 1. **Is everything OK?** One of three answers in plain words, with a one-line count and the list of what is wrong:
-   - **All good**: every machine that should be up answers, and nothing is stuck.
-   - **Needs attention**: a machine is not answering, GitHub sign-in fails on a machine, a machine's shared lists differ from the hub's, a task is stuck, or new work is paused on the hub.
+   - **All good**: every machine that should be up answers and can be given work, nothing is stuck, and every waiting issue only waits for room.
+   - **Needs attention**: a machine is not answering, GitHub sign-in fails on a machine, a machine is `Limited` (the hub cannot hand it work), an issue cannot be taken by any machine, a machine's shared lists differ from the hub's, a task is stuck, or new work is paused on the hub. The one-line count names the first two when there are any: `2 of 2 machines up, 1 limited · 0 tasks running · 2 waiting, 2 cannot be taken · 0 stuck`.
    - **Down**: no machine answers, or none is set up. If the page itself cannot reach the hub it says so and shows when it last could.
 2. **Machines**: one card each, with the name, a state, the last heartbeat as "12 s ago", free slots, CPU load and free memory, and what it is running now. When the hub publishes shared lists (`[shared_config] serve = true`), the card also says whether that machine has them (`same as the hub`, `older than the hub's`, `its own (does not follow the hub)`); the last two put the page on `Needs attention`. States: `Up`, `Down` (not answering), `Draining`, `Resting` (outside its `daytime_only` window; not a problem, even when the laptop is asleep), `Paused`, `Busy` (runner lock held or the host is under load), `Needs attention` (GitHub sign-in failing), `Limited` (the hub cannot hand it work, with the reason: for example GitHub intake is off on that machine), `Off` (`enabled = false`).
 3. **Tasks** across all machines, in five groups, each row with the machine, a reason in plain words and links to the issue and pull request:
    - **Running**: the latest progress line and for how long.
-   - **Waiting**: queued on a machine ("waiting for nixer-app #371 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mini: busy (coding); m1: outside its daytime window").
+   - **Waiting**: queued on a machine ("waiting for nixer-app #371 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mini: busy (coding); m1: outside its daytime window"). An issue that waiting will not place reads without "yet" ("no machine can take it: m1: GitHub intake off") and puts the page on `Needs attention` (`1 issue cannot be taken by any machine: acme/app #11`): every machine is out for a reason that needs a person (draining, turned off, not answering, GitHub intake off or sign-in failing, paused, not allowed for the repo, or without the repo or its label). A draining machine alone is still not a problem.
    - **Held**: on hold, with the hold reason.
    - **Stuck**: needs you or failed in the last 24 hours, or handed to a machine that stopped answering. Older failures are counted, not listed.
    - **Done today**: finished today in the display timezone.
@@ -343,7 +344,7 @@ Mixed versions are fine during an upgrade. A worker that reports to a hub older 
 | Symptom | Cause and fix |
 |---|---|
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
-| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding` | No allowed worker can take it; the reason names each worker. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
+| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding: <names>` | No allowed worker can take it. The reason names each worker that may take the issue with why it cannot right now; the workers `[hub.allowed_workers]` keeps off the repo come last, in one `not allowed for … : <names>` part, and are never the cause. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
