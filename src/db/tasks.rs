@@ -108,18 +108,32 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Set the status. A resting status (`is_resting_status`) stamps
+    /// `finished_at` when the task arrives at it and leaves the stamp alone
+    /// when it is set again; any other status clears it (#246).
     pub fn set_status(&self, key: &str, status: &str) -> Result<()> {
         let conn = self.lock();
         if status == "running" {
             let owner = crate::owner::current();
             conn.execute(
-                r#"UPDATE tasks SET status = ?1, updated = ?2,
+                r#"UPDATE tasks SET status = ?1, updated = ?2, finished_at = '',
                        owner_pid = ?3, owner_started = ?4 WHERE key = ?5"#,
                 params![status, now_rfc3339(), owner.pid, owner.started, key],
             )?;
+        } else if is_resting_status(status) {
+            conn.execute(
+                r#"UPDATE tasks SET
+                       finished_at = CASE
+                           WHEN status = ?1 AND finished_at != '' THEN finished_at
+                           ELSE ?2
+                       END,
+                       status = ?1, updated = ?2,
+                       owner_pid = NULL, owner_started = NULL WHERE key = ?3"#,
+                params![status, now_rfc3339(), key],
+            )?;
         } else {
             conn.execute(
-                r#"UPDATE tasks SET status = ?1, updated = ?2,
+                r#"UPDATE tasks SET status = ?1, updated = ?2, finished_at = '',
                        owner_pid = NULL, owner_started = NULL WHERE key = ?3"#,
                 params![status, now_rfc3339(), key],
             )?;
@@ -133,7 +147,7 @@ impl Db {
     pub fn queue_unless_running(&self, key: &str) -> Result<bool> {
         let conn = self.lock();
         let n = conn.execute(
-            "UPDATE tasks SET status = 'queued', updated = ?1 WHERE key = ?2 AND status != 'running'",
+            "UPDATE tasks SET status = 'queued', updated = ?1, finished_at = '' WHERE key = ?2 AND status != 'running'",
             params![now_rfc3339(), key],
         )?;
         Ok(n == 1)
@@ -481,7 +495,7 @@ impl Db {
         let owner = crate::owner::current();
         let conn = self.lock();
         let n = conn.execute(
-            r#"UPDATE tasks SET status = 'running', updated = ?1,
+            r#"UPDATE tasks SET status = 'running', updated = ?1, finished_at = '',
                    owner_pid = ?2, owner_started = ?3
                WHERE key = ?4 AND status IN ('queued', 'waiting')"#,
             params![now_rfc3339(), owner.pid, owner.started, key],
@@ -520,11 +534,25 @@ impl Db {
         Ok(())
     }
 
+    /// Backdate a task (tests). A resting task's finish time moves with
+    /// `updated`, so the row reads as one that finished then.
     pub fn set_timestamps(&self, key: &str, created: &str, updated: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE tasks SET created = ?1, updated = ?2 WHERE key = ?3",
+            r#"UPDATE tasks SET created = ?1, updated = ?2,
+                   finished_at = CASE WHEN finished_at = '' THEN '' ELSE ?2 END
+               WHERE key = ?3"#,
             params![created, updated, key],
+        )?;
+        Ok(())
+    }
+
+    /// Set the finish time alone (tests).
+    pub fn set_finished_at(&self, key: &str, at: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET finished_at = ?1 WHERE key = ?2",
+            params![at, key],
         )?;
         Ok(())
     }
@@ -676,10 +704,14 @@ impl Db {
         Ok(())
     }
 
+    /// Store the labels of the task's issue. The pollers call this for every
+    /// labelled issue on every pass, so the row is written only when the
+    /// labels differ: an unchanged row keeps its `updated` (#246).
     pub fn set_task_labels(&self, key: &str, labels: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE tasks SET labels = ?1, updated = ?2 WHERE key = ?3",
+            r#"UPDATE tasks SET labels = ?1, updated = ?2
+               WHERE key = ?3 AND COALESCE(labels, '') != ?1"#,
             params![labels, now_rfc3339(), key],
         )?;
         Ok(())

@@ -333,6 +333,8 @@ pub struct Enrich {
     pub progress: Option<String>,
     pub why: String,
     pub updated: String,
+    /// Display time the task finished; `None` unless it rests.
+    pub finished_at: Option<String>,
     pub model: Option<String>,
     pub stall_retries: i64,
 }
@@ -360,6 +362,10 @@ pub fn enrich_item(mut item: Value, extra: Enrich) -> Value {
     };
     item["why"] = json!(extra.why);
     item["updated"] = json!(extra.updated);
+    item["finished_at"] = match extra.finished_at {
+        Some(s) => json!(s),
+        None => Value::Null,
+    };
     if extra.stall_retries > 0 {
         item["stall_retries"] = json!(extra.stall_retries);
     }
@@ -371,6 +377,8 @@ pub fn enrich_item(mut item: Value, extra: Enrich) -> Value {
 
 pub struct GroupRow {
     pub bucket: Bucket,
+    /// Sort key, newest first: the finish time of a resting task, else its
+    /// `updated`.
     pub updated: String,
     pub status: String,
     pub item: Value,
@@ -441,8 +449,9 @@ pub fn groups_view(v: &Value) -> Value {
             rows.push(GroupRow {
                 bucket,
                 updated: t
-                    .get("updated")
+                    .get("finished_at")
                     .and_then(Value::as_str)
+                    .or_else(|| t.get("updated").and_then(Value::as_str))
                     .unwrap_or("")
                     .to_string(),
                 status: status.to_string(),
@@ -535,6 +544,17 @@ fn is_check_only(t: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// When a done row finished: `finished_at`, or `updated` from a status
+/// written before that field existed (an older worker, a saved snapshot).
+fn finished_text(t: &Value) -> String {
+    let at = json_text(t, "finished_at");
+    if at.is_empty() {
+        json_text(t, "updated")
+    } else {
+        at
+    }
+}
+
 fn done_status_cell(t: &Value) -> String {
     let outcome = json_text(t, "last_outcome");
     let status = json_text(t, "status");
@@ -598,7 +618,11 @@ fn cli_row(bucket: Bucket, t: &Value) -> Vec<String> {
             }
             row
         }
-        Bucket::Done => vec![key, repo, done_status_cell(t), provider, cell(t, "updated")],
+        Bucket::Done => {
+            let at = finished_text(t);
+            let at = if at.is_empty() { "-".into() } else { at };
+            vec![key, repo, done_status_cell(t), provider, at]
+        }
         Bucket::Other => vec![key, repo, status, provider],
     }
 }
@@ -740,11 +764,11 @@ fn telegram_bullet(bucket: Bucket, t: &Value) -> String {
         }
         Bucket::Done => {
             let status = done_status_cell(t);
-            let updated = json_text(t, "updated");
-            if updated.is_empty() {
+            let at = finished_text(t);
+            if at.is_empty() {
                 format!("• {key} — {status}\n")
             } else {
-                format!("• {key} — {status}, {updated}\n")
+                format!("• {key} — {status}, {at}\n")
             }
         }
         Bucket::Other => {
@@ -872,6 +896,54 @@ pub fn failing_count(groups: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #246: the done list shows when a task finished, not its last write.
+    #[test]
+    fn done_rows_show_the_finish_time_and_fall_back_to_updated() {
+        let groups = json!({
+            "failing": [], "running": [], "waiting": [],
+            "done": [
+                {"key": "d1", "repo": "r", "status": "waiting", "provider": "claude",
+                 "updated": "2026-12-04 10:51 UTC", "finished_at": "2026-12-03 10:00 UTC"},
+                {"key": "d2", "repo": "r", "status": "done", "provider": "claude",
+                 "updated": "2026-12-04 10:51 UTC", "finished_at": null},
+                {"key": "d3", "repo": "r", "status": "done", "provider": "claude",
+                 "updated": "2026-12-01 08:00 UTC"}
+            ]
+        });
+        let text = format_cli_task_sections(&groups, GroupFilter::all(), cli_caps(true, None));
+        let row = |key: &str| {
+            text.lines()
+                .find(|l| l.split_whitespace().next() == Some(key))
+                .unwrap_or_else(|| panic!("no {key} in\n{text}"))
+                .to_string()
+        };
+        assert!(row("d1").ends_with("2026-12-03 10:00 UTC"), "{text}");
+        assert!(row("d2").ends_with("2026-12-04 10:51 UTC"), "{text}");
+        assert!(row("d3").ends_with("2026-12-01 08:00 UTC"), "{text}");
+        let tg = format_telegram_task_sections_opts(&groups, GroupFilter::all(), true, 4096);
+        assert!(tg.contains("• d1 — idle, 2026-12-03 10:00 UTC\n"), "{tg}");
+        assert!(tg.contains("• d3 — done, 2026-12-01 08:00 UTC\n"), "{tg}");
+    }
+
+    #[test]
+    fn groups_view_orders_done_rows_by_finish_time() {
+        // No `groups`: classified from `tasks[]`, where times are RFC 3339.
+        let v = json!({"running": [], "tasks": [
+            {"key": "early", "status": "done",
+             "updated": "2026-12-04T10:51:03Z", "finished_at": "2026-12-03T09:00:00Z"},
+            {"key": "late", "status": "done",
+             "updated": "2026-12-04T10:51:01Z", "finished_at": "2026-12-03T10:00:00Z"},
+            {"key": "legacy", "status": "done", "updated": "2026-12-03T09:30:00Z"}
+        ]});
+        let done: Vec<String> = groups_view(&v)["done"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["key"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(done, ["late", "legacy", "early"]);
+    }
 
     #[test]
     fn compact_retry_why_uses_the_offset_hour() {

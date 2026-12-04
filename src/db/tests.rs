@@ -1764,7 +1764,6 @@ fn migrate_v9_adds_hub_baseline_to_a_v8_database_and_keeps_its_lanes() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 9);
     assert_eq!(ver, CURRENT_SCHEMA_VERSION);
     assert_eq!(db.hub_lanes_for("acme/app", 7).unwrap().len(), 1);
     assert!(
@@ -2008,4 +2007,183 @@ fn migrate_v7_from_v5_and_v6_ends_at_v7_with_both_column_sets() {
     drop(db);
     // Idempotent on reopen.
     Db::open(&v6_path).unwrap();
+}
+
+// #246: `updated` moves on any write to the row, so it is not a finish time.
+#[test]
+fn finished_at_is_stamped_on_arrival_kept_while_resting_and_cleared_by_new_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let get = |key: &str| db.get_task(key).unwrap().unwrap();
+    db.upsert_task("t-1", "/repo", Some(1)).unwrap();
+    assert_eq!(get("t-1").finished_at, "");
+    assert_eq!(get("t-1").finished_time(), None);
+    assert!(db.claim_task("t-1").unwrap());
+    assert_eq!(get("t-1").finished_at, "");
+
+    db.set_status("t-1", "waiting").unwrap();
+    let first = get("t-1");
+    assert_eq!(first.finished_at, first.updated);
+    assert_eq!(first.finished_time(), Some(first.finished_at.as_str()));
+    // A finish long enough ago that any later write shows.
+    let then = "2026-12-03T10:00:00.000Z";
+    db.set_finished_at("t-1", then).unwrap();
+
+    // Writes that are not a finish move `updated` only.
+    db.set_status("t-1", "waiting").unwrap();
+    db.set_task_title("t-1", "a title").unwrap();
+    db.set_comment_cursor("t-1", "7").unwrap();
+    db.mark_shadow("t-1").unwrap();
+    db.upsert_task("t-1", "/repo", Some(1)).unwrap();
+    let touched = get("t-1");
+    assert_eq!(touched.finished_at, then);
+    assert_ne!(touched.updated, then);
+
+    // Another resting status is a new arrival.
+    db.set_status("t-1", "needs_attention").unwrap();
+    let escalated = get("t-1").finished_at;
+    assert!(escalated.as_str() > then, "{escalated}");
+
+    // New work clears it, by every way a task leaves rest.
+    for leave in ["queued", "held", "running"] {
+        db.set_status("t-1", "failed").unwrap();
+        assert_ne!(get("t-1").finished_at, "");
+        db.set_status("t-1", leave).unwrap();
+        assert_eq!(get("t-1").finished_at, "", "{leave}");
+        assert_eq!(get("t-1").finished_time(), None, "{leave}");
+    }
+    db.set_status("t-1", "done").unwrap();
+    assert!(db.queue_unless_running("t-1").unwrap());
+    assert_eq!(get("t-1").finished_at, "");
+    db.set_status("t-1", "waiting").unwrap();
+    assert!(db.claim_task("t-1").unwrap());
+    assert_eq!(get("t-1").finished_at, "");
+
+    for status in RESTING_STATUSES {
+        db.set_status("t-1", "queued").unwrap();
+        db.set_status("t-1", status).unwrap();
+        assert_ne!(get("t-1").finished_at, "", "{status}");
+    }
+}
+
+#[test]
+fn finished_time_falls_back_to_updated_for_a_row_without_the_stamp() {
+    let old = Task {
+        status: "done".into(),
+        updated: "2026-12-01T08:00:00.000Z".into(),
+        ..Task::default()
+    };
+    assert_eq!(old.finished_time(), Some("2026-12-01T08:00:00.000Z"));
+    let queued = Task {
+        status: "queued".into(),
+        updated: "2026-12-01T08:00:00.000Z".into(),
+        finished_at: "2026-12-01T07:00:00.000Z".into(),
+        ..Task::default()
+    };
+    assert_eq!(queued.finished_time(), None);
+}
+
+#[test]
+fn set_task_labels_writes_the_row_only_when_the_labels_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("t-1", "/repo", Some(1)).unwrap();
+    db.set_task_labels("t-1", "atr:m1,for:atr").unwrap();
+    let then = "2026-12-03T10:00:00.000Z";
+    db.set_timestamps("t-1", then, then).unwrap();
+    for _ in 0..3 {
+        db.set_task_labels("t-1", "atr:m1,for:atr").unwrap();
+    }
+    let same = db.get_task("t-1").unwrap().unwrap();
+    assert_eq!(
+        (same.labels.as_str(), same.updated.as_str()),
+        ("atr:m1,for:atr", then)
+    );
+    db.set_task_labels("t-1", "atr:m1").unwrap();
+    let changed = db.get_task("t-1").unwrap().unwrap();
+    assert_eq!(changed.labels, "atr:m1");
+    assert_ne!(changed.updated, then);
+}
+
+#[test]
+fn migrate_v10_adds_finished_at_and_fills_it_from_the_newest_finished_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v9.db");
+    let db = Db::open(&path).unwrap();
+    for (key, status) in [
+        ("ran-done", "waiting"),
+        ("ran-failed", "failed"),
+        ("never-ran", "cancelled"),
+        ("ran-queued", "queued"),
+    ] {
+        db.upsert_task(key, "/repo", None).unwrap();
+        if key != "never-ran" {
+            let first = db.start_run(key, "claude", "m").unwrap();
+            db.finish_run(first, "success", Some(0)).unwrap();
+            let last = db.start_run(key, "claude", "m").unwrap();
+            db.finish_run(last, "success", Some(0)).unwrap();
+        }
+        db.set_status(key, status).unwrap();
+    }
+    drop(db);
+    let poll = "2026-12-04T10:51:00.000Z";
+    {
+        // A database written by a v9 binary: no `finished_at`, run ends an
+        // hour apart, and `updated` rewritten by the label poll since.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("ALTER TABLE tasks DROP COLUMN finished_at", [])
+            .unwrap();
+        for key in ["ran-done", "ran-failed", "ran-queued"] {
+            let ids: Vec<i64> = conn
+                .prepare("SELECT id FROM runs WHERE task_key = ?1 ORDER BY id")
+                .unwrap()
+                .query_map([key], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for (id, ended) in ids
+                .iter()
+                .zip(["2026-12-03T09:00:00.000Z", "2026-12-03T10:00:00.000Z"])
+            {
+                conn.execute(
+                    "UPDATE runs SET ended = ?1 WHERE id = ?2",
+                    params![ended, id],
+                )
+                .unwrap();
+            }
+        }
+        conn.execute("UPDATE tasks SET updated = ?1", [poll])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 9i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "tasks")
+        .iter()
+        .any(|c| c == "finished_at"));
+
+    let db = Db::open(&path).unwrap();
+    let ver: i64 = db
+        .lock()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 10);
+    assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+    let get = |key: &str| db.get_task(key).unwrap().unwrap();
+    let last_run = "2026-12-03T10:00:00.000Z";
+    assert_eq!(get("ran-done").finished_at, last_run);
+    assert_eq!(get("ran-done").finished_time(), Some(last_run));
+    assert_eq!(get("ran-failed").finished_at, last_run);
+    // No run to read it from: the old answer, `updated`.
+    assert_eq!(get("never-ran").finished_at, "");
+    assert_eq!(get("never-ran").finished_time(), Some(poll));
+    // Not resting: nothing to fill.
+    assert_eq!(get("ran-queued").finished_at, "");
+    assert_eq!(get("ran-queued").finished_time(), None);
+    assert_eq!(get("ran-done").updated, poll);
+    drop(db);
+    // Idempotent on reopen, and a stamp already there is kept.
+    let db = Db::open(&path).unwrap();
+    assert_eq!(
+        db.get_task("ran-done").unwrap().unwrap().finished_at,
+        last_run
+    );
 }
