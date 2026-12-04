@@ -69,6 +69,7 @@ pub mod scheduler;
 pub mod scratch;
 pub mod selfcheck;
 pub mod selfheal;
+pub mod served;
 pub mod service;
 pub mod shadow;
 pub mod shared_config;

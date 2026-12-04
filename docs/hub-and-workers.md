@@ -189,6 +189,8 @@ atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reas
 atr hub cycles        # which worker each lane is on
 ```
 
+`atr status` reads the `hub workers:` and `hub waiting:` lines from the running hub (they exist only in its memory). If the hub service is stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead.
+
 What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
 
 - an issue of a listed repo is assigned, reassigned and moved only to workers in its list; with none available it waits, it does not spill over;

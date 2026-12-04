@@ -131,6 +131,16 @@ m1: outside its daytime window)`. `atr status` prints `hub workers: …` and
 is not projected. `placement = false` turns projection off; allowed-worker
 lists still apply.
 
+The placement view (worker states and waiting reasons) is worked out on every
+hub pass and kept in the memory of the serving hub, not in the state db.
+`atr status` is a process of its own, so on a hub it reads those two parts
+(`hub_placement`, `hub_routing`) from the serving hub's `/status` at its
+`listen` address; `--json` carries them too. When no hub answers there it
+prints `hub workers: unknown (atr serve does not answer on 127.0.0.1:7421:
+…)` and the rest of the status as usual, and `hub_placement.unread` holds the
+same text in `--json`. With two services on one host, read the hub with
+`ATR_CONFIG=~/.config/atr/hub.toml atr status`.
+
 The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
 if the host got busy between assignment and start, instead of overloading it.
