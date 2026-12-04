@@ -225,6 +225,11 @@ impl Hub<'_> {
     /// its own `/status` shows it would never start it: it does not watch its
     /// hand-over label on that repo. A proof worker that watches only one lane
     /// label keeps that lane. `ws[i]` is the worker behind `views[i]`.
+    ///
+    /// A worker that is out for now (draining, GitHub intake off, over its
+    /// limits) is checked as well: one that could never take this repo says
+    /// so, instead of naming a state that will pass (#253). Only a worker
+    /// `[hub.allowed_workers]` already keeps off the repo is left alone.
     fn block_unwatched(
         &self,
         ws: &[&WorkerEntry],
@@ -234,7 +239,7 @@ impl Hub<'_> {
         kind: &IntakeKind,
     ) {
         for (w, v) in ws.iter().zip(views.iter_mut()) {
-            if matches!(v.avail, Avail::Blocked(_)) {
+            if placement::is_not_allowed(&v.avail) {
                 continue;
             }
             let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
@@ -250,6 +255,13 @@ impl Hub<'_> {
                 watch_gap(st, repo, &w.lane_label("ios")),
                 watch_gap(st, repo, &w.lane_label("android")),
             ];
+            if matches!(v.avail, Avail::Blocked(_)) {
+                // Already out: only "watches neither lane" outranks its state.
+                if let [Some(why), Some(_)] = gaps {
+                    v.avail = Avail::Blocked(why);
+                }
+                continue;
+            }
             v.ios &= gaps[0].is_none();
             v.android &= gaps[1].is_none();
             if !v.ios && !v.android {
