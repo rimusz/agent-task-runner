@@ -133,13 +133,13 @@ impl Hub<'_> {
             Some(stamp) => {
                 tracing::info!(
                     worker = %w.name,
-                    task = key,
+                    task = %key,
                     was = %stamp,
                     now = %stamp_of(t),
                     "hub: a recorded task changed status; it is followed from now on"
                 );
                 if let Err(e) = self.db.hub_baseline_forget(&w.name, key) {
-                    tracing::warn!(worker = %w.name, task = key, "hub baseline update failed: {e:#}");
+                    tracing::warn!(worker = %w.name, task = %key, "hub baseline update failed: {e:#}");
                 }
                 b.rows.remove(&id);
                 false
