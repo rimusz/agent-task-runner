@@ -1277,7 +1277,12 @@ token_file = "{token}"
     async fn worker_role_serves_its_small_page_locally_and_no_full_dashboard() {
         let dir = tempfile::tempdir().unwrap();
         // No host gate: under a loaded test run the page would say `Busy`.
-        let s = shared(dir.path(), "[host]\nenabled = false\n");
+        // GitHub intake on, as on a worker a hub hands work to: with it off
+        // the page says `Limited` (#245).
+        let s = shared(
+            dir.path(),
+            "[host]\nenabled = false\n[github]\nenabled = true\n",
+        );
         s.role.set(crate::app::Role::Worker).unwrap();
         s.config.write().unwrap().display_timezone =
             crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();

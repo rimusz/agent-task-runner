@@ -343,9 +343,34 @@ pub struct Reporter {
     /// RFC 3339 of the last delivered report; empty = none yet.
     last_ok_at: String,
     failures: u32,
+    /// Kept task events given up (oldest first, over [`MAX_QUEUED_EVENTS`])
+    /// since the hub last answered.
+    dropped: usize,
     /// What the hub last said about draining this worker; `None` = it never
     /// said (no answer yet, or a hub older than #242).
     drain: Option<bool>,
+}
+
+/// The one warning of an outage, written at the first failed report. It
+/// carries no count (#248): the events of the outage are still to come, so a
+/// number here was stale at once. [`recovered_line`] has the count.
+fn outage_line(error: &str) -> String {
+    format!(
+        "hub report failed: keeping task events from now on (up to {MAX_QUEUED_EVENTS}) \
+         and retrying: {error}"
+    )
+}
+
+/// The one line that ends an outage: how many kept task events the report
+/// the hub just answered carried, and how many were given up before it.
+fn recovered_line(sent: usize, dropped: usize) -> String {
+    let mut line = format!("hub report: the hub answers again, sent {sent} kept event(s)");
+    if dropped > 0 {
+        line.push_str(&format!(
+            "; {dropped} older event(s) were dropped (at most {MAX_QUEUED_EVENTS} are kept)"
+        ));
+    }
+    line
 }
 
 impl Reporter {
@@ -378,6 +403,13 @@ impl Reporter {
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
             self.queue.drain(..drop);
+            if self.dropped == 0 {
+                tracing::warn!(
+                    "hub report: more than {MAX_QUEUED_EVENTS} task events are waiting for \
+                     the hub, dropping the oldest"
+                );
+            }
+            self.dropped += drop;
         }
         let interval = cfg.hub_report.heartbeat_interval;
         let retry = interval.min(RETRY_MAX);
@@ -409,25 +441,27 @@ impl Reporter {
         let was_failing = self.failures > 0;
         match result {
             Ok(reply) => {
-                self.queue.drain(..sent.min(self.queue.len()));
+                let sent = sent.min(self.queue.len());
+                self.queue.drain(..sent);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
                 self.failures = 0;
                 if was_failing {
-                    tracing::info!("hub report: the hub answers again");
+                    tracing::info!("{}", recovered_line(sent, self.dropped));
                 }
+                self.dropped = 0;
             }
             Err(e) => {
                 self.failures = self.failures.saturating_add(1);
                 if was_failing {
-                    tracing::debug!("hub report failed: {e:#}");
-                } else {
-                    tracing::warn!(
-                        "hub report failed (kept {} task event(s), retrying): {e:#}",
+                    tracing::debug!(
+                        "hub report failed again ({} task event(s) kept so far): {e:#}",
                         self.queue.len()
                     );
+                } else {
+                    tracing::warn!("{}", outage_line(&format!("{e:#}")));
                 }
             }
         }

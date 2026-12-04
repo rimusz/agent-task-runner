@@ -35,6 +35,9 @@ pub struct Shared {
     pub inflight: Mutex<HashMap<String, InFlight>>,
     pub kick: Notify,
     pub intake_paused: AtomicBool,
+    /// Wakes the GitHub poller when the config was reloaded or intake was
+    /// paused or resumed, so it logs a start or stop at once (#245).
+    pub github_wake: Notify,
     /// Last time a task was started while `[host]` gating is on (settle gap).
     pub last_host_start: Mutex<Option<std::time::Instant>>,
     /// Last time the host gate blocked a start. Drives `gate_cooldown`.
@@ -203,6 +206,7 @@ impl Shared {
             inflight: Mutex::new(HashMap::new()),
             kick: Notify::new(),
             intake_paused: AtomicBool::new(paused),
+            github_wake: Notify::new(),
             last_host_start: Mutex::new(None),
             host_gate_tripped_at: Mutex::new(None),
             hub_link: crate::hub_report::Runtime::default(),
@@ -226,6 +230,7 @@ impl Shared {
         crate::worktree::set_slot_ignore_untracked(&cfg.cache.slot_ignore_untracked);
         *crate::util::write_or_recover(&self.config) = cfg.clone();
         self.kick.notify_waiters();
+        self.github_wake.notify_one();
         tracing::info!("config reloaded from {}", self.config_path.display());
         Ok(cfg)
     }
@@ -485,6 +490,7 @@ impl Shared {
         let _ = self
             .db
             .meta_set("intake_paused", if paused { "1" } else { "0" });
+        self.github_wake.notify_one();
     }
 
     /// Re-queue a finished/failed/cancelled task (Telegram /retry, `atr retry`,
@@ -1025,6 +1031,7 @@ impl Shared {
             "timezone": cfg.display_timezone.label,
             "quota_reset": top_reset.map(|t| cfg.display_timezone.format(t)),
             "intake_paused": self.intake_paused.load(Ordering::Relaxed),
+            "github_intake": crate::github::poller_state(&cfg, self.intake_paused.load(Ordering::Relaxed)).json(),
             "github_auth": crate::gh_token::status_json(&cfg, &self.config_path, Timestamp::now()),
             "telegram_health": crate::telegram_health::status_json(&cfg, &self.config_path, Timestamp::now()),
             "slack_health": crate::slack::health_status_json(&cfg, &self.config_path, Timestamp::now()),
@@ -1776,10 +1783,23 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
     let tz = cfg.display_timezone.label.clone();
     let listen = v.get("listen").and_then(|x| x.as_str()).unwrap_or("-");
     let paused = shared.intake_paused.load(Ordering::Relaxed);
+    // `intake=` is the pause switch only; `github=` is the label poller, so
+    // GitHub intake that is off is not hidden behind `intake=on` (#245).
+    let gh_state = v
+        .pointer("/github_intake/state")
+        .and_then(|x| x.as_str())
+        .unwrap_or("?");
     let mut out = format!(
-        "status ({tz})  listen={listen}  intake={}\n",
+        "status ({tz})  listen={listen}  intake={}  github={gh_state}\n",
         if paused { "paused" } else { "on" }
     );
+    if gh_state == "off" {
+        let why = v
+            .pointer("/github_intake/reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        out.push_str(&format!("github intake: off  ({why})\n"));
+    }
     if let Some(th) = v.get("telegram_health") {
         let level = th
             .get("level")
@@ -2343,6 +2363,8 @@ cli = "/bin/true"
         let text = format_status_table(&shared, None);
         assert!(text.starts_with("status"), "{text}");
         assert!(text.contains("intake=on"), "{text}");
+        // No `[github]` table: GitHub intake is off, and the header says so.
+        assert!(text.contains("intake=on  github=off"), "{text}");
         assert!(text.contains("claude"), "{text}");
         assert!(text.contains("acme-1"), "{text}");
         assert!(text.contains("cache headline="), "{text}");
@@ -2481,6 +2503,108 @@ model = "spark/deepseek-v4-flash-0731"
             error: None,
             status: "ok".into(),
             reason: None,
+        }
+    }
+
+    /// `test_shared` with a `[github]` table (and anything else in `extra`).
+    fn github_shared(dir: &tempfile::TempDir, extra: &str) -> Arc<Shared> {
+        std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+        let cfg = format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+{extra}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+            db = dir.path().join("s.db").display(),
+            root = dir.path().display(),
+        );
+        let parsed = crate::config::parse_config_toml(&cfg).unwrap();
+        Shared::from_config(dir.path().join("c.toml"), parsed).unwrap()
+    }
+
+    /// #245: the header never reads `intake=on` alone while GitHub intake is
+    /// off, and `/status` carries the same state and reason.
+    #[test]
+    fn status_header_says_whether_github_intake_is_on_off_or_paused() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let header = |s: &Shared| {
+            let text = format_status_table(s, None);
+            text.lines().next().unwrap_or("").to_string()
+        };
+
+        // On.
+        let dir = tempfile::tempdir().unwrap();
+        let on = github_shared(
+            &dir,
+            "[github]\nenabled = true\nrepo = \"acme/app\"\nlabel = \"for:atr\"\n",
+        );
+        assert_eq!(
+            header(&on),
+            "status (UTC)  listen=127.0.0.1:0  intake=on  github=on"
+        );
+        let text = format_status_table(&on, None);
+        assert!(!text.contains("github intake: off"), "{text}");
+        let v = on.status_json();
+        assert_eq!(v["github_intake"]["state"], "on", "{v}");
+        assert_eq!(
+            v["github_intake"]["reason"],
+            "[github] enabled = true; watching 1 repo(s) every 1m"
+        );
+
+        // Paused: the poller is idle, and both keys say so.
+        on.set_intake_paused(true);
+        assert_eq!(
+            header(&on),
+            "status (UTC)  listen=127.0.0.1:0  intake=paused  github=paused"
+        );
+        assert_eq!(on.status_json()["github_intake"]["state"], "paused");
+        on.set_intake_paused(false);
+        assert_eq!(on.status_json()["github_intake"]["state"], "on");
+
+        // Off by `[github] enabled = false`: header plus one line with the reason.
+        let dir2 = tempfile::tempdir().unwrap();
+        let off = github_shared(&dir2, "[github]\nenabled = false\nrepo = \"acme/app\"\n");
+        assert_eq!(
+            header(&off),
+            "status (UTC)  listen=127.0.0.1:0  intake=on  github=off"
+        );
+        let text = format_status_table(&off, None);
+        assert!(
+            text.contains("github intake: off  ([github] enabled = false)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("github auth:"), "{text}");
+        let v = off.status_json();
+        assert_eq!(v["github_intake"]["state"], "off", "{v}");
+        assert_eq!(v["github_intake"]["reason"], "[github] enabled = false");
+        // Off wins over paused: `atr resume` would not start the poller.
+        off.set_intake_paused(true);
+        assert_eq!(
+            header(&off),
+            "status (UTC)  listen=127.0.0.1:0  intake=paused  github=off"
+        );
+
+        // Off by an explicit `[[source]]`, which wins over `[github] enabled`.
+        let dir3 = tempfile::tempdir().unwrap();
+        let src = github_shared(
+            &dir3,
+            "[github]\nenabled = true\nrepo = \"acme/app\"\n[[source]]\nkind = \"github\"\nenabled = false\n",
+        );
+        let text = format_status_table(&src, None);
+        assert!(
+            text.contains("github intake: off  ([[source]] kind = \"github\" enabled = false)\n"),
+            "{text}"
+        );
+        for d in [dir, dir2, dir3] {
+            std::mem::forget(d);
         }
     }
 
