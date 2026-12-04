@@ -1078,6 +1078,21 @@ pub fn restart_for(config_path: &Path) -> Result<String> {
     restart_cmd(config_path, RestartOpts::default())
 }
 
+/// The restart that ends `atr rollback` (#283): no idle check. The check ran
+/// before anything was restored ([`restart_gate`]), and running it again
+/// would open the state dbs that were just put back with this binary, the
+/// newer one, which migrates them once more: the older atr would then start
+/// on a db of a schema it does not know. And services whose db was replaced
+/// under them must not be left running.
+pub fn restart_after_rollback(config_path: &Path) -> Result<String> {
+    restart_cmd(config_path, ROLLBACK_RESTART)
+}
+
+pub(crate) const ROLLBACK_RESTART: RestartOpts = RestartOpts {
+    only: None,
+    force: true,
+};
+
 /// `atr service restart`: the worker first, the hub last, and the worker only
 /// when it is idle.
 pub fn restart_cmd(config_path: &Path, opts: RestartOpts) -> Result<String> {
@@ -1705,6 +1720,43 @@ mod tests {
             .unwrap();
             assert_eq!(ops.calls().len(), 3);
         }
+    }
+
+    /// #283: `atr rollback` puts back a state db of an older schema and
+    /// then restarts. The idle check opens the db with the running binary,
+    /// which migrated it again, so the older atr started on a newer db. The
+    /// restart after a rollback opens nothing.
+    #[test]
+    fn restart_after_rollback_does_not_open_the_restored_state_db() {
+        use crate::db::schema::{migration_backup_path, schema_version_of};
+        use crate::db::{Db, Newer, CURRENT_SCHEMA_VERSION};
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47426", "");
+        touch_services(&pair, &[Kind::Hub, Kind::Worker]);
+        let db = crate::config::load_config(&pair.worker_cfg)
+            .unwrap()
+            .state_db;
+        let older = CURRENT_SCHEMA_VERSION - 1;
+        drop(Db::open_as_schema(&db, older, Newer::Refuse).unwrap());
+
+        let ops = RecOps::default();
+        restart_with_ops(&pair, ROLLBACK_RESTART, &ops).unwrap();
+        assert_eq!(
+            ops.calls(),
+            vec![
+                format!("kick {}", pair.name(Kind::Worker)),
+                format!("kick {}", pair.name(Kind::Hub))
+            ]
+        );
+        assert_eq!(schema_version_of(&db).unwrap(), Some(older));
+        assert!(!migration_backup_path(&db, older).exists());
+
+        // What a plain restart does to the same db: its idle check opens it.
+        restart_with_ops(&pair, RestartOpts::default(), &ops).unwrap();
+        assert_eq!(
+            schema_version_of(&db).unwrap(),
+            Some(CURRENT_SCHEMA_VERSION)
+        );
     }
 
     #[test]

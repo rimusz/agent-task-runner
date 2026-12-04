@@ -73,6 +73,8 @@ One provider's failure is an `error` on that row only. Rows are cached in memory
 | Worktrees | `{worktree_root}/{repo}/.atr/wt/<provider>-<n>` (pool; or `{repo}/{task-key}` if `worktree_pool = false`) |
 | Hub config | `~/.config/atr/hub.toml` (the hub service; written by `atr service install`) |
 | Hub state DB | `~/.local/share/atr/hub/hub-state.db` (its own folder, never the worker's) |
+| Upgrade backup | `~/.local/share/atr/backup/`: the binary, the configs and every state db of the host as they were before the last `atr upgrade` (`state.db`, and the hub's under `hub/`), listed in `backup.json`. `atr rollback` restores it |
+| State DB copy from before a schema migration | `<state db>.schema-<n>.bak` beside each state db (`state.db.schema-8.bak` after 0.1.75), written by the atr that migrates it; one per db, the newest. See [hub-and-workers.md](hub-and-workers.md#upgrade-order) |
 | LaunchAgents | `~/Library/LaunchAgents/dev.atr.serve.plist` (worker), `dev.atr.hub.plist` (hub) |
 | systemd | `~/.config/systemd/user/atr.service` (worker), `atr-hub.service` (hub) |
 

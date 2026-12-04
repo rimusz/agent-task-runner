@@ -221,6 +221,7 @@ pub fn init_tracing(log: Option<&LogConfig>) {
                     .with(stderr)
                     .with(file_layer)
                     .try_init();
+                crate::db::schema::log_unsaid();
                 return;
             }
         }
@@ -229,6 +230,7 @@ pub fn init_tracing(log: Option<&LogConfig>) {
         .with(env)
         .with(stderr)
         .try_init();
+    crate::db::schema::log_unsaid();
 }
 
 #[cfg(test)]

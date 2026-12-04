@@ -158,6 +158,7 @@ missing worktree, or a prepare/setup failure still fail as orphans.
 `provider_limits` / `provider_state.quota_reset_at` — 429/limit events and CLI-reported reset.
 `runs(id, task_key, provider, model, pid, started, ended, outcome, last_event_at, exit_code, session_id, handoff, owner_pid, owner_started)`
 `owners(pid, started, kind, heartbeat)` — live `serve` / `tui` processes. Opening an older DB `ALTER`s owner and retry/hold columns in additively (`CREATE TABLE IF NOT EXISTS` / `ADD COLUMN` with defaults); either feature's DDL can run first on a v0.1.31 `state.db`.
+Schema version (`PRAGMA user_version`, #283): `Db::open` migrates an older db in one transaction and copies it to `<db>.schema-<n>.bak` first; a db newer than the binary is refused (`SchemaTooNew`), or opened read-only under `--allow-newer-db` for `doctor` and the read commands.
 `messages(id, task_key, body, source, received, consumed_by_run)` — FIFO queue per task.
 `events(id, run_id, recorded, kind, raw_json)` — assistant / tool / result lines used to build a handoff.
 `usage(run_id, input, cache_read, cache_write, output, cost_usd, cost_kind[est|plan], raw_json)` — one row per run (upsert). Subscription CLIs with no dollar figure use `plan`; a reported estimate is `est`. Opening the DB backfills empty `cost_kind`, recovers a Grok cost from `raw_json` when possible, and canonicalizes Grok usage-window names.

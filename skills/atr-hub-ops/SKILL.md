@@ -54,7 +54,7 @@ drain every worker → wait until idle (`atr worker list` running 0) → `atr up
 
 `atr upgrade` and `atr service restart` restart both services of a host, the worker first and the hub last, and refuse while its worker has running, queued or open-session work (nothing is touched). `atr service restart --only hub` restarts just the hub and never interrupts a task; `atr upgrade --no-restart` swaps the binary only. Never `launchctl kickstart` by hand, and never `--legacy-label dev.atr.serve` / `dev.atr.hub`.
 
-Before the upgrade to a version with state db schema 10 (`tasks.finished_at`, #246), back up both state dbs on the hub's host: `atr upgrade` saves only the worker's `state.db` (what `atr rollback` restores), not the hub's `hub-state.db`. An older atr opens a schema 10 db without a complaint and without knowing the column, so a way back needs the backups. `docs/hub-and-workers.md#upgrade-order`.
+State dbs (#283): `atr upgrade` saves the worker's `state.db` and the hub's `hub-state.db` (with both configs) under `~/.local/share/atr/backup/`, prints each backup file, and `atr rollback` restores all of them. The new atr also copies a db to `<db>.schema-<n>.bak` beside it before it migrates it, whichever way it was installed. An atr that meets a db of a newer schema refuses it (`atr <version> needs state db schema <n>, but <db> is schema <m>`; `FAIL state db` in `atr doctor`): upgrade atr again, or put the copy back. `atr --allow-newer-db doctor|status|tasks` reads such a db without changing it. atr 0.1.75 and older neither save the hub's db nor refuse a newer one. `docs/hub-and-workers.md#upgrade-order`.
 
 ## Diagnose
 

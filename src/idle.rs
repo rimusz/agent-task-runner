@@ -129,7 +129,10 @@ pub fn check_with(config_path: &Path, up: impl Fn(&str) -> bool) -> Result<Busy>
         // No state yet: nothing has ever run here.
         return Ok(Busy::default());
     }
-    let db = Db::open(&cfg.state_db)
+    // The check only reads, so it may read a db a newer atr wrote (#283):
+    // `atr upgrade` is the way out of that state and must not be stopped by
+    // it. The db is then opened read-only.
+    let db = Db::open_with(&cfg.state_db, crate::db::Newer::ReadOnly)
         .with_context(|| format!("open state db {}", cfg.state_db.display()))?;
     busy_of(&db, up(&cfg.listen))
 }
@@ -276,5 +279,29 @@ mod tests {
         assert_eq!(check_with(&cfg, |_| true).unwrap().queued, vec!["q"]);
         assert!(check_with(&cfg, |_| false).unwrap().is_idle());
         assert!(check_with(&dir.path().join("missing.toml"), |_| true).is_err());
+    }
+
+    /// #283: the refusal of a newer db says "upgrade atr", and `atr upgrade`
+    /// asks this check first. It reads such a db instead of failing on it,
+    /// and still sees the work in it.
+    #[test]
+    fn check_reads_a_state_db_a_newer_atr_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::service::testing::write_cfg(dir.path(), "127.0.0.1:47499", "");
+        let path = dir.path().join("data/state.db");
+        let db = Db::open(&path).unwrap();
+        task(&db, "q", "queued");
+        drop(db);
+        let newer = crate::db::CURRENT_SCHEMA_VERSION + 1;
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", newer)
+            .unwrap();
+        assert!(Db::open(&path).is_err());
+        assert_eq!(check_with(&cfg, |_| true).unwrap().queued, vec!["q"]);
+        assert_eq!(
+            crate::db::schema::schema_version_of(&path).unwrap(),
+            Some(newer)
+        );
     }
 }

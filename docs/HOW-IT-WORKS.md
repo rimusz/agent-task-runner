@@ -48,7 +48,11 @@ restart while there is work: `atr upgrade`, `atr rollback`,
 `atr service restart` and `atr service install` refuse while the worker has a
 running task, a queued task or an open session (a run that has not ended and
 whose owner is alive), and restart the worker before the hub when they go
-ahead. `[restart] resume = false` turns restart
+ahead. `atr upgrade` saves every state db of the host first (the worker's and
+the hub's) and `atr rollback` restores them; the new atr copies a state db
+beside itself before it migrates it, and an atr that meets a state db of a
+newer schema refuses it instead of writing to it
+([hub-and-workers.md](hub-and-workers.md#upgrade-order)). `[restart] resume = false` turns restart
 recovery off; self-heal still re-queues a dead serve-owned process once unless
 `selfheal.reap = false`. `atr selfheal status` and
 `~/.local/state/atr/health.json` show the last checks.
