@@ -426,16 +426,19 @@ pub(super) fn finish_waiting(
             shared.kick.notify_waiters();
         }
     } else {
+        // What the turn left in the worktree is on record before the task
+        // shows `waiting`: a hub that reads `/status` in between must not
+        // see a resting coding task with nothing said about its tree.
+        if !more {
+            crate::output::note_undelivered(shared, key);
+        }
         shared
             .db
             .set_status(key, if more { "queued" } else { "waiting" })?;
         if more {
             shared.kick.notify_waiters();
-        } else {
-            if let Err(e) = crate::output::finalize(shared, key) {
-                tracing::warn!(task = %key, "output delivery: {e:#}");
-            }
-            crate::output::note_undelivered(shared, key);
+        } else if let Err(e) = crate::output::finalize(shared, key) {
+            tracing::warn!(task = %key, "output delivery: {e:#}");
         }
     }
     // After finalize so `pr=` is set when atr opened a pull request.
