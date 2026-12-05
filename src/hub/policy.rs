@@ -565,6 +565,21 @@ pub(super) fn task_matches_lane(
     }
 }
 
+/// True when a hub-claimed lane with no matching task on its worker has waited
+/// at least `timeout` since it was assigned (or moved) to that worker.
+pub fn claim_timed_out(lane: &HubLane, now: jiff::Timestamp, timeout: Duration) -> bool {
+    if lane.state != "assigned" || lane.intake.is_empty() || !lane.task_key.is_empty() {
+        return false;
+    }
+    let Some(since) = crate::rfc3339::parse(lane.assigned_since()) else {
+        return false;
+    };
+    let Ok(limit) = jiff::SignedDuration::try_from(timeout) else {
+        return false;
+    };
+    now.duration_since(since) >= limit
+}
+
 pub(super) fn lane_name(l: &HubLane) -> &str {
     if l.lane.is_empty() {
         "task"

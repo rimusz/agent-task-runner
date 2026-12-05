@@ -16,13 +16,36 @@ impl Db {
         )?;
         let now = now_rfc3339();
         for l in lanes {
+            let created = if l.created.is_empty() {
+                now.as_str()
+            } else {
+                l.created.as_str()
+            };
+            let assigned_at = if l.assigned_at.is_empty() {
+                created
+            } else {
+                l.assigned_at.as_str()
+            };
             tx.execute(
                 "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
-                    tries, misses, task_key, detail, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    tries, misses, task_key, detail, created, assigned_at, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
-                    repo, issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
-                    l.misses, l.task_key, l.detail, now
+                    repo,
+                    issue,
+                    l.lane,
+                    l.intake,
+                    l.kind,
+                    l.worker,
+                    l.label,
+                    l.state,
+                    l.tries,
+                    l.misses,
+                    l.task_key,
+                    l.detail,
+                    created,
+                    assigned_at,
+                    now
                 ],
             )?;
         }
@@ -45,11 +68,12 @@ impl Db {
             task_key: r.get(10)?,
             detail: r.get(11)?,
             created: r.get(12)?,
+            assigned_at: r.get(13)?,
         })
     }
 
     const HUB_LANE_COLS: &'static str =
-        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created";
+        "repo, issue, lane, intake, kind, worker, label, state, tries, misses, task_key, detail, created, assigned_at";
 
     /// Insert one lane when `(repo, issue, lane)` is absent. Does not touch
     /// other lanes or the wake record. `Ok(true)` when a row was inserted.
@@ -66,13 +90,36 @@ impl Db {
             return Ok(false);
         }
         let now = now_rfc3339();
+        let created = if l.created.is_empty() {
+            now.as_str()
+        } else {
+            l.created.as_str()
+        };
+        let assigned_at = if l.assigned_at.is_empty() {
+            created
+        } else {
+            l.assigned_at.as_str()
+        };
         tx.execute(
             "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
-                tries, misses, task_key, detail, created, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                tries, misses, task_key, detail, created, assigned_at, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
-                l.repo, l.issue, l.lane, l.intake, l.kind, l.worker, l.label, l.state, l.tries,
-                l.misses, l.task_key, l.detail, now
+                l.repo,
+                l.issue,
+                l.lane,
+                l.intake,
+                l.kind,
+                l.worker,
+                l.label,
+                l.state,
+                l.tries,
+                l.misses,
+                l.task_key,
+                l.detail,
+                created,
+                assigned_at,
+                now
             ],
         )?;
         tx.commit()?;
@@ -134,7 +181,7 @@ impl Db {
         let conn = self.lock();
         conn.execute(
             "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
-                 task_key = ?9, detail = ?10, updated = ?11
+                 task_key = ?9, detail = ?10, assigned_at = ?11, updated = ?12
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
             params![
                 l.repo,
@@ -147,6 +194,7 @@ impl Db {
                 l.misses,
                 l.task_key,
                 l.detail,
+                l.assigned_at,
                 now_rfc3339()
             ],
         )?;

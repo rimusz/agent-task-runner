@@ -13,7 +13,7 @@ mod tests;
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
-    decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
+    claim_timed_out, decide, lane_outcome, lane_outcome_since, parse_proof_lane_key, pick_other,
     proof_lane_sha_token, verdict, view_for, wake_message, Avail, Decision, LaneOutcome, Pick,
     ProofLaneKey, WorkerView,
 };
@@ -78,6 +78,10 @@ pub trait Actions {
     fn wake(&self, agent: &str, message: &str, urgent: bool) -> Result<()>;
     /// (hour, minute) now in the display timezone.
     fn now_hm(&self) -> (u32, u32);
+    /// Current UTC timestamp (overridable in tests).
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
 }
 
 pub struct Env<'a> {
@@ -368,6 +372,7 @@ impl Hub<'_> {
             IntakeKind::Research => "research",
             IntakeKind::Proof => "proof",
         };
+        let now_s = crate::rfc3339::millis(self.env.act.now());
         let mut add: Vec<String> = Vec::new();
         let mut lanes: Vec<HubLane> = Vec::new();
         for p in &picks {
@@ -388,6 +393,8 @@ impl Hub<'_> {
                 worker: w.name.clone(),
                 label,
                 state: "assigned".into(),
+                created: now_s.clone(),
+                assigned_at: now_s.clone(),
                 ..HubLane::default()
             });
         }
@@ -534,6 +541,7 @@ impl Hub<'_> {
                 task_key: o.key.clone(),
                 detail: format!("observed {}", o.key),
                 created: String::new(),
+                assigned_at: String::new(),
             };
             if self.db.hub_insert_lane_if_absent(&lane)? {
                 tracing::info!(
@@ -639,13 +647,37 @@ impl Hub<'_> {
                 lane.misses = 0;
                 // Observed lanes (`intake` empty) are adopted after the fact, so
                 // their DB `created` timestamp is newer than the task's `updated`.
-                let since = (!lane.intake.is_empty() && !lane.created.is_empty())
-                    .then_some(lane.created.as_str());
+                let assigned_since = lane.assigned_since();
+                let since = (!lane.intake.is_empty() && !assigned_since.is_empty())
+                    .then_some(assigned_since);
                 let (key, o) = lane_outcome_since(st, &repo_name, lane.issue, l, since);
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
-                o
+                match o {
+                    LaneOutcome::Pending
+                        if claim_timed_out(
+                            &lane,
+                            self.env.act.now(),
+                            self.cfg.hub.claim_timeout,
+                        ) =>
+                    {
+                        let timeout = crate::duration::format_duration(self.cfg.hub.claim_timeout);
+                        tracing::warn!(
+                            repo = %lane.repo,
+                            issue = lane.issue,
+                            lane = %lane_name(&lane),
+                            worker = %lane.worker,
+                            timeout = %timeout,
+                            "hub: assigned lane timed out with no task"
+                        );
+                        LaneOutcome::Failed(format!(
+                            "worker {} did not start task within {timeout}",
+                            lane.worker
+                        ))
+                    }
+                    other => other,
+                }
             }
         };
         match outcome {
@@ -685,24 +717,38 @@ impl Hub<'_> {
                     }
                     Err(e) => tracing::warn!(task = %lane.task_key, "hub retry failed: {e:#}"),
                 }
-            } else if !local {
-                if let Some((to, to_label)) = self.move_target(&lane, statuses)? {
-                    let add = vec![to_label.clone()];
-                    let remove = vec![lane.label.clone()];
-                    match self.env.gh.edit(&lane.repo, lane.issue, &add, &remove) {
-                        Ok(()) => {
-                            tracing::info!(repo = %lane.repo, issue = lane.issue, from = %lane.worker, to = %to, "hub: moved failed lane");
-                            lane.detail = format!("moved from {}: {why}", lane.worker);
-                            lane.worker = to;
-                            lane.label = to_label;
-                            lane.tries = 1;
-                            lane.misses = 0;
-                            lane.task_key.clear();
-                            return self.db.hub_update_lane(&lane);
-                        }
-                        Err(e) => tracing::warn!("hub move failed: {e:#}"),
+            } else if let Some((to, to_label)) = self.move_target(&lane, statuses)? {
+                let add = vec![to_label.clone()];
+                let remove = vec![lane.label.clone()];
+                match self.env.gh.edit(&lane.repo, lane.issue, &add, &remove) {
+                    Ok(()) => {
+                        tracing::info!(repo = %lane.repo, issue = lane.issue, from = %lane.worker, to = %to, "hub: moved failed lane");
+                        lane.detail = format!("moved from {}: {why}", lane.worker);
+                        lane.worker = to;
+                        lane.label = to_label;
+                        lane.tries = 1;
+                        lane.misses = 0;
+                        lane.task_key.clear();
+                        lane.assigned_at = crate::rfc3339::millis(self.env.act.now());
+                        return self.db.hub_update_lane(&lane);
                     }
+                    Err(e) => tracing::warn!("hub move failed: {e:#}"),
                 }
+            }
+        }
+        if !observed && lane.task_key.is_empty() && !lane.label.is_empty() {
+            if let Err(e) = self.env.gh.edit(
+                &lane.repo,
+                lane.issue,
+                &[],
+                std::slice::from_ref(&lane.label),
+            ) {
+                tracing::warn!(
+                    repo = %lane.repo,
+                    issue = lane.issue,
+                    label = %lane.label,
+                    "hub: remove stale worker label failed: {e:#}"
+                );
             }
         }
         lane.state = "failed".into();

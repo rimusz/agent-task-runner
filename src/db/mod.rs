@@ -307,9 +307,23 @@ pub struct HubLane {
     pub task_key: String,
     pub detail: String,
     pub created: String,
+    /// When this lane was assigned to its current worker (`created` on claim,
+    /// refreshed on move). Empty on pre-v5 rows; falls back to `created`.
+    pub assigned_at: String,
 }
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
+impl HubLane {
+    /// Timestamp when this lane was assigned to its current worker.
+    pub fn assigned_since(&self) -> &str {
+        if !self.assigned_at.is_empty() {
+            &self.assigned_at
+        } else {
+            &self.created
+        }
+    }
+}
+
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 

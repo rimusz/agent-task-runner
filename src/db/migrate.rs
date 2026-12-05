@@ -23,6 +23,30 @@ impl Db {
             Self::migrate_v4(&conn)?;
             conn.pragma_update(None, "user_version", 4i64)?;
         }
+        if version < 5 {
+            Self::migrate_v5(&conn)?;
+            conn.pragma_update(None, "user_version", 5i64)?;
+        }
+        Ok(())
+    }
+
+    /// Add `assigned_at` to `hub_lanes` for databases created before v5 so
+    /// moved lanes get a fresh claim-timeout window without mutating `created`.
+    fn migrate_v5(conn: &Connection) -> Result<()> {
+        let mut have = std::collections::HashSet::new();
+        {
+            let mut st = conn.prepare("PRAGMA table_info(hub_lanes)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows {
+                have.insert(name?);
+            }
+        }
+        if !have.contains("assigned_at") {
+            conn.execute(
+                "ALTER TABLE hub_lanes ADD COLUMN assigned_at TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -499,6 +523,7 @@ impl Db {
                 task_key TEXT NOT NULL DEFAULT '',
                 detail TEXT NOT NULL DEFAULT '',
                 created TEXT NOT NULL,
+                assigned_at TEXT NOT NULL DEFAULT '',
                 updated TEXT NOT NULL,
                 PRIMARY KEY (repo, issue, lane)
             );

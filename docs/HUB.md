@@ -105,7 +105,8 @@ A claimed lane matches the watch repo's name and issue number and a key ending `
 |---|---|
 | `done`, `waiting` (parked after success) with a non-failing last outcome | passed |
 | `failed`, `needs_attention`, `cancelled`, or a parked task whose last outcome is `failed`, `stalled`, `error`, `task_timeout`, `unavailable`, `interrupted`, `reaped`, `cancelled` | failed |
-| `queued`, `running`, `held`, an automatic transient retry pending, or no task yet | pending |
+| `queued`, `running`, `held`, an automatic transient retry pending, or no task yet (within `claim_timeout`) | pending |
+| assigned lane with no matching task on its worker for `claim_timeout` (default `10m`) | failed ("worker did not start task within …") |
 | worker unreachable `MISS_LIMIT` (3) polls in a row | failed ("worker unreachable") |
 
 `needs_attention` is a failed end state. It wakes once the lane is final (see the fail path). It does not wait for the other lane.
@@ -120,9 +121,9 @@ Adopting does not edit GitHub, does not retry, and does not move the lane. The d
 
 When `retry_once = true` (default) and the lane has not been retried or moved:
 
-- **Local worker**: `atr retry` in process (same code as `atr retry <key>`).
-- **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit`. The hub never calls a worker's `/mcp` and never copies a token.
-- No healthy worker to move to, or already retried/moved once: **final fail**.
+- **Local worker**: `atr retry` in process (same code as `atr retry <key>`) when a task exists, or move the lane to another free healthy worker if no task was ever started.
+- **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit` and starts a fresh `claim_timeout` window for the new worker. The hub never calls a worker's `/mcp` and never copies a token.
+- No healthy worker to move to, or already retried/moved once: **final fail**. If the lane never started a task, the hub also removes its stale worker/lane label from the issue so the worker cannot pick up an already-failed cycle later.
 
 All lanes are recorded before any failure is handled, so one lane passing in the same poll frees its worker for the move.
 
@@ -150,6 +151,7 @@ coding_class_label = "atr:code"  # added on a coding claim; kept when it is the 
 # repos = ["nixer-app"]           # [[repo]] names; empty = every enabled [[repo]] with a GitHub slug
 poll_interval = "60s"             # GitHub intake
 status_poll_interval = "2m"       # worker /status
+claim_timeout = "10m"             # fail/move an assigned lane if no task starts
 retry_once = true
 notify_agent = "nixer"
 # audit_comment = false
@@ -192,7 +194,6 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 ## Open follow-ups
 
 - **Pushed worker events.** `src/tincan.rs` is send-only (`ask`/`ping`); atr has no Tincan receive path, and a hub-side listener would be a new mesh member, so `[hub] listen_agent` is parsed but unused. Outcomes come from polling `/status` only. Latency is `status_poll_interval`.
-- **Lane never started.** A lane whose worker is reachable but never creates the task (missing label on the repo, worker watching the wrong label) stays pending; there is no timeout yet. Check `atr worker list` and the worker's `[[repo]] label`.
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
 - **Repo-name matching.** The hub finds a lane's task by repo name and issue number, so the hub's and workers' `[[repo]] name` must match.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.

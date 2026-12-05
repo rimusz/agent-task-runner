@@ -958,6 +958,7 @@ research_class_label = ""     # added on a research claim (empty = off); may als
 repos = []                    # [[repo]] names the hub watches; empty = all enabled [[repo]] with a GitHub slug
 poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
+claim_timeout = "10m"         # fail/move an assigned lane with no task (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
 listen_agent = ""             # reserved for pushed events (not built; see HUB.md)

@@ -632,6 +632,13 @@ struct MockAct {
     retries: Mutex<Vec<String>>,
     wakes: Mutex<Vec<(String, String, bool)>>,
     fail_wake: Mutex<bool>,
+    now: Mutex<Option<jiff::Timestamp>>,
+}
+
+impl MockAct {
+    fn set_now(&self, ts: jiff::Timestamp) {
+        *self.now.lock().unwrap() = Some(ts);
+    }
 }
 
 impl Actions for MockAct {
@@ -653,6 +660,13 @@ impl Actions for MockAct {
 
     fn now_hm(&self) -> (u32, u32) {
         (12, 0)
+    }
+
+    fn now(&self) -> jiff::Timestamp {
+        self.now
+            .lock()
+            .unwrap()
+            .unwrap_or_else(jiff::Timestamp::now)
     }
 }
 
@@ -1780,4 +1794,290 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
         Some("2026-11-30T09:00:00Z"),
     );
     assert!(matches!(new_res, LaneOutcome::Passed(_)));
+}
+
+#[test]
+fn claim_timed_out_pure_checks() {
+    let t0 = crate::rfc3339::parse("2026-12-01T16:30:00Z").unwrap();
+    let timeout = Duration::from_secs(600);
+    let mut lane = HubLane {
+        intake: "atr:test".into(),
+        state: "assigned".into(),
+        created: "2026-12-01T16:30:00.000Z".into(),
+        assigned_at: "2026-12-01T16:30:00.000Z".into(),
+        ..HubLane::default()
+    };
+    assert!(!claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_secs(599),
+        timeout
+    ));
+    assert!(claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_secs(600),
+        timeout
+    ));
+    // Once a task is seen, claim timeout never fires.
+    lane.task_key = "nixer-app-350-ios".into();
+    assert!(!claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_hours(2),
+        timeout
+    ));
+    lane.task_key.clear();
+    // Observed lane (empty intake) never hits claim timeout.
+    lane.intake.clear();
+    assert!(!claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_hours(2),
+        timeout
+    ));
+    lane.intake = "atr:test".into();
+    // Moved lane uses assigned_at rather than created.
+    lane.assigned_at = "2026-12-01T16:40:00.000Z".into();
+    assert!(!claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_mins(15),
+        timeout
+    ));
+    assert!(claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_mins(20),
+        timeout
+    ));
+    // Pre-v5 row with empty assigned_at falls back to created.
+    lane.assigned_at.clear();
+    assert!(claim_timed_out(
+        &lane,
+        t0 + jiff::SignedDuration::from_mins(10),
+        timeout
+    ));
+}
+
+#[test]
+fn assigned_lane_with_no_task_times_out_and_closes_cycle() {
+    let mut r = rig("claim_timeout = \"10m\"");
+    with_live_classes(&mut r);
+    let t0 = crate::rfc3339::parse("2026-12-01T16:30:00Z").unwrap();
+    r.act.set_now(t0);
+    // mini is busy with a proof, so both lanes of #350 go to m1.
+    r.st.set("mini", Some(status(&["other-1-ios"], vec![])));
+    r.gh.issue(REPO, 350, &["atr:test"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.lanes(350).len(), 2);
+    assert!(r
+        .lanes(350)
+        .iter()
+        .all(|l| l.worker == "m1" && l.state == "assigned" && l.task_key.is_empty()));
+
+    // Before claim_timeout: m1 is reachable with no task -> stays assigned, cycle stays open.
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(9));
+    r.hub().outcome_tick().unwrap();
+    assert!(r.lanes(350).iter().all(|l| l.state == "assigned"));
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+
+    // At claim_timeout: mini is still busy, so both lanes fail, stale labels and
+    // kept class label are removed, one urgent wake is sent, and the cycle closes.
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(10));
+    r.hub().outcome_tick().unwrap();
+    let lanes = r.lanes(350);
+    assert!(lanes.iter().all(|l| l.state == "failed"), "{lanes:?}");
+    assert!(lanes
+        .iter()
+        .all(|l| l.detail.contains("did not start task within 10m")));
+    assert!(!r.gh.labels(350).contains(&"atr:test".to_string()));
+    assert!(!r.gh.labels(350).contains(&"atr:m1:ios".to_string()));
+    assert!(!r.gh.labels(350).contains(&"atr:m1:android".to_string()));
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1);
+    assert!(wakes[0].2, "timeout failure wake is urgent");
+    assert!(
+        wakes[0].1.contains("did not start task within 10m"),
+        "{}",
+        wakes[0].1
+    );
+
+    // Re-labelling after the timed-out cycle starts a clean new cycle.
+    r.st.set("mini", Some(status(&[], vec![])));
+    r.gh.issues
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|(_, i)| i.number == 350)
+        .for_each(|(_, i)| i.labels.push("atr:test".into()));
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(12));
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert!(r.lanes(350).iter().all(|l| l.state == "assigned"));
+}
+
+#[test]
+fn claim_timeout_moves_remote_lane_once_with_fresh_window_then_fails() {
+    let r = rig("claim_timeout = \"10m\"");
+    let t0 = crate::rfc3339::parse("2026-12-01T16:00:00Z").unwrap();
+    r.act.set_now(t0);
+    two_lane_issue(&r, 351);
+    // ios (mini) finishes cleanly; android (m1) never creates a task.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-351-ios", 351, "done", "success")],
+        )),
+    );
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(5));
+    r.hub().outcome_tick().unwrap();
+    let android = || {
+        r.lanes(351)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+    };
+    assert_eq!(
+        (android().worker.as_str(), android().state.as_str()),
+        ("m1", "assigned")
+    );
+
+    // At +10m android times out on m1 and moves to free mini with a fresh window.
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(10));
+    r.hub().outcome_tick().unwrap();
+    let moved = android();
+    assert_eq!(
+        (
+            moved.worker.as_str(),
+            moved.label.as_str(),
+            moved.tries,
+            moved.state.as_str()
+        ),
+        ("mini", "atr:mini:android", 1, "assigned")
+    );
+    assert!(r.gh.labels(351).contains(&"atr:mini:android".to_string()));
+    assert!(!r.gh.labels(351).contains(&"atr:m1:android".to_string()));
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+
+    // At +15m (only 5m after the move): still within mini's fresh 10m window.
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(15));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(android().state, "assigned");
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+
+    // At +20m (10m after the move): mini never picked it up either -> final fail.
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(20));
+    r.hub().outcome_tick().unwrap();
+    let final_android = android();
+    assert_eq!(final_android.state, "failed");
+    assert!(
+        final_android
+            .detail
+            .contains("failed after retry/move: worker mini did not start task within 10m"),
+        "{}",
+        final_android.detail
+    );
+    assert!(!r.gh.labels(351).contains(&"atr:mini:android".to_string()));
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn claim_timeout_moves_local_lane_with_no_task_to_free_remote_worker() {
+    let r = rig("claim_timeout = \"10m\"");
+    let t0 = crate::rfc3339::parse("2026-12-01T16:00:00Z").unwrap();
+    r.act.set_now(t0);
+    r.gh.issue(REPO, 352, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.lanes(352)[0].worker, "mini");
+
+    // mini (local) never starts the task; m1 is free -> moves to m1.
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(10));
+    r.hub().outcome_tick().unwrap();
+    let lane = &r.lanes(352)[0];
+    assert_eq!(
+        (
+            lane.worker.as_str(),
+            lane.label.as_str(),
+            lane.tries,
+            lane.state.as_str()
+        ),
+        ("m1", "atr:m1", 1, "assigned")
+    );
+    assert!(r.act.retries.lock().unwrap().is_empty());
+    assert!(r.gh.labels(352).contains(&"atr:m1".to_string()));
+    assert!(!r.gh.labels(352).contains(&"atr:mini".to_string()));
+
+    // m1 picks up and finishes the moved task -> passed.
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-352", 352, "done", "success")],
+        )),
+    );
+    r.act.set_now(t0 + jiff::SignedDuration::from_mins(12));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.lanes(352)[0].state, "passed");
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
+    assert!(r.act.wakes.lock().unwrap()[0].1.contains("#352 passed"));
+}
+
+#[test]
+fn running_task_never_hits_claim_timeout() {
+    let r = rig("claim_timeout = \"10m\"");
+    let t0 = crate::rfc3339::parse("2026-12-01T16:00:00Z").unwrap();
+    r.act.set_now(t0);
+    r.gh.issue(REPO, 353, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    r.st.set(
+        "mini",
+        Some(status(
+            &["nixer-app-353"],
+            vec![task("nixer-app-353", 353, "running", "")],
+        )),
+    );
+    r.act.set_now(t0 + jiff::SignedDuration::from_hours(2));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.lanes(353)[0].state, "assigned");
+    assert_eq!(r.lanes(353)[0].task_key, "nixer-app-353");
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pre_v5_stuck_lane_without_assigned_at_times_out_from_created() {
+    let r = rig("claim_timeout = \"10m\"");
+    let t0 = crate::rfc3339::parse("2026-12-01T16:31:00Z").unwrap();
+    // Simulate a row written before v5 (assigned_at empty) stuck for hours.
+    r.db.hub_replace_issue(
+        REPO,
+        354,
+        &[HubLane {
+            repo: REPO.into(),
+            issue: 354,
+            lane: String::new(),
+            intake: "atr:code".into(),
+            kind: "coding".into(),
+            worker: "m1".into(),
+            label: "atr:m1".into(),
+            state: "assigned".into(),
+            created: "2026-12-01T16:31:00.000Z".into(),
+            assigned_at: String::new(),
+            ..HubLane::default()
+        }],
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(r._dir.path().join("s.db")).unwrap();
+        conn.execute(
+            "UPDATE hub_lanes SET assigned_at = '' WHERE repo = ?1 AND issue = 354",
+            rusqlite::params![REPO],
+        )
+        .unwrap();
+    }
+    assert_eq!(r.lanes(354)[0].assigned_at, "");
+    // Make mini busy so m1 fails cleanly on this tick.
+    r.st.set("mini", Some(status(&["other-1"], vec![])));
+    r.act.set_now(t0 + jiff::SignedDuration::from_hours(12));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.lanes(354)[0].state, "failed");
+    assert!(r.lanes(354)[0]
+        .detail
+        .contains("did not start task within 10m"));
+    assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
 }

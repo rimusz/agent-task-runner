@@ -1544,3 +1544,38 @@ fn migrate_v4_adds_liveness_paths_to_v3_db_missing_it() {
     // Idempotent on reopen.
     Db::open(&path).unwrap();
 }
+
+#[test]
+fn migrate_v5_adds_assigned_at_to_v4_hub_lanes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.db");
+    drop(Db::open(&path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("ALTER TABLE hub_lanes DROP COLUMN assigned_at", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO hub_lanes (repo, issue, lane, intake, kind, worker, label, state,
+                tries, misses, task_key, detail, created, updated)
+             VALUES ('acme/r', 350, 'ios', 'atr:test', 'proof', 'm1', 'atr:m1:ios', 'assigned',
+                0, 0, '', '', '2026-12-01T16:31:00.000Z', '2026-12-01T16:31:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4i64).unwrap();
+    }
+    assert!(!sqlite_columns(&path, "hub_lanes")
+        .iter()
+        .any(|c| c == "assigned_at"));
+    let db = Db::open(&path).unwrap();
+    assert!(sqlite_columns(&path, "hub_lanes")
+        .iter()
+        .any(|c| c == "assigned_at"));
+    let lanes = db.hub_lanes_for("acme/r", 350).unwrap();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].assigned_at, "");
+    assert_eq!(lanes[0].assigned_since(), "2026-12-01T16:31:00.000Z");
+    drop(db);
+    // Idempotent on reopen.
+    Db::open(&path).unwrap();
+}

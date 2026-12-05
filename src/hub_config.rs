@@ -27,6 +27,10 @@ fn default_status_poll() -> String {
     "2m".into()
 }
 
+fn default_claim_timeout() -> String {
+    "10m".into()
+}
+
 fn default_notify_agent() -> String {
     "nixer".into()
 }
@@ -70,6 +74,10 @@ pub struct RawHub {
     pub poll_interval: String,
     #[serde(default = "default_status_poll")]
     pub status_poll_interval: String,
+    /// How long an assigned lane may wait with no matching task on its worker
+    /// before failing (and moving/ending the cycle).
+    #[serde(default = "default_claim_timeout")]
+    pub claim_timeout: String,
     /// Retry (local worker) or move (remote worker) a failed lane once.
     #[serde(default = "default_true")]
     pub retry_once: bool,
@@ -98,6 +106,7 @@ impl Default for RawHub {
             repos: Vec::new(),
             poll_interval: default_poll(),
             status_poll_interval: default_status_poll(),
+            claim_timeout: default_claim_timeout(),
             retry_once: true,
             notify_agent: default_notify_agent(),
             listen_agent: String::new(),
@@ -159,6 +168,7 @@ pub struct HubConfig {
     pub repos: Vec<String>,
     pub poll_interval: Duration,
     pub status_poll_interval: Duration,
+    pub claim_timeout: Duration,
     pub retry_once: bool,
     pub notify_agent: String,
     pub listen_agent: String,
@@ -179,6 +189,7 @@ impl Default for HubConfig {
             repos: Vec::new(),
             poll_interval: Duration::from_secs(60),
             status_poll_interval: Duration::from_secs(120),
+            claim_timeout: Duration::from_secs(600),
             retry_once: true,
             notify_agent: default_notify_agent(),
             listen_agent: String::new(),
@@ -392,8 +403,17 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         &raw.status_poll_interval
     })
     .context("[hub] status_poll_interval")?;
+    let claim_timeout = parse_duration(if raw.claim_timeout.trim().is_empty() {
+        "10m"
+    } else {
+        &raw.claim_timeout
+    })
+    .context("[hub] claim_timeout")?;
     if poll < Duration::from_secs(5) || status_poll < Duration::from_secs(5) {
         bail!("[hub] poll_interval and status_poll_interval must be at least 5s");
+    }
+    if claim_timeout < Duration::from_secs(5) {
+        bail!("[hub] claim_timeout must be at least 5s");
     }
     let notify_agent = if raw.notify_agent.trim().is_empty() {
         default_notify_agent()
@@ -422,6 +442,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
             .collect(),
         poll_interval: poll,
         status_poll_interval: status_poll,
+        claim_timeout,
         retry_once: raw.retry_once,
         notify_agent,
         listen_agent,
@@ -582,6 +603,7 @@ cli = "/bin/true"
         assert!(c.workers.is_empty());
         assert_eq!(c.hub.poll_interval, Duration::from_secs(60));
         assert_eq!(c.hub.status_poll_interval, Duration::from_secs(120));
+        assert_eq!(c.hub.claim_timeout, Duration::from_secs(600));
         assert!(c.hub.retry_once);
         assert_eq!(c.hub.notify_agent, "nixer");
         assert!(c.host.runner_lock_path.as_os_str().is_empty());
@@ -597,6 +619,7 @@ enabled = true
 intake_labels = ["atr:go", "atr:code"]
 coding_labels = ["atr:code"]
 status_poll_interval = "90s"
+claim_timeout = "15m"
 audit_comment = true
 [host]
 runner_lock_path = "/tmp/x.lock"
@@ -618,6 +641,7 @@ window = "22:00-06:00"
         assert_eq!(c.hub.kind_of("atr:code"), IntakeKind::Coding);
         assert_eq!(c.hub.kind_of("atr:go"), IntakeKind::Proof);
         assert_eq!(c.hub.status_poll_interval, Duration::from_secs(90));
+        assert_eq!(c.hub.claim_timeout, Duration::from_secs(900));
         assert_eq!(c.workers.len(), 2);
         let m1 = &c.workers[1];
         assert_eq!(m1.label, "atr:m1", "label defaults to atr:<name>");
@@ -673,6 +697,7 @@ daytime_only = true
         );
         assert!(bad("[hub]\nintake_labels = [\"go\"]\n").contains("atr:"));
         assert!(bad("[hub]\ncoding_labels = [\"atr:x\"]\n").contains("intake_labels"));
+        assert!(bad("[hub]\nclaim_timeout = \"4s\"\n").contains("claim_timeout"));
         // A class label may be an intake label. The claim keeps it, and the
         // end of the cycle removes it, so the load does not refuse the overlap.
         let overlap = cfg(&format!("{BASE}\n[hub]\nproof_class_label = \"atr:go\"\n")).unwrap();
