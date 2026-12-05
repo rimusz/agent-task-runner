@@ -175,11 +175,15 @@ does not block.
 Starts are one-at-a-time with `host.settle` (30s) while the gate is on.
 
 **CLI was quiet while tests still ran, and atr stalled / reset the worktree.**
-Heartbeat now counts descendant CPU/IO and worktree file activity as
-liveness, so a detached test driver should not trip the stall. A same-session
-stall retry also reuses the worktree (including detached HEAD). Raise
-`[[provider]] heartbeat_timeout` / `[provider.health] heartbeat_timeout` if
-the work is legitimately silent for longer than that window.
+Heartbeat counts descendant CPU/IO, worktree file activity, writes under
+`liveness_paths` (global, `[labels.<name>]`, or per task), and a pending
+Claude Code `ScheduleWakeup` as liveness. A proof driver that double-forks
+out of the CLI tree and writes under `~/nixer-qa` stays live when that
+directory is configured. A same-session stall retry also reuses the worktree
+(including detached HEAD). Raise `[[provider]] heartbeat_timeout` /
+`[provider.health] heartbeat_timeout` if the work is legitimately silent for
+longer than that window and none of those signals apply. The wakeup hold
+ends at the delay plus 2 minutes, and never past `run_timeout`.
 
 **Telegram said `stalled … (CLI hang / heartbeat)` but the CLI was still
 working, then overflowed to another provider.** That was a run wall-clock

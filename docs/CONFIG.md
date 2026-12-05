@@ -541,10 +541,50 @@ heartbeat_timeout = "10m"     # default; also accepted as [provider.health]
 ```
 
 After the CLI has produced output, atr treats a quiet stdout as a stall only
-when the process tree is also idle (no CPU/IO on the CLI or its descendants)
-and the worktree has no recent file writes. A long-running child the agent
-started (test driver, build) keeps the run alive. There is no per-task
-heartbeat override; set it on the provider. A stall retry of the same session
+when all of these are true:
+
+- the process tree is idle (no CPU/IO on the CLI or its descendants)
+- the worktree has no file mtime newer than the last stdout event (`.git/` and
+  `.atr/` are skipped; the walk stops after 4000 entries or depth 8)
+- no configured evidence directory has a newer file mtime (same bound, one
+  budget shared across the roots; symlinks are not followed)
+- Claude Code does not have a pending `ScheduleWakeup`
+
+A long-running child the agent started (test driver, build) keeps the run
+alive. So does a detached proof driver that writes outside the worktree, once
+its directory is listed in `liveness_paths`. There is no per-task heartbeat
+timeout override; set the timeout on the provider.
+
+`liveness_paths` is a list of directories. Precedence is **task > label >
+global**, the same shape as `run_timeout`. An empty task value inherits. A
+label that sets `liveness_paths = []` clears the global list for that label.
+`~` is expanded. With nothing configured, behaviour is unchanged.
+
+```toml
+liveness_paths = ["~/nixer-qa"]
+
+[labels.proof]
+liveness_paths = ["~/nixer-qa"]
+```
+
+Per task (wins over the label and the global list):
+
+```bash
+atr add --labels proof --liveness-path ~/nixer-qa --liveness-path ~/other-evidence \
+  --repo ~/src/my-repo "prove Android"
+```
+
+HTTP `POST /tasks` and MCP `add_task` take `liveness_paths` as a string or a
+list of strings.
+
+A Claude Code stream-json line whose **last tool** is `ScheduleWakeup` with a
+positive `delaySeconds` (also `delay_seconds`) keeps the run alive until that
+delay plus a 2 minute grace. The hold never extends past `run_timeout`.
+`stop: true`, a missing delay, or a later tool that is not `ScheduleWakeup`
+clears it. Text-only events leave a pending wakeup in place. Other CLIs are
+unchanged because they do not emit that tool.
+
+A stall retry of the same session
 reuses the worktree as-is (no checkout/reset) while that task still owns the
 pool slot. A new task never checks out a slot a live task owns; it takes
 another slot or waits. When it does land on a free slot, it prepares the tree.

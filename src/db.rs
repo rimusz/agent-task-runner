@@ -91,6 +91,9 @@ pub struct Task {
     pub stall_resumes: Option<u32>,
     /// Per-task overflow-on-cap. `None` = inherit.
     pub overflow_on_cap: Option<bool>,
+    /// Per-task evidence dirs for heartbeat liveness (newline or comma list).
+    /// Empty = inherit label, then global `liveness_paths`.
+    pub liveness_paths: String,
 }
 
 impl Default for Task {
@@ -139,6 +142,7 @@ impl Default for Task {
             run_timeout: String::new(),
             stall_resumes: None,
             overflow_on_cap: None,
+            liveness_paths: String::new(),
         }
     }
 }
@@ -152,7 +156,7 @@ const TASK_SELECT: &str = "key, repo, issue, status, provider, session_id, workt
                           pin_strict, compare_decision, clock_started,
                           retry_attempt, retry_next_at, retry_reason,
                           hold_reason, hold_notified, model_override, check_only,
-                          run_timeout, stall_resumes, overflow_on_cap";
+                          run_timeout, stall_resumes, overflow_on_cap, liveness_paths";
 
 const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
@@ -668,6 +672,10 @@ impl Db {
         );
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN stall_resumes INTEGER", []);
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN overflow_on_cap INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN liveness_paths TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS owners (
@@ -1001,6 +1009,15 @@ impl Db {
         conn.execute(
             "UPDATE tasks SET check_only = ?1, updated = ?2 WHERE key = ?3",
             params![check_only as i64, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_liveness_paths(&self, key: &str, paths: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET liveness_paths = ?1, updated = ?2 WHERE key = ?3",
+            params![paths, now_rfc3339(), key],
         )?;
         Ok(())
     }
@@ -3500,6 +3517,7 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<i64>>(41)?
             .and_then(|n| u32::try_from(n).ok()),
         overflow_on_cap: r.get::<_, Option<i64>>(42)?.map(|n| n != 0),
+        liveness_paths: r.get::<_, Option<String>>(43)?.unwrap_or_default(),
     })
 }
 
@@ -5368,6 +5386,7 @@ mod tests {
             "run_timeout",
             "stall_resumes",
             "overflow_on_cap",
+            "liveness_paths",
         ] {
             assert!(task_cols.iter().any(|c| c == col), "missing tasks.{col}");
         }

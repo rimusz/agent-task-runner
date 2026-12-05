@@ -186,54 +186,173 @@ pub(crate) fn tree_activity_grew(
     })
 }
 
+const WALK_ENTRY_BUDGET: u32 = 4000;
+const WALK_MAX_DEPTH: u32 = 8;
+
 /// True when a file in the worktree (not `.git/` or `.atr/`) is newer than `since`.
 pub(crate) fn worktree_touched_since(worktree: &Path, since: SystemTime) -> bool {
-    fn walk(path: &Path, since: SystemTime, depth: u32, left: &mut u32) -> bool {
-        if *left == 0 || depth > 8 {
-            return false;
-        }
-        let Ok(rd) = std::fs::read_dir(path) else {
-            return false;
-        };
-        for ent in rd.flatten() {
-            if *left == 0 {
-                return false;
-            }
-            let name = ent.file_name();
-            if depth == 0 && (name == ".git" || name == ".atr") {
-                continue;
-            }
-            let Ok(ft) = ent.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            *left = left.saturating_sub(1);
-            if ft.is_file() {
-                if let Ok(meta) = ent.metadata() {
-                    if meta.modified().is_ok_and(|m| m >= since) {
-                        return true;
-                    }
-                }
-            } else if ft.is_dir() && walk(&ent.path(), since, depth + 1, left) {
-                return true;
-            }
-        }
-        false
-    }
-    let mut left = 4000u32;
-    walk(worktree, since, 0, &mut left)
+    let mut left = WALK_ENTRY_BUDGET;
+    files_touched_since(worktree, since, true, 0, &mut left)
 }
 
-/// After first CLI output, silence is not a stall while the tree or worktree
-/// is still doing work (long-running test driver, git, …).
+/// True when any configured evidence directory has a file mtime at or after
+/// `since`. One shared entry budget across every root. Symlinks are skipped.
+pub(crate) fn paths_touched_since(roots: &[PathBuf], since: SystemTime) -> bool {
+    let mut left = WALK_ENTRY_BUDGET;
+    for root in roots {
+        if files_touched_since(root, since, false, 0, &mut left) {
+            return true;
+        }
+        if left == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+fn files_touched_since(
+    path: &Path,
+    since: SystemTime,
+    skip_meta: bool,
+    depth: u32,
+    left: &mut u32,
+) -> bool {
+    if *left == 0 || depth > WALK_MAX_DEPTH {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        if *left == 0 {
+            return false;
+        }
+        let name = ent.file_name();
+        if skip_meta && depth == 0 && (name == ".git" || name == ".atr") {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        *left = left.saturating_sub(1);
+        if ft.is_file() {
+            if let Ok(meta) = ent.metadata() {
+                if meta.modified().is_ok_and(|m| m >= since) {
+                    return true;
+                }
+            }
+        } else if ft.is_dir() && files_touched_since(&ent.path(), since, skip_meta, depth + 1, left)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// After first CLI output, silence is not a stall while the tree, worktree,
+/// an evidence dir, or a pending ScheduleWakeup is still live.
 pub(crate) fn silence_is_live(
     saw_output: bool,
     descendant_activity: bool,
     worktree_activity: bool,
+    evidence_activity: bool,
+    wakeup_pending: bool,
 ) -> bool {
-    saw_output && (descendant_activity || worktree_activity)
+    saw_output && (descendant_activity || worktree_activity || evidence_activity || wakeup_pending)
+}
+
+/// How long after a ScheduleWakeup's delay atr still treats silence as live.
+pub(crate) const WAKEUP_GRACE: Duration = Duration::from_secs(120);
+
+/// What one stdout line does to a pending Claude Code `ScheduleWakeup`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WakeNote {
+    Unchanged,
+    Clear,
+    Until(SystemTime),
+}
+
+/// Last tool event on this stream-json line. A `ScheduleWakeup` with a
+/// positive `delaySeconds` holds liveness until that delay plus [`WAKEUP_GRACE`].
+/// `stop: true`, a non-positive delay, or any other tool clears the hold.
+/// Lines with no tool use leave the hold alone.
+pub(crate) fn note_schedule_wakeup(line: &str, now: SystemTime) -> WakeNote {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return WakeNote::Unchanged;
+    };
+    let Some(tool) = last_tool_use(&v) else {
+        return WakeNote::Unchanged;
+    };
+    let name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("");
+    if name != "ScheduleWakeup" {
+        return WakeNote::Clear;
+    }
+    let input = tool
+        .get("input")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if input.get("stop").and_then(|s| s.as_bool()) == Some(true) {
+        return WakeNote::Clear;
+    }
+    match wakeup_delay(&input) {
+        Some(delay) => WakeNote::Until(now + delay + WAKEUP_GRACE),
+        None => WakeNote::Clear,
+    }
+}
+
+fn last_tool_use(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    let from_message = v
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.iter().rev().find(|item| is_tool_use(item)));
+    if from_message.is_some() {
+        return from_message;
+    }
+    if let Some(found) = v
+        .get("content")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.iter().rev().find(|item| is_tool_use(item)))
+    {
+        return Some(found);
+    }
+    if is_tool_use(v) {
+        return Some(v);
+    }
+    None
+}
+
+fn is_tool_use(v: &serde_json::Value) -> bool {
+    v.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+}
+
+fn wakeup_delay(input: &serde_json::Value) -> Option<Duration> {
+    let raw = input
+        .get("delaySeconds")
+        .or_else(|| input.get("delay_seconds"))
+        .or_else(|| input.get("seconds"))?;
+    let secs = if let Some(n) = raw.as_f64() {
+        n
+    } else {
+        let s = raw.as_str()?.trim();
+        if let Ok(d) = crate::duration::parse_duration(s) {
+            return (!d.is_zero()).then_some(d);
+        }
+        s.parse::<f64>().ok()?
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(secs))
+}
+
+/// Pending wakeup is live until `until` (delay + grace), and never past the
+/// run wall-clock deadline.
+pub(crate) fn wakeup_covers(until: SystemTime, run_deadline: SystemTime, now: SystemTime) -> bool {
+    now < until.min(run_deadline)
 }
 
 fn apply_kill(root: u32, tree: &[u32], sig: i32) {
@@ -491,6 +610,14 @@ pub async fn run_cli(
     };
     let run_cap = provider.run_timeout;
     let started = Instant::now();
+    let started_wall = SystemTime::now();
+    let evidence_roots = db
+        .get_task(task_key)
+        .ok()
+        .flatten()
+        .map(|t| cfg.liveness_paths_for(&t))
+        .unwrap_or_default();
+    let mut wakeup_until: Option<SystemTime> = None;
     let mut saw_output = false;
     let mut next_beat = Instant::now() + startup;
 
@@ -550,6 +677,11 @@ pub async fn run_cli(
                                 );
                             }
                         }
+                        match note_schedule_wakeup(&line, SystemTime::now()) {
+                            WakeNote::Until(until) => wakeup_until = Some(until),
+                            WakeNote::Clear => wakeup_until = None,
+                            WakeNote::Unchanged => {}
+                        }
                         if let Some(ev) = parse_line(&provider.kind, &line) {
                             apply_event(
                                 &provider.kind,
@@ -579,12 +711,18 @@ pub async fn run_cli(
                 let now_act = sample_tree_activity(pid);
                 let grew = tree_activity_grew(&last_activity, &now_act);
                 let files = worktree_touched_since(worktree, window_start);
+                let evidence = paths_touched_since(&evidence_roots, window_start);
+                let run_deadline = started_wall.checked_add(run_cap).unwrap_or(started_wall);
+                let wakeup = wakeup_until
+                    .is_some_and(|until| wakeup_covers(until, run_deadline, SystemTime::now()));
                 last_activity = now_act;
-                if silence_is_live(saw_output, grew, files) {
+                if silence_is_live(saw_output, grew, files, evidence, wakeup) {
                     tracing::debug!(
                         provider = %provider.name,
                         run_id,
-                        "heartbeat silence; process tree or worktree still active"
+                        evidence,
+                        wakeup,
+                        "heartbeat silence; process tree, worktree, evidence, or wakeup still active"
                     );
                     let _ = db.touch_run(run_id);
                     next_beat = Instant::now() + heartbeat;
@@ -1126,20 +1264,28 @@ os._exit(0)
     #[test]
     fn silence_is_live_needs_output_and_activity() {
         assert!(
-            !silence_is_live(false, true, true),
+            !silence_is_live(false, true, true, true, true),
             "startup timeout is unchanged even if a child exists"
         );
         assert!(
-            silence_is_live(true, true, false),
+            silence_is_live(true, true, false, false, false),
             "descendant CPU/IO extends the heartbeat"
         );
         assert!(
-            silence_is_live(true, false, true),
+            silence_is_live(true, false, true, false, false),
             "worktree file activity extends the heartbeat"
         );
         assert!(
-            !silence_is_live(true, false, false),
-            "true CLI hang still stalls"
+            silence_is_live(true, false, false, true, false),
+            "evidence-dir writes extend the heartbeat"
+        );
+        assert!(
+            silence_is_live(true, false, false, false, true),
+            "a pending ScheduleWakeup extends the heartbeat"
+        );
+        assert!(
+            !silence_is_live(true, false, false, false, false),
+            "true CLI hang still stalls when nothing is configured and no wakeup is pending"
         );
     }
 
@@ -1227,6 +1373,63 @@ os._exit(0)
             !worktree_touched_since(dir.path(), future),
             ".atr/ writes are atr's own and must not look like agent work"
         );
+    }
+
+    #[test]
+    fn evidence_dir_mtime_counts_and_missing_dir_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = SystemTime::now() - Duration::from_secs(2);
+        let evidence = dir.path().join("lane");
+        std::fs::create_dir_all(evidence.join("shots")).unwrap();
+        std::fs::write(evidence.join("shots").join("log.txt"), "maestro\n").unwrap();
+        let roots = [evidence.clone()];
+        assert!(paths_touched_since(&roots, before));
+        let future = SystemTime::now() + Duration::from_secs(60);
+        assert!(!paths_touched_since(&roots, future));
+        assert!(!paths_touched_since(&[dir.path().join("missing")], before));
+    }
+
+    #[test]
+    fn schedule_wakeup_holds_until_delay_plus_grace_and_other_tools_clear() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"waiting"},{"type":"tool_use","name":"ScheduleWakeup","input":{"delaySeconds":1560}}]}}"#;
+        match note_schedule_wakeup(line, now) {
+            WakeNote::Until(until) => {
+                assert_eq!(until, now + Duration::from_secs(1560) + WAKEUP_GRACE);
+            }
+            other => panic!("expected hold, got {other:?}"),
+        }
+        let snake = r#"{"type":"tool_use","name":"ScheduleWakeup","input":{"delay_seconds":90}}"#;
+        assert!(matches!(
+            note_schedule_wakeup(snake, now),
+            WakeNote::Until(_)
+        ));
+        let stop = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"ScheduleWakeup","input":{"stop":true}}]}}"#;
+        assert_eq!(note_schedule_wakeup(stop, now), WakeNote::Clear);
+        let bash = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"true"}}]}}"#;
+        assert_eq!(note_schedule_wakeup(bash, now), WakeNote::Clear);
+        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"still waiting"}]}}"#;
+        assert_eq!(note_schedule_wakeup(text, now), WakeNote::Unchanged);
+        assert_eq!(note_schedule_wakeup("not-json", now), WakeNote::Unchanged);
+
+        let until = now + Duration::from_secs(1800);
+        let deadline = now + Duration::from_secs(600);
+        assert!(wakeup_covers(
+            until,
+            deadline,
+            now + Duration::from_secs(100)
+        ));
+        assert!(
+            !wakeup_covers(until, deadline, now + Duration::from_secs(600)),
+            "the run wall-clock cap ends the hold"
+        );
+        let short = now + Duration::from_secs(30);
+        let long_deadline = now + Duration::from_secs(3600);
+        assert!(!wakeup_covers(
+            short,
+            long_deadline,
+            now + Duration::from_secs(30)
+        ));
     }
 
     #[test]

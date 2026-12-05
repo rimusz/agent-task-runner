@@ -381,6 +381,7 @@ fn tool_schema(name: &str) -> Value {
                 "run_timeout": {"type": "string", "description": "Per-task run wall-clock cap (90m, 3h). Empty inherits provider/label/default."},
                 "stall_resumes": {"type": "integer", "description": "Per-task same-session resume budget after a cap or stall"},
                 "overflow_on_cap": {"type": "boolean", "description": "Overflow to another provider when the run cap is exhausted"},
+                "liveness_paths": {"type": "array", "items": {"type": "string"}, "description": "Evidence directories whose writes count as heartbeat liveness. Overrides [labels] and global liveness_paths."},
                 "hint": {"type": "string"},
                 "idempotency_key": {"type": "string", "description": "Optional. Same key + same request returns the existing task; same key + different body/files is a conflict."},
                 "files": {
@@ -537,6 +538,19 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
+fn arg_liveness_paths(args: &Value) -> String {
+    match args.get("liveness_paths") {
+        Some(Value::Array(a)) => crate::config::normalize_liveness_list(
+            &a.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Some(Value::String(s)) => crate::config::normalize_liveness_list(s),
+        _ => String::new(),
+    }
+}
+
 fn arg_str(args: &Value, keys: &[&str]) -> Option<String> {
     for k in keys {
         if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
@@ -642,6 +656,7 @@ fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok()),
             overflow_on_cap: args.get("overflow_on_cap").and_then(|v| v.as_bool()),
+            liveness_paths: arg_liveness_paths(args),
             files,
             idempotency_key: arg_str(args, &["idempotency_key", "idempotencyKey"]),
             repo_named_prefix: true,

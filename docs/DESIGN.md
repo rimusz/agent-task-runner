@@ -334,8 +334,10 @@ and `atr doctor` warns.
 
 `[provider.health]`: no first stdout within `startup_timeout` is Unavailable
 (handoff, no resume). After output, no event for `heartbeat_timeout` is a
-stall **unless** the process tree still shows CPU/IO or the worktree has
-recent file mtimes (long-running children the agent started). Then atr
+stall **unless** the process tree still shows CPU/IO, the worktree has
+recent file mtimes, a configured `liveness_paths` directory does (task >
+label > global), or Claude Code's last tool is a pending `ScheduleWakeup`
+(delay plus 2 minutes, capped by `run_timeout`). Then atr
 extends the heartbeat instead of killing. Timeout is per provider
 (`heartbeat_timeout` or `[provider.health] heartbeat_timeout`); there is no
 per-task override. A real stall resumes up to `stall_resumes`, then handoff

@@ -191,6 +191,26 @@ struct TaskIn {
     stall_resumes: Option<u32>,
     #[serde(default)]
     overflow_on_cap: Option<bool>,
+    /// Evidence dirs for heartbeat liveness. A string (comma/newline) or a list.
+    #[serde(default, deserialize_with = "de_path_list")]
+    liveness_paths: String,
+}
+
+fn de_path_list<'de, D>(d: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => String::new(),
+        Some(OneOrMany::One(s)) => crate::config::normalize_liveness_list(&s),
+        Some(OneOrMany::Many(v)) => crate::config::normalize_liveness_list(&v.join("\n")),
+    })
 }
 
 fn de_labels<'de, D>(d: D) -> std::result::Result<String, D::Error>
@@ -296,6 +316,7 @@ async fn create_task(
             run_timeout: payload.run_timeout.unwrap_or_default(),
             stall_resumes: payload.stall_resumes,
             overflow_on_cap: payload.overflow_on_cap,
+            liveness_paths: payload.liveness_paths,
             files,
             idempotency_key,
             repo_named_prefix: false,

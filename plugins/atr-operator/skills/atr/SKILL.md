@@ -287,7 +287,7 @@ Opt-in (`[hub] enabled = true`, off by default). One atr (the hub) assigns GitHu
 | `atr submit` does nothing | `atr serve` (or the user service) not running. `/status`. |
 | Task `held` | An `after:` dependency failed or is gone. `atr retry <key>` clears the hold. |
 | Queued with retry time | Transient provider error (overloaded / 429 / 5xx / 408). Wait, or `atr retry <key>`. `[retry]` in CONFIG.md. |
-| Stalled while tests/builds still ran | Heartbeat treats descendant CPU/IO and worktree file writes as live. Same-session stall retry keeps the worktree (no reset). Raise `[[provider]] heartbeat_timeout` if needed. |
+| Stalled while tests/builds still ran | Heartbeat treats descendant CPU/IO, worktree writes, `liveness_paths` evidence dirs (task > label > global), and a pending Claude `ScheduleWakeup` as live. Same-session stall retry keeps the worktree (no reset). Raise `[[provider]] heartbeat_timeout` if needed. |
 | Telegram `stalled … (CLI hang / heartbeat)` but the CLI was still working | Older builds mislabeled a `run_timeout` cap (default 90m) as a stall. Cap alerts are now `cap reached …` (reason `wall_clock_cap`, not `limit`). A pinned provider does not overflow unless `overflow_on_cap`. Set `[labels.proof] run_timeout = "3h"` / `stall_resumes = 4`, or `atr add --run-timeout 3h --stall-resumes 4 --labels proof`. Real hangs still use the stall text. |
 | Result `interrupted by atr restart; resuming` | Serve restarted mid-turn; the task is queued again once. A second death is `needs_attention` (`[selfheal]`). `[restart]` / `[selfheal]` in CONFIG.md. |
 | Task `running` with no CLI | Self-heal re-queues once, then `needs_attention`. `atr selfheal status`. Live PIDs are not killed. |

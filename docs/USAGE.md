@@ -298,6 +298,8 @@ MCP `add_task` takes the same `provider` and `model` arguments. On GitHub, add t
 
 Long proofs can also set a per-task run wall-clock cap and same-session resume budget (`--run-timeout`, `--stall-resumes`, `--overflow-on-cap`, `--labels`, or HTTP/MCP `run_timeout` / `stall_resumes` / `overflow_on_cap` / `labels`). Those override `[labels.<name>]`, which override `[[provider]] run_timeout` / `stall_resumes`. A pinned provider does not overflow when the cap is exhausted unless overflow is allowed. See [CONFIG.md](CONFIG.md#run-wall-clock-cap).
 
+`--liveness-path PATH` (repeatable) names evidence directories outside the worktree. Writes there count as heartbeat liveness and override `[labels.<name>] liveness_paths`, which override the global `liveness_paths` list. See [CONFIG.md](CONFIG.md#heartbeat-and-stalls).
+
 Validation at intake:
 
 - The provider must be a configured `[[provider]]` name.

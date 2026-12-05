@@ -291,8 +291,11 @@ quota with a reset already handled by `quota.rs`, and task-logic failures
 (`needs_attention`, tests failed) skip this path.
 Stall hangs still use `[[provider]].health.stall_resumes`. A stall retry
 reuses the same worktree without checkout/reset. Heartbeat silence is not a
-stall while the CLI process tree is still burning CPU/IO or the worktree is
-being written (a detached test driver counts). The per-run wall-clock cap
+stall while the CLI process tree is still burning CPU/IO, the worktree is
+being written, a configured `liveness_paths` evidence directory has a newer
+file, or Claude Code's last tool event is a pending `ScheduleWakeup` (until
+its delay plus 2 minutes, never past `run_timeout`). A detached test driver
+counts. The per-run wall-clock cap
 (`[[provider]] run_timeout`, default `90m`) is a different event: outcome
 `run_timeout`, Telegram `cap reached …`, skip reason `wall_clock_cap`. It
 does not mark the provider degraded or cooling, and a pinned provider does

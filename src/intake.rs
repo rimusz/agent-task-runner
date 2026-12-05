@@ -62,6 +62,8 @@ pub struct CreateIn {
     pub labels: String,
     /// Per-task `run_timeout` override. Empty = inherit.
     pub run_timeout: String,
+    /// Per-task evidence dirs (newline or comma list). Empty = inherit.
+    pub liveness_paths: String,
     pub stall_resumes: Option<u32>,
     pub overflow_on_cap: Option<bool>,
     pub files: Vec<AttachFile>,
@@ -432,7 +434,19 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         },
         spec.model.as_deref(),
     ) {
-        Ok(o) => o,
+        Ok(o) => {
+            let paths = crate::config::normalize_liveness_list(&spec.liveness_paths);
+            if !paths.is_empty() {
+                if let Err(e) = shared.db.set_liveness_paths(&key, &paths) {
+                    remove_attachments(&cfg.state_db, &key);
+                    if let Some(id_key) = spec.idempotency_key.as_deref() {
+                        let _ = shared.db.delete_idempotency(id_key);
+                    }
+                    return Err(CreateError::Internal(e));
+                }
+            }
+            o
+        }
         Err(e) => {
             remove_attachments(&cfg.state_db, &key);
             if let Some(id_key) = spec.idempotency_key.as_deref() {
@@ -612,6 +626,10 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     }
     if !spec.run_timeout.trim().is_empty() {
         put(&mut h, b"run_timeout", spec.run_timeout.trim().as_bytes());
+    }
+    let live = crate::config::normalize_liveness_list(&spec.liveness_paths);
+    if !live.is_empty() {
+        put(&mut h, b"liveness_paths", live.as_bytes());
     }
     if let Some(n) = spec.stall_resumes {
         put(&mut h, b"stall_resumes", n.to_string().as_bytes());

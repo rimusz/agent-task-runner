@@ -124,6 +124,10 @@ pub struct RawConfig {
     /// overflow only if the task did not pin a provider.
     #[serde(default)]
     pub overflow_on_cap: Option<bool>,
+    /// Extra directories whose file mtimes count as heartbeat liveness
+    /// (evidence outside the git worktree). Empty = worktree + process tree only.
+    #[serde(default)]
+    pub liveness_paths: Vec<String>,
     /// Per-label overrides (`[labels.proof]`) for the run wall-clock cap.
     #[serde(default)]
     pub labels: BTreeMap<String, RawLabelPolicy>,
@@ -746,6 +750,10 @@ pub struct RawLabelPolicy {
     /// Agent Tincan teammate for tasks with this label (`[notify.tincan]`).
     #[serde(default)]
     pub notify_agent: String,
+    /// Evidence dirs for heartbeat liveness. `None` = inherit global.
+    /// `Some([])` clears the global list for this label.
+    #[serde(default)]
+    pub liveness_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -820,6 +828,8 @@ pub struct Config {
     pub selfheal: SelfhealConfig,
     /// Omit = overflow on cap only when the task did not pin a provider.
     pub overflow_on_cap: Option<bool>,
+    /// Global evidence dirs for heartbeat liveness (`liveness_paths`).
+    pub liveness_paths: Vec<PathBuf>,
     /// `[labels.<name>]` overrides. Lookup is case-insensitive on the name.
     pub labels: BTreeMap<String, LabelPolicy>,
     /// Keys in the file this binary does not know (ignored; `atr doctor` warns).
@@ -1294,6 +1304,8 @@ pub struct LabelPolicy {
     pub stall_resumes: Option<u32>,
     pub overflow_on_cap: Option<bool>,
     pub notify_agent: Option<String>,
+    /// `None` = inherit. `Some` replaces the global list (including empty).
+    pub liveness_paths: Option<Vec<PathBuf>>,
 }
 
 /// Resolved run-cap policy for one task on one provider.
@@ -1686,7 +1698,25 @@ fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<LabelPolicy> {
         stall_resumes: raw.stall_resumes,
         overflow_on_cap: raw.overflow_on_cap,
         notify_agent,
+        liveness_paths: raw.liveness_paths.as_ref().map(|v| expand_path_list(v)),
     })
+}
+
+/// Split a task/CLI path list on newlines or commas. `~` expands at resolve time.
+pub fn normalize_liveness_list(raw: &str) -> String {
+    raw.split(['\n', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn expand_path_list(raw: &[String]) -> Vec<PathBuf> {
+    raw.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(expand_path)
+        .collect()
 }
 
 fn default_tincan_bin() -> String {
@@ -3477,6 +3507,7 @@ impl Config {
                 out
             },
             overflow_on_cap: raw.overflow_on_cap,
+            liveness_paths: expand_path_list(&raw.liveness_paths),
             labels: {
                 let mut out = BTreeMap::new();
                 for (name, raw_p) in raw.labels {
@@ -3528,8 +3559,30 @@ impl Config {
             if out.notify_agent.is_none() {
                 out.notify_agent = p.notify_agent.clone();
             }
+            if out.liveness_paths.is_none() {
+                out.liveness_paths = p.liveness_paths.clone();
+            }
         }
         out
+    }
+
+    /// Evidence directories whose writes count as heartbeat liveness.
+    /// Precedence matches `run_timeout`: task > first matching label > global.
+    /// An empty task column inherits. A label `liveness_paths = []` clears global.
+    pub fn liveness_paths_for(&self, task: &crate::db::Task) -> Vec<PathBuf> {
+        let raw = task.liveness_paths.trim();
+        if !raw.is_empty() {
+            return expand_path_list(
+                &normalize_liveness_list(raw)
+                    .split('\n')
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if let Some(paths) = self.label_policy(&task.labels).liveness_paths {
+            return paths;
+        }
+        self.liveness_paths.clone()
     }
 
     /// Task > label > global / provider default.
@@ -5104,5 +5157,41 @@ stall_resumes = 9
         let p = cfg.label_policy("for:atr,PROOF,later");
         assert_eq!(p.run_timeout, Some(Duration::from_secs(3 * 3600)));
         assert_eq!(p.stall_resumes, Some(4));
+    }
+
+    #[test]
+    fn liveness_paths_precedence_is_task_then_label_then_global() {
+        let cfg = cap_cfg(
+            r#"
+liveness_paths = ["~/nixer-qa", ""]
+[labels.proof]
+liveness_paths = ["/evidence/proof"]
+[labels.clear]
+liveness_paths = []
+"#,
+        );
+        let global = cfg.liveness_paths_for(&cap_task("", ""));
+        assert_eq!(global.len(), 1);
+        assert!(global[0].ends_with("nixer-qa"));
+
+        let from_label = cfg.liveness_paths_for(&cap_task("proof", ""));
+        assert_eq!(
+            from_label,
+            vec![std::path::PathBuf::from("/evidence/proof")]
+        );
+
+        let mut task = cap_task("proof", "");
+        task.liveness_paths = "/task/ev, /other".into();
+        let from_task = cfg.liveness_paths_for(&task);
+        assert_eq!(
+            from_task,
+            vec![
+                std::path::PathBuf::from("/task/ev"),
+                std::path::PathBuf::from("/other")
+            ]
+        );
+
+        let cleared = cfg.liveness_paths_for(&cap_task("clear", ""));
+        assert!(cleared.is_empty(), "label empty list clears global");
     }
 }

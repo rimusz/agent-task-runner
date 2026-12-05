@@ -143,6 +143,10 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
+        /// Evidence directory whose writes count as heartbeat liveness.
+        /// Repeat the flag. Overrides `[labels]` and global `liveness_paths`.
+        #[arg(long = "liveness-path", value_name = "PATH")]
+        liveness_paths: Vec<String>,
     },
     /// One-shot in-process turn for CI and scripts (`atr serve` is not required).
     /// Never opens the interactive TUI.
@@ -919,6 +923,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             run_timeout,
             stall_resumes,
             overflow_on_cap,
+            liveness_paths,
         } => {
             let needs = atr::task::parse_needs(&needs)?;
             let text = if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
@@ -1000,6 +1005,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 )?;
                 println!("{key}");
                 eprintln!("arms: {}", keys.join(", "));
+                let paths = atr::config::normalize_liveness_list(&liveness_paths.join("\n"));
+                if !paths.is_empty() {
+                    shared.db.set_liveness_paths(&key, &paths)?;
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             let auth = atr::mcp::auth_header(&cfg.mcp);
@@ -1023,6 +1032,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 run_timeout.as_deref(),
                 stall_resumes,
                 overflow_on_cap,
+                &liveness_paths,
             ) {
                 println!("{key}");
                 return Ok(match status {
@@ -1059,6 +1069,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
                 model.as_deref(),
             )?;
+            let paths = atr::config::normalize_liveness_list(&liveness_paths.join("\n"));
+            if !paths.is_empty() {
+                shared.db.set_liveness_paths(&key, &paths)?;
+            }
             println!("{key}");
             match outcome {
                 SubmitOutcome::Accepted => Ok(ExitCode::SUCCESS),
@@ -1762,6 +1776,7 @@ fn http_create(
     run_timeout: Option<&str>,
     stall_resumes: Option<u32>,
     overflow_on_cap: Option<bool>,
+    liveness_paths: &[String],
 ) -> Result<u16> {
     let url = format!("http://{listen}/tasks");
     let mut payload = serde_json::json!({
@@ -1805,6 +1820,9 @@ fn http_create(
     }
     if let Some(v) = overflow_on_cap {
         payload["overflow_on_cap"] = serde_json::Value::Bool(v);
+    }
+    if !liveness_paths.is_empty() {
+        payload["liveness_paths"] = serde_json::json!(liveness_paths);
     }
     if let Some(spec) = output_spec {
         if output == "webhook" {
@@ -1933,6 +1951,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 None,
                 None,
                 None,
+                &[],
             ) {
                 println!("{key}");
                 return Ok(match status {
