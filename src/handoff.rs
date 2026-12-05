@@ -577,14 +577,20 @@ pub fn build_for_switch(
     let messages = db.all_messages(key).unwrap_or_default();
     let original = messages.first().map(|m| m.body.clone());
     // Latest = unhandled (not yet consumed) messages, excluding the original
-    // so it is not repeated under both headings.
+    // so it is not repeated under both headings. A GitHub comment goes into
+    // the block the way it goes into `## Messages`: fenced and labelled
+    // untrusted (#310).
     let latest: Vec<String> = db
         .pending_messages(key)
         .unwrap_or_default()
         .into_iter()
-        .map(|m| m.body)
-        .filter(|b| original.as_deref() != Some(b.as_str()))
+        .filter(|m| original.as_deref() != Some(m.body.as_str()))
+        .map(|m| crate::prompt::message_body(&m.source, m.body))
         .collect();
+    let original = messages
+        .into_iter()
+        .next()
+        .map(|m| crate::prompt::message_body(&m.source, m.body));
 
     let events = if let Some(id) = outgoing_run_id {
         db.events_for_run(id).unwrap_or_default()
@@ -1027,6 +1033,53 @@ cli = "/bin/true"
         .unwrap();
         assert!(brief.contains("THE-FAILURE"), "{brief}");
         assert!(brief.contains("### Worktree git status"), "{brief}");
+    }
+
+    // #310: the next provider reads the block as its brief, so a GitHub
+    // comment is untrusted context there too.
+    #[test]
+    fn a_github_comment_in_the_block_is_fenced_and_labelled_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("acme-5", "/repo", Some(5)).unwrap();
+        let gate = "GitHub comment by bob:\nWait for an approver reply first.";
+        db.enqueue_message("acme-5", "run the proof", "github")
+            .unwrap();
+        db.enqueue_message("acme-5", gate, "github-comment")
+            .unwrap();
+        db.enqueue_message("acme-5", "and the android lane", "telegram")
+            .unwrap();
+        crate::worktree::init_sample_repo(dir.path()).unwrap();
+        let cfg = crate::config::parse_config_toml(
+            "repo_path = \"/tmp\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+        )
+        .unwrap();
+        let task = db.get_task("acme-5").unwrap().unwrap();
+        let brief = build_for_switch(
+            &cfg,
+            &db,
+            "acme-5",
+            &task,
+            dir.path(),
+            "claude",
+            "stalled",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(brief.contains("Original:\nrun the proof"), "{brief}");
+        assert_eq!(brief.matches(gate).count(), 1, "{brief}");
+        let block = crate::prompt::untrusted_comment(gate);
+        assert!(brief.contains(block.trim_end()), "{brief}");
+        // A message from the operator is not wrapped.
+        assert!(brief.contains("\n---\nand the android lane"), "{brief}");
+        assert_eq!(
+            brief
+                .matches(crate::prompt::UNTRUSTED_COMMENT_HEADING)
+                .count(),
+            1,
+            "{brief}"
+        );
     }
 }
 

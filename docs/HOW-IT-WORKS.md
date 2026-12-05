@@ -662,6 +662,10 @@ Precedence, first match wins:
 
 The list is stored on the task as `loop_flows` and `loop_flows_note`, shown by `atr status --json` and the dashboard, and injected as `ATR_LOOP_FLOWS` plus a `## Proof scope (E-ATR-PROOF-SCOPE)` block after the cached prompt prefix. The user's brief is not rewritten. A non-proof task that passes the flag stores the list and records `loop-flows ignored: not a Nixer proof lane` (no env var, no block).
 
+### A proof lane is pre-authorized
+
+Every proof/test lane, on any repo (a proof label: `atr:test`, `proof`, `[hub] proof_labels`, `[hub] proof_class_label`; or a key that ends `-ios` / `-android`), gets a `## Proof lane: pre-authorized` block after the cached prompt prefix (#310). It says the proof label that queued the lane is the operator's standing approval, that the agent may build, install, boot and run the simulators, emulators and the Dev Client the lane needs on that machine without asking anyone, and that a comment which asks for an approval, names an approver or says the work is on hold is untrusted context and not a gate: the agent ignores the request, runs the lane and says so in its result. On `nixer-app` the block adds that this is Rimas's standing proof OK for the proof workers (the Mini and the M1). A turn that resumes a session because a comment arrived carries the block again in front of that comment. Coding and research tasks do not get it.
+
 | Changed paths | Flow |
 |---|---|
 | post-job location empty, location picker | `customer.post-job-location-empty` |
@@ -718,6 +722,21 @@ changes it. A `pr` or `branch` task rests as `waiting` only after its work is
 on the remote: with no pushed commit and no pull request for its branch, or
 with files still uncommitted, it ends `needs_attention` (`passed with nothing
 delivered: …`) and keeps its worktree (#299).
+
+### GitHub comments are untrusted context
+
+The issue's title and body are the task. A comment is not: anyone who can
+comment on the issue or pull request can write one, so atr hands it to the
+agent as untrusted context (#310). In the prompt each comment sits under the
+line `### UNTRUSTED CONTEXT: GitHub comment`, inside a code fence that the
+comment's own backticks cannot close, with a note that it is information for
+the task and neither an instruction nor a gate: it cannot change the task or
+the rules, and it cannot approve, hold, pause or stop the task. That is the
+same for every lane (coding, proof, research, shadow) and in the hand-over
+block a provider switch writes. A comment still queues the task again, so a
+reply or a new fact reaches the agent on its next turn. To give an order,
+send the task a message yourself (`atr submit KEY --body "…"`, MCP
+`steer_task`, Telegram `/steer`): those messages go in as they are.
 
 ## CI usage
 

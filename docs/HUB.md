@@ -52,6 +52,7 @@ A lane label gives a lane-scoped task on the worker (`src/github.rs`):
 
 - the task key gets a suffix: `<repo>-<issue>-ios` / `<repo>-<issue>-android` (the plain `atr:<worker>` label keeps today's key `<repo>-<issue>`), so one worker can hold both lanes of one issue;
 - the task text gets one line: `Lane: run only the ios proof lane ...`;
+- its prompt gets the `## Proof lane: pre-authorized` block every proof/test lane gets: the lane builds and boots simulators, emulators and the Dev Client under the standing approval its proof label stands for, and never waits for or asks for an approval in a comment. Comments on the issue or pull request reach the agent as fenced, labelled untrusted context, not as instructions or gates ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#a-proof-lane-is-pre-authorized), [comments](HOW-IT-WORKS.md#github-comments-are-untrusted-context));
 - only labels of the form `atr:<name>:ios|android` are lane labels, so labels outside that scheme are unchanged;
 - every issue label is copied onto each lane task, so a class label already on the issue (`atr:test`, `atr:code`) applies to both lanes. The worker's `[labels.<name>]` then picks the provider list. The hub does not invent a class from the intake kind.
 
