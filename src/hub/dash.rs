@@ -341,11 +341,17 @@ pub fn unplaced_reason(reason: &str) -> String {
             .and_then(|x| x.strip_prefix(" ("))
             .and_then(|x| x.strip_suffix(')'))
     };
+    // The page says "machine" for what the hub's own words call a worker.
+    let words = |inner: &str| {
+        inner
+            .replace("this worker's", "this machine's")
+            .replace("this worker", "this machine")
+    };
     if let Some(inner) = inner(super::placement::NO_TAKER) {
-        return format!("no machine can take it: {inner}");
+        return format!("no machine can take it: {}", words(inner));
     }
     match inner("no worker under limits") {
-        Some(inner) => format!("no machine can take it yet: {inner}"),
+        Some(inner) => format!("no machine can take it yet: {}", words(inner)),
         None if r.is_empty() => "no machine can take it yet".into(),
         None => r.to_string(),
     }

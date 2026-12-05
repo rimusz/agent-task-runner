@@ -975,6 +975,22 @@ fn wording_helpers() {
         "no worker under limits (m1: busy (coding))"
     ));
     assert_eq!(unplaced_reason("something else"), "something else");
+    // #306: what each machine lacks, as the hub recorded it, in the page's
+    // own word for a worker.
+    assert_eq!(
+        unplaced_reason(
+            "no worker can take it (mini: needs android, this worker has none; \
+             m1: needs ios, which is not in this worker's capabilities; \
+             rsmbp: draining (does not watch atr:rsmbp:ios or atr:rsmbp:android on acme/app))"
+        ),
+        "no machine can take it: mini: needs android, this machine has none; \
+         m1: needs ios, which is not in this machine's capabilities; \
+         rsmbp: draining (does not watch atr:rsmbp:ios or atr:rsmbp:android on acme/app)"
+    );
+    assert_eq!(
+        unplaced_reason("no worker under limits (mini: no free testing slot (0 of 2 free))"),
+        "no machine can take it yet: mini: no free testing slot (0 of 2 free)"
+    );
 
     assert_eq!(
         event_text("cycle_expired", ""),

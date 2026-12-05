@@ -439,6 +439,25 @@ pub fn room_from_status_slots(slots: Option<&serde_json::Value>) -> SlotRoom {
     }
 }
 
+/// The caps themselves from a worker `/status` `host.slots` object: each
+/// `max`, with `u32::MAX` for a cap that is unset (0) or not reported.
+pub fn max_from_status_slots(slots: Option<&serde_json::Value>) -> SlotRoom {
+    let max = |key: &str| {
+        slots
+            .and_then(|s| s.get(key))
+            .and_then(|o| o.get("max"))
+            .and_then(|v| v.as_u64())
+            .filter(|m| *m > 0)
+            .map_or(u32::MAX, |m| m as u32)
+    };
+    SlotRoom {
+        testing: max("testing"),
+        coding: max("coding"),
+        research: max("research"),
+        total: max("total"),
+    }
+}
+
 /// Count one hub lane the worker has not started yet against its free room.
 pub fn reserve_kind(room: &mut SlotRoom, kind: &str) {
     let sub = |n: &mut u32| *n = n.saturating_sub(1);

@@ -162,6 +162,32 @@ laptop that only works 09:00-18:00).
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
+### What a waiting reason says per worker
+
+Each worker in the line has one reason: the condition that keeps it out of
+this task, with the numbers the hub decided on. A worker that is out
+altogether says its state; a worker that is up says what it lacks.
+
+| Reason | What it means |
+|---|---|
+| `disabled`, `draining`, `outside its daytime window`, `unreachable`, `GitHub auth failing`, `GitHub intake off`, `intake paused`, `runner lock held`, `host gate (load or memory)` | The worker's state. It takes nothing for now. |
+| `projected load 1.10/core > 0.85`, `projected memory … MiB < … MiB`, `heavy runs full (2/2)` | Adding this task would put it over a limit ([Compute-aware placement](#compute-aware-placement)). |
+| `busy (coding)` | It runs or holds a coding task. Said for a coding issue only: a proof lane and research still go to a worker that codes. |
+| `busy (proof lane)` | It runs or holds a proof lane. Said for coding and proof issues; research runs beside it. |
+| `no free testing slot (0 of 2 free)`, `no free coding slot (0 of 1 free)`, `no free research slot (0 of 1 free)` | That task cap of the worker (`[host] max_testing`, `max_coding`, `max_research`) is full: free and cap, from its `host.slots`. `…, 1 handed over and not started yet` counts lanes the hub gave it that it has not started, which its own count does not show yet. |
+| `no free slot (0 of 2 free in total)` | The type cap has room, `[host] max_total` has none. Research does not use the total. |
+| `needs android, this worker has none` (or `ios`) | A proof needs an iOS lane and an Android lane. This worker's `/status` says `capabilities.android = false`: it finds no `adb` (for `ios`: `xcrun simctl help` fails there). The worker may be idle with every slot free and still be no help when no other worker has that platform either. |
+| `needs android, which is not in this worker's capabilities` | The hub's own `[[worker]] capabilities` leaves the platform out. |
+| `needs ios and android, this worker has neither` | It reports neither platform. |
+| `does not watch atr:<name>:android on owner/repo` | It has the platform; its `[[repo]] label` list lacks that lane label ([below](#which-worker-can-take-a-repo)). |
+| `needs android, this worker has none, and no free testing slot (0 of 1 free)` | It could take the other lane, and has no room for that one either. |
+| `room for one proof lane only (testing slots: 1 of 2 free)` / `(both: projected load 0.90/core > 0.85)` | It has both platforms and room for one lane, and no other worker can take the second. |
+| `draining (does not watch atr:<name>:ios or atr:<name>:android on owner/repo)` | An operator took the worker out, and it would not take this repo's work anyway: ending the drain alone does not place the issue. |
+
+Up to 0.1.77 every worker that was up and idle and still could not take the
+task read `no free slot or lane`, whatever it lacked, beside a worker list
+that showed its slots free.
+
 ## Which worker can take a repo
 
 Two rules decide which workers are candidates for an issue of one repo. Both
@@ -179,11 +205,17 @@ worker's `/status` and skips one that would never start it:
 | that row is disabled | `its [[repo]] for owner/repo is disabled` |
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
-A proof worker that watches only one lane label gets only that lane. A worker
+A proof worker that watches only one lane label gets only that lane, and one
+that watches neither says both in one part (`does not watch atr:<name>:ios or
+atr:<name>:android on owner/repo`). A worker
 whose `/status` has no `repos` list (older atr) is trusted as configured. A
-worker that is draining, over its limits or has GitHub intake off still says
+worker that is over its limits or has GitHub intake off still says
 `has no [[repo]] for owner/repo` (or `does not watch …`) for a repo it could
-never take, not its passing state. The
+never take, not its passing state. A worker an operator took out (`draining`,
+`disabled`) keeps that word in front and adds the rest in brackets: `draining
+(has no [[repo]] for owner/repo)`. `draining` is what `atr worker list` and
+the dashboard show for that machine, and the brackets say that ending the
+drain would not make it take the repo. The
 reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
 limits (rsmbp: GitHub intake off; …)`), in `hub_placement` on the hub's
 `/status`, on the hub dashboard and in the hub's log. Before this
@@ -195,8 +227,12 @@ instead of `no worker under limits (…)`: every worker is out for a reason that
 needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
 `GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
 …`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
-only busy, over a limit, behind a runner lock, short of provider quota or
-outside its daytime window keeps the old start. The hub dashboard counts the
+only busy, over a limit, out of free slots, behind a runner lock, short of
+provider quota or outside its daytime window keeps the old start. A proof
+needs a worker for each platform, so its wait also starts `no worker can take
+it` when one platform has no worker left: every worker is out for such a
+reason or does not have it (`needs android, this worker has none`), however
+idle the others are. The hub dashboard counts the
 first kind as a problem (`Needs attention`, `1 issue cannot be taken by any
 machine: …`); it also counts a `Limited` machine (GitHub intake off) as one.
 
