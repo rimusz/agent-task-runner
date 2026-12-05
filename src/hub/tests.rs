@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 mod closed;
 mod delivery;
+mod reasons;
 mod wait_log;
 
 // ---- pure decisions -------------------------------------------------
@@ -2824,7 +2825,7 @@ fn placement_holds_when_every_worker_would_go_over_its_limits() {
     let names = ["mini", "m1"];
     placement::constrain(&mut views, &names, REPO, &IntakeKind::Coding, &hub);
     assert_eq!(decide(&IntakeKind::Coding, &views), Decision::Wait);
-    let why = placement::wait_reason(&views, &names);
+    let why = placement::wait_reason(&views, &names, &IntakeKind::Coding);
     assert!(why.starts_with("no worker under limits ("), "{why}");
     assert!(
         why.contains("mini: projected load 2.50/core > 0.85"),
@@ -2915,7 +2916,7 @@ fn placement_respects_allowed_workers_and_time_windows() {
     // The laptop, which may take it, is named with its reason; the two the
     // allow lists keep off this repo's coding work close the line together.
     assert_eq!(
-        placement::wait_reason(&v, &names),
+        placement::wait_reason(&v, &names, &IntakeKind::Coding),
         "no worker under limits (laptop: outside its daytime window; \
          not allowed for acme/nixer-app coding: mini, m1)"
     );
@@ -2939,7 +2940,7 @@ fn wait_reason_names_the_allowed_workers_not_a_passing_state_of_the_others() {
         ];
         placement::constrain(&mut v, &names, repo, &IntakeKind::Coding, &hub);
         assert_eq!(decide(&IntakeKind::Coding, &v), Decision::Wait);
-        placement::wait_reason(&v, &names)
+        placement::wait_reason(&v, &names, &IntakeKind::Coding)
     };
     let draining = worker("mini", "drain = true");
     let idle = status(&[], vec![]);
@@ -2977,7 +2978,7 @@ fn wait_reason_names_the_allowed_workers_not_a_passing_state_of_the_others() {
         "{v:?}"
     );
     assert_eq!(
-        placement::wait_reason(&v, &names),
+        placement::wait_reason(&v, &names, &IntakeKind::Coding),
         "no worker under limits (not allowed for acme/alpha coding: mini, m1)"
     );
 }
@@ -3210,15 +3211,18 @@ fn a_wait_nobody_can_end_by_waiting_says_no_worker_can_take_it() {
             view(&worker("mini", "drain = true"), Some(&idle), noon),
             view(&m1, st, noon),
         ];
-        assert!(placement::nobody_can_take(&v), "{why}: {v:?}");
+        assert!(
+            placement::nobody_can_take(&v, &IntakeKind::Coding),
+            "{why}: {v:?}"
+        );
         assert_eq!(
-            placement::wait_line(&v, &names),
+            placement::wait_line(&v, &names, &IntakeKind::Coding),
             format!("no worker can take it (mini: draining; m1: {why})")
         );
     }
     let v = vec![view(&worker("mini", "enabled = false"), Some(&idle), noon)];
     assert_eq!(
-        placement::wait_line(&v, &["mini"]),
+        placement::wait_line(&v, &["mini"], &IntakeKind::Coding),
         "no worker can take it (mini: disabled)"
     );
 
@@ -3235,8 +3239,11 @@ fn a_wait_nobody_can_end_by_waiting_says_no_worker_can_take_it() {
             view(&worker("mini", "drain = true"), Some(&idle), noon),
             view(w, Some(st), hm),
         ];
-        assert!(!placement::nobody_can_take(&v), "{v:?}");
-        let line = placement::wait_line(&v, &names);
+        assert!(
+            !placement::nobody_can_take(&v, &IntakeKind::Coding),
+            "{v:?}"
+        );
+        let line = placement::wait_line(&v, &names, &IntakeKind::Coding);
         assert!(
             line.starts_with("no worker under limits (mini: draining; m1: "),
             "{line}"
@@ -3251,7 +3258,7 @@ fn a_wait_nobody_can_end_by_waiting_says_no_worker_can_take_it() {
         view(&m1, Some(&off), noon),
     ];
     placement::constrain(&mut v, &names, "acme/alpha", &IntakeKind::Coding, &hub);
-    assert!(placement::nobody_can_take(&v), "{v:?}");
+    assert!(placement::nobody_can_take(&v, &IntakeKind::Coding), "{v:?}");
     let rsmbp = fleet_status("rsmbp", vec![]);
     for label in ["atr:rsmbp", "atr:rsmbp:ios"] {
         let repo = if label.ends_with("ios") {
@@ -3264,15 +3271,18 @@ fn a_wait_nobody_can_end_by_waiting_says_no_worker_can_take_it() {
             avail: Avail::Blocked(gap.clone()),
             ..WorkerView::default()
         }];
-        assert!(placement::nobody_can_take(&v), "{gap}");
+        assert!(placement::nobody_can_take(&v, &IntakeKind::Coding), "{gap}");
     }
     let mut disabled_repo = rsmbp.clone();
     disabled_repo["repos"][0]["enabled"] = json!(false);
     let gap = watch_gap(&disabled_repo, ATR_REPO, "atr:rsmbp").unwrap();
-    assert!(placement::nobody_can_take(&[WorkerView {
-        avail: Avail::Blocked(gap),
-        ..WorkerView::default()
-    }]));
+    assert!(placement::nobody_can_take(
+        &[WorkerView {
+            avail: Avail::Blocked(gap),
+            ..WorkerView::default()
+        }],
+        &IntakeKind::Coding
+    ));
 }
 
 /// #254 through a whole intake pass: what the hub records for the dashboard.
@@ -3535,7 +3545,7 @@ fn a_draining_or_intake_off_worker_is_not_the_reason_for_a_repo_it_never_takes()
     );
 
     // No allow list: what each worker watches decides, and a draining worker
-    // without the repo says that, not "draining".
+    // without the repo says that too, not "draining" alone.
     let r = fleet_rig("");
     let mut cfg = r.cfg.clone();
     cfg.workers[1].drain = true; // m1: has no atr repo at all
@@ -3549,10 +3559,13 @@ fn a_draining_or_intake_off_worker_is_not_the_reason_for_a_repo_it_never_takes()
     );
     r.gh.issue(ATR_REPO, 53, &["atr:code"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    // #306: `draining` stays in front, because that is what the worker list
+    // and the dashboard show for m1; the part in brackets says that ending
+    // the drain would not make it take this repo.
     assert_eq!(
         reason(&r, "acme/agent-task-runner#53"),
         "mini: does not watch atr:mini on acme/agent-task-runner; \
-         m1: has no [[repo]] for acme/agent-task-runner; rsmbp: busy (coding)"
+         m1: draining (has no [[repo]] for acme/agent-task-runner); rsmbp: busy (coding)"
     );
     // The same worker draining for a repo it does watch still reads draining.
     r.gh.issue(REPO, 54, &["atr:code"]);

@@ -1,5 +1,7 @@
 use super::*;
-use crate::slots::{reserve_kind, room_from_status_slots, SlotNeed, SlotRoom};
+use crate::slots::{
+    max_from_status_slots, reserve_kind, room_from_status_slots, SlotNeed, SlotRoom,
+};
 
 // ------------------------------------------------------------- pure logic
 
@@ -15,6 +17,18 @@ pub enum Avail {
     Blocked(String),
 }
 
+/// Why a worker takes no lane of one platform (#306).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneGap {
+    /// The hub's `[[worker]] capabilities` leaves the platform out.
+    NotConfigured,
+    /// The worker's own `/status` says `capabilities.<lane> = false`.
+    NotReported,
+    /// Its `[[repo]]` does not watch the lane label there. The text is the
+    /// one [`watch_gap`] gives.
+    Unwatched(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerView {
     pub avail: Avail,
@@ -22,8 +36,15 @@ pub struct WorkerView {
     pub load: usize,
     pub ios: bool,
     pub android: bool,
+    /// Why `ios` / `android` is false, in the order of
+    /// [`crate::hub_config::LANES`]. `None` for a platform the worker can
+    /// take, and for a worker that is out altogether (`avail` says why).
+    pub lane_gap: [Option<LaneGap>; 2],
     /// Free task-type slots. Unset caps stay unlimited.
     pub slots: SlotRoom,
+    /// The worker's task caps (`host.slots` `max`), for the numbers in a
+    /// wait reason. `u32::MAX` means that cap is unset.
+    pub slot_max: SlotRoom,
     /// Live compute from `/status` (`None` = not reported; not projected).
     pub compute: Option<super::placement::Compute>,
     /// Hub lanes on this worker that have not started yet.
@@ -32,6 +53,8 @@ pub struct WorkerView {
     pub headroom: i64,
     /// Room for two lanes of the task at once (proof on one host).
     pub fits_two: bool,
+    /// The limit two lanes at once would go over, when `fits_two` is false.
+    pub two_why: String,
 }
 
 impl Default for WorkerView {
@@ -41,21 +64,37 @@ impl Default for WorkerView {
             load: 0,
             ios: true,
             android: true,
+            lane_gap: [None, None],
             slots: SlotRoom::unlimited(),
+            slot_max: SlotRoom::unlimited(),
             compute: None,
             pending: super::placement::Pending::default(),
             headroom: 0,
             fits_two: true,
+            two_why: String::new(),
         }
     }
 }
 
 impl WorkerView {
-    fn can(&self, lane: Option<&str>) -> bool {
+    pub(super) fn can(&self, lane: Option<&str>) -> bool {
         match lane {
             Some("ios") => self.ios,
             Some("android") => self.android,
             _ => true,
+        }
+    }
+
+    /// Take the worker out of the lanes of platform `i` (an index into
+    /// [`crate::hub_config::LANES`]). The first reason given is kept: a
+    /// worker without the platform is not also said to miss its label.
+    pub(super) fn close_lane(&mut self, i: usize, why: LaneGap) {
+        match i {
+            0 => self.ios = false,
+            _ => self.android = false,
+        }
+        if let Some(slot) = self.lane_gap.get_mut(i) {
+            slot.get_or_insert(why);
         }
     }
 }
@@ -459,13 +498,16 @@ pub fn view_for(
     }
     // Live capabilities veto the config; an older worker without the field
     // is trusted as configured.
-    let cap = |lane: &str| {
-        w.can(lane)
-            && st
-                .pointer(&format!("/capabilities/{lane}"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
+    let gap = |lane: &str| {
+        if !w.can(lane) {
+            return Some(LaneGap::NotConfigured);
+        }
+        let live = st
+            .pointer(&format!("/capabilities/{lane}"))
+            .and_then(|v| v.as_bool());
+        (live == Some(false)).then_some(LaneGap::NotReported)
     };
+    let lane_gap = [gap("ios"), gap("android")];
     let mut running: Vec<String> = st
         .get("running")
         .and_then(|v| v.as_array())
@@ -511,6 +553,7 @@ pub fn view_for(
         Avail::Free
     };
     let mut slots = room_from_status_slots(st.pointer("/host/slots"));
+    let slot_max = max_from_status_slots(st.pointer("/host/slots"));
     let mut pending = super::placement::Pending::default();
     // A lane the hub already handed over is not in `host.slots` (or the
     // worker's load) until the worker starts it. Count it here so the next
@@ -525,13 +568,16 @@ pub fn view_for(
     WorkerView {
         avail,
         load: running.len().max(inflight.max(0) as usize) + mine.len(),
-        ios: cap("ios"),
-        android: cap("android"),
+        ios: lane_gap[0].is_none(),
+        android: lane_gap[1].is_none(),
+        lane_gap,
         slots,
+        slot_max,
         compute: super::placement::compute_from_status(st),
         pending,
         headroom: 0,
         fits_two: true,
+        two_why: String::new(),
     }
 }
 

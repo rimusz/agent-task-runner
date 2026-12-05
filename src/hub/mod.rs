@@ -20,7 +20,7 @@ pub(crate) use policy::is_proof_key;
 pub use policy::{
     cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_kind,
     lane_outcome_since, parse_proof_lane_key, pick_other, proof_lane_sha_token, verdict, view_for,
-    wake_message, watch_gap, Avail, Decision, LaneOutcome, Pick, ProofLaneKey, WorkerView,
+    wake_message, watch_gap, Avail, Decision, LaneGap, LaneOutcome, Pick, ProofLaneKey, WorkerView,
     NOTHING_DELIVERED,
 };
 use policy::{
@@ -248,7 +248,7 @@ impl Hub<'_> {
             };
             if !matches!(kind, IntakeKind::Proof) {
                 if let Some(why) = watch_gap(st, repo, &w.label) {
-                    v.avail = Avail::Blocked(why);
+                    v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
                 }
                 continue;
             }
@@ -257,17 +257,25 @@ impl Hub<'_> {
                 watch_gap(st, repo, &w.lane_label("android")),
             ];
             if matches!(v.avail, Avail::Blocked(_)) {
-                // Already out: only "watches neither lane" outranks its state.
-                if let [Some(why), Some(_)] = gaps {
-                    v.avail = Avail::Blocked(why);
+                // Already out: only "watches neither lane" is said as well
+                // (after `draining`) or instead (of a state that passes).
+                if let [Some(ios), Some(android)] = &gaps {
+                    let why = placement::both_gaps(ios, android);
+                    v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
                 }
                 continue;
             }
-            v.ios &= gaps[0].is_none();
-            v.android &= gaps[1].is_none();
-            if !v.ios && !v.android {
-                if let Some(why) = gaps.into_iter().flatten().next() {
-                    v.avail = Avail::Blocked(why);
+            if let [Some(ios), Some(android)] = &gaps {
+                // Watches neither label: out for this repo's proofs, whatever
+                // platforms it has.
+                v.ios = false;
+                v.android = false;
+                v.avail = Avail::Blocked(placement::both_gaps(ios, android));
+                continue;
+            }
+            for (i, gap) in gaps.into_iter().enumerate() {
+                if let Some(why) = gap {
+                    v.close_lane(i, LaneGap::Unwatched(why));
                 }
             }
         }
@@ -1082,7 +1090,7 @@ impl Hub<'_> {
         };
         let picks = match decide(&kind, &views) {
             Decision::Wait => {
-                let why = placement::wait_line(&views, &names);
+                let why = placement::wait_line(&views, &names, &kind);
                 self.memo.note_wait(repo, issue.number, &why);
                 if let Some(t) = tier {
                     self.router_memo.note_wait(

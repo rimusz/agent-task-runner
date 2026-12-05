@@ -9,8 +9,9 @@
 //! reason; the rest are ranked by headroom. A worker that reports no compute
 //! (older atr) is not projected and keeps today's behaviour.
 
-use super::policy::{Avail, WorkerView};
-use crate::hub_config::{HubConfig, IntakeKind, TaskCost, TaskCosts};
+use super::policy::{Avail, LaneGap, WorkerView};
+use crate::hub_config::{HubConfig, IntakeKind, TaskCost, TaskCosts, LANES};
+use crate::slots::SlotNeed;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -244,7 +245,7 @@ pub fn constrain(
             Ok(p) => {
                 v.headroom = bucket(p.headroom);
                 if matches!(kind, IntakeKind::Proof) {
-                    v.fits_two = project(
+                    let two = project(
                         &c,
                         cost,
                         2,
@@ -252,8 +253,9 @@ pub fn constrain(
                         &hub.costs,
                         false,
                         hub.placement_max_load,
-                    )
-                    .is_ok();
+                    );
+                    v.fits_two = two.is_ok();
+                    v.two_why = two.err().unwrap_or_default();
                 }
             }
         }
@@ -285,13 +287,201 @@ pub fn is_not_allowed(avail: &Avail) -> bool {
     matches!(avail, Avail::Blocked(r) if r.starts_with(NOT_ALLOWED))
 }
 
-/// `no worker under limits (mini: projected load 1.10/core > 0.85; mbp: …)`.
+/// The states the hub's own config puts a worker in. They hold until an
+/// operator ends them, and a wait reason always names them (#306).
+const OPERATOR_STATES: [&str; 2] = ["disabled", "draining"];
+
+/// The reason of a worker that would not start the task whatever state it is
+/// in: `gap` is why (it has no `[[repo]]` for the repo, or does not watch its
+/// label there).
 ///
-/// Only the workers that may take the task are listed with their own reason:
-/// those are what it waits for. Workers `[hub.allowed_workers]` keeps off the
-/// repo follow in one closing part, `not allowed for owner/repo coding: a, b`,
-/// so their passing state (draining, busy) never reads as the cause (#253).
-pub fn wait_reason(views: &[WorkerView], names: &[&str]) -> String {
+/// A state that passes (over a limit, GitHub intake off, outside its hours)
+/// gives way to `gap`, so a line never reads as if waiting ended it (#253).
+/// A worker the operator took out keeps its state in front, `draining (does
+/// not watch atr:rsmbp:ios on owner/repo)`: `draining` is what the worker
+/// list and the dashboard show for that machine, and the reason must not
+/// contradict them (#306).
+pub fn with_gap(avail: &Avail, gap: String) -> String {
+    match avail {
+        Avail::Blocked(state) if OPERATOR_STATES.contains(&state.as_str()) => {
+            format!("{state} ({gap})")
+        }
+        _ => gap,
+    }
+}
+
+/// One reason for a worker that watches neither proof lane label:
+/// `does not watch atr:m1:ios or atr:m1:android on owner/repo` when the two
+/// gaps differ only in the label, else the first (`has no [[repo]] for …`
+/// is the same text for both).
+pub fn both_gaps(ios: &str, android: &str) -> String {
+    const LEAD: &str = "does not watch ";
+    let parts = |s: &str| {
+        s.strip_prefix(LEAD)
+            .and_then(|r| r.split_once(" on "))
+            .map(|(label, repo)| (label.to_string(), repo.to_string()))
+    };
+    match (parts(ios), parts(android)) {
+        (Some((a, repo)), Some((b, repo_b))) if repo == repo_b && a != b => {
+            format!("{LEAD}{a} or {b} on {repo}")
+        }
+        _ => ios.to_string(),
+    }
+}
+
+/// `0 of 2 free`, with the lanes the hub handed over that the worker has not
+/// started yet: they hold a slot the worker's own count does not show.
+fn free_of(room: u32, max: u32, total: bool, handed: u32) -> String {
+    let mut s = if max == u32::MAX {
+        format!("{room} free")
+    } else {
+        format!("{room} of {max} free")
+    };
+    if total {
+        s.push_str(" in total");
+    }
+    if handed > 0 {
+        s.push_str(&format!(", {handed} handed over and not started yet"));
+    }
+    s
+}
+
+/// The task cap that leaves no room for `n` more tasks of `need` on this
+/// worker, with its numbers: `no free testing slot (0 of 1 free)`. `None`
+/// when they fit. Research does not use the total cap.
+fn slot_why(v: &WorkerView, need: SlotNeed, n: u32) -> Option<String> {
+    let p = &v.pending;
+    let (name, room, max, handed) = match need {
+        SlotNeed::Testing => ("testing", v.slots.testing, v.slot_max.testing, p.proof),
+        SlotNeed::Coding => ("coding", v.slots.coding, v.slot_max.coding, p.coding),
+        SlotNeed::Research => (
+            "research",
+            v.slots.research,
+            v.slot_max.research,
+            p.research,
+        ),
+    };
+    let one = |text: String| {
+        if n > 1 {
+            // Asked for two proof lanes: one may still fit.
+            format!("room for one proof lane only ({text})")
+        } else {
+            text
+        }
+    };
+    if room < n {
+        let free = free_of(room, max, false, handed);
+        return Some(if n > 1 && room > 0 {
+            one(format!("{name} slots: {free}"))
+        } else {
+            format!("no free {name} slot ({free})")
+        });
+    }
+    if need != SlotNeed::Research && v.slots.total < n {
+        let free = free_of(v.slots.total, v.slot_max.total, true, p.proof + p.coding);
+        return Some(if n > 1 && v.slots.total > 0 {
+            one(format!("slots: {free}"))
+        } else {
+            format!("no free slot ({free})")
+        });
+    }
+    None
+}
+
+/// Why this worker takes no lane of one platform: `needs android, this
+/// worker has none`.
+fn lane_why(lane: &str, gap: Option<&LaneGap>) -> String {
+    match gap {
+        Some(LaneGap::NotReported) => format!("needs {lane}, this worker has none"),
+        Some(LaneGap::NotConfigured) => {
+            format!("needs {lane}, which is not in this worker's capabilities")
+        }
+        Some(LaneGap::Unwatched(why)) => why.clone(),
+        None => format!("takes no {lane} lane"),
+    }
+}
+
+/// How a worker reads that is free and still was not given the task. No
+/// rule of [`super::policy::decide`] leaves such a worker out, so this is
+/// not expected to show.
+const NOT_CHOSEN: &str = "not chosen";
+
+/// Why a worker that is up takes neither proof lane, or not the one the
+/// proof still needs a worker for (#306). A proof needs an iOS lane and an
+/// Android lane, on one worker or on two; a worker that is idle with free
+/// slots can still be no help when it lacks the platform nobody else has.
+fn proof_why(v: &WorkerView) -> String {
+    let gaps: Vec<usize> = (0..LANES.len())
+        .filter(|i| !v.can(Some(LANES[*i])))
+        .collect();
+    let gap = |i: usize| v.lane_gap[i].as_ref();
+    match gaps[..] {
+        [] => slot_why(v, SlotNeed::Testing, 1)
+            .or_else(|| slot_why(v, SlotNeed::Testing, 2))
+            .or_else(|| {
+                (!v.fits_two).then(|| {
+                    if v.two_why.is_empty() {
+                        "room for one proof lane only".to_string()
+                    } else {
+                        format!("room for one proof lane only (both: {})", v.two_why)
+                    }
+                })
+            })
+            .unwrap_or_else(|| NOT_CHOSEN.to_string()),
+        [i] => {
+            // It could take the other lane: say so when it has no room for
+            // that one either.
+            let lane = lane_why(LANES[i], gap(i));
+            match slot_why(v, SlotNeed::Testing, 1) {
+                Some(slot) => format!("{lane}, and {slot}"),
+                None => lane,
+            }
+        }
+        _ => match (gap(0), gap(1)) {
+            (Some(LaneGap::NotReported), Some(LaneGap::NotReported)) => {
+                "needs ios and android, this worker has neither".to_string()
+            }
+            (Some(LaneGap::NotConfigured), Some(LaneGap::NotConfigured)) => {
+                "needs ios and android, neither is in this worker's capabilities".to_string()
+            }
+            (Some(LaneGap::Unwatched(a)), Some(LaneGap::Unwatched(b))) => both_gaps(a, b),
+            (a, b) => format!("{} and {}", lane_why(LANES[0], a), lane_why(LANES[1], b)),
+        },
+    }
+}
+
+/// Why one worker does not take a task of `kind` now, as
+/// [`super::policy::decide`] sees it (#306).
+///
+/// A worker that is out says its state. A worker that is up says the one
+/// condition of `decide` it fails, with the numbers: a platform it does not
+/// have, a full task cap, a lane it runs. `busy (coding)` is the reason only
+/// for coding work (a proof lane and research go to a worker that codes), and
+/// `busy (proof lane)` is not a reason for research (it runs beside a proof).
+fn worker_why(v: &WorkerView, kind: &IntakeKind) -> String {
+    match (&v.avail, kind) {
+        (Avail::Blocked(r), _) => r.clone(),
+        (Avail::ProofBusy, IntakeKind::Coding | IntakeKind::Proof) => "busy (proof lane)".into(),
+        (Avail::CodingBusy, IntakeKind::Coding) => "busy (coding)".into(),
+        (_, IntakeKind::Coding) => {
+            slot_why(v, SlotNeed::Coding, 1).unwrap_or_else(|| NOT_CHOSEN.into())
+        }
+        (_, IntakeKind::Research) => {
+            slot_why(v, SlotNeed::Research, 1).unwrap_or_else(|| NOT_CHOSEN.into())
+        }
+        (_, IntakeKind::Proof) => proof_why(v),
+    }
+}
+
+/// `no worker under limits (mini: projected load 1.10/core > 0.85; mbp: …)`
+/// for a task of `kind`.
+///
+/// Only the workers that may take the task are listed, each with its own
+/// reason ([`worker_why`]): those are what it waits for. Workers
+/// `[hub.allowed_workers]` keeps off the repo follow in one closing part,
+/// `not allowed for owner/repo coding: a, b`, so their passing state
+/// (draining, busy) never reads as the cause (#253).
+pub fn wait_reason(views: &[WorkerView], names: &[&str], kind: &IntakeKind) -> String {
     if views.is_empty() {
         return "no worker under limits (no workers)".into();
     }
@@ -300,20 +490,16 @@ pub fn wait_reason(views: &[WorkerView], names: &[&str]) -> String {
     let mut not_allowed: Vec<(&str, Vec<&str>)> = Vec::new();
     for (i, v) in views.iter().enumerate() {
         let name = names.get(i).copied().unwrap_or("?");
-        let why = match &v.avail {
-            Avail::Blocked(r) if is_not_allowed(&v.avail) => {
+        if let Avail::Blocked(r) = &v.avail {
+            if is_not_allowed(&v.avail) {
                 match not_allowed.iter_mut().find(|(k, _)| *k == r.as_str()) {
                     Some((_, ws)) => ws.push(name),
                     None => not_allowed.push((r.as_str(), vec![name])),
                 }
                 continue;
             }
-            Avail::Blocked(r) => r.clone(),
-            Avail::ProofBusy => "busy (proof lane)".into(),
-            Avail::CodingBusy => "busy (coding)".into(),
-            Avail::Free => "no free slot or lane".into(),
-        };
-        parts.push(format!("{name}: {why}"));
+        }
+        parts.push(format!("{name}: {}", worker_why(v, kind)));
     }
     for (why, ws) in not_allowed {
         parts.push(format!("{why}: {}", ws.join(", ")));
@@ -383,24 +569,44 @@ fn needs_a_person(reason: &str) -> bool {
         "its [[repo]] for ",
         "does not watch ",
     ];
-    EXACT.contains(&reason) || STARTS.iter().any(|p| reason.starts_with(p))
+    // `draining (does not watch …)`: see [`with_gap`].
+    let operator = |r: &str| {
+        OPERATOR_STATES
+            .iter()
+            .any(|s| r.strip_prefix(s).is_some_and(|rest| rest.starts_with(" (")))
+    };
+    EXACT.contains(&reason) || STARTS.iter().any(|p| reason.starts_with(p)) || operator(reason)
 }
 
-/// True when no worker could take the task even with every machine idle:
-/// each one is out for a reason that needs a person.
-pub fn nobody_can_take(views: &[WorkerView]) -> bool {
-    views
-        .iter()
-        .all(|v| matches!(&v.avail, Avail::Blocked(r) if needs_a_person(r)))
+/// True when a worker is out for a reason that needs a person.
+fn out_for_good(v: &WorkerView) -> bool {
+    matches!(&v.avail, Avail::Blocked(r) if needs_a_person(r))
+}
+
+/// True when no worker could take a task of `kind` even with every machine
+/// idle: what keeps each one out needs a person.
+///
+/// For coding and research that is every worker being out for such a
+/// reason. A proof needs a worker for each platform, so it is also true when
+/// one platform has no worker left: every worker is out for good or does not
+/// have it (not configured, not reported by the worker, lane label not
+/// watched), however free the others are (#306).
+pub fn nobody_can_take(views: &[WorkerView], kind: &IntakeKind) -> bool {
+    match kind {
+        IntakeKind::Proof => LANES
+            .iter()
+            .any(|lane| views.iter().all(|v| out_for_good(v) || !v.can(Some(lane)))),
+        _ => views.iter().all(out_for_good),
+    }
 }
 
 /// [`wait_reason`], starting with [`NO_TAKER`] instead of "no worker under
 /// limits" when [`nobody_can_take`] the task. `atr status`, `/status` and the
 /// hub dashboard tell the two apart by that start.
-pub fn wait_line(views: &[WorkerView], names: &[&str]) -> String {
-    let why = wait_reason(views, names);
+pub fn wait_line(views: &[WorkerView], names: &[&str], kind: &IntakeKind) -> String {
+    let why = wait_reason(views, names, kind);
     match why.strip_prefix(UNDER_LIMITS) {
-        Some(rest) if nobody_can_take(views) => format!("{NO_TAKER}{rest}"),
+        Some(rest) if nobody_can_take(views, kind) => format!("{NO_TAKER}{rest}"),
         _ => why,
     }
 }
