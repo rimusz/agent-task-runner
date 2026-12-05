@@ -253,6 +253,58 @@ impl Hub<'_> {
         Ok(!lanes.is_empty() && verdict(&lanes).is_none())
     }
 
+    /// An operator put a worker/lane label on an issue whose cycle is open
+    /// (e.g. `atr:mini:ios` after the lanes went to `m1`). Follow the labels:
+    /// keep the lane rows whose label is still on the issue, add rows for the
+    /// new ones, drop the rest. No label edit: the operator already made it.
+    /// Returns true when the rows changed.
+    fn retarget_open_cycle(&self, repo: &str, issue: &HubIssue) -> Result<bool> {
+        let current = self.db.hub_lanes_for(repo, issue.number)?;
+        let Some(first) = current.first() else {
+            return Ok(false);
+        };
+        let mut next: Vec<HubLane> = Vec::new();
+        let mut changed = false;
+        for w in self.workers() {
+            for label in w.all_labels() {
+                if !issue.has(&label) {
+                    continue;
+                }
+                let lane = crate::hub_config::lane_of_label(&label).unwrap_or("");
+                if let Some(old) = current
+                    .iter()
+                    .find(|l| l.label.eq_ignore_ascii_case(&label) && l.worker == w.name)
+                {
+                    next.push(old.clone());
+                    continue;
+                }
+                changed = true;
+                next.push(HubLane {
+                    repo: repo.into(),
+                    issue: issue.number,
+                    lane: lane.into(),
+                    intake: first.intake.clone(),
+                    kind: first.kind.clone(),
+                    worker: w.name.clone(),
+                    label,
+                    state: "assigned".into(),
+                    ..HubLane::default()
+                });
+            }
+        }
+        if !changed || next.is_empty() {
+            return Ok(false);
+        }
+        self.db.hub_replace_issue(repo, issue.number, &next)?;
+        tracing::info!(
+            repo,
+            issue = issue.number,
+            lanes = %next.iter().map(lane_name).collect::<Vec<_>>().join(","),
+            "hub: retargeted open cycle to the labels on the issue"
+        );
+        Ok(true)
+    }
+
     /// Finished cycle whose class label is still an intake label on the issue,
     /// and this cycle has not yet removed it.
     fn release_due(&self, repo: &str, issue: &HubIssue) -> Result<bool> {
@@ -333,6 +385,9 @@ impl Hub<'_> {
             return Ok(false);
         }
         if self.cycle_open(repo, issue.number)? {
+            if self.retarget_open_cycle(repo, issue)? {
+                return Ok(false);
+            }
             tracing::info!(
                 repo,
                 issue = issue.number,

@@ -1781,3 +1781,28 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
     );
     assert!(matches!(new_res, LaneOutcome::Passed(_)));
 }
+
+#[test]
+fn per_host_label_added_while_a_cycle_is_open_retargets_the_lanes() {
+    let r = rig("");
+    r.gh.issue(REPO, 21, &["atr:go"]);
+    r.hub().intake_tick().unwrap();
+    assert_eq!(r.lanes(21).len(), 2);
+    // Operator swaps the labels by hand: both lanes on mini. The intake
+    // label stays on the issue during a cycle.
+    r.gh.issues.lock().unwrap().iter_mut().for_each(|(_, i)| {
+        i.labels = vec![
+            "atr:go".into(),
+            "atr:mini:ios".into(),
+            "atr:mini:android".into(),
+        ];
+    });
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let after = r.lanes(21);
+    assert_eq!(after.len(), 2);
+    assert!(after
+        .iter()
+        .all(|l| l.worker == "mini" && l.state == "assigned"));
+    r.hub().intake_tick().unwrap();
+    assert_eq!(r.lanes(21), after);
+}
