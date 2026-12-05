@@ -543,6 +543,10 @@ pub enum LaneOutcome {
     Failed(String),
 }
 
+/// How a green run that delivered nothing is named, on a worker (the first
+/// line of the task's result) and on the hub (the lane's reason) (#299).
+pub const NOTHING_DELIVERED: &str = "passed with nothing delivered";
+
 pub(super) const FAIL_OUTCOMES: [&str; 9] = [
     "failed",
     "stalled",
@@ -615,6 +619,60 @@ pub fn lane_outcome_any(
     lane: Option<&str>,
     since: Option<&str>,
 ) -> (Option<String>, LaneOutcome) {
+    lane_outcome_kind(status, repo_names, issue, lane, since, "")
+}
+
+/// What a resting task on a coding lane has not delivered, read from its
+/// `/status` row (#299). A coding lane is over when its work is on the
+/// remote. A worker ends a `pr` or `branch` task `needs_attention` itself
+/// when nothing was delivered, so those are judged by their status. A task
+/// with another output (`reply` posts nothing for a GitHub issue) rests
+/// green with its edits still in the worktree: the worker says so in
+/// `undelivered` (`3 uncommitted files`), and that is not a pass. A task
+/// with a pull request, a check-only task, and a worker that reports no
+/// `undelivered` (older than this rule, or a clean tree) pass as before.
+pub(super) fn coding_gap(t: &Value) -> Option<String> {
+    let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+    if t.get("check_only").and_then(Value::as_bool) == Some(true) || !s("pr_url").is_empty() {
+        return None;
+    }
+    let left = s("undelivered");
+    if left.is_empty() {
+        return None;
+    }
+    Some(match s("output") {
+        "" => format!("{left} in the worktree"),
+        output => format!("{left} in the worktree (the task's output is {output})"),
+    })
+}
+
+/// Why a failing task failed, from the grouped view of a worker's `/status`
+/// (`groups.failing[].why`: the first line of the task's result).
+fn failing_why<'a>(status: &'a Value, key: &str) -> &'a str {
+    status
+        .pointer("/groups/failing")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r.get("key").and_then(Value::as_str) == Some(key))
+        })
+        .and_then(|r| r.get("why"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+}
+
+/// [`lane_outcome_any`] for a lane of `kind` (`coding`, `proof`, `research`,
+/// or empty when the kind does not matter). A coding lane passes only when
+/// its task delivered something: see [`coding_gap`].
+pub fn lane_outcome_kind(
+    status: &Value,
+    repo_names: &[&str],
+    issue: i64,
+    lane: Option<&str>,
+    since: Option<&str>,
+    kind: &str,
+) -> (Option<String>, LaneOutcome) {
     let Some(tasks) = status.get("tasks").and_then(|v| v.as_array()) else {
         return (None, LaneOutcome::Pending);
     };
@@ -639,7 +697,15 @@ pub fn lane_outcome_any(
     let key = s("key").to_string();
     let status_s = s("status");
     let outcome = s("last_outcome");
-    let why = s("why");
+    // A worker's `tasks[]` rows carry no reason; its grouped view does, for
+    // a failing task. Without it a failed lane and its end-wake said only
+    // `needs_attention` (#299).
+    let why = match s("why") {
+        "" if matches!(status_s, "failed" | "needs_attention" | "cancelled") => {
+            failing_why(status, &key)
+        }
+        own => own,
+    };
     let retrying = !s("retry_next_at").is_empty();
     let line = |fallback: &str| {
         let t = if !why.is_empty() {
@@ -657,6 +723,8 @@ pub fn lane_outcome_any(
         "done" | "waiting" => {
             if FAIL_OUTCOMES.contains(&outcome) {
                 LaneOutcome::Failed(line(outcome))
+            } else if let Some(gap) = (kind == "coding").then(|| coding_gap(t)).flatten() {
+                LaneOutcome::Failed(format!("{NOTHING_DELIVERED}: {gap}"))
             } else {
                 LaneOutcome::Passed(line(status_s))
             }

@@ -713,6 +713,12 @@ the issue. Proof lanes (`atr:<worker>:ios|android`), proof labels, and every
 other label keep `reply`. `[labels.<name>] output` overrides per label. See
 [CONFIG.md](CONFIG.md#github-intake-output).
 
+The output is set when the task is created; a comment (a follow-up) never
+changes it. A `pr` or `branch` task rests as `waiting` only after its work is
+on the remote: with no pushed commit and no pull request for its branch, or
+with files still uncommitted, it ends `needs_attention` (`passed with nothing
+delivered: …`) and keeps its worktree (#299).
+
 ## CI usage
 
 atr itself does **not** run in GitHub Actions. It runs on your machine (or a

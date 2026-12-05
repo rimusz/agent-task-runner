@@ -13,6 +13,49 @@ fn queue_unless_running_never_overwrites_running() {
     assert_eq!(db.get_task("q-1").unwrap().unwrap().status, "queued");
 }
 
+/// #299: a follow-up carries no output and no source of its own. The
+/// defaults (`reply`, `github` for a task with an issue) are for a new row
+/// and must not replace what an existing row has.
+#[test]
+fn upsert_without_an_output_keeps_the_stored_output_and_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    // A new row with nothing named gets the defaults.
+    let fresh = db.upsert_task("new-1", "/repo", Some(4)).unwrap();
+    assert_eq!(fresh.output_kind, "reply");
+    assert_eq!(fresh.source_kind, "github");
+    assert_eq!(
+        db.upsert_task("new-2", "/repo", None).unwrap().source_kind,
+        ""
+    );
+
+    db.upsert_task_spec(
+        "code-1",
+        "/repo",
+        Some(7),
+        Some("git"),
+        Some("pr"),
+        Some("spec-a"),
+        Some("telegram"),
+    )
+    .unwrap();
+    for (out, src) in [(None, None), (Some(""), Some("")), (Some("  "), Some(" "))] {
+        let t = db
+            .upsert_task_spec("code-1", "/repo", Some(7), None, out, None, src)
+            .unwrap();
+        assert_eq!(t.output_kind, "pr", "given {out:?}");
+        assert_eq!(t.output_spec, "spec-a");
+        assert_eq!(t.source_kind, "telegram", "given {src:?}");
+    }
+    // A value the caller names is applied.
+    let t = db
+        .upsert_task_spec("code-1", "", None, None, Some("branch"), None, Some("cli"))
+        .unwrap();
+    assert_eq!(t.output_kind, "branch");
+    assert_eq!(t.source_kind, "cli");
+    assert_eq!(t.issue, Some(7));
+}
+
 /// #292: a stop of `atr serve` ends only a run that has no outcome yet.
 #[test]
 fn finish_run_if_open_keeps_the_outcome_a_run_already_has() {

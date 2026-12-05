@@ -18,9 +18,10 @@ pub use baseline::import_history;
 pub use io::{http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
-    cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_since,
-    parse_proof_lane_key, pick_other, proof_lane_sha_token, verdict, view_for, wake_message,
-    watch_gap, Avail, Decision, LaneOutcome, Pick, ProofLaneKey, WorkerView,
+    cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_kind,
+    lane_outcome_since, parse_proof_lane_key, pick_other, proof_lane_sha_token, verdict, view_for,
+    wake_message, watch_gap, Avail, Decision, LaneOutcome, Pick, ProofLaneKey, WorkerView,
+    NOTHING_DELIVERED,
 };
 use policy::{
     issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, status_repo_names,
@@ -1635,7 +1636,7 @@ impl Hub<'_> {
                 let mut names: Vec<String> = vec![repo_name, lane.repo.clone()];
                 names.extend(status_repo_names(st, &lane.repo));
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                let (key, o) = lane_outcome_any(st, &names, lane.issue, l, since);
+                let (key, o) = lane_outcome_kind(st, &names, lane.issue, l, since, &lane.kind);
                 if let Some(k) = key {
                     lane.task_key = k;
                 }

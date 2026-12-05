@@ -858,8 +858,24 @@ label gives `coding_output`; else `reply` (as before). With `pr` atr commits,
 pushes the task branch, and opens the pull request (`Closes #<issue>`); with
 `branch` it commits and pushes only. `reply` posts nothing on its own for a
 GitHub source, so a coding run with `reply` stays `waiting` (idle) with its diff
-in the worktree. Any other value in `coding_output` or `output` is a config
-error.
+in the worktree. The worker shows what is left there as `tasks[].undelivered`
+in `/status`, and a hub reads a coding lane with such a task as failed (`passed
+with nothing delivered`, see [HUB.md](HUB.md#outcomes)). Any other value in
+`coding_output` or `output` is a config error.
+
+The output is decided once, when the task is created. A later comment on the
+issue is a follow-up and never changes it (#299); neither does a plain
+`atr add --key <key> "more"`. Only an output that is named changes it:
+`atr add --key <key> --output pr "..."`.
+
+A `pr` or `branch` task is delivered before it rests. After a green run atr
+commits, pushes and opens the pull request, and then looks at the worktree:
+the task is `waiting` only when a pushed commit or a pull request exists for
+its branch and no file is left uncommitted. Otherwise it ends
+`needs_attention`, its result starts with `passed with nothing delivered:` and
+what is missing (`3 uncommitted files in the worktree`, `1 unpushed commit and
+no pull request`, `no commit past main and no pull request`), and its worktree
+is kept. Shadow, check-only and compare tasks are not checked.
 
 ### Lessons
 

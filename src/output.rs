@@ -265,6 +265,142 @@ pub fn noop_reason(cfg: &crate::config::Config, task: &Task, text: &str) -> Opti
     }
 }
 
+/// True for a task whose green run must leave a commit on the remote or a
+/// pull request (#299): a `pr` or `branch` task that is a normal worker run.
+/// A shadow run and a check-only run deliver nothing by design, and compare
+/// settles its own arms.
+pub fn delivery_checked(task: &Task) -> bool {
+    let output = OutputKind::parse(&task.output_kind).unwrap_or(OutputKind::Reply);
+    matches!(output, OutputKind::PullRequest | OutputKind::Branch)
+        && !task.shadow
+        && !task.check_only
+        && (task.role == "worker" || task.role.is_empty())
+        && task.compare_decision.is_empty()
+}
+
+/// Commits on HEAD that are not on `base`; `None` when git cannot say (no
+/// such base ref here), which is never read as "none".
+fn commits_ahead_known(wt: &Path, base: &str) -> Option<u64> {
+    git_out(wt, &["rev-list", "--count", &format!("{base}..HEAD")])
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// What a `pr` or `branch` task has not delivered after atr tried to deliver
+/// it, or `None` when a pushed commit or a pull request exists for its branch
+/// (#299). Read after [`finalize`], which commits, pushes and opens the pull
+/// request: whatever is still missing then is missing for good.
+///
+/// - files that are still uncommitted: always a gap, with or without a pull
+///   request;
+/// - else a recorded pull request is delivery;
+/// - else the branch needs at least one commit past the base branch, and
+///   none of its commits may be unpushed.
+pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> {
+    if !delivery_checked(task) {
+        return None;
+    }
+    let wants_pr = OutputKind::parse(&task.output_kind).ok() == Some(OutputKind::PullRequest);
+    let no_pr = if wants_pr { " and no pull request" } else { "" };
+    let pr = task.result_pr_url.trim();
+    let has_pr = pr.starts_with("http://") || pr.starts_with("https://");
+    let wt = task
+        .worktree
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| crate::worktree::is_git_repo(p));
+    let Some(wt) = wt else {
+        return (!has_pr).then(|| format!("no git worktree{no_pr}"));
+    };
+    let facts = match crate::worktree::tree_facts(wt, &task.key) {
+        Ok(f) => f,
+        Err(e) => {
+            return (!has_pr).then(|| format!("git could not read the worktree ({e:#}){no_pr}"))
+        }
+    };
+    let describe = |changed: usize, unpushed: u64| {
+        crate::worktree::Undelivered { changed, unpushed }.describe()
+    };
+    if facts.changed > 0 {
+        return Some(format!("{} in the worktree", describe(facts.changed, 0)));
+    }
+    if has_pr {
+        return None;
+    }
+    let base = base_branch(cfg, task);
+    if commits_ahead_known(wt, &base) == Some(0) {
+        return Some(format!("no commit past {base}{no_pr}"));
+    }
+    if facts.unpushed > 0 {
+        return Some(format!("{}{no_pr}", describe(0, facts.unpushed)));
+    }
+    None
+}
+
+/// `meta` key prefix of [`note_undelivered`]: `undelivered:<task key>`.
+const UNDELIVERED_META: &str = "undelivered:";
+
+/// Record what a task that just came to rest left undelivered in its
+/// worktree (`3 uncommitted files`, `1 unpushed commit`), or that it left
+/// nothing (#299). Called once per finished turn, so `/status` never runs
+/// git for it.
+///
+/// This is for a task whose output is not checked by [`delivery_gap`]: a
+/// `reply` task keeps its edits in the worktree by design and still rests as
+/// `waiting`. A worker says so in `/status` (`tasks[].undelivered`), and a
+/// hub does not call a coding lane passed on it.
+pub fn note_undelivered(shared: &Shared, key: &str) {
+    let left = shared
+        .db
+        .get_task(key)
+        .ok()
+        .flatten()
+        .filter(|t| !t.shadow && !delivery_checked(t))
+        .and_then(|t| {
+            let wt = t.worktree.as_deref().filter(|s| !s.is_empty())?;
+            crate::worktree::undelivered(Path::new(wt), &t.key)
+        })
+        .map(|u| u.describe())
+        .unwrap_or_default();
+    let name = format!("{UNDELIVERED_META}{key}");
+    // Nothing on record and nothing to say: no row.
+    let known = shared.db.meta_get(&name).ok().flatten().unwrap_or_default();
+    if known != left {
+        if let Err(e) = shared.db.meta_set(&name, &left) {
+            tracing::warn!(task = %key, "undelivered note: {e:#}");
+        }
+    }
+}
+
+/// Every task with a non-empty [`note_undelivered`] record, by task key.
+pub fn undelivered_notes(db: &crate::db::Db) -> std::collections::HashMap<String, String> {
+    db.meta_with_prefix(UNDELIVERED_META)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, left)| !left.trim().is_empty())
+        .collect()
+}
+
+/// The text atr stores as the result of a task that ended green and
+/// delivered nothing (#299). The first line is what `atr status`, the hub
+/// and the end-wake show.
+pub fn undelivered_report(task: &Task, gap: &str, text: &str) -> String {
+    let mut out = format!("{}: {gap}", crate::hub::NOTHING_DELIVERED);
+    out.push_str(&format!(
+        "\nThe run of {} ended green, but its work is not on the remote.",
+        task.key
+    ));
+    if let Some(wt) = task.worktree.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(" The worktree is kept: {wt}"));
+    }
+    let said = crate::triage::sanitize_comment(text);
+    let said: String = said.chars().take(600).collect();
+    if !said.trim().is_empty() {
+        out.push_str("\nLast model text: ");
+        out.push_str(said.trim());
+    }
+    out
+}
+
 /// Why a check-only run that edited files is parked in `needs_attention`.
 pub fn check_only_modified_report(text: &str) -> String {
     let said = crate::triage::sanitize_comment(text);
@@ -1039,6 +1175,139 @@ cli = "/bin/true"
         assert!(calls.starts_with("pr\ncreate\n"), "{calls}");
         let t = e.shared.db.get_task("gh-code").unwrap().unwrap();
         assert_eq!(t.result_pr_url, "https://github.com/o/r/pull/77");
+    }
+
+    fn git_ok(e: &Env, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&e.repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn gap(e: &Env, key: &str) -> Option<String> {
+        let cfg = e.shared.config.read().unwrap().clone();
+        let t = e.shared.db.get_task(key).unwrap().unwrap();
+        delivery_gap(&cfg, &t)
+    }
+
+    // #299: a green run is "passed" only when a pushed commit or a pull
+    // request exists for the task's branch.
+    #[test]
+    fn delivery_gap_names_uncommitted_edits_and_ends_with_the_pull_request() {
+        let e = env();
+        task(&e, "g-pr", "pr", "", "github", "done");
+        git_ok(&e, &["checkout", "-q", "-b", "atr/g-pr"]);
+        // The state of #299: a green run, the edit still uncommitted.
+        assert_eq!(
+            gap(&e, "g-pr").as_deref(),
+            Some("1 uncommitted file in the worktree")
+        );
+        finalize(&e.shared, "g-pr").unwrap();
+        assert_eq!(
+            gap(&e, "g-pr"),
+            None,
+            "committed, and a pull request is open"
+        );
+        // A later edit that was never committed is a gap again, pull request
+        // or not.
+        std::fs::write(e.repo.join("NEW.md"), "more\n").unwrap();
+        assert_eq!(
+            gap(&e, "g-pr").as_deref(),
+            Some("1 uncommitted file in the worktree")
+        );
+        let t = e.shared.db.get_task("g-pr").unwrap().unwrap();
+        let report = undelivered_report(&t, &gap(&e, "g-pr").unwrap(), "all done");
+        assert_eq!(
+            report.lines().next(),
+            Some("passed with nothing delivered: 1 uncommitted file in the worktree")
+        );
+        assert!(report.contains("The worktree is kept: "), "{report}");
+        assert!(report.contains("Last model text: all done"), "{report}");
+    }
+
+    #[test]
+    fn delivery_gap_wants_a_pushed_commit_when_there_is_no_pull_request() {
+        let e = env();
+        let remote = e.dir.path().join("remote.git");
+        git_ok(&e, &["init", "-q", "--bare", &remote.display().to_string()]);
+        task(&e, "g-br", "branch", "", "github", "done");
+        git_ok(&e, &["checkout", "-q", "-b", "atr/g-br"]);
+        assert_eq!(
+            gap(&e, "g-br").as_deref(),
+            Some("1 uncommitted file in the worktree")
+        );
+        // Nothing takes the push: the commit exists on this machine only.
+        finalize(&e.shared, "g-br").unwrap();
+        assert_eq!(gap(&e, "g-br").as_deref(), Some("1 unpushed commit"));
+        // With a remote the same delivery pushes it.
+        git_ok(
+            &e,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        finalize(&e.shared, "g-br").unwrap();
+        assert_eq!(gap(&e, "g-br"), None, "the commit is on the remote");
+
+        // A `pr` task with a pushed commit and no pull request is delivered
+        // too (the agent may have opened the pull request itself); with no
+        // commit at all it is not.
+        e.shared
+            .db
+            .upsert_task_spec("g-br", "", None, None, Some("pr"), None, None)
+            .unwrap();
+        assert_eq!(gap(&e, "g-br"), None);
+        git_ok(&e, &["checkout", "-q", "-b", "atr/g-none", "main"]);
+        assert_eq!(
+            gap(&e, "g-br").as_deref(),
+            Some("no commit past main and no pull request")
+        );
+    }
+
+    #[test]
+    fn delivery_gap_is_only_for_pr_and_branch_worker_tasks() {
+        let e = env();
+        for (key, out) in [
+            ("g-reply", "reply"),
+            ("g-text", "text"),
+            ("g-patch", "patch"),
+        ] {
+            task(&e, key, out, "", "github", "done");
+            assert_eq!(gap(&e, key), None, "{out} has no delivery to check");
+        }
+        task(&e, "g-check", "pr", "", "github", "done");
+        assert!(gap(&e, "g-check").is_some());
+        e.shared.db.set_check_only("g-check", true).unwrap();
+        assert_eq!(gap(&e, "g-check"), None, "check-only changes nothing");
+        task(&e, "g-shadow", "pr", "", "github", "done");
+        e.shared.db.mark_shadow("g-shadow").unwrap();
+        assert_eq!(gap(&e, "g-shadow"), None, "a shadow run delivers nothing");
+        task(&e, "g-arm", "pr", "", "github", "done");
+        e.shared
+            .db
+            .set_task_role("g-arm", crate::compare::ARM_ROLE)
+            .unwrap();
+        assert_eq!(gap(&e, "g-arm"), None, "compare settles its own arms");
+        // No worktree and no pull request: nothing can have been delivered.
+        let t = Task {
+            key: "g-none".into(),
+            output_kind: "pr".into(),
+            ..Task::default()
+        };
+        let cfg = e.shared.config.read().unwrap().clone();
+        assert_eq!(
+            delivery_gap(&cfg, &t).as_deref(),
+            Some("no git worktree and no pull request")
+        );
+        let t = Task {
+            result_pr_url: "https://github.com/o/r/pull/1".into(),
+            ..t
+        };
+        assert_eq!(delivery_gap(&cfg, &t), None);
     }
 
     #[test]

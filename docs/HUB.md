@@ -220,11 +220,19 @@ A claimed lane matches the watch repo's name and issue number and a key ending `
 | Worker state | Hub reads |
 |---|---|
 | `done`, `waiting` (parked after success) with a non-failing last outcome | passed |
+| the same on a **coding** lane, when the task reports `undelivered` work in its worktree and has no `pr_url` (and is not check-only) | failed (`passed with nothing delivered: 3 uncommitted files in the worktree (the task's output is reply)`) |
 | `failed`, `needs_attention`, `cancelled`, or a parked task whose last outcome is `failed`, `stalled`, `error`, `task_timeout`, `unavailable`, `interrupted`, `reaped`, `cancelled` | failed |
 | `queued`, `running`, `held`, an automatic transient retry pending, or no task yet | pending |
 | worker unreachable `MISS_LIMIT` (3) polls in a row | failed ("worker unreachable") |
 
 `needs_attention` is a failed end state. It wakes once the lane is final (see the fail path). It does not wait for the other lane.
+
+A coding lane passes only on delivered work (#299). A proof or research lane is over when its task has answered; a coding lane is over when a commit is on the remote or a pull request is open. Two rules keep "passed" from meaning less than that:
+
+- The worker checks its own `pr` and `branch` tasks. After a green run it commits, pushes and opens the pull request before the task shows `waiting`, so the hub never reads a pass while the delivery is still to come. When no pushed commit and no pull request exists for the task's branch, or files are still uncommitted, the task ends `needs_attention` and its `why` is `passed with nothing delivered: <what is missing>`. The hub reads that as failed, in the worker's words. The worktree stays on the worker.
+- The hub does not pass a coding lane whose work is still in the worktree (the row above). A task with another output keeps resting as `waiting`: `reply` posts nothing for a GitHub issue, so its edits stay in the worktree. When such a task finishes, the worker records what it left there (uncommitted files, commits that are on no remote) and shows it as `tasks[].undelivered`; the hub fails the coding lane with that text. A task with a `pr_url`, a check-only task, and a task whose tree is clean pass.
+
+A worker older than this rule reports no `undelivered`, and still shows a `pr` task as `waiting` when its push or `gh pr create` failed; the hub cannot tell and passes both. Upgrade the workers with the hub.
 
 ## Worker reports and heartbeats
 
@@ -433,6 +441,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 
 - `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
+- `groups.failing[].why`: for a `failed`, `needs_attention` or `cancelled` task, the first line of its result (else its last run's outcome). Not new, but the hub now reads it: `tasks[]` rows carry no reason, so a failed lane and its end-wake said only `needs_attention` (#299). - `tasks[].undelivered`: on a `waiting` or `done` task that is not a `pr` or `branch` task, what its last turn left in its worktree (`3 uncommitted files`, `1 unpushed commit`, or both). Recorded once when the turn ends, so reading `/status` runs no git; absent when the tree is clean or the task has none. With `tasks[].pr_url` and `tasks[].check_only` it is what the coding-lane rule in [Outcomes](#outcomes) reads (#299).
 - `tasks[].finished_at`: RFC 3339, when the task reached the status it rests in (`waiting`, `done`, `failed`, `cancelled`, `needs_attention`); `null` while it is queued, running or held. The hub reads this, not `updated`, as the finish time: for the 24 hour adoption window above, to tell this cycle's run from an earlier one (a task that finished before the hub handed the lane over is not this cycle's result), and for the times on the hub dashboard. `tasks[].updated` is the last write to the task's row for any reason (a changed label, a comment cursor, a cleared owner, a released worktree slot). A worker older than #246 sends no `finished_at`; the hub then falls back to its `updated`.
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `hub_heartbeats` (hub only): one object per `[[worker]]` that has reported: `worker`, `at`, `age_secs`, `stale`, `interval_secs`, `version`, `running`, `queued`, `last_event`, `last_event_at`, `last_event_age_secs`, `reports`, and `detail` (the heartbeat body). `null` when the hub is off.
