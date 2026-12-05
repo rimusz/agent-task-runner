@@ -463,7 +463,11 @@ pub(super) async fn run_claimed_with_proof_timings(
                 )
             })
     });
-    let mut bodies: Vec<String> = pending.into_iter().map(|m| m.body).collect();
+    // A GitHub comment goes in fenced and labelled untrusted (#310).
+    let mut bodies: Vec<String> = pending
+        .into_iter()
+        .map(|m| prompt::message_body(&m.source, m.body))
+        .collect();
     let prior: Vec<_> = shared
         .db
         .list_runs(Some(&key))?
@@ -513,6 +517,21 @@ pub(super) async fn run_claimed_with_proof_timings(
     let resume_delta = !new_session && session.is_some() && !switching && !cannot_resume;
     let repo_label = prompt::repo_label(entry.as_ref().map(|e| e.github.as_str()), &repo, &wt);
     let has_slot = provider.kind == "codex" || !provider.system_prompt_flag.is_empty();
+    // #310: a proof/test lane runs under a standing approval. Its first
+    // prompt says so, and so does a resumed turn that brings a comment.
+    let preauth = (!assistant && crate::slots::is_proof_lane(&cfg, &task)).then(|| {
+        let nixer = crate::proof_scope::is_nixer_repo(&repo.display().to_string())
+            || entry
+                .as_ref()
+                .is_some_and(|e| crate::proof_scope::is_nixer_repo(&e.github));
+        prompt::proof_preauth(nixer)
+    });
+    if resume_delta {
+        let comment = bodies.iter().position(|b| prompt::is_untrusted_comment(b));
+        if let (Some(note), Some(at)) = (&preauth, comment) {
+            bodies.insert(at, note.clone());
+        }
+    }
     let mut rendered = if resume_delta {
         prompt::render_resume(&bodies, handoff_text.as_deref())
     } else if has_slot {
@@ -555,6 +574,9 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
         if let Some(block) = crate::proof_scope::injection_for_task(&task) {
             rendered = crate::task::insert_before_messages(&rendered, &block);
+        }
+        if let Some(note) = &preauth {
+            rendered = crate::task::insert_before_messages(&rendered, note);
         }
         // Repo lessons go in the per-task tail (never the cached prefix), on
         // first runs only, and never for plan/review/reflect or the assistant.

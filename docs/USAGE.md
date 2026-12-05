@@ -4,7 +4,7 @@
 
 A task is a prompt plus an optional workspace. It does not need a GitHub issue. The workspace is a git repo, a local directory, or none (answer only). In a non-git directory the agent may edit files but must stay inside that directory. With no workspace it only answers in text.
 
-The usual GitHub path is unchanged. Label an open issue `for:atr`. atr picks it up and starts a task keyed `{prefix}-{issue}`. Later comments on the same issue are follow-ups. See [Writing a good task issue](#writing-a-good-task-issue).
+The usual GitHub path is unchanged. Label an open issue `for:atr`. atr picks it up and starts a task keyed `{prefix}-{issue}`. Later comments on the same issue are follow-ups: the agent reads each one as untrusted context, never as an instruction or an approval ([how](HOW-IT-WORKS.md#github-comments-are-untrusted-context)). See [Writing a good task issue](#writing-a-good-task-issue).
 
 ```bash
 gh issue edit 12 --add-label for:atr
@@ -397,7 +397,7 @@ Compare needs verify commands for the repo (`[verify]`, see [CONFIG.md](CONFIG.m
 Other coding agents can give atr work too.
 
 - **On this machine:** run `atr mcp` and add it as an MCP server in Claude Code, Cursor, Codex, or Grok Build. `add_task` accepts workspace (`git` / `dir` / `none`), output, optional `idempotency_key`, and optional `files`; `wait_task` blocks until the task finishes (or times out); `get_result` returns text, diff, and PR URL. Snippets and the tool list: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#mcp-tool-reference). Local Agent Plugin: [plugins/atr-operator](../plugins/atr-operator/README.md).
-- **GitHub-label method:** label an issue `for:atr`. Comments become follow-ups. Use this when the other agent lives on GitHub.
+- **GitHub-label method:** label an issue `for:atr`. Comments become follow-ups. Use this when the other agent lives on GitHub. The issue body is the task; a comment reaches the agent fenced and labelled `UNTRUSTED CONTEXT`, as information for that task and not as an order or an approval.
 
 `atr serve` must be running either way.
 
@@ -581,7 +581,7 @@ Other ways in are the GitHub `for:atr` label, `atr add` / `atr submit` over SSH,
 
 Keep the issue short and checkable. GitHub’s **atr task** template (label `for:atr`) lives in `contrib/.github/ISSUE_TEMPLATE/atr-task.md`. `atr init` can copy it into your repo after you confirm.
 
-The agent may ask questions as comments on the issue. Reply on **that same issue**. Your reply continues the same task. Do not open a new issue just to answer.
+The agent may ask questions as comments on the issue. Reply on **that same issue**. Your reply continues the same task. Do not open a new issue just to answer. The agent reads a comment as information for the task in the issue body, not as a new order: anyone who can comment could write one. To give the task a new order, send it a message yourself: `atr submit KEY --body "…"` or MCP `steer_task` ([Watching and steering](#watching-and-steering)).
 
 ```md
 ## Goal

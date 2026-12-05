@@ -48,7 +48,10 @@ as `{prefix}-{issue}` and still posts via the agent prompt (`gh issue comment`
 
 - **GitHub:** poll a configured repo for issues labelled `for:atr` (`gh` API,
   interval from TOML). One task = one issue. Later comments queue as the next
-  turn if a run is already live. Workspace `git`, output `reply`.
+  turn if a run is already live. A comment reaches the agent as fenced,
+  labelled untrusted context, never as an instruction or an approval gate
+  ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#github-comments-are-untrusted-context)).
+  Workspace `git`, output `reply`.
 - **HTTP:** `POST /tasks` creates a generic task; `POST /tasks/{key}/messages`
   is a follow-up. Exit-code contract: 0 accepted, 75 = task busy → message
   **queued** (not resent, not superseding), 1 = error. `GET /tasks/{key}` and

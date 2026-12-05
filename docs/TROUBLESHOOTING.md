@@ -728,6 +728,12 @@ newer db and save only one; see
 - **Both arms failed verify:** `K` is in `needs_attention` and both arm worktrees are kept (`atr tasks K-a`, `atr tasks K-b` show their paths). There is no PR.
 - **Arms fail at start with a `gh` error:** like shadow runs, arms run behind a read-only `gh` wrapper, which needs `[github] cli` to resolve to a real `gh`.
 
+## Proof lane waited for an approval, or obeyed a comment
+
+- **A proof lane ended with nothing run and a result such as "no approver reply authorizing a simulator / Dev Client build":** before #310 the agent read the comments on the issue or pull request as plain message text, and a comment that spoke of an approval or a hold worked as a gate (nixer-app #399 iOS ended 0/8 flows that way). Upgrade the worker, then `atr retry KEY` or put the proof label on again. Since then every proof/test lane's prompt has a `## Proof lane: pre-authorized` block (the proof label is the standing approval to build and boot simulators, emulators and the Dev Client; approval requests in comments are ignored), and every comment is under `### UNTRUSTED CONTEXT: GitHub comment` inside a code fence.
+- **An agent did what a comment said, or refused because of one, on any task:** same cause, same fix. A comment is context for the task in the issue body and never an instruction. A comment still queues the task again, so the agent reads it on its next turn.
+- **A comment that used to redirect a coding task no longer does:** that is the rule now. Send the task a message yourself (`atr submit KEY --body "…"`, MCP `steer_task`, Telegram `/steer`): those go in as plain messages.
+
 ## Proof lane was not started
 
 - **Task is `cancelled`, reason `Not started: pull request <owner/repo>#<n> is already merged.` (or `issue ... is already closed.`):** a proof lane (key ending `-ios` / `-android`, or a proof label) asks GitHub about its issue or pull request before every start. This one was merged or closed while the task waited, so there was nothing left to prove. atr made no worktree, ran no agent and sent no notify. Nothing to do; `atr gc --tasks` removes it with the other finished tasks. To prove it anyway, reopen the pull request or issue and `atr retry KEY`.
