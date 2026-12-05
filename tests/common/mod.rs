@@ -231,6 +231,35 @@ impl Harness {
             .unwrap()
     }
 
+    /// Give the harness repo a bare `origin` that takes its pushes, with
+    /// `main` on it. A `branch` or `pr` task needs one: a commit that was
+    /// never pushed is not delivered, and such a task ends
+    /// `needs_attention` (#299).
+    pub fn add_remote(&self) -> PathBuf {
+        let remote = self.dir.path().join("remote.git");
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} in {}: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(self.dir.path(), &["init", "-q", "--bare", "remote.git"]);
+        git(
+            &self.repo,
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
+        git(&self.repo, &["push", "-q", "origin", "main"]);
+        remote
+    }
+
     pub fn install_gh_stub(&self) -> PathBuf {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh.sh");
         let dest = self.dir.path().join("bin").join("gh");

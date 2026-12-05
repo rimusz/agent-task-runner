@@ -38,17 +38,6 @@ async fn harness() -> Harness {
     h
 }
 
-fn add_remote(h: &Harness) -> PathBuf {
-    let remote = h.dir.path().join("remote.git");
-    git(h.dir.path(), &["init", "-q", "--bare", "remote.git"]);
-    git(
-        &h.repo,
-        &["remote", "add", "origin", &remote.to_string_lossy()],
-    );
-    git(&h.repo, &["push", "-q", "origin", "main"]);
-    remote
-}
-
 fn tree(h: &Harness, key: &str) -> PathBuf {
     h.dir.path().join("work").join("repo").join(key)
 }
@@ -153,7 +142,7 @@ fn hub_outcome(h: &Harness, issue: i64) -> atr::hub::LaneOutcome {
 async fn a_green_run_with_uncommitted_edits_is_not_passed_and_keeps_its_tree() {
     let h = harness().await;
     h.patient(common::Stall::Never);
-    add_remote(&h);
+    h.add_remote();
     std::fs::write(h.fake_dir.join("gh-allow-pr"), "").unwrap();
     // No commit can be made in this repository: signing is on and fails.
     git(&h.repo, &["config", "commit.gpgsign", "true"]);
@@ -240,7 +229,7 @@ async fn a_green_run_whose_commit_was_never_pushed_is_not_passed() {
 async fn a_delivered_run_passes_with_its_pull_request() {
     let h = harness().await;
     h.patient(common::Stall::Never);
-    let remote = add_remote(&h);
+    let remote = h.add_remote();
     std::fs::write(h.fake_dir.join("gh-allow-pr"), "").unwrap();
 
     submit_coding(&h, "repo-6", 6);
@@ -267,7 +256,7 @@ async fn a_delivered_run_passes_with_its_pull_request() {
 async fn a_pushed_commit_without_a_pull_request_passes() {
     let h = harness().await;
     h.patient(common::Stall::Never);
-    let remote = add_remote(&h);
+    let remote = h.add_remote();
 
     submit_coding(&h, "repo-8", 8);
     settled(&h, "repo-8", "waiting").await;
@@ -290,7 +279,7 @@ async fn a_pushed_commit_without_a_pull_request_passes() {
 async fn a_reply_task_says_what_it_left_and_its_coding_lane_is_not_passed() {
     let h = harness().await;
     h.patient(common::Stall::Never);
-    add_remote(&h);
+    h.add_remote();
 
     submit_reply(&h, "repo-9", 9);
     settled(&h, "repo-9", "waiting").await;
