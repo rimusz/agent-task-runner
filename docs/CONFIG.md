@@ -64,6 +64,46 @@ it is, and the next `atr service install` writes atr's values over it. For an
 `ExitTimeOut` over 60 the line adds `(launchd applies 60s at most)`; that is
 not a warning.
 
+### Android SDK (`ANDROID_HOME`)
+
+A host has the `android` capability when atr finds `adb`. Nothing is set in
+the config for this. atr looks, in this order:
+
+1. in every folder of its `PATH`;
+2. under `platform-tools` of the SDK that `ANDROID_HOME` names, then the one
+   `ANDROID_SDK_ROOT` names;
+3. with neither variable set: under `platform-tools` of the SDK at its
+   default place, `~/Library/Android/sdk` on macOS and `~/Android/Sdk` on
+   Linux (where Android Studio installs it).
+
+A variable that is set is taken at its word: the default place is then not
+looked at, also when the folder it names has no `adb`.
+
+launchd and systemd start a service without the variables of a login shell,
+so `ANDROID_HOME` from `~/.zshrc` never reaches `atr serve`. Up to 0.1.77 a
+worker on a Mac with the SDK at the default place and `adb` not on the
+service's `PATH` reported `android: false`, and a hub gave it no Android
+lane. Step 3 covers that host with no setting.
+
+`atr service install` and `atr service upgrade` also write `ANDROID_HOME`
+into the service files (the LaunchAgent's `EnvironmentVariables`, a unit's
+`Environment=`) when the SDK is at the default place, so the agent CLIs atr
+starts and the build tools under them find it too. A host without that
+folder gets no key. An `ANDROID_HOME` you put into a service file by hand,
+for an SDK somewhere else, is kept whenever atr writes the file again. A
+service file written by an older atr gets the key from `atr service upgrade`
+(it reloads the services, the worker only when it is idle). `shadow.env` works
+as well: the launcher reads it before it starts atr.
+
+`atr doctor` prints an `android` line: `adb at <path> (<where from>)`, or
+`no adb on PATH or in <folders it looked in>`. That is a warning only on a
+host that watches an Android lane label (`atr:<name>:android` in a
+`[[repo]] label`). Doctor runs in your terminal, with your shell's variables;
+when the installed worker service would get another answer with its own
+`PATH` and variables, a second line `android (service)` says so: a warning
+when your terminal finds `adb` and the service would not (the worker reports
+`android: false`), `ok` when only the service finds it.
+
 The 60 second limit and the 5 seconds without the key were measured on macOS
 27.2.1 (2026-12-04) with a process that ignores SIGTERM: plists with 90 and
 with 120 both showed `exit timeout = 60` in `launchctl print` and were killed
@@ -1526,9 +1566,10 @@ Telegram / `[notify] command` alert (`runner_lock_live_block`,
 `runner lock reap` with its owner, reason, and pids. The CLI gets
 `ATR_TASK_KEY`; host lock scripts should write it as `owner`.
 `/status` also reports `capabilities` (`ios`: `xcrun simctl help` works on
-macOS; `android`: `adb` on `PATH` or under `ANDROID_HOME`/`ANDROID_SDK_ROOT`
-`platform-tools`; cached for ten minutes). The JSON holds no secrets; [hub
-mode](HUB.md) reads it. A stale lock is cleared as a side effect of that read.
+macOS; `android`: `adb` on `PATH` or under `platform-tools` of an Android SDK,
+see [Android SDK](#android-sdk-android_home); cached for ten minutes). The
+JSON holds no secrets; [hub mode](HUB.md) reads it. A stale lock is cleared as
+a side effect of that read.
 
 ### Hub mode (`[hub]` and `[[worker]]`)
 

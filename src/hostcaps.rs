@@ -2,7 +2,8 @@
 //! capability probe. No secrets; nothing here writes anything.
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -114,15 +115,9 @@ pub fn capabilities() -> Capabilities {
 }
 
 fn probe_capabilities() -> Capabilities {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let android_home = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(std::path::PathBuf::from)
-        .collect::<Vec<_>>();
     Capabilities {
         ios: ios_usable(),
-        android: adb_present(&path, &android_home),
+        android: android_probe().adb.is_some(),
     }
 }
 
@@ -141,13 +136,137 @@ fn ios_usable() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// `adb` on `PATH`, or under an SDK `platform-tools` dir.
-pub fn adb_present(path_var: &std::ffi::OsStr, sdk_roots: &[std::path::PathBuf]) -> bool {
-    let is_file = |p: std::path::PathBuf| p.is_file();
-    std::env::split_paths(path_var).any(|d| is_file(d.join("adb")))
-        || sdk_roots
-            .iter()
-            .any(|r| is_file(r.join("platform-tools").join("adb")))
+/// The variables that name an Android SDK, in the order they are read.
+pub const SDK_VARS: [&str; 2] = ["ANDROID_HOME", "ANDROID_SDK_ROOT"];
+
+/// Where Android Studio puts the SDK when nothing names another place:
+/// `~/Library/Android/sdk` on macOS, `~/Android/Sdk` on Linux.
+pub fn default_sdk_dir(home: &Path, macos: bool) -> PathBuf {
+    if macos {
+        home.join("Library/Android/sdk")
+    } else {
+        home.join("Android/Sdk")
+    }
+}
+
+/// One SDK folder the Android probe looked into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdkRoot {
+    pub dir: PathBuf,
+    /// The variable that named it; `None` for the default location.
+    pub var: Option<&'static str>,
+}
+
+/// What the Android probe looked at and what it found (#307).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AndroidProbe {
+    /// The `adb` it found: the first on `PATH`, else the first under an SDK
+    /// root's `platform-tools`.
+    pub adb: Option<PathBuf>,
+    /// The SDK roots it looked into, in order.
+    pub roots: Vec<SdkRoot>,
+}
+
+/// The Android probe of this process: its `PATH`, its `ANDROID_HOME` /
+/// `ANDROID_SDK_ROOT` and its home folder.
+pub fn android_probe() -> AndroidProbe {
+    let var = |k: &str| std::env::var_os(k);
+    android_probe_in(
+        &var("PATH").unwrap_or_default(),
+        [var(SDK_VARS[0]), var(SDK_VARS[1])],
+        &crate::service::home_dir(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// [`android_probe`] with everything it reads passed in. `sdk_vars` are the
+/// values of [`SDK_VARS`], in that order.
+///
+/// `adb` counts when it is on `PATH` or under `platform-tools` of an SDK
+/// root. The roots are the folders the variables name. With neither variable
+/// set (or both empty) the root is the default location under `home`: a
+/// service started by launchd or systemd has no `ANDROID_HOME` unless its
+/// service file sets one, while the SDK Android Studio installed is right
+/// there (#307). A variable that is set is taken at its word: the default
+/// location is then not looked at.
+pub fn android_probe_in(
+    path_var: &OsStr,
+    sdk_vars: [Option<OsString>; 2],
+    home: &Path,
+    macos: bool,
+) -> AndroidProbe {
+    let mut roots: Vec<SdkRoot> = Vec::new();
+    for (var, value) in SDK_VARS.into_iter().zip(sdk_vars) {
+        let Some(value) = value.filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let dir = PathBuf::from(value);
+        if !roots.iter().any(|r| r.dir == dir) {
+            roots.push(SdkRoot {
+                dir,
+                var: Some(var),
+            });
+        }
+    }
+    if roots.is_empty() {
+        roots.push(SdkRoot {
+            dir: default_sdk_dir(home, macos),
+            var: None,
+        });
+    }
+    let dirs: Vec<PathBuf> = roots.iter().map(|r| r.dir.clone()).collect();
+    AndroidProbe {
+        adb: find_adb(path_var, &dirs),
+        roots,
+    }
+}
+
+impl AndroidProbe {
+    /// `adb at /…/platform-tools/adb (ANDROID_HOME)`, or
+    /// `no adb on PATH or in /…/sdk/platform-tools (the default SDK
+    /// location; ANDROID_HOME and ANDROID_SDK_ROOT are not set)`.
+    pub fn describe(&self) -> String {
+        let source = |r: &SdkRoot| match r.var {
+            Some(var) => var.to_string(),
+            None => format!(
+                "the default SDK location; {} and {} are not set",
+                SDK_VARS[0], SDK_VARS[1]
+            ),
+        };
+        match &self.adb {
+            Some(adb) => {
+                let from = self
+                    .roots
+                    .iter()
+                    .find(|r| adb.starts_with(&r.dir))
+                    .map(source)
+                    .unwrap_or_else(|| "on PATH".into());
+                format!("adb at {} ({from})", adb.display())
+            }
+            None => {
+                let looked: Vec<String> = self
+                    .roots
+                    .iter()
+                    .map(|r| format!("{} ({})", r.dir.join("platform-tools").display(), source(r)))
+                    .collect();
+                format!("no adb on PATH or in {}", looked.join(", "))
+            }
+        }
+    }
+}
+
+/// The first `adb` on `PATH`, else the first under an SDK `platform-tools`
+/// dir.
+pub fn find_adb(path_var: &OsStr, sdk_roots: &[PathBuf]) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join("adb"))
+        .chain(
+            sdk_roots
+                .iter()
+                .map(|r| r.join("platform-tools").join("adb")),
+        )
+        .find(|p| p.is_file())
 }
 
 #[cfg(test)]
@@ -205,12 +324,150 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let bin = d.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        assert!(!adb_present(bin.as_os_str(), &[]));
+        assert_eq!(find_adb(bin.as_os_str(), &[]), None);
         std::fs::write(bin.join("adb"), "").unwrap();
-        assert!(adb_present(bin.as_os_str(), &[]));
+        assert_eq!(find_adb(bin.as_os_str(), &[]), Some(bin.join("adb")));
         let sdk = d.path().join("sdk");
         std::fs::create_dir_all(sdk.join("platform-tools")).unwrap();
         std::fs::write(sdk.join("platform-tools/adb"), "").unwrap();
-        assert!(adb_present(std::ffi::OsStr::new(""), &[sdk]));
+        assert_eq!(
+            find_adb(OsStr::new(""), std::slice::from_ref(&sdk)),
+            Some(sdk.join("platform-tools/adb"))
+        );
+        // PATH comes first, and an empty PATH entry is not the current folder.
+        assert_eq!(
+            find_adb(bin.as_os_str(), std::slice::from_ref(&sdk)),
+            Some(bin.join("adb"))
+        );
+        // A folder named adb is not adb.
+        let odd = d.path().join("odd");
+        std::fs::create_dir_all(odd.join("platform-tools/adb")).unwrap();
+        assert_eq!(find_adb(OsStr::new(""), &[odd]), None);
+    }
+
+    /// A home folder with an SDK at `rel`, `adb` included.
+    fn home_with_sdk(rel: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let tools = home.path().join(rel).join("platform-tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("adb"), "").unwrap();
+        home
+    }
+
+    /// The launchd `PATH` of the Mini in #307: no entry holds `adb`.
+    const SERVICE_PATH: &str = "/nonexistent/.local/bin:/nonexistent/homebrew/bin";
+
+    /// #307: the service has no `ANDROID_HOME`, and the SDK is where Android
+    /// Studio put it.
+    #[test]
+    fn the_default_sdk_is_probed_when_no_variable_names_one() {
+        for (macos, rel) in [(true, "Library/Android/sdk"), (false, "Android/Sdk")] {
+            let home = home_with_sdk(rel);
+            let adb = home.path().join(rel).join("platform-tools/adb");
+            let p = android_probe_in(OsStr::new(SERVICE_PATH), [None, None], home.path(), macos);
+            assert_eq!(p.adb.as_deref(), Some(adb.as_path()), "macos = {macos}");
+            assert_eq!(
+                p.roots,
+                vec![SdkRoot {
+                    dir: home.path().join(rel),
+                    var: None
+                }]
+            );
+            assert_eq!(
+                p.describe(),
+                format!(
+                    "adb at {} (the default SDK location; ANDROID_HOME and ANDROID_SDK_ROOT are not set)",
+                    adb.display()
+                )
+            );
+            // An empty variable is an unset one.
+            let empty = android_probe_in(
+                OsStr::new(SERVICE_PATH),
+                [Some(OsString::new()), Some(OsString::new())],
+                home.path(),
+                macos,
+            );
+            assert_eq!(empty, p);
+            // The other platform's place is not this platform's default.
+            let other =
+                android_probe_in(OsStr::new(SERVICE_PATH), [None, None], home.path(), !macos);
+            assert_eq!(other.adb, None, "macos = {macos}");
+        }
+    }
+
+    #[test]
+    fn a_home_without_an_sdk_says_where_it_looked() {
+        let home = tempfile::tempdir().unwrap();
+        let p = android_probe_in(OsStr::new(SERVICE_PATH), [None, None], home.path(), true);
+        assert_eq!(p.adb, None);
+        assert_eq!(
+            p.describe(),
+            format!(
+                "no adb on PATH or in {} (the default SDK location; ANDROID_HOME and ANDROID_SDK_ROOT are not set)",
+                home.path().join("Library/Android/sdk/platform-tools").display()
+            )
+        );
+        // An SDK folder without platform-tools has no adb either.
+        std::fs::create_dir_all(home.path().join("Library/Android/sdk/build-tools")).unwrap();
+        assert_eq!(
+            android_probe_in(OsStr::new(SERVICE_PATH), [None, None], home.path(), true).adb,
+            None
+        );
+    }
+
+    #[test]
+    fn a_variable_that_is_set_is_taken_at_its_word() {
+        let home = home_with_sdk("Library/Android/sdk");
+        let own = home_with_sdk("sdk");
+        let own_dir = own.path().join("sdk");
+        let var = |p: &Path| Some(p.as_os_str().to_os_string());
+        // ANDROID_HOME names another SDK: that one is used.
+        let p = android_probe_in(
+            OsStr::new(SERVICE_PATH),
+            [var(&own_dir), None],
+            home.path(),
+            true,
+        );
+        assert_eq!(p.adb, Some(own_dir.join("platform-tools/adb")));
+        assert!(p.describe().ends_with("(ANDROID_HOME)"), "{}", p.describe());
+        // ANDROID_SDK_ROOT alone works the same.
+        let p = android_probe_in(
+            OsStr::new(SERVICE_PATH),
+            [None, var(&own_dir)],
+            home.path(),
+            true,
+        );
+        assert!(
+            p.describe().ends_with("(ANDROID_SDK_ROOT)"),
+            "{}",
+            p.describe()
+        );
+        // A variable that names a folder without adb: the default location
+        // is not looked at, and the line names the variable.
+        let empty = tempfile::tempdir().unwrap();
+        let p = android_probe_in(
+            OsStr::new(SERVICE_PATH),
+            [var(empty.path()), var(empty.path())],
+            home.path(),
+            true,
+        );
+        assert_eq!(p.adb, None);
+        assert_eq!(p.roots.len(), 1, "the same folder is listed once");
+        assert_eq!(
+            p.describe(),
+            format!(
+                "no adb on PATH or in {} (ANDROID_HOME)",
+                empty.path().join("platform-tools").display()
+            )
+        );
+        // adb on PATH wins and is named as such.
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("adb"), "").unwrap();
+        let p = android_probe_in(bin.as_os_str(), [None, None], home.path(), true);
+        assert_eq!(
+            p.describe(),
+            format!("adb at {} (on PATH)", bin.join("adb").display())
+        );
     }
 }

@@ -57,6 +57,11 @@
         <!-- The StandardErrorPath above, so the launcher can cap that file. -->
         <key>ATR_BOOT_LOG</key>
         <string>__HOME__/Library/Logs/atr.boot.err</string>
+        <!-- ANDROID_HOME: `atr service install` and `atr service upgrade`
+             add the key here when the Android SDK is at its default place
+             (~/Library/Android/sdk). launchd starts a service without the
+             variables of a login shell. An ANDROID_HOME set here by hand is
+             kept when atr writes this file again. -->
         <key>PATH</key>
         <string>__ATR_BIN_DIR__:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:__HOME__/.local/bin:__HOME__/.cargo/bin</string>
         <key>RUST_LOG</key>
