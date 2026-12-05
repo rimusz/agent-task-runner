@@ -171,6 +171,26 @@ pub fn render_unit(config_path: &Path, kind: Kind, role: &str) -> String {
     }
 }
 
+/// The line of the plist template `ANDROID_HOME` goes in front of.
+const PLIST_PATH_KEY: &str = "        <key>PATH</key>\n";
+
+/// `text` (a rendered plist, or a unit when `macos` is false) with
+/// `ANDROID_HOME` set to `sdk` in the service's environment (#307). The
+/// templates do not carry the key: a host without an Android SDK gets none.
+pub fn with_android_home(text: &str, macos: bool, sdk: &Path) -> String {
+    let sdk = sdk.display().to_string();
+    if macos {
+        let entry = format!(
+            "        <key>ANDROID_HOME</key>\n        <string>{}</string>\n{PLIST_PATH_KEY}",
+            escape_xml(&sdk)
+        );
+        text.replacen(PLIST_PATH_KEY, &entry, 1)
+    } else {
+        let entry = format!("{}\nExecStart=", systemd_env("ANDROID_HOME", &sdk));
+        text.replacen("ExecStart=", &entry, 1)
+    }
+}
+
 fn default_config_file() -> PathBuf {
     default_atr_dir().join(WORKER_CONFIG_NAME)
 }
@@ -334,17 +354,49 @@ impl Pair {
     }
 
     fn render(&self, kind: Kind, role: &str, bin: &Path) -> String {
-        self.render_on(kind, role, bin, self.config(kind))
+        let android_home = self.android_home(self.installed(kind).as_ref());
+        self.render_on(kind, role, bin, self.config(kind), android_home.as_deref())
     }
 
-    /// [`Pair::render`] for a service that runs on `config`: what the
-    /// installed file names, which `atr service upgrade` keeps.
-    fn render_on(&self, kind: Kind, role: &str, bin: &Path, config: &Path) -> String {
-        if self.macos {
+    /// The `ANDROID_HOME` a service file of this pair is written with: the
+    /// one the installed file `was` already names (an operator whose SDK is
+    /// somewhere else set it by hand, and a rewrite must not lose it), else
+    /// [`Pair::default_sdk`].
+    fn android_home(&self, was: Option<&Installed>) -> Option<PathBuf> {
+        was.and_then(|i| i.sdk_vars[0].clone())
+            .or_else(|| self.default_sdk())
+    }
+
+    /// [`Pair::render`] for a service that runs on `config` with
+    /// `android_home` as its `ANDROID_HOME`: what the installed file names,
+    /// which `atr service upgrade` keeps.
+    fn render_on(
+        &self,
+        kind: Kind,
+        role: &str,
+        bin: &Path,
+        config: &Path,
+        android_home: Option<&Path>,
+    ) -> String {
+        let text = if self.macos {
             render_plist_role(&self.home, bin, &self.name(kind), config, kind, role)
         } else {
             render_unit(config, kind, role)
+        };
+        match android_home {
+            Some(sdk) => with_android_home(&text, self.macos, sdk),
+            None => text,
         }
+    }
+
+    /// The Android SDK at the default location of this home
+    /// ([`crate::hostcaps::default_sdk_dir`]), when that folder is there.
+    /// A service file gets it as `ANDROID_HOME` (#307): launchd and systemd
+    /// start a service without the variables of a login shell, so an agent
+    /// CLI that atr starts (and the build tools under it) would not find the
+    /// SDK that every terminal on the host finds.
+    pub fn default_sdk(&self) -> Option<PathBuf> {
+        Some(crate::hostcaps::default_sdk_dir(&self.home, self.macos)).filter(|d| d.is_dir())
     }
 
     /// True when the installed LaunchAgent of `kind` loads only in the
@@ -400,6 +452,12 @@ pub struct Installed {
     pub exit_timeout: Option<u32>,
     /// A LaunchAgent's `ThrottleInterval` in seconds. `None` as above.
     pub throttle_interval: Option<u32>,
+    /// `PATH` of the service's environment, as written in the file (a unit
+    /// may spell the home folder `%h`).
+    pub path: Option<String>,
+    /// `ANDROID_HOME` and `ANDROID_SDK_ROOT` of the service's environment
+    /// ([`crate::hostcaps::SDK_VARS`], in that order).
+    pub sdk_vars: [Option<PathBuf>; 2],
 }
 
 impl Installed {
@@ -464,6 +522,8 @@ pub fn parse_installed(text: &str) -> Installed {
         launchd: text.contains("<key>Label</key>"),
         exit_timeout: plist_int("ExitTimeOut"),
         throttle_interval: plist_int("ThrottleInterval"),
+        path: get("PATH"),
+        sdk_vars: crate::hostcaps::SDK_VARS.map(|var| get(var).map(|s| expand_path(&s))),
     }
 }
 
@@ -1433,6 +1493,7 @@ fn refresh_plan(pair: &Pair, bin: &Path) -> Result<Vec<Refresh>> {
             continue;
         };
         let was = parse_installed(&old);
+        let android_home = pair.android_home(Some(&was));
         // No ATR_ROLE: `atr serve` reads that as `both`. Keep what it runs as.
         let role = was.role.unwrap_or_else(|| "both".to_string());
         if !["hub", "worker", "both"].contains(&role.as_str()) {
@@ -1444,7 +1505,7 @@ fn refresh_plan(pair: &Pair, bin: &Path) -> Result<Vec<Refresh>> {
         let config = was
             .config
             .unwrap_or_else(|| pair.config(kind).to_path_buf());
-        let text = pair.render_on(kind, &role, bin, &config);
+        let text = pair.render_on(kind, &role, bin, &config, android_home.as_deref());
         plan.push(Refresh {
             kind,
             changed: old != text,
@@ -2117,6 +2178,144 @@ mod tests {
                     "{kind_of:?}"
                 );
             }
+        }
+    }
+
+    /// The default SDK folder under `home` for `pair`, made here.
+    fn make_default_sdk(pair: &Pair) -> PathBuf {
+        let sdk = crate::hostcaps::default_sdk_dir(&pair.home, pair.is_macos());
+        fs::create_dir_all(sdk.join("platform-tools")).unwrap();
+        fs::write(sdk.join("platform-tools/adb"), "").unwrap();
+        sdk
+    }
+
+    /// #307: launchd and systemd start a service without `ANDROID_HOME`. A
+    /// service file gets the key when the SDK is at its default place under
+    /// the home folder, and no key on a host without one.
+    #[test]
+    fn a_service_file_gets_android_home_only_when_the_default_sdk_is_there() {
+        for macos in [true, false] {
+            // `&` in the path: the value is escaped for the plist and read back.
+            let top = tempfile::tempdir().unwrap();
+            let home = top.path().join("a&b");
+            fs::create_dir_all(&home).unwrap();
+            let cfg = home.join(".config/atr/config.toml");
+            let pair = Pair::at(&home, &cfg, &cfg).on_macos(macos);
+            let roles = [
+                (Kind::Worker, "worker"),
+                (Kind::Worker, "both"),
+                (Kind::Hub, "hub"),
+            ];
+            assert_eq!(pair.default_sdk(), None);
+            for (kind, role) in roles {
+                let text = pair.render(kind, role, Path::new("/opt/bin/atr"));
+                assert!(!text.contains("ANDROID_HOME</key>"), "{text}");
+                assert!(!text.contains("ANDROID_HOME="), "{text}");
+                let got = parse_installed(&text);
+                assert_eq!(got.sdk_vars, [None, None]);
+                assert!(got.path.is_some_and(|p| p.contains("/usr/bin")), "{text}");
+            }
+
+            let sdk = make_default_sdk(&pair);
+            assert_eq!(pair.default_sdk().as_deref(), Some(sdk.as_path()));
+            for (kind, role) in roles {
+                let text = pair.render(kind, role, Path::new("/opt/bin/atr"));
+                let got = parse_installed(&text);
+                assert_eq!(got.sdk_vars, [Some(sdk.clone()), None], "{text}");
+                // Nothing else of the file changed.
+                assert_eq!(got.role.as_deref(), Some(role));
+                assert_eq!(got.config.as_deref(), Some(pair.config(kind)));
+                assert_eq!(got.launchd, macos);
+                if macos {
+                    assert_eq!(text.matches("<key>ANDROID_HOME</key>").count(), 1);
+                    assert!(
+                        text.contains("a&amp;b/Library/Android/sdk</string>"),
+                        "{text}"
+                    );
+                    assert!(got.missing_launchd_keys().is_empty());
+                } else {
+                    assert_eq!(text.matches("ANDROID_HOME=").count(), 1, "{text}");
+                    assert!(text.contains("\nExecStart="), "{text}");
+                }
+                #[cfg(target_os = "macos")]
+                if macos {
+                    let file = top.path().join("x.plist");
+                    fs::write(&file, &text).unwrap();
+                    assert_eq!(
+                        plutil_raw(&file, "EnvironmentVariables.ANDROID_HOME"),
+                        sdk.display().to_string()
+                    );
+                    assert!(plutil_raw(&file, "EnvironmentVariables.PATH").contains("/usr/bin"));
+                }
+            }
+        }
+    }
+
+    /// #307: `atr service upgrade` brings `ANDROID_HOME` to a host whose
+    /// service files were written before, keeps one an operator set by hand,
+    /// and leaves a host without an SDK alone.
+    #[test]
+    fn service_upgrade_adds_android_home_and_keeps_one_set_by_hand() {
+        for macos in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let pair = upgrade_host(home.path(), "127.0.0.1:47460", "127.0.0.1:47461", macos);
+            let backup = home.path().join("service-upgrade-backup");
+            let kinds = [(Kind::Worker, "worker"), (Kind::Hub, "hub")];
+            // Installed by this atr on a host without an SDK: nothing to do.
+            write_launcher_for(&pair, Path::new(UP_BIN)).unwrap();
+            for (kind, role) in kinds {
+                let f = pair.file(kind);
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(&f, pair.render(kind, role, Path::new(UP_BIN))).unwrap();
+            }
+            let ops = RecOps::default();
+            ops.set_up("127.0.0.1:47460");
+            let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+            assert!(ops.calls().is_empty(), "{out}");
+            assert_eq!(pair.installed(Kind::Worker).unwrap().sdk_vars, [None, None]);
+
+            // Android Studio installs the SDK: the next upgrade writes the
+            // key into both files and loads them again.
+            let sdk = make_default_sdk(&pair);
+            let ops = RecOps::default();
+            ops.set_up("127.0.0.1:47460");
+            let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+            assert_eq!(ops.calls().len(), 2, "{out}");
+            for (kind, role) in kinds {
+                let got = pair.installed(kind).unwrap();
+                assert_eq!(got.sdk_vars, [Some(sdk.clone()), None]);
+                assert_eq!(got.role.as_deref(), Some(role));
+            }
+
+            // An operator points the worker at an SDK somewhere else. An
+            // upgrade keeps it: the file is as this atr writes it for that
+            // ANDROID_HOME, so nothing is written or loaded.
+            let own = home.path().join("own-sdk");
+            let f = pair.file(Kind::Worker);
+            let by_hand = fs::read_to_string(&f)
+                .unwrap()
+                .replace(&sdk.display().to_string(), &own.display().to_string());
+            fs::write(&f, &by_hand).unwrap();
+            let ops = RecOps::default();
+            ops.set_up("127.0.0.1:47460");
+            let out = su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+            assert!(ops.calls().is_empty(), "{out}");
+            assert_eq!(fs::read_to_string(&f).unwrap(), by_hand);
+            // So does a rewrite of an older file with the key set by hand.
+            fs::write(&f, older(&by_hand)).unwrap();
+            let ops = RecOps::default();
+            ops.set_up("127.0.0.1:47460");
+            su(&pair, UpgradeOpts::default(), &backup, &ops).unwrap();
+            assert_eq!(fs::read_to_string(&f).unwrap(), by_hand);
+            assert_eq!(
+                pair.installed(Kind::Worker).unwrap().sdk_vars,
+                [Some(own.clone()), None]
+            );
+            // And a plain install of that service.
+            assert_eq!(
+                pair.render(Kind::Worker, "worker", Path::new(UP_BIN)),
+                by_hand
+            );
         }
     }
 

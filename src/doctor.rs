@@ -668,6 +668,12 @@ pub async fn run_with_listen(
         crate::service::auto_login,
         crate::service::user_name().as_deref(),
     );
+    android_check(
+        &mut checks,
+        cfg,
+        &crate::service::Pair::for_config(config_path),
+        &crate::hostcaps::android_probe(),
+    );
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
         // Workers are read over HTTP; keep that wait off the runtime worker.
@@ -2374,6 +2380,132 @@ fn desktop_login_check(
     }
 }
 
+/// The Android probe as the installed worker service would run it (#307):
+/// the `PATH` and the SDK variables of its service file, with what the
+/// launcher adds from `shadow.env`, and the home folder of the pair. `None`
+/// without a worker service file, and when `shadow.env` sets `PATH` (its
+/// value can refer to other variables, so the file alone does not say).
+fn service_android_probe(
+    pair: &crate::service::Pair,
+) -> Option<(String, crate::hostcaps::AndroidProbe)> {
+    use crate::service::Kind;
+    use crate::telegram_setup::read_shadow_env_var;
+    let installed = pair.installed(Kind::Worker)?;
+    if installed.role.as_deref() == Some("hub") {
+        return None;
+    }
+    let shadow = pair.home.join(".config/atr/shadow.env");
+    if read_shadow_env_var(&shadow, "PATH").is_some() {
+        return None;
+    }
+    let home = pair.home.display().to_string();
+    let path = installed
+        .path
+        .clone()
+        .unwrap_or_default()
+        .replace("%h", &home);
+    let mut vars = installed
+        .sdk_vars
+        .clone()
+        .map(|v| v.map(|p| p.into_os_string()));
+    for (slot, var) in vars.iter_mut().zip(crate::hostcaps::SDK_VARS) {
+        if let Some(v) = read_shadow_env_var(&shadow, var) {
+            *slot = Some(crate::config::expand_path(&v).into_os_string());
+        }
+    }
+    let probe = crate::hostcaps::android_probe_in(
+        std::ffi::OsStr::new(&path),
+        vars,
+        &pair.home,
+        pair.is_macos(),
+    );
+    Some((pair.name(Kind::Worker), probe))
+}
+
+/// Android on this host (#307): the `adb` the capability probe finds, or
+/// where it looked. A worker reports `capabilities.android` from the same
+/// probe, and a hub gives a worker without it no Android lane.
+///
+/// `here` is the probe of the process that runs doctor. A service started by
+/// launchd or systemd has another environment (no shell profile), so the
+/// installed worker service is probed with its own ([`service_android_probe`])
+/// and gets a line of its own when the two differ: `adb` that only a
+/// terminal finds is the case that makes a worker say `android: false` on a
+/// host where `adb` works.
+///
+/// Missing `adb` is a warning only on a host that is set up for Android
+/// work: an enabled `[[repo]]` watches an `…:android` lane label.
+fn android_check(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    pair: &crate::service::Pair,
+    here: &crate::hostcaps::AndroidProbe,
+) {
+    let mut wanted: Vec<String> = Vec::new();
+    for r in cfg.enabled_watch_repos() {
+        for l in r.labels() {
+            if crate::hub_config::lane_of_label(&l) == Some("android") && !wanted.contains(&l) {
+                wanted.push(l);
+            }
+        }
+    }
+    let service = service_android_probe(pair);
+    let service_finds = service.as_ref().is_some_and(|(_, p)| p.adb.is_some());
+    let default_sdk = crate::hostcaps::default_sdk_dir(&pair.home, pair.is_macos());
+    let missing = here.adb.is_none() && !service_finds;
+    let detail = if wanted.is_empty() || !missing {
+        here.describe()
+    } else {
+        format!(
+            "{}; this host watches {}, and without adb the worker reports android: false, so a hub gives it no Android lane",
+            here.describe(),
+            wanted.join(", ")
+        )
+    };
+    push(
+        checks,
+        "android",
+        if missing && !wanted.is_empty() {
+            Status::Warn
+        } else {
+            Status::Ok
+        },
+        detail,
+        Some(format!(
+            "install the Android SDK platform-tools (Android Studio puts the SDK at {}), or set ANDROID_HOME where atr runs",
+            default_sdk.display()
+        )),
+    );
+    let Some((name, svc)) = service else {
+        return;
+    };
+    match (&here.adb, &svc.adb) {
+        (Some(adb), None) => push(
+            checks,
+            "android (service)",
+            Status::Warn,
+            format!(
+                "{name} does not find the adb this terminal finds ({}): with its own PATH and variables there is {}, so the worker reports android: false",
+                adb.display(),
+                svc.describe()
+            ),
+            Some(format!(
+                "a service does not read your shell profile. `atr service upgrade` writes ANDROID_HOME into {} when the SDK is at {}; for an SDK somewhere else add ANDROID_HOME to that file's environment by hand, then `atr service install` (it keeps the key and loads the file again)",
+                pair.file(crate::service::Kind::Worker).display(),
+                default_sdk.display()
+            )),
+        ),
+        (None, Some(_)) => push(
+            checks,
+            "android (service)",
+            Status::Ok,
+            format!("{name}: {}", svc.describe()),
+            None,
+        ),
+        _ => {}
+    }
+}
+
 /// `[shared_config]`: what the hub publishes, or what this worker applied.
 /// Silent when the feature is off. Reads the config and the cache file only.
 fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -2887,6 +3019,189 @@ fn telegram_digest_check(checks: &mut Vec<Check>, cfg: &Config, last_sent: Optio
 mod tests {
     use super::*;
     use jiff::SignedDuration;
+
+    /// #307: what `atr doctor` says about Android. Each case is a host under
+    /// a temp home: nothing here reads the real home or the real PATH.
+    #[test]
+    fn android_line_names_the_adb_it_found_or_where_it_looked() {
+        use crate::hostcaps::{android_probe_in, default_sdk_dir};
+        use crate::service::{render_for, with_android_home, Kind, Pair};
+        use std::ffi::OsStr;
+        // A PATH like the one launchd gives the service: no adb in it.
+        const BARE: &str = "/nonexistent/bin";
+        for macos in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let cfg_path = home.path().join(".config/atr/config.toml");
+            let pair = Pair::at(home.path(), &cfg_path, &cfg_path).on_macos(macos);
+            let cfg_of = |label: &str| {
+                crate::config::parse_config_toml(&format!(
+                    "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[[repo]]\nname=\"app\"\npath=\"{}\"\ngithub=\"acme/app\"\nlabel=\"{label}\"\n",
+                    home.path().display()
+                ))
+                .unwrap()
+            };
+            let plain = cfg_of("atr:mini");
+            let mobile = cfg_of("atr:mini,atr:mini:ios,atr:mini:android");
+            let probe = |path: &str, sdk: Option<&Path>| {
+                android_probe_in(
+                    OsStr::new(path),
+                    [sdk.map(|p| p.as_os_str().to_os_string()), None],
+                    home.path(),
+                    macos,
+                )
+            };
+            let lines = |cfg: &Config, here: &crate::hostcaps::AndroidProbe| {
+                let mut checks = Vec::new();
+                android_check(&mut checks, cfg, &pair, here);
+                checks
+            };
+            let sdk = default_sdk_dir(home.path(), macos);
+            let tools = sdk.join("platform-tools");
+
+            // No SDK and no Android work: one ok line that says where it looked.
+            let c = lines(&plain, &probe(BARE, None));
+            assert_eq!(c.len(), 1, "{c:?}");
+            assert_eq!((c[0].name.as_str(), c[0].status), ("android", Status::Ok));
+            assert_eq!(
+                c[0].detail,
+                format!(
+                    "no adb on PATH or in {} (the default SDK location; ANDROID_HOME and ANDROID_SDK_ROOT are not set)",
+                    tools.display()
+                )
+            );
+            // The host watches an Android lane label: now it is a problem.
+            let c = lines(&mobile, &probe(BARE, None));
+            assert_eq!(c.len(), 1, "{c:?}");
+            assert_eq!(c[0].status, Status::Warn);
+            assert!(
+                c[0].detail.starts_with("no adb on PATH or in ")
+                    && c[0].detail.contains("this host watches atr:mini:android")
+                    && c[0].detail.contains("android: false"),
+                "{}",
+                c[0].detail
+            );
+            assert!(
+                c[0].hint
+                    .as_deref()
+                    .unwrap()
+                    .contains(&sdk.display().to_string()),
+                "{:?}",
+                c[0].hint
+            );
+
+            // The SDK where Android Studio puts it, nothing set: found.
+            std::fs::create_dir_all(&tools).unwrap();
+            std::fs::write(tools.join("adb"), "").unwrap();
+            let c = lines(&mobile, &probe(BARE, None));
+            assert_eq!(c.len(), 1, "{c:?}");
+            assert_eq!(c[0].status, Status::Ok);
+            assert_eq!(
+                c[0].detail,
+                format!(
+                    "adb at {} (the default SDK location; ANDROID_HOME and ANDROID_SDK_ROOT are not set)",
+                    tools.join("adb").display()
+                )
+            );
+
+            // A worker service installed now names that SDK and agrees with
+            // the terminal: still one line.
+            let file = pair.file(Kind::Worker);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let text = render_for(&pair, Kind::Worker, "worker", Path::new("/opt/atr"));
+            std::fs::write(&file, &text).unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, None)).len(), 1);
+
+            // The SDK is somewhere else and only the terminal knows
+            // (ANDROID_HOME in a shell profile): the terminal finds adb, the
+            // service would not, and doctor says so.
+            std::fs::remove_dir_all(&sdk).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            let own = home.path().join("own-sdk");
+            std::fs::create_dir_all(own.join("platform-tools")).unwrap();
+            std::fs::write(own.join("platform-tools/adb"), "").unwrap();
+            let bare_service = render_for(&pair, Kind::Worker, "worker", Path::new("/opt/atr"));
+            assert_eq!(
+                crate::service::parse_installed(&bare_service).sdk_vars,
+                [None, None],
+                "{bare_service}"
+            );
+            std::fs::write(&file, &bare_service).unwrap();
+            let c = lines(&mobile, &probe(BARE, Some(&own)));
+            assert_eq!(c.len(), 2, "{c:?}");
+            assert_eq!(c[0].status, Status::Ok);
+            assert!(c[0].detail.ends_with("(ANDROID_HOME)"), "{}", c[0].detail);
+            assert_eq!(
+                (c[1].name.as_str(), c[1].status),
+                ("android (service)", Status::Warn)
+            );
+            assert!(
+                c[1].detail.starts_with(&pair.name(Kind::Worker))
+                    && c[1]
+                        .detail
+                        .contains(&own.join("platform-tools/adb").display().to_string())
+                    && c[1].detail.contains("no adb on PATH or in ")
+                    && c[1].detail.contains("android: false"),
+                "{}",
+                c[1].detail
+            );
+            let hint = c[1].hint.as_deref().unwrap();
+            assert!(
+                hint.contains("atr service upgrade") && hint.contains("atr service install"),
+                "{hint}"
+            );
+
+            // ANDROID_HOME set in the service file by hand: the service
+            // finds adb. Run from a session without the variable (SSH), the
+            // terminal does not, and that is not a problem of this host.
+            std::fs::write(&file, with_android_home(&bare_service, macos, &own)).unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
+            let c = lines(&mobile, &probe(BARE, None));
+            assert_eq!(c.len(), 2, "{c:?}");
+            assert_eq!(c[0].status, Status::Ok, "{}", c[0].detail);
+            assert!(c[0].detail.starts_with("no adb on PATH or in "));
+            assert_eq!(
+                (c[1].name.as_str(), c[1].status),
+                ("android (service)", Status::Ok)
+            );
+            assert_eq!(
+                c[1].detail,
+                format!(
+                    "{}: adb at {} (ANDROID_HOME)",
+                    pair.name(Kind::Worker),
+                    own.join("platform-tools/adb").display()
+                )
+            );
+
+            // The launcher reads shadow.env before it starts atr: a variable
+            // set there counts for the service.
+            std::fs::write(&file, &bare_service).unwrap();
+            let shadow = home.path().join(".config/atr/shadow.env");
+            std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+            std::fs::write(&shadow, format!("ANDROID_SDK_ROOT={}\n", own.display())).unwrap();
+            let c = lines(&mobile, &probe(BARE, None));
+            assert_eq!(c.len(), 2, "{c:?}");
+            assert!(
+                c[1].detail.ends_with("(ANDROID_SDK_ROOT)"),
+                "{}",
+                c[1].detail
+            );
+            // A PATH set there may refer to other variables: nothing is
+            // said about the service then.
+            std::fs::write(&shadow, "PATH=\"$HOME/tools:$PATH\"\n").unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
+            std::fs::remove_file(&shadow).unwrap();
+
+            // A hub runs no tasks: its service file is not looked at.
+            std::fs::remove_file(&file).unwrap();
+            let hub = pair.file(Kind::Hub);
+            std::fs::write(
+                &hub,
+                render_for(&pair, Kind::Hub, "hub", Path::new("/opt/atr")),
+            )
+            .unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
+        }
+    }
 
     #[test]
     fn services_line_names_each_installed_service_and_its_role() {
