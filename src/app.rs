@@ -388,6 +388,14 @@ impl Shared {
         } else {
             None
         };
+        // A follow-up changes where a task came from only when the caller
+        // says so (#299). The source guessed from the message (`github` for a
+        // comment, `cli` for anything unknown) is for a new task; the output
+        // is kept the same way inside `upsert_task_spec`.
+        let keeps_source = opts.source_kind.is_none()
+            && existing
+                .as_ref()
+                .is_some_and(|t| !t.source_kind.trim().is_empty());
         self.db.upsert_task_spec(
             key,
             &repo,
@@ -395,7 +403,7 @@ impl Shared {
             workspace_kind.as_deref(),
             opts.output_kind.as_deref(),
             opts.output_spec.as_deref(),
-            Some(source_kind.as_str()),
+            (!keeps_source).then_some(source_kind.as_str()),
         )?;
         // A named model is one run on one provider: the planning turn would pin
         // the task to the driver and its subtasks would lose the override.
@@ -889,6 +897,9 @@ impl Shared {
         let tz = &cfg.display_timezone;
         let mut task_vals = Vec::new();
         let mut grouped = Vec::new();
+        // What a resting task left undelivered in its worktree, recorded
+        // when it finished (#299). One read; no git here.
+        let undelivered = crate::output::undelivered_notes(&self.db);
         let mut hidden_older_failing = 0usize;
         let mut hidden_older_done = 0usize;
         for t in &tasks {
@@ -952,6 +963,11 @@ impl Shared {
             let pr = t.result_pr_url.trim();
             if pr.starts_with("http://") || pr.starts_with("https://") {
                 val["pr_url"] = json!(pr);
+            }
+            if matches!(t.status.as_str(), "waiting" | "done") {
+                if let Some(left) = undelivered.get(&t.key) {
+                    val["undelivered"] = json!(left);
+                }
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);

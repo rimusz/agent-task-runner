@@ -265,6 +265,8 @@ async fn shell_providers_keep_new_files_and_docs_by_default() {
     // both unless `[scratch] scope = "all"`.
     let h = Harness::with_providers(&[("grok", true, "edit_scratch")], "127.0.0.1:0").await;
     h.install_gh_stub();
+    // `branch` output: the commit has to reach a remote to count as delivered.
+    h.add_remote();
     let repo = h.repo.display().to_string();
     h.shared
         .submit_with(

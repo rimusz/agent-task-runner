@@ -95,6 +95,8 @@ async fn shell_provider_main_checkout_change_only_warns() {
     // main checkout (maybe a human editing it) is logged, not a block.
     let h = Harness::with_providers(&[("grok", true, "edit_main")], "127.0.0.1:0").await;
     h.install_gh_stub();
+    // `branch` output: the commit has to reach a remote to count as delivered.
+    h.add_remote();
     let repo = h.repo.display().to_string();
     h.shared
         .submit_with(

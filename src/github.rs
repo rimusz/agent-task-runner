@@ -1160,6 +1160,64 @@ label = "atr:go,atr:code,atr:test,atr:m1:ios"
         assert_eq!(t.workspace_kind, "git");
     }
 
+    // #299: the poll that creates the task reads the issue's comments in the
+    // same pass. Each comment is a follow-up with no output of its own, and
+    // it used to turn the stored `pr` into `reply`: the run then ended green
+    // with its edits uncommitted and no pull request.
+    #[tokio::test]
+    async fn a_comment_follow_up_keeps_the_pr_output_of_a_coding_task() {
+        let dir = tempfile::tempdir().unwrap();
+        issue(dir.path(), 7, r#"{"name":"atr:code"}"#);
+        let comments = |list: &str| {
+            std::fs::write(dir.path().join("fake/gh-comments.json"), list).unwrap();
+        };
+        comments(
+            r#"[{"id":1,"body":"first","user":{"login":"alice","type":"User"}},
+                {"id":2,"body":"second","user":{"login":"bob","type":"User"}}]"#,
+        );
+        let s = shared(dir.path(), CODE_EXTRA);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-7").unwrap().expect("coding task");
+        let msgs = s.db.pending_messages("acme-7").unwrap();
+        assert_eq!(
+            msgs.iter().filter(|m| m.source == "github-comment").count(),
+            2,
+            "both comments are follow-ups: {msgs:?}"
+        );
+        assert_eq!(t.output_kind, "pr", "a comment must not change the output");
+        assert_eq!(t.source_kind, "github");
+        assert_eq!(t.workspace_kind, "git");
+        assert_eq!(status_task(&s, "acme-7")["output"], "pr");
+
+        // A comment that arrives on a later poll, after a turn has ended.
+        assert!(s.db.claim_task("acme-7").unwrap());
+        s.db.set_status("acme-7", "waiting").unwrap();
+        comments(r#"[{"id":3,"body":"third","user":{"login":"alice","type":"User"}}]"#);
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-7").unwrap().unwrap();
+        assert_eq!(t.status, "queued", "the comment queues the task again");
+        assert_eq!(t.output_kind, "pr");
+
+        // An output the caller names is still applied to an existing task.
+        s.submit_with(
+            "acme-7",
+            "push only",
+            "cli",
+            None,
+            None,
+            false,
+            false,
+            crate::app::SubmitOpts {
+                output_kind: Some("branch".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let t = s.db.get_task("acme-7").unwrap().unwrap();
+        assert_eq!(t.output_kind, "branch");
+        assert_eq!(t.source_kind, "github", "no source named: it stays");
+    }
+
     #[tokio::test]
     async fn coding_output_branch_is_honoured() {
         let dir = tempfile::tempdir().unwrap();

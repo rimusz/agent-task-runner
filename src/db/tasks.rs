@@ -5,6 +5,14 @@ impl Db {
         self.upsert_task_spec(key, repo, issue, None, None, None, None)
     }
 
+    /// Insert a task, or update the one that has this key.
+    ///
+    /// For a row that exists, `None` (or an empty value) for `output_kind`,
+    /// `output_spec` or `source_kind` means "leave it as it is" (#299): the
+    /// defaults (`reply`, and `github` for a task with an issue) are for a
+    /// new row only. A follow-up (a GitHub comment, a retry, a plain
+    /// `atr add --key`) carries no output of its own and must not turn a
+    /// stored `pr` into `reply`.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_task_spec(
         &self,
@@ -27,15 +35,29 @@ impl Db {
                     "git"
                 }
             });
-        let out = output_kind
+        // What the caller gave ('' = nothing: an existing row keeps its own).
+        let out_given = output_kind
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("reply");
+            .unwrap_or("");
+        let src_given = source_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        // What a new row gets when the caller gave nothing.
+        let out = if out_given.is_empty() {
+            "reply"
+        } else {
+            out_given
+        };
         let spec = output_spec.unwrap_or("").trim();
-        let src = source_kind
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if issue.is_some() { "github" } else { "" });
+        let src = if !src_given.is_empty() {
+            src_given
+        } else if issue.is_some() {
+            "github"
+        } else {
+            ""
+        };
         let conn = self.lock();
         conn.execute(
             r#"
@@ -55,20 +77,20 @@ impl Db {
                     ELSE excluded.workspace_kind
                 END,
                 output_kind = CASE
-                    WHEN excluded.output_kind = '' THEN tasks.output_kind
-                    ELSE excluded.output_kind
+                    WHEN ?9 = '' THEN tasks.output_kind
+                    ELSE ?9
                 END,
                 output_spec = CASE
                     WHEN excluded.output_spec = '' THEN tasks.output_spec
                     ELSE excluded.output_spec
                 END,
                 source_kind = CASE
-                    WHEN excluded.source_kind = '' THEN tasks.source_kind
-                    ELSE excluded.source_kind
+                    WHEN ?10 = '' THEN tasks.source_kind
+                    ELSE ?10
                 END,
                 updated = excluded.updated
             "#,
-            params![key, repo, issue, now, ws, out, spec, src],
+            params![key, repo, issue, now, ws, out, spec, src, out_given, src_given],
         )?;
         drop(conn);
         self.get_task(key)?
@@ -824,6 +846,23 @@ impl Db {
             })
             .optional()?;
         Ok(v)
+    }
+
+    /// Every `meta` row whose key starts with `prefix`, as `(rest of the
+    /// key, value)`. One read for a whole family of keys.
+    pub fn meta_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?2) = ?1 ORDER BY key")?;
+        let rows = stmt.query_map(params![prefix, prefix.chars().count() as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            out.push((key[prefix.len()..].to_string(), value));
+        }
+        Ok(out)
     }
 
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {

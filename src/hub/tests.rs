@@ -3,6 +3,7 @@ use serde_json::json;
 use std::sync::Mutex;
 
 mod closed;
+mod delivery;
 mod wait_log;
 
 // ---- pure decisions -------------------------------------------------

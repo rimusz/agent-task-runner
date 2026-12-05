@@ -310,7 +310,25 @@ with `reply` output, which posts nothing for a GitHub source. Coding labels
 labels keep `reply`. Add the label to `coding_labels` or set
 `[labels.<name>] output = "pr"` (or `"branch"`). Tasks created before the change
 keep their stored output; their work stays in the held slot until you deliver
-or cancel it.
+or cancel it. Up to v0.1.76 a comment on the issue also turned a stored `pr`
+into `reply` (#299): `atr status --json` shows `"output": "reply"` for such a
+task. Give it its output again: `atr add --key <key> --output pr "deliver the
+work"`.
+
+**Task is `needs_attention` and `why` starts with `passed with nothing
+delivered`.** The run ended green, but atr could not put the work on GitHub:
+after its own commit, push and `gh pr create` there is no pushed commit and no
+pull request for the task's branch, or files are still uncommitted. The rest
+of the line says what is missing. The worktree is kept; `atr tasks <key>`
+shows its path, and the log has the cause one line earlier (`commit before
+push: …`, `git push failed`, `open pr: gh pr create failed: …`). Fix the cause
+(the `gh` login or token of that repo, the remote, a commit hook or signing
+setup that refuses the commit) and `atr retry <key>`: the next green turn
+delivers again. Or deliver by hand from that worktree (`git push -u origin
+HEAD`, `gh pr create`). On a hub the lane is `failed` with the same line, and
+the end-wake says `failed`. When a hub lane says `… in the worktree (the
+task's output is reply)`, the worker's task only replies and is `waiting`
+there with its edits uncommitted: see the entry above.
 
 **Task is `held`.** It declared `after:` and a dependency failed, was
 cancelled, or is gone. Status / notify show `hold_reason`. Fix or retry the

@@ -381,13 +381,65 @@ pub(super) fn finish_waiting(
     shadow: bool,
 ) -> Result<()> {
     let more = !shared.db.pending_messages(key)?.is_empty();
-    shared
-        .db
-        .set_status(key, if more { "queued" } else { "waiting" })?;
-    if more {
-        shared.kick.notify_waiters();
-    } else if let Err(e) = crate::output::finalize(shared, key) {
-        tracing::warn!(task = %key, "output delivery: {e:#}");
+    // A `pr` or `branch` task is delivered before its status says it rests
+    // (#299): the hub and the reporter read `waiting` as "passed", so the
+    // task must not show it while the commit, the push and the pull request
+    // are still to come, or when they did not happen at all.
+    let checked = !more
+        && shared
+            .db
+            .get_task(key)?
+            .is_some_and(|t| crate::output::delivery_checked(&t));
+    if checked {
+        if let Err(e) = crate::output::finalize(shared, key) {
+            tracing::warn!(task = %key, "output delivery: {e:#}");
+        }
+        let task = shared.db.get_task(key)?.unwrap_or_default();
+        if let Some(gap) = crate::output::delivery_gap(cfg, &task) {
+            let text = crate::output::last_text(shared, key);
+            let report = crate::output::undelivered_report(&task, &gap, &text);
+            shared
+                .db
+                .set_task_result(key, &report, &task.result_diff, None)?;
+            shared.db.set_status(key, "needs_attention")?;
+            tracing::warn!(task = %key, provider, "{report}");
+            notify_run_key(
+                shared,
+                cfg,
+                notify::Event::NeedsAttention,
+                &format!(
+                    "needs_attention {key} ({}: {gap})",
+                    crate::hub::NOTHING_DELIVERED
+                ),
+                key,
+                shadow,
+            );
+            return Ok(());
+        }
+        crate::output::note_undelivered(shared, key);
+        // A follow-up that arrived while the work was being delivered.
+        let more = !shared.db.pending_messages(key)?.is_empty();
+        shared
+            .db
+            .set_status(key, if more { "queued" } else { "waiting" })?;
+        if more {
+            shared.kick.notify_waiters();
+        }
+    } else {
+        // What the turn left in the worktree is on record before the task
+        // shows `waiting`: a hub that reads `/status` in between must not
+        // see a resting coding task with nothing said about its tree.
+        if !more {
+            crate::output::note_undelivered(shared, key);
+        }
+        shared
+            .db
+            .set_status(key, if more { "queued" } else { "waiting" })?;
+        if more {
+            shared.kick.notify_waiters();
+        } else if let Err(e) = crate::output::finalize(shared, key) {
+            tracing::warn!(task = %key, "output delivery: {e:#}");
+        }
     }
     // After finalize so `pr=` is set when atr opened a pull request.
     notify_run_key(
