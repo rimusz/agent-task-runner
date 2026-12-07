@@ -11,6 +11,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
+pub use hub::{QUOTA_SAMPLE_EVERY_SECS, QUOTA_SAMPLE_KEEP_DAYS};
 use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
 pub use pool::SlotHolder;
 pub use schema::{Newer, SchemaTooNew, CURRENT_SCHEMA_VERSION};
@@ -404,6 +405,20 @@ pub struct TaskReportRow {
     pub last_run: i64,
 }
 
+/// One reading of a provider quota window on a worker (`hub_quota_samples`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaSample {
+    pub worker: String,
+    pub provider: String,
+    /// The window name (`five_hour`, `seven_day`, ...).
+    pub metric: String,
+    pub pct: f64,
+    /// RFC 3339, or empty when the window has no reset time.
+    pub resets_at: String,
+    /// RFC 3339, the hub's clock.
+    pub at: String,
+}
+
 /// One day of one provider on one worker, as the hub rolls it up (#316).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HubUsageDay {
@@ -418,6 +433,19 @@ pub struct HubUsageDay {
     pub cache_write: i64,
     pub output: i64,
     pub cost_usd: Option<f64>,
+}
+
+/// One status-poll reading of a worker's load and memory (`hub_worker_samples`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HubWorkerSample {
+    pub worker: String,
+    /// RFC 3339, whole seconds.
+    pub at: String,
+    pub load_per_core: f64,
+    pub mem_avail_mb: Option<i64>,
+    pub mem_free_pct: Option<f64>,
+    /// Slots by class at that moment, as JSON (`{"coding":[used,max],..}`).
+    pub slots_json: String,
 }
 
 /// The last report one worker pushed to this hub (`POST /hub/report`).
