@@ -385,17 +385,20 @@ pub(crate) fn labelled_output(
 /// coding (`[github] coding_output`, default `pr`) while their stored output
 /// is `reply` (#301): tasks created before #299, when a comment follow-up
 /// reset the output. Such a task leaves its edits in the worktree. Each item
-/// is the task key and the output its labels give.
+/// is the task key and the output its labels give, sorted by key.
 pub fn coding_tasks_stored_as_reply(
     cfg: &crate::config::Config,
     tasks: &[crate::db::Task],
 ) -> Vec<(String, &'static str)> {
-    tasks
+    let mut found: Vec<(String, &'static str)> = tasks
         .iter()
         .filter(|t| t.output_kind == "reply" && !t.check_only)
         .filter(|t| !matches!(t.status.as_str(), "done" | "cancelled"))
         .filter_map(|t| labelled_output(cfg, t).map(|out| (t.key.clone(), out)))
-        .collect()
+        .collect();
+    // By key: the order of `list_tasks` follows `updated`, which ties.
+    found.sort();
+    found
 }
 
 /// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
