@@ -792,13 +792,17 @@ async fn intake_resume(State(shared): State<Arc<Shared>>, _body: Bytes) -> impl 
 
 async fn plugin_hook(
     State(shared): State<Arc<Shared>>,
+    uri: axum::http::Uri,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // The hook script names the task in the query (the CLI's own payload
+    // does not carry it); a `task` in the body still works.
     let task = payload
         .get("task")
         .or_else(|| payload.get("task_key"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+        .or_else(|| query_task(&uri))
         .unwrap_or_default();
     let kind = payload
         .get("hook_event_name")
@@ -826,6 +830,33 @@ async fn plugin_hook(
         let raw = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         let _ = shared.db.insert_event(id, kind, &raw);
     }
+    if blocks_on_human(kind, &payload) && !task.is_empty() {
+        // Only an open run can be blocked; once per block (cleared by output).
+        let open = shared
+            .db
+            .open_run_for_task(&task)
+            .ok()
+            .flatten()
+            .and_then(|id| shared.db.run_by_id(id).ok().flatten());
+        if let Some(run) = open {
+            if crate::live_state::mark_waiting(&shared.db, &run) {
+                let cfg = shared.config.read().unwrap().clone();
+                let row = shared.db.get_task(&task).ok().flatten();
+                let shadow = row.as_ref().is_some_and(|t| t.shadow);
+                let msg = format!("{task} is waiting for input ({kind})");
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::notify::emit(
+                        &cfg,
+                        crate::notify::Event::WaitingForInput,
+                        &msg,
+                        shadow,
+                        row.as_ref(),
+                    );
+                })
+                .await;
+            }
+        }
+    }
     if matches!(kind, "Stop" | "StopFailure" | "SubagentStop")
         && !task.is_empty()
         && !crate::telegram::is_assistant_key(&task)
@@ -840,6 +871,28 @@ async fn plugin_hook(
         .await;
     }
     (StatusCode::OK, Json(json!({"ok": true})))
+}
+
+/// `?task=KEY` from the hook URL. Task keys are plain slugs, so no decoding.
+fn query_task(uri: &axum::http::Uri) -> Option<String> {
+    uri.query()?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("task="))
+        .filter(|k| !k.is_empty() && k.len() <= 200 && !k.contains('%'))
+        .map(String::from)
+}
+
+/// A permission request, or a Notification that is a question or prompt
+/// (not the CLI's "idle" or auth chatter).
+fn blocks_on_human(kind: &str, payload: &serde_json::Value) -> bool {
+    match kind {
+        "PermissionRequest" => true,
+        "Notification" => !matches!(
+            payload.get("notification_type").and_then(|v| v.as_str()),
+            Some("idle_prompt" | "auth_success")
+        ),
+        _ => false,
+    }
 }
 
 async fn mcp_get() -> impl IntoResponse {
@@ -1831,6 +1884,58 @@ providers = ["claude"]
         let ev = s.db.events_for_run(run).unwrap();
         assert_eq!(ev.len(), 1, "{ev:?}");
         assert!(ev[0].raw.contains("PostToolUse"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn permission_hook_marks_waiting_once_and_output_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s.clone()).await;
+        s.db.upsert_task("live-1", "", None).unwrap();
+        s.db.set_status("live-1", "running").unwrap();
+        let run = s.db.start_run("live-1", "claude", "m").unwrap();
+        let url = format!("{base}/hooks?task=live-1");
+        let state = |s: &Shared| {
+            let open = s.db.run_by_id(run).unwrap();
+            crate::live_state::for_task(
+                &s.db,
+                "live-1",
+                "running",
+                open.as_ref(),
+                jiff::Timestamp::now(),
+            )
+            .unwrap()
+            .state
+        };
+        assert_eq!(state(&s), crate::live_state::LiveState::Working);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        post_json(&url, r#"{"hook_event_name":"PermissionRequest"}"#).unwrap();
+        assert_eq!(state(&s), crate::live_state::LiveState::WaitingForInput);
+        let first = crate::live_state::waiting_at(&s.db, "live-1", run);
+        // A repeat while still waiting is a duplicate: marker untouched.
+        post_json(&url, r#"{"hook_event_name":"Notification"}"#).unwrap();
+        assert_eq!(crate::live_state::waiting_at(&s.db, "live-1", run), first);
+        // Idle chatter never marks waiting.
+        // Unknown run: accepted, nothing stored.
+        post_json(
+            &format!("{base}/hooks?task=nope-9"),
+            r#"{"hook_event_name":"PermissionRequest"}"#,
+        )
+        .unwrap();
+        assert!(s.db.meta_get("live_waiting:nope-9").unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.db.touch_run(run).unwrap();
+        assert_eq!(state(&s), crate::live_state::LiveState::Working);
+    }
+
+    #[test]
+    fn idle_notification_is_not_a_block() {
+        let idle = serde_json::json!({"notification_type": "idle_prompt"});
+        let ask = serde_json::json!({"notification_type": "permission_prompt"});
+        assert!(!blocks_on_human("Notification", &idle));
+        assert!(blocks_on_human("Notification", &ask));
+        assert!(blocks_on_human("PermissionRequest", &idle));
+        assert!(!blocks_on_human("PostToolUse", &ask));
     }
 
     const WRITE_ROUTES: [&str; 7] = [

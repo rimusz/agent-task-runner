@@ -223,7 +223,7 @@ pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started
                           owner_pid, owner_started,
                           cache_class, cache_reason, cache_sig, cache_idle_secs";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunRow {
     pub id: i64,
     pub task_key: String,

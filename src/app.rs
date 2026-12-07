@@ -895,6 +895,7 @@ impl Shared {
         let latest_by_key = self.db.latest_runs_by_task().unwrap_or_default();
         let secrets = crate::dashboard::collect_secrets(&cfg);
         let tz = &cfg.display_timezone;
+        let now_ts = Timestamp::now();
         let mut task_vals = Vec::new();
         let mut grouped = Vec::new();
         // What a resting task left undelivered in its worktree, recorded
@@ -1043,6 +1044,7 @@ impl Shared {
             } else {
                 None
             };
+            let live_now = crate::live_state::for_task(&self.db, &t.key, &t.status, open, now_ts);
             let item = status::enrich_item(
                 val,
                 Enrich {
@@ -1062,6 +1064,13 @@ impl Shared {
                     stall_retries: t.stall_retries,
                 },
             );
+            let mut item = item;
+            if let Some(l) = &live_now {
+                for target in [&mut item, task_vals.last_mut().unwrap_or(&mut Value::Null)] {
+                    target["live_state"] = json!(l.state.as_str());
+                    target["last_output_age"] = json!(l.last_output_age);
+                }
+            }
             grouped.push(GroupRow {
                 bucket,
                 // Finished rows sort by when they finished.
@@ -3349,6 +3358,35 @@ status_url = "http://127.0.0.1:1/status"
             ..StatusJsonOpts::default()
         });
         assert!(since["tasks"].as_array().unwrap().is_empty(), "{since}");
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn status_json_carries_live_state_and_output_age() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("live-run", "/repo", None).unwrap();
+        shared.db.set_status("live-run", "running").unwrap();
+        shared.db.start_run("live-run", "claude", "m").unwrap();
+        shared.db.upsert_task("live-end", "/repo", None).unwrap();
+        shared.db.set_status("live-end", "done").unwrap();
+        let v = shared.status_json();
+        let find = |key: &str| {
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["key"] == key)
+                .cloned()
+                .unwrap()
+        };
+        let run = find("live-run");
+        assert_eq!(run["live_state"], "working", "{run}");
+        assert!(run["last_output_age"].as_u64().is_some(), "{run}");
+        let end = find("live-end");
+        assert_eq!(end["live_state"], "done", "{end}");
+        assert!(end["last_output_age"].is_null(), "{end}");
         std::mem::forget(dir);
     }
 

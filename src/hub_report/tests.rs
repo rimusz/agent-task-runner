@@ -936,3 +936,24 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
     );
     assert!(back[1].ends_with("sent 0 kept event(s)"), "{logs}");
 }
+
+#[test]
+fn beat_live_entries_roundtrip_and_old_beats_parse() {
+    let b = Beat {
+        running: vec!["a-1".into()],
+        live: vec![LiveEntry {
+            task: "a-1".into(),
+            live_state: "waiting_for_input".into(),
+            last_output_age: Some(12),
+        }],
+        ..Beat::default()
+    };
+    let j = serde_json::to_value(&b).unwrap();
+    assert_eq!(j["live"][0]["live_state"], "waiting_for_input");
+    assert_eq!(j["live"][0]["last_output_age"], 12);
+    let back: Beat = serde_json::from_value(j).unwrap();
+    assert_eq!(back, b);
+    // A worker that predates #331 sends no `live`.
+    let old: Beat = serde_json::from_str(r#"{"running":["a-1"],"queued":0}"#).unwrap();
+    assert!(old.live.is_empty());
+}

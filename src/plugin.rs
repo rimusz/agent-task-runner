@@ -12,6 +12,7 @@ const PLUGIN_JSON: &str = r#"{
 
 const POST_SH: &str = r#"#!/bin/sh
 url="${ATR_HOOK_URL:-http://127.0.0.1:7420/hooks}"
+[ -n "$ATR_TASK_KEY" ] && url="$url?task=$ATR_TASK_KEY"
 tok="${ATR_HOOK_TOKEN:-}"
 if [ -z "$tok" ] && [ -n "$ATR_HOOK_TOKEN_FILE" ] && [ -r "$ATR_HOOK_TOKEN_FILE" ]; then
   tok=$(tr -d ' \r\n' < "$ATR_HOOK_TOKEN_FILE")
@@ -31,6 +32,7 @@ if [ -n "$ATR_PLUGIN_TEST" ]; then
   sh -c "$ATR_PLUGIN_TEST" || exit 2
 fi
 url="${ATR_HOOK_URL:-http://127.0.0.1:7420/hooks}"
+[ -n "$ATR_TASK_KEY" ] && url="$url?task=$ATR_TASK_KEY"
 tok="${ATR_HOOK_TOKEN:-}"
 if [ -z "$tok" ] && [ -n "$ATR_HOOK_TOKEN_FILE" ] && [ -r "$ATR_HOOK_TOKEN_FILE" ]; then
   tok=$(tr -d ' \r\n' < "$ATR_HOOK_TOKEN_FILE")
@@ -43,6 +45,13 @@ EOF
   exec curl -sS --max-time 5 -X POST -H "Content-Type: application/json" -H @/dev/fd/3 --data-binary @- "$url"
 fi
 exec curl -sS --max-time 5 -X POST -H "Content-Type: application/json" --data-binary @- "$url"
+"#;
+
+/// Claude Code hook command: forwards the payload to `post.sh` and prints
+/// nothing, so a `PermissionRequest` hook never answers the prompt.
+const CLAUDE_SH: &str = r#"#!/bin/sh
+"$(dirname "$0")/post.sh" >/dev/null 2>&1
+exit 0
 "#;
 
 /// Directory that holds `plugin.json` + `hooks/` (passed to `--plugin-dir`).
@@ -72,7 +81,13 @@ pub fn ensure_plugin(state_db: &Path, test_command: &str) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stop, std::fs::Permissions::from_mode(0o755))?;
     }
-    let _ = test_command;
+    let claude = dir.join("hooks").join("claude.sh");
+    std::fs::write(&claude, CLAUDE_SH)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+    }
     let hooks = hooks_json(&dir, !test_command.trim().is_empty());
     std::fs::write(dir.join("hooks").join("hooks.json"), hooks)?;
     let skill_dir = dir.join("skills").join("atr");
@@ -92,12 +107,40 @@ fn hooks_json(dir: &Path, stop_test: bool) -> String {
     "SubagentStart": [{{"hooks": [{{"type": "command", "command": {post}}}]}}],
     "SubagentStop": [{{"hooks": [{{"type": "command", "command": {post}}}]}}],
     "Stop": [{{"hooks": [{{"type": "command", "command": {stop}}}]}}],
-    "StopFailure": [{{"hooks": [{{"type": "command", "command": {post}}}]}}]
+    "StopFailure": [{{"hooks": [{{"type": "command", "command": {post}}}]}}],
+    "PermissionRequest": [{{"hooks": [{{"type": "command", "command": {post}}}]}}],
+    "Notification": [{{"hooks": [{{"type": "command", "command": {post}}}]}}]
   }}
 }}
 "#,
         post = serde_json::to_string(&post).unwrap_or_else(|_| format!("\"{post}\"")),
         stop = serde_json::to_string(stop_cmd).unwrap_or_else(|_| format!("\"{stop_cmd}\"")),
+    )
+}
+
+/// `--settings` JSON for a Claude run: `PermissionRequest` and `Notification`
+/// hooks run `claude.sh`. Holds only a script path: the token and the task
+/// key reach the hook through the run's environment, never this config.
+pub fn claude_settings(plugin_dir: &Path) -> String {
+    let cmd = plugin_dir
+        .join("hooks")
+        .join("claude.sh")
+        .display()
+        .to_string();
+    let entry = serde_json::json!([{"hooks": [{"type": "command", "command": cmd}]}]);
+    serde_json::json!({"hooks": {"PermissionRequest": entry, "Notification": entry}}).to_string()
+}
+
+/// True when `listen` (`host:port`) is a loopback address: hooks post a
+/// bearer token, so they are never wired to a non-loopback listener.
+pub fn listen_is_loopback(listen: &str) -> bool {
+    let host = listen
+        .trim()
+        .rsplit_once(':')
+        .map_or(listen.trim(), |(h, _)| h);
+    matches!(
+        host.trim_matches(|c| c == '[' || c == ']'),
+        "127.0.0.1" | "localhost" | "::1"
     )
 }
 

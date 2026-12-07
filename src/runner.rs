@@ -694,6 +694,24 @@ pub(crate) async fn run_cli_with_options(
     if dir_workspace {
         crate::providers::apply_dir_confinement(provider, &mut spec, worktree);
     }
+    // Live state (#331): a Claude run reports "blocked on a human" through
+    // hooks on atr's loopback `/hooks`. Best effort; a run never fails on it.
+    let mut live_hook_env: Vec<(String, String)> = Vec::new();
+    if provider.kind == "claude"
+        && !cfg.dry_run
+        && crate::plugin::listen_is_loopback(&cfg.listen)
+        && !spec.args.iter().any(|a| a == "--settings")
+    {
+        if let Ok(dir) = crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command) {
+            spec.args.push("--settings".into());
+            spec.args.push(crate::plugin::claude_settings(&dir));
+            live_hook_env = crate::mcp::hook_env(&cfg.mcp);
+            live_hook_env.push((
+                "ATR_HOOK_URL".into(),
+                format!("http://{}/hooks", cfg.listen.trim()),
+            ));
+        }
+    }
     let mut atr_loop_flows = None;
     let mut proof_watch = None;
     let mut slot = None;
@@ -745,6 +763,7 @@ pub(crate) async fn run_cli_with_options(
     cmd.env("ATR_PROVIDER", &provider.name);
     // Host tooling (runner-lock scripts) writes this as the lock owner (#181).
     cmd.env("ATR_TASK_KEY", task_key);
+    cmd.envs(live_hook_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     if let Some(flows) = atr_loop_flows {
         cmd.env("ATR_LOOP_FLOWS", flows);
     }
@@ -1061,6 +1080,28 @@ pub(crate) async fn run_cli_with_options(
                             &crate::clock::Clock::system(),
                         );
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                            // Live state (#331): a Grok permission update marks the
+                            // run waiting; the next output line clears it.
+                            if provider.kind == "grok" && crate::live_state::grok_waiting(&v) {
+                                if let Ok(Some(row)) = db.run_by_id(run_id) {
+                                    if crate::live_state::mark_waiting(db, &row) {
+                                        let cfg = cfg.clone();
+                                        let t = db.get_task(task_key).ok().flatten();
+                                        let shadow = t.as_ref().is_some_and(|t| t.shadow);
+                                        let msg = format!("{task_key} is waiting for input (grok)");
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            crate::notify::emit(
+                                                &cfg,
+                                                crate::notify::Event::WaitingForInput,
+                                                &msg,
+                                                shadow,
+                                                t.as_ref(),
+                                            );
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
                             if let Some(sw) = swarm.as_ref() {
                                 sw.observe_json(task_key, &provider.kind, &v, worktree);
                             }
