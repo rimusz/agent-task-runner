@@ -268,6 +268,10 @@ pub fn fetch_worker(
         noted.as_ref().map(|v| *v).map_err(String::as_str),
         jiff::Timestamp::now(),
     );
+    if let Ok(st) = &res {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        super::quota_trend::record(&shared.db, &cfg, &w.name, st, jiff::Timestamp::now());
+    }
     res
 }
 

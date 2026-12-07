@@ -515,6 +515,26 @@ PY
     emit_success
     exit 0
     ;;
+  check_only_artifacts)
+    in_harness_worktree || { emit_success; exit 0; }
+    mkdir -p ios android .expo .metro-cache .maestro/tests/run-1 maestro-output
+    printf 'pod\n' > ios/Podfile.lock
+    printf 'build\n' > android/build.log
+    printf '{}\n' > .expo/devices.json
+    printf 'cache\n' > .metro-cache/entry
+    printf '[]\n' > .maestro/tests/run-1/commands.json
+    printf 'ok\n' > maestro-output/flow.log
+    emit_success
+    exit 0
+    ;;
+  commit_success)
+    in_harness_worktree || { emit_success; exit 0; }
+    printf '\nagent-commit\n' >> README.md
+    git add README.md >/dev/null 2>&1
+    git -c user.name=fake -c user.email=fake@example.invalid commit -qm "agent commit" >/dev/null 2>&1 || true
+    emit_success
+    exit 0
+    ;;
   assistant)
     TEXT="${ATR_FAKE_ASSISTANT_TEXT:-Add Kimi with the built-in preset (key → shadow.env).
 ATR: /providers disable grok}"

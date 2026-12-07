@@ -4770,7 +4770,7 @@ allowed_chat_ids = []
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, held, cap_reached (no resumes left)"
+            "failures only: failed, needs_attention, held, cap_reached (no resumes left), waiting_for_input"
         );
         assert_eq!(digest.status, Status::Ok);
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent 2026-12-03");
@@ -4791,7 +4791,7 @@ daily_summary = "04:00 UTC"
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held"
+            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held, waiting_for_input"
         );
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent never");
     }

@@ -615,6 +615,41 @@ async fn run_cli_with_wakeup_grace(
     .await
 }
 
+/// Claude only (#331): `PermissionRequest` / `Notification` hooks that post to
+/// this atr's loopback `/hooks`, so a blocked run shows `waiting_for_input`.
+/// The settings carry no secret: the script reads the token file named in the
+/// run's environment. Off when the CLI is not claude, the user already passes
+/// `--settings`, or there is no token to authenticate with.
+fn wire_claude_hooks(
+    cfg: &Config,
+    provider: &Provider,
+    spec: &mut crate::providers::CommandSpec,
+    task_key: &str,
+) {
+    if provider.kind != "claude"
+        || cfg.dry_run
+        || spec.args.iter().any(|a| a == "--settings")
+        || !(crate::mcp::read_token(&cfg.mcp).is_some() || cfg.mcp.token_file.exists())
+    {
+        return;
+    }
+    let script = match crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command) {
+        Ok(dir) => dir.join("hooks").join("claude-hook.sh"),
+        Err(e) => {
+            tracing::warn!(task = %task_key, "claude hooks not wired: {e:#}");
+            return;
+        }
+    };
+    spec.args.push("--settings".into());
+    spec.args.push(crate::live_state::claude_settings(&script));
+    spec.env.push((
+        "ATR_HOOK_URL".into(),
+        crate::live_state::loopback_hook_url(&cfg.listen),
+    ));
+    spec.env.push(("ATR_TASK_KEY".into(), task_key.into()));
+    spec.env.extend(crate::mcp::hook_env(&cfg.mcp));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_cli_with_options(
     db: &Db,
@@ -694,6 +729,7 @@ pub(crate) async fn run_cli_with_options(
     if dir_workspace {
         crate::providers::apply_dir_confinement(provider, &mut spec, worktree);
     }
+    wire_claude_hooks(cfg, provider, &mut spec, task_key);
     let mut atr_loop_flows = None;
     let mut proof_watch = None;
     let mut slot = None;
@@ -1050,6 +1086,16 @@ pub(crate) async fn run_cli_with_options(
                         next_beat = line_now + heartbeat;
                         window_start = SystemTime::now();
                         let _ = db.touch_run(run_id);
+                        if crate::live_state::stream_line_waits(&provider.kind, &line)
+                            && crate::live_state::mark_waiting(db, task_key, run_id)
+                        {
+                            let cfg = cfg.clone();
+                            let row = db.get_task(task_key).ok().flatten();
+                            let key = task_key.to_string();
+                            tokio::task::spawn_blocking(move || {
+                                crate::live_state::emit_waiting(&cfg, row.as_ref(), &key);
+                            });
+                        }
                         push_capped_tail(&mut stdout_blob, &line, MAX_STDOUT_BLOB_BYTES);
                         if let Some(w) = proof_watch.as_mut() {
                             w.observe_text(&line);

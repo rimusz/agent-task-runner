@@ -38,6 +38,7 @@ pub mod init;
 pub mod intake;
 pub mod keepwarm;
 pub mod lessons;
+pub mod live_state;
 pub mod logrotate;
 pub mod mcp;
 pub mod model_fallback;
