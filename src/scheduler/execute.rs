@@ -157,6 +157,40 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
+    // `atr add --branch` (#302): the tree starts at the tip of that branch
+    // on origin, and a branch that is gone fails the task here.
+    let target = (ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow)
+        .then(|| crate::target_branch::get(&shared.db, &key))
+        .flatten();
+    let mut branch_tip: Option<String> = None;
+    if let Some(t) = target.as_ref().filter(|_| !cfg.dry_run) {
+        let (r2, b2) = (repo.clone(), t.branch.clone());
+        let tip = tokio::task::spawn_blocking(move || crate::target_branch::fetch(&r2, &b2))
+            .await
+            .map_err(|e| anyhow::anyhow!("fetch task: {e}"))??;
+        let roots = [
+            cfg.worktree_root.clone(),
+            cfg.worktree_root
+                .canonicalize()
+                .unwrap_or_else(|_| cfg.worktree_root.clone()),
+        ];
+        if let Some(elsewhere) = crate::worktree::trees_on_branch(&repo, &t.branch)
+            .into_iter()
+            .find(|p| !roots.iter().any(|r| p.starts_with(r)))
+        {
+            anyhow::bail!(
+                "branch `{}` is checked out at {}; atr does not take a branch from a checkout it did not make",
+                t.branch,
+                elsewhere.display()
+            );
+        }
+        start_rev = tip.clone();
+        branch_tip = Some(tip);
+    }
+    let branch = target
+        .as_ref()
+        .map(|t| t.branch.clone())
+        .unwrap_or_else(|| worktree::branch_name(&branch_prefix, &key));
     // True when the tree was created or reset for this run, false when the
     // task got its own earlier tree back as it was.
     let mut fresh_tree = false;
@@ -192,13 +226,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 std::path::PathBuf::from(w)
             } else if task.role == crate::compare::ARM_ROLE {
                 fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
-                worktree::ensure_worktree(
-                    &repo,
-                    &cfg.worktree_root,
-                    &key,
-                    &branch_prefix,
-                    &start_rev,
-                )?
+                worktree::ensure_worktree_on(&repo, &cfg.worktree_root, &key, &branch, &start_rev)?
             } else if cfg.cache.worktree_pool {
                 let existing_wt = task.worktree.as_deref().filter(|w| {
                     !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
@@ -239,14 +267,14 @@ pub(super) async fn run_claimed_with_proof_timings(
                 // Same task/session (stall retry, resume, fork, follow-up):
                 // reuse the tree as-is, including detached HEAD. Reset only
                 // when this slot is going to a different task.
-                let keep = worktree::keep_pool_worktree(&dest, &key, &branch_prefix, existing_wt);
+                let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
                 // The task comes back to its own slot and gc removed the
                 // idle tree meanwhile: continue on the task's branch.
                 let own_slot_gone = !keep
                     && !dest.exists()
                     && existing_wt
                         .is_some_and(|w| crate::config::paths_eq(std::path::Path::new(w), &dest));
-                let resume = own_slot_gone
+                let resume = (own_slot_gone && target.is_none())
                     .then(|| {
                         resume_branch(
                             &shared.db,
@@ -259,13 +287,13 @@ pub(super) async fn run_claimed_with_proof_timings(
                     })
                     .flatten();
                 fresh_tree = !keep && resume.is_none();
-                worktree::acquire_pool_worktree(
+                worktree::acquire_pool_worktree_on(
                     &repo,
                     &cfg.worktree_root,
                     &provider.name,
                     slot,
                     &key,
-                    &branch_prefix,
+                    &branch,
                     resume.as_deref().unwrap_or(&start_rev),
                     !keep,
                     false,
@@ -273,8 +301,9 @@ pub(super) async fn run_claimed_with_proof_timings(
             } else {
                 let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
                 // gc removes the tree of a finished task (#282). The branch
-                // stays, and a follow-up continues there.
-                let resume = (!exists)
+                // stays, and a follow-up continues there. A task on a named
+                // branch starts again at that branch's tip on origin.
+                let resume = (!exists && target.is_none())
                     .then(|| {
                         resume_branch(
                             &shared.db,
@@ -287,11 +316,11 @@ pub(super) async fn run_claimed_with_proof_timings(
                     })
                     .flatten();
                 fresh_tree = !exists && resume.is_none();
-                worktree::ensure_worktree(
+                worktree::ensure_worktree_on(
                     &repo,
                     &cfg.worktree_root,
                     &key,
-                    &branch_prefix,
+                    &branch,
                     resume.as_deref().unwrap_or(&start_rev),
                 )?
             }
@@ -303,12 +332,18 @@ pub(super) async fn run_claimed_with_proof_timings(
             // `protect_tests` compares with the commit the tree started at.
             // For a pull request head that is not the base branch, so it is
             // written down; a tree reset to anything else drops the old note.
-            match pr_head.as_deref() {
+            // A task on a named branch starts at that branch's tip: the
+            // same note, so verify and the no-op check see only its commits.
+            match pr_head.as_deref().or(branch_tip.as_deref()) {
                 Some(head) => {
                     if let Err(e) = worktree::record_proof_start(&repo, &key, head) {
-                        tracing::warn!(task = %key, "could not record the proof start: {e:#}");
+                        tracing::warn!(task = %key, "could not record the start commit: {e:#}");
                     }
-                    tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                    if pr_head.is_some() {
+                        tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                    } else {
+                        tracing::info!(task = %key, branch = %branch, head = %head, "task starts at the tip of its branch on origin");
+                    }
                 }
                 None => worktree::clear_proof_start(&repo, &key),
             }

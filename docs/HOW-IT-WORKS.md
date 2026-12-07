@@ -723,6 +723,16 @@ on the remote: with no pushed commit and no pull request for its branch, or
 with files still uncommitted, it ends `needs_attention` (`passed with nothing
 delivered: …`) and keeps its worktree (#299).
 
+A task added with `atr add --branch <name>` (#302) works on that existing
+branch of `origin`, not on `<worktree_branch_prefix>/<key>`. When the tree is
+made, atr fetches the branch and starts the tree at its tip (a branch that is
+gone fails the task; one that is checked out in a checkout atr did not make is
+left alone and the task fails). That tip is the task's start commit: the
+no-op and delivery checks and `protect_tests` count only commits past it.
+Delivery pushes to the branch, which updates its open pull request; with
+`--output pr` atr records that pull request, and opens a new one against
+`--base` only when the branch has none.
+
 ### GitHub comments are untrusted context
 
 The issue's title and body are the task. A comment is not: anyone who can

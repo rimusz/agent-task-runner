@@ -255,11 +255,29 @@ pub fn task_tree_exists(repo: &Path, root: &Path, key: &str) -> bool {
     dest_is_git(&task_tree_path(repo, root, key))
 }
 
+/// `<prefix>/<key>`: the branch a task works on unless it names one of its
+/// own (`atr add --branch`, [`crate::target_branch`]).
+pub fn branch_name(branch_prefix: &str, key: &str) -> String {
+    format!("{branch_prefix}/{key}")
+}
+
 pub fn ensure_worktree(
     repo: &Path,
     root: &Path,
     key: &str,
     branch_prefix: &str,
+    main: &str,
+) -> Result<PathBuf> {
+    ensure_worktree_on(repo, root, key, &branch_name(branch_prefix, key), main)
+}
+
+/// [`ensure_worktree`] on the local branch `branch`, made (or reset) at
+/// `main` when the tree is new.
+pub fn ensure_worktree_on(
+    repo: &Path,
+    root: &Path,
+    key: &str,
+    branch: &str,
     main: &str,
 ) -> Result<PathBuf> {
     crate::intake::validate_task_key(key).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -280,8 +298,7 @@ pub fn ensure_worktree(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create worktree parent {}", parent.display()))?;
     }
-    let branch = format!("{branch_prefix}/{key}");
-    let status = git_worktree_add(repo, &dest, &["-B", &branch], main)?;
+    let status = git_worktree_add(repo, &dest, &["-B", branch], main)?;
     if !status.success() {
         if dest.join(".git").exists() {
             return Ok(dest);
@@ -658,7 +675,7 @@ pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<Tr
 /// comes back after gc removed its tree continues there, not from the base
 /// branch (#282): the branch outlives the tree.
 pub fn task_branch(repo: &Path, branch_prefix: &str, key: &str) -> Option<String> {
-    let branch = format!("{branch_prefix}/{key}");
+    let branch = branch_name(branch_prefix, key);
     resolve_commit(repo, &format!("refs/heads/{branch}")).map(|_| branch)
 }
 
@@ -729,14 +746,26 @@ pub fn keep_pool_worktree(
     branch_prefix: &str,
     existing_task_worktree: Option<&str>,
 ) -> bool {
+    keep_pool_worktree_on(
+        dest,
+        &branch_name(branch_prefix, key),
+        existing_task_worktree,
+    )
+}
+
+/// [`keep_pool_worktree`] for a task on the local branch `branch`.
+pub fn keep_pool_worktree_on(
+    dest: &Path,
+    branch: &str,
+    existing_task_worktree: Option<&str>,
+) -> bool {
     if !dest_is_git(dest) {
         return false;
     }
     if existing_task_worktree.is_some_and(|w| crate::config::paths_eq(Path::new(w), dest)) {
         return true;
     }
-    let branch = format!("{branch_prefix}/{key}");
-    current_branch(dest).as_deref() == Some(branch.as_str())
+    current_branch(dest).as_deref() == Some(branch)
 }
 
 /// PIDs whose cwd is this worktree (or a subdirectory). Linux `/proc` only.
@@ -799,6 +828,32 @@ pub fn acquire_pool_worktree(
     reset: bool,
     occupied_by_other: bool,
 ) -> Result<PathBuf> {
+    acquire_pool_worktree_on(
+        repo,
+        root,
+        provider,
+        slot,
+        key,
+        &branch_name(branch_prefix, key),
+        main,
+        reset,
+        occupied_by_other,
+    )
+}
+
+/// [`acquire_pool_worktree`] with the slot on the local branch `branch`.
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_pool_worktree_on(
+    repo: &Path,
+    root: &Path,
+    provider: &str,
+    slot: u32,
+    key: &str,
+    branch: &str,
+    main: &str,
+    reset: bool,
+    occupied_by_other: bool,
+) -> Result<PathBuf> {
     let dest = pool_slot_path(root, repo, provider, slot);
     if occupied_by_other {
         bail!(
@@ -806,15 +861,14 @@ pub fn acquire_pool_worktree(
             dest.display()
         );
     }
-    let branch = format!("{branch_prefix}/{key}");
     if dest_is_git(&dest) {
         if !reset {
             let _ = ensure_atr_exclude(&dest);
             return Ok(dest);
         }
         warn_if_worktree_busy(&dest, key);
-        detach_branch_elsewhere(repo, &dest, &branch);
-        reset_pool_slot(&dest, key, &branch, main)?;
+        detach_branch_elsewhere(repo, &dest, branch);
+        reset_pool_slot(&dest, key, branch, main)?;
         ensure_atr_exclude(&dest)?;
         return Ok(dest);
     }
@@ -829,12 +883,12 @@ pub fn acquire_pool_worktree(
     {
         let _ = std::fs::remove_dir(&dest);
     }
-    detach_branch_elsewhere(repo, &dest, &branch);
+    detach_branch_elsewhere(repo, &dest, branch);
     // --detach so two providers can share a task key (branch name) across slots.
     let status = git_worktree_add(repo, &dest, &["--detach"], main)?;
     if !status.success() {
         if dest.join(".git").exists() {
-            reset_pool_slot(&dest, key, &branch, main)?;
+            reset_pool_slot(&dest, key, branch, main)?;
             ensure_atr_exclude(&dest)?;
             return Ok(dest);
         }
@@ -844,13 +898,13 @@ pub fn acquire_pool_worktree(
             dest.display()
         );
     }
-    reset_pool_slot(&dest, key, &branch, main)?;
+    reset_pool_slot(&dest, key, branch, main)?;
     ensure_atr_exclude(&dest)?;
     Ok(dest)
 }
 
-/// `git checkout -B <branch>` fails if another worktree already has it.
-fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
+/// Every worktree of `repo` that has the local branch `branch` checked out.
+pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
     let out = capture_git()
         .args([
             "-C",
@@ -861,37 +915,38 @@ fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
         ])
         .output();
     let Ok(out) = out else {
-        return;
+        return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    trees_on_branch_in(&String::from_utf8_lossy(&out.stdout), branch)
+}
+
+fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let mut current: Option<PathBuf> = None;
-    let mut current_branch = String::new();
-    let flush = |path: Option<PathBuf>, br: &str| {
-        let Some(path) = path else {
-            return;
-        };
-        if crate::config::paths_eq(&path, keep) {
-            return;
+    for line in porcelain.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(p));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            let short = b.strip_prefix("refs/heads/").unwrap_or(b);
+            if short == branch {
+                found.extend(current.take());
+            }
         }
-        let short = br.strip_prefix("refs/heads/").unwrap_or(br);
-        if short != branch {
-            return;
+    }
+    found
+}
+
+/// `git checkout -B <branch>` fails if another worktree already has it.
+fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
+    for path in trees_on_branch(repo, branch) {
+        if crate::config::paths_eq(&path, keep) {
+            continue;
         }
         let _ = quiet_git()
             .args(["checkout", "--detach"])
             .current_dir(&path)
             .status();
-    };
-    for line in text.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            flush(current.take(), &current_branch);
-            current = Some(PathBuf::from(p));
-            current_branch.clear();
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            current_branch = b.to_string();
-        }
     }
-    flush(current, &current_branch);
 }
 
 /// `key` is the task the slot is being prepared for; it only names the task
@@ -1549,6 +1604,23 @@ mod tests {
         assert_eq!(u(27, 0), "27 uncommitted files");
         assert_eq!(u(0, 1), "1 unpushed commit");
         assert_eq!(u(1, 3), "1 uncommitted file, 3 unpushed commits");
+    }
+
+    #[test]
+    fn trees_on_branch_reads_worktree_list_porcelain() {
+        let list = "worktree /src/repo\nHEAD aaa\nbranch refs/heads/feature/x\n\n\
+                    worktree /work/repo/k\nHEAD bbb\nbranch refs/heads/atr/k\n\n\
+                    worktree /work/pool/claude-0\nHEAD ccc\ndetached\n\n\
+                    worktree /work/repo/j\nHEAD aaa\nbranch refs/heads/feature/x\n";
+        assert_eq!(
+            trees_on_branch_in(list, "feature/x"),
+            vec![PathBuf::from("/src/repo"), PathBuf::from("/work/repo/j")]
+        );
+        assert_eq!(
+            trees_on_branch_in(list, "atr/k"),
+            vec![PathBuf::from("/work/repo/k")]
+        );
+        assert!(trees_on_branch_in(list, "feature").is_empty());
     }
 
     #[test]

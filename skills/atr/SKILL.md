@@ -63,7 +63,7 @@ Operators with a shell use the CLI; it shares the same code paths. `atr pause`/`
 | `/status` (today, UTC; `done\|failed\|running\|waiting\|idle\|all` are all-time) `[repo]` | `atr status [--done/--failed/--running/--waiting/--all] [--repo R]` | `GET /status` |
 | `/tasks [today\|7d\|failed\|all\|repo]` | `atr tasks [--repo R]` | `GET /dashboard.json` |
 | `/task <key>` | `atr tasks <key>` | `GET /tasks/<key>` |
-| `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] [--check-only] <prompt>` | `atr add [--repo R] [--provider P] [--model M] [--labels a,b] [--check-only] [--loop-flows customer.smoke,provider.smoke] [--pr N] <prompt>` | `POST /tasks` |
+| `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] [--check-only] <prompt>` | `atr add [--repo R] [--provider P] [--model M] [--labels a,b] [--check-only] [--loop-flows customer.smoke,provider.smoke] [--pr N] [--branch B [--base main]] <prompt>` | `POST /tasks` |
 | `/assistant [provider]` | none (per-chat default) | none |
 | `/cancel <key> [force]` | `atr cancel <key> [--force]` | `POST /tasks/<key>/cancel` |
 | `/retry <key>` | `atr retry <key>` (fresh attempt: last consumed prompt is unconsumed so the scheduler can dispatch, wall clock restarts, provider re-picked from current config unless strictly pinned; on a `held` task also clears the hold and `after` list; retrying a failed dependency releases its held dependents back to `queued`) | `POST /tasks/<key>/retry` |

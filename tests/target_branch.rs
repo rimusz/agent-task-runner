@@ -1,0 +1,388 @@
+//! #302: `atr add --branch <name> [--base <branch>]` puts a task on an
+//! existing branch of origin. The real scheduler with a fake agent, a bare
+//! remote and the fake `gh` (`gh-pr-list.json` is its open pull request),
+//! and the real `atr add` for what the command refuses.
+#[allow(dead_code)]
+mod common;
+
+use common::Harness;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BRANCH: &str = "feature/x";
+const OPEN_PR: &str = "https://github.com/example/repo/pull/400";
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        cwd.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `feature/x` on origin, one commit past `main`, made the way a pull
+/// request branch from somewhere else is: it is not a local branch here.
+fn push_feature_branch(repo: &Path) -> String {
+    git(repo, &["checkout", "-q", "-b", BRANCH]);
+    std::fs::write(repo.join("feature.txt"), "from the pull request\n").unwrap();
+    git(repo, &["add", "feature.txt"]);
+    git(repo, &["commit", "-q", "-m", "feature work"]);
+    git(repo, &["push", "-q", "origin", BRANCH]);
+    let tip = git(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "-q", "main"]);
+    git(repo, &["branch", "-q", "-D", BRANCH]);
+    tip
+}
+
+/// One claude provider that edits files, the fake `gh`, a bare origin with
+/// `feature/x`. `pool` picks pool slots or per-task trees.
+async fn harness(pool: bool) -> (Harness, PathBuf, String) {
+    let h = Harness::with_providers(&[("claude", true, "edit_success")], "127.0.0.1:0").await;
+    h.patient(common::Stall::Never);
+    let path = h.shared.config_path.clone();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&format!("\n[cache]\nworktree_pool = {pool}\n"));
+    std::fs::write(&path, text).unwrap();
+    h.shared.reload().unwrap();
+    let remote = h.add_remote();
+    let tip = push_feature_branch(&h.repo);
+    (h, remote, tip)
+}
+
+fn submit(h: &Harness, key: &str, output: &str, branch: &str, base: &str) {
+    let repo = h.repo.display().to_string();
+    h.shared
+        .submit_with(
+            key,
+            "# Follow up\n\nwrite the notes file",
+            "test",
+            Some(&repo),
+            None,
+            false,
+            false,
+            atr::SubmitOpts {
+                workspace_kind: Some("git".into()),
+                output_kind: Some(output.into()),
+                source_kind: Some("cli".into()),
+                title: Some("Follow up".into()),
+                target_branch: Some(atr::target_branch::Target {
+                    branch: branch.into(),
+                    base: base.into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+/// The run is over and the scheduler has let go of the task.
+async fn settled(h: &Harness, key: &str, status: &str) -> atr::db::Task {
+    h.wait_until(key, common::PATIENT_MS, |h| {
+        let at_rest = h
+            .shared
+            .db
+            .get_task(key)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == status);
+        let runs_ended = h
+            .shared
+            .db
+            .list_runs(Some(key))
+            .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()));
+        at_rest && runs_ended && !h.shared.inflight.lock().unwrap().contains_key(key)
+    })
+    .await;
+    h.shared.db.get_task(key).unwrap().unwrap()
+}
+
+fn remote_task_branches(remote: &Path) -> String {
+    git(remote, &["branch", "--list", "atr/*"])
+}
+
+#[tokio::test]
+async fn a_task_on_a_pull_request_branch_commits_on_top_and_updates_that_pull_request() {
+    let (h, remote, tip) = harness(false).await;
+    std::fs::write(
+        h.fake_dir.join("gh-pr-list.json"),
+        format!(r#"[{{"url":"{OPEN_PR}","baseRefName":"main"}}]"#),
+    )
+    .unwrap();
+
+    submit(&h, "repo-401", "pr", BRANCH, "");
+    let t = settled(&h, "repo-401", "waiting").await;
+
+    assert_eq!(t.result_pr_url, OPEN_PR, "{}", t.result_text);
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        tip,
+        "one commit on top of the branch as it was"
+    );
+    assert_eq!(
+        git(&remote, &["show", &format!("{BRANCH}:feature.txt")]),
+        "from the pull request",
+        "the pull request's own work is kept"
+    );
+    assert_eq!(remote_task_branches(&remote), "", "no atr/<key> branch");
+    assert!(
+        !h.fake_dir.join("gh-pr.log").exists() && !h.fake_dir.join("gh-writes.log").exists(),
+        "no new pull request is opened"
+    );
+    let wt = PathBuf::from(t.worktree.unwrap());
+    assert_eq!(git(&wt, &["branch", "--show-current"]), BRANCH);
+}
+
+#[tokio::test]
+async fn a_pool_slot_on_a_named_branch_pushes_to_it() {
+    let (h, remote, tip) = harness(true).await;
+
+    submit(&h, "repo-402", "branch", BRANCH, "");
+    let t = settled(&h, "repo-402", "waiting").await;
+
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        tip,
+        "{}",
+        t.result_text
+    );
+    assert_eq!(remote_task_branches(&remote), "");
+}
+
+#[tokio::test]
+async fn a_branch_without_a_pull_request_gets_one_against_the_base() {
+    let (h, remote, tip) = harness(false).await;
+    std::fs::write(h.fake_dir.join("gh-allow-pr"), "").unwrap();
+
+    submit(&h, "repo-403", "pr", BRANCH, "main");
+    let t = settled(&h, "repo-403", "waiting").await;
+
+    assert_eq!(t.result_pr_url, "https://github.com/example/repo/pull/7");
+    let created = std::fs::read_to_string(h.fake_dir.join("gh-pr.log")).unwrap();
+    assert!(
+        created.contains("--base\nmain\n") && created.contains(&format!("--head\n{BRANCH}\n")),
+        "{created}"
+    );
+    assert_eq!(git(&remote, &["rev-parse", &format!("{BRANCH}~1")]), tip);
+}
+
+#[tokio::test]
+async fn a_branch_that_is_not_on_origin_fails_the_task() {
+    let (h, remote, _) = harness(false).await;
+
+    submit(&h, "repo-404", "branch", "feature/gone", "");
+    let t = settled(&h, "repo-404", "failed").await;
+
+    assert!(
+        t.result_text
+            .contains("branch `feature/gone` is not on origin"),
+        "{}",
+        t.result_text
+    );
+    assert!(
+        h.shared.db.list_runs(Some("repo-404")).unwrap().is_empty(),
+        "no agent ran"
+    );
+    assert_eq!(remote_task_branches(&remote), "");
+}
+
+#[tokio::test]
+async fn a_branch_checked_out_in_the_users_checkout_is_left_alone() {
+    let (h, _, tip) = harness(true).await;
+    git(&h.repo, &["fetch", "-q", "origin"]);
+    git(
+        &h.repo,
+        &["checkout", "-q", "-b", BRANCH, &format!("origin/{BRANCH}")],
+    );
+
+    submit(&h, "repo-405", "branch", BRANCH, "");
+    let t = settled(&h, "repo-405", "failed").await;
+
+    assert!(
+        t.result_text
+            .contains(&format!("branch `{BRANCH}` is checked out at")),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(
+        git(&h.repo, &["branch", "--show-current"]),
+        BRANCH,
+        "the user's checkout is not detached"
+    );
+    assert_eq!(git(&h.repo, &["rev-parse", "HEAD"]), tip);
+}
+
+/// A bare origin with `main` and `feature/x`, a clone of it, a config whose
+/// `listen` answers nothing (so `atr add` submits locally) and the fake gh.
+fn cli_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("fake")).unwrap();
+    let gh = root.join("bin").join("gh");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh.sh"),
+        &gh,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let repo = root.join("repo");
+    atr::worktree::init_sample_repo(&repo).unwrap();
+    git(root, &["init", "-q", "--bare", "remote.git"]);
+    let remote = root.join("remote.git");
+    git(
+        &repo,
+        &["remote", "add", "origin", &remote.to_string_lossy()],
+    );
+    git(&repo, &["push", "-q", "origin", "main"]);
+    push_feature_branch(&repo);
+    std::fs::write(root.join("p.md"), "p\n").unwrap();
+    let cfg = root.join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+listen = "127.0.0.1:9"
+repo_path = "{root}/repo"
+system_prompt_file = "{root}/p.md"
+state_db = "{root}/state.db"
+worktree_root = "{root}/work"
+[github]
+cli = "{gh}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+            root = root.display(),
+            gh = gh.display()
+        ),
+    )
+    .unwrap();
+    (dir, cfg, repo)
+}
+
+fn atr_add(dir: &tempfile::TempDir, cfg: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_atr"))
+        .arg("add")
+        .args(args)
+        .arg("follow up on the pull request")
+        .env("ATR_CONFIG", cfg)
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+fn db(dir: &tempfile::TempDir) -> atr::db::Db {
+    atr::db::Db::open(&dir.path().join("state.db")).unwrap()
+}
+
+#[test]
+fn atr_add_refuses_a_missing_branch_and_a_pr_task_without_a_pull_request_or_base() {
+    let (dir, cfg, repo) = cli_setup();
+    let r = repo.display().to_string();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--repo", &r, "--branch", "feature/gone"],
+            "branch `feature/gone` is not on origin",
+        ),
+        (
+            &["--repo", &r, "--branch", BRANCH, "--output", "pr"],
+            "has no open pull request; pass --base",
+        ),
+        (
+            &["--repo", &r, "--branch", BRANCH, "--output", "reply"],
+            "--branch needs --output branch or --output pr",
+        ),
+        (&["--repo", &r, "--base", "main"], "--branch"),
+        (&["--branch", BRANCH], "--repo"),
+    ];
+    for (args, want) in cases {
+        let (ok, out) = atr_add(&dir, &cfg, args);
+        assert!(!ok, "{args:?}: {out}");
+        assert!(out.contains(want), "{args:?}: {out}");
+    }
+    assert!(db(&dir).list_tasks().unwrap().is_empty(), "no task made");
+}
+
+#[test]
+fn atr_add_stores_the_branch_and_reports_the_pull_request_it_updates() {
+    let (dir, cfg, repo) = cli_setup();
+    let r = repo.display().to_string();
+
+    let (ok, out) = atr_add(
+        &dir,
+        &cfg,
+        &[
+            "--repo", &r, "--branch", BRANCH, "--output", "pr", "--base", "main", "--key", "b-1",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("no open pull request; opens one against main"),
+        "{out}"
+    );
+    let target = atr::target_branch::get(&db(&dir), "b-1").unwrap();
+    assert_eq!(
+        (target.branch.as_str(), target.base.as_str()),
+        (BRANCH, "main")
+    );
+
+    std::fs::write(
+        dir.path().join("fake/gh-pr-list.json"),
+        format!(r#"[{{"url":"{OPEN_PR}","baseRefName":"main"}}]"#),
+    )
+    .unwrap();
+    let (ok, out) = atr_add(
+        &dir,
+        &cfg,
+        &[
+            "--repo",
+            &r,
+            "--branch",
+            &format!("origin/{BRANCH}"),
+            "--output",
+            "pr",
+            "--key",
+            "b-2",
+        ],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains(&format!("updates {OPEN_PR}")), "{out}");
+    let target = atr::target_branch::get(&db(&dir), "b-2").unwrap();
+    assert_eq!((target.branch.as_str(), target.base.as_str()), (BRANCH, ""));
+
+    // Without --output the task pushes to the branch.
+    let (ok, out) = atr_add(
+        &dir,
+        &cfg,
+        &["--repo", &r, "--branch", BRANCH, "--key", "b-3"],
+    );
+    assert!(ok, "{out}");
+    let t = db(&dir).get_task("b-3").unwrap().unwrap();
+    assert_eq!(t.output_kind, "branch");
+    assert!(atr::target_branch::get(&db(&dir), "b-3").is_some());
+}

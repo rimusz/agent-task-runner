@@ -43,6 +43,7 @@ pub(crate) struct HttpCreateReq<'a> {
     pub(crate) loop_flows: Option<&'a str>,
     pub(crate) pr: Option<u64>,
     pub(crate) liveness_paths: Option<&'a [String]>,
+    pub(crate) target_branch: Option<&'a atr::target_branch::Target>,
 }
 
 pub(crate) enum PostErr {
@@ -165,6 +166,12 @@ pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
     }
     if let Some(paths) = r.liveness_paths {
         payload["liveness_paths"] = serde_json::json!(paths);
+    }
+    if let Some(t) = r.target_branch {
+        payload["branch"] = serde_json::Value::String(t.branch.clone());
+        if !t.base.is_empty() {
+            payload["base"] = serde_json::Value::String(t.base.clone());
+        }
     }
     if let Some(spec) = r.output_spec {
         if r.output == "webhook" {

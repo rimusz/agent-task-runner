@@ -81,6 +81,7 @@ pub mod slots;
 pub mod split;
 pub mod status;
 pub mod swarm;
+pub mod target_branch;
 pub mod task;
 pub mod telegram;
 pub mod telegram_health;

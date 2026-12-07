@@ -433,10 +433,11 @@ pub fn noop_reason(cfg: &crate::config::Config, task: &Task, text: &str) -> Opti
             if !crate::worktree::is_git_repo(wt) {
                 return None;
             }
-            let base = base_branch(cfg, task);
+            let base = crate::worktree::baseline_rev(wt, &task.key, &base_branch(cfg, task));
             if worktree_unchanged(wt, &base) {
                 Some(format!(
-                    "no file changes in the worktree (nothing past {base}){leak}"
+                    "no file changes in the worktree (nothing past {}){leak}",
+                    short_rev(&base)
                 ))
             } else {
                 None
@@ -516,9 +517,11 @@ pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> 
     if has_pr {
         return None;
     }
-    let base = base_branch(cfg, task);
+    // The commit the tree started at when that was not the base branch (a
+    // task on a named branch, a proof lane on a pull request head).
+    let base = crate::worktree::baseline_rev(wt, &task.key, &base_branch(cfg, task));
     if commits_ahead_known(wt, &base) == Some(0) {
-        return Some(format!("no commit past {base}{no_pr}"));
+        return Some(format!("no commit past {}{no_pr}", short_rev(&base)));
     }
     if facts.unpushed > 0 {
         return Some(format!("{}{no_pr}", describe(0, facts.unpushed)));
@@ -993,13 +996,49 @@ fn push_head(task: &Task, wt: &Path) -> Result<()> {
 
 /// Push the task branch and open a PR. `Ok(Some(url))` when one was created,
 /// `Ok(None)` when there is no worktree; `Err` says why nothing was opened.
+///
+/// A task on a named branch (`atr add --branch`, #302) updates the open pull
+/// request of that branch: the push is the update, and its address is
+/// recorded. A new one is opened only against the task's `--base`.
 pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<Option<String>> {
     let cfg = shared.config.read().unwrap().clone();
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
         return Ok(None);
     };
     commit_for_delivery(shared, task, wt);
-    let base = base_branch(&cfg, task);
+    let gh_repo = cfg
+        .repo_for_task(task)
+        .map(|e| e.github)
+        .filter(|g| !g.is_empty());
+    let target = crate::target_branch::get(&shared.db, &task.key);
+    let mut base = base_branch(&cfg, task);
+    if let Some(t) = target.as_ref() {
+        let _ = push_head(task, wt);
+        let pr = crate::target_branch::open_pr(
+            &cfg,
+            &shared.config_path,
+            wt,
+            gh_repo.as_deref(),
+            &t.branch,
+        )?;
+        if let Some(pr) = pr {
+            tracing::info!(task = %task.key, branch = %t.branch, pr = %pr.url, "pushed to the branch of an open pull request");
+            let _ = shared.db.set_task_result(
+                &task.key,
+                &task.result_text,
+                &task.result_diff,
+                Some(&pr.url),
+            );
+            return Ok(Some(pr.url));
+        }
+        if t.base.is_empty() {
+            anyhow::bail!(
+                "branch {} has no open pull request and the task names no base to open one against",
+                t.branch
+            );
+        }
+        base = t.base.clone();
+    }
     if commits_ahead(wt, &base) == 0 {
         anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
@@ -1030,10 +1069,6 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         args.push("--head".into());
         args.push(branch);
     }
-    let gh_repo = cfg
-        .repo_for_task(task)
-        .map(|e| e.github)
-        .filter(|g| !g.is_empty());
     if let Some(ref g) = gh_repo {
         args.push("--repo".into());
         args.push(g.clone());

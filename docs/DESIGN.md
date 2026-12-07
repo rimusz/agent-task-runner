@@ -34,7 +34,7 @@ API key in `shadow.env` only and write base URL + `{env:VAR}` into
   `--config` or `ATR_CONFIG`.
 - State DB defaults to `~/.local/share/atr/state.db` (an existing
   `~/.config/atr/state.db` is reused if the default is missing).
-- Worktrees under a configured root, on branch `{worktree_branch_prefix}/{key}`
+- Worktrees under a configured root, on branch `{worktree_branch_prefix}/{key}` (or the existing branch named by `atr add --branch`)
   (default prefix `atr`).
 - GitHub watch label defaults to `for:atr`. Task keys are configurable
   (`task_key_prefix`); examples in docs use `demo-1`.

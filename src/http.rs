@@ -531,6 +531,12 @@ struct TaskIn {
     pr: Option<u64>,
     #[serde(default)]
     liveness_paths: Option<Vec<String>>,
+    /// Existing branch of origin to commit on (#302).
+    #[serde(default)]
+    branch: Option<String>,
+    /// Base of a pull request opened for `branch` when it has none.
+    #[serde(default)]
+    base: Option<String>,
 }
 
 fn de_labels<'de, D>(d: D) -> std::result::Result<String, D::Error>
@@ -641,6 +647,8 @@ async fn create_task(
             loop_flows: payload.loop_flows,
             pr: payload.pr,
             liveness_paths: payload.liveness_paths,
+            branch: payload.branch,
+            base: payload.base,
             files,
             idempotency_key,
             repo_named_prefix: false,

@@ -425,6 +425,8 @@ fn tool_schema(name: &str) -> Value {
                 "loop_flows": {"type": "string", "description": "Comma-separated Dev Client flow ids for a Nixer proof lane, e.g. customer.smoke,provider.smoke. Unknown or empty tokens are an error. Stored and ignored when the task is not a Nixer proof lane."},
                 "pr": {"type": "integer", "description": "Pull request number used to derive touched flows when loop_flows is omitted"},
                 "liveness_paths": {"type": "array", "items": {"type": "string"}, "description": "Extra directories whose recent file writes count as heartbeat liveness. Omit to inherit label/global."},
+                "branch": {"type": "string", "description": "Existing branch on origin to commit on and push to, instead of a new task branch. Needs a git repo and output branch or pr. The task fails if the branch is not on origin when it starts."},
+                "base": {"type": "string", "description": "With branch and output pr: open a pull request against this base when the branch has none."},
                 "hint": {"type": "string"},
                 "idempotency_key": {"type": "string", "description": "Optional. Same key + same request returns the existing task; same key + different body/files is a conflict."},
                 "files": {
@@ -721,6 +723,8 @@ fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
                         .collect()
                 })
             }),
+            branch: arg_str(args, &["branch"]),
+            base: arg_str(args, &["base"]),
             files,
             idempotency_key: arg_str(args, &["idempotency_key", "idempotencyKey"]),
             repo_named_prefix: true,
