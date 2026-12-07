@@ -2237,7 +2237,7 @@ fn migrate_v10_adds_finished_at_and_fills_it_from_the_newest_finished_run() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 10);
+    assert!(ver >= 10);
     assert_eq!(ver, CURRENT_SCHEMA_VERSION);
     let get = |key: &str| db.get_task(key).unwrap().unwrap();
     let last_run = "2026-12-03T10:00:00.000Z";
@@ -2387,7 +2387,8 @@ fn newer_db_opens_read_only_when_allowed() {
 fn migration_copies_the_db_first_and_keeps_one_copy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    // Schema 9: the last one before `tasks.finished_at` (step 10).
+    let from = 9;
     db_at_schema(&path, from);
     assert_eq!(user_version_at(&path), from);
     assert!(!sqlite_columns(&path, "tasks")
@@ -2466,7 +2467,8 @@ fn a_new_db_is_not_copied() {
 fn migration_does_not_start_when_the_copy_cannot_be_made() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    // Schema 9: the last one before `tasks.finished_at` (step 10).
+    let from = 9;
     db_at_schema(&path, from);
     // The copy is written to `<copy>.tmp` first; a folder with a file in it
     // cannot be replaced by one.
@@ -2505,7 +2507,8 @@ fn migration_does_not_start_when_the_copy_cannot_be_made() {
 fn openers_that_start_together_migrate_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    // Schema 9: the last one before `tasks.finished_at` (step 10).
+    let from = 9;
     db_at_schema(&path, from);
     let start = std::sync::Arc::new(std::sync::Barrier::new(6));
     let handles: Vec<_> = (0..6)
@@ -2534,7 +2537,7 @@ fn openers_that_start_together_migrate_once() {
 fn a_failed_step_leaves_the_schema_it_found() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 2;
+    let from = 8;
     db_at_schema(&path, from);
     {
         // Step 10 reads `runs.ended`; without `runs` it fails after step 9
@@ -2708,4 +2711,17 @@ fn provider_run_stats_and_usage_by_day_range_preserve_cost_and_outcomes() {
     assert_eq!(agy.0.day, "2026-10-14");
     assert_eq!(agy.0.input, 40);
     assert_eq!(agy.1, None);
+}
+
+#[test]
+fn migrate_v11_adds_hub_usage_daily_and_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 10);
+    assert!(!sqlite_has_table(&path, "hub_usage_daily"));
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+    assert!(db.hub_usage_daily_since("2000-01-01").unwrap().is_empty());
 }

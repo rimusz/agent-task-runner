@@ -404,6 +404,22 @@ pub struct TaskReportRow {
     pub last_run: i64,
 }
 
+/// One day of one provider on one worker, as the hub rolls it up (#316).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HubUsageDay {
+    pub worker: String,
+    pub provider: String,
+    pub day: String,
+    pub kind: String,
+    pub runs: i64,
+    pub successes: i64,
+    pub input: i64,
+    pub cached: i64,
+    pub cache_write: i64,
+    pub output: i64,
+    pub cost_usd: Option<f64>,
+}
+
 /// The last report one worker pushed to this hub (`POST /hub/report`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HubHeartbeat {

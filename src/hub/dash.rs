@@ -30,6 +30,8 @@ pub const REFRESH: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// Failed tasks and hub events older than this leave the main view.
 const RECENT_HOURS: i64 = 24;
+/// The Failed tab reaches back this many days (7, or 30 with the page toggle).
+const FAILED_DAYS: [i64; 2] = [7, 30];
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
 const RECENT_CAP: usize = 5;
@@ -57,6 +59,8 @@ pub struct Cache {
     snaps: Mutex<HashMap<String, Snap>>,
     /// One page-driven refresh at a time; others use what is cached.
     refreshing: Mutex<()>,
+    /// Usage history reads, one cache per worker (#316).
+    pub history: super::history::HistoryCache,
 }
 
 impl Cache {
@@ -107,6 +111,8 @@ pub fn refresh(shared: &Arc<Shared>, cfg: &Config, max_age: Duration) {
                 .is_none_or(|t| (now - t).as_secs() >= max_age.as_secs() as i64)
         })
         .collect();
+    // Usage history: its own 5 min cache per worker, so this is mostly a no-op.
+    super::history::refresh(&shared.db, &shared.hub_view.history, cfg);
     std::thread::scope(|scope| {
         for w in due {
             scope.spawn(move || {
@@ -197,6 +203,8 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
             .load(std::sync::atomic::Ordering::Relaxed),
     });
     v["version"] = json!(crate::VERSION);
+    v["history"] =
+        super::history::build(&shared.db, cfg, &shared.hub_view.history, Timestamp::now());
     let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {
@@ -448,10 +456,24 @@ struct Groups {
     running: Vec<Value>,
     waiting: Vec<Value>,
     held: Vec<Value>,
+    /// Failed in the last `RECENT_HOURS`: what the headline counts as stuck.
     stuck: Vec<Value>,
+    /// Every failed task of the last 30 days; each row has `age_s` (or null).
+    failed: Vec<Value>,
     done: Vec<Value>,
-    /// Failed tasks older than `RECENT_HOURS`, left out of the main view.
-    older_failed: usize,
+}
+
+/// Failed rows no older than `days`, newest first, capped like the other groups.
+fn failed_window(rows: &[Value], days: i64) -> Value {
+    let mut keep: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["age_s"].as_i64().is_none_or(|a| a <= days * 86_400))
+        .collect();
+    keep.sort_by_key(|r| r["age_s"].as_i64().unwrap_or(0));
+    json!({
+        "total": keep.len(),
+        "rows": keep.into_iter().take(GROUP_CAP).cloned().collect::<Vec<_>>(),
+    })
 }
 
 struct Problem {
@@ -662,9 +684,9 @@ pub fn build(i: &Input<'_>) -> Value {
             "running": cap(groups.running),
             "waiting": cap(groups.waiting),
             "held": cap(groups.held),
-            "stuck": cap(groups.stuck),
+            "failed_7d": failed_window(&groups.failed, FAILED_DAYS[0]),
+            "failed_30d": failed_window(&groups.failed, FAILED_DAYS[1]),
             "done": cap(groups.done),
-            "older_failed": groups.older_failed,
         },
         "usage": usage(i, &when),
         "hub": {
@@ -1459,6 +1481,7 @@ fn worker_rows(
                 .or_else(|| super::policy::task_time(t));
             let status = s(t, "status");
             let why = clip(s(t, "why"), 160);
+            let mut recent_failure = false;
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {
                 Bucket::Running => {
                     let since = t
@@ -1492,10 +1515,10 @@ fn worker_rows(
                     if status == "cancelled" {
                         continue;
                     }
-                    if at.is_some_and(|a| !when.recent(a)) {
-                        out.older_failed += 1;
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[1] * 86_400) {
                         continue;
                     }
+                    recent_failure = at.is_none_or(|a| when.recent(a));
                     let lead = if status == "needs_attention" {
                         "needs you"
                     } else {
@@ -1507,7 +1530,7 @@ fn worker_rows(
                         format!("{lead}: {why}")
                     };
                     (
-                        &mut out.stuck,
+                        &mut out.failed,
                         reason,
                         at.map(|a| when.ago(a)).unwrap_or_default(),
                     )
@@ -1564,11 +1587,20 @@ fn worker_rows(
             } else {
                 (key.to_string(), what)
             };
-            group.push(json!({
+            let class = match (lane, s(t, "role")) {
+                ("", "" | "worker") => "coding".to_string(),
+                ("", role) => role.to_string(),
+                _ => "testing".to_string(),
+            };
+            let row = json!({
                 "id": format!("{machine}/{key}"),
                 "title": shown_title,
                 "what": shown_what,
                 "machine": machine,
+                "provider": s(t, "provider"),
+                "repo": repo,
+                "class": class,
+                "age_s": at.map(|a| when.secs_since(a)),
                 "reason": reason,
                 "since": since,
                 "note": hub_note,
@@ -1580,7 +1612,11 @@ fn worker_rows(
                     ("Why this provider", s(t, "route_reason").to_string()),
                     ("Last change", at.map(|a| when.stamp(a)).unwrap_or_default()),
                 ]),
-            }));
+            });
+            if recent_failure {
+                out.stuck.push(row.clone());
+            }
+            group.push(row);
         }
     }
 }
@@ -1686,6 +1722,10 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 "title": lane_what(l),
                 "what": "",
                 "machine": l.worker,
+                "provider": "",
+                "repo": l.repo,
+                "class": "",
+                "age_s": created.map(|c| when.secs_since(c)),
                 "reason": reason,
                 "since": since,
                 "note": earlier,
@@ -1706,15 +1746,19 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 "a move was asked for; the hub moves it at its next check".into(),
                 since,
             )),
-            "assigned" if st.is_none() => out.stuck.push(row(
-                format!(
-                    "{} is not answering ({} of {} checks missed); the hub moves or fails it after that",
-                    l.worker,
-                    l.misses.clamp(0, super::MISS_LIMIT),
-                    super::MISS_LIMIT
-                ),
-                since,
-            )),
+            "assigned" if st.is_none() => {
+                let r = row(
+                    format!(
+                        "{} is not answering ({} of {} checks missed); the hub moves or fails it after that",
+                        l.worker,
+                        l.misses.clamp(0, super::MISS_LIMIT),
+                        super::MISS_LIMIT
+                    ),
+                    since,
+                );
+                out.stuck.push(r.clone());
+                out.failed.push(r);
+            }
             "assigned" => {
                 let limit = i.cfg.hub.ack_timeout;
                 let mut reason = format!("handed to {}, not started yet", l.worker);
@@ -1739,7 +1783,9 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 } else {
                     format!("failed: {}", clip(d, 160))
                 };
-                out.stuck.push(row(reason, since));
+                let r = row(reason, since);
+                out.stuck.push(r.clone());
+                out.failed.push(r);
             }
             _ => {}
         }
@@ -1757,6 +1803,10 @@ fn unplaced_row(issue: &str, reason: &str) -> Value {
         "title": format!("{repo} #{n}"),
         "what": "",
         "machine": "",
+        "provider": "",
+        "repo": repo,
+        "class": "",
+        "age_s": Value::Null,
         "reason": unplaced_reason(reason),
         "since": "",
         "note": "",
