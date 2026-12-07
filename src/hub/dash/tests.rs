@@ -1162,3 +1162,111 @@ providers = ["claude"]
     assert!(card(&v, "m1")["lists"].is_null());
     assert_eq!(v["overall"]["level"], "ok");
 }
+
+#[test]
+fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
+    assert_eq!(tokens_text(0), "0 tokens");
+    assert_eq!(tokens_text(1), "1 token");
+    assert_eq!(tokens_text(970), "970 tokens");
+    assert_eq!(tokens_text(12_300), "12.3 k tokens");
+    assert_eq!(tokens_text(150_000), "150 k tokens");
+    assert_eq!(tokens_text(1_400_000), "1.4 M tokens");
+    assert_eq!(tokens_text(120_000_000), "120 M tokens");
+
+    assert_eq!(cost_text(0.0), "$0.00");
+    assert_eq!(cost_text(0.004), "$0.0040");
+    assert_eq!(cost_text(0.0123), "$0.01");
+    assert_eq!(cost_text(1.1), "$1.10");
+    assert_eq!(cost_text(-1.0), "");
+    assert_eq!(cost_text(f64::NAN), "");
+
+    let mut done = task("nixer-app-410", 410, "done", "2026-12-03T10:00:00Z");
+    done["elapsed_s"] = json!(900);
+    done["tokens"] = json!(1_400_000);
+    done["cost_usd"] = json!(1.10);
+
+    let mut done_no_cost = task("nixer-app-411", 411, "waiting", "2026-12-03T10:01:00Z");
+    done_no_cost["elapsed_s"] = json!(120);
+    done_no_cost["tokens"] = json!(970);
+    done_no_cost["cost_usd"] = Value::Null;
+
+    // Legacy worker without metric fields.
+    let done_legacy = task("nixer-app-412", 412, "done", "2026-12-03T10:02:00Z");
+
+    let mut failed = task("nixer-app-413", 413, "failed", "2026-12-03T10:03:00Z");
+    failed["why"] = json!("stalled");
+    failed["elapsed_s"] = json!(45);
+    failed["tokens"] = json!(50);
+    failed["cost_usd"] = json!(0.004);
+
+    let mut f = Fix::new("")
+        .snap(
+            "mini",
+            up(status(vec![done, done_no_cost, done_legacy, failed]), 2),
+        )
+        .snap("m1", up(status(vec![]), 2));
+    f.lanes = vec![HubLane {
+        task_key: "nixer-app-413".into(),
+        ..lane(413, "", "mini", "assigned", "2026-12-03T10:00:00Z")
+    }];
+    f.events = vec![HubEvent {
+        id: 1,
+        repo: "acme/nixer-app".into(),
+        issue: 413,
+        lane: String::new(),
+        kind: "lane_moved".into(),
+        detail: "m1 -> mini: failed".into(),
+        at: "2026-12-03T10:00:00Z".into(),
+    }];
+    let v = f.build();
+
+    let d = rows(&v, "done");
+    let find_done = |what: &str| {
+        d.iter()
+            .find(|r| r["what"] == what)
+            .unwrap_or_else(|| panic!("no {what} in {d:?}"))
+            .clone()
+    };
+
+    let r410 = find_done("nixer-app #410");
+    assert_eq!(r410["reason"], "finished");
+    assert_eq!(r410["note"], "15 min · 1.4 M tokens · $1.10");
+    assert_eq!(r410["elapsed_s"], 900);
+    assert_eq!(r410["tokens"], 1_400_000);
+    assert!((r410["cost_usd"].as_f64().unwrap() - 1.10).abs() < 1e-9);
+    let det410 = r410["details"].to_string();
+    assert!(det410.contains("\"Duration\",\"15 min\""), "{det410}");
+    assert!(det410.contains("\"Tokens\",\"1.4 M tokens\""), "{det410}");
+    assert!(det410.contains("\"Cost\",\"$1.10\""), "{det410}");
+
+    let r411 = find_done("nixer-app #411");
+    assert_eq!(r411["reason"], "finished");
+    assert_eq!(r411["note"], "2 min · 970 tokens");
+    assert_eq!(r411["elapsed_s"], 120);
+    assert_eq!(r411["tokens"], 970);
+    assert!(r411["cost_usd"].is_null(), "{r411}");
+    let det411 = r411["details"].to_string();
+    assert!(!det411.contains("\"Cost\""), "{det411}");
+
+    let r412 = find_done("nixer-app #412");
+    assert_eq!(r412["reason"], "finished");
+    assert_eq!(r412["note"], "");
+    assert!(r412["elapsed_s"].is_null(), "{r412}");
+    assert!(r412["tokens"].is_null(), "{r412}");
+    assert!(r412["cost_usd"].is_null(), "{r412}");
+    let det412 = r412["details"].to_string();
+    assert!(!det412.contains("\"Duration\""), "{det412}");
+    assert!(!det412.contains("\"Tokens\""), "{det412}");
+    assert!(!det412.contains("\"Cost\""), "{det412}");
+
+    let s = rows(&v, "stuck");
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0]["reason"], "failed: stalled");
+    assert_eq!(
+        s[0]["note"],
+        "45 s · 50 tokens · $0.0040 · Earlier: it failed and the hub moved it to another machine (m1 -> mini: failed)."
+    );
+    assert_eq!(s[0]["elapsed_s"], 45);
+    assert_eq!(s[0]["tokens"], 50);
+    assert!((s[0]["cost_usd"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+}

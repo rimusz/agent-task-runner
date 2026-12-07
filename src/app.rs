@@ -1016,12 +1016,33 @@ impl Shared {
             if why.is_empty() && !t.loop_flows_note.is_empty() {
                 why = t.loop_flows_note.clone();
             }
-            let (elapsed, elapsed_s) = match open {
-                Some(r) => (
+            let finished = matches!(bucket, status::Bucket::Done | status::Bucket::Failing);
+            let (elapsed, elapsed_s) = if let Some(r) = open {
+                (
                     Some(crate::dashboard::format_elapsed(&r.started)),
                     status::elapsed_secs(&r.started),
-                ),
-                None => (None, None),
+                )
+            } else if finished {
+                match last.and_then(|r| {
+                    let ended = r.ended.as_deref()?;
+                    status::run_elapsed_secs(&r.started, ended)
+                }) {
+                    Some(secs) => (Some(crate::dashboard::secs_human(secs as u64)), Some(secs)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            let (tokens, cost_usd) = if finished {
+                match last {
+                    Some(r) => match self.db.run_totals(r.id) {
+                        Ok((tok, cost)) => ((tok > 0).then_some(tok), cost),
+                        Err(_) => (None, None),
+                    },
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
             };
             let progress = open
                 .map(|r| {
@@ -1050,6 +1071,8 @@ impl Shared {
                     last_outcome: last.and_then(|r| r.outcome.clone()),
                     elapsed,
                     elapsed_s,
+                    tokens,
+                    cost_usd,
                     progress: if progress.is_empty() {
                         None
                     } else {
@@ -3805,5 +3828,180 @@ status_url = "http://127.0.0.1:1/status"
             verbose.contains(&format!("run_cache\t{r2}\tavoidable\tidle 1h5m > 1h")),
             "{verbose}"
         );
+    }
+
+    #[test]
+    fn status_finished_groups_include_elapsed_tokens_and_cost_with_null_for_missing() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let db = &shared.db;
+
+        // 1. Done task with two runs; latest run has 930s, 1150 tokens, $0.0123.
+        db.upsert_task("done-full", "/repo", None).unwrap();
+        let old_run = db.start_run("done-full", "claude", "sonnet").unwrap();
+        db.finish_run(old_run, "error", Some(1)).unwrap();
+        db.set_run_times(old_run, "2026-12-03T08:00:00Z", "2026-12-03T08:02:00Z")
+            .unwrap();
+        db.insert_usage(
+            old_run,
+            None,
+            "claude",
+            50,
+            10,
+            0,
+            0,
+            Some(0.50),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+
+        let latest_run = db.start_run("done-full", "claude", "opus").unwrap();
+        db.finish_run(latest_run, "success", Some(0)).unwrap();
+        db.set_run_times(latest_run, "2026-12-03T09:00:00Z", "2026-12-03T09:15:30Z")
+            .unwrap();
+        db.insert_usage(
+            latest_run,
+            None,
+            "claude",
+            100,
+            50,
+            900,
+            100,
+            Some(0.0123),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+        db.set_status("done-full", "done").unwrap();
+
+        // 2. Idle task (stored `waiting`) with tokens reported and no cost_usd.
+        db.upsert_task("idle-nocost", "/repo", None).unwrap();
+        let r_idle = db.start_run("idle-nocost", "agy", "gemini").unwrap();
+        db.finish_run(r_idle, "success", Some(0)).unwrap();
+        db.set_run_times(r_idle, "2026-12-03T10:00:00Z", "2026-12-03T10:01:00Z")
+            .unwrap();
+        db.insert_usage(r_idle, None, "agy", 200, 30, 500, 0, None, None, "{}")
+            .unwrap();
+        db.set_status("idle-nocost", "waiting").unwrap();
+
+        // 3. Failing task with usage.
+        db.upsert_task("fail-metrics", "/repo", None).unwrap();
+        let r_fail = db.start_run("fail-metrics", "claude", "opus").unwrap();
+        db.finish_run(r_fail, "error", Some(1)).unwrap();
+        db.set_run_times(r_fail, "2026-12-03T10:05:00Z", "2026-12-03T10:05:45Z")
+            .unwrap();
+        db.insert_usage(
+            r_fail,
+            None,
+            "claude",
+            40,
+            10,
+            0,
+            0,
+            Some(0.004),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+        db.set_status("fail-metrics", "failed").unwrap();
+
+        // 4. Finished task with a finished run but NO usage row: tokens/cost must be null, not 0.
+        db.upsert_task("needs-nousage", "/repo", None).unwrap();
+        let r_no_usage = db.start_run("needs-nousage", "claude", "opus").unwrap();
+        db.finish_run(r_no_usage, "stalled", None).unwrap();
+        db.set_run_times(r_no_usage, "2026-12-03T10:10:00Z", "2026-12-03T10:12:00Z")
+            .unwrap();
+        db.set_status("needs-nousage", "needs_attention").unwrap();
+
+        // 5. Finished task with no run at all: all metric fields are null.
+        db.upsert_task("done-norun", "/repo", None).unwrap();
+        db.set_status("done-norun", "done").unwrap();
+
+        // 6. Running and queued tasks (even with an earlier finished run): tokens/cost stay null.
+        db.upsert_task("running-1", "/repo", None).unwrap();
+        db.set_status("running-1", "running").unwrap();
+        db.start_run("running-1", "claude", "opus").unwrap();
+
+        db.upsert_task("queued-1", "/repo", None).unwrap();
+        let r_prev = db.start_run("queued-1", "claude", "opus").unwrap();
+        db.finish_run(r_prev, "error", Some(1)).unwrap();
+        db.set_run_times(r_prev, "2026-12-03T07:00:00Z", "2026-12-03T07:01:00Z")
+            .unwrap();
+        db.insert_usage(
+            r_prev,
+            None,
+            "claude",
+            10,
+            5,
+            0,
+            0,
+            Some(0.001),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+        db.set_status("queued-1", "queued").unwrap();
+
+        let v = shared.status_json();
+        let find_group = |bucket: &str, key: &str| {
+            v["groups"][bucket]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == key)
+                .unwrap_or_else(|| panic!("missing {key} in {bucket}: {v}"))
+                .clone()
+        };
+
+        let df = find_group("done", "done-full");
+        assert_eq!(df["elapsed_s"], 930);
+        assert_eq!(df["elapsed"], "15m 30s");
+        assert_eq!(df["tokens"], 1150);
+        assert!((df["cost_usd"].as_f64().unwrap() - 0.0123).abs() < 1e-9);
+
+        let idle = find_group("done", "idle-nocost");
+        assert_eq!(idle["elapsed_s"], 60);
+        assert_eq!(idle["elapsed"], "1m");
+        assert_eq!(idle["tokens"], 730);
+        assert!(idle["cost_usd"].is_null(), "{idle}");
+
+        let dnr = find_group("done", "done-norun");
+        assert!(dnr["elapsed"].is_null(), "{dnr}");
+        assert!(dnr["elapsed_s"].is_null(), "{dnr}");
+        assert!(dnr["tokens"].is_null(), "{dnr}");
+        assert!(dnr["cost_usd"].is_null(), "{dnr}");
+
+        let fm = find_group("failing", "fail-metrics");
+        assert_eq!(fm["elapsed_s"], 45);
+        assert_eq!(fm["elapsed"], "45s");
+        assert_eq!(fm["tokens"], 50);
+        assert!((fm["cost_usd"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+
+        let nnu = find_group("failing", "needs-nousage");
+        assert_eq!(nnu["elapsed_s"], 120);
+        assert_eq!(nnu["elapsed"], "2m");
+        assert!(nnu["tokens"].is_null(), "{nnu}");
+        assert!(nnu["cost_usd"].is_null(), "{nnu}");
+
+        let run = find_group("running", "running-1");
+        assert!(run["elapsed_s"].is_number(), "{run}");
+        assert!(run["tokens"].is_null(), "{run}");
+        assert!(run["cost_usd"].is_null(), "{run}");
+
+        let q = find_group("waiting", "queued-1");
+        assert!(q["elapsed"].is_null(), "{q}");
+        assert!(q["elapsed_s"].is_null(), "{q}");
+        assert!(q["tokens"].is_null(), "{q}");
+        assert!(q["cost_usd"].is_null(), "{q}");
+
+        // `/status` keeps `tasks[]` slim (no tokens/cost_usd/elapsed_s added there).
+        for t in v["tasks"].as_array().unwrap() {
+            assert!(t.get("tokens").is_none(), "{t}");
+            assert!(t.get("cost_usd").is_none(), "{t}");
+            assert!(t.get("elapsed_s").is_none(), "{t}");
+        }
+        std::mem::forget(dir);
     }
 }
