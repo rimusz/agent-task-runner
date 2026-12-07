@@ -2725,3 +2725,18 @@ fn migrate_v11_adds_hub_usage_daily_and_keeps_the_rows() {
     assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
     assert!(db.hub_usage_daily_since("2000-01-01").unwrap().is_empty());
 }
+
+#[test]
+fn migrate_v12_adds_hub_quota_samples_and_keeps_usage_daily() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 11);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert!(!sqlite_has_table(&path, "hub_quota_samples"));
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert!(sqlite_has_table(&path, "hub_quota_samples"));
+    assert!(db.hub_quota_samples_since("").unwrap().is_empty());
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+}

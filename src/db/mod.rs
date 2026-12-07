@@ -11,6 +11,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
+pub use hub::{QUOTA_SAMPLE_EVERY_SECS, QUOTA_SAMPLE_KEEP_DAYS};
 use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
 pub use pool::SlotHolder;
 pub use schema::{Newer, SchemaTooNew, CURRENT_SCHEMA_VERSION};
@@ -402,6 +403,20 @@ pub struct TaskReportRow {
     pub parent: String,
     /// Id of the task's newest run row (0 = never ran).
     pub last_run: i64,
+}
+
+/// One reading of a provider quota window on a worker (`hub_quota_samples`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaSample {
+    pub worker: String,
+    pub provider: String,
+    /// The window name (`five_hour`, `seven_day`, ...).
+    pub metric: String,
+    pub pct: f64,
+    /// RFC 3339, or empty when the window has no reset time.
+    pub resets_at: String,
+    /// RFC 3339, the hub's clock.
+    pub at: String,
 }
 
 /// One day of one provider on one worker, as the hub rolls it up (#316).

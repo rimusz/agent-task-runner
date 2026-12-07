@@ -6,7 +6,7 @@ const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 type Step = fn(&Connection) -> Result<()>;
 
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
-const STEPS: [(i64, Step); 11] = [
+const STEPS: [(i64, Step); 12] = [
     (1, Db::migrate_v1),
     (2, Db::migrate_v2),
     (3, Db::migrate_v3),
@@ -18,6 +18,7 @@ const STEPS: [(i64, Step); 11] = [
     (9, Db::migrate_v9),
     (10, Db::migrate_v10),
     (11, Db::migrate_v11),
+    (12, Db::migrate_v12),
 ];
 
 impl Db {
@@ -92,6 +93,28 @@ impl Db {
                 at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (worker, provider, day)
             );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    /// `hub_quota_samples`: the quota % of each provider window on each
+    /// worker over time (#318), for the trend lines on the hub page. An
+    /// extra table, so an older binary never reads or drops it. Schema 12:
+    /// 11 is already `hub_usage_daily` on main.
+    fn migrate_v12(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_quota_samples (
+                worker TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                pct REAL NOT NULL,
+                resets_at TEXT NOT NULL DEFAULT '',
+                at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_hub_quota_samples
+                ON hub_quota_samples(worker, provider, metric, at);
             "#,
         )?;
         Ok(())

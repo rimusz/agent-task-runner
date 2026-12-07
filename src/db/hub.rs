@@ -1,6 +1,80 @@
 use super::*;
 
+/// Quota samples are kept this long.
+pub const QUOTA_SAMPLE_KEEP_DAYS: i64 = 35;
+/// A reading is written again after this long even when it has not changed.
+pub const QUOTA_SAMPLE_EVERY_SECS: i64 = 3600;
+
 impl Db {
+    /// Record quota readings taken at `now` (#318): a reading is written
+    /// when its whole-number % differs from the newest sample of the same
+    /// worker, provider and window, or when that sample is an hour old.
+    /// Samples older than 35 days are dropped. Returns how many were written.
+    pub fn hub_record_quota_samples(
+        &self,
+        readings: &[QuotaSample],
+        now: jiff::Timestamp,
+    ) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut written = 0;
+        for r in readings {
+            let last: Option<(f64, String)> = tx
+                .query_row(
+                    "SELECT pct, at FROM hub_quota_samples
+                     WHERE worker = ?1 AND provider = ?2 AND metric = ?3
+                     ORDER BY at DESC LIMIT 1",
+                    params![r.worker, r.provider, r.metric],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let due = match last {
+                None => true,
+                Some((pct, at)) => {
+                    pct.round() != r.pct.round()
+                        || crate::rfc3339::parse(&at)
+                            .map(|t| (now - t).as_secs() >= QUOTA_SAMPLE_EVERY_SECS)
+                            .unwrap_or(true)
+                }
+            };
+            if due {
+                tx.execute(
+                    "INSERT INTO hub_quota_samples (worker, provider, metric, pct, resets_at, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![r.worker, r.provider, r.metric, r.pct, r.resets_at, r.at],
+                )?;
+                written += 1;
+            }
+        }
+        let cutoff = now - jiff::SignedDuration::from_hours(24 * QUOTA_SAMPLE_KEEP_DAYS);
+        tx.execute(
+            "DELETE FROM hub_quota_samples WHERE at < ?1",
+            params![crate::rfc3339::millis(cutoff)],
+        )?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Samples taken at or after `since` (RFC 3339), oldest first.
+    pub fn hub_quota_samples_since(&self, since: &str) -> Result<Vec<QuotaSample>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, provider, metric, pct, resets_at, at FROM hub_quota_samples
+             WHERE at >= ?1 ORDER BY at, rowid",
+        )?;
+        let rows = st.query_map(params![since], |r| {
+            Ok(QuotaSample {
+                worker: r.get(0)?,
+                provider: r.get(1)?,
+                metric: r.get(2)?,
+                pct: r.get(3)?,
+                resets_at: r.get(4)?,
+                at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Upsert one worker's daily usage rows into `hub_usage_daily`. A day
     /// the worker still reports replaces what the hub holds for it; a day the
     /// worker no longer reports (gc'd there) is left alone.

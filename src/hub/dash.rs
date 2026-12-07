@@ -10,7 +10,7 @@ use super::placement::compute_from_status;
 use super::policy::{view_for, Avail};
 use crate::app::Shared;
 use crate::config::Config;
-use crate::db::{HubEvent, HubHeartbeat, HubLane};
+use crate::db::{HubEvent, HubHeartbeat, HubLane, QuotaSample};
 use crate::hub_config::WorkerEntry;
 use crate::status::Bucket;
 use crate::tz::DisplayTz;
@@ -175,6 +175,11 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
     let snaps = shared.hub_view.snapshot();
     let lanes = shared.db.hub_all_lanes().unwrap_or_default();
     let events = shared.db.hub_recent_events(50).unwrap_or_default();
+    let now = Timestamp::now();
+    let samples = shared
+        .db
+        .hub_quota_samples_since(&crate::rfc3339::millis(now - TREND_SPAN))
+        .unwrap_or_default();
     let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
     let placement = super::placement::status_json();
     let waiting: Vec<(String, String)> = placement
@@ -191,10 +196,11 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
         .collect();
     let mut v = build(&Input {
         cfg,
-        now: Timestamp::now(),
+        now,
         snaps: &snaps,
         lanes: &lanes,
         events: &events,
+        samples: &samples,
         waiting: &waiting,
         heartbeats: &heartbeats,
         hub_version: crate::VERSION,
@@ -220,6 +226,8 @@ pub struct Input<'a> {
     pub snaps: &'a HashMap<String, Snap>,
     pub lanes: &'a [HubLane],
     pub events: &'a [HubEvent],
+    /// Quota readings of the last 7 days (`hub_quota_samples`).
+    pub samples: &'a [QuotaSample],
     /// Issues the hub could not place: (`owner/repo#N`, reason).
     pub waiting: &'a [(String, String)],
     pub heartbeats: &'a [HubHeartbeat],
@@ -541,6 +549,9 @@ fn pairs(rows: Vec<(&str, String)>) -> Value {
         .map(|(k, v)| json!([k, v]))
         .collect::<Vec<_>>())
 }
+
+/// How far back the quota trend lines reach.
+const TREND_SPAN: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 7);
 
 pub fn build(i: &Input<'_>) -> Value {
     let when = When {
@@ -1979,7 +1990,12 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             "machines": [r.machine.clone()],
         })
     };
-    let bar = |label: String, pct: f64, resets: Option<Timestamp>, machines: Vec<String>| {
+    let bar = |provider: &str,
+               window: &str,
+               label: String,
+               pct: f64,
+               resets: Option<Timestamp>,
+               machines: Vec<String>| {
         let level = if pct >= 90.0 {
             "fail"
         } else if pct >= 70.0 {
@@ -1994,6 +2010,9 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             "word": match level { "fail" => "almost used up", "warn" => "getting full", _ => "" },
             "stale": false,
             "resets": resets.map(|t| format!("resets {} ({})", when.stamp(t), format_args!("in {}", span_text((t - i.now).as_secs())))),
+            "trend": machines.first().and_then(|m| {
+                super::quota_trend::series(i.samples, m, provider, window, i.now - TREND_SPAN, i.now)
+            }),
             "machines": machines,
         })
     };
@@ -2021,6 +2040,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             if hi - lo <= 1.0 {
                 let all: Vec<&Read> = reads.iter().collect();
                 bars.push(bar(
+                    &name,
+                    &win,
                     label,
                     hi,
                     soonest(&all),
@@ -2029,6 +2050,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             } else {
                 for r in &reads {
                     bars.push(bar(
+                        &name,
+                        &win,
                         format!("{label} · {}", r.machine),
                         r.pct,
                         r.resets,
