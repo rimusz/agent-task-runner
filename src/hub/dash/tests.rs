@@ -794,7 +794,7 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
     a["plan_usage"] = json!([
         plan("claude", "five_hour", 12.0, "2026-12-03T14:00:00Z"),
         plan("claude", "seven_day", 95.0, "2026-12-05T09:00:00Z"),
-        // Already reset: an old number, not shown.
+        // Already reset: an old number, shown as a stale read.
         plan("claude", "weekly", 80.0, "2026-12-03T10:00:00Z"),
     ]);
     a["providers"] = json!([
@@ -820,7 +820,7 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
     let labels: Vec<&str> = bars.iter().map(|b| b["label"].as_str().unwrap()).collect();
     assert_eq!(
         labels,
-        vec!["5 hours", "7 days on mini", "7 days on m1"],
+        vec!["5 hours", "7 days · mini", "7 days · m1", "7 days · mini"],
         "{bars:?}"
     );
     assert_eq!(bars[0]["pct"], 12);
@@ -838,7 +838,21 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
         "resets Dec 5 09:00 UTC (13:00 Dubai) (in 1 d 21 h)"
     );
     assert_eq!(bars[2]["level"], "ok");
+    assert_eq!(bars[2]["stale"], false);
+    // The passed reset is a stale read, never a current meter.
+    assert_eq!(bars[3]["stale"], true);
+    assert_eq!(bars[3]["word"], "stale read");
+    assert_eq!(bars[3]["level"], "warn");
+    assert_eq!(bars[3]["pct"], 80);
+    assert_eq!(
+        bars[3]["resets"],
+        "reset time passed (10:00 UTC (14:00 Dubai)); last read 80%"
+    );
     assert_eq!(u["no_numbers"], json!(["spark"]));
+    assert_eq!(
+        u["no_numbers_why"]["spark"],
+        "this provider reports no usage numbers"
+    );
 }
 
 #[test]
@@ -1047,12 +1061,14 @@ fn page_is_read_only() {
     assert!(!PAGE.contains("<form"));
     assert!(!PAGE.to_ascii_lowercase().contains("method:"));
     // One request, a GET for the data. The buttons only change the view: the
-    // theme, and the Work tabs and day range (they never send anything).
+    // theme, the 7/30 day range, the usage chart/table view and the Work tabs
+    // (they never send anything).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json\""));
-    assert_eq!(PAGE.matches("<button").count(), 3);
+    assert_eq!(PAGE.matches("<button").count(), 6);
     assert_eq!(PAGE.matches("data-tab=").count(), 1);
-    assert_eq!(PAGE.matches("data-days=").count(), 1);
+    assert_eq!(PAGE.matches("data-range=").count(), 2);
+    assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
     // Readable on a phone, light and dark.
     assert!(PAGE.contains("width=device-width"));
@@ -1247,4 +1263,99 @@ fn page_orders_work_above_usage_above_machines_and_has_tabs_and_filters() {
         assert!(p.contains(&format!(r#"select("{filter}""#)), "{filter}");
     }
     assert!(!p.contains("older failed task"));
+}
+
+#[test]
+fn a_passed_reset_is_never_a_current_meter() {
+    let mut a = status(vec![]);
+    a["plan_usage"] = json!([plan("claude", "seven_day", 19.0, "2026-12-01T09:00:00Z")]);
+    a["providers"] = json!([{"name": "claude", "kind": "claude", "enabled": true, "inflight": 0}]);
+    let v = Fix::new("").snap("m1", up(a, 2)).build();
+    let bars = v["usage"]["rows"][0]["bars"].as_array().unwrap();
+    assert_eq!(bars.len(), 1, "{bars:?}");
+    assert_eq!(bars[0]["label"], "7 days · m1");
+    assert_eq!(bars[0]["stale"], true);
+    assert_eq!(bars[0]["word"], "stale read");
+    assert!(!bars[0]["resets"].as_str().unwrap().starts_with("resets "));
+}
+
+/// The page puts Work above Usage by provider, and Usage above the machines.
+#[test]
+fn the_page_order_is_kpis_work_usage_machines() {
+    let page = PAGE;
+    let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let order = [
+        at(r#"id="hero""#),
+        at(r#"id="kpis""#),
+        at(r#"id="tasks""#),
+        at(r#"id="usage""#),
+        at(r#"id="machines""#),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+}
+
+/// The page's pure history helpers, run under node against a small `history`.
+#[test]
+fn the_history_helpers_total_a_range_and_format_it() {
+    let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        eprintln!("node is not installed: skipping");
+        return;
+    };
+    assert!(node.status.success());
+    let begin = PAGE.find("// BEGIN usage helpers").unwrap();
+    let end = PAGE.find("// END usage helpers").unwrap();
+    let helpers = &PAGE[begin..end];
+    let script = format!(
+        r#"{helpers}
+const assert = require("assert");
+const cell = (input, cached, cw, output, runs, cost) =>
+  ({{input, cached, cache_write: cw, output, runs, successes: runs, cost_usd: cost}});
+const z = cell(0, 0, 0, 0, 0, null);
+const h = {{
+  days: ["d1", "d2", "d3"],
+  providers: [
+    {{name: "claude", by_day: [cell(1000, 0, 0, 0, 1, 1.5), cell(100, 800, 100, 50, 2, 2.0), cell(10, 0, 0, 5, 1, null)]}},
+    {{name: "agy", by_day: [z, cell(7, 0, 0, 3, 1, null), z]}},
+  ],
+}};
+assert.strictEqual(cellTokens(h.providers[0].by_day[1]), 1050);
+const one = historyTotals(h, 1);
+assert.strictEqual(one.tokens, 15);
+assert.strictEqual(one.cost_usd, null);
+const all = historyTotals(h, 30);
+assert.strictEqual(all.runs, 5);
+assert.strictEqual(all.tokens, 1000 + 1050 + 15 + 10);
+assert.strictEqual(all.cost_usd, 3.5);
+assert.strictEqual(fmtCost(all.cost_usd), "$3.50");
+assert.strictEqual(fmtCost(null), "no cost reported");
+assert.strictEqual(cacheHit(h.providers[0].by_day[1]), 80);
+assert.strictEqual(cacheHit(z), null);
+const s = dailySeries(h, 2);
+assert.deepStrictEqual(s.map(d => d.day), ["d2", "d3"]);
+assert.strictEqual(s[0].tokens, 1060);
+assert.strictEqual(s[0].cells[1].name, "agy");
+assert.strictEqual(s[1].cells[0].cell.input, 10);
+assert.strictEqual(providerTotals(h.providers[0], 2).runs, 3);
+assert.strictEqual(fmtTok(292e6), "292 M");
+assert.strictEqual(fmtTok(1.69e6), "1.69 M");
+assert.strictEqual(fmtTok(950), "950");
+assert.strictEqual(hasHistory({{days: [], providers: []}}), false);
+assert.strictEqual(hasHistory(undefined), false);
+assert.strictEqual(hasHistory(h), true);
+"#
+    );
+    let dir = std::env::temp_dir().join(format!("atr-hub-js-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("helpers.js");
+    std::fs::write(&file, script).unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
