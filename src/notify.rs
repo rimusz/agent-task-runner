@@ -24,6 +24,8 @@ pub enum Event {
     CapReached,
     /// Avoidable prompt-cache miss on a resumed session (opt-in; off by default).
     CacheMiss,
+    /// The agent is blocked on a human (permission prompt, question). Once per wait.
+    WaitingForInput,
 }
 
 impl Event {
@@ -45,6 +47,7 @@ impl Event {
         Event::Hook,
         Event::CapReached,
         Event::CacheMiss,
+        Event::WaitingForInput,
     ];
 
     /// True for opt-in events excluded from Telegram's default empty list.
@@ -71,6 +74,7 @@ impl Event {
             Event::Hook => "hook",
             Event::CapReached => "cap_reached",
             Event::CacheMiss => "cache_miss",
+            Event::WaitingForInput => "waiting_for_input",
         }
     }
 
@@ -97,6 +101,7 @@ impl Event {
             "hook" => Ok(Event::Hook),
             "cap_reached" => Ok(Event::CapReached),
             "cache_miss" => Ok(Event::CacheMiss),
+            "waiting_for_input" => Ok(Event::WaitingForInput),
             other => bail!(
                 "unknown {field} value {other:?}; expected one of: {}",
                 Event::ALL
@@ -119,6 +124,7 @@ pub const TINCAN_DEFAULT_EVENTS: &[Event] = &[
     Event::Review,
     Event::Held,
     Event::Cancelled,
+    Event::WaitingForInput,
 ];
 
 pub fn default_tincan_event_names() -> Vec<String> {
@@ -173,8 +179,10 @@ pub fn alerts_allow(
     match mode {
         crate::config::TelegramAlerts::All => true,
         crate::config::TelegramAlerts::Failures => {
-            matches!(event, Event::Failed | Event::NeedsAttention | Event::Held)
-                || (event == Event::CapReached && is_terminal_failure)
+            matches!(
+                event,
+                Event::Failed | Event::NeedsAttention | Event::Held | Event::WaitingForInput
+            ) || (event == Event::CapReached && is_terminal_failure)
         }
     }
 }
@@ -342,7 +350,11 @@ mod tests {
         );
         assert_eq!(Event::parse("verify_retry").unwrap(), Event::VerifyRetry);
         assert_eq!(Event::parse("cache_miss").unwrap(), Event::CacheMiss);
-        assert_eq!(Event::ALL.len(), 17);
+        assert_eq!(Event::ALL.len(), 18);
+        assert_eq!(
+            Event::parse("waiting_for_input").unwrap(),
+            Event::WaitingForInput
+        );
         let err = Event::parse("boom").unwrap_err().to_string();
         assert!(err.contains("unknown telegram.events"), "{err}");
         assert!(err.contains("failed"), "{err}");

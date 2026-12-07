@@ -1822,6 +1822,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
         machine: String,
         pct: f64,
         resets: Option<Timestamp>,
+        /// The reset time has passed: the number is an old read.
+        stale: bool,
     }
     // provider -> window -> reads, in first-seen order.
     let mut order: Vec<String> = i.cfg.providers.iter().map(|p| p.name.clone()).collect();
@@ -1866,14 +1868,13 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
                 let Some(ratio) = win.used_ratio.filter(|_| !win.unknown) else {
                     continue;
                 };
-                // A window whose reset time has passed holds an old number.
-                if win.resets_at.is_some_and(|t| t <= i.now) {
-                    continue;
-                }
+                // A window whose reset time has passed holds an old number:
+                // kept, but flagged "stale read", never shown as current.
                 let read = Read {
                     machine: w.name.clone(),
                     pct: (ratio * 100.0).clamp(0.0, 100.0),
                     resets: win.resets_at,
+                    stale: win.resets_at.is_some_and(|t| t <= i.now),
                 };
                 match wins.iter_mut().find(|(n, _)| n == &win.name) {
                     Some((_, v)) => v.push(read),
@@ -1882,6 +1883,17 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             }
         }
     }
+    let stale_bar = |label: String, r: &Read| {
+        json!({
+            "label": label,
+            "pct": r.pct.round() as i64,
+            "level": "warn",
+            "word": "stale read",
+            "stale": true,
+            "resets": r.resets.map(|t| format!("reset time passed ({}); last read {}%", when.stamp(t), r.pct.round() as i64)),
+            "machines": [r.machine.clone()],
+        })
+    };
     let bar = |label: String, pct: f64, resets: Option<Timestamp>, machines: Vec<String>| {
         let level = if pct >= 90.0 {
             "fail"
@@ -1895,20 +1907,28 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             "pct": pct.round() as i64,
             "level": level,
             "word": match level { "fail" => "almost used up", "warn" => "getting full", _ => "" },
+            "stale": false,
             "resets": resets.map(|t| format!("resets {} ({})", when.stamp(t), format_args!("in {}", span_text((t - i.now).as_secs())))),
             "machines": machines,
         })
     };
     let mut rows = Vec::new();
     let mut silent = Vec::new();
+    let mut why: BTreeMap<String, &'static str> = BTreeMap::new();
     for name in order.into_iter().filter(|n| owned.contains(n)) {
         let wins = by.remove(&name).unwrap_or_default();
         let mut bars = Vec::new();
-        for (win, reads) in wins {
+        let mut stale_bars = Vec::new();
+        for (win, all_reads) in wins {
+            let label = window_label(&win);
+            let (stale, reads): (Vec<Read>, Vec<Read>) =
+                all_reads.into_iter().partition(|r| r.stale);
+            for r in &stale {
+                stale_bars.push(stale_bar(format!("{label} · {}", r.machine), r));
+            }
             if reads.is_empty() {
                 continue;
             }
-            let label = window_label(&win);
             let (lo, hi) = reads.iter().fold((f64::MAX, f64::MIN), |(lo, hi), r| {
                 (lo.min(r.pct), hi.max(r.pct))
             });
@@ -1924,7 +1944,7 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             } else {
                 for r in &reads {
                     bars.push(bar(
-                        format!("{label} on {}", r.machine),
+                        format!("{label} · {}", r.machine),
                         r.pct,
                         r.resets,
                         vec![r.machine.clone()],
@@ -1932,8 +1952,10 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
                 }
             }
         }
+        bars.extend(stale_bars);
         let note = notes.remove(&name).unwrap_or_default().join("; ");
         if bars.is_empty() && note.is_empty() {
+            why.insert(name.clone(), no_meter_reason(i.cfg, &name));
             silent.push(name);
             continue;
         }
@@ -1942,8 +1964,18 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
     json!({
         "rows": rows,
         "no_numbers": silent,
+        "no_numbers_why": why,
         "machines_reporting": reporting,
     })
+}
+
+/// Why a provider has no quota meter, in a few words.
+fn no_meter_reason(cfg: &Config, name: &str) -> &'static str {
+    match cfg.providers.iter().find(|p| p.name == name) {
+        Some(p) if p.kind == "agy" => "usage output not recognised",
+        Some(p) if p.is_ollama() => "local model, no plan quota",
+        _ => "this provider reports no usage numbers",
+    }
 }
 
 #[cfg(test)]

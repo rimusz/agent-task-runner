@@ -158,7 +158,7 @@ pub fn send_message(cfg: &Config, agent: &str, message: &str, urgent: bool) -> R
 fn urgent_event(event: Event) -> bool {
     matches!(
         event,
-        Event::Failed | Event::NeedsAttention | Event::CapReached
+        Event::Failed | Event::NeedsAttention | Event::CapReached | Event::WaitingForInput
     )
 }
 
