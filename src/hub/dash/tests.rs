@@ -87,6 +87,8 @@ fn up(v: Value, secs_ago: i64) -> Snap {
         ok_at: Some(t),
         tried_at: Some(t),
         error: String::new(),
+        last_slots: None,
+        last_heavy: None,
     }
 }
 
@@ -96,6 +98,8 @@ fn silent(last_ok_secs_ago: Option<i64>) -> Snap {
         ok_at: last_ok_secs_ago.map(|s| now() - jiff::SignedDuration::from_secs(s)),
         tried_at: Some(now()),
         error: "GET http://127.0.0.1:2/status: connection refused".into(),
+        last_slots: None,
+        last_heavy: None,
     }
 }
 
@@ -105,6 +109,8 @@ struct Fix {
     lanes: Vec<HubLane>,
     events: Vec<HubEvent>,
     waiting: Vec<(String, String)>,
+    heartbeats: Vec<HubHeartbeat>,
+    hub_version: String,
     paused: bool,
 }
 
@@ -116,6 +122,8 @@ impl Fix {
             lanes: Vec::new(),
             events: Vec::new(),
             waiting: Vec::new(),
+            heartbeats: Vec::new(),
+            hub_version: crate::VERSION.to_string(),
             paused: false,
         }
     }
@@ -131,6 +139,8 @@ impl Fix {
             lanes: &self.lanes,
             events: &self.events,
             waiting: &self.waiting,
+            heartbeats: &self.heartbeats,
+            hub_version: &self.hub_version,
             intake_paused: self.paused,
         })
     }
@@ -300,12 +310,14 @@ drain = true
         "3 of 3 machines up · 0 tasks running · 0 waiting · 0 stuck"
     );
     let l = card(&v, "laptop");
-    assert_eq!(l["word"], "Resting");
+    assert_eq!(l["word"], "Off hours");
     assert_eq!(l["note"], "outside its working hours (20:00-23:00)");
+    assert_eq!(l["window"], "20:00-23:00");
     assert_eq!(card(&v, "old")["word"], "Off");
     let d = card(&v, "leaving");
     assert_eq!(d["word"], "Draining");
     assert_eq!(d["note"], "finishing its work; gets nothing new");
+    assert_eq!(d["drain"], true);
 }
 
 /// #254, the rehearsal: one machine is Limited (GitHub intake off) and two
@@ -1358,4 +1370,274 @@ assert.strictEqual(hasHistory(h), true);
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn down_machine_falls_back_to_hub_heartbeats_and_keeps_last_slots() {
+    let mut f = Fix::new(
+        r#"
+[[worker]]
+name = "rsmbp"
+status_url = "http://127.0.0.1:3/status"
+daytime_only = true
+window = "05:00-17:00"
+drain = true
+"#,
+    )
+    .snap("mini", up(status(vec![]), 2))
+    .snap("m1", up(status(vec![]), 2))
+    .snap("rsmbp", silent(None));
+    f.hub_version = "0.1.78".into();
+    // 15:05 Dubai is inside 05:00-17:00, so rsmbp is expected up and thus Down.
+    f.heartbeats.push(HubHeartbeat {
+        worker: "rsmbp".into(),
+        at: "2026-12-01T16:50:00Z".into(),
+        version: "0.1.77".into(),
+        interval_secs: 30,
+        running: 0,
+        queued: 0,
+        detail: json!({
+            "slots": {
+                "coding": {"inflight": 1, "max": 1},
+                "testing": {"inflight": 0, "max": 1},
+                "research": {"inflight": 0, "max": 2},
+                "total": {"inflight": 1, "max": 1},
+            }
+        })
+        .to_string(),
+        last_event: String::new(),
+        last_event_at: String::new(),
+        reports: 5,
+    });
+    let v = f.build();
+    let r = card(&v, "rsmbp");
+    assert_eq!(r["word"], "Down");
+    assert_eq!(r["level"], "fail");
+    assert!(
+        r["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("not answering; last heartbeat "),
+        "{r}"
+    );
+    assert_eq!(r["heartbeat"]["source"], "push");
+    assert_eq!(r["heartbeat"]["at"], "Dec 1 16:50 UTC (20:50 Dubai)");
+    assert_eq!(r["push_heartbeat"]["stale"], true);
+    assert!(r["status_read"].is_null());
+    assert_eq!(r["version"], "0.1.77");
+    assert_eq!(r["version_behind"], true);
+    assert_eq!(r["window"], "05:00-17:00");
+    assert_eq!(r["drain"], true);
+    assert!(r["error"].as_str().unwrap().contains("connection refused"));
+    assert_eq!(r["slots"]["last_known"], true);
+    let slot_names: Vec<&str> = r["slots"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(slot_names, vec!["coding", "testing", "research", "total"]);
+    assert_eq!(r["slots"]["rows"][0]["used"], 0);
+    assert_eq!(r["slots"]["rows"][0]["max"], 1);
+    assert!(v["overall"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["text"]
+            .as_str()
+            .unwrap()
+            .contains("rsmbp is not answering (last heartbeat ")));
+}
+
+#[test]
+fn off_hours_machine_with_heartbeat_shows_off_hours_not_down() {
+    // 15:05 Dubai is outside 20:00-23:00.
+    let mut f = Fix::new(
+        r#"
+[[worker]]
+name = "rsmbp"
+status_url = "http://127.0.0.1:3/status"
+daytime_only = true
+window = "20:00-23:00"
+"#,
+    )
+    .snap("mini", up(status(vec![]), 2))
+    .snap("m1", up(status(vec![]), 2))
+    .snap("rsmbp", silent(None));
+    f.heartbeats.push(HubHeartbeat {
+        worker: "rsmbp".into(),
+        at: "2026-12-03T10:50:00Z".into(),
+        version: "0.1.78".into(),
+        interval_secs: 30,
+        ..HubHeartbeat::default()
+    });
+    let v = f.build();
+    let r = card(&v, "rsmbp");
+    assert_eq!(r["word"], "Off hours");
+    assert_eq!(r["state"], "resting");
+    assert_eq!(r["push_heartbeat"]["text"], "15 min ago");
+    assert_eq!(v["overall"]["level"], "ok");
+}
+
+#[test]
+fn cache_keeps_last_slots_and_heavy_across_failed_read() {
+    let c = Cache::default();
+    let t1 = at("2026-12-03T11:00:00Z");
+    let t2 = at("2026-12-03T11:02:00Z");
+    let mut st = status(vec![]);
+    st["host"]["heavy"] = json!({"atr": 1, "external": 0, "max": 2});
+    c.note("m1", Ok(&st), t1);
+    c.note("m1", Err("timed out"), t2);
+    let snaps = c.snapshot();
+    assert!(snaps["m1"].last_slots.is_some());
+    assert!(snaps["m1"].last_heavy.is_some());
+    let mut f = Fix::new("").snap("mini", up(status(vec![]), 1));
+    f.snaps.insert("m1".into(), snaps["m1"].clone());
+    let v = f.build();
+    let m1 = card(&v, "m1");
+    assert_eq!(m1["slots"]["last_known"], true);
+    let names: Vec<&str> = m1["slots"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["coding", "testing", "research", "total", "heavy"]
+    );
+}
+
+#[test]
+fn wide_card_capacity_identity_and_work_fields() {
+    let mut run_task = task("nixer-app-411", 411, "running", "2026-12-03T10:51:00Z");
+    run_task["elapsed_s"] = json!(840);
+    run_task["progress"] = json!("editing app/lib/home/filter_bar.dart");
+    run_task["output"] = json!("pr");
+
+    // 5 done + 2 failing (one older than 24h) + 1 cancelled + 1 chat -> recent takes top 5 non-cancelled.
+    let mut d1 = task("nixer-app-410", 410, "done", "2026-12-03T10:50:00Z");
+    d1["finished_at"] = json!("2026-12-03T10:50:00Z");
+    d1["pr_url"] = json!("https://github.com/acme/nixer-app/pull/417");
+    let mut f1 = task("nixer-app-409", 409, "failed", "2026-12-03T10:40:00Z");
+    f1["finished_at"] = json!("2026-12-03T10:40:00Z");
+    f1["why"] = json!("check-only task modified files");
+    let mut d2 = task("nixer-app-408", 408, "done", "2026-12-03T10:30:00Z");
+    d2["finished_at"] = json!("2026-12-03T10:30:00Z");
+    let mut f_old = task(
+        "nixer-app-405",
+        405,
+        "needs_attention",
+        "2026-12-01T08:00:00Z",
+    );
+    f_old["finished_at"] = json!("2026-12-01T08:00:00Z");
+    f_old["why"] = json!("needs approval");
+    let mut d3 = task("nixer-app-404", 404, "done", "2026-12-03T10:20:00Z");
+    d3["finished_at"] = json!("2026-12-03T10:20:00Z");
+    let mut d4 = task("nixer-app-403", 403, "done", "2026-12-03T10:10:00Z");
+    d4["finished_at"] = json!("2026-12-03T10:10:00Z");
+    let mut d5 = task("nixer-app-402", 402, "done", "2026-12-02T10:00:00Z");
+    d5["finished_at"] = json!("2026-12-02T10:00:00Z");
+    let mut cancelled = task("nixer-app-401", 401, "cancelled", "2026-12-03T10:55:00Z");
+    cancelled["finished_at"] = json!("2026-12-03T10:55:00Z");
+    let chat = task("tg42", 0, "done", "2026-12-03T10:59:00Z");
+
+    let mut st = status(vec![
+        run_task, f_old, d5, d4, d3, d2, f1, d1, cancelled, chat,
+    ]);
+    st["host"]["memory_pressure"] = json!("normal");
+    st["host"]["swap_used_mb"] = json!(185);
+    st["host"]["heavy"] = json!({"atr": 1, "external": 0, "max": 2});
+    st["host"]["compute"]["free_disk_mb"] = json!(203_776);
+    st["host"]["limits"] = json!({"enabled": true, "max_load": 0.85});
+
+    let mut f = Fix::new("")
+        .snap("mini", up(st, 15))
+        .snap("m1", up(status(vec![]), 5));
+    f.hub_version = "0.1.75".into();
+    let v = f.build();
+    let mini = card(&v, "mini");
+
+    assert_eq!(mini["hardware"], "10 cores · 48 GB");
+    assert_eq!(mini["disk"], "199 GB free");
+    assert_eq!(mini["capabilities"], "ios, android (both ready)");
+    assert_eq!(mini["version"], "0.1.75");
+    assert_eq!(mini["version_behind"], false);
+    assert_eq!(mini["compute"]["load_text"], "4.20 · 42%");
+    assert_eq!(mini["compute"]["mem_text"], "21.0 of 48 GB free");
+    assert_eq!(mini["compute"]["mem_used_pct"], 56);
+    assert_eq!(mini["compute"]["mem_note"], "pressure normal · swap 185 MB");
+
+    let slot_names: Vec<&str> = mini["slots"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        slot_names,
+        vec!["coding", "testing", "research", "total", "heavy"]
+    );
+    assert_eq!(mini["slots"]["rows"][4]["used"], 1);
+    assert_eq!(mini["slots"]["rows"][4]["max"], 2);
+
+    assert_eq!(mini["running"][0]["provider"], "claude");
+    assert_eq!(mini["running"][0]["class"], "coding");
+    assert_eq!(mini["running"][0]["since"], "14 min");
+    assert_eq!(
+        mini["running"][0]["progress"],
+        "editing app/lib/home/filter_bar.dart"
+    );
+
+    let recent = mini["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 5, "{recent:?}");
+    let whats: Vec<&str> = recent.iter().map(|r| r["what"].as_str().unwrap()).collect();
+    assert_eq!(
+        whats,
+        vec![
+            "nixer-app #410",
+            "nixer-app #409",
+            "nixer-app #408",
+            "nixer-app #404",
+            "nixer-app #403",
+        ]
+    );
+    assert_eq!(recent[0]["level"], "ok");
+    assert_eq!(recent[0]["pr_text"], "PR #417");
+    assert_eq!(
+        recent[0]["pr_url"],
+        "https://github.com/acme/nixer-app/pull/417"
+    );
+    assert_eq!(recent[1]["level"], "fail");
+    assert_eq!(recent[1]["why"], "check-only task modified files");
+}
+
+#[test]
+fn version_behind_compares_semver_safely() {
+    assert!(version_behind("0.1.77", "0.1.78"));
+    assert!(version_behind("v0.1.77", "0.1.78"));
+    assert!(version_behind("0.1.77 (abc)", "0.1.78"));
+    assert!(!version_behind("0.1.78", "0.1.78"));
+    assert!(!version_behind("0.1.79", "0.1.78"));
+    assert!(!version_behind("", "0.1.78"));
+    assert!(!version_behind("dev", "0.1.78"));
+}
+
+#[test]
+fn hub_page_has_wide_cards_and_bottom_machine_section() {
+    assert!(PAGE.contains("max-width: 1320px"));
+    assert!(PAGE.contains("slotPips"));
+    assert!(PAGE.contains("push_heartbeat"));
+    assert!(PAGE.contains("w.recent"));
+    assert!(PAGE.contains("daytime "));
+    assert!(PAGE.contains("draining"));
+    let i_hero = PAGE.find("id=\"hero\"").unwrap();
+    let i_tasks = PAGE.find("id=\"tasks\"").unwrap();
+    let i_usage = PAGE.find("id=\"usage\"").unwrap();
+    let i_machines = PAGE.find("id=\"machines\"").unwrap();
+    let i_behind = PAGE.find("id=\"behind\"").unwrap();
+    assert!(i_hero < i_tasks);
+    assert!(i_tasks < i_usage);
+    assert!(i_usage < i_machines);
+    assert!(i_machines < i_behind);
 }
