@@ -1,5 +1,19 @@
 use super::*;
 
+fn day_range_bounds(from_day: &str, to_day: &str) -> (String, String) {
+    let since = format!("{from_day}T00:00:00Z");
+    let until = format!("{to_day}T00:00:00Z");
+    let since = crate::tz::DisplayTz::parse_utc(&since)
+        .map(|t| t - SignedDuration::from_hours(24))
+        .map(crate::rfc3339::secs)
+        .unwrap_or(since);
+    let until = crate::tz::DisplayTz::parse_utc(&until)
+        .map(|t| t + SignedDuration::from_hours(48))
+        .map(crate::rfc3339::secs)
+        .unwrap_or(until);
+    (since, until)
+}
+
 impl Db {
     pub fn insert_usage(
         &self,
@@ -503,20 +517,36 @@ impl Db {
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
     ) -> Result<Vec<UsageDay>> {
-        let since = format!("{from_day}T00:00:00Z");
-        let until = format!("{to_day}T00:00:00Z");
-        let since = crate::tz::DisplayTz::parse_utc(&since)
-            .map(|t| t - SignedDuration::from_hours(24))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(since);
-        let until = crate::tz::DisplayTz::parse_utc(&until)
-            .map(|t| t + SignedDuration::from_hours(48))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(until);
+        Ok(self
+            .usage_by_day_range_inner(from_day, to_day, tz, repo_paths)?
+            .into_iter()
+            .map(|(day, _)| day)
+            .collect())
+    }
+
+    /// Calendar-day aggregates in `tz` for `from_day`..=`to_day`, keeping
+    /// `None` when no row in a `(day, provider)` bucket reported `cost_usd`.
+    pub fn usage_by_day_range_with_cost(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+    ) -> Result<Vec<(UsageDay, Option<f64>)>> {
+        self.usage_by_day_range_inner(from_day, to_day, tz, None)
+    }
+
+    fn usage_by_day_range_inner(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+        repo_paths: Option<&[String]>,
+    ) -> Result<Vec<(UsageDay, Option<f64>)>> {
+        let (since, until) = day_range_bounds(from_day, to_day);
         let conn = self.lock();
         let mut stmt = conn.prepare(
             r#"SELECT u.provider, u.recorded, u.input, u.output, u.cache_read, u.cache_write,
-                      COALESCE(u.cost_usd, 0), t.repo
+                      u.cost_usd, t.repo
                FROM usage u
                LEFT JOIN runs r ON r.id = u.run_id
                LEFT JOIN tasks t ON t.key = r.task_key
@@ -530,12 +560,14 @@ impl Db {
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, f64>(6)?,
+                r.get::<_, Option<f64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
             ))
         })?;
-        let mut acc: std::collections::BTreeMap<(std::cmp::Reverse<String>, String), UsageDay> =
-            std::collections::BTreeMap::new();
+        let mut acc: std::collections::BTreeMap<
+            (std::cmp::Reverse<String>, String),
+            (UsageDay, Option<f64>),
+        > = std::collections::BTreeMap::new();
         for row in rows {
             let (provider, recorded, input, output, cr, cw, cost, task_repo) = row?;
             if let Some(want) = repo_paths {
@@ -558,22 +590,75 @@ impl Db {
             }
             let e = acc
                 .entry((std::cmp::Reverse(day.clone()), provider.clone()))
-                .or_insert(UsageDay {
-                    provider: provider.clone(),
-                    day,
-                    input: 0,
-                    output: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cost_usd: 0.0,
-                    runs: 0,
+                .or_insert_with(|| {
+                    (
+                        UsageDay {
+                            provider: provider.clone(),
+                            day,
+                            input: 0,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            cost_usd: 0.0,
+                            runs: 0,
+                        },
+                        None,
+                    )
                 });
-            e.input += input;
-            e.output += output;
-            e.cache_read += cr;
-            e.cache_write += cw;
-            e.cost_usd += cost;
+            e.0.input += input;
+            e.0.output += output;
+            e.0.cache_read += cr;
+            e.0.cache_write += cw;
+            if let Some(c) = cost {
+                e.0.cost_usd += c;
+                e.1 = Some(e.1.unwrap_or(0.0) + c);
+            }
+            e.0.runs += 1;
+        }
+        Ok(acc.into_values().collect())
+    }
+
+    /// Per-provider run counts and successes bucketed by `started` day in `tz`.
+    pub fn provider_run_stats_by_day_range(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+    ) -> Result<Vec<ProviderDayRunStats>> {
+        let (since, until) = day_range_bounds(from_day, to_day);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT provider, started, outcome FROM runs WHERE started >= ?1 AND started < ?2",
+        )?;
+        let rows = stmt.query_map(params![since, until], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<(String, String), ProviderDayRunStats> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (provider, started, outcome) = row?;
+            let day = crate::tz::DisplayTz::parse_utc(&started)
+                .map(|t| tz.day(t))
+                .unwrap_or_else(|| started.chars().take(10).collect());
+            if day.as_str() < from_day || day.as_str() > to_day {
+                continue;
+            }
+            let e = acc
+                .entry((day.clone(), provider.clone()))
+                .or_insert_with(|| ProviderDayRunStats {
+                    day,
+                    provider,
+                    runs: 0,
+                    successes: 0,
+                });
             e.runs += 1;
+            if outcome.as_deref() == Some("success") {
+                e.successes += 1;
+            }
         }
         Ok(acc.into_values().collect())
     }
@@ -585,16 +670,7 @@ impl Db {
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
     ) -> Result<Vec<UsageDetail>> {
-        let since = format!("{from_day}T00:00:00Z");
-        let until = format!("{to_day}T00:00:00Z");
-        let since = crate::tz::DisplayTz::parse_utc(&since)
-            .map(|t| t - SignedDuration::from_hours(24))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(since);
-        let until = crate::tz::DisplayTz::parse_utc(&until)
-            .map(|t| t + SignedDuration::from_hours(48))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(until);
+        let (since, until) = day_range_bounds(from_day, to_day);
         let conn = self.lock();
         let mut stmt = conn.prepare(
             r#"SELECT u.provider, u.recorded, u.input, u.output, u.cache_read, u.cache_write,
