@@ -731,7 +731,10 @@ left alone and the task fails). That tip is the task's start commit: the
 no-op and delivery checks and `protect_tests` count only commits past it.
 Delivery pushes to the branch, which updates its open pull request; with
 `--output pr` atr records that pull request, and opens a new one against
-`--base` only when the branch has none.
+`--base` only when the branch has none. A rejected push records no pull
+request: the task ends `needs_attention` with the unpushed commit, and the
+push error is in its result. `atr add`, `POST /tasks` and MCP `add_task`
+run the same checks before a task is made.
 
 ### GitHub comments are untrusted context
 

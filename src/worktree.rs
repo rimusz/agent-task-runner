@@ -469,6 +469,29 @@ impl Undelivered {
     }
 }
 
+/// Where a tree on a named branch (`atr add --branch`, #302) says whose it
+/// is: `<task key>\t<branch>`. A branch named after the key needs no note.
+const TASK_BRANCH_REL_PATH: &str = ".atr/task-branch";
+
+/// Note that the tree `wt` of task `key` is on its own branch `branch`, so
+/// [`undelivered`] and [`tree_facts`] treat that branch like `<prefix>/<key>`
+/// (it is not "another branch that has the commits").
+pub fn record_task_branch(wt: &Path, key: &str, branch: &str) -> Result<()> {
+    let path = wt.join(TASK_BRANCH_REL_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, format!("{key}\t{branch}\n"))
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// The branch [`record_task_branch`] noted for `key` in `wt`.
+fn noted_task_branch(wt: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(wt.join(TASK_BRANCH_REL_PATH)).ok()?;
+    let (k, b) = text.trim_end().split_once('\t')?;
+    (k == key && !b.is_empty()).then(|| b.to_string())
+}
+
 /// True when `wt` still holds work task `key` has not delivered (#183):
 /// uncommitted edits, or commits on HEAD that no remote-tracking ref and no
 /// other local branch contains (unpushed, never merged).
@@ -491,8 +514,9 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     if key.is_empty() || !dest_is_git(wt) {
         return None;
     }
+    let own = noted_task_branch(wt, key);
     if let Some(b) = current_branch(wt) {
-        if b != key && !b.ends_with(&format!("/{key}")) {
+        if b != key && !b.ends_with(&format!("/{key}")) && own.as_deref() != Some(b.as_str()) {
             return None;
         }
     }
@@ -507,13 +531,14 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     };
     let status = out(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
     let changed = changed_paths(&status, ignore).len();
-    let unpushed = unpushed_commits(wt, key);
+    let unpushed = unpushed_commits(wt, key, own.as_deref());
     (changed > 0 || unpushed > 0).then_some(Undelivered { changed, unpushed })
 }
 
 /// `git rev-list` arguments that count the commits on HEAD no
-/// remote-tracking ref and no other local branch has.
-fn unpushed_args(key: &str) -> Vec<String> {
+/// remote-tracking ref and no other local branch has. `own` is the task's
+/// named branch ([`record_task_branch`]), which does not count either.
+fn unpushed_args(key: &str, own: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "rev-list".into(),
         "--count".into(),
@@ -523,23 +548,28 @@ fn unpushed_args(key: &str) -> Vec<String> {
     ];
     // The task's own branch (`<key>` or `<prefix>/<key>`) does not count as
     // delivered, even when HEAD is detached on top of it.
-    let glob: String = key
-        .chars()
-        .flat_map(|c| {
-            let esc = matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\');
-            esc.into_iter().chain(std::iter::once(c))
-        })
-        .collect();
+    let escape = |name: &str| -> String {
+        name.chars()
+            .flat_map(|c| {
+                let esc = matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\');
+                esc.into_iter().chain(std::iter::once(c))
+            })
+            .collect()
+    };
+    let glob = escape(key);
     args.push(format!("--exclude={glob}"));
     args.push(format!("--exclude=*/{glob}"));
+    if let Some(own) = own {
+        args.push(format!("--exclude={}", escape(own)));
+    }
     args.push("--branches".into());
     args
 }
 
 /// Commits on HEAD that no remote-tracking ref and no other local branch has.
-fn unpushed_commits(wt: &Path, key: &str) -> u64 {
+fn unpushed_commits(wt: &Path, key: &str, own: Option<&str>) -> u64 {
     capture_git()
-        .args(unpushed_args(key))
+        .args(unpushed_args(key, own))
         .current_dir(wt)
         .output()
         .ok()
@@ -651,7 +681,7 @@ pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<Tr
     let unpushed = if key.is_empty() {
         0
     } else {
-        count(&unpushed_args(key))?
+        count(&unpushed_args(key, noted_task_branch(wt, key).as_deref()))?
     };
     let unreachable = count(&owned(&[
         "rev-list",
@@ -1002,6 +1032,7 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     let _ = std::fs::remove_file(dest.join(crate::checklist::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REVERTED_REL_PATH));
+    let _ = std::fs::remove_file(dest.join(TASK_BRANCH_REL_PATH));
     Ok(())
 }
 
@@ -1117,7 +1148,7 @@ pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
     if let Some(saved) = save_leftovers(dest, &branch)? {
         return Ok(Some(saved));
     }
-    if unpushed_commits(dest, key) == 0 {
+    if unpushed_commits(dest, key, noted_task_branch(dest, key).as_deref()) == 0 {
         return Ok(None);
     }
     let name = leftover_ref_name(dest);
@@ -1406,6 +1437,36 @@ mod tests {
         assert!(undelivered_work(&wt, "k"), "detached HEAD still holds");
         git(&["branch", "-q", "merged"]);
         assert!(!undelivered_work(&wt, "k"), "commit is on another branch");
+    }
+
+    #[test]
+    fn a_noted_task_branch_is_the_tasks_own_and_not_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        ensure_atr_exclude(&wt).unwrap();
+        git_in(&wt, &["checkout", "-q", "-b", "feature/x"]);
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        git_in(&wt, &["add", "new.txt"]);
+        git_in(&wt, &["commit", "-qm", "c"]);
+        // Without the note, feature/x is someone else's branch.
+        assert!(undelivered(&wt, "k").is_none());
+        assert_eq!(tree_facts(&wt, "k").unwrap().unpushed, 0);
+        record_task_branch(&wt, "k", "feature/x").unwrap();
+        assert_eq!(
+            undelivered(&wt, "k"),
+            Some(Undelivered {
+                changed: 0,
+                unpushed: 1
+            })
+        );
+        assert_eq!(tree_facts(&wt, "k").unwrap().unpushed, 1);
+        assert!(!is_dirty(&wt), ".atr/ is excluded");
+        // The note is for task k only.
+        assert!(undelivered(&wt, "other").is_none());
+        // Another local branch with the commit is still delivery elsewhere.
+        git_in(&wt, &["branch", "-q", "kept"]);
+        assert!(undelivered(&wt, "k").is_none());
     }
 
     fn task_tree(dir: &Path) -> PathBuf {

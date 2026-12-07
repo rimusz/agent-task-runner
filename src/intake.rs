@@ -406,6 +406,28 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             return Ok(out);
         }
     }
+    if let Some(t) = target_branch.as_ref() {
+        // The same refusals as `atr add --branch` (#302).
+        let repo = repo_path
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cfg.repo_path.clone());
+        let gh_repo = cfg
+            .repo_for_path(&repo)
+            .map(|e| e.github)
+            .filter(|g| !g.is_empty());
+        crate::target_branch::check_on_origin(
+            &cfg,
+            &shared.config_path,
+            &repo,
+            gh_repo.as_deref(),
+            &t.branch,
+            (!t.base.is_empty()).then_some(t.base.as_str()),
+            output_kind == OutputKind::PullRequest,
+        )
+        .map_err(|e| CreateError::BadRequest(format!("{e:#}")))?;
+    }
 
     let proposed_key = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) => validate_task_key(k).map_err(CreateError::BadRequest)?,
@@ -711,8 +733,9 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
 }
 
 /// The named branch of a create request (#302). Only a git task that pushes
-/// (`branch` or `pr` output) can name one; `base` needs a branch. Whether
-/// the branch is on origin is checked when the task starts.
+/// (`branch` or `pr` output) can name one; `base` needs a branch. The branch
+/// on origin and its pull request are checked by
+/// [`crate::target_branch::check_on_origin`] before the task is made.
 fn target_branch_of(
     spec: &CreateIn,
     workspace: WorkspaceKind,

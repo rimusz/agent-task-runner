@@ -80,7 +80,7 @@ pub fn check_name(name: &str) -> Result<String> {
 }
 
 /// What git printed, cut to one line without secrets.
-fn first_line(bytes: &[u8]) -> String {
+pub(crate) fn first_line(bytes: &[u8]) -> String {
     let text = crate::github_auth::redact_secrets(String::from_utf8_lossy(bytes).trim());
     let line: String = text
         .lines()
@@ -226,8 +226,7 @@ pub fn decide(
 }
 
 /// Everything `atr add --branch` checks before a task is created: the name,
-/// the branch on `origin` of `repo`, and for `--output pr` its open pull
-/// request. Returns the target and that pull request.
+/// then [`check_on_origin`]. Returns the target and the open pull request.
 pub fn check_for_add(
     cfg: &Config,
     config_path: &Path,
@@ -239,13 +238,37 @@ pub fn check_for_add(
 ) -> Result<(Target, Option<OpenPr>)> {
     let branch = check_name(branch)?;
     let base = base.map(check_name).transpose()?;
-    remote_tip(repo, &branch)?;
+    check_on_origin(
+        cfg,
+        config_path,
+        repo,
+        gh_repo,
+        &branch,
+        base.as_deref(),
+        wants_pr,
+    )
+}
+
+/// The checks every way in runs before a task on a named branch is created
+/// (`atr add`, `POST /tasks`, MCP `add_task`): the branch is on `origin` of
+/// `repo`, and for a `pr` task [`decide`] with its open pull request.
+/// `branch` and `base` are already [`check_name`]d.
+pub fn check_on_origin(
+    cfg: &Config,
+    config_path: &Path,
+    repo: &Path,
+    gh_repo: Option<&str>,
+    branch: &str,
+    base: Option<&str>,
+    wants_pr: bool,
+) -> Result<(Target, Option<OpenPr>)> {
+    remote_tip(repo, branch)?;
     let pr = if wants_pr {
-        open_pr(cfg, config_path, repo, gh_repo, &branch)?
+        open_pr(cfg, config_path, repo, gh_repo, branch)?
     } else {
         None
     };
-    let target = decide(&branch, base.as_deref(), wants_pr, pr.as_ref())?;
+    let target = decide(branch, base, wants_pr, pr.as_ref())?;
     Ok((target, pr))
 }
 

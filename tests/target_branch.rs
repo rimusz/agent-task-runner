@@ -386,3 +386,170 @@ fn atr_add_stores_the_branch_and_reports_the_pull_request_it_updates() {
     assert_eq!(t.output_kind, "branch");
     assert!(atr::target_branch::get(&db(&dir), "b-3").is_some());
 }
+
+/// Review of #335: the push is the update of an open pull request. When
+/// origin refuses it, the pull request must not be recorded as delivery.
+#[tokio::test]
+async fn a_rejected_push_to_a_pull_request_branch_is_not_delivered() {
+    let (h, remote, tip) = harness(false).await;
+    std::fs::write(
+        h.fake_dir.join("gh-pr-list.json"),
+        format!(r#"[{{"url":"{OPEN_PR}","baseRefName":"main"}}]"#),
+    )
+    .unwrap();
+    reject_pushes(&remote);
+
+    submit(&h, "repo-406", "pr", BRANCH, "");
+    let t = settled(&h, "repo-406", "needs_attention").await;
+
+    assert_eq!(t.result_pr_url, "", "{}", t.result_text);
+    assert_eq!(
+        t.result_text.lines().next(),
+        Some("passed with nothing delivered: 1 unpushed commit and no pull request"),
+        "{}",
+        t.result_text
+    );
+    assert!(
+        t.result_text
+            .contains("Delivery failed: open pr: git push to origin failed")
+            && t.result_text.contains("pre-receive hook declined"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(
+        git(&remote, &["rev-parse", BRANCH]),
+        tip,
+        "origin unchanged"
+    );
+}
+
+fn reject_pushes(remote: &Path) {
+    let hook = remote.join("hooks").join("pre-receive");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The same for a `branch` task in a pool slot: its own named branch holds
+/// the commit, which is not delivery (the tree is the task's, #282 keeps it).
+#[tokio::test]
+async fn a_rejected_push_of_a_branch_task_is_not_delivered() {
+    let (h, remote, tip) = harness(true).await;
+    reject_pushes(&remote);
+
+    submit(&h, "repo-407", "branch", BRANCH, "");
+    let t = settled(&h, "repo-407", "needs_attention").await;
+
+    assert_eq!(
+        t.result_text.lines().next(),
+        Some("passed with nothing delivered: 1 unpushed commit"),
+        "{}",
+        t.result_text
+    );
+    assert!(
+        t.result_text
+            .contains("Delivery failed: git push to origin failed"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(git(&remote, &["rev-parse", BRANCH]), tip);
+    let wt = PathBuf::from(t.worktree.unwrap());
+    assert!(
+        atr::worktree::undelivered(&wt, "repo-407").is_some(),
+        "gc must keep the tree"
+    );
+}
+
+/// `POST /tasks` with the bearer token; status and the JSON answer.
+async fn post_task(h: &Harness, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let url = format!("http://{}/tasks", h.addr);
+    tokio::task::spawn_blocking(move || {
+        let resp = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {}", common::HTTP_TOKEN))
+            .send_json(body);
+        let resp = match resp {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("{e}"),
+        };
+        (resp.status(), resp.into_json().unwrap())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_tasks_refuses_like_atr_add() {
+    let (h, _, _) = harness(false).await;
+    let repo = h.repo.display().to_string();
+    let task = |key: &str, branch: &str, output: &str| serde_json::json!({"key": key, "body": "follow up", "repo": repo, "output": output, "branch": branch});
+
+    let (code, out) = post_task(&h, task("h-1", BRANCH, "pr")).await;
+    assert_eq!(code, 400, "{out}");
+    let err = out["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("has no open pull request; pass --base"),
+        "{err}"
+    );
+
+    let (code, out) = post_task(&h, task("h-2", "feature/gone", "branch")).await;
+    assert_eq!(code, 400, "{out}");
+    let err = out["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("branch `feature/gone` is not on origin"),
+        "{err}"
+    );
+    assert!(h.shared.db.get_task("h-1").unwrap().is_none());
+    assert!(h.shared.db.get_task("h-2").unwrap().is_none());
+
+    let mut with_base = task("h-3", BRANCH, "pr");
+    with_base["base"] = "main".into();
+    let (code, out) = post_task(&h, with_base).await;
+    assert!(code == 200 || code == 202, "{code} {out}");
+    let target = atr::target_branch::get(&h.shared.db, "h-3").unwrap();
+    assert_eq!(
+        (target.branch.as_str(), target.base.as_str()),
+        (BRANCH, "main")
+    );
+}
+
+#[tokio::test]
+async fn mcp_add_task_refuses_like_atr_add() {
+    let (h, _, _) = harness(false).await;
+    let repo = h.repo.display().to_string();
+    let call = |key: &str| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "add_task", "arguments": {
+                "key": key, "body": "follow up", "repo": repo, "output": "pr",
+                "branch": BRANCH,
+            }},
+        })
+        .to_string()
+    };
+
+    let out = atr::mcp::handle_raw(&h.shared, &call("m-1")).await;
+    assert_eq!(out[0]["result"]["isError"], true, "{}", out[0]);
+    let text = out[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        text.contains("has no open pull request; pass --base"),
+        "{text}"
+    );
+    assert!(h.shared.db.get_task("m-1").unwrap().is_none());
+
+    std::fs::write(
+        h.fake_dir.join("gh-pr-list.json"),
+        format!(r#"[{{"url":"{OPEN_PR}","baseRefName":"main"}}]"#),
+    )
+    .unwrap();
+    let out = atr::mcp::handle_raw(&h.shared, &call("m-2")).await;
+    assert_eq!(out[0]["result"]["isError"], false, "{}", out[0]);
+    let target = atr::target_branch::get(&h.shared.db, "m-2").unwrap();
+    assert_eq!((target.branch.as_str(), target.base.as_str()), (BRANCH, ""));
+}

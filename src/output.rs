@@ -174,7 +174,7 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
                     }
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!(task = %task.key, "open pr: {e:#}"),
+                Err(e) => return Err(e.context("open pr")),
             }
             Ok(())
         }
@@ -576,7 +576,14 @@ pub fn undelivered_notes(db: &crate::db::Db) -> std::collections::HashMap<String
 /// The text atr stores as the result of a task that ended green and
 /// delivered nothing (#299). The first line is what `atr status`, the hub
 /// and the end-wake show.
-pub fn undelivered_report(task: &Task, gap: &str, text: &str) -> String {
+/// `delivery_error` is what [`finalize`] returned, if anything (a rejected
+/// push, a refused pull request).
+pub fn undelivered_report(
+    task: &Task,
+    gap: &str,
+    delivery_error: Option<&str>,
+    text: &str,
+) -> String {
     let mut out = format!("{}: {gap}", crate::hub::NOTHING_DELIVERED);
     out.push_str(&format!(
         "\nThe run of {} ended green, but its work is not on the remote.",
@@ -584,6 +591,10 @@ pub fn undelivered_report(task: &Task, gap: &str, text: &str) -> String {
     ));
     if let Some(wt) = task.worktree.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(" The worktree is kept: {wt}"));
+    }
+    if let Some(e) = delivery_error.map(str::trim).filter(|e| !e.is_empty()) {
+        out.push_str("\nDelivery failed: ");
+        out.push_str(e);
     }
     let said = crate::triage::sanitize_comment(text);
     let said: String = said.chars().take(600).collect();
@@ -972,24 +983,42 @@ fn push_branch(shared: &Shared, task: &Task) -> Result<()> {
     push_head(task, wt)
 }
 
+/// The line of `git push` stderr that says why: the rejected ref, else a
+/// `fatal:` or `error:` line, else the first line.
+fn push_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.contains("rejected]"))
+        .or_else(|| {
+            text.lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        })
+        .map(|l| crate::target_branch::first_line(l.as_bytes()))
+        .unwrap_or_else(|| crate::target_branch::first_line(stderr))
+}
+
+/// `git push -u origin HEAD`. `Err` says why origin was not updated.
 fn push_head(task: &Task, wt: &Path) -> Result<()> {
     if nothing_to_push(wt) {
         tracing::info!(task = %task.key, "nothing to push");
         return Ok(());
     }
-    let status = crate::util::git_command()
+    let out = crate::util::git_capture()
         .args(["push", "-u", "origin", "HEAD"])
         .current_dir(wt)
-        .status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => {
-            tracing::warn!(task = %task.key, "git push failed ({s})");
-            Ok(())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let why = push_error(&o.stderr);
+            tracing::warn!(task = %task.key, "git push failed ({}): {why}", o.status);
+            anyhow::bail!("git push to origin failed: {why}")
         }
         Err(e) => {
             tracing::warn!(task = %task.key, "git push: {e}");
-            Ok(())
+            anyhow::bail!("git push: {e}")
         }
     }
 }
@@ -1013,7 +1042,9 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
     let target = crate::target_branch::get(&shared.db, &task.key);
     let mut base = base_branch(&cfg, task);
     if let Some(t) = target.as_ref() {
-        let _ = push_head(task, wt);
+        // The push is the update of the pull request: without it nothing is
+        // recorded, and `delivery_gap` still sees the unpushed commits.
+        push_head(task, wt)?;
         let pr = crate::target_branch::open_pr(
             &cfg,
             &shared.config_path,
@@ -1452,7 +1483,7 @@ cli = "/bin/true"
             Some("1 uncommitted file in the worktree")
         );
         let t = e.shared.db.get_task("g-pr").unwrap().unwrap();
-        let report = undelivered_report(&t, &gap(&e, "g-pr").unwrap(), "all done");
+        let report = undelivered_report(&t, &gap(&e, "g-pr").unwrap(), None, "all done");
         assert_eq!(
             report.lines().next(),
             Some("passed with nothing delivered: 1 uncommitted file in the worktree")
@@ -1472,8 +1503,10 @@ cli = "/bin/true"
             gap(&e, "g-br").as_deref(),
             Some("1 uncommitted file in the worktree")
         );
-        // Nothing takes the push: the commit exists on this machine only.
-        finalize(&e.shared, "g-br").unwrap();
+        // Nothing takes the push: the commit exists on this machine only,
+        // and delivery says why.
+        let err = format!("{:#}", finalize(&e.shared, "g-br").unwrap_err());
+        assert!(err.starts_with("git push to origin failed: "), "{err}");
         assert_eq!(gap(&e, "g-br").as_deref(), Some("1 unpushed commit"));
         // With a remote the same delivery pushes it.
         git_ok(
@@ -1560,7 +1593,8 @@ cli = "/bin/true"
         let cfg = e.shared.config.read().unwrap().clone();
         let why = noop_reason(&cfg, &t, "I already did it").unwrap();
         assert!(why.contains("no file changes"), "{why}");
-        finalize(&e.shared, "o-pr0").unwrap();
+        let err = format!("{:#}", finalize(&e.shared, "o-pr0").unwrap_err());
+        assert!(err.contains("nothing to open a PR for"), "{err}");
         assert!(gh_calls(&e).is_empty());
     }
 

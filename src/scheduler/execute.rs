@@ -326,6 +326,9 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     };
+    if let Some(t) = target.as_ref() {
+        worktree::record_task_branch(&wt, &key, &t.branch)?;
+    }
     drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
         if fresh_tree {
