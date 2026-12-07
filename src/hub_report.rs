@@ -209,6 +209,9 @@ pub struct Beat {
     /// Task keys with a live run.
     #[serde(default)]
     pub running: Vec<String>,
+    /// `live_state` and `last_output_age_secs` of each running task (#331).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<LiveRun>,
     #[serde(default)]
     pub queued: u64,
     #[serde(default)]
@@ -218,6 +221,14 @@ pub struct Beat {
     /// The worker's `/status` `host.slots` object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRun {
+    pub task: String,
+    pub live_state: String,
+    #[serde(default)]
+    pub last_output_age_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,9 +528,27 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
     let slots = crate::slots::live_counts(cfg, &shared.db, running.iter().map(String::as_str))
         .to_json(&cfg.host);
     running.truncate(MAX_RUNNING_KEYS);
+    let live = running
+        .iter()
+        .filter_map(|k| {
+            let run = shared
+                .db
+                .open_run_for_task(k)
+                .ok()
+                .flatten()
+                .and_then(|id| shared.db.run_by_id(id).ok().flatten())?;
+            let f = crate::live_state::fields(&shared.db, cfg, "running", Some(&run));
+            Some(LiveRun {
+                task: k.clone(),
+                live_state: f["live_state"].as_str()?.to_string(),
+                last_output_age_secs: f["last_output_age_secs"].as_u64(),
+            })
+        })
+        .collect();
     let count = |s: &str| rows.iter().filter(|r| r.status == s).count() as u64;
     Beat {
         running,
+        live,
         queued: count("queued"),
         held: count("held"),
         intake_paused: shared.intake_paused.load(Ordering::Relaxed),
@@ -722,6 +751,11 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     beat.running.truncate(MAX_RUNNING_KEYS);
     for k in &mut beat.running {
         *k = clean(k);
+    }
+    beat.live.truncate(MAX_RUNNING_KEYS);
+    for l in &mut beat.live {
+        l.task = clean(&l.task);
+        l.live_state = clean(&l.live_state);
     }
     // `slots` is the worker's own JSON: keep it only when it is small.
     if beat

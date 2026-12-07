@@ -1062,6 +1062,20 @@ impl Shared {
                     stall_retries: t.stall_retries,
                 },
             );
+            let mut item = item;
+            if let Value::Object(extra) = crate::live_state::fields(
+                &self.db,
+                &cfg,
+                &t.status,
+                open.filter(|_| bucket == status::Bucket::Running),
+            ) {
+                for (k, v) in extra {
+                    item[k.as_str()] = v.clone();
+                    if let Some(row) = task_vals.last_mut() {
+                        row[k.as_str()] = v;
+                    }
+                }
+            }
             grouped.push(GroupRow {
                 bucket,
                 // Finished rows sort by when they finished.

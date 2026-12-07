@@ -45,6 +45,27 @@ fi
 exec curl -sS --max-time 5 -X POST -H "Content-Type: application/json" --data-binary @- "$url"
 "#;
 
+/// Claude hook (#331): same POST as `post.sh`, plus the task key in a header
+/// (Claude's payload has none), stdout silent and exit 0 so it never blocks
+/// or decides a permission.
+const CLAUDE_HOOK_SH: &str = r#"#!/bin/sh
+url="${ATR_HOOK_URL:-http://127.0.0.1:7420/hooks}"
+key=$(printf '%s' "${ATR_TASK_KEY:-}" | tr -cd 'A-Za-z0-9._-')
+tok="${ATR_HOOK_TOKEN:-}"
+if [ -z "$tok" ] && [ -n "$ATR_HOOK_TOKEN_FILE" ] && [ -r "$ATR_HOOK_TOKEN_FILE" ]; then
+  tok=$(tr -d ' \r\n' < "$ATR_HOOK_TOKEN_FILE")
+fi
+if [ -n "$tok" ]; then
+  # Headers via fd 3 so the token never shows up in `ps`.
+  exec 3<<HDR
+Authorization: Bearer $tok
+X-Atr-Task: $key
+HDR
+  curl -sS -o /dev/null --max-time 5 -X POST -H "Content-Type: application/json" -H @/dev/fd/3 --data-binary @- "$url" >/dev/null 2>&1
+fi
+exit 0
+"#;
+
 /// Directory that holds `plugin.json` + `hooks/` (passed to `--plugin-dir`).
 pub fn plugin_dir(state_db: &Path) -> PathBuf {
     state_db
@@ -64,6 +85,13 @@ pub fn ensure_plugin(state_db: &Path, test_command: &str) -> Result<PathBuf> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&post, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let claude = dir.join("hooks").join("claude-hook.sh");
+    std::fs::write(&claude, CLAUDE_HOOK_SH)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
     }
     let stop = dir.join("hooks").join("stop.sh");
     std::fs::write(&stop, STOP_SH)?;
