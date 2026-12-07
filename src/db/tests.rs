@@ -2740,3 +2740,19 @@ fn migrate_v12_adds_hub_quota_samples_and_keeps_usage_daily() {
     assert!(db.hub_quota_samples_since("").unwrap().is_empty());
     assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
 }
+
+#[test]
+fn migrate_v13_adds_hub_worker_samples_and_keeps_quota_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 12);
+    assert!(sqlite_has_table(&path, "hub_quota_samples"));
+    assert!(!sqlite_has_table(&path, "hub_worker_samples"));
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert!(sqlite_has_table(&path, "hub_quota_samples"));
+    assert!(sqlite_has_table(&path, "hub_worker_samples"));
+    assert!(db.hub_worker_samples_since("").unwrap().is_empty());
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+}

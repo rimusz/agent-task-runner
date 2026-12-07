@@ -6,7 +6,7 @@ const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 type Step = fn(&Connection) -> Result<()>;
 
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
-const STEPS: [(i64, Step); 12] = [
+const STEPS: [(i64, Step); 13] = [
     (1, Db::migrate_v1),
     (2, Db::migrate_v2),
     (3, Db::migrate_v3),
@@ -19,6 +19,7 @@ const STEPS: [(i64, Step); 12] = [
     (10, Db::migrate_v10),
     (11, Db::migrate_v11),
     (12, Db::migrate_v12),
+    (13, Db::migrate_v13),
 ];
 
 impl Db {
@@ -115,6 +116,27 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_hub_quota_samples
                 ON hub_quota_samples(worker, provider, metric, at);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    /// `hub_worker_samples`: one load and memory reading per worker per
+    /// status poll (#321), for the 24 h line on each machine card. An extra
+    /// table, so an older binary never reads or drops it. Schema 13: 11 is
+    /// `hub_usage_daily` and 12 is `hub_quota_samples`.
+    fn migrate_v13(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_worker_samples (
+                worker TEXT NOT NULL,
+                at TEXT NOT NULL,
+                load_per_core REAL NOT NULL,
+                mem_avail_mb INTEGER,
+                mem_free_pct REAL,
+                slots_json TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (worker, at)
+            );
             "#,
         )?;
         Ok(())

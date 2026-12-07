@@ -113,6 +113,7 @@ struct Fix {
     heartbeats: Vec<HubHeartbeat>,
     hub_version: String,
     paused: bool,
+    worker_samples: HashMap<String, Vec<HubWorkerSample>>,
 }
 
 impl Fix {
@@ -127,6 +128,7 @@ impl Fix {
             heartbeats: Vec::new(),
             hub_version: crate::VERSION.to_string(),
             paused: false,
+            worker_samples: HashMap::new(),
         }
     }
     fn snap(mut self, name: &str, s: Snap) -> Self {
@@ -145,6 +147,7 @@ impl Fix {
             heartbeats: &self.heartbeats,
             hub_version: &self.hub_version,
             intake_paused: self.paused,
+            worker_samples: &self.worker_samples,
         })
     }
 }
@@ -1257,6 +1260,105 @@ providers = ["claude"]
     assert_eq!(v["overall"]["level"], "ok");
 }
 
+fn sample(worker: &str, at: &str, load: f64, free: Option<f64>) -> HubWorkerSample {
+    HubWorkerSample {
+        worker: worker.into(),
+        at: at.into(),
+        load_per_core: load,
+        mem_free_pct: free,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_status_becomes_one_sample_with_load_per_core_and_memory_free() {
+    let st = json!({"host": {
+        "compute": {"cores": 4, "load1": 2.0, "available_memory_mb": 8192, "total_memory_mb": 32768},
+        "slots": {"coding": {"inflight": 1, "max": 2}, "total": {"inflight": 1, "max": 3}}
+    }});
+    let s = worker_sample("mini", &st, now()).unwrap();
+    assert_eq!(s.worker, "mini");
+    assert_eq!(s.at, "2026-12-03T11:05:00Z");
+    assert_eq!(s.load_per_core, 0.5);
+    assert_eq!(s.mem_avail_mb, Some(8192));
+    assert_eq!(s.mem_free_pct, Some(25.0));
+    let slots: Value = serde_json::from_str(&s.slots_json).unwrap();
+    assert_eq!(slots["coding"], json!([1, 2]));
+    assert!(worker_sample("mini", &json!({}), now()).is_none());
+}
+
+#[test]
+fn samples_upsert_and_keep_seven_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+    let keep = SAMPLE_KEEP;
+    let old = sample("mini", "2026-11-25T11:00:00Z", 0.1, None);
+    let mid = sample("mini", "2026-11-30T11:00:00Z", 0.2, Some(50.0));
+    db.hub_record_worker_sample(&old, keep).unwrap();
+    db.hub_record_worker_sample(&mid, keep).unwrap();
+    // The same second again replaces the row.
+    let mut again = sample("mini", "2026-12-03T11:00:00Z", 0.3, Some(40.0));
+    db.hub_record_worker_sample(&again, keep).unwrap();
+    again.load_per_core = 0.9;
+    db.hub_record_worker_sample(&again, keep).unwrap();
+    let all = db.hub_worker_samples_since("2026-11-01T00:00:00Z").unwrap();
+    // 11-25 is more than 7 days before 12-03 11:00: pruned. 11-30 stays.
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].load_per_core, 0.2);
+    assert_eq!(all[1].load_per_core, 0.9);
+    // Another worker's rows are not touched by this worker's prune.
+    db.hub_record_worker_sample(&sample("m1", "2026-12-03T11:01:00Z", 1.0, None), keep)
+        .unwrap();
+    assert_eq!(
+        db.hub_worker_samples_since("2026-12-03T00:00:00Z")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn the_card_series_is_the_last_24_hours_with_the_gate() {
+    let rows = vec![
+        sample("mini", "2026-12-02T10:00:00Z", 9.0, Some(1.0)), // older than 24 h
+        sample("mini", "2026-12-03T10:00:00Z", 0.4, Some(60.0)),
+        sample("mini", "2026-12-03T10:02:00Z", 0.6, Some(50.0)),
+        sample("mini", "2026-12-03T11:00:00Z", 1.2, None),
+    ];
+    let v = card_series(&rows, now(), Some(2.0));
+    assert_eq!(v["max_load"], json!(2.0));
+    let load = v["load"].as_array().unwrap();
+    assert_eq!(load.len(), 2); // the first two share a 10-minute bucket
+    assert_eq!(load[0][1], json!(0.5));
+    assert_eq!(load[1][1], json!(1.2));
+    let mem = v["memory"].as_array().unwrap();
+    assert_eq!(mem.len(), 1);
+    assert_eq!(mem[0][1], json!(55.0));
+    // Fewer than two points in the window: nothing to draw.
+    assert!(card_series(&rows[..2], now(), None).is_null());
+    assert!(card_series(&[], now(), None).is_null());
+}
+
+#[test]
+fn an_up_card_carries_its_series_and_a_down_card_does_not() {
+    let mut f = Fix::new("");
+    let name = f.cfg.workers[0].name.clone();
+    f.worker_samples.insert(
+        name.clone(),
+        vec![
+            sample(&name, "2026-12-03T10:00:00Z", 0.4, Some(60.0)),
+            sample(&name, "2026-12-03T11:00:00Z", 0.5, Some(55.0)),
+        ],
+    );
+    let f = f.snap(&name, up(status(vec![]), 5));
+    let v = f.build();
+    assert!(card(&v, &name)["history"]["load"].is_array());
+    let mut g = Fix::new("");
+    g.worker_samples = f.worker_samples.clone();
+    let g = g.snap(&name, silent(Some(600)));
+    assert!(card(&g.build(), &name)["history"].is_null());
+}
+
 #[test]
 fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
     assert_eq!(tokens_text(0), "0 tokens");
@@ -1802,4 +1904,13 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     assert!(i_tasks < i_usage);
     assert!(i_usage < i_machines);
     assert!(i_machines < i_behind);
+    assert!(PAGE.contains("function spark"));
+    assert!(PAGE.contains("lastTasks = d.tasks"));
+    assert!(PAGE.contains("paintRange"));
+    assert!(PAGE.contains("id=\"range\""));
+    assert!(PAGE.contains("id=\"kpis\""));
+    assert!(PAGE.contains("Usage by provider"));
+    assert!(PAGE.contains("machines-count"));
+    assert!(!PAGE.contains("lastTasks = d  paintWork"));
+    assert!(!PAGE.contains(".stale </style>"));
 }
