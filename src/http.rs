@@ -837,13 +837,16 @@ async fn intake_resume(State(shared): State<Arc<Shared>>, _body: Bytes) -> impl 
 
 async fn plugin_hook(
     State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // Claude's own hook payload has no task key; its hook script sends one.
     let task = payload
         .get("task")
         .or_else(|| payload.get("task_key"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .or_else(|| headers.get("x-atr-task").and_then(|v| v.to_str().ok()))
+        .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let kind = payload
         .get("hook_event_name")
@@ -871,7 +874,21 @@ async fn plugin_hook(
         let raw = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         let _ = shared.db.insert_event(id, kind, &raw);
     }
-    if matches!(kind, "Stop" | "StopFailure" | "SubagentStop")
+    if crate::live_state::hook_means_waiting(kind) {
+        // Only a live run can wait; an unknown task or run is accepted and ignored.
+        if let (Some(id), false) = (run_id, task.is_empty()) {
+            let cfg = shared.config.read().unwrap().clone();
+            let shared = shared.clone();
+            let task = task.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if crate::live_state::mark_waiting(&shared.db, &task, id) {
+                    let row = shared.db.get_task(&task).ok().flatten();
+                    crate::live_state::emit_waiting(&cfg, row.as_ref(), &task);
+                }
+            })
+            .await;
+        }
+    } else if matches!(kind, "Stop" | "StopFailure" | "SubagentStop")
         && !task.is_empty()
         && !crate::telegram::is_assistant_key(&task)
     {
@@ -1934,6 +1951,68 @@ providers = ["claude"]
         let ev = s.db.events_for_run(run).unwrap();
         assert_eq!(ev.len(), 1, "{ev:?}");
         assert!(ev[0].raw.contains("PostToolUse"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_hook_marks_once_header_task_and_ignores_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s.clone()).await;
+        s.db.upsert_task("w-1", "", None).unwrap();
+        s.db.set_status("w-1", "running").unwrap();
+        let run = s.db.start_run("w-1", "claude", "m").unwrap();
+        let row = |s: &Shared| s.db.run_by_id(run).unwrap().unwrap();
+        // Unknown task and unknown run: accepted, nothing marked.
+        post_json(
+            &format!("{base}/hooks"),
+            r#"{"task":"nope","hook_event_name":"PermissionRequest"}"#,
+        )
+        .unwrap();
+        assert!(!crate::live_state::is_waiting(&s.db, &row(&s)));
+        // Claude's payload has no task; the script sends it in a header.
+        let send = || {
+            ureq::post(&format!("{base}/hooks"))
+                .set("Authorization", &format!("Bearer {TEST_TOKEN}"))
+                .set("X-Atr-Task", "w-1")
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"hook_event_name":"Notification","message":"needs input"}"#)
+                .unwrap();
+        };
+        send();
+        assert!(crate::live_state::is_waiting(&s.db, &row(&s)));
+        let marked = s.db.meta_get("live_wait:w-1").unwrap();
+        send();
+        assert_eq!(s.db.meta_get("live_wait:w-1").unwrap(), marked, "deduped");
+        let st = s.status_json();
+        let t = st["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "w-1")
+            .unwrap();
+        assert_eq!(t["live_state"], "waiting_for_input", "{t}");
+        assert!(t["last_output_age_secs"].is_u64(), "{t}");
+        // Output clears it.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.db.touch_run(run).unwrap();
+        let st = s.status_json();
+        let t = st["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "w-1")
+            .unwrap();
+        assert_eq!(t["live_state"], "working", "{t}");
+        s.db.finish_run(run, "ok", Some(0)).unwrap();
+        s.db.set_status("w-1", "done").unwrap();
+        let st = s.status_json();
+        let t = st["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "w-1")
+            .unwrap();
+        assert_eq!(t["live_state"], "done", "{t}");
     }
 
     const WRITE_ROUTES: [&str; 7] = [

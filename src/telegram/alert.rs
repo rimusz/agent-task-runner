@@ -348,6 +348,10 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         ),
         Event::Compare => ("compare".to_string(), format!("⚖️ {key}: Compare finished")),
         Event::Hook => ("hook".to_string(), format!("🔔 {key}: Event")),
+        Event::WaitingForInput => (
+            "waiting_for_input".to_string(),
+            format!("✋ {key}: Waiting for input"),
+        ),
         Event::CacheMiss => (
             "cache_miss".to_string(),
             format!("🧊 {key}: Avoidable prompt-cache miss"),
@@ -504,6 +508,7 @@ fn render_why(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Optio
         | Event::QuotaSkip
         | Event::Compare
         | Event::Hook
+        | Event::WaitingForInput
         | Event::CacheMiss => {
             return first_nonempty_line(&ctx.raw_body);
         }
@@ -573,6 +578,7 @@ fn render_next(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Stri
         | Event::Retry
         | Event::Start
         | Event::Planned
+        | Event::WaitingForInput
         | Event::Review => format!("/task {key} · /cancel {key}"),
     }
 }
