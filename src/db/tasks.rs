@@ -194,6 +194,17 @@ impl Db {
         Ok(())
     }
 
+    /// Change the stored output of a task (`atr repair output`, #301). A
+    /// follow-up never does that by itself (#299).
+    pub fn set_output_kind(&self, key: &str, output_kind: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET output_kind = ?1, updated = ?2 WHERE key = ?3",
+            params![output_kind, now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
     pub fn set_run_timeout(&self, key: &str, timeout: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

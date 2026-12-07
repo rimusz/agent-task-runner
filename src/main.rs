@@ -398,6 +398,11 @@ enum Cmd {
     /// Telegram /retry): last prompt is unconsumed, wall clock restarts,
     /// provider re-picked from config.
     Retry { key: String },
+    /// Repair a stored task (`atr repair output <key>`).
+    Repair {
+        #[command(subcommand)]
+        cmd: RepairCmd,
+    },
     /// Pause intake: GitHub, shadow and inbox pollers stop picking up work (same as Telegram /pause).
     Pause,
     /// Resume intake (same as Telegram /resume).
@@ -831,6 +836,19 @@ enum TasksCmd {
         keys: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RepairCmd {
+    /// Give a task the output it should have (default: what its labels give,
+    /// else pr). A task resting in waiting, needs_attention or failed also
+    /// gets a turn that delivers the work left in its worktree (#301).
+    Output {
+        key: String,
+        /// pr, branch, reply, issue-comment, patch, text, webhook, triage
+        #[arg(long)]
+        output: Option<String>,
     },
 }
 
@@ -2024,6 +2042,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Err(PostErr::Refused(e)) => return Err(e),
             }
             println!("retried {key}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Repair {
+            cmd: RepairCmd::Output { key, output },
+        } => {
+            let shared = Shared::open(path)?;
+            let done = atr::repair::output(&shared, &key, output.as_deref())?;
+            println!("{}", done.note);
             Ok(ExitCode::SUCCESS)
         }
         c @ (Cmd::Pause | Cmd::Resume) => {
