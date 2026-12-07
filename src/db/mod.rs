@@ -287,6 +287,14 @@ pub struct ProviderRunStats {
     pub cost_usd: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderDayRunStats {
+    pub day: String,
+    pub provider: String,
+    pub runs: i64,
+    pub successes: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct EventRow {
     pub run_id: i64,

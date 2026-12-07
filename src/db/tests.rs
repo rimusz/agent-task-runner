@@ -2553,3 +2553,159 @@ fn a_failed_step_leaves_the_schema_it_found() {
         .iter()
         .any(|c| c == "finished_at"));
 }
+
+#[test]
+fn provider_run_stats_and_usage_by_day_range_preserve_cost_and_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("d-1", "/repo", None).unwrap();
+
+    // 2026-10-14 02:00 UTC is 2026-10-13 in America/New_York.
+    let ts_boundary = crate::clock::utc(2026, 10, 14, 2, 0, 0);
+    let ts_same = crate::clock::utc(2026, 10, 14, 15, 0, 0);
+    let ts_out = crate::clock::utc(2026, 10, 10, 12, 0, 0);
+
+    let r1 = db.start_run("d-1", "claude", "m").unwrap();
+    db.finish_run(r1, "success", Some(0)).unwrap();
+    db.set_run_times(
+        r1,
+        &crate::rfc3339::secs(ts_boundary),
+        &crate::rfc3339::secs(ts_boundary),
+    )
+    .unwrap();
+    db.insert_usage_at(
+        r1,
+        None,
+        "claude",
+        100,
+        20,
+        500,
+        10,
+        Some(1.25),
+        Some("est"),
+        "{}",
+        &crate::rfc3339::secs(ts_boundary),
+    )
+    .unwrap();
+
+    let r2 = db.start_run("d-1", "claude", "m").unwrap();
+    db.finish_run(r2, "failed", Some(1)).unwrap();
+    db.set_run_times(
+        r2,
+        &crate::rfc3339::secs(ts_same),
+        &crate::rfc3339::secs(ts_same),
+    )
+    .unwrap();
+
+    // Open run with no outcome yet counts toward runs but not successes.
+    let r3 = db.start_run("d-1", "agy", "m").unwrap();
+    db.set_run_times(r3, &crate::rfc3339::secs(ts_same), "")
+        .unwrap();
+    db.insert_usage_at(
+        r3,
+        None,
+        "agy",
+        40,
+        5,
+        0,
+        0,
+        None,
+        Some("plan"),
+        "{}",
+        &crate::rfc3339::secs(ts_same),
+    )
+    .unwrap();
+
+    // Out-of-range run must be excluded.
+    let r_old = db.start_run("d-1", "claude", "m").unwrap();
+    db.finish_run(r_old, "success", Some(0)).unwrap();
+    db.set_run_times(
+        r_old,
+        &crate::rfc3339::secs(ts_out),
+        &crate::rfc3339::secs(ts_out),
+    )
+    .unwrap();
+    db.insert_usage_at(
+        r_old,
+        None,
+        "claude",
+        999,
+        99,
+        0,
+        0,
+        Some(9.99),
+        Some("est"),
+        "{}",
+        &crate::rfc3339::secs(ts_out),
+    )
+    .unwrap();
+
+    let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let ny = crate::tz::DisplayTz::parse("America/New_York").unwrap();
+
+    let run_stats = db
+        .provider_run_stats_by_day_range("2026-10-13", "2026-10-14", &utc)
+        .unwrap();
+    assert_eq!(
+        run_stats,
+        vec![
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "agy".into(),
+                runs: 1,
+                successes: 0,
+            },
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "claude".into(),
+                runs: 2,
+                successes: 1,
+            },
+        ]
+    );
+
+    let ny_stats = db
+        .provider_run_stats_by_day_range("2026-10-13", "2026-10-14", &ny)
+        .unwrap();
+    assert_eq!(
+        ny_stats,
+        vec![
+            ProviderDayRunStats {
+                day: "2026-10-13".into(),
+                provider: "claude".into(),
+                runs: 1,
+                successes: 1,
+            },
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "agy".into(),
+                runs: 1,
+                successes: 0,
+            },
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "claude".into(),
+                runs: 1,
+                successes: 0,
+            },
+        ]
+    );
+
+    let usage_cost = db
+        .usage_by_day_range_with_cost("2026-10-13", "2026-10-14", &utc)
+        .unwrap();
+    let claude = usage_cost
+        .iter()
+        .find(|(u, _)| u.provider == "claude")
+        .unwrap();
+    assert_eq!(claude.0.day, "2026-10-14");
+    assert_eq!(claude.0.input, 100);
+    assert_eq!(claude.1, Some(1.25));
+    let agy = usage_cost
+        .iter()
+        .find(|(u, _)| u.provider == "agy")
+        .unwrap();
+    assert_eq!(agy.0.day, "2026-10-14");
+    assert_eq!(agy.0.input, 40);
+    assert_eq!(agy.1, None);
+}
