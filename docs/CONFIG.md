@@ -906,7 +906,8 @@ with nothing delivered`, see [HUB.md](HUB.md#outcomes)). Any other value in
 The output is decided once, when the task is created. A later comment on the
 issue is a follow-up and never changes it (#299); neither does a plain
 `atr add --key <key> "more"`. Only an output that is named changes it:
-`atr add --key <key> --output pr "..."`.
+`atr add --key <key> --output pr "..."`, or `atr repair output <key>` (#301),
+which also queues the turn that delivers the work.
 
 A `pr` or `branch` task is delivered before it rests. After a green run atr
 commits, pushes and opens the pull request, and then looks at the worktree:

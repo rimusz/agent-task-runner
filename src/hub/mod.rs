@@ -10,6 +10,7 @@ pub mod history;
 mod io;
 pub mod placement;
 mod policy;
+pub mod quota_trend;
 pub mod router;
 
 #[cfg(test)]

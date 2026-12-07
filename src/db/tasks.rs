@@ -194,6 +194,79 @@ impl Db {
         Ok(())
     }
 
+    /// `atr repair output` (#301), in one write transaction: store
+    /// `output_kind`, and give the task `body` as its next turn when it needs
+    /// one to deliver. Either all of it is written or nothing is, so a repair
+    /// that fails leaves the old output (and `atr doctor` keeps naming the
+    /// task), and running it again does the whole repair.
+    ///
+    /// A turn is queued for a task that rests in `waiting`, `needs_attention`
+    /// or `failed` and for a `held` one, unless `body` is already pending. A
+    /// `queued` or `running` task delivers at the end of its turn. A rested task goes
+    /// back to `queued`; a `held` task stays `held` with its `after:` list, so
+    /// the turn runs when its dependency is released. `None` for an unknown
+    /// task.
+    pub fn repair_output(
+        &self,
+        key: &str,
+        output_kind: &str,
+        body: &str,
+        source: &str,
+    ) -> Result<Option<OutputRepair>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, output_kind FROM tasks WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((status, before)) = row else {
+            return Ok(None);
+        };
+        let queue = matches!(
+            status.as_str(),
+            "waiting" | "needs_attention" | "failed" | "held"
+        ) && tx.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE task_key = ?1 AND consumed_by_run IS NULL AND body = ?2",
+            params![key, body],
+            |r| r.get::<_, i64>(0),
+        )? == 0;
+        let now = now_rfc3339();
+        if before != output_kind {
+            tx.execute(
+                "UPDATE tasks SET output_kind = ?1, updated = ?2 WHERE key = ?3",
+                params![output_kind, now, key],
+            )?;
+        }
+        if queue {
+            tx.execute(
+                "INSERT INTO messages (task_key, body, source, received) VALUES (?1, ?2, ?3, ?4)",
+                params![key, body, source, now],
+            )?;
+            // A new turn restarts the task's wall clock, as `App::submit` does.
+            tx.execute(
+                "UPDATE tasks SET clock_started = ?1, updated = ?1 WHERE key = ?2",
+                params![now, key],
+            )?;
+            if status != "held" {
+                tx.execute(
+                    "UPDATE tasks SET status = 'queued', updated = ?1, finished_at = ''
+                     WHERE key = ?2 AND status != 'running'",
+                    params![now, key],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(OutputRepair {
+            before,
+            status,
+            queued: queue,
+        }))
+    }
+
     pub fn set_run_timeout(&self, key: &str, timeout: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

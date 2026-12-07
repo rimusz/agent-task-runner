@@ -313,8 +313,12 @@ labels keep `reply`. Add the label to `coding_labels` or set
 keep their stored output; their work stays in the held slot until you deliver
 or cancel it. Up to v0.1.76 a comment on the issue also turned a stored `pr`
 into `reply` (#299): `atr status --json` shows `"output": "reply"` for such a
-task. Give it its output again: `atr add --key <key> --output pr "deliver the
-work"`.
+task, and `atr doctor` names every such task in its `coding output` line
+(#301). Repair one with `atr repair output <key>`: it stores the output the
+task's labels give (`[github] coding_output`, default `pr`; `--output` picks
+another) and, when the task is `waiting`, `needs_attention` or `failed`,
+queues one turn that delivers what is in the worktree (commit, push, pull
+request, with the delivery check above).
 
 **Task is `needs_attention` and `why` starts with `passed with nothing
 delivered`.** The run ended green, but atr could not put the work on GitHub:

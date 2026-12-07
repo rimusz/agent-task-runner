@@ -269,7 +269,7 @@ A coding lane passes only on delivered work (#299). A proof or research lane is 
 - The worker checks its own `pr` and `branch` tasks. After a green run it commits, pushes and opens the pull request before the task shows `waiting`, so the hub never reads a pass while the delivery is still to come. When no pushed commit and no pull request exists for the task's branch, or files are still uncommitted, the task ends `needs_attention` and its `why` is `passed with nothing delivered: <what is missing>`. The hub reads that as failed, in the worker's words. The worktree stays on the worker.
 - The hub does not pass a coding lane whose work is still in the worktree (the row above). A task with another output keeps resting as `waiting`: `reply` posts nothing for a GitHub issue, so its edits stay in the worktree. When such a task finishes, the worker records what it left there (uncommitted files, commits that are on no remote) and shows it as `tasks[].undelivered`; the hub fails the coding lane with that text. A task with a `pr_url`, a check-only task, and a task whose tree is clean pass.
 
-A worker older than this rule reports no `undelivered`, and still shows a `pr` task as `waiting` when its push or `gh pr create` failed; the hub cannot tell and passes both. Upgrade the workers with the hub.
+A worker older than this rule reports no `undelivered`, and still shows a `pr` task as `waiting` when its push or `gh pr create` failed; the hub cannot tell and passes both. Upgrade the workers with the hub: `atr doctor` on the hub warns (`hub version <worker>`) about a worker that reports a version older than v0.1.77, the first release with this rule.
 
 ## Worker reports and heartbeats
 

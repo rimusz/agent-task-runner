@@ -386,6 +386,47 @@ pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db
     );
 }
 
+/// GitHub tasks whose labels say coding but whose stored output is `reply`
+/// (#301): created before #299, when a comment follow-up reset the output.
+fn coding_output_check(checks: &mut Vec<Check>, cfg: &Config) {
+    if !cfg.state_db.exists() {
+        return;
+    }
+    let Ok(db) = crate::db::Db::open(&cfg.state_db) else {
+        return;
+    };
+    coding_output_check_with_db(checks, cfg, &db);
+}
+
+pub(crate) fn coding_output_check_with_db(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    db: &crate::db::Db,
+) {
+    let tasks = db.list_tasks().unwrap_or_default();
+    let found = crate::github::coding_tasks_stored_as_reply(cfg, &tasks);
+    if found.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = found
+        .iter()
+        .map(|(key, out)| format!("{key} (labels give {out})"))
+        .collect();
+    let first = &found[0].0;
+    push(
+        checks,
+        "coding output",
+        Status::Warn,
+        format!(
+            "stored output is reply for a coding-labelled task: {}; a reply task leaves its edits in the worktree and opens no pull request",
+            keys.join(", ")
+        ),
+        Some(format!(
+            "atr repair output {first} (once per task): stores the output its labels give and queues a turn that delivers the work"
+        )),
+    );
+}
+
 /// `gc` (when automatic gc runs) and `worktrees` (what `worktree_root`
 /// holds) (#282).
 fn gc_checks(checks: &mut Vec<Check>, cfg: &Config) {
@@ -586,6 +627,7 @@ pub async fn run_with_listen(
     reported_usage_check(&mut checks, cfg);
     provider_model_checks(&mut checks, cfg);
     held_slots_check(&mut checks, cfg);
+    coding_output_check(&mut checks, cfg);
     {
         // Counts files under worktree_root at most once a day: off the
         // async threads.
@@ -2006,6 +2048,41 @@ fn host_slots_check(
     );
 }
 
+/// The first release whose worker checks that a `pr` or `branch` task
+/// delivered its work before it says `waiting` (#299, in v0.1.77).
+pub(crate) const MIN_DELIVERY_CHECK_VERSION: &str = "0.1.77";
+
+/// A `hub version <worker>` warning when a remote worker runs an atr older
+/// than [`MIN_DELIVERY_CHECK_VERSION`] (#301). Such a worker still shows a
+/// `pr` task whose push or `gh pr create` failed as `waiting`, and the hub
+/// passes it. Quiet when the hub itself is older (a dev build), or when the
+/// worker reports no version it can read.
+fn hub_worker_version_check(
+    checks: &mut Vec<Check>,
+    worker: &str,
+    status: &serde_json::Value,
+    hub_version: &str,
+) {
+    let version = status
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let behind = |v: &str| crate::hub::dash::version_behind(v, MIN_DELIVERY_CHECK_VERSION);
+    if version.is_empty() || !behind(version) || behind(hub_version) {
+        return;
+    }
+    push(
+        checks,
+        &format!("hub version {worker}"),
+        Status::Warn,
+        format!(
+            "worker runs atr {version}, older than {MIN_DELIVERY_CHECK_VERSION}: a pr task whose push or gh pr create failed still shows waiting there, and the hub passes it"
+        ),
+        Some("upgrade workers with the hub (`atr upgrade` on that host)".into()),
+    );
+}
+
 /// One `hub slots <worker>` line from a remote worker's `/status`: the caps
 /// that worker enforces, or a warning when it reports none.
 fn hub_worker_slots_check(checks: &mut Vec<Check>, worker: &str, status: &serde_json::Value) {
@@ -2721,6 +2798,7 @@ fn hub_check(
                     );
                 }
                 hub_worker_slots_check(checks, &w.name, &st);
+                hub_worker_version_check(checks, &w.name, &st, crate::VERSION);
             }
             Err(e) if w.daytime_only && !w.in_window(hm) => push(
                 checks,
@@ -4284,6 +4362,120 @@ window = "00:00-00:01"
                 .status,
             Status::Fail
         );
+    }
+
+    #[test]
+    fn hub_check_warns_about_a_worker_older_than_the_delivery_check() {
+        let line = |worker: serde_json::Value, hub: &str| {
+            let mut checks = Vec::new();
+            hub_worker_version_check(&mut checks, "m1", &worker, hub);
+            checks
+        };
+        let old = line(
+            serde_json::json!({"version": "0.1.76 (abc1234)"}),
+            "0.1.78 (def5678)",
+        );
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].name, "hub version m1");
+        assert_eq!(old[0].status, Status::Warn);
+        assert!(old[0].detail.contains("0.1.76"), "{}", old[0].detail);
+        assert!(old[0].detail.contains(MIN_DELIVERY_CHECK_VERSION));
+        assert!(old[0]
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("upgrade workers with the hub"));
+        // A worker with the check, one with no version, a dev-build hub
+        // (Cargo.toml version): quiet.
+        for (worker, hub) in [
+            (serde_json::json!({"version": "0.1.77 (abc1234)"}), "0.1.78"),
+            (serde_json::json!({"version": "0.2.0"}), "0.1.78"),
+            (serde_json::json!({"waiting": false}), "0.1.78"),
+            (serde_json::json!({"version": "garbage"}), "0.1.78"),
+            (serde_json::json!({"version": "0.1.70"}), "0.1.1 (abc1234)"),
+        ] {
+            assert!(
+                line(worker.clone(), hub).is_empty(),
+                "{worker} on hub {hub}"
+            );
+        }
+    }
+
+    #[test]
+    fn coding_output_warns_about_a_coding_task_stored_as_reply() {
+        let (dir, cfg, _path) = mini_cfg("");
+        let db = crate::db::Db::open(&dir.path().join("state.db")).unwrap();
+        let task = |key: &str, labels: &str, output: &str, status: &str, source: &str| {
+            db.upsert_task_spec(
+                key,
+                "/r",
+                Some(381),
+                Some("git"),
+                Some(output),
+                None,
+                Some(source),
+            )
+            .unwrap();
+            db.set_task_labels(key, labels).unwrap();
+            db.set_status(key, status).unwrap();
+        };
+        let run = |db: &crate::db::Db| {
+            let mut checks = Vec::new();
+            coding_output_check_with_db(&mut checks, &cfg, db);
+            checks
+        };
+        // Nothing to say: no line.
+        task("ok-1", "atr:code", "pr", "waiting", "github");
+        task("ok-2", "for:atr", "reply", "waiting", "github");
+        task("ok-3", "atr:code", "reply", "done", "github");
+        task("ok-4", "atr:code", "reply", "waiting", "cli");
+        task(
+            "ok-5-ios",
+            "atr:code,atr:m1:ios",
+            "reply",
+            "waiting",
+            "github",
+        );
+        assert!(run(&db).is_empty());
+        // The #381 state: an atr:code issue whose task replies.
+        task("stage-381", "atr:code", "reply", "waiting", "github");
+        task(
+            "stage-382",
+            "atr:code",
+            "reply",
+            "needs_attention",
+            "github",
+        );
+        let checks = run(&db);
+        assert_eq!(checks.len(), 1);
+        let c = &checks[0];
+        assert_eq!(c.name, "coding output");
+        assert_eq!(c.status, Status::Warn);
+        assert!(
+            c.detail.contains("stage-381 (labels give pr)"),
+            "{}",
+            c.detail
+        );
+        assert!(
+            c.detail.contains("stage-382 (labels give pr)"),
+            "{}",
+            c.detail
+        );
+        assert!(!c.detail.contains("ok-"), "{}", c.detail);
+        assert!(
+            c.hint
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("atr repair output stage-381"),
+            "{:?}",
+            c.hint
+        );
+        // `coding_output = "reply"` (the pre-release rehearsal): reply is right.
+        let mut rehearsal = cfg.clone();
+        rehearsal.github.coding_output = "reply".into();
+        let mut checks = Vec::new();
+        coding_output_check_with_db(&mut checks, &rehearsal, &db);
+        assert!(checks.is_empty(), "{checks:?}");
     }
 
     #[test]

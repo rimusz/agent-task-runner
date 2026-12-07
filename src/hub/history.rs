@@ -47,6 +47,10 @@ pub struct HistoryCache {
     notes: Mutex<HashMap<String, Note>>,
     /// One refresh at a time; a second caller uses what is cached.
     refreshing: Mutex<()>,
+    /// "Last 24 hours" (#338): the last hourly read per worker and its rows,
+    /// kept in memory only (`day` holds the hour).
+    hourly: Mutex<HashMap<String, (Note, Vec<HubUsageDay>)>>,
+    refreshing_hourly: Mutex<()>,
 }
 
 impl HistoryCache {
@@ -57,17 +61,130 @@ impl HistoryCache {
     fn put(&self, worker: &str, note: Note) {
         crate::util::lock_or_recover(&self.notes).insert(worker.to_string(), note);
     }
+
+    fn hourly(&self) -> HashMap<String, (Note, Vec<HubUsageDay>)> {
+        crate::util::lock_or_recover(&self.hourly).clone()
+    }
+}
+
+/// What the usage section covers (#338): `?period=` on `/hub.json`, the same
+/// words as the machine dashboard's period (`24h`, `7d`, `30d`, `month`,
+/// `custom` with `from` and `to`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Range {
+    /// The last N hours, one bucket per UTC hour, read live from the workers.
+    Hours(u32),
+    /// UTC days from `hub_usage_daily`, both ends included.
+    Days {
+        period: String,
+        from: jiff::civil::Date,
+        to: jiff::civil::Date,
+    },
+}
+
+/// Hours in "Last 24 hours".
+pub const HOURS: u32 = 24;
+/// The longest day range the page asks for (a custom range is cut to this).
+pub const MAX_RANGE_DAYS: i64 = 92;
+/// A worker's hourly rows are read again no sooner than this.
+pub const HOURLY_INTERVAL: Duration = Duration::from_secs(60);
+
+impl Range {
+    /// `?period=` (and `from`/`to` for `custom`) of a `/hub.json` request.
+    /// No period is the last 30 days; a bad one is an error the page shows.
+    pub fn from_query(query: Option<&str>, now: Timestamp) -> Result<Range> {
+        let (mut period, mut from, mut to) = (None, None, None);
+        for part in query.unwrap_or("").split('&') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            match k {
+                "period" => period = Some(v.trim().to_ascii_lowercase()),
+                "from" => from = Some(v.trim().to_string()),
+                "to" => to = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+        let period = period.unwrap_or_else(|| "30d".to_string());
+        if period == "24h" {
+            return Ok(Range::Hours(HOURS));
+        }
+        let utc = crate::tz::DisplayTz::parse("UTC")?;
+        let today = crate::usage::parse_ymd(&utc.day(now))?;
+        let (p, word) = match period.as_str() {
+            "7d" | "30d" | "month" => (crate::usage::parse_period(&period)?, period.clone()),
+            "custom" => {
+                let p = crate::usage::resolve(None, 0, from.as_deref(), to.as_deref())?;
+                (p, "custom".to_string())
+            }
+            other => anyhow::bail!("unknown period {other:?} (24h, 7d, 30d, month or custom)"),
+        };
+        let (from, to) = p.range(&utc, now)?;
+        let to = to.min(today);
+        if from > to {
+            anyhow::bail!("the range starts after today");
+        }
+        let longest = to.checked_sub(jiff::Span::new().days(MAX_RANGE_DAYS - 1))?;
+        Ok(Range::Days {
+            period: word,
+            from: from.max(longest),
+            to,
+        })
+    }
+
+    pub fn period(&self) -> &str {
+        match self {
+            Range::Hours(_) => "24h",
+            Range::Days { period, .. } => period,
+        }
+    }
+
+    /// What the section heading says: "last 7 days", "1 to 14 Nov 2026".
+    pub fn label(&self) -> String {
+        match self {
+            Range::Hours(h) => format!("last {h} hours"),
+            Range::Days { period, from, to } => match period.as_str() {
+                "7d" => "last 7 days".into(),
+                "30d" => "last 30 days".into(),
+                "month" => "this month".into(),
+                _ if from == to => format!("{from}"),
+                _ => format!("{from} to {to}"),
+            },
+        }
+    }
 }
 
 /// `/status` URL of a worker -> its `/usage/daily` URL.
 pub fn usage_url(status_url: &str, days: u32) -> String {
+    format!("{}?days={days}", daily_base(status_url))
+}
+
+/// `/status` URL of a worker -> its hourly `/usage/daily?hours=N` URL (#338).
+pub fn hourly_url(status_url: &str, hours: u32) -> String {
+    format!("{}?hours={hours}", daily_base(status_url))
+}
+
+fn daily_base(status_url: &str) -> String {
     let base = status_url.trim_end_matches('/');
     let base = base.strip_suffix("/status").unwrap_or(base);
-    format!("{base}/usage/daily?days={days}")
+    format!("{base}/usage/daily")
 }
 
 /// The rows of one `/usage/daily` body, tagged with `worker`.
 pub fn parse_rows(worker: &str, body: &Value) -> Result<Vec<HubUsageDay>> {
+    parse_rows_by(worker, body, "day")
+}
+
+/// The rows of one `/usage/daily?hours=N` body; `day` holds the hour. A
+/// worker older than `?hours=` answers with days and no `hours`: `None`.
+pub fn parse_hourly(worker: &str, body: &Value) -> Result<Option<Vec<HubUsageDay>>> {
+    if body.get("hours").and_then(Value::as_u64).is_none() {
+        return Ok(None);
+    }
+    parse_rows_by(worker, body, "hour").map(Some)
+}
+
+fn parse_rows_by(worker: &str, body: &Value, bucket: &str) -> Result<Vec<HubUsageDay>> {
     let rows = body
         .get("rows")
         .and_then(Value::as_array)
@@ -77,7 +194,7 @@ pub fn parse_rows(worker: &str, body: &Value) -> Result<Vec<HubUsageDay>> {
     Ok(rows
         .iter()
         .filter_map(|r| {
-            let (day, provider) = (text(r, "day"), text(r, "provider"));
+            let (day, provider) = (text(r, bucket), text(r, "provider"));
             if day.is_empty() || provider.is_empty() {
                 return None;
             }
@@ -164,12 +281,15 @@ pub fn fetch_real(
         return crate::usage::daily_json(db, cfg, DAYS, now)
             .map_err(|e| FetchError::Other(format!("{e:#}")));
     }
-    let url = usage_url(&w.status_url, DAYS);
+    get_json(&usage_url(&w.status_url, DAYS))
+}
+
+fn get_json(url: &str) -> Result<Value, FetchError> {
     match ureq::AgentBuilder::new()
         .timeout(FETCH_TIMEOUT)
         .redirects(0)
         .build()
-        .get(&url)
+        .get(url)
         .call()
     {
         Ok(resp) => resp
@@ -185,6 +305,79 @@ pub fn refresh(db: &Db, cache: &HistoryCache, cfg: &Config) -> usize {
     let now = Timestamp::now();
     refresh_with(db, cache, &cfg.workers, now, INTERVAL, &|w| {
         fetch_real(db, cfg, w, now)
+    })
+}
+
+/// "Last 24 hours" (#338): read every enabled worker whose last hourly read
+/// is older than `interval` (in parallel) and keep its rows in memory. A
+/// worker older than `?hours=` is noted as having no hourly data; one that
+/// fails keeps the rows it gave before. Returns how many workers were read.
+pub fn refresh_hourly_with(
+    cache: &HistoryCache,
+    workers: &[WorkerEntry],
+    now: Timestamp,
+    interval: Duration,
+    fetch: &(dyn Fn(&WorkerEntry) -> Result<Value, FetchError> + Sync),
+) -> usize {
+    let Ok(_one) = cache.refreshing_hourly.try_lock() else {
+        return 0;
+    };
+    let seen = cache.hourly();
+    let due: Vec<&WorkerEntry> = workers
+        .iter()
+        .filter(|w| w.enabled)
+        .filter(|w| {
+            seen.get(&w.name)
+                .is_none_or(|(n, _)| (now - n.tried_at).as_secs() >= interval.as_secs() as i64)
+        })
+        .collect();
+    let got: Vec<(&WorkerEntry, Result<Value, FetchError>)> = std::thread::scope(|scope| {
+        let hs: Vec<_> = due
+            .iter()
+            .map(|w| scope.spawn(move || (*w, fetch(w))))
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut map = crate::util::lock_or_recover(&cache.hourly);
+    for (w, res) in &got {
+        let before = map.get(&w.name).map(|(_, r)| r.clone()).unwrap_or_default();
+        let (outcome, rows) = match res {
+            Ok(body) => match parse_hourly(&w.name, body) {
+                Ok(Some(rows)) => (Outcome::Ok, rows),
+                Ok(None) => (Outcome::NoHistory, Vec::new()),
+                Err(e) => (Outcome::Error(format!("{e:#}")), before),
+            },
+            Err(FetchError::NotFound) => (Outcome::NoHistory, Vec::new()),
+            Err(FetchError::Other(e)) => (Outcome::Error(e.clone()), before),
+        };
+        let note = Note {
+            tried_at: now,
+            outcome,
+        };
+        map.insert(w.name.clone(), (note, rows));
+    }
+    got.len()
+}
+
+/// The real hourly transport: this process for the local worker, `GET` for the rest.
+pub fn fetch_hourly_real(
+    db: &Db,
+    cfg: &Config,
+    w: &WorkerEntry,
+    now: Timestamp,
+) -> Result<Value, FetchError> {
+    if w.local {
+        return crate::usage::hourly_json(db, cfg, HOURS, now)
+            .map_err(|e| FetchError::Other(format!("{e:#}")));
+    }
+    get_json(&hourly_url(&w.status_url, HOURS))
+}
+
+/// Refresh the hourly rows with the real transport. Blocking.
+pub fn refresh_hourly(db: &Db, cache: &HistoryCache, cfg: &Config) -> usize {
+    let now = Timestamp::now();
+    refresh_hourly_with(cache, &cfg.workers, now, HOURLY_INTERVAL, &|w| {
+        fetch_hourly_real(db, cfg, w, now)
     })
 }
 
@@ -225,25 +418,63 @@ impl Cell {
     }
 }
 
-/// The `history` object for `/hub.json`: `days[]` (UTC, oldest first, ending
-/// today), `providers[{name, kind, by_day[], by_worker{}}]` aligned to `days`,
-/// and `workers[]` with what the last read of each came to. Rows come from
-/// the roll-up, so a worker that is down or gc'd keeps its days.
+/// The `history` object for `/hub.json` over the last [`DAYS`] days.
 pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Value {
-    let utc = crate::tz::DisplayTz::parse("UTC").expect("UTC parses");
-    let days: Vec<String> = (0..DAYS as i64)
-        .rev()
-        .map(|n| utc.day(now - jiff::SignedDuration::from_hours(24 * n)))
-        .collect();
+    let range = Range::from_query(None, now).expect("the default range is valid");
+    build_range(db, cfg, cache, now, &range)
+}
+
+/// The `history` object for `/hub.json` (#338): `days[]` (the buckets, UTC,
+/// oldest first: days, or hours when `unit` is `hour`),
+/// `providers[{name, kind, by_day[], by_worker{}}]` aligned to `days`,
+/// `period` and `label` of the range, and `workers[]` with what the last read
+/// of each came to. Day rows come from the roll-up, so a worker that is down
+/// or gc'd keeps its days; hour rows are the last hourly read of each worker.
+pub fn build_range(
+    db: &Db,
+    cfg: &Config,
+    cache: &HistoryCache,
+    now: Timestamp,
+    range: &Range,
+) -> Value {
+    let (unit, days, rows, notes, what) = match range {
+        Range::Hours(h) => {
+            let this = crate::rfc3339::parse(&crate::db::hour_of(now)).unwrap_or(now);
+            let days: Vec<String> = (0..i64::from(*h))
+                .rev()
+                .map(|n| crate::rfc3339::secs(this - jiff::SignedDuration::from_hours(n)))
+                .collect();
+            let hourly = cache.hourly();
+            let rows: Vec<HubUsageDay> = hourly.values().flat_map(|(_, r)| r.clone()).collect();
+            let notes: HashMap<String, Note> =
+                hourly.into_iter().map(|(w, (n, _))| (w, n)).collect();
+            ("hour", days, rows, notes, "hourly data")
+        }
+        Range::Days { from, to, .. } => {
+            let mut days = Vec::new();
+            let mut d = *from;
+            while d <= *to {
+                days.push(d.to_string());
+                match d.tomorrow() {
+                    Ok(n) => d = n,
+                    Err(_) => break,
+                }
+            }
+            let last = to.to_string();
+            let rows: Vec<HubUsageDay> = db
+                .hub_usage_daily_since(&from.to_string())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.day <= last)
+                .collect();
+            ("day", days, rows, cache.notes(), "history")
+        }
+    };
     let index: HashMap<&str, usize> = days
         .iter()
         .enumerate()
         .map(|(i, d)| (d.as_str(), i))
         .collect();
-    let rows = days
-        .first()
-        .and_then(|d| db.hub_usage_daily_since(d).ok())
-        .unwrap_or_default();
 
     type PerWorker = BTreeMap<String, Vec<Cell>>;
     let mut provs: BTreeMap<String, (String, Vec<Cell>, PerWorker)> = BTreeMap::new();
@@ -282,7 +513,6 @@ pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Val
         })
         .collect();
 
-    let notes = cache.notes();
     let workers: Vec<Value> = cfg
         .workers
         .iter()
@@ -295,12 +525,12 @@ pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Val
                     match &n.outcome {
                         Outcome::Ok => ("ok", String::new(), at),
                         Outcome::NoHistory => {
-                            ("no_history", format!("no history from {}", w.name), at)
+                            ("no_history", format!("no {what} from {}", w.name), at)
                         }
                         Outcome::Error(e) => (
                             "error",
                             format!(
-                                "no history from {}: {}",
+                                "no {what} from {}: {}",
                                 w.name,
                                 crate::hub::dash::clip(e, 120)
                             ),
@@ -318,6 +548,9 @@ pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Val
         .filter_map(|w| w["text"].as_str())
         .collect();
     json!({
+        "unit": unit,
+        "period": range.period(),
+        "label": range.label(),
         "days": days,
         "providers": providers,
         "workers": workers,
@@ -565,6 +798,172 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(
             after["providers"][0]["by_day"].as_array().unwrap().len(),
             30
+        );
+    }
+
+    fn hourly_body(rows: Vec<Value>) -> Value {
+        json!({"ok": true, "hours": 24, "rows": rows})
+    }
+
+    fn hour_row(hour: &str, provider: &str, input: i64) -> Value {
+        json!({"hour": hour, "provider": provider, "kind": "claude", "runs": 1,
+               "successes": 1, "input": input, "cached": 0, "cache_write": 0,
+               "output": 3, "cost_usd": 0.25})
+    }
+
+    #[test]
+    fn range_reads_the_period_words_of_the_machine_dashboard() {
+        let d = |s: &str| crate::usage::parse_ymd(s).unwrap();
+        let days = |q: &str| match Range::from_query(Some(q), now()).unwrap() {
+            Range::Days { period, from, to } => (period, from, to),
+            other => panic!("{q}: {other:?}"),
+        };
+        assert_eq!(
+            Range::from_query(Some("period=24h"), now()).unwrap(),
+            Range::Hours(24)
+        );
+        assert_eq!(
+            days("period=7d"),
+            ("7d".into(), d("2026-12-01"), d("2026-12-07"))
+        );
+        assert_eq!(
+            days("period=30d"),
+            ("30d".into(), d("2026-11-08"), d("2026-12-07"))
+        );
+        assert_eq!(
+            days("period=month"),
+            ("month".into(), d("2026-12-01"), d("2026-12-07"))
+        );
+        assert_eq!(
+            days("period=custom&from=2026-11-01&to=2026-11-14"),
+            ("custom".into(), d("2026-11-01"), d("2026-11-14"))
+        );
+        // No period is the last 30 days, as before #338.
+        assert_eq!(
+            Range::from_query(None, now()).unwrap(),
+            Range::from_query(Some("period=30d"), now()).unwrap()
+        );
+        // A custom end in the future stops today; a long one is cut to 92 days.
+        assert_eq!(
+            days("period=custom&from=2026-12-05&to=2027-01-01").2,
+            d("2026-12-07")
+        );
+        assert_eq!(
+            days("period=custom&from=2025-01-01&to=2026-12-07").1,
+            d("2026-09-07")
+        );
+        for bad in [
+            "period=1y",
+            "period=custom",
+            "period=custom&from=2026-12-05&to=2026-12-01",
+            "period=custom&from=2027-01-01&to=2027-01-02",
+            "period=custom&from=x&to=2026-12-01",
+        ] {
+            assert!(Range::from_query(Some(bad), now()).is_err(), "{bad}");
+        }
+        let label = |q: &str| Range::from_query(Some(q), now()).unwrap().label();
+        assert_eq!(label("period=24h"), "last 24 hours");
+        assert_eq!(label("period=7d"), "last 7 days");
+        assert_eq!(label("period=30d"), "last 30 days");
+        assert_eq!(label("period=month"), "this month");
+        assert_eq!(
+            label("period=custom&from=2026-11-01&to=2026-11-14"),
+            "2026-11-01 to 2026-11-14"
+        );
+    }
+
+    #[test]
+    fn a_day_range_has_one_bucket_per_day_of_the_range() {
+        let (_d, db) = db();
+        let cache = HistoryCache::default();
+        let cfg = cfg();
+        refresh_with(&db, &cache, &cfg.workers, now(), INTERVAL, &|_| {
+            Ok(body(vec![
+                row("2026-12-07", "claude", 100, Some(1.0)),
+                row("2026-12-02", "claude", 40, None),
+                row("2026-11-20", "claude", 70, None),
+            ]))
+        });
+        let range = Range::from_query(Some("period=7d"), now()).unwrap();
+        let h = build_range(&db, &cfg, &cache, now(), &range);
+        assert_eq!(h["unit"], "day");
+        assert_eq!(h["period"], "7d");
+        assert_eq!(h["label"], "last 7 days");
+        assert_eq!(h["days"].as_array().unwrap().len(), 7);
+        assert_eq!(h["days"][0], "2026-12-01");
+        let by_day = h["providers"][0]["by_day"].as_array().unwrap();
+        assert_eq!(by_day.len(), 7);
+        assert_eq!(by_day[6]["input"], 200, "two workers");
+        assert_eq!(by_day[1]["input"], 80);
+        // A custom range that ends before today leaves later days out.
+        let range =
+            Range::from_query(Some("period=custom&from=2026-11-19&to=2026-11-21"), now()).unwrap();
+        let h = build_range(&db, &cfg, &cache, now(), &range);
+        assert_eq!(h["days"], json!(["2026-11-19", "2026-11-20", "2026-11-21"]));
+        assert_eq!(h["providers"][0]["by_day"][1]["input"], 140);
+        assert_eq!(h["providers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn last_24_hours_merges_hourly_reads_and_names_old_workers() {
+        let (_d, db) = db();
+        let cache = HistoryCache::default();
+        let cfg = cfg();
+        let n = refresh_hourly_with(&cache, &cfg.workers, now(), HOURLY_INTERVAL, &|w| {
+            Ok(match w.name.as_str() {
+                "mini" => hourly_body(vec![
+                    hour_row("2026-12-07T10:00:00Z", "claude", 5),
+                    hour_row("2026-12-06T11:00:00Z", "claude", 7),
+                    // Outside the 24 buckets: left out.
+                    hour_row("2026-12-06T09:00:00Z", "claude", 99),
+                ]),
+                // A worker older than `?hours=` answers with days.
+                _ => body(vec![row("2026-12-07", "claude", 50, None)]),
+            })
+        });
+        assert_eq!(n, 2);
+        let h = build_range(&db, &cfg, &cache, now(), &Range::Hours(HOURS));
+        assert_eq!(h["unit"], "hour");
+        assert_eq!(h["period"], "24h");
+        assert_eq!(h["label"], "last 24 hours");
+        let days = h["days"].as_array().unwrap();
+        assert_eq!(days.len(), 24);
+        assert_eq!(days[0], "2026-12-06T11:00:00Z");
+        assert_eq!(days[23], "2026-12-07T10:00:00Z");
+        let p = &h["providers"][0];
+        assert_eq!(p["by_day"][23]["input"], 5);
+        assert_eq!(p["by_day"][0]["input"], 7);
+        assert_eq!(p["by_day"][0]["cost_usd"], 0.25);
+        assert_eq!(p["by_worker"]["mini"][23]["input"], 5);
+        assert!(p["by_worker"].get("m1").is_none());
+        assert_eq!(h["missing"], json!(["no hourly data from m1"]));
+        // Read again no sooner than a minute; a failed read keeps the rows.
+        let soon = at_plus(now(), 59);
+        let fail = |_: &WorkerEntry| Err(FetchError::Other("timeout".into()));
+        assert_eq!(
+            refresh_hourly_with(&cache, &cfg.workers, soon, HOURLY_INTERVAL, &fail),
+            0
+        );
+        let later = at_plus(now(), 60);
+        assert_eq!(
+            refresh_hourly_with(&cache, &cfg.workers, later, HOURLY_INTERVAL, &fail),
+            2
+        );
+        let h = build_range(&db, &cfg, &cache, later, &Range::Hours(HOURS));
+        assert_eq!(h["providers"][0]["by_day"][23]["input"], 5);
+        assert!(h["missing"][1]
+            .as_str()
+            .unwrap()
+            .starts_with("no hourly data from m1: timeout"));
+        // The daily history is not touched by the hourly reads.
+        assert!(db.hub_usage_daily_since("2026-01-01").unwrap().is_empty());
+    }
+
+    #[test]
+    fn hourly_url_follows_the_status_url() {
+        assert_eq!(
+            hourly_url("http://mini:7420/status", 24),
+            "http://mini:7420/usage/daily?hours=24"
         );
     }
 

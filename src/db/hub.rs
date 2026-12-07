@@ -1,6 +1,80 @@
 use super::*;
 
+/// Quota samples are kept this long.
+pub const QUOTA_SAMPLE_KEEP_DAYS: i64 = 35;
+/// A reading is written again after this long even when it has not changed.
+pub const QUOTA_SAMPLE_EVERY_SECS: i64 = 3600;
+
 impl Db {
+    /// Record quota readings taken at `now` (#318): a reading is written
+    /// when its whole-number % differs from the newest sample of the same
+    /// worker, provider and window, or when that sample is an hour old.
+    /// Samples older than 35 days are dropped. Returns how many were written.
+    pub fn hub_record_quota_samples(
+        &self,
+        readings: &[QuotaSample],
+        now: jiff::Timestamp,
+    ) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut written = 0;
+        for r in readings {
+            let last: Option<(f64, String)> = tx
+                .query_row(
+                    "SELECT pct, at FROM hub_quota_samples
+                     WHERE worker = ?1 AND provider = ?2 AND metric = ?3
+                     ORDER BY at DESC LIMIT 1",
+                    params![r.worker, r.provider, r.metric],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let due = match last {
+                None => true,
+                Some((pct, at)) => {
+                    pct.round() != r.pct.round()
+                        || crate::rfc3339::parse(&at)
+                            .map(|t| (now - t).as_secs() >= QUOTA_SAMPLE_EVERY_SECS)
+                            .unwrap_or(true)
+                }
+            };
+            if due {
+                tx.execute(
+                    "INSERT INTO hub_quota_samples (worker, provider, metric, pct, resets_at, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![r.worker, r.provider, r.metric, r.pct, r.resets_at, r.at],
+                )?;
+                written += 1;
+            }
+        }
+        let cutoff = now - jiff::SignedDuration::from_hours(24 * QUOTA_SAMPLE_KEEP_DAYS);
+        tx.execute(
+            "DELETE FROM hub_quota_samples WHERE at < ?1",
+            params![crate::rfc3339::millis(cutoff)],
+        )?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Samples taken at or after `since` (RFC 3339), oldest first.
+    pub fn hub_quota_samples_since(&self, since: &str) -> Result<Vec<QuotaSample>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, provider, metric, pct, resets_at, at FROM hub_quota_samples
+             WHERE at >= ?1 ORDER BY at, rowid",
+        )?;
+        let rows = st.query_map(params![since], |r| {
+            Ok(QuotaSample {
+                worker: r.get(0)?,
+                provider: r.get(1)?,
+                metric: r.get(2)?,
+                pct: r.get(3)?,
+                resets_at: r.get(4)?,
+                at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Upsert one worker's daily usage rows into `hub_usage_daily`. A day
     /// the worker still reports replaces what the hub holds for it; a day the
     /// worker no longer reports (gc'd there) is left alone.
@@ -464,6 +538,62 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Record one load/memory sample (upsert on worker + second) and drop
+    /// this worker's samples older than `keep`.
+    pub fn hub_record_worker_sample(
+        &self,
+        s: &HubWorkerSample,
+        keep: std::time::Duration,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_worker_samples
+                 (worker, at, load_per_core, mem_avail_mb, mem_free_pct, slots_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(worker, at) DO UPDATE SET load_per_core = excluded.load_per_core,
+                 mem_avail_mb = excluded.mem_avail_mb, mem_free_pct = excluded.mem_free_pct,
+                 slots_json = excluded.slots_json",
+            params![
+                s.worker,
+                s.at,
+                s.load_per_core,
+                s.mem_avail_mb,
+                s.mem_free_pct,
+                s.slots_json
+            ],
+        )?;
+        if let Some(at) = crate::rfc3339::parse(&s.at) {
+            let cutoff = at - jiff::SignedDuration::from_secs(keep.as_secs() as i64);
+            conn.execute(
+                "DELETE FROM hub_worker_samples WHERE worker = ?1 AND at < ?2",
+                params![s.worker, crate::rfc3339::secs(cutoff)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Samples at or after `since` (RFC 3339, whole seconds), oldest first.
+    pub fn hub_worker_samples_since(&self, since: &str) -> Result<Vec<HubWorkerSample>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, at, load_per_core, mem_avail_mb, mem_free_pct, slots_json
+             FROM hub_worker_samples WHERE at >= ?1 ORDER BY worker, at",
+        )?;
+        let rows = st
+            .query_map(params![since], |r| {
+                Ok(HubWorkerSample {
+                    worker: r.get(0)?,
+                    at: r.get(1)?,
+                    load_per_core: r.get(2)?,
+                    mem_avail_mb: r.get(3)?,
+                    mem_free_pct: r.get(4)?,
+                    slots_json: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// The last report of every worker that ever sent one, by worker name.
