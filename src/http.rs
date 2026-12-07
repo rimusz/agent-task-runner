@@ -33,6 +33,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/tasks/:key/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
         .merge(write_routes(shared.clone()))
+        .method_not_allowed_fallback(drain_method_not_allowed)
         .fallback(drain_not_found)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_HTTP_BODY))
         .layer(axum::middleware::from_fn_with_state(
@@ -204,6 +205,13 @@ async fn drain_body(req: axum::extract::Request) {
 async fn drain_not_found(req: axum::extract::Request) -> Response {
     drain_body(req).await;
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// A known route asked with a method it does not take (a POST with a body to
+/// a GET route): 405, after the body is drained, like [`drain_not_found`].
+async fn drain_method_not_allowed(req: axum::extract::Request) -> Response {
+    drain_body(req).await;
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
 async fn require_write_auth(
@@ -981,6 +989,7 @@ pub fn dashboard_only(shared: Arc<Shared>) -> Router {
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/tasks/:key/result", get(get_result))
+        .method_not_allowed_fallback(drain_method_not_allowed)
         .fallback(drain_not_found)
         .with_state(shared)
 }
@@ -1056,6 +1065,31 @@ cli = "/bin/true"
                 (code, resp.into_string().expect("read response body"))
             }
             other => panic!("{other}"),
+        }
+    }
+
+    /// A POST with a body to a GET-only route is refused with 405, and the
+    /// client reads that answer: the body is drained first. Unread request
+    /// bytes make the kernel reset the connection, and on macOS the client
+    /// then fails to read the response (`Invalid argument`), as
+    /// `usage_daily_returns_per_provider_day_rows_caps_days_and_redacts_secrets`
+    /// did on CI.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_with_a_body_to_a_get_route_gets_a_readable_405() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = listen(shared(dir.path(), "")).await;
+        let body = "x".repeat(48 * 1024);
+        for route in ["status", "usage/daily", "health", "hub.json"] {
+            for _ in 0..5 {
+                let url = format!("{base}/{route}");
+                let b = body.clone();
+                let err = tokio::task::spawn_blocking(move || {
+                    ureq::post(&url).send_string(&b).unwrap_err()
+                })
+                .await
+                .unwrap();
+                assert_eq!(status(err), 405, "{route}");
+            }
         }
     }
 
