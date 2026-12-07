@@ -19,6 +19,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/status", get(status))
+        .route("/usage/daily", get(usage_daily))
         .route(crate::shared_config::ROUTE, get(shared_config))
         .route(
             crate::hub_report::ROUTE,
@@ -341,6 +342,50 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("status: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn usage_daily(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> Response {
+    let days = match crate::usage::daily_days_from_query(uri.query()) {
+        Ok(d) => d,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": msg})),
+            )
+                .into_response();
+        }
+    };
+    let built = tokio::task::spawn_blocking(move || {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let raw = crate::usage::daily_json(&shared.db, &cfg, days, jiff::Timestamp::now())?;
+        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+        Ok::<String, anyhow::Error>(crate::dashboard::redact_secret_values(
+            &raw.to_string(),
+            &secrets,
+        ))
+    })
+    .await;
+    match built {
+        Ok(Ok(body)) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("usage daily: {e}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("usage daily: {e}")})),
         )
             .into_response(),
     }
@@ -1888,7 +1933,14 @@ providers = ["claude"]
             assert_eq!(r.status(), 200, "{path}");
         }
         // Reads stay open.
-        for path in ["", "dashboard.json", "health", "status", "tasks/auth-1"] {
+        for path in [
+            "",
+            "dashboard.json",
+            "health",
+            "status",
+            "usage/daily",
+            "tasks/auth-1",
+        ] {
             let r = ureq::get(&format!("{base}/{path}")).call().unwrap();
             assert_eq!(r.status(), 200, "{path}");
         }
@@ -2443,5 +2495,220 @@ token_file = "{token}"
         std::fs::write(jobs.join("grok-cargo-test"), "2147483000\n").unwrap();
         let st = s.status_json().to_string();
         assert!(!st.contains("heavy runs full"), "{st}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_daily_returns_per_provider_day_rows_caps_days_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "[dashboard]\nenabled = false\n");
+        s.role.set(crate::app::Role::Worker).unwrap();
+        let base = listen(s.clone()).await;
+
+        // Default query (no ?days) uses 30 days and returns empty rows.
+        let def: serde_json::Value = ureq::get(&format!("{base}/usage/daily"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(def["ok"], true);
+        assert_eq!(def["days"], 30);
+        assert_eq!(def["timezone"], "UTC");
+        assert_eq!(def["rows"].as_array().unwrap().len(), 0);
+
+        // Seed today, 2 days ago, and 40 days ago (relative to now so the test never ages out).
+        let now = jiff::Timestamp::now();
+        let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
+        let today_ts = now;
+        let two_days_ts = now - jiff::SignedDuration::from_hours(48);
+        let old_ts = now - jiff::SignedDuration::from_hours(40 * 24);
+        let today_day = utc.day(today_ts);
+        let two_days_day = utc.day(two_days_ts);
+
+        s.db.upsert_task("ud-1", dir.path().to_str().unwrap(), None)
+            .unwrap();
+
+        let r1 = s.db.start_run("ud-1", "claude", "m").unwrap();
+        s.db.finish_run(r1, "success", Some(0)).unwrap();
+        s.db.set_run_times(
+            r1,
+            &crate::rfc3339::secs(today_ts),
+            &crate::rfc3339::secs(today_ts),
+        )
+        .unwrap();
+        s.db.insert_usage_at(
+            r1,
+            None,
+            "claude",
+            120,
+            30,
+            900,
+            15,
+            Some(1.5),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(today_ts),
+        )
+        .unwrap();
+
+        // Second run today for claude: failed, no usage row.
+        let r2 = s.db.start_run("ud-1", "claude", "m").unwrap();
+        s.db.finish_run(r2, "failed", Some(1)).unwrap();
+        s.db.set_run_times(
+            r2,
+            &crate::rfc3339::secs(today_ts),
+            &crate::rfc3339::secs(today_ts),
+        )
+        .unwrap();
+
+        // 2 days ago: secret-bearing provider name and None cost_usd.
+        let secret_prov = format!("prov-ghp_1234567890abcdefghijklmnopqrstuvwx-{TEST_TOKEN}");
+        let r3 = s.db.start_run("ud-1", &secret_prov, "m").unwrap();
+        s.db.finish_run(r3, "success", Some(0)).unwrap();
+        s.db.set_run_times(
+            r3,
+            &crate::rfc3339::secs(two_days_ts),
+            &crate::rfc3339::secs(two_days_ts),
+        )
+        .unwrap();
+        s.db.insert_usage_at(
+            r3,
+            None,
+            &secret_prov,
+            50,
+            10,
+            200,
+            0,
+            None,
+            Some("plan"),
+            "{}",
+            &crate::rfc3339::secs(two_days_ts),
+        )
+        .unwrap();
+
+        // 40 days ago: outside the 30-day and 35-day caps.
+        let r4 = s.db.start_run("ud-1", "claude", "m").unwrap();
+        s.db.finish_run(r4, "success", Some(0)).unwrap();
+        s.db.set_run_times(
+            r4,
+            &crate::rfc3339::secs(old_ts),
+            &crate::rfc3339::secs(old_ts),
+        )
+        .unwrap();
+        s.db.insert_usage_at(
+            r4,
+            None,
+            "claude",
+            999,
+            88,
+            0,
+            0,
+            Some(9.0),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(old_ts),
+        )
+        .unwrap();
+
+        // Proxied worker request with [dashboard] enabled = false must succeed like /status.
+        let resp = ureq::get(&format!("{base}/usage/daily?days=30"))
+            .set("X-Forwarded-For", "100.64.0.9")
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_body = resp.into_string().unwrap();
+        assert!(!raw_body.contains("ghp_1234567890"), "{raw_body}");
+        assert!(!raw_body.contains(TEST_TOKEN), "{raw_body}");
+
+        let body: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["days"], 30);
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{body}");
+
+        assert_eq!(rows[0]["day"], two_days_day);
+        assert_eq!(rows[0]["runs"], 1);
+        assert_eq!(rows[0]["successes"], 1);
+        assert_eq!(rows[0]["input"], 50);
+        assert_eq!(rows[0]["cached"], 200);
+        assert_eq!(rows[0]["cache_write"], 0);
+        assert_eq!(rows[0]["output"], 10);
+        assert_eq!(rows[0]["cost_usd"], serde_json::Value::Null);
+
+        assert_eq!(rows[1]["day"], today_day);
+        assert_eq!(rows[1]["provider"], "claude");
+        assert_eq!(rows[1]["kind"], "claude");
+        assert_eq!(rows[1]["runs"], 2);
+        assert_eq!(rows[1]["successes"], 1);
+        assert_eq!(rows[1]["input"], 120);
+        assert_eq!(rows[1]["cached"], 900);
+        assert_eq!(rows[1]["cache_write"], 15);
+        assert_eq!(rows[1]["output"], 30);
+        assert!((rows[1]["cost_usd"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        // days=1 returns today only; days=35 is allowed.
+        let d1: serde_json::Value = ureq::get(&format!("{base}/usage/daily?days=1"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(d1["days"], 1);
+        assert_eq!(d1["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(d1["rows"][0]["day"], today_day);
+
+        let d35: serde_json::Value = ureq::get(&format!("{base}/usage/daily?days=35"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(d35["days"], 35);
+        assert_eq!(d35["rows"].as_array().unwrap().len(), 2);
+
+        // Invalid days queries return 400.
+        for bad in ["days=36", "days=0", "days=-1", "days=abc", "days=", "days"] {
+            let err = ureq::get(&format!("{base}/usage/daily?{bad}"))
+                .call()
+                .unwrap_err();
+            let (code, text) = status_body(err);
+            assert_eq!(code, 400, "{bad}: {text}");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["ok"], false, "{bad}: {text}");
+        }
+
+        // Endpoint is read-only.
+        let post_err = ureq::post(&format!("{base}/usage/daily"))
+            .send_string("{}")
+            .unwrap_err();
+        assert_eq!(status(post_err), 405);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_daily_enforces_host_header_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s).await;
+        let err = ureq::get(&format!("{base}/usage/daily?days=7"))
+            .set("Host", "evil.example.com:7420")
+            .call()
+            .unwrap_err();
+        let (code, body) = status_body(err);
+        assert_eq!(code, 403, "{body}");
+        assert!(body.contains("host header denied"), "{body}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let s2 = shared(
+            dir2.path(),
+            "allowed_hosts = [\"rs-mbp-m1.tailef96d.ts.net\", \"*.ts.net\"]\n",
+        );
+        let base2 = listen(s2).await;
+        let ok = ureq::get(&format!("{base2}/usage/daily?days=7"))
+            .set("Host", "rs-mbp-m1.tailef96d.ts.net")
+            .call()
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let denied = ureq::get(&format!("{base2}/usage/daily?days=7"))
+            .set("Host", "other.tailef96d.ts.net")
+            .call()
+            .unwrap_err();
+        assert_eq!(status_body(denied).0, 403);
     }
 }

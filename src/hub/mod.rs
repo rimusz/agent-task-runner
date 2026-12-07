@@ -6,6 +6,7 @@
 
 mod baseline;
 pub mod dash;
+pub mod history;
 mod io;
 pub mod placement;
 mod policy;
@@ -2096,6 +2097,8 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 if intake {
                     hub.intake_tick()?;
                 }
+                // Usage history: 5 min cache per worker, so a call is cheap.
+                history::refresh(&s.db, &s.hub_view.history, &c);
                 anyhow::Ok(())
             })
             .await;

@@ -53,6 +53,8 @@ pub struct Cache {
     snaps: Mutex<HashMap<String, Snap>>,
     /// One page-driven refresh at a time; others use what is cached.
     refreshing: Mutex<()>,
+    /// Usage history reads, one cache per worker (#316).
+    pub history: super::history::HistoryCache,
 }
 
 impl Cache {
@@ -97,6 +99,8 @@ pub fn refresh(shared: &Arc<Shared>, cfg: &Config, max_age: Duration) {
                 .is_none_or(|t| (now - t).as_secs() >= max_age.as_secs() as i64)
         })
         .collect();
+    // Usage history: its own 5 min cache per worker, so this is mostly a no-op.
+    super::history::refresh(&shared.db, &shared.hub_view.history, cfg);
     std::thread::scope(|scope| {
         for w in due {
             scope.spawn(move || {
@@ -184,6 +188,8 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
             .load(std::sync::atomic::Ordering::Relaxed),
     });
     v["version"] = json!(crate::VERSION);
+    v["history"] =
+        super::history::build(&shared.db, cfg, &shared.hub_view.history, Timestamp::now());
     let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {

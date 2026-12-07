@@ -830,6 +830,114 @@ impl SavingsReport {
     }
 }
 
+pub const DAILY_DEFAULT_DAYS: u32 = 30;
+pub const DAILY_MAX_DAYS: u32 = 35;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DailyUsageRow {
+    pub day: String,
+    pub provider: String,
+    pub kind: String,
+    pub runs: i64,
+    pub successes: i64,
+    pub input: i64,
+    pub cached: i64,
+    pub cache_write: i64,
+    pub output: i64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Parse `?days=N` for `GET /usage/daily`, defaulting to 30 and rejecting values outside `1..=35`.
+pub fn daily_days_from_query(query: Option<&str>) -> std::result::Result<u32, String> {
+    let err = || format!("days must be an integer between 1 and {DAILY_MAX_DAYS}");
+    let mut found: Option<u32> = None;
+    for part in query.unwrap_or("").split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "days" {
+            return Err(err());
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k != "days" {
+            continue;
+        }
+        let n = v.trim().parse::<u32>().map_err(|_| err())?;
+        if n == 0 || n > DAILY_MAX_DAYS {
+            return Err(err());
+        }
+        found = Some(n);
+    }
+    Ok(found.unwrap_or(DAILY_DEFAULT_DAYS))
+}
+
+/// Build the per-provider per-day JSON payload for `GET /usage/daily?days=N`.
+pub fn daily_json(db: &crate::db::Db, cfg: &Config, days: u32, now: Timestamp) -> Result<Value> {
+    if days == 0 || days > DAILY_MAX_DAYS {
+        bail!("days must be between 1 and {DAILY_MAX_DAYS}");
+    }
+    let tz = DisplayTz::parse("UTC")?;
+    let (from, to) = Period::Days(days).range(&tz, now)?;
+    let from_s = from.to_string();
+    let to_s = to.to_string();
+    let usage_rows = db.usage_by_day_range_with_cost(&from_s, &to_s, &tz)?;
+    let run_rows = db.provider_run_stats_by_day_range(&from_s, &to_s, &tz)?;
+
+    let mut by_key: std::collections::BTreeMap<(String, String), DailyUsageRow> =
+        std::collections::BTreeMap::new();
+
+    for (u, cost_usd) in usage_rows {
+        let key = (u.day.clone(), u.provider.clone());
+        let entry = by_key.entry(key).or_insert_with(|| DailyUsageRow {
+            day: u.day,
+            provider: u.provider.clone(),
+            kind: kind_of(cfg, &u.provider),
+            runs: 0,
+            successes: 0,
+            input: 0,
+            cached: 0,
+            cache_write: 0,
+            output: 0,
+            cost_usd: None,
+        });
+        entry.input = u.input;
+        entry.cached = u.cache_read;
+        entry.cache_write = u.cache_write;
+        entry.output = u.output;
+        entry.cost_usd = cost_usd;
+    }
+
+    for r in run_rows {
+        let key = (r.day.clone(), r.provider.clone());
+        let entry = by_key.entry(key).or_insert_with(|| DailyUsageRow {
+            day: r.day,
+            provider: r.provider.clone(),
+            kind: kind_of(cfg, &r.provider),
+            runs: 0,
+            successes: 0,
+            input: 0,
+            cached: 0,
+            cache_write: 0,
+            output: 0,
+            cost_usd: None,
+        });
+        entry.runs = r.runs;
+        entry.successes = r.successes;
+    }
+
+    let rows: Vec<DailyUsageRow> = by_key.into_values().collect();
+    Ok(json!({
+        "ok": true,
+        "days": days,
+        "from": from_s,
+        "to": to_s,
+        "timezone": tz.label,
+        "rows": rows,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,6 +1152,154 @@ mod tests {
         assert!(text.contains("headline"), "{text}");
         assert!(text.contains("first-run"), "{text}");
         assert!(text.contains("excluded from headline"), "{text}");
+    }
+
+    #[test]
+    fn daily_days_from_query_validates_and_caps() {
+        assert_eq!(daily_days_from_query(None), Ok(30));
+        assert_eq!(daily_days_from_query(Some("")), Ok(30));
+        assert_eq!(daily_days_from_query(Some("foo=bar")), Ok(30));
+        assert_eq!(daily_days_from_query(Some("days=1")), Ok(1));
+        assert_eq!(daily_days_from_query(Some("days=7")), Ok(7));
+        assert_eq!(daily_days_from_query(Some("days=30")), Ok(30));
+        assert_eq!(daily_days_from_query(Some("days=35")), Ok(35));
+        assert_eq!(daily_days_from_query(Some("a=1&days=14&b=2")), Ok(14));
+
+        for bad in [
+            "days=0",
+            "days=36",
+            "days=999",
+            "days=-1",
+            "days=abc",
+            "days=",
+            "days",
+            "days=99&days=5",
+        ] {
+            assert!(
+                daily_days_from_query(Some(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_json_merges_usage_and_run_stats_across_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let cfg = empty_cfg();
+        let now = crate::clock::utc(2026, 10, 14, 15, 0, 0);
+        let two_days_ago = crate::clock::utc(2026, 10, 12, 10, 0, 0);
+        let too_old = crate::clock::utc(2026, 9, 1, 10, 0, 0);
+
+        db.upsert_task("u-1", "/tmp", None).unwrap();
+
+        // Today: claude has 1 success with usage and 1 failure with no usage row.
+        let r1 = db.start_run("u-1", "claude", "m").unwrap();
+        db.finish_run(r1, "success", Some(0)).unwrap();
+        db.set_run_times(r1, &crate::rfc3339::secs(now), &crate::rfc3339::secs(now))
+            .unwrap();
+        db.insert_usage_at(
+            r1,
+            None,
+            "claude",
+            100,
+            25,
+            800,
+            20,
+            Some(2.05),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(now),
+        )
+        .unwrap();
+
+        let r2 = db.start_run("u-1", "claude", "m").unwrap();
+        db.finish_run(r2, "failed", Some(1)).unwrap();
+        db.set_run_times(r2, &crate::rfc3339::secs(now), &crate::rfc3339::secs(now))
+            .unwrap();
+
+        // 2 days ago: codex has 1 success with None cost_usd.
+        let r3 = db.start_run("u-1", "codex", "m").unwrap();
+        db.finish_run(r3, "success", Some(0)).unwrap();
+        db.set_run_times(
+            r3,
+            &crate::rfc3339::secs(two_days_ago),
+            &crate::rfc3339::secs(two_days_ago),
+        )
+        .unwrap();
+        db.insert_usage_at(
+            r3,
+            None,
+            "codex",
+            40,
+            10,
+            160,
+            5,
+            None,
+            Some("plan"),
+            "{}",
+            &crate::rfc3339::secs(two_days_ago),
+        )
+        .unwrap();
+
+        // Outside 7-day range: must be excluded.
+        let r4 = db.start_run("u-1", "claude", "m").unwrap();
+        db.finish_run(r4, "success", Some(0)).unwrap();
+        db.set_run_times(
+            r4,
+            &crate::rfc3339::secs(too_old),
+            &crate::rfc3339::secs(too_old),
+        )
+        .unwrap();
+        db.insert_usage_at(
+            r4,
+            None,
+            "claude",
+            500,
+            50,
+            0,
+            0,
+            Some(5.0),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(too_old),
+        )
+        .unwrap();
+
+        let v = daily_json(&db, &cfg, 7, now).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["days"], 7);
+        assert_eq!(v["from"], "2026-10-08");
+        assert_eq!(v["to"], "2026-10-14");
+        assert_eq!(v["timezone"], "UTC");
+
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        // Chronological order: 2026-10-12 first, then 2026-10-14.
+        assert_eq!(rows[0]["day"], "2026-10-12");
+        assert_eq!(rows[0]["provider"], "codex");
+        assert_eq!(rows[0]["kind"], "codex");
+        assert_eq!(rows[0]["runs"], 1);
+        assert_eq!(rows[0]["successes"], 1);
+        assert_eq!(rows[0]["input"], 40);
+        assert_eq!(rows[0]["cached"], 160);
+        assert_eq!(rows[0]["cache_write"], 5);
+        assert_eq!(rows[0]["output"], 10);
+        assert_eq!(rows[0]["cost_usd"], Value::Null);
+
+        assert_eq!(rows[1]["day"], "2026-10-14");
+        assert_eq!(rows[1]["provider"], "claude");
+        assert_eq!(rows[1]["kind"], "claude");
+        assert_eq!(rows[1]["runs"], 2);
+        assert_eq!(rows[1]["successes"], 1);
+        assert_eq!(rows[1]["input"], 100);
+        assert_eq!(rows[1]["cached"], 800);
+        assert_eq!(rows[1]["cache_write"], 20);
+        assert_eq!(rows[1]["output"], 25);
+        assert!((rows[1]["cost_usd"].as_f64().unwrap() - 2.05).abs() < 1e-9);
+
+        assert!(daily_json(&db, &cfg, 0, now).is_err());
+        assert!(daily_json(&db, &cfg, 36, now).is_err());
     }
 
     fn empty_cfg() -> Config {
