@@ -104,6 +104,7 @@ struct Fix {
     snaps: HashMap<String, Snap>,
     lanes: Vec<HubLane>,
     events: Vec<HubEvent>,
+    samples: Vec<QuotaSample>,
     waiting: Vec<(String, String)>,
     paused: bool,
 }
@@ -115,6 +116,7 @@ impl Fix {
             snaps: HashMap::new(),
             lanes: Vec::new(),
             events: Vec::new(),
+            samples: Vec::new(),
             waiting: Vec::new(),
             paused: false,
         }
@@ -130,6 +132,7 @@ impl Fix {
             snaps: &self.snaps,
             lanes: &self.lanes,
             events: &self.events,
+            samples: &self.samples,
             waiting: &self.waiting,
             intake_paused: self.paused,
         })
@@ -834,6 +837,56 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
     );
     assert_eq!(bars[2]["level"], "ok");
     assert_eq!(u["no_numbers"], json!(["spark"]));
+}
+
+#[test]
+fn usage_bars_carry_a_seven_day_trend_from_the_samples() {
+    let mut a = status(vec![]);
+    a["plan_usage"] = json!([plan("claude", "five_hour", 12.0, "2026-12-03T14:00:00Z")]);
+    a["providers"] = json!([{"name": "claude", "kind": "claude", "enabled": true, "inflight": 0}]);
+    let mut f = Fix::new("").snap("mini", up(a, 2));
+    let sample = |pct: f64, t: &str, metric: &str| QuotaSample {
+        worker: "mini".into(),
+        provider: "claude".into(),
+        metric: metric.into(),
+        pct,
+        resets_at: String::new(),
+        at: t.into(),
+    };
+    let probe = f.build();
+    let metric = {
+        // The window name the router gives the 5 hour meter.
+        let _ = probe;
+        crate::hub::router::states_from_status(
+            &f.cfg,
+            f.snaps["mini"].status.as_ref().unwrap(),
+            &[],
+        )
+        .iter()
+        .find(|p| p.name == "claude")
+        .unwrap()
+        .windows[0]
+            .name
+            .clone()
+    };
+    f.samples = vec![
+        sample(5.0, "2026-12-01T11:00:00Z", &metric),
+        sample(9.0, "2026-12-02T11:00:00Z", &metric),
+        sample(12.0, "2026-12-03T10:00:00Z", &metric),
+        sample(70.0, "2026-12-03T10:00:00Z", "other"),
+    ];
+    let v = f.build();
+    let trend = &v["usage"]["rows"][0]["bars"][0]["trend"];
+    let pts = trend["points"].as_array().unwrap();
+    let pcts: Vec<i64> = pts.iter().map(|p| p[1].as_i64().unwrap()).collect();
+    assert_eq!(pcts, vec![5, 9, 12], "{trend}");
+    assert_eq!(
+        trend["to"].as_i64().unwrap() - trend["from"].as_i64().unwrap(),
+        7 * 86400
+    );
+    // One sample is no line.
+    f.samples.truncate(1);
+    assert!(f.build()["usage"]["rows"][0]["bars"][0]["trend"].is_null());
 }
 
 #[test]

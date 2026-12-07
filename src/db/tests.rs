@@ -2237,7 +2237,6 @@ fn migrate_v10_adds_finished_at_and_fills_it_from_the_newest_finished_run() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 10);
     assert_eq!(ver, CURRENT_SCHEMA_VERSION);
     let get = |key: &str| db.get_task(key).unwrap().unwrap();
     let last_run = "2026-12-03T10:00:00.000Z";
@@ -2387,7 +2386,7 @@ fn newer_db_opens_read_only_when_allowed() {
 fn migration_copies_the_db_first_and_keeps_one_copy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    let from = 9;
     db_at_schema(&path, from);
     assert_eq!(user_version_at(&path), from);
     assert!(!sqlite_columns(&path, "tasks")
@@ -2466,7 +2465,7 @@ fn a_new_db_is_not_copied() {
 fn migration_does_not_start_when_the_copy_cannot_be_made() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    let from = 9;
     db_at_schema(&path, from);
     // The copy is written to `<copy>.tmp` first; a folder with a file in it
     // cannot be replaced by one.
@@ -2505,7 +2504,7 @@ fn migration_does_not_start_when_the_copy_cannot_be_made() {
 fn openers_that_start_together_migrate_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    let from = 9;
     db_at_schema(&path, from);
     let start = std::sync::Arc::new(std::sync::Barrier::new(6));
     let handles: Vec<_> = (0..6)
@@ -2534,7 +2533,7 @@ fn openers_that_start_together_migrate_once() {
 fn a_failed_step_leaves_the_schema_it_found() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 2;
+    let from = 8;
     db_at_schema(&path, from);
     {
         // Step 10 reads `runs.ended`; without `runs` it fails after step 9
