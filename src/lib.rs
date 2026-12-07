@@ -59,6 +59,7 @@ pub mod proof_target;
 pub mod providers;
 pub mod providers_edit;
 pub mod quota;
+pub mod repair;
 pub mod reported;
 pub mod repos;
 pub mod reset;

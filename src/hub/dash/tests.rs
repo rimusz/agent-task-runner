@@ -108,10 +108,12 @@ struct Fix {
     snaps: HashMap<String, Snap>,
     lanes: Vec<HubLane>,
     events: Vec<HubEvent>,
+    samples: Vec<QuotaSample>,
     waiting: Vec<(String, String)>,
     heartbeats: Vec<HubHeartbeat>,
     hub_version: String,
     paused: bool,
+    worker_samples: HashMap<String, Vec<HubWorkerSample>>,
 }
 
 impl Fix {
@@ -121,10 +123,12 @@ impl Fix {
             snaps: HashMap::new(),
             lanes: Vec::new(),
             events: Vec::new(),
+            samples: Vec::new(),
             waiting: Vec::new(),
             heartbeats: Vec::new(),
             hub_version: crate::VERSION.to_string(),
             paused: false,
+            worker_samples: HashMap::new(),
         }
     }
     fn snap(mut self, name: &str, s: Snap) -> Self {
@@ -138,10 +142,12 @@ impl Fix {
             snaps: &self.snaps,
             lanes: &self.lanes,
             events: &self.events,
+            samples: &self.samples,
             waiting: &self.waiting,
             heartbeats: &self.heartbeats,
             hub_version: &self.hub_version,
             intake_paused: self.paused,
+            worker_samples: &self.worker_samples,
         })
     }
 }
@@ -868,6 +874,56 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
 }
 
 #[test]
+fn usage_bars_carry_a_seven_day_trend_from_the_samples() {
+    let mut a = status(vec![]);
+    a["plan_usage"] = json!([plan("claude", "five_hour", 12.0, "2026-12-03T14:00:00Z")]);
+    a["providers"] = json!([{"name": "claude", "kind": "claude", "enabled": true, "inflight": 0}]);
+    let mut f = Fix::new("").snap("mini", up(a, 2));
+    let sample = |pct: f64, t: &str, metric: &str| QuotaSample {
+        worker: "mini".into(),
+        provider: "claude".into(),
+        metric: metric.into(),
+        pct,
+        resets_at: String::new(),
+        at: t.into(),
+    };
+    let probe = f.build();
+    let metric = {
+        // The window name the router gives the 5 hour meter.
+        let _ = probe;
+        crate::hub::router::states_from_status(
+            &f.cfg,
+            f.snaps["mini"].status.as_ref().unwrap(),
+            &[],
+        )
+        .iter()
+        .find(|p| p.name == "claude")
+        .unwrap()
+        .windows[0]
+            .name
+            .clone()
+    };
+    f.samples = vec![
+        sample(5.0, "2026-12-01T11:00:00Z", &metric),
+        sample(9.0, "2026-12-02T11:00:00Z", &metric),
+        sample(12.0, "2026-12-03T10:00:00Z", &metric),
+        sample(70.0, "2026-12-03T10:00:00Z", "other"),
+    ];
+    let v = f.build();
+    let trend = &v["usage"]["rows"][0]["bars"][0]["trend"];
+    let pts = trend["points"].as_array().unwrap();
+    let pcts: Vec<i64> = pts.iter().map(|p| p[1].as_i64().unwrap()).collect();
+    assert_eq!(pcts, vec![5, 9, 12], "{trend}");
+    assert_eq!(
+        trend["to"].as_i64().unwrap() - trend["from"].as_i64().unwrap(),
+        7 * 86400
+    );
+    // One sample is no line.
+    f.samples.truncate(1);
+    assert!(f.build()["usage"]["rows"][0]["bars"][0]["trend"].is_null());
+}
+
+#[test]
 fn usage_is_empty_without_a_reachable_machine() {
     let v = Fix::new("")
         .snap("mini", silent(None))
@@ -1072,14 +1128,15 @@ fn cache_keeps_the_last_heartbeat_through_a_failed_read() {
 fn page_is_read_only() {
     assert!(!PAGE.contains("<form"));
     assert!(!PAGE.to_ascii_lowercase().contains("method:"));
-    // One request, a GET for the data. The buttons only change the view: the
-    // theme, the 7/30 day range, the usage chart/table view and the Work tabs
-    // (they never send anything).
+    // One request, a GET for the data. The buttons and the range picker only
+    // change the view: the theme, the usage chart/table view, the Work tabs
+    // and their 7/30 day Failed range; the usage range (#338) asks the same
+    // GET again with `?period=` (they never send anything else).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
-    assert!(PAGE.contains("fetch(\"hub.json\""));
-    assert_eq!(PAGE.matches("<button").count(), 6);
+    assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
+    assert_eq!(PAGE.matches("<button").count(), 5);
     assert_eq!(PAGE.matches("data-tab=").count(), 1);
-    assert_eq!(PAGE.matches("data-range=").count(), 2);
+    assert_eq!(PAGE.matches("data-days=").count(), 1);
     assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
     // Readable on a phone, light and dark.
@@ -1202,6 +1259,105 @@ providers = ["claude"]
         .build();
     assert!(card(&v, "m1")["lists"].is_null());
     assert_eq!(v["overall"]["level"], "ok");
+}
+
+fn sample(worker: &str, at: &str, load: f64, free: Option<f64>) -> HubWorkerSample {
+    HubWorkerSample {
+        worker: worker.into(),
+        at: at.into(),
+        load_per_core: load,
+        mem_free_pct: free,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_status_becomes_one_sample_with_load_per_core_and_memory_free() {
+    let st = json!({"host": {
+        "compute": {"cores": 4, "load1": 2.0, "available_memory_mb": 8192, "total_memory_mb": 32768},
+        "slots": {"coding": {"inflight": 1, "max": 2}, "total": {"inflight": 1, "max": 3}}
+    }});
+    let s = worker_sample("mini", &st, now()).unwrap();
+    assert_eq!(s.worker, "mini");
+    assert_eq!(s.at, "2026-12-03T11:05:00Z");
+    assert_eq!(s.load_per_core, 0.5);
+    assert_eq!(s.mem_avail_mb, Some(8192));
+    assert_eq!(s.mem_free_pct, Some(25.0));
+    let slots: Value = serde_json::from_str(&s.slots_json).unwrap();
+    assert_eq!(slots["coding"], json!([1, 2]));
+    assert!(worker_sample("mini", &json!({}), now()).is_none());
+}
+
+#[test]
+fn samples_upsert_and_keep_seven_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+    let keep = SAMPLE_KEEP;
+    let old = sample("mini", "2026-11-25T11:00:00Z", 0.1, None);
+    let mid = sample("mini", "2026-11-30T11:00:00Z", 0.2, Some(50.0));
+    db.hub_record_worker_sample(&old, keep).unwrap();
+    db.hub_record_worker_sample(&mid, keep).unwrap();
+    // The same second again replaces the row.
+    let mut again = sample("mini", "2026-12-03T11:00:00Z", 0.3, Some(40.0));
+    db.hub_record_worker_sample(&again, keep).unwrap();
+    again.load_per_core = 0.9;
+    db.hub_record_worker_sample(&again, keep).unwrap();
+    let all = db.hub_worker_samples_since("2026-11-01T00:00:00Z").unwrap();
+    // 11-25 is more than 7 days before 12-03 11:00: pruned. 11-30 stays.
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].load_per_core, 0.2);
+    assert_eq!(all[1].load_per_core, 0.9);
+    // Another worker's rows are not touched by this worker's prune.
+    db.hub_record_worker_sample(&sample("m1", "2026-12-03T11:01:00Z", 1.0, None), keep)
+        .unwrap();
+    assert_eq!(
+        db.hub_worker_samples_since("2026-12-03T00:00:00Z")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn the_card_series_is_the_last_24_hours_with_the_gate() {
+    let rows = vec![
+        sample("mini", "2026-12-02T10:00:00Z", 9.0, Some(1.0)), // older than 24 h
+        sample("mini", "2026-12-03T10:00:00Z", 0.4, Some(60.0)),
+        sample("mini", "2026-12-03T10:02:00Z", 0.6, Some(50.0)),
+        sample("mini", "2026-12-03T11:00:00Z", 1.2, None),
+    ];
+    let v = card_series(&rows, now(), Some(2.0));
+    assert_eq!(v["max_load"], json!(2.0));
+    let load = v["load"].as_array().unwrap();
+    assert_eq!(load.len(), 2); // the first two share a 10-minute bucket
+    assert_eq!(load[0][1], json!(0.5));
+    assert_eq!(load[1][1], json!(1.2));
+    let mem = v["memory"].as_array().unwrap();
+    assert_eq!(mem.len(), 1);
+    assert_eq!(mem[0][1], json!(55.0));
+    // Fewer than two points in the window: nothing to draw.
+    assert!(card_series(&rows[..2], now(), None).is_null());
+    assert!(card_series(&[], now(), None).is_null());
+}
+
+#[test]
+fn an_up_card_carries_its_series_and_a_down_card_does_not() {
+    let mut f = Fix::new("");
+    let name = f.cfg.workers[0].name.clone();
+    f.worker_samples.insert(
+        name.clone(),
+        vec![
+            sample(&name, "2026-12-03T10:00:00Z", 0.4, Some(60.0)),
+            sample(&name, "2026-12-03T11:00:00Z", 0.5, Some(55.0)),
+        ],
+    );
+    let f = f.snap(&name, up(status(vec![]), 5));
+    let v = f.build();
+    assert!(card(&v, &name)["history"]["load"].is_array());
+    let mut g = Fix::new("");
+    g.worker_samples = f.worker_samples.clone();
+    let g = g.snap(&name, silent(Some(600)));
+    assert!(card(&g.build(), &name)["history"].is_null());
 }
 
 #[test]
@@ -1362,14 +1518,14 @@ fn failed_windows_are_capped_and_totals_kept() {
 }
 
 #[test]
-fn page_orders_work_above_usage_above_machines_and_has_tabs_and_filters() {
+fn page_orders_work_above_machines_above_usage_and_has_tabs_and_filters() {
     let p = PAGE;
     let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("no {needle}"));
     let hero = at(r#"id="hero""#);
     let work = at(r#"id="tasks""#);
     let usage = at(r#"id="usage""#);
     let machines = at(r#"id="machines""#);
-    assert!(hero < work && work < usage && usage < machines);
+    assert!(hero < work && work < machines && machines < usage);
     for needle in [
         "Running",
         "Waiting",
@@ -1400,17 +1556,18 @@ fn a_passed_reset_is_never_a_current_meter() {
     assert!(!bars[0]["resets"].as_str().unwrap().starts_with("resets "));
 }
 
-/// The page puts Work above Usage by provider, and Usage above the machines.
+/// The page puts Work above the machines, and Usage by provider under the
+/// machines (#338).
 #[test]
-fn the_page_order_is_kpis_work_usage_machines() {
+fn the_page_order_is_kpis_work_machines_usage() {
     let page = PAGE;
     let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let order = [
         at(r#"id="hero""#),
         at(r#"id="kpis""#),
         at(r#"id="tasks""#),
-        at(r#"id="usage""#),
         at(r#"id="machines""#),
+        at(r#"id="usage""#),
     ];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 }
@@ -1463,6 +1620,16 @@ assert.strictEqual(fmtTok(950), "950");
 assert.strictEqual(hasHistory({{days: [], providers: []}}), false);
 assert.strictEqual(hasHistory(undefined), false);
 assert.strictEqual(hasHistory(h), true);
+assert.strictEqual(bucketCount(h), 3);
+assert.strictEqual(isHourly(h), false);
+assert.strictEqual(bucketLabel(h, "2026-12-07"), "2026-12-07");
+const hours = {{unit: "hour", period: "24h", days: ["2026-12-07T09:00:00Z"], providers: []}};
+assert.strictEqual(isHourly(hours), true);
+assert.strictEqual(bucketLabel(hours, "2026-12-07T09:00:00Z"), "2026-12-07 09:00 UTC");
+assert.strictEqual(rangeShort(hours), "24 h");
+assert.strictEqual(rangeShort({{period: "month", days: ["a", "b"]}}), "this month");
+assert.strictEqual(rangeShort({{period: "custom", days: ["a", "b"]}}), "2 d");
+assert.strictEqual(rangeShort(h), "3 d");
 "#
     );
     let dir = std::env::temp_dir().join(format!("atr-hub-js-{}", std::process::id()));
@@ -1746,7 +1913,46 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     let i_machines = PAGE.find("id=\"machines\"").unwrap();
     let i_behind = PAGE.find("id=\"behind\"").unwrap();
     assert!(i_hero < i_tasks);
-    assert!(i_tasks < i_usage);
-    assert!(i_usage < i_machines);
-    assert!(i_machines < i_behind);
+    // Usage by provider sits under Machines (#338).
+    assert!(i_tasks < i_machines);
+    assert!(i_machines < i_usage);
+    assert!(i_usage < i_behind);
+    let i_heading = PAGE.find("Usage by provider").unwrap();
+    assert!(i_machines < i_heading && i_heading < i_usage);
+    assert!(PAGE.contains("function spark"));
+    assert!(PAGE.contains("lastTasks = d.tasks"));
+    assert!(PAGE.contains("paintRange"));
+    assert!(PAGE.contains("id=\"range\""));
+    assert!(PAGE.find("id=\"range\"").unwrap() > i_machines);
+    assert!(PAGE.contains("id=\"kpis\""));
+    assert!(PAGE.contains("Usage by provider"));
+    assert!(PAGE.contains("machines-count"));
+    assert!(!PAGE.contains("lastTasks = d  paintWork"));
+    assert!(!PAGE.contains(".stale </style>"));
+}
+
+/// #338: the usage range picker has every period the hub answers for, and a
+/// change asks `/hub.json` again with that period.
+#[test]
+fn usage_range_picker_has_every_period_and_asks_again() {
+    for (value, words) in [
+        ("24h", "Last 24 hours"),
+        ("7d", "Last 7 days"),
+        ("30d", "Last 30 days"),
+        ("month", "This month"),
+        ("custom", "Custom"),
+    ] {
+        let option = format!("<option value=\"{value}\"");
+        let at = PAGE.find(&option).unwrap_or_else(|| panic!("{value}"));
+        assert!(PAGE[at..].starts_with(&option));
+        assert!(PAGE[at..at + 80].contains(words), "{value}");
+        super::super::history::Range::from_query(
+            Some(&format!("period={value}&from=2026-12-01&to=2026-12-03")),
+            crate::rfc3339::parse("2026-12-07T10:00:00Z").unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("{value}: {e}"));
+    }
+    assert!(PAGE.contains("id=\"from\"") && PAGE.contains("id=\"to\""));
+    assert!(PAGE.contains("addEventListener(\"change\", setRange)"));
+    assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));
 }

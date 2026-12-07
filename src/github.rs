@@ -352,6 +352,55 @@ pub(crate) fn intake_output_kind(
     }
 }
 
+/// The output [`intake_output_kind`] gives a GitHub task's stored labels,
+/// when that output is not `reply` (#301). `None` for a task that did not
+/// come from a GitHub issue, a lane-scoped proof task (`<key>-ios` with an
+/// `atr:<worker>:ios` label), and a task whose labels give `reply`.
+pub(crate) fn labelled_output(
+    cfg: &crate::config::Config,
+    task: &crate::db::Task,
+) -> Option<&'static str> {
+    if task.source_kind != "github" || task.issue.is_none() || task.shadow {
+        return None;
+    }
+    let labels: Vec<&str> = task
+        .labels
+        .split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    let lane = crate::hub_config::LANES.iter().copied().find(|lane| {
+        task.key.ends_with(&format!("-{lane}"))
+            && labels
+                .iter()
+                .any(|l| crate::hub_config::lane_of_label(l) == Some(*lane))
+    });
+    Some(intake_output_kind(cfg, &labels, lane)).filter(|out| *out != "reply")
+}
+
+/// GitHub tasks still open (not `done` or `cancelled`) whose labels say
+/// coding (`[github] coding_output`, default `pr`) while their stored output
+/// is `reply` (#301): tasks created before #299, when a comment follow-up
+/// reset the output. Such a task leaves its edits in the worktree. Each item
+/// is the task key and the output its labels give, sorted by key.
+pub fn coding_tasks_stored_as_reply(
+    cfg: &crate::config::Config,
+    tasks: &[crate::db::Task],
+) -> Vec<(String, &'static str)> {
+    let mut found: Vec<(String, &'static str)> = tasks
+        .iter()
+        .filter(|t| t.output_kind == "reply" && !t.check_only)
+        .filter(|t| !matches!(t.status.as_str(), "done" | "cancelled"))
+        .filter_map(|t| labelled_output(cfg, t).map(|out| (t.key.clone(), out)))
+        .collect();
+    // By key: the order of `list_tasks` follows `updated`, which ties.
+    found.sort();
+    found
+}
+
 /// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
 /// not return pull requests (gh 2.103+), so worker polling asks both and merges.
 fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {

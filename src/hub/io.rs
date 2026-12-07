@@ -268,12 +268,24 @@ pub fn fetch_worker(
         noted.as_ref().map(|v| *v).map_err(String::as_str),
         jiff::Timestamp::now(),
     );
+    if let Ok(st) = &res {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        super::quota_trend::record(&shared.db, &cfg, &w.name, st, jiff::Timestamp::now());
+    }
     res
 }
 
 impl StatusApi for RealStatus {
     fn fetch(&self, w: &WorkerEntry) -> Result<Value> {
-        fetch_worker(&self.shared, w, Duration::from_secs(10))
+        let st = fetch_worker(&self.shared, w, Duration::from_secs(10))?;
+        // Every status poll of the hub loop leaves one load/memory sample.
+        if let Some(sample) = super::dash::worker_sample(&w.name, &st, jiff::Timestamp::now()) {
+            let _ = self
+                .shared
+                .db
+                .hub_record_worker_sample(&sample, super::dash::SAMPLE_KEEP);
+        }
+        Ok(st)
     }
 }
 

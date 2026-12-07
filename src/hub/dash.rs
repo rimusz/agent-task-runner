@@ -10,7 +10,7 @@ use super::placement::compute_from_status;
 use super::policy::{view_for, Avail};
 use crate::app::Shared;
 use crate::config::Config;
-use crate::db::{HubEvent, HubHeartbeat, HubLane};
+use crate::db::{HubEvent, HubHeartbeat, HubLane, HubWorkerSample, QuotaSample};
 use crate::hub_config::WorkerEntry;
 use crate::status::Bucket;
 use crate::tz::DisplayTz;
@@ -140,13 +140,28 @@ pub async fn page() -> Response {
         .into_response()
 }
 
-pub async fn json_response(shared: Arc<Shared>) -> Response {
+/// `/hub.json`. `query` picks the usage range (`?period=`, #338).
+pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Response {
     // The local worker's meters (remote workers refresh theirs on `/status`).
     crate::plan_usage::refresh_in_background(shared.clone());
     let built = tokio::task::spawn_blocking(move || {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         refresh(&shared, &cfg, REFRESH);
-        let v = snapshot(&shared, &cfg);
+        let now = Timestamp::now();
+        let (range, range_error) = match super::history::Range::from_query(query.as_deref(), now) {
+            Ok(r) => (r, None),
+            Err(e) => (
+                super::history::Range::from_query(None, now).expect("the default range is valid"),
+                Some(format!("{e:#}")),
+            ),
+        };
+        if matches!(range, super::history::Range::Hours(_)) {
+            super::history::refresh_hourly(&shared.db, &shared.hub_view.history, &cfg);
+        }
+        let mut v = snapshot(&shared, &cfg, &range);
+        if let Some(e) = range_error {
+            v["history"]["error"] = json!(e);
+        }
         // Remote workers redact their own `/status`; the local worker's is raw.
         let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
         crate::dashboard::redact_secret_values(&v.to_string(), &secrets)
@@ -170,12 +185,27 @@ pub async fn json_response(shared: Arc<Shared>) -> Response {
     }
 }
 
-/// The model for this process: cached worker reads plus the hub's own rows.
-pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
+/// The model for this process: cached worker reads plus the hub's own rows,
+/// with usage history over `range`.
+pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) -> Value {
     let snaps = shared.hub_view.snapshot();
     let lanes = shared.db.hub_all_lanes().unwrap_or_default();
     let events = shared.db.hub_recent_events(50).unwrap_or_default();
+    let now = Timestamp::now();
+    let samples = shared
+        .db
+        .hub_quota_samples_since(&crate::rfc3339::millis(now - TREND_SPAN))
+        .unwrap_or_default();
     let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
+    let mut worker_samples: HashMap<String, Vec<HubWorkerSample>> = HashMap::new();
+    let since = crate::rfc3339::secs(now - jiff::SignedDuration::from_secs(SERIES_HOURS * 3600));
+    for x in shared
+        .db
+        .hub_worker_samples_since(&since)
+        .unwrap_or_default()
+    {
+        worker_samples.entry(x.worker.clone()).or_default().push(x);
+    }
     let placement = super::placement::status_json();
     let waiting: Vec<(String, String)> = placement
         .get("waiting")
@@ -191,12 +221,14 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
         .collect();
     let mut v = build(&Input {
         cfg,
-        now: Timestamp::now(),
+        now,
         snaps: &snaps,
         lanes: &lanes,
         events: &events,
+        samples: &samples,
         waiting: &waiting,
         heartbeats: &heartbeats,
+        worker_samples: &worker_samples,
         hub_version: crate::VERSION,
         intake_paused: shared
             .intake_paused
@@ -204,7 +236,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
     });
     v["version"] = json!(crate::VERSION);
     v["history"] =
-        super::history::build(&shared.db, cfg, &shared.hub_view.history, Timestamp::now());
+        super::history::build_range(&shared.db, cfg, &shared.hub_view.history, now, range);
     let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {
@@ -220,11 +252,116 @@ pub struct Input<'a> {
     pub snaps: &'a HashMap<String, Snap>,
     pub lanes: &'a [HubLane],
     pub events: &'a [HubEvent],
+    /// Quota readings of the last 7 days (`hub_quota_samples`).
+    pub samples: &'a [QuotaSample],
     /// Issues the hub could not place: (`owner/repo#N`, reason).
     pub waiting: &'a [(String, String)],
     pub heartbeats: &'a [HubHeartbeat],
     pub hub_version: &'a str,
     pub intake_paused: bool,
+    /// Load/memory samples of the last 24 h, per worker, oldest first.
+    pub worker_samples: &'a HashMap<String, Vec<HubWorkerSample>>,
+}
+
+/// How long `hub_worker_samples` rows are kept.
+pub const SAMPLE_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The window the cards draw.
+const SERIES_HOURS: i64 = 24;
+/// Points drawn per card at most.
+const SERIES_POINTS: usize = 144;
+
+/// One load/memory reading from a worker `/status`; `None` when it reports
+/// no load.
+pub fn worker_sample(worker: &str, st: &Value, at: Timestamp) -> Option<HubWorkerSample> {
+    let c = compute_from_status(st)?;
+    let cores = c.cores.max(1) as f64;
+    let load = (c.load_milli as f64 / 1000.0 / cores * 1000.0).round() / 1000.0;
+    let mem_free_pct = match (c.available_mb, c.total_mb) {
+        (Some(a), Some(t)) if t > 0 => Some((a as f64 / t as f64 * 1000.0).round() / 10.0),
+        _ => None,
+    };
+    let slots: serde_json::Map<String, Value> = ["coding", "testing", "research", "total"]
+        .iter()
+        .filter_map(|k| {
+            let o = st.pointer(&format!("/host/slots/{k}"))?;
+            Some((
+                k.to_string(),
+                json!([o.get("inflight")?.as_u64()?, o.get("max")?.as_u64()?]),
+            ))
+        })
+        .collect();
+    Some(HubWorkerSample {
+        worker: worker.to_string(),
+        at: crate::rfc3339::secs(at),
+        load_per_core: load,
+        mem_avail_mb: c.available_mb.map(|m| m as i64),
+        mem_free_pct,
+        slots_json: if slots.is_empty() {
+            String::new()
+        } else {
+            Value::Object(slots).to_string()
+        },
+    })
+}
+
+/// What a card draws: the last 24 h of load per core and memory free, at
+/// most `SERIES_POINTS` points (bucket averages), with the `max_load` gate.
+/// `Null` with fewer than two samples.
+pub fn card_series(samples: &[HubWorkerSample], now: Timestamp, max_load: Option<f64>) -> Value {
+    let from = now.as_second() - SERIES_HOURS * 3600;
+    let pts: Vec<(i64, &HubWorkerSample)> = samples
+        .iter()
+        .filter_map(|s| Some((crate::rfc3339::parse(&s.at)?.as_second(), s)))
+        .filter(|(t, _)| *t >= from && *t <= now.as_second())
+        .collect();
+    if pts.len() < 2 {
+        return Value::Null;
+    }
+    let bucket = (SERIES_HOURS * 3600) / SERIES_POINTS as i64;
+    let mut out: Vec<(i64, f64)> = Vec::new(); // (bucket, load sum)
+    let mut counts: Vec<(usize, usize, f64)> = Vec::new(); // (n, mem n, mem sum)
+    for (t, s) in &pts {
+        let b = (t - from) / bucket;
+        if out.last().map(|o| o.0) != Some(b) {
+            out.push((b, 0.0));
+            counts.push((0, 0, 0.0));
+        }
+        let (o, c) = (out.last_mut().unwrap(), counts.last_mut().unwrap());
+        o.1 += s.load_per_core;
+        c.0 += 1;
+        if let Some(m) = s.mem_free_pct {
+            c.1 += 1;
+            c.2 += m;
+        }
+    }
+    let load: Vec<Value> = out
+        .iter()
+        .zip(&counts)
+        .map(|(o, c)| {
+            json!([
+                from + o.0 * bucket,
+                (o.1 / c.0 as f64 * 100.0).round() / 100.0
+            ])
+        })
+        .collect();
+    let memory: Vec<Value> = out
+        .iter()
+        .zip(&counts)
+        .filter(|(_, c)| c.1 > 0)
+        .map(|(o, c)| {
+            json!([
+                from + o.0 * bucket,
+                (c.2 / c.1 as f64 * 10.0).round() / 10.0
+            ])
+        })
+        .collect();
+    json!({
+        "from": from,
+        "to": now.as_second(),
+        "load": load,
+        "memory": memory,
+        "max_load": max_load,
+    })
 }
 
 // ------------------------------------------------------------------ time
@@ -542,6 +679,9 @@ fn pairs(rows: Vec<(&str, String)>) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// How far back the quota trend lines reach.
+const TREND_SPAN: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 7);
+
 pub fn build(i: &Input<'_>) -> Value {
     let when = When {
         tz: &i.cfg.display_timezone,
@@ -579,6 +719,10 @@ pub fn build(i: &Input<'_>) -> Value {
             &snap,
             hb,
             &active,
+            i.worker_samples
+                .get(&w.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
             lists_version.as_deref(),
             &mut problems,
         );
@@ -767,6 +911,7 @@ fn worker_card(
     snap: &Snap,
     hb: Option<&HubHeartbeat>,
     active: &[HubLane],
+    samples: &[HubWorkerSample],
     lists_version: Option<&str>,
     problems: &mut Vec<Problem>,
 ) -> Value {
@@ -1020,6 +1165,17 @@ fn worker_card(
         "recent": recent,
         "cpu": cpu,
         "memory": memory,
+        "history": if state == "down" || state == "off" || state == "resting" {
+            Value::Null
+        } else {
+            card_series(
+                samples,
+                when.now,
+                st.and_then(compute_from_status)
+                    .and_then(|c| c.max_load_milli)
+                    .map(|m| m as f64 / 1000.0),
+            )
+        },
         "details": pairs(vec![
             ("atr version", version),
             ("Where it runs", if w.local { "in the hub's own process".into() } else { "its own service".to_string() }),
@@ -1979,7 +2135,12 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             "machines": [r.machine.clone()],
         })
     };
-    let bar = |label: String, pct: f64, resets: Option<Timestamp>, machines: Vec<String>| {
+    let bar = |provider: &str,
+               window: &str,
+               label: String,
+               pct: f64,
+               resets: Option<Timestamp>,
+               machines: Vec<String>| {
         let level = if pct >= 90.0 {
             "fail"
         } else if pct >= 70.0 {
@@ -1994,6 +2155,9 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             "word": match level { "fail" => "almost used up", "warn" => "getting full", _ => "" },
             "stale": false,
             "resets": resets.map(|t| format!("resets {} ({})", when.stamp(t), format_args!("in {}", span_text((t - i.now).as_secs())))),
+            "trend": machines.first().and_then(|m| {
+                super::quota_trend::series(i.samples, m, provider, window, i.now - TREND_SPAN, i.now)
+            }),
             "machines": machines,
         })
     };
@@ -2021,6 +2185,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             if hi - lo <= 1.0 {
                 let all: Vec<&Read> = reads.iter().collect();
                 bars.push(bar(
+                    &name,
+                    &win,
                     label,
                     hi,
                     soonest(&all),
@@ -2029,6 +2195,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             } else {
                 for r in &reads {
                     bars.push(bar(
+                        &name,
+                        &win,
                         format!("{label} · {}", r.machine),
                         r.pct,
                         r.resets,
