@@ -842,8 +842,8 @@ enum TasksCmd {
 #[derive(Subcommand, Debug)]
 enum RepairCmd {
     /// Give a task the output it should have (default: what its labels give,
-    /// else pr). A task resting in waiting, needs_attention or failed also
-    /// gets a turn that delivers the work left in its worktree (#301).
+    /// else pr). A task resting in waiting, needs_attention, failed or held
+    /// also gets a turn that delivers the work left in its worktree (#301).
     Output {
         key: String,
         /// pr, branch, reply, issue-comment, patch, text, webhook, triage

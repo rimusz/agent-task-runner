@@ -303,6 +303,17 @@ pub struct EventRow {
     pub raw: String,
 }
 
+/// What [`Db::repair_output`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputRepair {
+    /// The output stored before.
+    pub before: String,
+    /// The task's status before.
+    pub status: String,
+    /// A turn was queued.
+    pub queued: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Message {
     pub id: i64,
@@ -553,6 +564,14 @@ impl Db {
 
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run raw SQL against the state db, for a test that needs a write to
+    /// fail (a trigger that aborts it).
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> Result<()> {
+        self.lock().execute_batch(sql)?;
+        Ok(())
     }
 }
 

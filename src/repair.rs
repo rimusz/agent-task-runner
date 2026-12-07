@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::app::{Shared, SubmitOpts, SubmitOutcome};
+use crate::app::Shared;
 use crate::task::{OutputKind, WorkspaceKind};
 
 /// The message of the turn a repair queues.
@@ -29,12 +29,22 @@ pub struct Repaired {
 }
 
 /// Store `output` (default: what the task's labels give, else `pr`) as the
-/// output of `key`. A task that rests in `waiting`, `needs_attention` or
-/// `failed` also gets a follow-up turn ([`DELIVER_PROMPT`]): delivery happens
-/// when a turn ends, so that turn commits, pushes and opens the pull request
-/// through the normal path, with the delivery check of #299. A task that is
-/// queued or running delivers at the end of the turn it is in; a `done` or
-/// `cancelled` task only gets the new output.
+/// output of `key`, and queue a turn that delivers the work when the task
+/// needs one: delivery happens when a turn ends, so that turn commits, pushes
+/// and opens the pull request through the normal path, with the delivery
+/// check of #299.
+///
+/// - `waiting`, `needs_attention`, `failed`: a turn ([`DELIVER_PROMPT`]) is
+///   queued and the task goes back to `queued`.
+/// - `held` (an `after:` dependency failed): the turn is queued and the task
+///   stays `held` with its dependencies; it runs when they are released.
+/// - `queued` or `running`: the turn it is in delivers when it ends.
+/// - `done`, `cancelled`: only the output changes.
+///
+/// The output and the turn are written in one transaction
+/// ([`crate::db::Db::repair_output`]): a repair that fails changes nothing,
+/// and running it again repairs. A task that already has the output but
+/// still needs its delivery turn gets it.
 pub fn output(shared: &Shared, key: &str, output: Option<&str>) -> Result<Repaired> {
     let Some(task) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
@@ -56,48 +66,40 @@ pub fn output(shared: &Shared, key: &str, output: Option<&str>) -> Result<Repair
         );
     }
     let after = want.as_str().to_string();
-    let mut done = Repaired {
-        key: key.to_string(),
-        before: task.output_kind.clone(),
-        after: after.clone(),
-        queued: false,
-        note: String::new(),
+    let Some(r) = shared
+        .db
+        .repair_output(key, &after, DELIVER_PROMPT, "cli")?
+    else {
+        bail!("unknown task {key}");
     };
-    if task.output_kind == after {
-        done.note = format!("{key}: output is already {after}; nothing changed");
-        return Ok(done);
+    if r.queued {
+        shared.kick.notify_waiters();
     }
-    shared.db.set_output_kind(key, &after)?;
-    let changed = format!("{key}: output {} -> {after}", task.output_kind);
-    done.note = match task.status.as_str() {
-        "waiting" | "needs_attention" | "failed" => {
-            let outcome = shared.submit_with_model(
-                key,
-                DELIVER_PROMPT,
-                "cli",
-                None,
-                None,
-                false,
-                false,
-                SubmitOpts::default(),
-                None,
-            )?;
-            done.queued = true;
-            match outcome {
-                SubmitOutcome::Accepted => {
-                    format!("{changed}; queued a turn that delivers the work")
-                }
-                SubmitOutcome::Queued => {
-                    format!("{changed}; a turn is running, the delivery follow-up runs after it")
-                }
-            }
-        }
-        "queued" | "running" | "held" => {
+    let changed = if r.before == after {
+        format!("{key}: output is already {after}")
+    } else {
+        format!("{key}: output {} -> {after}", r.before)
+    };
+    let note = match (r.queued, r.status.as_str()) {
+        (true, "held") => format!(
+            "{changed}; queued a turn that delivers the work, it runs when the task's dependencies are released"
+        ),
+        (true, _) => format!("{changed}; queued a turn that delivers the work"),
+        (false, "queued" | "running") => {
             format!("{changed}; the turn it is in delivers the work when it ends")
         }
-        other => format!("{changed}; the task is {other}, so no turn was queued"),
+        (false, "waiting" | "needs_attention" | "failed" | "held") => {
+            format!("{changed}; its delivery turn is already queued")
+        }
+        (false, other) => format!("{changed}; the task is {other}, so no turn was queued"),
     };
-    Ok(done)
+    Ok(Repaired {
+        key: key.to_string(),
+        before: r.before,
+        after,
+        queued: r.queued,
+        note,
+    })
 }
 
 #[cfg(test)]
@@ -205,6 +207,94 @@ cli = "/bin/true"
         assert!(!r.queued);
         assert_eq!(s.db.get_task("d-1").unwrap().unwrap().status, "done");
         assert_eq!(s.db.get_task("d-1").unwrap().unwrap().output_kind, "pr");
+    }
+
+    /// The output and the delivery turn are one write (#301 review): when
+    /// queueing the turn fails, `reply` stays stored, so `atr doctor` still
+    /// names the task, and the next repair does the whole job.
+    #[test]
+    fn a_repair_whose_turn_cannot_be_queued_changes_nothing_and_can_be_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        github_task(&s, "stage-381", "atr:code", "waiting");
+        s.db.execute_batch_for_test(
+            "CREATE TRIGGER refuse_messages BEFORE INSERT ON messages
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        )
+        .unwrap();
+        let e = output(&s, "stage-381", None).unwrap_err().to_string();
+        assert!(e.contains("refused for the test"), "{e}");
+        let t = s.db.get_task("stage-381").unwrap().unwrap();
+        assert_eq!(t.output_kind, "reply", "the output is rolled back");
+        assert_eq!(t.status, "waiting");
+        assert!(s.db.pending_messages("stage-381").unwrap().is_empty());
+        let cfg = s.config.read().unwrap().clone();
+        let tasks = s.db.list_tasks().unwrap();
+        assert_eq!(
+            crate::github::coding_tasks_stored_as_reply(&cfg, &tasks),
+            vec![("stage-381".to_string(), "pr")],
+            "doctor still names it"
+        );
+
+        s.db.execute_batch_for_test("DROP TRIGGER refuse_messages")
+            .unwrap();
+        let r = output(&s, "stage-381", None).unwrap();
+        assert!(r.queued, "{r:?}");
+        let t = s.db.get_task("stage-381").unwrap().unwrap();
+        assert_eq!(
+            (t.output_kind.as_str(), t.status.as_str()),
+            ("pr", "queued")
+        );
+    }
+
+    /// A task that has the output already (a repair by hand, or one before
+    /// this change) but no delivery turn still gets one.
+    #[test]
+    fn a_task_with_the_output_and_no_delivery_turn_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        github_task(&s, "f-1", "atr:code", "failed");
+        s.db.upsert_task_spec("f-1", "", None, Some("git"), Some("pr"), None, None)
+            .unwrap();
+        let r = output(&s, "f-1", None).unwrap();
+        assert!(r.queued, "{r:?}");
+        assert!(r.note.contains("already pr"), "{}", r.note);
+        let t = s.db.get_task("f-1").unwrap().unwrap();
+        assert_eq!(t.status, "queued");
+        assert_eq!(s.db.pending_messages("f-1").unwrap().len(), 1);
+    }
+
+    /// A `held` task finished its turn (the prompt is consumed) and waits for
+    /// an `after:` dependency that failed. The repair queues its delivery
+    /// turn and leaves it held, with its dependencies, so it runs when they
+    /// are released (#301 review).
+    #[test]
+    fn a_held_task_gets_a_pending_turn_and_keeps_its_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        github_task(&s, "h-1", "atr:code", "waiting");
+        let id =
+            s.db.enqueue_message("h-1", "do the work", "github")
+                .unwrap();
+        let run = s.db.start_run("h-1", "claude", "test-model").unwrap();
+        s.db.mark_consumed(&[id], run).unwrap();
+        s.db.set_task_deps("h-1", "dep-1").unwrap();
+        s.db.set_status("h-1", "held").unwrap();
+        assert!(s.db.pending_messages("h-1").unwrap().is_empty());
+
+        let r = output(&s, "h-1", None).unwrap();
+        assert!(r.queued, "{r:?}");
+        assert!(r.note.contains("dependencies are released"), "{}", r.note);
+        let t = s.db.get_task("h-1").unwrap().unwrap();
+        assert_eq!(t.status, "held");
+        assert_eq!(t.deps, "dep-1", "the dependencies are kept");
+        assert_eq!(t.output_kind, "pr");
+        let msgs = s.db.pending_messages("h-1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, DELIVER_PROMPT);
+        // Again: the turn is pending already, nothing more is queued.
+        assert!(!output(&s, "h-1", None).unwrap().queued);
+        assert_eq!(s.db.pending_messages("h-1").unwrap().len(), 1);
     }
 
     #[test]
