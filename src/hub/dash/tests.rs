@@ -1128,14 +1128,15 @@ fn cache_keeps_the_last_heartbeat_through_a_failed_read() {
 fn page_is_read_only() {
     assert!(!PAGE.contains("<form"));
     assert!(!PAGE.to_ascii_lowercase().contains("method:"));
-    // One request, a GET for the data. The buttons only change the view: the
-    // theme, the 7/30 day range, the usage chart/table view and the Work tabs
-    // (they never send anything).
+    // One request, a GET for the data. The buttons and the range picker only
+    // change the view: the theme, the usage chart/table view, the Work tabs
+    // and their 7/30 day Failed range; the usage range (#338) asks the same
+    // GET again with `?period=` (they never send anything else).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
-    assert!(PAGE.contains("fetch(\"hub.json\""));
-    assert_eq!(PAGE.matches("<button").count(), 6);
+    assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
+    assert_eq!(PAGE.matches("<button").count(), 5);
     assert_eq!(PAGE.matches("data-tab=").count(), 1);
-    assert_eq!(PAGE.matches("data-range=").count(), 2);
+    assert_eq!(PAGE.matches("data-days=").count(), 1);
     assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
     // Readable on a phone, light and dark.
@@ -1517,14 +1518,14 @@ fn failed_windows_are_capped_and_totals_kept() {
 }
 
 #[test]
-fn page_orders_work_above_usage_above_machines_and_has_tabs_and_filters() {
+fn page_orders_work_above_machines_above_usage_and_has_tabs_and_filters() {
     let p = PAGE;
     let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("no {needle}"));
     let hero = at(r#"id="hero""#);
     let work = at(r#"id="tasks""#);
     let usage = at(r#"id="usage""#);
     let machines = at(r#"id="machines""#);
-    assert!(hero < work && work < usage && usage < machines);
+    assert!(hero < work && work < machines && machines < usage);
     for needle in [
         "Running",
         "Waiting",
@@ -1555,17 +1556,18 @@ fn a_passed_reset_is_never_a_current_meter() {
     assert!(!bars[0]["resets"].as_str().unwrap().starts_with("resets "));
 }
 
-/// The page puts Work above Usage by provider, and Usage above the machines.
+/// The page puts Work above the machines, and Usage by provider under the
+/// machines (#338).
 #[test]
-fn the_page_order_is_kpis_work_usage_machines() {
+fn the_page_order_is_kpis_work_machines_usage() {
     let page = PAGE;
     let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let order = [
         at(r#"id="hero""#),
         at(r#"id="kpis""#),
         at(r#"id="tasks""#),
-        at(r#"id="usage""#),
         at(r#"id="machines""#),
+        at(r#"id="usage""#),
     ];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 }
@@ -1618,6 +1620,16 @@ assert.strictEqual(fmtTok(950), "950");
 assert.strictEqual(hasHistory({{days: [], providers: []}}), false);
 assert.strictEqual(hasHistory(undefined), false);
 assert.strictEqual(hasHistory(h), true);
+assert.strictEqual(bucketCount(h), 3);
+assert.strictEqual(isHourly(h), false);
+assert.strictEqual(bucketLabel(h, "2026-12-07"), "2026-12-07");
+const hours = {{unit: "hour", period: "24h", days: ["2026-12-07T09:00:00Z"], providers: []}};
+assert.strictEqual(isHourly(hours), true);
+assert.strictEqual(bucketLabel(hours, "2026-12-07T09:00:00Z"), "2026-12-07 09:00 UTC");
+assert.strictEqual(rangeShort(hours), "24 h");
+assert.strictEqual(rangeShort({{period: "month", days: ["a", "b"]}}), "this month");
+assert.strictEqual(rangeShort({{period: "custom", days: ["a", "b"]}}), "2 d");
+assert.strictEqual(rangeShort(h), "3 d");
 "#
     );
     let dir = std::env::temp_dir().join(format!("atr-hub-js-{}", std::process::id()));
@@ -1901,16 +1913,46 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     let i_machines = PAGE.find("id=\"machines\"").unwrap();
     let i_behind = PAGE.find("id=\"behind\"").unwrap();
     assert!(i_hero < i_tasks);
-    assert!(i_tasks < i_usage);
-    assert!(i_usage < i_machines);
-    assert!(i_machines < i_behind);
+    // Usage by provider sits under Machines (#338).
+    assert!(i_tasks < i_machines);
+    assert!(i_machines < i_usage);
+    assert!(i_usage < i_behind);
+    let i_heading = PAGE.find("Usage by provider").unwrap();
+    assert!(i_machines < i_heading && i_heading < i_usage);
     assert!(PAGE.contains("function spark"));
     assert!(PAGE.contains("lastTasks = d.tasks"));
     assert!(PAGE.contains("paintRange"));
     assert!(PAGE.contains("id=\"range\""));
+    assert!(PAGE.find("id=\"range\"").unwrap() > i_machines);
     assert!(PAGE.contains("id=\"kpis\""));
     assert!(PAGE.contains("Usage by provider"));
     assert!(PAGE.contains("machines-count"));
     assert!(!PAGE.contains("lastTasks = d  paintWork"));
     assert!(!PAGE.contains(".stale </style>"));
+}
+
+/// #338: the usage range picker has every period the hub answers for, and a
+/// change asks `/hub.json` again with that period.
+#[test]
+fn usage_range_picker_has_every_period_and_asks_again() {
+    for (value, words) in [
+        ("24h", "Last 24 hours"),
+        ("7d", "Last 7 days"),
+        ("30d", "Last 30 days"),
+        ("month", "This month"),
+        ("custom", "Custom"),
+    ] {
+        let option = format!("<option value=\"{value}\"");
+        let at = PAGE.find(&option).unwrap_or_else(|| panic!("{value}"));
+        assert!(PAGE[at..].starts_with(&option));
+        assert!(PAGE[at..at + 80].contains(words), "{value}");
+        super::super::history::Range::from_query(
+            Some(&format!("period={value}&from=2026-12-01&to=2026-12-03")),
+            crate::rfc3339::parse("2026-12-07T10:00:00Z").unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("{value}: {e}"));
+    }
+    assert!(PAGE.contains("id=\"from\"") && PAGE.contains("id=\"to\""));
+    assert!(PAGE.contains("addEventListener(\"change\", setRange)"));
+    assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));
 }

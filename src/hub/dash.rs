@@ -140,13 +140,28 @@ pub async fn page() -> Response {
         .into_response()
 }
 
-pub async fn json_response(shared: Arc<Shared>) -> Response {
+/// `/hub.json`. `query` picks the usage range (`?period=`, #338).
+pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Response {
     // The local worker's meters (remote workers refresh theirs on `/status`).
     crate::plan_usage::refresh_in_background(shared.clone());
     let built = tokio::task::spawn_blocking(move || {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         refresh(&shared, &cfg, REFRESH);
-        let v = snapshot(&shared, &cfg);
+        let now = Timestamp::now();
+        let (range, range_error) = match super::history::Range::from_query(query.as_deref(), now) {
+            Ok(r) => (r, None),
+            Err(e) => (
+                super::history::Range::from_query(None, now).expect("the default range is valid"),
+                Some(format!("{e:#}")),
+            ),
+        };
+        if matches!(range, super::history::Range::Hours(_)) {
+            super::history::refresh_hourly(&shared.db, &shared.hub_view.history, &cfg);
+        }
+        let mut v = snapshot(&shared, &cfg, &range);
+        if let Some(e) = range_error {
+            v["history"]["error"] = json!(e);
+        }
         // Remote workers redact their own `/status`; the local worker's is raw.
         let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
         crate::dashboard::redact_secret_values(&v.to_string(), &secrets)
@@ -170,8 +185,9 @@ pub async fn json_response(shared: Arc<Shared>) -> Response {
     }
 }
 
-/// The model for this process: cached worker reads plus the hub's own rows.
-pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
+/// The model for this process: cached worker reads plus the hub's own rows,
+/// with usage history over `range`.
+pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) -> Value {
     let snaps = shared.hub_view.snapshot();
     let lanes = shared.db.hub_all_lanes().unwrap_or_default();
     let events = shared.db.hub_recent_events(50).unwrap_or_default();
@@ -220,7 +236,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
     });
     v["version"] = json!(crate::VERSION);
     v["history"] =
-        super::history::build(&shared.db, cfg, &shared.hub_view.history, Timestamp::now());
+        super::history::build_range(&shared.db, cfg, &shared.hub_view.history, now, range);
     let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {

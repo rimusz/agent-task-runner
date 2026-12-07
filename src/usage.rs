@@ -832,6 +832,8 @@ impl SavingsReport {
 
 pub const DAILY_DEFAULT_DAYS: u32 = 30;
 pub const DAILY_MAX_DAYS: u32 = 35;
+/// Most hours `GET /usage/daily?hours=N` answers for.
+pub const HOURLY_MAX_HOURS: u32 = 48;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DailyUsageRow {
@@ -884,7 +886,24 @@ pub fn daily_json(db: &crate::db::Db, cfg: &Config, days: u32, now: Timestamp) -
     let to_s = to.to_string();
     let usage_rows = db.usage_by_day_range_with_cost(&from_s, &to_s, &tz)?;
     let run_rows = db.provider_run_stats_by_day_range(&from_s, &to_s, &tz)?;
+    let rows = merge_daily_rows(cfg, usage_rows, run_rows);
+    Ok(json!({
+        "ok": true,
+        "days": days,
+        "from": from_s,
+        "to": to_s,
+        "timezone": tz.label,
+        "rows": rows,
+    }))
+}
 
+/// One row per (day, provider): usage sums plus run counts. `day` is an hour
+/// for [`hourly_json`].
+fn merge_daily_rows(
+    cfg: &Config,
+    usage_rows: Vec<(UsageDay, Option<f64>)>,
+    run_rows: Vec<crate::db::ProviderDayRunStats>,
+) -> Vec<DailyUsageRow> {
     let mut by_key: std::collections::BTreeMap<(String, String), DailyUsageRow> =
         std::collections::BTreeMap::new();
 
@@ -926,18 +945,64 @@ pub fn daily_json(db: &crate::db::Db, cfg: &Config, days: u32, now: Timestamp) -
         entry.runs = r.runs;
         entry.successes = r.successes;
     }
+    by_key.into_values().collect()
+}
 
-    let rows: Vec<DailyUsageRow> = by_key.into_values().collect();
+/// `?hours=N` on `GET /usage/daily` (#338): `None` without it, else `1..=48`.
+pub fn hourly_hours_from_query(query: Option<&str>) -> std::result::Result<Option<u32>, String> {
+    let err = || format!("hours must be an integer between 1 and {HOURLY_MAX_HOURS}");
+    let mut found = None;
+    for part in query.unwrap_or("").split('&') {
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        if k != "hours" {
+            continue;
+        }
+        let n = v.trim().parse::<u32>().map_err(|_| err())?;
+        if n == 0 || n > HOURLY_MAX_HOURS {
+            return Err(err());
+        }
+        found = Some(n);
+    }
+    Ok(found)
+}
+
+/// `GET /usage/daily?hours=N` (#338): the same rows as [`daily_json`], one per
+/// UTC hour (`hour`, oldest hour `from`) for the last `hours` hours, this
+/// hour included. Read-only, like the daily answer.
+pub fn hourly_json(db: &crate::db::Db, cfg: &Config, hours: u32, now: Timestamp) -> Result<Value> {
+    if hours == 0 || hours > HOURLY_MAX_HOURS {
+        bail!("hours must be between 1 and {HOURLY_MAX_HOURS}");
+    }
+    let this_hour = crate::rfc3339::parse(&crate::db::hour_of(now)).unwrap_or(now);
+    let since = this_hour - jiff::SignedDuration::from_hours(i64::from(hours) - 1);
+    let usage_rows = db.usage_by_hour_since(since)?;
+    let run_rows = db.provider_run_stats_by_hour_since(since)?;
+    let rows: Vec<Value> = merge_daily_rows(cfg, usage_rows, run_rows)
+        .into_iter()
+        .map(|r| {
+            json!({
+                "hour": r.day,
+                "provider": r.provider,
+                "kind": r.kind,
+                "runs": r.runs,
+                "successes": r.successes,
+                "input": r.input,
+                "cached": r.cached,
+                "cache_write": r.cache_write,
+                "output": r.output,
+                "cost_usd": r.cost_usd,
+            })
+        })
+        .collect();
     Ok(json!({
         "ok": true,
-        "days": days,
-        "from": from_s,
-        "to": to_s,
-        "timezone": tz.label,
+        "hours": hours,
+        "from": crate::rfc3339::secs(since),
+        "to": crate::rfc3339::secs(now),
+        "timezone": "UTC",
         "rows": rows,
     }))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1245,103 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn hourly_hours_from_query_is_optional_and_capped() {
+        assert_eq!(hourly_hours_from_query(None), Ok(None));
+        assert_eq!(hourly_hours_from_query(Some("days=7")), Ok(None));
+        assert_eq!(hourly_hours_from_query(Some("hours=24")), Ok(Some(24)));
+        assert_eq!(
+            hourly_hours_from_query(Some("days=7&hours=48")),
+            Ok(Some(48))
+        );
+        for bad in ["hours=0", "hours=49", "hours=x", "hours=", "hours"] {
+            assert!(hourly_hours_from_query(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// #338: `GET /usage/daily?hours=24` buckets usage and runs by UTC hour,
+    /// this hour included, and leaves out what is older.
+    #[test]
+    fn hourly_json_buckets_usage_and_runs_by_utc_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let cfg = empty_cfg();
+        let now = crate::clock::utc(2026, 10, 14, 15, 20, 0);
+        db.upsert_task("u-1", "/tmp", None).unwrap();
+        let run = |provider: &str, outcome: &str, at: Timestamp, input: Option<u64>| {
+            let r = db.start_run("u-1", provider, "m").unwrap();
+            db.finish_run(r, outcome, Some(0)).unwrap();
+            let t = crate::rfc3339::secs(at);
+            db.set_run_times(r, &t, &t).unwrap();
+            if let Some(input) = input {
+                db.insert_usage_at(
+                    r,
+                    None,
+                    provider,
+                    input,
+                    5,
+                    10,
+                    1,
+                    Some(0.5),
+                    Some("est"),
+                    "{}",
+                    &t,
+                )
+                .unwrap();
+            }
+        };
+        // This hour: two claude runs, one failed with no usage.
+        run(
+            "claude",
+            "success",
+            crate::clock::utc(2026, 10, 14, 15, 5, 0),
+            Some(100),
+        );
+        run(
+            "claude",
+            "failed",
+            crate::clock::utc(2026, 10, 14, 15, 10, 0),
+            None,
+        );
+        // The first of the 24 hours (16:00 yesterday) and just before it.
+        run(
+            "codex",
+            "success",
+            crate::clock::utc(2026, 10, 13, 16, 0, 0),
+            Some(7),
+        );
+        run(
+            "codex",
+            "success",
+            crate::clock::utc(2026, 10, 13, 15, 59, 59),
+            Some(9),
+        );
+
+        let v = hourly_json(&db, &cfg, 24, now).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["hours"], 24);
+        assert_eq!(v["from"], "2026-10-13T16:00:00Z");
+        assert_eq!(v["timezone"], "UTC");
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        assert_eq!(rows[0]["hour"], "2026-10-13T16:00:00Z");
+        assert_eq!(rows[0]["provider"], "codex");
+        assert_eq!(rows[0]["input"], 7);
+        assert_eq!(rows[0]["runs"], 1);
+        assert_eq!(rows[1]["hour"], "2026-10-14T15:00:00Z");
+        assert_eq!(rows[1]["provider"], "claude");
+        assert_eq!(rows[1]["runs"], 2);
+        assert_eq!(rows[1]["successes"], 1);
+        assert_eq!(rows[1]["input"], 100);
+        assert_eq!(rows[1]["cached"], 10);
+        assert_eq!(rows[1]["cache_write"], 1);
+        assert_eq!(rows[1]["output"], 5);
+        assert_eq!(rows[1]["cost_usd"], 0.5);
+        assert!(rows[1].get("day").is_none());
+        assert!(hourly_json(&db, &cfg, 0, now).is_err());
+        assert!(hourly_json(&db, &cfg, 49, now).is_err());
     }
 
     #[test]

@@ -235,6 +235,9 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .kpi .k { color: var(--muted); font-size: .85rem; }
 .kpi .v { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .kpi .s { color: var(--ink-2); font-size: .82rem; }
+.usehead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.rangepick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; font-size: .88rem; color: var(--ink-2); }
+.rangepick select, .rangepick input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 8px; min-height: 32px; }
 .usage .chartbox { padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
 .chart { display: flex; align-items: flex-end; gap: 2px; height: 150px; border-bottom: 1px solid var(--hairline); }
 .chart .day { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column-reverse; cursor: default; }
@@ -263,10 +266,6 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <div class="top">
     <h1>atr hub</h1>
     <span class="when" id="when">loading…</span>
-    <span class="seg" id="range" role="group" aria-label="Range for the whole page">
-      <button type="button" data-range="7" aria-pressed="true">7 days</button>
-      <button type="button" data-range="30" aria-pressed="false">30 days</button>
-    </span>
     <button class="theme" id="theme" type="button" title="Switch between light and dark">Theme: auto</button>
   </div>
   <section class="card hero" id="hero" aria-live="polite">
@@ -279,11 +278,25 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <h2>Work</h2>
   <section class="card work" id="tasks"></section>
 
-  <h2>Usage by provider <span class="count muted" id="usage-range"></span></h2>
-  <section class="card group meters usage" id="usage"></section>
-
   <h2>Machines<span class="count" id="machines-count"></span></h2>
   <div class="machines" id="machines"></div>
+
+  <div class="usehead">
+    <h2>Usage by provider <span class="count muted" id="usage-range"></span></h2>
+    <span class="rangepick" id="range">
+      <select id="period" aria-label="Usage range">
+        <option value="24h">Last 24 hours</option>
+        <option value="7d" selected>Last 7 days</option>
+        <option value="30d">Last 30 days</option>
+        <option value="month">This month</option>
+        <option value="custom">Custom</option>
+      </select>
+      <span id="custom" hidden>
+        <input type="date" id="from" aria-label="From"> to <input type="date" id="to" aria-label="To">
+      </span>
+    </span>
+  </div>
+  <section class="card group meters usage" id="usage"></section>
 
   <h2>Behind the scenes</h2>
   <section class="card" id="behind"></section>
@@ -549,8 +562,10 @@ function tasks(t) {
   const rows = workRows(t, work);
   const hidden = (g.total || 0) - (g.rows || []).length;
   const none = (TABS.find(x => x[0] === work.tab) || [])[2];
+  const days = '<button type="button" data-days="' + (work.days === 7 ? 30 : 7) + '" title="Failed tasks reach back 7 or 30 days">' +
+    "Failed: " + work.days + " days</button>";
   return '<div class="bar"><div class="tabs" role="tablist">' + tabs + "</div>" +
-    '<div class="filters">' +
+    '<div class="filters">' + days +
     select("machine", "All machines", filterValues(t, "machine"), work.machine) +
     select("provider", "All providers", filterValues(t, "provider"), work.provider) +
     select("repo", "All repos", filterValues(t, "repo"), work.repo) + "</div></div>" +
@@ -607,55 +622,71 @@ function fmtTok(n) {
 }
 function fmtCost(c) { return c == null ? "no cost reported" : "$" + c.toFixed(2); }
 function hasHistory(h) { return !!(h && (h.providers || []).length && (h.days || []).length); }
+// Buckets in the range the hub sent: days, or hours for "Last 24 hours".
+function bucketCount(h) { return ((h && h.days) || []).length; }
+function isHourly(h) { return !!(h && h.unit === "hour"); }
+// "2026-12-07T09:00:00Z" -> "2026-12-07 09:00 UTC"; a day stays as it is.
+function bucketLabel(h, key) {
+  return isHourly(h) ? String(key).slice(0, 10) + " " + String(key).slice(11, 16) + " UTC" : String(key);
+}
+// What a KPI says about the range: "24 h", "7 d", "this month", "14 d".
+function rangeShort(h) {
+  const p = h && h.period;
+  if (p === "24h") return "24 h";
+  if (p === "month") return "this month";
+  return bucketCount(h) + " d";
+}
 // END usage helpers
 
 function kpi(k, v, s) {
   return '<div class="card kpi"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div><div class="s">' + esc(s) + "</div></div>";
 }
 function kpis(h, n) {
-  if (!hasHistory(h)) return kpi("Tokens · " + n + " d", "–", "no history yet") + kpi("Cost · " + n + " d", "–", "no history yet");
+  const r = rangeShort(h);
+  if (!hasHistory(h)) return kpi("Tokens · " + r, "–", "no history yet") + kpi("Cost · " + r, "–", "no history yet");
   const t = historyTotals(h, n);
   const hit = cacheHit(t);
-  return kpi("Tokens · " + n + " d", fmtTok(t.tokens), fmtTok(t.output) + " out") +
-    kpi("Cost · " + n + " d", t.cost_usd == null ? "–" : fmtCost(t.cost_usd), t.cost_usd == null ? "no cost reported" : "where a provider reports it") +
-    kpi("Runs · " + n + " d", String(t.runs), t.successes + " succeeded") +
+  return kpi("Tokens · " + r, fmtTok(t.tokens), fmtTok(t.output) + " out") +
+    kpi("Cost · " + r, t.cost_usd == null ? "–" : fmtCost(t.cost_usd), t.cost_usd == null ? "no cost reported" : "where a provider reports it") +
+    kpi("Runs · " + r, String(t.runs), t.successes + " succeeded") +
     kpi("Cache hit", hit == null ? "–" : hit + "%", "cached ÷ input read");
 }
 function colorOf(h, name) {
   const i = ((h && h.providers) || []).findIndex(p => p.name === name);
   return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
 }
-function dayTitle(d) {
-  return d.day + "\n" + d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
+function dayTitle(h, d) {
+  return bucketLabel(h, d.day) + "\n" + d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
     c.name + ": " + fmtTok((c.cell.input || 0) + (c.cell.cached || 0) + (c.cell.cache_write || 0)) + " in, " + fmtTok(c.cell.output) + " out, " + (c.cell.runs || 0) + " runs").join("\n");
 }
 function chart(h, n) {
   const series = dailySeries(h, n);
   const max = Math.max(1, ...series.map(d => d.tokens));
-  const bars = series.map(d => '<div class="day" tabindex="0" title="' + esc(dayTitle(d)) + '" aria-label="' + esc(dayTitle(d).replace(/\n/g, "; ")) + '">' +
+  const bars = series.map(d => '<div class="day" tabindex="0" title="' + esc(dayTitle(h, d)) + '" aria-label="' + esc(dayTitle(h, d).replace(/\n/g, "; ")) + '">' +
     d.cells.map(c => {
       const t = cellTokens(c.cell);
       return t ? '<i style="height:' + (100 * t / max).toFixed(2) + '%;background:' + colorOf(h, c.name) + '"></i>' : "";
     }).join("") + "</div>").join("");
-  const first = series[0] ? series[0].day : "", last = series.length ? series[series.length - 1].day : "";
-  return '<div class="chart" role="img" aria-label="Tokens per day, stacked by provider">' + bars + "</div>" +
-    '<div class="axis"><span>' + esc(first) + "</span><span>peak " + esc(fmtTok(max)) + "/day</span><span>" + esc(last) + "</span></div>" +
+  const first = series[0] ? bucketLabel(h, series[0].day) : "", last = series.length ? bucketLabel(h, series[series.length - 1].day) : "";
+  const per = isHourly(h) ? "hour" : "day";
+  return '<div class="chart" role="img" aria-label="Tokens per ' + per + ', stacked by provider">' + bars + "</div>" +
+    '<div class="axis"><span>' + esc(first) + "</span><span>peak " + esc(fmtTok(max)) + "/" + per + "</span><span>" + esc(last) + "</span></div>" +
     '<div class="legend">' + ((h && h.providers) || []).map(p =>
       '<span><span class="sw" style="--c:' + colorOf(h, p.name) + '"></span>' + esc(p.name) + "</span>").join("") + "</div>";
 }
 function tableView(h, n) {
   const series = dailySeries(h, n).slice().reverse();
-  return '<div class="scroll"><table><thead><tr><th>Day</th><th>Provider</th><th>Runs</th><th>In</th><th>Out</th><th>Cached</th></tr></thead><tbody>' +
+  return '<div class="scroll"><table><thead><tr><th>' + (isHourly(h) ? "Hour" : "Day") + "</th><th>Provider</th><th>Runs</th><th>In</th><th>Out</th><th>Cached</th></tr></thead><tbody>" +
     series.flatMap(d => d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
-      "<tr><td>" + esc(d.day) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok((c.cell.input || 0) + (c.cell.cache_write || 0)) +
+      "<tr><td>" + esc(bucketLabel(h, d.day)) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok((c.cell.input || 0) + (c.cell.cache_write || 0)) +
       "</td><td>" + fmtTok(c.cell.output) + "</td><td>" + fmtTok(c.cell.cached) + "</td></tr>")).join("") +
     "</tbody></table></div>";
 }
 let usageView = "chart";
 function miniBars(h, p) {
-  const days = (p.by_day || []).slice(-30);
+  const days = (p.by_day || []).slice(-92);
   const max = Math.max(1, ...days.map(cellTokens));
-  return '<span class="mini" style="--c:' + colorOf(h, p.name) + '" title="30 days of tokens">' +
+  return '<span class="mini" style="--c:' + colorOf(h, p.name) + '" title="' + esc("Tokens per " + (isHourly(h) ? "hour" : "day") + ", " + (h.label || "")) + '">' +
     days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c) / max).toFixed(1) + '%"></i>').join("") + "</span>";
 }
 function trend(t) {
@@ -686,13 +717,14 @@ function usage(u, h, n) {
   const hist = (h && h.providers) || [];
   let out = "";
   if (hasHistory(h)) {
-    out += '<div class="chartbox"><div class="phead"><span class="pname">Tokens per day</span>' +
+    out += '<div class="chartbox"><div class="phead"><span class="pname">Tokens per ' + (isHourly(h) ? "hour" : "day") + "</span>" +
       '<span class="seg" style="margin-left:auto"><button type="button" data-view="chart" aria-pressed="' + (usageView === "chart") + '">Chart</button>' +
       '<button type="button" data-view="table" aria-pressed="' + (usageView === "table") + '">Table</button></span></div>' +
       (usageView === "table" ? tableView(h, n) : chart(h, n)) + "</div>";
   } else {
-    out += '<div class="empty">No token history yet.</div>';
+    out += '<div class="empty">' + (isHourly(h) ? "No tokens used in the last 24 hours, or no machine reports hourly data yet." : "No token history in this range.") + "</div>";
   }
+  if (h && h.error) out += '<div class="more">' + esc("Range not understood (" + h.error + "); showing " + (h.label || "the last 30 days")) + ".</div>";
   const seen = new Set();
   const why = u.no_numbers_why || {};
   const row = (name, p) => {
@@ -734,25 +766,52 @@ function behind(d) {
 
 let lastGood = null, lastTasks = {}, lastData = null;
 function paintWork() { $("tasks").innerHTML = tasks(lastTasks); }
-// The 7 / 30 day toggle drives the KPIs, the usage section and the work range.
-function paintRange() {
-  work.days = range;
-  document.querySelectorAll("#range button").forEach(b => b.setAttribute("aria-pressed", String(Number(b.dataset.range) === range)));
-  const d = lastData || {};
-  $("kpis").innerHTML = kpis(d.history, range);
-  $("usage-range").textContent = "last " + range + " days, all machines";
-  $("usage").innerHTML = usage(d.usage || {}, d.history, range);
-  paintWork();
+// The usage range picker (#338) drives the KPIs and the usage section. The
+// hub sends history for the range asked (`hub.json?period=`), so a change
+// asks again and redraws; the choice is kept on this device.
+const PERIODS = ["24h", "7d", "30d", "month", "custom"];
+const range = {period: "7d", from: "", to: ""};
+function rangeQuery(r) {
+  let q = "period=" + encodeURIComponent(r.period);
+  if (r.period === "custom") q += "&from=" + encodeURIComponent(r.from) + "&to=" + encodeURIComponent(r.to);
+  return q;
 }
-let range = 7;
-try { range = Number(localStorage.getItem("atr-hub-range")) === 30 ? 30 : 7; } catch (e) {}
-$("range").addEventListener("click", e => {
-  const b = e.target.closest("button");
-  if (!b || !b.dataset.range) return;
-  range = Number(b.dataset.range) === 30 ? 30 : 7;
-  try { localStorage.setItem("atr-hub-range", String(range)); } catch (e) {}
-  paintRange();
-});
+function paintRange() {
+  const d = lastData || {};
+  const h = d.history;
+  const n = bucketCount(h);
+  $("kpis").innerHTML = kpis(h, n);
+  $("usage-range").textContent = h && h.label ? h.label + ", all machines" : "";
+  $("usage").innerHTML = usage(d.usage || {}, h, n);
+}
+function showRange() {
+  $("period").value = range.period;
+  $("custom").hidden = range.period !== "custom";
+  $("from").value = range.from;
+  $("to").value = range.to;
+}
+function utcDay(offsetDays) { return new Date(Date.now() - offsetDays * 86400000).toISOString().slice(0, 10); }
+try {
+  const saved = JSON.parse(localStorage.getItem("atr-hub-period") || "null");
+  if (saved && PERIODS.includes(saved.period)) Object.assign(range, {period: saved.period, from: String(saved.from || ""), to: String(saved.to || "")});
+  else if (Number(localStorage.getItem("atr-hub-range")) === 30) range.period = "30d";
+} catch (e) {}
+if (range.period === "custom" && !(range.from && range.to)) range.period = "7d";
+showRange();
+function setRange() {
+  range.period = PERIODS.includes($("period").value) ? $("period").value : "7d";
+  if (range.period === "custom") {
+    if (!$("from").value) $("from").value = utcDay(6);
+    if (!$("to").value) $("to").value = utcDay(0);
+    range.from = $("from").value;
+    range.to = $("to").value;
+  }
+  showRange();
+  try { localStorage.setItem("atr-hub-period", JSON.stringify(range)); } catch (e) {}
+  $("usage-range").textContent = "loading…";
+  tick();
+}
+["period", "from", "to"].forEach(id => $(id).addEventListener("change", setRange));
 $("usage").addEventListener("click", e => {
   const b = e.target.closest("button[data-view]");
   if (!b) return;
@@ -763,6 +822,7 @@ $("tasks").addEventListener("click", e => {
   const b = e.target.closest("button");
   if (!b) return;
   if (b.dataset.tab) work.tab = b.dataset.tab;
+  else if (b.dataset.days) work.days = Number(b.dataset.days) === 30 ? 30 : 7;
   paintWork();
 });
 $("tasks").addEventListener("change", e => {
@@ -784,6 +844,7 @@ function paint(d) {
     '<section class="card muted">No machines yet.</section>';
   lastData = d;
   lastTasks = d.tasks || {};
+  paintWork();
   paintRange();
   $("behind").innerHTML = behind(d);
   $("foot").textContent = "atr " + (d.version || "") + " · read-only · refreshes every " + (d.refresh_s || 10) +
@@ -799,12 +860,13 @@ function lost(err) {
     (lastGood ? " Showing what it said at " + lastGood + "." : ""));
   document.title = "Down · atr hub";
 }
-let busy = false, every = 10;
+let busy = false, again = false, every = 10, timer = null;
 async function tick() {
-  if (busy) return;
+  if (busy) { again = true; return; }
+  clearTimeout(timer);
   busy = true;
   try {
-    const r = await fetch("hub.json", {cache: "no-store"});
+    const r = await fetch("hub.json?" + rangeQuery(range), {cache: "no-store"});
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     every = Number(d.refresh_s) || 10;
@@ -814,7 +876,7 @@ async function tick() {
     lost(e && e.message ? e.message : e);
   } finally {
     busy = false;
-    setTimeout(tick, every * 1000);
+    if (again) { again = false; tick(); } else timer = setTimeout(tick, every * 1000);
   }
 }
 
