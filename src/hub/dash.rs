@@ -269,6 +269,59 @@ pub fn span_text(secs: i64) -> String {
     }
 }
 
+/// Plain-word token count for hub dashboard summaries (`1.4 M tokens`, `970 tokens`).
+pub fn tokens_text(tokens: i64) -> String {
+    let n = tokens.max(0);
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if m >= 100.0 {
+            format!("{m:.0} M tokens")
+        } else {
+            format!("{m:.1} M tokens")
+        }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{k:.0} k tokens")
+        } else {
+            format!("{k:.1} k tokens")
+        }
+    } else if n == 1 {
+        "1 token".into()
+    } else {
+        format!("{n} tokens")
+    }
+}
+
+/// Plain-word USD cost for hub dashboard summaries (`$1.10`, `$0.0040`).
+pub fn cost_text(usd: f64) -> String {
+    if !usd.is_finite() || usd < 0.0 {
+        return String::new();
+    }
+    if usd > 0.0 && usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+fn metrics_summary(elapsed_s: Option<i64>, tokens: Option<i64>, cost_usd: Option<f64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(secs) = elapsed_s.filter(|&s| s >= 0) {
+        parts.push(span_text(secs));
+    }
+    if let Some(tok) = tokens.filter(|&n| n > 0) {
+        parts.push(tokens_text(tok));
+    }
+    if let Some(cost) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+        let text = cost_text(cost);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join(" · ")
+}
+
 impl When<'_> {
     /// `11:05 UTC (15:05 Dubai)`; the UTC date goes in front when it is not today.
     pub(crate) fn stamp(&self, t: Timestamp) -> String {
@@ -1579,6 +1632,30 @@ fn worker_rows(
                 (p, m) => format!("{p} / {m}"),
             };
             let hub_note = hub_note_for(i, when, machine, key);
+            let finished = matches!(bucket, Bucket::Done | Bucket::Failing);
+            let elapsed_s = finished
+                .then(|| {
+                    t.get("elapsed_s")
+                        .and_then(Value::as_i64)
+                        .filter(|&s| s >= 0)
+                })
+                .flatten();
+            let tokens = finished
+                .then(|| t.get("tokens").and_then(Value::as_i64).filter(|&n| n > 0))
+                .flatten();
+            let cost_usd = finished
+                .then(|| {
+                    t.get("cost_usd")
+                        .and_then(Value::as_f64)
+                        .filter(|c| c.is_finite() && *c >= 0.0)
+                })
+                .flatten();
+            let metrics = metrics_summary(elapsed_s, tokens, cost_usd);
+            let note = match (metrics.is_empty(), hub_note.is_empty()) {
+                (true, _) => hub_note,
+                (false, true) => metrics,
+                (false, false) => format!("{metrics} · {hub_note}"),
+            };
             // No title: an issue reads as `repo #N`; anything else has only its name.
             let (shown_title, shown_what) = if !title.is_empty() {
                 (title, what)
@@ -1592,7 +1669,7 @@ fn worker_rows(
                 ("", role) => role.to_string(),
                 _ => "testing".to_string(),
             };
-            let row = json!({
+            let mut row = json!({
                 "id": format!("{machine}/{key}"),
                 "title": shown_title,
                 "what": shown_what,
@@ -1603,16 +1680,24 @@ fn worker_rows(
                 "age_s": at.map(|a| when.secs_since(a)),
                 "reason": reason,
                 "since": since,
-                "note": hub_note,
+                "note": note,
                 "links": links,
                 "details": pairs(vec![
                     ("Task name on the machine", key.to_string()),
                     ("State on the machine", crate::status::display_status(status).to_string()),
                     ("Provider", provider),
                     ("Why this provider", s(t, "route_reason").to_string()),
+                    ("Duration", elapsed_s.map(span_text).unwrap_or_default()),
+                    ("Tokens", tokens.map(tokens_text).unwrap_or_default()),
+                    ("Cost", cost_usd.map(cost_text).unwrap_or_default()),
                     ("Last change", at.map(|a| when.stamp(a)).unwrap_or_default()),
                 ]),
             });
+            if finished {
+                row["elapsed_s"] = json!(elapsed_s);
+                row["tokens"] = json!(tokens);
+                row["cost_usd"] = json!(cost_usd);
+            }
             if recent_failure {
                 out.stuck.push(row.clone());
             }

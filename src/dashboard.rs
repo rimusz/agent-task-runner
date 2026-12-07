@@ -1051,7 +1051,7 @@ fn format_span(start: &str, end: &str) -> String {
     secs_human((b - a).as_secs().unsigned_abs())
 }
 
-fn secs_human(secs: u64) -> String {
+pub(crate) fn secs_human(secs: u64) -> String {
     if secs < 60 {
         return format!("{secs}s");
     }
