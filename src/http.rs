@@ -1271,6 +1271,64 @@ token_file = "{token}"
         assert!(s.hub_view.snapshot()["gone"].error.contains("GET http://"));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hub_json_falls_back_to_hub_heartbeats_for_unreachable_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/status", l.local_addr().unwrap())
+        };
+        let extra = format!(
+            "[hub]\nenabled = true\n[[worker]]\nname = \"rsmbp\"\nstatus_url = \"{gone}\"\nwindow = \"05:00-17:00\"\ndrain = true\n"
+        );
+        let s = shared(dir.path(), &extra);
+        s.db.hub_record_heartbeat(&crate::db::HubHeartbeat {
+            worker: "rsmbp".into(),
+            at: "2026-12-05T16:50:00Z".into(),
+            version: "0.1.77".into(),
+            interval_secs: 30,
+            running: 0,
+            queued: 0,
+            detail: json!({
+                "slots": {
+                    "coding": {"inflight": 0, "max": 1},
+                    "testing": {"inflight": 0, "max": 1},
+                    "total": {"inflight": 0, "max": 1},
+                }
+            })
+            .to_string(),
+            last_event: String::new(),
+            last_event_at: String::new(),
+            reports: 1,
+        })
+        .unwrap();
+        let base = listen(s).await;
+        let hub: serde_json::Value = tokio::task::spawn_blocking(move || {
+            ureq::get(&format!("{base}/hub.json"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let rsmbp = hub["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "rsmbp")
+            .unwrap();
+        assert_eq!(rsmbp["word"], "Down");
+        assert_eq!(rsmbp["heartbeat"]["source"], "push");
+        assert!(rsmbp["push_heartbeat"]["text"].is_string());
+        assert!(rsmbp["status_read"].is_null());
+        assert_eq!(rsmbp["version"], "0.1.77");
+        assert_eq!(rsmbp["drain"], true);
+        assert_eq!(rsmbp["window"], "05:00-17:00");
+        assert_eq!(rsmbp["slots"]["last_known"], true);
+        assert_eq!(rsmbp["slots"]["rows"][0]["name"], "coding");
+    }
+
     /// #242: a worker serves its own small page to this machine, 404s the
     /// full page, and keeps what the hub reads.
     #[tokio::test(flavor = "multi_thread")]
