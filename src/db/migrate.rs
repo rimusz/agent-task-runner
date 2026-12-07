@@ -753,6 +753,17 @@ impl Db {
                 at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_hub_events_issue ON hub_events(repo, issue, id);
+            -- One row per worker per status poll: load and memory over time
+            -- for the dashboard cards. Extra table, pruned to 7 days on write.
+            CREATE TABLE IF NOT EXISTS hub_worker_samples (
+                worker TEXT NOT NULL,
+                at TEXT NOT NULL,
+                load_per_core REAL NOT NULL,
+                mem_avail_mb INTEGER,
+                mem_free_pct REAL,
+                slots_json TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (worker, at)
+            );
             "#,
         )?;
         // One owner task per pool worktree. Released when that task is no

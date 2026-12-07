@@ -396,6 +396,19 @@ pub struct TaskReportRow {
     pub last_run: i64,
 }
 
+/// One status-poll reading of a worker's load and memory (`hub_worker_samples`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HubWorkerSample {
+    pub worker: String,
+    /// RFC 3339, whole seconds.
+    pub at: String,
+    pub load_per_core: f64,
+    pub mem_avail_mb: Option<i64>,
+    pub mem_free_pct: Option<f64>,
+    /// Slots by class at that moment, as JSON (`{"coding":[used,max],..}`).
+    pub slots_json: String,
+}
+
 /// The last report one worker pushed to this hub (`POST /hub/report`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HubHeartbeat {

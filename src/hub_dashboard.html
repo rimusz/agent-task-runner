@@ -112,6 +112,12 @@ h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .facts { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.machine .spark { margin: 10px 0 0; }
+.machine .spark svg { width: 100%; height: 56px; display: block; }
+.machine .spark .line { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.machine .spark .gate { fill: none; stroke: var(--warning); stroke-width: 1; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.machine .spark .fill { fill: var(--accent); opacity: .18; stroke: none; }
+.machine .spark .cap { display: flex; justify-content: space-between; color: var(--muted); font-size: .8rem; }
 .machine .now { margin: 10px 0 0; padding: 10px 0 0; border-top: 1px solid var(--hairline); }
 .machine .now ul { margin: 4px 0 0; padding: 0 0 0 1.1em; }
 .machine .now li { overflow-wrap: anywhere; }
@@ -235,6 +241,29 @@ function hero(o, lost) {
     "</div>";
 }
 
+// 24 h load line (dashed max_load gate) and memory-free fill, from w.history.
+function spark(h) {
+  if (!h || !h.load || h.load.length < 2) return "";
+  const W = 300, H = 56, span = Math.max(1, h.to - h.from);
+  const x = t => ((t - h.from) / span * W).toFixed(1);
+  const top = Math.max(0.1, h.max_load || 0, ...h.load.map(p => p[1])) * 1.1;
+  const y = v => (H - Math.min(v, top) / top * (H - 2) - 1).toFixed(1);
+  const pts = a => a.map(p => x(p[0]) + "," + y(p[1])).join(" ");
+  const last = h.load[h.load.length - 1][1];
+  let svg = '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" role="img" aria-label="Load per core over 24 hours">';
+  if (h.memory && h.memory.length > 1) {
+    const ym = v => (H - v / 100 * (H - 2) - 1).toFixed(1);
+    const m = h.memory.map(p => x(p[0]) + "," + ym(p[1])).join(" ");
+    svg += '<polygon class="fill" points="' + x(h.memory[0][0]) + "," + H + " " + m + " " +
+      x(h.memory[h.memory.length - 1][0]) + "," + H + '"/>';
+  }
+  if (h.max_load > 0) svg += '<polyline class="gate" points="0,' + y(h.max_load) + " " + W + "," + y(h.max_load) + '"/>';
+  svg += '<polyline class="line" points="' + pts(h.load) + '"/></svg>';
+  const mem = h.memory && h.memory.length ? Math.round(h.memory[h.memory.length - 1][1]) + "% memory free" : "";
+  return '<div class="spark">' + svg + '<div class="cap"><span>Load per core, 24 h' +
+    (h.max_load > 0 ? " (dashed: limit " + h.max_load + ")" : "") + " · now " + last + "</span><span>" + esc(mem) + "</span></div></div>";
+}
+
 function machine(w) {
   const hb = w.heartbeat;
   const run = w.running || [];
@@ -258,7 +287,7 @@ function machine(w) {
     (w.cpu ? "<dt>CPU load</dt><dd>" + esc(w.cpu) + "</dd>" : "") +
     (w.memory ? "<dt>Memory</dt><dd>" + esc(w.memory) + "</dd>" : "") +
     (w.lists ? "<dt>Shared lists</dt><dd>" + (w.lists.level === "warn" ? '<span class="state">' + mark("warn") + "</span> " : "") + esc(w.lists.text) + "</dd>" : "") +
-    "</dl>" + now +
+    "</dl>" + spark(w.history) + now +
     details("machine/" + w.name, "Details",
       kv((hb ? [["Last heartbeat at", hb.at]] : []).concat(
         ((w.slots && w.slots.rows) || []).map(r => ["Slots for " + r.name, r.free + " of " + r.max + " free"]),
