@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The state db schema this binary reads and writes (`PRAGMA user_version`).
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 /// The global flag that opens a newer db read-only.
 pub const ALLOW_NEWER_FLAG: &str = "--allow-newer-db";

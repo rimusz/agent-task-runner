@@ -288,6 +288,14 @@ pub struct ProviderRunStats {
     pub cost_usd: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderDayRunStats {
+    pub day: String,
+    pub provider: String,
+    pub runs: i64,
+    pub successes: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct EventRow {
     pub run_id: i64,
@@ -409,6 +417,22 @@ pub struct QuotaSample {
     pub resets_at: String,
     /// RFC 3339, the hub's clock.
     pub at: String,
+}
+
+/// One day of one provider on one worker, as the hub rolls it up (#316).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HubUsageDay {
+    pub worker: String,
+    pub provider: String,
+    pub day: String,
+    pub kind: String,
+    pub runs: i64,
+    pub successes: i64,
+    pub input: i64,
+    pub cached: i64,
+    pub cache_write: i64,
+    pub output: i64,
+    pub cost_usd: Option<f64>,
 }
 
 /// The last report one worker pushed to this hub (`POST /hub/report`).

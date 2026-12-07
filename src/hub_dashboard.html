@@ -56,7 +56,7 @@ body {
 }
 a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
 a:hover { text-decoration-color: var(--ink); }
-.page { max-width: 1080px; margin: 0 auto; padding: 16px 16px 48px; }
+.page { max-width: 1320px; margin: 0 auto; padding: 16px 20px 48px; }
 .top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 12px; }
 .top h1 { font-size: 1.05rem; font-weight: 650; margin: 0; }
 .top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 auto; }
@@ -105,16 +105,59 @@ h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .hero li { display: flex; gap: 8px; align-items: baseline; margin: 4px 0; }
 .hero li .mark { font-size: .7rem; width: 1.3em; height: 1.3em; margin: 0; position: relative; top: 1px; }
 
-.machines { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.machines { display: grid; grid-template-columns: 1fr; gap: 12px; }
+.machine {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.9fr) minmax(300px, 1.15fr) minmax(340px, 1.45fr);
+  gap: 0; padding: 0;
+  border-left: 6px solid var(--muted);
+  overflow: hidden;
+}
+.machine.ok { border-left-color: var(--good); }
+.machine.warn { border-left-color: var(--warning); }
+.machine.fail { border-left-color: var(--critical); }
+.machine.info { border-left-color: var(--accent); }
+.machine.muted { border-left-color: var(--muted); }
+.machine > div { padding: 14px 16px; min-width: 0; }
+.machine > div + div { border-left: 1px solid var(--hairline); }
+@media (max-width: 980px) {
+  .machine { grid-template-columns: 1fr; }
+  .machine > div + div { border-left: 0; border-top: 1px solid var(--hairline); }
+}
 .machine .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.machine .name { font-size: 1.1rem; font-weight: 650; overflow-wrap: anywhere; }
-.machine .note { color: var(--ink-2); margin: 2px 0 10px; }
-.facts { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; }
+.machine .name { font-size: 1.15rem; font-weight: 700; overflow-wrap: anywhere; }
+.machine .sub { color: var(--ink-2); font-size: .86rem; margin: 2px 0 8px; overflow-wrap: anywhere; }
+.machine .note { color: var(--ink-2); font-size: .86rem; margin: 0 0 8px; overflow-wrap: anywhere; }
+.facts { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: .88rem; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.machine .now { margin: 10px 0 0; padding: 10px 0 0; border-top: 1px solid var(--hairline); }
-.machine .now ul { margin: 4px 0 0; padding: 0 0 0 1.1em; }
-.machine .now li { overflow-wrap: anywhere; }
+.down-err { margin-top: 8px; font-size: .85rem; color: var(--ink-2); display: flex; gap: 6px; align-items: baseline; overflow-wrap: anywhere; }
+.badge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; font-size: .82rem; color: var(--ink-2); }
+.col-title { color: var(--muted); font-size: .78rem; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; margin: 0 0 6px; }
+.gauge { display: grid; grid-template-columns: 4.6rem minmax(60px, 1fr) auto; gap: 4px 10px; align-items: center; font-size: .88rem; margin: 4px 0 6px; }
+.gauge .gtrack { position: relative; height: 8px; border-radius: 4px; --fill: var(--accent); background: color-mix(in srgb, var(--fill) 20%, var(--surface)); overflow: hidden; }
+.gauge .gtrack.ok { --fill: var(--accent); }
+.gauge .gtrack.warn { --fill: var(--warning); }
+.gauge .gtrack.fail { --fill: var(--critical); }
+.gauge .gfill { display: block; height: 100%; border-radius: 4px; background: var(--fill); min-width: 2px; }
+.gauge .gate { position: absolute; top: 0; bottom: 0; width: 0; border-left: 2px dashed var(--critical); opacity: .75; }
+.gauge .fig { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; text-align: right; }
+.cap-note { font-size: .84rem; color: var(--muted); margin: 2px 0 10px; }
+.slots { display: grid; grid-template-columns: 4.6rem 1fr; gap: 6px 10px; align-items: center; font-size: .88rem; }
+.pips { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.pip { width: 24px; height: 13px; border-radius: 4px; border: 1.5px solid var(--accent); display: inline-block; flex: none; }
+.pip.used { background: var(--accent); }
+.pip.last-known { border-style: dashed; border-color: var(--muted); }
+.pips .t { margin-left: 4px; color: var(--ink-2); font-variant-numeric: tabular-nums; font-size: .86rem; }
+.livebox { background: color-mix(in srgb, var(--accent) 7%, var(--surface)); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--surface)); border-radius: 8px; padding: 7px 10px; margin-bottom: 8px; }
+.livebox .lhead { font-weight: 600; display: flex; gap: 6px; align-items: baseline; overflow-wrap: anywhere; }
+.livebox .lmeta { font-size: .85rem; color: var(--ink-2); margin-top: 2px; overflow-wrap: anywhere; }
+.wtask { display: grid; grid-template-columns: 1.3em minmax(0, 1fr) auto; gap: 2px 8px; padding: 6px 0; border-top: 1px solid var(--hairline); font-size: .88rem; align-items: baseline; }
+.wtask:first-of-type { border-top: 0; padding-top: 2px; }
+.wtask .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wtask .m { color: var(--muted); white-space: nowrap; font-size: .82rem; font-variant-numeric: tabular-nums; }
+.wtask .why { grid-column: 2 / -1; color: var(--ink-2); font-size: .82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtask .why.fail { color: var(--critical); }
 
 details { margin-top: 8px; }
 summary { cursor: pointer; color: var(--muted); font-size: .88rem; width: fit-content; min-height: 28px; display: flex; align-items: center; gap: 4px; list-style: none; }
@@ -127,18 +170,21 @@ summary:hover { color: var(--ink); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 
 .group { padding: 0; overflow: hidden; }
-.group .empty { padding: 12px 16px; color: var(--muted); }
-.task { padding: 12px 16px; border-top: 1px solid var(--hairline); }
-.task:first-child { border-top: 0; }
-.task .line1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
-.task .title { font-weight: 600; overflow-wrap: anywhere; flex: 1 1 14rem; min-width: 0; }
-.task .where { color: var(--ink-2); font-size: .88rem; white-space: nowrap; }
-.task .what { color: var(--muted); font-size: .88rem; }
-.task .reason { margin: 2px 0 0; overflow-wrap: anywhere; }
-.task .extra { color: var(--ink-2); font-size: .88rem; margin: 2px 0 0; overflow-wrap: anywhere; }
-.task .links { font-size: .88rem; margin: 4px 0 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.group .empty, .work .empty { padding: 12px 16px; color: var(--muted); }
 .more { padding: 10px 16px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: .88rem; }
 .stuck-on { border-color: var(--critical); }
+.work { padding: 0; overflow: hidden; }
+.work .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 16px; border-bottom: 1px solid var(--hairline); }
+.work .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.work button, .work select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 10px; min-height: 30px; cursor: pointer; }
+.work button[aria-selected="true"], .work button.on { border-color: var(--accent); font-weight: 650; }
+.work .count { margin-left: 6px; color: var(--muted); font-weight: 400; }
+.work .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; align-items: center; }
+.work .scroll { overflow-x: auto; }
+.work table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.work th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; white-space: nowrap; }
+.work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: anywhere; }
+.work td.nowrap { white-space: nowrap; }
 
 /* Meter list: a name, a bar and a figure per row. The fill carries the level,
    the track is a lighter step of the same colour. */
@@ -157,6 +203,10 @@ summary:hover { color: var(--ink); }
 @media (max-width: 560px) {
   .meter { grid-template-columns: 1fr auto; }
   .meter .track { grid-column: 1 / -1; grid-row: 2; }
+  .gauge { grid-template-columns: 1fr auto; }
+  .gauge .gtrack { grid-column: 1 / -1; grid-row: 2; }
+  .wtask { grid-template-columns: 1.3em minmax(0, 1fr); }
+  .wtask .m { grid-column: 2; }
   .hero .headline { font-size: 1.35rem; }
   .page { padding: 12px 12px 40px; }
 }
@@ -170,8 +220,36 @@ pre {
 .events li { padding: 6px 0; border-top: 1px solid var(--hairline); overflow-wrap: anywhere; }
 .events li:first-child { border-top: 0; }
 footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
-.stale .machines, .stale .tasks, .stale .meters { opacity: .55; }
-.trend{display:inline-flex;align-items:center;gap:4px;margin-left:8px;color:var(--ink2,#666)}
+.stale .kpis, .stale .machines, .stale .tasks, .stale .meters, .stale .usage { opacity: .55; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+.seg button { font: inherit; font-size: .85rem; color: var(--ink-2); background: var(--surface); border: 0; padding: 4px 12px; min-height: 32px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; font-weight: 650; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 12px 0 0; }
+.kpi { padding: 10px 14px; }
+.kpi .k { color: var(--muted); font-size: .85rem; }
+.kpi .v { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.kpi .s { color: var(--ink-2); font-size: .82rem; }
+.usage .chartbox { padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
+.chart { display: flex; align-items: flex-end; gap: 2px; height: 150px; border-bottom: 1px solid var(--hairline); }
+.chart .day { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column-reverse; cursor: default; }
+.chart .day i { display: block; width: 100%; }
+.chart .day:hover, .chart .day:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.axis { display: flex; justify-content: space-between; color: var(--muted); font-size: .8rem; margin-top: 2px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: .85rem; color: var(--ink-2); }
+.legend .sw, .pname .sw { display: inline-block; width: .8em; height: .8em; border-radius: 2px; margin-right: 5px; background: var(--c); }
+.usage table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+.usage th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 8px; white-space: nowrap; }
+.usage td { padding: 4px 8px; border-top: 1px solid var(--hairline); font-variant-numeric: tabular-nums; }
+.usage .scroll { overflow-x: auto; }
+.phead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.prov .mini { display: flex; align-items: flex-end; gap: 1px; height: 22px; width: 90px; }
+.prov .mini i { flex: 1 1 0; background: var(--c); min-height: 1px; }
+.prov .totals { color: var(--ink-2); font-size: .88rem; }
+.meter.stale { --fill: var(--warning); }
+.meter.stale .track { background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--warning) 25%, var(--surface)) 0 4px, var(--surface) 4px 8px); }
+.meter.stale .fill { opacity: .35; }
+.trend { color: var(--muted); font-size: .82rem; margin: 6px 0 0; }
+.meter .trend { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 0 8px; color: var(--ink-2); font-size: inherit; vertical-align: middle; }
 </style>
 </head>
 <body>
@@ -179,6 +257,10 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <div class="top">
     <h1>atr hub</h1>
     <span class="when" id="when">loading…</span>
+    <span class="seg" id="range" role="group" aria-label="Range for the whole page">
+      <button type="button" data-range="7" aria-pressed="true">7 days</button>
+      <button type="button" data-range="30" aria-pressed="false">30 days</button>
+    </span>
     <button class="theme" id="theme" type="button" title="Switch between light and dark">Theme: auto</button>
   </div>
   <section class="card hero" id="hero" aria-live="polite">
@@ -186,13 +268,16 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
     <div><p class="headline">Loading…</p></div>
   </section>
 
-  <h2>Machines</h2>
+  <section class="kpis" id="kpis" aria-label="Totals for the chosen range"></section>
+
+  <h2>Work</h2>
+  <section class="card work" id="tasks"></section>
+
+  <h2>Usage by provider <span class="count muted" id="usage-range"></span></h2>
+  <section class="card group meters usage" id="usage"></section>
+
+  <h2>Machines<span class="count" id="machines-count"></span></h2>
   <div class="machines" id="machines"></div>
-
-  <div class="tasks" id="tasks"></div>
-
-  <h2>Provider usage</h2>
-  <section class="card group meters" id="usage"></section>
 
   <h2>Behind the scenes</h2>
   <section class="card" id="behind"></section>
@@ -236,74 +321,314 @@ function hero(o, lost) {
     "</div>";
 }
 
+function gauge(label, pct, lvl, fig, title, gatePct) {
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  const l = lvl === "fail" || lvl === "warn" ? lvl : "ok";
+  const gate = gatePct > 0 && gatePct <= 100
+    ? '<span class="gate" style="left:' + gatePct.toFixed(0) + '%"></span>'
+    : "";
+  return '<div class="gauge"' + (title ? ' title="' + esc(title) + '"' : "") + ">" +
+    '<span class="muted">' + esc(label) + "</span>" +
+    '<span class="gtrack ' + l + '"><span class="gfill" style="width:' + p + '%"></span>' + gate + "</span>" +
+    '<span class="fig">' + esc(fig) + "</span></div>";
+}
+
+function slotPips(slots) {
+  if (!slots) return "";
+  const rows = slots.rows || [];
+  if (!rows.length) {
+    return slots.text ? '<div class="small ink2">' + esc(slots.text) + "</div>" : "";
+  }
+  const lk = !!slots.last_known;
+  return '<div class="slots">' + rows.map(r => {
+    const used = Math.max(0, Number(r.used) || 0);
+    const max = Math.max(0, Number(r.max) || 0);
+    const shown = Math.min(max, 16);
+    let pips = "";
+    for (let i = 0; i < shown; i++) {
+      pips += '<span class="pip' + (lk ? " last-known" : (i < used ? " used" : "")) + '"></span>';
+    }
+    const txt = lk ? ("max " + max) : (used + " of " + max + " used");
+    return '<span class="muted">' + esc(r.name) + '</span><span class="pips">' + pips +
+      '<span class="t">' + esc(txt) + "</span></span>";
+  }).join("") + "</div>";
+}
+
 function machine(w) {
   const hb = w.heartbeat;
-  const run = w.running || [];
-  const more = (w.running_total || 0) - run.length;
-  let now = "";
-  if (w.state !== "down" && w.state !== "off") {
-    now = '<div class="now"><span class="muted">Running now</span>' +
-      (run.length
-        ? "<ul>" + run.map(r => "<li>" + (r.url ? link({url: r.url, text: r.title}) : esc(r.title)) +
-            (r.since ? ' <span class="muted">for ' + esc(r.since) + "</span>" : "") + "</li>").join("") +
-            (more > 0 ? '<li class="muted">and ' + more + " more</li>" : "") + "</ul>"
-        : '<div class="ink2">nothing</div>') + "</div>";
+  const push = w.push_heartbeat;
+  const pull = w.status_read;
+  const subParts = [
+    w.hardware || "",
+    w.window ? ("daytime " + w.window) : "",
+    w.drain ? "draining" : "",
+  ].filter(Boolean);
+  let hbHtml = "never";
+  if (push) {
+    hbHtml = '<span title="' + esc(push.at) + '">' + esc(push.text) + '</span> <span class="muted">(push)</span>' +
+      ((w.state === "down" || push.stale) ? ' · <span class="muted">' + esc(push.at) + "</span>" : "") +
+      (push.stale ? '<span class="badge">' + mark("warn") + "stale</span>" : "");
+  } else if (hb) {
+    hbHtml = '<span title="' + esc(hb.at) + '">' + esc(hb.text) + "</span>";
   }
-  return '<section class="card machine">' +
+  let readHtml = push ? "never since hub restart" : "never";
+  if (pull) {
+    readHtml = '<span title="' + esc(pull.at) + '">' + esc(pull.text) + "</span>";
+  }
+  const verHtml = esc(w.version || "") +
+    (w.version_behind ? '<span class="badge">' + mark("warn") + "behind hub</span>" : "");
+  const ident = "<div>" +
     '<div class="head"><span class="name">' + esc(w.name) + "</span>" +
     '<span class="state">' + mark(w.level) + esc(w.word) + "</span></div>" +
-    '<div class="note">' + esc(w.note) + "</div>" +
+    (subParts.length ? '<div class="sub">' + esc(subParts.join(" · ")) + "</div>" : "") +
+    (w.state !== "up" && w.note ? '<div class="note">' + esc(w.note) + "</div>" : "") +
     '<dl class="facts">' +
-    "<dt>Last heartbeat</dt><dd>" + (hb ? '<span title="' + esc(hb.at) + '">' + esc(hb.text) + "</span>" : "never") + "</dd>" +
-    (w.slots ? "<dt>Free slots</dt><dd>" + esc(w.slots.text) + "</dd>" : "") +
-    (w.cpu ? "<dt>CPU load</dt><dd>" + esc(w.cpu) + "</dd>" : "") +
-    (w.memory ? "<dt>Memory</dt><dd>" + esc(w.memory) + "</dd>" : "") +
+    "<dt>Heartbeat</dt><dd>" + hbHtml + "</dd>" +
+    "<dt>/status read</dt><dd>" + readHtml + "</dd>" +
+    (w.version ? "<dt>atr</dt><dd>" + verHtml + "</dd>" : "") +
+    (w.capabilities ? "<dt>Can test</dt><dd>" + esc(w.capabilities) + "</dd>" : "") +
+    (w.disk ? "<dt>Disk</dt><dd>" + esc(w.disk) + "</dd>" : "") +
     (w.lists ? "<dt>Shared lists</dt><dd>" + (w.lists.level === "warn" ? '<span class="state">' + mark("warn") + "</span> " : "") + esc(w.lists.text) + "</dd>" : "") +
-    "</dl>" + now +
+    "</dl>" +
+    (w.error && w.state === "down" ? '<div class="down-err">' + mark("fail") + "<span>" + esc(w.error) + "</span></div>" : "") +
     details("machine/" + w.name, "Details",
-      kv((hb ? [["Last heartbeat at", hb.at]] : []).concat(
-        ((w.slots && w.slots.rows) || []).map(r => ["Slots for " + r.name, r.free + " of " + r.max + " free"]),
-        w.details || []))) +
-    "</section>";
-}
-
-function task(t) {
-  return '<div class="task">' +
-    '<div class="line1"><span class="title">' + esc(t.title) + "</span>" +
-    (t.machine ? '<span class="where">on ' + esc(t.machine) + "</span>" : "") +
-    (t.since ? '<span class="where muted">' + esc(t.since) + "</span>" : "") + "</div>" +
-    (t.what ? '<div class="what">' + esc(t.what) + "</div>" : "") +
-    '<div class="reason">' + esc(t.reason) + "</div>" +
-    (t.note ? '<div class="extra">' + esc(t.note) + "</div>" : "") +
-    ((t.links || []).length ? '<div class="links">' + t.links.map(link).join("") + "</div>" : "") +
-    details("task/" + t.id, "Details", kv(t.details)) +
+      kv((push ? [["Last push heartbeat", push.at]] : [])
+        .concat(pull ? [["Last /status read", pull.at]] : [])
+        .concat(!push && !pull && hb ? [["Last heartbeat at", hb.at]] : [])
+        .concat(((w.slots && w.slots.rows) || []).map(r => [
+          "Slots for " + r.name,
+          (w.slots && w.slots.last_known) ? ("last known max " + r.max) : (r.free + " of " + r.max + " free"),
+        ]))
+        .concat(w.details || []))) +
     "</div>";
+
+  const c = w.compute;
+  let capBody = "";
+  if (c) {
+    const loadPct = Math.round((Number(c.load_per_core) || 0) * 100);
+    const gatePct = (Number(c.max_load) > 0 && Number(c.max_load) <= 1) ? Number(c.max_load) * 100 : 0;
+    capBody += gauge("Load", loadPct, c.load_level, c.load_text || w.cpu || "", "", gatePct);
+    if (c.mem_used_pct != null) {
+      capBody += gauge("Memory", c.mem_used_pct, c.mem_level, c.mem_text || w.memory || "", c.mem_note || "", 0);
+    }
+    const notes = [
+      c.mem_note || "",
+      Number(c.max_load) > 0 ? ("load gate " + Number(c.max_load).toFixed(2) + "/core") : "",
+    ].filter(Boolean);
+    if (notes.length) {
+      capBody += '<div class="cap-note">' + esc(notes.join(" · ")) + "</div>";
+    }
+  } else {
+    capBody += '<div class="cap-note">' +
+      ((w.slots && w.slots.last_known) ? "No live numbers: last known slot sizes below." : "No live numbers.") +
+      "</div>";
+  }
+  const cap = '<div><div class="col-title">Capacity</div>' + capBody + slotPips(w.slots) + "</div>";
+
+  const run = w.running || [];
+  const more = (w.running_total || 0) - run.length;
+  const idleWord = w.state === "down" ? "unreachable" : w.state === "resting" ? "off hours" : w.state === "off" ? "turned off" : "idle";
+  const nowHtml = run.length
+    ? run.map(r => {
+        const meta = [r.what, r.provider, r.class, r.since].filter(Boolean).join(" · ");
+        return '<div class="livebox"><div class="lhead">' + mark("info") + "<span>" +
+          (r.url ? link({url: r.url, text: r.title}) : esc(r.title)) + "</span></div>" +
+          (meta ? '<div class="lmeta">' + esc(meta) + "</div>" : "") +
+          (r.progress ? '<div class="lmeta">' + esc(r.progress) + "</div>" : "") +
+          "</div>";
+      }).join("") + (more > 0 ? '<div class="small muted" style="margin-bottom:8px">and ' + more + " more running</div>" : "")
+    : '<div class="ink2 small" style="margin-bottom:10px">' + esc(idleWord) + "</div>";
+
+  const recent = w.recent || [];
+  const recentHtml = recent.length
+    ? recent.map(t => {
+        const title = t.url ? link({url: t.url, text: t.title}) : esc(t.title);
+        const right = [t.provider, t.when].filter(Boolean).join(" · ");
+        const sub = [
+          t.what ? esc(t.what) : "",
+          t.pr_url ? link({url: t.pr_url, text: t.pr_text || "PR"}) : "",
+          t.why ? esc(t.why) : "",
+        ].filter(Boolean).join(" · ");
+        return '<div class="wtask">' + mark(t.level) +
+          '<span class="t" title="' + esc(t.title) + '">' + title + "</span>" +
+          '<span class="m">' + esc(right) + "</span>" +
+          (sub ? '<span class="why' + (t.level === "fail" ? " fail" : "") + '">' + sub + "</span>" : "") +
+          "</div>";
+      }).join("")
+    : '<div class="muted small">No recent finished tasks.</div>';
+
+  const work = '<div><div class="col-title">Now</div>' + nowHtml +
+    '<div class="col-title">Recent</div>' + recentHtml + "</div>";
+  const lvl = w.level === "ok" || w.level === "warn" || w.level === "fail" || w.level === "info" ? w.level : "muted";
+  return '<section class="card machine ' + lvl + '">' + ident + cap + work + "</section>";
 }
 
-const GROUPS = [
+// Work tabs. The tab, the 7/30 day range and the filters are kept between
+// refreshes. The helpers below take the data and a state and return rows, so
+// they hold no page state of their own.
+const TABS = [
   ["running", "Running", "Nothing is running."],
   ["waiting", "Waiting", "Nothing is waiting."],
   ["held", "Held", "Nothing is on hold."],
-  ["stuck", "Stuck", "Nothing is stuck."],
+  ["failed", "Failed", "Nothing failed in this period."],
   ["done", "Done today", "Nothing has finished today yet."],
 ];
+const work = {tab: "running", days: 7, machine: "", provider: "", repo: ""};
+function tabGroup(t, tab, days) {
+  return t[tab === "failed" ? "failed_" + (days === 30 ? 30 : 7) + "d" : tab] || {rows: [], total: 0};
+}
+function providerName(r) { return String(r.provider || "").split(" / ")[0]; }
+function matches(r, f) {
+  return (!f.machine || r.machine === f.machine) &&
+    (!f.provider || providerName(r) === f.provider) &&
+    (!f.repo || r.repo === f.repo);
+}
+function workRows(t, st) {
+  return (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
+}
+function filterValues(t, field) {
+  const seen = new Set();
+  TABS.forEach(([k]) => (tabGroup(t, k, 30).rows || []).forEach(r => {
+    const v = field === "provider" ? providerName(r) : r[field];
+    if (v) seen.add(v);
+  }));
+  return [...seen].sort();
+}
+function select(field, label, values, cur) {
+  return '<select data-filter="' + field + '" aria-label="' + esc(label) + '"><option value="">' + esc(label) + "</option>" +
+    values.map(v => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(v) + "</option>").join("") +
+    "</select>";
+}
+function workRow(r) {
+  const links = (r.links || []).map(link).join(" · ");
+  return "<tr><td>" + esc(r.machine || "–") + "</td>" +
+    '<td class="nowrap">' + (r.what ? esc(r.what) : "") + (links ? '<div class="small">' + links + "</div>" : "") + "</td>" +
+    "<td>" + esc(r.title) + "</td>" +
+    "<td>" + esc(r.provider || "–") + "</td>" +
+    "<td>" + esc(r.class || "–") + "</td>" +
+    '<td class="nowrap">' + esc(r.since || "") + "</td>" +
+    "<td>" + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
+}
 function tasks(t) {
-  return GROUPS.map(([key, title, none]) => {
-    const g = t[key] || {rows: [], total: 0};
-    const rows = g.rows || [];
-    const hidden = (g.total || 0) - rows.length;
-    let extra = "";
-    if (hidden > 0) extra += '<div class="more">and ' + hidden + " more</div>";
-    if (key === "stuck" && t.older_failed) {
-      extra += '<div class="more">' + t.older_failed + " older failed task" + (t.older_failed === 1 ? " is" : "s are") +
-        " not listed (more than a day old).</div>";
-    }
-    return '<h2 id="' + key + '">' + esc(title) + '<span class="count">' + (g.total || 0) + "</span></h2>" +
-      '<section class="card group' + (key === "stuck" && rows.length ? " stuck-on" : "") + '">' +
-      (rows.length ? rows.map(task).join("") : '<div class="empty">' + esc(none) + "</div>") + extra + "</section>";
+  const tabs = TABS.map(([key, title]) => {
+    const g = tabGroup(t, key, work.days);
+    const label = key === "failed" ? "Failed · " + work.days + " d" : title;
+    return '<button type="button" role="tab" data-tab="' + key + '" aria-selected="' + (work.tab === key) + '">' +
+      esc(label) + '<span class="count">' + (g.total || 0) + "</span></button>";
   }).join("");
+  const g = tabGroup(t, work.tab, work.days);
+  const rows = workRows(t, work);
+  const hidden = (g.total || 0) - (g.rows || []).length;
+  const none = (TABS.find(x => x[0] === work.tab) || [])[2];
+  return '<div class="bar"><div class="tabs" role="tablist">' + tabs + "</div>" +
+    '<div class="filters">' +
+    select("machine", "All machines", filterValues(t, "machine"), work.machine) +
+    select("provider", "All providers", filterValues(t, "provider"), work.provider) +
+    select("repo", "All repos", filterValues(t, "repo"), work.repo) + "</div></div>" +
+    (rows.length
+      ? '<div class="scroll"><table><thead><tr><th>Machine</th><th>Task</th><th>Title</th><th>Provider</th><th>Class</th><th>' +
+        esc(work.tab === "failed" ? "Failed" : work.tab === "done" ? "Finished" : work.tab === "running" ? "For" : "Waiting") +
+        "</th><th>Reason</th></tr></thead><tbody>" + rows.map(workRow).join("") + "</tbody></table></div>"
+      : '<div class="empty">' + esc(none) + "</div>") +
+    (hidden > 0 ? '<div class="more">and ' + hidden + " more</div>" : "");
 }
 
+// BEGIN usage helpers (pure; tested under node by src/hub/dash/tests.rs)
+const PALETTE = ["#2a78d6", "#e08a1e", "#1aa37a", "#9a5bd1", "#d03b6e", "#5f6b7a", "#b0a21b", "#2aa5b8"];
+function cellTokens(c) {
+  return (c.input || 0) + (c.cached || 0) + (c.cache_write || 0) + (c.output || 0);
+}
+// Cached tokens over everything read: null when nothing was read.
+function cacheHit(c) {
+  const all = (c.input || 0) + (c.cached || 0) + (c.cache_write || 0);
+  return all > 0 ? Math.round(100 * (c.cached || 0) / all) : null;
+}
+function addCells(list) {
+  const t = {runs: 0, successes: 0, input: 0, cached: 0, cache_write: 0, output: 0, cost_usd: null};
+  list.forEach(c => {
+    ["runs", "successes", "input", "cached", "cache_write", "output"].forEach(k => { t[k] += c[k] || 0; });
+    if (c.cost_usd != null) t.cost_usd = (t.cost_usd || 0) + c.cost_usd;
+  });
+  t.tokens = cellTokens(t);
+  return t;
+}
+// The last n cells of a by_day list (the list ends today).
+function lastDays(list, n) { return (list || []).slice(-n); }
+function providerTotals(p, n) { return addCells(lastDays(p.by_day, n)); }
+function historyTotals(h, n) {
+  return addCells(((h && h.providers) || []).flatMap(p => lastDays(p.by_day, n)));
+}
+// One entry per day in the range, with each provider's cell for that day.
+function dailySeries(h, n) {
+  const days = lastDays(h && h.days, n);
+  const provs = (h && h.providers) || [];
+  const total = ((h && h.days) || []).length;
+  return days.map((day, i) => {
+    const at = total - days.length + i;
+    const cells = provs.map(p => ({name: p.name, cell: (p.by_day || [])[at] || {}}));
+    return {day, cells, tokens: cells.reduce((a, c) => a + cellTokens(c.cell), 0)};
+  });
+}
+function fmtTok(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " B";
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e8 ? 0 : 2) + " M";
+  if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + " k";
+  return String(Math.round(n));
+}
+function fmtCost(c) { return c == null ? "no cost reported" : "$" + c.toFixed(2); }
+function hasHistory(h) { return !!(h && (h.providers || []).length && (h.days || []).length); }
+// END usage helpers
+
+function kpi(k, v, s) {
+  return '<div class="card kpi"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div><div class="s">' + esc(s) + "</div></div>";
+}
+function kpis(h, n) {
+  if (!hasHistory(h)) return kpi("Tokens · " + n + " d", "–", "no history yet") + kpi("Cost · " + n + " d", "–", "no history yet");
+  const t = historyTotals(h, n);
+  const hit = cacheHit(t);
+  return kpi("Tokens · " + n + " d", fmtTok(t.tokens), fmtTok(t.output) + " out") +
+    kpi("Cost · " + n + " d", t.cost_usd == null ? "–" : fmtCost(t.cost_usd), t.cost_usd == null ? "no cost reported" : "where a provider reports it") +
+    kpi("Runs · " + n + " d", String(t.runs), t.successes + " succeeded") +
+    kpi("Cache hit", hit == null ? "–" : hit + "%", "cached ÷ input read");
+}
+function colorOf(h, name) {
+  const i = ((h && h.providers) || []).findIndex(p => p.name === name);
+  return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
+}
+function dayTitle(d) {
+  return d.day + "\n" + d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
+    c.name + ": " + fmtTok((c.cell.input || 0) + (c.cell.cached || 0) + (c.cell.cache_write || 0)) + " in, " + fmtTok(c.cell.output) + " out, " + (c.cell.runs || 0) + " runs").join("\n");
+}
+function chart(h, n) {
+  const series = dailySeries(h, n);
+  const max = Math.max(1, ...series.map(d => d.tokens));
+  const bars = series.map(d => '<div class="day" tabindex="0" title="' + esc(dayTitle(d)) + '" aria-label="' + esc(dayTitle(d).replace(/\n/g, "; ")) + '">' +
+    d.cells.map(c => {
+      const t = cellTokens(c.cell);
+      return t ? '<i style="height:' + (100 * t / max).toFixed(2) + '%;background:' + colorOf(h, c.name) + '"></i>' : "";
+    }).join("") + "</div>").join("");
+  const first = series[0] ? series[0].day : "", last = series.length ? series[series.length - 1].day : "";
+  return '<div class="chart" role="img" aria-label="Tokens per day, stacked by provider">' + bars + "</div>" +
+    '<div class="axis"><span>' + esc(first) + "</span><span>peak " + esc(fmtTok(max)) + "/day</span><span>" + esc(last) + "</span></div>" +
+    '<div class="legend">' + ((h && h.providers) || []).map(p =>
+      '<span><span class="sw" style="--c:' + colorOf(h, p.name) + '"></span>' + esc(p.name) + "</span>").join("") + "</div>";
+}
+function tableView(h, n) {
+  const series = dailySeries(h, n).slice().reverse();
+  return '<div class="scroll"><table><thead><tr><th>Day</th><th>Provider</th><th>Runs</th><th>In</th><th>Out</th><th>Cached</th></tr></thead><tbody>' +
+    series.flatMap(d => d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
+      "<tr><td>" + esc(d.day) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok((c.cell.input || 0) + (c.cell.cache_write || 0)) +
+      "</td><td>" + fmtTok(c.cell.output) + "</td><td>" + fmtTok(c.cell.cached) + "</td></tr>")).join("") +
+    "</tbody></table></div>";
+}
+let usageView = "chart";
+function miniBars(h, p) {
+  const days = (p.by_day || []).slice(-30);
+  const max = Math.max(1, ...days.map(cellTokens));
+  return '<span class="mini" style="--c:' + colorOf(h, p.name) + '" title="30 days of tokens">' +
+    days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c) / max).toFixed(1) + '%"></i>').join("") + "</span>";
+}
 function trend(t) {
   if (!t || !(t.points || []).length || t.to <= t.from) return "";
   const W = 84, H = 18, span = t.to - t.from;
@@ -316,27 +641,53 @@ function trend(t) {
     '<polyline points="' + pts + '" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>' +
     '<span class="small ink2">7 d</span></span>';
 }
-
-function usage(u) {
+function meters(p) {
+  return (p.bars || []).map(b =>
+    '<div class="meter ' + (b.stale ? "stale" : esc(b.level)) + '" title="' + esc(b.label + ": " + b.pct + "%" + (b.stale ? " (stale read)" : " used") + (b.resets ? ", " + b.resets : "")) + '">' +
+    '<span class="label">' + esc(b.label) + "</span>" +
+    '<span class="track"><span class="fill" style="width:' + Math.max(0, Math.min(100, Number(b.pct) || 0)) + '%"></span></span>' +
+    '<span class="fig">' + esc(b.pct) + "%" + (b.stale ? " (old)" : " used") + "</span>" + trend(b.trend) +
+    '<span class="sub">' + (b.word ? '<span class="state small">' + mark(b.stale ? "warn" : b.level) + esc(b.word) + "</span>" : "") +
+    (b.resets ? "<span>" + esc(b.resets) + "</span>" : "") +
+    ((b.machines || []).length > 1 ? "<span>same on " + esc(b.machines.join(", ")) + "</span>" : "") +
+    "</span></div>").join("");
+}
+function usage(u, h, n) {
   const rows = u.rows || [];
-  let h = rows.map(p =>
-    '<div class="prov"><div class="pname">' + esc(p.provider) + "</div>" +
-    (p.note ? '<div class="small ink2">' + esc(p.note) + "</div>" : "") +
-    (p.bars || []).map(b =>
-      '<div class="meter ' + esc(b.level) + '" title="' + esc(b.label + ": " + b.pct + "% used" + (b.resets ? ", " + b.resets : "")) + '">' +
-      '<span class="label">' + esc(b.label) + "</span>" +
-      '<span class="track"><span class="fill" style="width:' + Math.max(0, Math.min(100, Number(b.pct) || 0)) + '%"></span></span>' +
-      '<span class="fig">' + esc(b.pct) + "% used</span>" + trend(b.trend) +
-      '<span class="sub">' + (b.word ? '<span class="state small">' + mark(b.level) + esc(b.word) + "</span>" : "") +
-      (b.resets ? "<span>" + esc(b.resets) + "</span>" : "") +
-      ((b.machines || []).length > 1 ? "<span>same on " + esc(b.machines.join(", ")) + "</span>" : "") +
-      "</span></div>").join("") +
-    "</div>").join("");
-  if (!rows.length) h += '<div class="empty">No machine reports usage numbers yet.</div>';
-  if ((u.no_numbers || []).length) {
-    h += '<div class="more">No usage numbers for: ' + esc(u.no_numbers.join(", ")) + ".</div>";
+  const hist = (h && h.providers) || [];
+  let out = "";
+  if (hasHistory(h)) {
+    out += '<div class="chartbox"><div class="phead"><span class="pname">Tokens per day</span>' +
+      '<span class="seg" style="margin-left:auto"><button type="button" data-view="chart" aria-pressed="' + (usageView === "chart") + '">Chart</button>' +
+      '<button type="button" data-view="table" aria-pressed="' + (usageView === "table") + '">Table</button></span></div>' +
+      (usageView === "table" ? tableView(h, n) : chart(h, n)) + "</div>";
+  } else {
+    out += '<div class="empty">No token history yet.</div>';
   }
-  return h;
+  const seen = new Set();
+  const why = u.no_numbers_why || {};
+  const row = (name, p) => {
+    seen.add(name);
+    const hp = hist.find(x => x.name === name);
+    const t = hp ? providerTotals(hp, n) : null;
+    const hit = t ? cacheHit(t) : null;
+    return '<div class="prov"><div class="phead"><span class="pname">' +
+      (hp ? '<span class="sw" style="--c:' + colorOf(h, name) + '"></span>' : "") + esc(name) + "</span>" +
+      (hp ? miniBars(h, hp) : "") +
+      (t ? '<span class="totals">' + t.runs + " runs · " + fmtTok(t.input + t.cached + t.cache_write) + " in · " + fmtTok(t.output) + " out" +
+        (hit == null ? "" : " · " + hit + "% cache hit") + " · " + esc(fmtCost(t.cost_usd)) + "</span>" : "") + "</div>" +
+      (p && p.note ? '<div class="small ink2">' + esc(p.note) + "</div>" : "") +
+      (p ? meters(p) : "") +
+      (!p || !(p.bars || []).length ? '<div class="small muted">No quota meter: ' + esc(why[name] || "this provider reports no usage numbers") + ".</div>" : "") +
+      "</div>";
+  };
+  rows.forEach(p => { out += row(p.provider, p); });
+  (u.no_numbers || []).forEach(name => { if (!seen.has(name)) out += row(name, null); });
+  hist.forEach(hp => { if (!seen.has(hp.name)) out += row(hp.name, null); });
+  if (!rows.length && !hist.length) out += '<div class="empty">No machine reports usage numbers yet.</div>';
+  const miss = ((h && h.workers) || []).filter(w => w.text).map(w => w.text);
+  if (miss.length) out += '<div class="more">' + esc(miss.join("; ")) + ".</div>";
+  return out;
 }
 
 function behind(d) {
@@ -352,7 +703,45 @@ function behind(d) {
     details("hub/log", "Hub log", "<pre>" + esc(logs || "(empty)") + "</pre>");
 }
 
-let lastGood = null;
+let lastGood = null, lastTasks = {}, lastData = null;
+function paintWork() { $("tasks").innerHTML = tasks(lastTasks); }
+// The 7 / 30 day toggle drives the KPIs, the usage section and the work range.
+function paintRange() {
+  work.days = range;
+  document.querySelectorAll("#range button").forEach(b => b.setAttribute("aria-pressed", String(Number(b.dataset.range) === range)));
+  const d = lastData || {};
+  $("kpis").innerHTML = kpis(d.history, range);
+  $("usage-range").textContent = "last " + range + " days, all machines";
+  $("usage").innerHTML = usage(d.usage || {}, d.history, range);
+  paintWork();
+}
+let range = 7;
+try { range = Number(localStorage.getItem("atr-hub-range")) === 30 ? 30 : 7; } catch (e) {}
+$("range").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b || !b.dataset.range) return;
+  range = Number(b.dataset.range) === 30 ? 30 : 7;
+  try { localStorage.setItem("atr-hub-range", String(range)); } catch (e) {}
+  paintRange();
+});
+$("usage").addEventListener("click", e => {
+  const b = e.target.closest("button[data-view]");
+  if (!b) return;
+  usageView = b.dataset.view === "table" ? "table" : "chart";
+  paintRange();
+});
+$("tasks").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.tab) work.tab = b.dataset.tab;
+  paintWork();
+});
+$("tasks").addEventListener("change", e => {
+  const f = e.target.dataset && e.target.dataset.filter;
+  if (!f) return;
+  work[f] = e.target.value;
+  paintWork();
+});
 function paint(d) {
   const open = new Set([...document.querySelectorAll("details[open]")].map(x => x.dataset.id));
   $("root").classList.remove("stale");
@@ -360,10 +749,13 @@ function paint(d) {
   const h = $("hero");
   h.className = "card hero " + d.overall.level;
   h.innerHTML = hero(d.overall, null);
-  $("machines").innerHTML = (d.workers || []).map(machine).join("") ||
+  const workers = d.workers || [];
+  $("machines-count").textContent = workers.length ? String(workers.length) : "";
+  $("machines").innerHTML = workers.map(machine).join("") ||
     '<section class="card muted">No machines yet.</section>';
-  $("tasks").innerHTML = tasks(d.tasks || {});
-  $("usage").innerHTML = usage(d.usage || {});
+  lastData = d;
+  lastTasks = d.tasks || {};
+  paintRange();
   $("behind").innerHTML = behind(d);
   $("foot").textContent = "atr " + (d.version || "") + " · read-only · refreshes every " + (d.refresh_s || 10) +
     " s · this machine's own page: /machine (on the machine itself)";

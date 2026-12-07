@@ -320,6 +320,12 @@ pub(super) async fn run_claimed_with_proof_timings(
             );
         }
     }
+    let check_start_rev =
+        if ws_kind == crate::task::WorkspaceKind::Git && crate::worktree::is_git_repo(&wt) {
+            worktree::baseline_rev(&wt, &key, &start_rev)
+        } else {
+            start_rev.clone()
+        };
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
     // in their own worktree config: they share the user's repo.
     let hardened = task.shadow || task.role == crate::compare::ARM_ROLE;
@@ -1073,10 +1079,12 @@ pub(super) async fn run_claimed_with_proof_timings(
         && result.outcome == "success"
         && escaped.is_none()
         && !assistant;
-    let git_changed = check_only_ok
-        && crate::worktree::is_git_repo(&wt)
-        && (crate::output::has_uncommitted(&wt)
-            || crate::output::commits_ahead(&wt, &base_branch) > 0);
+    let check_only_changes = if check_only_ok && crate::worktree::is_git_repo(&wt) {
+        crate::output::check_only_changes(&wt, &check_start_rev)
+    } else {
+        crate::output::CheckOnlyChanges::default()
+    };
+    let git_changed = !check_only_changes.is_empty();
     let noop = escaped.or(no_deliver);
     if noop.is_some() && !check_only_ok {
         shared.db.set_run_outcome(run_id, halt_outcome)?;
@@ -1200,7 +1208,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
             let text = crate::output::last_text(&shared, &key);
-            let report = crate::output::check_only_modified_report(&text);
+            let report = crate::output::check_only_modified_report(&check_only_changes, &text);
             let diff = shared
                 .db
                 .get_task(&key)?
@@ -1208,7 +1216,13 @@ pub(super) async fn run_claimed_with_proof_timings(
                 .unwrap_or_default();
             shared.db.set_task_result(&key, &report, &diff, None)?;
             shared.db.set_status(&key, "needs_attention")?;
-            tracing::warn!(task = %key, "{report}");
+            tracing::warn!(
+                task = %key,
+                paths = ?check_only_changes.paths,
+                commits_ahead = check_only_changes.commits_ahead,
+                start_rev = %check_only_changes.start_rev,
+                "{report}"
+            );
             notify_run(&shared, &cfg, notify::Event::NeedsAttention, &report, &task);
         }
         "no_op" => {

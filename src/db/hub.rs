@@ -75,6 +75,70 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Upsert one worker's daily usage rows into `hub_usage_daily`. A day
+    /// the worker still reports replaces what the hub holds for it; a day the
+    /// worker no longer reports (gc'd there) is left alone.
+    pub fn hub_upsert_usage_daily(&self, rows: &[HubUsageDay], at: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for r in rows {
+            tx.execute(
+                "INSERT INTO hub_usage_daily (worker, provider, day, kind, runs, successes,
+                     input, cached, cache_write, output, cost_usd, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(worker, provider, day) DO UPDATE SET kind = excluded.kind,
+                     runs = excluded.runs, successes = excluded.successes,
+                     input = excluded.input, cached = excluded.cached,
+                     cache_write = excluded.cache_write, output = excluded.output,
+                     cost_usd = excluded.cost_usd, at = excluded.at",
+                params![
+                    r.worker,
+                    r.provider,
+                    r.day,
+                    r.kind,
+                    r.runs,
+                    r.successes,
+                    r.input,
+                    r.cached,
+                    r.cache_write,
+                    r.output,
+                    r.cost_usd,
+                    at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Roll-up rows with `day >= from_day`, oldest day first.
+    pub fn hub_usage_daily_since(&self, from_day: &str) -> Result<Vec<HubUsageDay>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, provider, day, kind, runs, successes, input, cached, cache_write,
+                 output, cost_usd
+             FROM hub_usage_daily WHERE day >= ?1 ORDER BY day, provider, worker",
+        )?;
+        let rows = st
+            .query_map(params![from_day], |r| {
+                Ok(HubUsageDay {
+                    worker: r.get(0)?,
+                    provider: r.get(1)?,
+                    day: r.get(2)?,
+                    kind: r.get(3)?,
+                    runs: r.get(4)?,
+                    successes: r.get(5)?,
+                    input: r.get(6)?,
+                    cached: r.get(7)?,
+                    cache_write: r.get(8)?,
+                    output: r.get(9)?,
+                    cost_usd: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Replace every lane row (and the wake record) of one issue: a fresh
     /// claim starts a new cycle.
     pub fn hub_replace_issue(&self, repo: &str, issue: i64, lanes: &[HubLane]) -> Result<()> {

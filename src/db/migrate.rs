@@ -6,7 +6,7 @@ const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 type Step = fn(&Connection) -> Result<()>;
 
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
-const STEPS: [(i64, Step); 11] = [
+const STEPS: [(i64, Step); 12] = [
     (1, Db::migrate_v1),
     (2, Db::migrate_v2),
     (3, Db::migrate_v3),
@@ -18,6 +18,7 @@ const STEPS: [(i64, Step); 11] = [
     (9, Db::migrate_v9),
     (10, Db::migrate_v10),
     (11, Db::migrate_v11),
+    (12, Db::migrate_v12),
 ];
 
 impl Db {
@@ -69,10 +70,39 @@ impl Db {
         Ok(())
     }
 
+    /// `hub_usage_daily`: the hub's own per-worker, per-provider, per-day
+    /// usage roll-up (#316), upserted from each worker's `GET /usage/daily`.
+    /// Worker-side gc deletes usage rows with their tasks; this table keeps
+    /// the days, and a machine that is down keeps its history. An extra
+    /// table, so an older binary never reads or drops it.
+    fn migrate_v11(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hub_usage_daily (
+                worker TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                day TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT '',
+                runs INTEGER NOT NULL DEFAULT 0,
+                successes INTEGER NOT NULL DEFAULT 0,
+                input INTEGER NOT NULL DEFAULT 0,
+                cached INTEGER NOT NULL DEFAULT 0,
+                cache_write INTEGER NOT NULL DEFAULT 0,
+                output INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL,
+                at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (worker, provider, day)
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
     /// `hub_quota_samples`: the quota % of each provider window on each
     /// worker over time (#318), for the trend lines on the hub page. An
-    /// extra table, so an older binary never reads or drops it.
-    fn migrate_v11(conn: &Connection) -> Result<()> {
+    /// extra table, so an older binary never reads or drops it. Schema 12:
+    /// 11 is already `hub_usage_daily` on main.
+    fn migrate_v12(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS hub_quota_samples (
