@@ -127,18 +127,21 @@ summary:hover { color: var(--ink); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 
 .group { padding: 0; overflow: hidden; }
-.group .empty { padding: 12px 16px; color: var(--muted); }
-.task { padding: 12px 16px; border-top: 1px solid var(--hairline); }
-.task:first-child { border-top: 0; }
-.task .line1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
-.task .title { font-weight: 600; overflow-wrap: anywhere; flex: 1 1 14rem; min-width: 0; }
-.task .where { color: var(--ink-2); font-size: .88rem; white-space: nowrap; }
-.task .what { color: var(--muted); font-size: .88rem; }
-.task .reason { margin: 2px 0 0; overflow-wrap: anywhere; }
-.task .extra { color: var(--ink-2); font-size: .88rem; margin: 2px 0 0; overflow-wrap: anywhere; }
-.task .links { font-size: .88rem; margin: 4px 0 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.group .empty, .work .empty { padding: 12px 16px; color: var(--muted); }
 .more { padding: 10px 16px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: .88rem; }
 .stuck-on { border-color: var(--critical); }
+.work { padding: 0; overflow: hidden; }
+.work .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 16px; border-bottom: 1px solid var(--hairline); }
+.work .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.work button, .work select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 10px; min-height: 30px; cursor: pointer; }
+.work button[aria-selected="true"], .work button.on { border-color: var(--accent); font-weight: 650; }
+.work .count { margin-left: 6px; color: var(--muted); font-weight: 400; }
+.work .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; align-items: center; }
+.work .scroll { overflow-x: auto; }
+.work table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.work th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; white-space: nowrap; }
+.work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: anywhere; }
+.work td.nowrap { white-space: nowrap; }
 
 /* Meter list: a name, a bar and a figure per row. The fill carries the level,
    the track is a lighter step of the same colour. */
@@ -170,8 +173,7 @@ pre {
 .events li { padding: 6px 0; border-top: 1px solid var(--hairline); overflow-wrap: anywhere; }
 .events li:first-child { border-top: 0; }
 footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
-.stale .machines, .stale .tasks, .stale .meters { opacity: .55; }
-</style>
+.stale .machines, .stale </style>
 </head>
 <body>
 <div class="page" id="root">
@@ -185,13 +187,14 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
     <div><p class="headline">Loading…</p></div>
   </section>
 
-  <h2>Machines</h2>
-  <div class="machines" id="machines"></div>
-
-  <div class="tasks" id="tasks"></div>
+  <h2>Work</h2>
+  <section class="card work" id="tasks"></section>
 
   <h2>Provider usage</h2>
   <section class="card group meters" id="usage"></section>
+
+  <h2>Machines</h2>
+  <div class="machines" id="machines"></div>
 
   <h2>Behind the scenes</h2>
   <section class="card" id="behind"></section>
@@ -266,41 +269,76 @@ function machine(w) {
     "</section>";
 }
 
-function task(t) {
-  return '<div class="task">' +
-    '<div class="line1"><span class="title">' + esc(t.title) + "</span>" +
-    (t.machine ? '<span class="where">on ' + esc(t.machine) + "</span>" : "") +
-    (t.since ? '<span class="where muted">' + esc(t.since) + "</span>" : "") + "</div>" +
-    (t.what ? '<div class="what">' + esc(t.what) + "</div>" : "") +
-    '<div class="reason">' + esc(t.reason) + "</div>" +
-    (t.note ? '<div class="extra">' + esc(t.note) + "</div>" : "") +
-    ((t.links || []).length ? '<div class="links">' + t.links.map(link).join("") + "</div>" : "") +
-    details("task/" + t.id, "Details", kv(t.details)) +
-    "</div>";
-}
-
-const GROUPS = [
+// Work tabs. The tab, the 7/30 day range and the filters are kept between
+// refreshes. The helpers below take the data and a state and return rows, so
+// they hold no page state of their own.
+const TABS = [
   ["running", "Running", "Nothing is running."],
   ["waiting", "Waiting", "Nothing is waiting."],
   ["held", "Held", "Nothing is on hold."],
-  ["stuck", "Stuck", "Nothing is stuck."],
+  ["failed", "Failed", "Nothing failed in this period."],
   ["done", "Done today", "Nothing has finished today yet."],
 ];
+const work = {tab: "running", days: 7, machine: "", provider: "", repo: ""};
+function tabGroup(t, tab, days) {
+  return t[tab === "failed" ? "failed_" + (days === 30 ? 30 : 7) + "d" : tab] || {rows: [], total: 0};
+}
+function providerName(r) { return String(r.provider || "").split(" / ")[0]; }
+function matches(r, f) {
+  return (!f.machine || r.machine === f.machine) &&
+    (!f.provider || providerName(r) === f.provider) &&
+    (!f.repo || r.repo === f.repo);
+}
+function workRows(t, st) {
+  return (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
+}
+function filterValues(t, field) {
+  const seen = new Set();
+  TABS.forEach(([k]) => (tabGroup(t, k, 30).rows || []).forEach(r => {
+    const v = field === "provider" ? providerName(r) : r[field];
+    if (v) seen.add(v);
+  }));
+  return [...seen].sort();
+}
+function select(field, label, values, cur) {
+  return '<select data-filter="' + field + '" aria-label="' + esc(label) + '"><option value="">' + esc(label) + "</option>" +
+    values.map(v => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(v) + "</option>").join("") +
+    "</select>";
+}
+function workRow(r) {
+  const links = (r.links || []).map(link).join(" · ");
+  return "<tr><td>" + esc(r.machine || "–") + "</td>" +
+    '<td class="nowrap">' + (r.what ? esc(r.what) : "") + (links ? '<div class="small">' + links + "</div>" : "") + "</td>" +
+    "<td>" + esc(r.title) + "</td>" +
+    "<td>" + esc(r.provider || "–") + "</td>" +
+    "<td>" + esc(r.class || "–") + "</td>" +
+    '<td class="nowrap">' + esc(r.since || "") + "</td>" +
+    "<td>" + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
+}
 function tasks(t) {
-  return GROUPS.map(([key, title, none]) => {
-    const g = t[key] || {rows: [], total: 0};
-    const rows = g.rows || [];
-    const hidden = (g.total || 0) - rows.length;
-    let extra = "";
-    if (hidden > 0) extra += '<div class="more">and ' + hidden + " more</div>";
-    if (key === "stuck" && t.older_failed) {
-      extra += '<div class="more">' + t.older_failed + " older failed task" + (t.older_failed === 1 ? " is" : "s are") +
-        " not listed (more than a day old).</div>";
-    }
-    return '<h2 id="' + key + '">' + esc(title) + '<span class="count">' + (g.total || 0) + "</span></h2>" +
-      '<section class="card group' + (key === "stuck" && rows.length ? " stuck-on" : "") + '">' +
-      (rows.length ? rows.map(task).join("") : '<div class="empty">' + esc(none) + "</div>") + extra + "</section>";
+  const tabs = TABS.map(([key, title]) => {
+    const g = tabGroup(t, key, work.days);
+    const label = key === "failed" ? "Failed · " + work.days + " d" : title;
+    return '<button type="button" role="tab" data-tab="' + key + '" aria-selected="' + (work.tab === key) + '">' +
+      esc(label) + '<span class="count">' + (g.total || 0) + "</span></button>";
   }).join("");
+  const range = '<button type="button" data-days="' + (work.days === 7 ? 30 : 7) + '" title="Failed tasks reach back 7 or 30 days">' +
+    "Failed: " + work.days + " days</button>";
+  const g = tabGroup(t, work.tab, work.days);
+  const rows = workRows(t, work);
+  const hidden = (g.total || 0) - (g.rows || []).length;
+  const none = (TABS.find(x => x[0] === work.tab) || [])[2];
+  return '<div class="bar"><div class="tabs" role="tablist">' + tabs + "</div>" +
+    '<div class="filters">' + range +
+    select("machine", "All machines", filterValues(t, "machine"), work.machine) +
+    select("provider", "All providers", filterValues(t, "provider"), work.provider) +
+    select("repo", "All repos", filterValues(t, "repo"), work.repo) + "</div></div>" +
+    (rows.length
+      ? '<div class="scroll"><table><thead><tr><th>Machine</th><th>Task</th><th>Title</th><th>Provider</th><th>Class</th><th>' +
+        esc(work.tab === "failed" ? "Failed" : work.tab === "done" ? "Finished" : work.tab === "running" ? "For" : "Waiting") +
+        "</th><th>Reason</th></tr></thead><tbody>" + rows.map(workRow).join("") + "</tbody></table></div>"
+      : '<div class="empty">' + esc(none) + "</div>") +
+    (hidden > 0 ? '<div class="more">and ' + hidden + " more</div>" : "");
 }
 
 function usage(u) {
@@ -338,7 +376,21 @@ function behind(d) {
     details("hub/log", "Hub log", "<pre>" + esc(logs || "(empty)") + "</pre>");
 }
 
-let lastGood = null;
+let lastGood = null, lastTasks = {};
+function paintWork() { $("tasks").innerHTML = tasks(lastTasks); }
+$("tasks").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.tab) work.tab = b.dataset.tab;
+  else if (b.dataset.days) work.days = Number(b.dataset.days) === 30 ? 30 : 7;
+  paintWork();
+});
+$("tasks").addEventListener("change", e => {
+  const f = e.target.dataset && e.target.dataset.filter;
+  if (!f) return;
+  work[f] = e.target.value;
+  paintWork();
+});
 function paint(d) {
   const open = new Set([...document.querySelectorAll("details[open]")].map(x => x.dataset.id));
   $("root").classList.remove("stale");
@@ -348,7 +400,7 @@ function paint(d) {
   h.innerHTML = hero(d.overall, null);
   $("machines").innerHTML = (d.workers || []).map(machine).join("") ||
     '<section class="card muted">No machines yet.</section>';
-  $("tasks").innerHTML = tasks(d.tasks || {});
+  lastTasks = d  paintWork();
   $("usage").innerHTML = usage(d.usage || {});
   $("behind").innerHTML = behind(d);
   $("foot").textContent = "atr " + (d.version || "") + " · read-only · refreshes every " + (d.refresh_s || 10) +

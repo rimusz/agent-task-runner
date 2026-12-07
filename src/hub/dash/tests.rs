@@ -558,7 +558,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     assert_eq!(h.len(), 1);
     assert_eq!(h[0]["reason"], "waiting for #170 to merge");
 
-    let s = rows(&v, "stuck");
+    let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 2, "{s:?}");
     assert_eq!(
         s.iter().find(|r| r["what"] == "nixer-app #403").unwrap()["reason"],
@@ -568,7 +568,12 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
         s.iter().find(|r| r["what"] == "nixer-app #404").unwrap()["reason"],
         "failed: stalled"
     );
-    assert_eq!(v["tasks"]["older_failed"], 1);
+    // The Nov 20 failure is past 7 days but inside 30, and no longer hidden.
+    assert_eq!(v["tasks"]["failed_7d"]["total"], s.len());
+    let f30 = rows(&v, "failed_30d");
+    assert_eq!(f30.len(), s.len() + 1, "{f30:?}");
+    assert!(f30.iter().any(|r| r["what"] == "nixer-app #300"));
+    assert!(v["tasks"].get("older_failed").is_none());
 
     let d = rows(&v, "done");
     let whats: Vec<&str> = d.iter().map(|r| r["what"].as_str().unwrap()).collect();
@@ -610,7 +615,7 @@ fn main_view_shows_no_task_names_or_raw_states() {
         .snap("mini", up(status(vec![t]), 2))
         .snap("m1", up(status(vec![]), 2));
     let v = f.build();
-    let r = &rows(&v, "stuck")[0];
+    let r = &rows(&v, "failed_7d")[0];
     assert_eq!(r["what"], "nixer-app #363 · iOS");
     let main = format!("{} {} {} {}", r["title"], r["what"], r["reason"], r["note"]);
     assert!(!main.contains("nixer-app-363-ios"), "{main}");
@@ -683,7 +688,7 @@ fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
         w[0]["links"][0]["url"],
         "https://github.com/acme/nixer-app/issues/500"
     );
-    let s = rows(&v, "stuck");
+    let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 1);
     assert_eq!(s[0]["title"], "acme/nixer-app #501 · iOS · test");
     assert_eq!(
@@ -732,7 +737,7 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
     assert_eq!(rows(&v, "running").len(), 1);
     assert_eq!(rows(&v, "waiting").len(), 1, "{:?}", rows(&v, "waiting"));
     assert_eq!(rows(&v, "waiting")[0]["what"], "nixer-app #502 · iOS");
-    assert!(rows(&v, "stuck").is_empty());
+    assert!(rows(&v, "failed_7d").is_empty());
     assert_eq!(
         rows(&v, "running")[0]["note"],
         "Earlier: it failed and the hub moved it to another machine (m1 -> mini: failed)."
@@ -760,7 +765,7 @@ fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
         "no worker under limits (mini: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
     )];
     let v = f.build();
-    let s = rows(&v, "stuck");
+    let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 1);
     assert_eq!(
         s[0]["reason"],
@@ -910,11 +915,16 @@ fn finished_rows_use_the_finish_time_not_the_last_write() {
     assert_eq!(since("nixer-app #406"), "07:00 UTC (11:00 Dubai)");
     assert_eq!(since("nixer-app #407"), "09:30 UTC (13:30 Dubai)");
 
-    let s = rows(&v, "stuck");
+    let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 1, "{s:?}");
     assert_eq!(s[0]["what"], "nixer-app #404");
     assert_eq!(s[0]["since"], "3 h ago");
-    assert_eq!(v["tasks"]["older_failed"], 1);
+    // The Nov 20 failure is past 7 days but inside 30, and no longer hidden.
+    assert_eq!(v["tasks"]["failed_7d"]["total"], s.len());
+    let f30 = rows(&v, "failed_30d");
+    assert_eq!(f30.len(), s.len() + 1, "{f30:?}");
+    assert!(f30.iter().any(|r| r["what"] == "nixer-app #300"));
+    assert!(v["tasks"].get("older_failed").is_none());
 
     let w = rows(&v, "waiting");
     assert_eq!(w[0]["since"], "5 min ago");
@@ -1036,10 +1046,13 @@ fn cache_keeps_the_last_heartbeat_through_a_failed_read() {
 fn page_is_read_only() {
     assert!(!PAGE.contains("<form"));
     assert!(!PAGE.to_ascii_lowercase().contains("method:"));
-    // One request, a GET for the data. The only button switches the theme.
+    // One request, a GET for the data. The buttons only change the view: the
+    // theme, and the Work tabs and day range (they never send anything).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json\""));
-    assert_eq!(PAGE.matches("<button").count(), 1);
+    assert_eq!(PAGE.matches("<button").count(), 3);
+    assert_eq!(PAGE.matches("data-tab=").count(), 1);
+    assert_eq!(PAGE.matches("data-days=").count(), 1);
     assert!(PAGE.contains("id=\"theme\""));
     // Readable on a phone, light and dark.
     assert!(PAGE.contains("width=device-width"));
@@ -1161,4 +1174,77 @@ providers = ["claude"]
         .build();
     assert!(card(&v, "m1")["lists"].is_null());
     assert_eq!(v["overall"]["level"], "ok");
+}
+
+#[test]
+fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
+    let mut tasks = vec![
+        task("nixer-app-1", 1, "failed", "2026-12-03T08:05:00Z"),
+        task("nixer-app-2", 2, "failed", "2026-11-30T08:05:00Z"),
+        task("nixer-app-3", 3, "failed", "2026-11-20T08:05:00Z"),
+        // Past 30 days: in neither window.
+        task("nixer-app-4", 4, "failed", "2026-10-01T08:05:00Z"),
+    ];
+    tasks[1]["why"] = json!("stalled");
+    let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let w7 = rows(&v, "failed_7d");
+    let w30 = rows(&v, "failed_30d");
+    assert_eq!(w7.len(), 2, "{w7:?}");
+    assert_eq!(w30.len(), 3, "{w30:?}");
+    // Newest first.
+    assert_eq!(w30[0]["what"], "nixer-app #1");
+    assert_eq!(w30[2]["what"], "nixer-app #3");
+    assert_eq!(w7[1]["reason"], "failed: stalled");
+    assert_eq!(w7[0]["machine"], "mini");
+    assert_eq!(w7[0]["provider"], "claude");
+    assert_eq!(w7[0]["repo"], "nixer-app");
+    assert_eq!(w7[0]["class"], "coding");
+    assert!(w7[0]["age_s"].as_i64().unwrap() > 0);
+    // Only the last 24 h counts as stuck for the headline.
+    assert!(v["overall"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("1 stuck"));
+}
+
+#[test]
+fn failed_windows_are_capped_and_totals_kept() {
+    let tasks: Vec<Value> = (0..(GROUP_CAP as i64 + 5))
+        .map(|n| {
+            task(
+                &format!("nixer-app-{n}"),
+                n + 1,
+                "failed",
+                "2026-12-03T08:05:00Z",
+            )
+        })
+        .collect();
+    let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    assert_eq!(rows(&v, "failed_30d").len(), GROUP_CAP);
+    assert_eq!(v["tasks"]["failed_30d"]["total"], GROUP_CAP + 5);
+}
+
+#[test]
+fn page_orders_work_above_usage_above_machines_and_has_tabs_and_filters() {
+    let p = PAGE;
+    let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("no {needle}"));
+    let hero = at(r#"id="hero""#);
+    let work = at(r#"id="tasks""#);
+    let usage = at(r#"id="usage""#);
+    let machines = at(r#"id="machines""#);
+    assert!(hero < work && work < usage && usage < machines);
+    for needle in [
+        "Running",
+        "Waiting",
+        "Held",
+        "Failed",
+        "Done today",
+        r#""failed_""#,
+    ] {
+        assert!(p.contains(needle), "{needle}");
+    }
+    for filter in ["machine", "provider", "repo"] {
+        assert!(p.contains(&format!(r#"select("{filter}""#)), "{filter}");
+    }
+    assert!(!p.contains("older failed task"));
 }
