@@ -5,6 +5,8 @@
 //! Telegram is a fake HTTP server in this process (`[telegram] api_base`);
 //! every path the worker touches is inside the test's temp dir.
 
+mod serve_child;
+
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::Uri;
@@ -166,20 +168,18 @@ fn serve_worker(dir: &Path, port: u16) -> Serve {
         .env_remove("ATR_TELEGRAM_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(serve_child::stderr_file(dir))
         .spawn()
         .expect("start atr serve");
-    let s = Serve { child };
-    let health = format!("http://127.0.0.1:{port}/health");
-    let start = Instant::now();
-    while !tokio::task::block_in_place(|| ureq::get(&health).call().is_ok()) {
-        assert!(
-            start.elapsed() < Duration::from_secs(90),
-            "the worker did not listen\n{}",
-            log_tail(dir)
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let mut s = Serve { child };
+    tokio::task::block_in_place(|| {
+        serve_child::wait_listening(
+            &mut s.child,
+            &format!("http://127.0.0.1:{port}"),
+            "the worker",
+            &serve_child::Said::in_dir(dir),
+        )
+    });
     s
 }
 

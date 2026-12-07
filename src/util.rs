@@ -62,31 +62,150 @@ pub fn retry_exec_busy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io:
     }
 }
 
-/// `tokio::process::Command::output` with [`retry_exec_busy`] on spawn.
-/// Captures stdout/stderr; stdin is null (same defaults as `output()`).
-pub async fn output_retry_busy(
-    cmd: &mut tokio::process::Command,
-) -> std::io::Result<std::process::Output> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    retry_exec_busy(|| cmd.spawn())?.wait_with_output().await
+/// A command that still ran when its time was up; it was killed and its
+/// output dropped. [`output_with_timeout`] and
+/// [`output_retry_busy_timeout`] fail with it, so a caller can tell a
+/// timeout from a command that could not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedOut(pub Duration);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command timed out after {}s", self.0.as_secs())
+    }
 }
 
-/// Async version of [`output_with_timeout`] for `tokio::process::Command`.
-/// Kills the child process when `timeout` expires.
+impl std::error::Error for TimedOut {}
+
+/// Async version of [`output_with_timeout`] for `tokio::process::Command`,
+/// with [`retry_exec_busy`] on spawn and stdin null: returns no later than
+/// `timeout` (plus one tick), whoever still holds the output pipes (#285,
+/// the hazard of #279). The same rules:
+///
+/// - the command exits and both pipes close: its output;
+/// - the command exits, nothing of its process group is left and a pipe is
+///   still open: what was written, at once;
+/// - the command exits, its group still runs and a pipe is still open at the
+///   timeout: what was written so far, with a WARN;
+/// - the command still runs at the timeout: its process group is killed and
+///   the call fails with [`TimedOut`].
+///
+/// The pipes are read on the runtime (no reader task is left behind on a
+/// pipe that never closes), and the command runs in its own process group.
 pub async fn output_retry_busy_timeout(
     cmd: &mut tokio::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
-    let child = retry_exec_busy(|| cmd.spawn())?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(res) => Ok(res?),
-        Err(_) => bail!("command timed out after {}s", timeout.as_secs()),
+    let name = command_name(cmd.as_std());
+    let mut child = retry_exec_busy(|| cmd.spawn())?;
+    let group = child.id().unwrap_or(0);
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_buf, mut err_buf) = ([0u8; 16 * 1024], [0u8; 16 * 1024]);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut exited: Option<std::process::ExitStatus> = None;
+    // The command exited and its group is gone: one more quiet tick takes
+    // what is still in the pipes.
+    let mut group_gone = false;
+    loop {
+        if let Some(status) = exited {
+            if stdout.is_none() && stderr.is_none() {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: out,
+                    stderr: err,
+                });
+            }
+        }
+        tokio::select! {
+            // Reads first: what is in a pipe is taken before a timer ends
+            // the call.
+            biased;
+            n = read_some(&mut stdout, &mut out_buf) => {
+                take_read(n, &mut stdout, &out_buf, &mut out);
+                continue;
+            }
+            n = read_some(&mut stderr, &mut err_buf) => {
+                take_read(n, &mut stderr, &err_buf, &mut err);
+                continue;
+            }
+            status = child.wait(), if exited.is_none() => {
+                exited = Some(status?);
+                continue;
+            }
+            _ = tokio::time::sleep(OUTPUT_TICK), if exited.is_some() => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+        // Nothing arrived for a while, or the time is up.
+        let Some(status) = exited else {
+            if group > 0 {
+                unsafe {
+                    libc::kill(-(group as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            tracing::warn!(
+                command = %name,
+                timeout_secs = timeout.as_secs_f32(),
+                "command timed out; killed, its output is dropped"
+            );
+            return Err(TimedOut(timeout).into());
+        };
+        let output = |out, err| std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
+        };
+        if group == 0 || !group_alive(group) {
+            // Every writer of the command is gone, so all it wrote is in the
+            // pipes now: one more short look, then leave a pipe that is still
+            // open to whoever holds it.
+            if group_gone {
+                tracing::debug!(
+                    command = %name,
+                    "command exited and a process outside it holds its output pipe; not waiting for end-of-file"
+                );
+                return Ok(output(out, err));
+            }
+            group_gone = true;
+            continue;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                command = %name,
+                timeout_secs = timeout.as_secs_f32(),
+                "command exited but a process it left running holds its output pipe; returning what was written so far"
+            );
+            return Ok(output(out, err));
+        }
+    }
+}
+
+/// One read from a pipe that is still open; never ready for a closed one.
+async fn read_some<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    match pipe.as_mut() {
+        Some(p) => p.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Keep what [`read_some`] read. End-of-file or an error closes our end.
+fn take_read<R>(n: std::io::Result<usize>, pipe: &mut Option<R>, buf: &[u8], into: &mut Vec<u8>) {
+    match n {
+        Ok(0) => *pipe = None,
+        Ok(n) => into.extend_from_slice(&buf[..n]),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(_) => *pipe = None,
     }
 }
 
@@ -146,7 +265,7 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::
                     timeout_secs = timeout.as_secs_f32(),
                     "command timed out; killed, its output is dropped"
                 );
-                bail!("command timed out after {}s", timeout.as_secs());
+                return Err(TimedOut(timeout).into());
             }
             continue;
         };
@@ -970,6 +1089,140 @@ exit 3
         assert_eq!(out.stderr.len(), 200_000);
         assert!(out.stderr.iter().all(|b| *b == b'b'));
         assert_eq!(log, "", "a plain run logs nothing");
+    }
+
+    /// [`output_retry_busy_timeout`] on a runtime of this thread, so
+    /// [`logged`] sees what it logs.
+    fn async_output(cmd: Command, timeout: Duration) -> Result<std::process::Output> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cmd = tokio::process::Command::from(cmd);
+        rt.block_on(output_retry_busy_timeout(&mut cmd, timeout))
+    }
+
+    /// #285: the async helper has the limits of #279 too. A plain run, both
+    /// pipes larger than a pipe buffer, and a command that is still running
+    /// at the timeout ([`TimedOut`]).
+    #[test]
+    fn async_output_reads_both_pipes_and_kills_a_hung_command() {
+        let script = r#"
+head -c 300000 /dev/zero | tr '\0' a
+head -c 200000 /dev/zero | tr '\0' b >&2
+exit 3
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        let (out, log) = logged(|| async_output(cmd, Duration::from_secs(600)));
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout.len(), 300_000);
+        assert!(out.stdout.iter().all(|b| *b == b'a'));
+        assert_eq!(out.stderr.len(), 200_000);
+        assert!(out.stderr.iter().all(|b| *b == b'b'));
+        assert_eq!(log, "", "a plain run logs nothing");
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 600"]);
+        let (res, log) = logged(|| async_output(slow, Duration::from_millis(120)));
+        let err = res.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<TimedOut>(),
+            Some(&TimedOut(Duration::from_millis(120))),
+            "{err:#}"
+        );
+        assert!(
+            log.contains("WARN") && log.contains("command timed out"),
+            "{log}"
+        );
+    }
+
+    /// #285: the command has exited and a child it detached keeps the pipe
+    /// open. Its output comes back at once; the 600s is never waited for.
+    #[test]
+    fn async_output_does_not_wait_for_a_detached_child_holding_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = detaching_child(dir.path(), "exit");
+        let (out, log) = logged(|| async_output(cmd, Duration::from_secs(600)));
+        let out = out.unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        assert_eq!(out.stdout, b"hello");
+        assert_still_held_then_release(dir.path());
+        assert!(
+            log.contains("DEBUG")
+                && log.contains("a process outside it holds its output pipe")
+                && log.contains("python3 -c (+3 args)"),
+            "{log}"
+        );
+        assert!(!log.contains("WARN"), "{log}");
+    }
+
+    /// #285: the command still runs at the timeout and a child it detached
+    /// keeps the pipe open: the call comes back all the same, with
+    /// [`TimedOut`]. Only a run in which the child detached is judged (#230).
+    #[test]
+    fn async_output_returns_at_the_timeout_when_a_detached_child_holds_the_pipe() {
+        let mut timeout = Duration::from_millis(300);
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let cmd = detaching_child(dir.path(), "stay");
+            let err = async_output(cmd, timeout).unwrap_err();
+            assert!(err.downcast_ref::<TimedOut>().is_some(), "{err:#}");
+            if dir.path().join("held").exists() {
+                assert_still_held_then_release(dir.path());
+                return;
+            }
+            timeout *= 2;
+            assert!(
+                timeout < Duration::from_secs(120),
+                "the child never got as far as detaching"
+            );
+        }
+    }
+
+    /// #285: the command has exited and a process it left in its own group
+    /// keeps the pipe open: the call returns what was written at the
+    /// timeout, says so at WARN and leaves the process alone.
+    #[test]
+    fn async_output_returns_at_the_timeout_when_its_group_holds_the_pipe() {
+        let script = r#"
+printf hello
+(
+  while [ -d "$1" ] && [ ! -e "$1/release" ]; do sleep 0.1; done
+  [ -d "$1" ] && : > "$1/released"
+) &
+: > "$1/held"
+"#;
+        let mut timeout = Duration::from_millis(300);
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "sh"]).arg(dir.path());
+            let started = std::time::Instant::now();
+            let (res, log) = logged(|| async_output(cmd, timeout));
+            match res {
+                Ok(out) => {
+                    assert!(out.status.success(), "{:?}", out.status);
+                    assert_eq!(out.stdout, b"hello");
+                    assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+                    assert_still_held_then_release(dir.path());
+                    assert!(
+                        log.contains("WARN")
+                            && log.contains("a process it left running holds its output pipe")
+                            && log.contains("sh -c (+3 args)"),
+                        "{log}"
+                    );
+                    return;
+                }
+                Err(e) => assert!(e.downcast_ref::<TimedOut>().is_some(), "{e:#}"),
+            }
+            timeout *= 2;
+            assert!(
+                timeout < Duration::from_secs(120),
+                "sh never finished inside the timeout"
+            );
+        }
     }
 
     #[test]
