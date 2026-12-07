@@ -220,6 +220,196 @@ pub fn worktree_unchanged(wt: &Path, base: &str) -> bool {
     !has_uncommitted(wt) && commits_ahead(wt, base) == 0
 }
 
+/// Lowercase directory component names whose untracked files are build/test
+/// artifacts for check-only tasks (Maestro output, Expo prebuild, Metro cache).
+const CHECK_ONLY_ARTIFACT_DIRS: &[&str] = &[
+    "ios",
+    "android",
+    ".expo",
+    ".expo-shared",
+    ".metro",
+    ".metro-cache",
+    "metro-cache",
+    ".maestro",
+    ".gradle",
+    "deriveddata",
+    "pods",
+    "node_modules",
+    ".cache",
+];
+
+fn short_rev(rev: &str) -> String {
+    let t = rev.trim();
+    if t.len() >= 12 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        t[..8].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn is_check_only_artifact_dir(seg_lower: &str) -> bool {
+    CHECK_ONLY_ARTIFACT_DIRS.contains(&seg_lower)
+        || seg_lower.starts_with("maestro-")
+        || seg_lower.starts_with("maestro_")
+        || seg_lower.starts_with(".maestro-")
+        || seg_lower.starts_with(".maestro_")
+        || seg_lower.starts_with("metro-cache")
+        || seg_lower.starts_with(".metro-cache")
+}
+
+fn is_check_only_artifact(path: &str) -> bool {
+    let is_dir = path.ends_with('/');
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    let dir_count = if is_dir {
+        parts.len()
+    } else {
+        parts.len().saturating_sub(1)
+    };
+    for seg in &parts[..dir_count] {
+        let lower = seg.to_ascii_lowercase();
+        if is_check_only_artifact_dir(&lower) {
+            return true;
+        }
+    }
+    if !is_dir {
+        if let Some(base) = parts.last() {
+            let lower = base.to_ascii_lowercase();
+            if lower.starts_with("maestro-")
+                || lower.starts_with("maestro_")
+                || lower.starts_with(".metro-health-check")
+                || lower == "expo-env.d.ts"
+                || lower == ".expo-env.d.ts"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_slot_ignored(path: &str, ignore: &[String]) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    ignore.iter().any(|i| {
+        trimmed == i
+            || trimmed
+                .strip_prefix(i.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn parse_check_only_status(porcelain_z: &str, slot_ignore: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut fields = porcelain_z.split('\0');
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&entry[..2], &entry[3..]);
+        if xy.contains('R') || xy.contains('C') {
+            fields.next();
+        }
+        if xy == "??" && (is_check_only_artifact(path) || is_slot_ignored(path, slot_ignore)) {
+            continue;
+        }
+        out.push(path.to_string());
+    }
+    out
+}
+
+/// Uncommitted paths in `wt` that trip the check-only guard (tracked edits and
+/// non-artifact untracked files).
+pub fn check_only_uncommitted_paths(wt: &Path) -> Vec<String> {
+    let Some(status) = git_out(
+        wt,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    ) else {
+        return Vec::new();
+    };
+    let ignore = crate::worktree::slot_ignore_untracked();
+    parse_check_only_status(&status, &ignore)
+}
+
+/// Commits on HEAD ahead of `start_rev` for check-only tasks, treating a
+/// detached checkout of an existing fetched/remote PR tip as 0 commits ahead.
+pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
+    let ahead = commits_ahead(wt, start_rev);
+    if ahead == 0 {
+        return 0;
+    }
+    if crate::worktree::current_branch(wt).is_none() {
+        let head = git_out(wt, &["rev-parse", "--verify", "HEAD"]);
+        let fetch_head = git_out(wt, &["rev-parse", "--verify", "FETCH_HEAD"]);
+        if let (Some(h), Some(fh)) = (head, fetch_head) {
+            if h.trim() == fh.trim() && !h.trim().is_empty() {
+                return 0;
+            }
+        }
+        if let Some(unpushed) = git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        {
+            if unpushed.trim() == "0" {
+                return 0;
+            }
+        }
+    }
+    ahead
+}
+
+/// What a check-only task changed in its git worktree (#312).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckOnlyChanges {
+    /// Modified/staged/deleted tracked paths and non-artifact untracked paths.
+    pub paths: Vec<String>,
+    /// Commits on HEAD ahead of `start_rev` (excluding detached checkouts of
+    /// an existing fetched/remote PR tip).
+    pub commits_ahead: u64,
+    /// The revision HEAD was compared against.
+    pub start_rev: String,
+}
+
+impl CheckOnlyChanges {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.commits_ahead == 0
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.paths.is_empty() {
+            let mut list: Vec<&str> = self.paths.iter().take(20).map(String::as_str).collect();
+            if self.paths.len() > 20 {
+                list.push("...");
+            }
+            parts.push(list.join(", "));
+        }
+        if self.commits_ahead > 0 {
+            let noun = if self.commits_ahead == 1 {
+                "commit"
+            } else {
+                "commits"
+            };
+            let rev = short_rev(&self.start_rev);
+            if rev.is_empty() {
+                parts.push(format!("{} {noun} ahead", self.commits_ahead));
+            } else {
+                parts.push(format!("{} {noun} ahead of {rev}", self.commits_ahead));
+            }
+        }
+        parts.join("; ")
+    }
+}
+
+/// Inspect `wt` for check-only guard violations relative to `start_rev`.
+pub fn check_only_changes(wt: &Path, start_rev: &str) -> CheckOnlyChanges {
+    CheckOnlyChanges {
+        paths: check_only_uncommitted_paths(wt),
+        commits_ahead: check_only_commits_ahead(wt, start_rev),
+        start_rev: start_rev.to_string(),
+    }
+}
+
 /// Why a finished worker run did nothing (a no-op), or `None` when it
 /// produced something to deliver. A no-op is never reported as success.
 pub fn noop_reason(cfg: &crate::config::Config, task: &Task, text: &str) -> Option<String> {
@@ -402,10 +592,15 @@ pub fn undelivered_report(task: &Task, gap: &str, text: &str) -> String {
 }
 
 /// Why a check-only run that edited files is parked in `needs_attention`.
-pub fn check_only_modified_report(text: &str) -> String {
+pub fn check_only_modified_report(changes: &CheckOnlyChanges, text: &str) -> String {
     let said = crate::triage::sanitize_comment(text);
     let said: String = said.chars().take(600).collect();
-    let mut out = "check-only task modified files".to_string();
+    let detail = changes.summary();
+    let mut out = if detail.is_empty() {
+        "check-only task modified files".to_string()
+    } else {
+        format!("check-only task modified files: {detail}")
+    };
     if !said.trim().is_empty() {
         out.push_str("\nLast model text: ");
         out.push_str(said.trim());
@@ -1378,12 +1573,26 @@ cli = "/bin/true"
             r.starts_with("NO-OP n1: no usable triage suggestion. Nothing was delivered."),
             "{r}"
         );
-        let check = check_only_modified_report("looks fine");
+        let check = check_only_modified_report(
+            &CheckOnlyChanges {
+                paths: vec!["README.md".into(), "src/lib.rs".into()],
+                commits_ahead: 2,
+                start_rev: "0123456789abcdef".into(),
+            },
+            "looks fine",
+        );
         assert!(
-            check.starts_with("check-only task modified files"),
+            check.starts_with(
+                "check-only task modified files: README.md, src/lib.rs; 2 commits ahead of 01234567"
+            ),
             "{check}"
         );
         assert!(check.contains("looks fine"), "{check}");
+        let empty = check_only_modified_report(&CheckOnlyChanges::default(), "looks fine");
+        assert!(
+            empty.starts_with("check-only task modified files\nLast model text:"),
+            "{empty}"
+        );
     }
 
     #[test]
@@ -1768,5 +1977,251 @@ cli = "/bin/true"
             "{r}"
         );
         assert!(r.contains("README.md, scratch.py"), "{r}");
+    }
+
+    #[test]
+    fn check_only_ignores_untracked_build_artifacts_but_catches_tracked_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+
+        // Untracked Maestro / Expo / Metro artifacts must not trip check-only.
+        for rel in [
+            "ios/Podfile.lock",
+            "android/app/build/outputs/apk/app.apk",
+            ".expo/devices.json",
+            ".metro-cache/abc",
+            "metro-cache/def",
+            ".maestro/tests/run-1/commands.json",
+            "maestro-output/flow.log",
+            "maestro-report.xml",
+            ".metro-health-check123",
+            "expo-env.d.ts",
+        ] {
+            let p = repo.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "artifact\n").unwrap();
+        }
+        assert!(has_uncommitted(&repo));
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "{:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // Editing a tracked file is caught and named in the report.
+        std::fs::write(repo.join("README.md"), "edited\n").unwrap();
+        let c = check_only_changes(&repo, "main");
+        assert_eq!(c.paths, vec!["README.md".to_string()]);
+        let report = check_only_modified_report(&c, "done");
+        assert!(
+            report.starts_with("check-only task modified files: README.md"),
+            "{report}"
+        );
+
+        // Restoring README.md makes the tree clean again for check-only.
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "--", "README.md"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(check_only_changes(&repo, "main").is_empty());
+
+        // A tracked file inside an artifact dir is still caught when edited.
+        std::fs::write(repo.join("ios/App.swift"), "let x = 1\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "-f", "ios/App.swift"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "add tracked ios file",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("ios/App.swift"), "let x = 2\n").unwrap();
+        let c = check_only_changes(&repo, "HEAD");
+        assert!(
+            c.paths.contains(&"ios/App.swift".to_string()),
+            "{:?}",
+            c.paths
+        );
+
+        // An ordinary untracked source file is also caught.
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "--", "ios/App.swift"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/extra.rs"), "fn f() {}\n").unwrap();
+        let c = check_only_changes(&repo, "HEAD");
+        assert_eq!(c.paths, vec!["src/extra.rs".to_string()]);
+    }
+
+    #[test]
+    fn check_only_pr_tip_start_rev_and_detached_fetch_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        assert!(Command::new("git")
+            .args(["remote", "add", "origin", &remote.display().to_string()])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["push", "-q", "-u", "origin", "main"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // PR commit B on top of main (pushed as refs/pull/405/head).
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "-b", "pr-405"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("pr.txt"), "pr change\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "pr.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr tip",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let pr_sha = git_out(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let pr_sha = pr_sha.trim().to_string();
+        assert!(Command::new("git")
+            .args(["push", "-q", "origin", "HEAD:refs/pull/405/head"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Ahead of `main` by 1, but 0 ahead of `start_rev = pr_sha`.
+        assert_eq!(commits_ahead(&repo, "main"), 1);
+        assert!(check_only_changes(&repo, &pr_sha).is_empty());
+
+        // A new commit C on top of pr_sha trips the guard with count + rev.
+        std::fs::write(repo.join("extra.txt"), "agent commit\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "extra.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "agent extra",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let c = check_only_changes(&repo, &pr_sha);
+        assert_eq!(c.commits_ahead, 1);
+        let report = check_only_modified_report(&c, "");
+        assert_eq!(
+            report,
+            format!(
+                "check-only task modified files: 1 commit ahead of {}",
+                &pr_sha[..8]
+            )
+        );
+
+        // Detached checkout of FETCH_HEAD (e.g. PR review checking out pull/405/head)
+        // does not trip even when start_rev is `main`.
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "main"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["fetch", "-q", "origin", "refs/pull/405/head"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "--detach", "FETCH_HEAD"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "{:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // A local commit on top of that detached FETCH_HEAD still trips.
+        std::fs::write(repo.join("local.txt"), "agent commit\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "local.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "local commit",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let c = check_only_changes(&repo, "main");
+        assert!(c.commits_ahead > 0, "{c:?}");
     }
 }
