@@ -186,9 +186,9 @@ pub async fn machine(shared: &Shared, local: bool) -> Response {
 }
 
 /// `GET /hub.json`: the hub dashboard's data. Hubs only.
-pub async fn hub_json(shared: std::sync::Arc<Shared>) -> Response {
+pub async fn hub_json(shared: std::sync::Arc<Shared>, query: Option<&str>) -> Response {
     match surface_of(&shared) {
-        Surface::Hub => crate::hub::dash::json_response(shared).await,
+        Surface::Hub => crate::hub::dash::json_response(shared, query.map(str::to_string)).await,
         _ => (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response(),
     }
 }
@@ -1597,7 +1597,7 @@ kind = "claude"
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
             let resp = json(shared.clone(), None, true).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-            let resp = hub_json(shared.clone()).await;
+            let resp = hub_json(shared.clone(), None).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
     }

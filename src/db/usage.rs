@@ -1,5 +1,11 @@
 use super::*;
 
+/// The UTC hour `t` falls in, as RFC 3339 (`2026-12-07T09:00:00Z`).
+pub fn hour_of(t: Timestamp) -> String {
+    let h = t.as_second().div_euclid(3600) * 3600;
+    crate::rfc3339::secs(Timestamp::from_second(h).unwrap_or(t))
+}
+
 fn day_range_bounds(from_day: &str, to_day: &str) -> (String, String) {
     let since = format!("{from_day}T00:00:00Z");
     let until = format!("{to_day}T00:00:00Z");
@@ -614,6 +620,114 @@ impl Db {
                 e.1 = Some(e.1.unwrap_or(0.0) + c);
             }
             e.0.runs += 1;
+        }
+        Ok(acc.into_values().collect())
+    }
+
+    /// Per-provider usage at or after `since`, bucketed by UTC hour (#338).
+    /// `day` holds the hour (`2026-12-07T09:00:00Z`); newest hour first.
+    pub fn usage_by_hour_since(&self, since: Timestamp) -> Result<Vec<(UsageDay, Option<f64>)>> {
+        // `recorded` is RFC 3339 text: read from an hour early, keep by the parsed time.
+        let from = crate::rfc3339::secs(since - SignedDuration::from_hours(1));
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT provider, recorded, input, output, cache_read, cache_write, cost_usd
+               FROM usage WHERE recorded >= ?1",
+        )?;
+        let rows = stmt.query_map(params![from], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<
+            (std::cmp::Reverse<String>, String),
+            (UsageDay, Option<f64>),
+        > = std::collections::BTreeMap::new();
+        for row in rows {
+            let (provider, recorded, input, output, cr, cw, cost) = row?;
+            let Some(at) = crate::tz::DisplayTz::parse_utc(&recorded) else {
+                continue;
+            };
+            if at < since {
+                continue;
+            }
+            let hour = hour_of(at);
+            let e = acc
+                .entry((std::cmp::Reverse(hour.clone()), provider.clone()))
+                .or_insert_with(|| {
+                    (
+                        UsageDay {
+                            provider,
+                            day: hour,
+                            input: 0,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            cost_usd: 0.0,
+                            runs: 0,
+                        },
+                        None,
+                    )
+                });
+            e.0.input += input;
+            e.0.output += output;
+            e.0.cache_read += cr;
+            e.0.cache_write += cw;
+            if let Some(c) = cost {
+                e.0.cost_usd += c;
+                e.1 = Some(e.1.unwrap_or(0.0) + c);
+            }
+            e.0.runs += 1;
+        }
+        Ok(acc.into_values().collect())
+    }
+
+    /// Per-provider run counts and successes started at or after `since`,
+    /// bucketed by UTC hour (#338). `day` holds the hour.
+    pub fn provider_run_stats_by_hour_since(
+        &self,
+        since: Timestamp,
+    ) -> Result<Vec<ProviderDayRunStats>> {
+        let from = crate::rfc3339::secs(since - SignedDuration::from_hours(1));
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT provider, started, outcome FROM runs WHERE started >= ?1")?;
+        let rows = stmt.query_map(params![from], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<(String, String), ProviderDayRunStats> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (provider, started, outcome) = row?;
+            let Some(at) = crate::tz::DisplayTz::parse_utc(&started) else {
+                continue;
+            };
+            if at < since {
+                continue;
+            }
+            let hour = hour_of(at);
+            let e = acc
+                .entry((hour.clone(), provider.clone()))
+                .or_insert_with(|| ProviderDayRunStats {
+                    day: hour,
+                    provider,
+                    runs: 0,
+                    successes: 0,
+                });
+            e.runs += 1;
+            if outcome.as_deref() == Some("success") {
+                e.successes += 1;
+            }
         }
         Ok(acc.into_values().collect())
     }

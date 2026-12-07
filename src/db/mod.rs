@@ -15,6 +15,7 @@ pub use hub::{QUOTA_SAMPLE_EVERY_SECS, QUOTA_SAMPLE_KEEP_DAYS};
 use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
 pub use pool::SlotHolder;
 pub use schema::{Newer, SchemaTooNew, CURRENT_SCHEMA_VERSION};
+pub use usage::hour_of;
 
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};

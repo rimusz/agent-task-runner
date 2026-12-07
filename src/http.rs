@@ -298,8 +298,8 @@ async fn machine_page(
     crate::dashboard::machine(&shared, is_local(&headers, peer)).await
 }
 
-async fn hub_json(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    crate::dashboard::hub_json(shared).await
+async fn hub_json(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> impl IntoResponse {
+    crate::dashboard::hub_json(shared, uri.query()).await
 }
 
 async fn dashboard_json(
@@ -348,6 +348,17 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
 }
 
 async fn usage_daily(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> Response {
+    // `?hours=N` (#338): hourly rows for the hub's "Last 24 hours".
+    let hours = match crate::usage::hourly_hours_from_query(uri.query()) {
+        Ok(h) => h,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": msg})),
+            )
+                .into_response();
+        }
+    };
     let days = match crate::usage::daily_days_from_query(uri.query()) {
         Ok(d) => d,
         Err(msg) => {
@@ -360,7 +371,11 @@ async fn usage_daily(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) ->
     };
     let built = tokio::task::spawn_blocking(move || {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
-        let raw = crate::usage::daily_json(&shared.db, &cfg, days, jiff::Timestamp::now())?;
+        let now = jiff::Timestamp::now();
+        let raw = match hours {
+            Some(h) => crate::usage::hourly_json(&shared.db, &cfg, h, now)?,
+            None => crate::usage::daily_json(&shared.db, &cfg, days, now)?,
+        };
         let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
         Ok::<String, anyhow::Error>(crate::dashboard::redact_secret_values(
             &raw.to_string(),
@@ -1324,6 +1339,34 @@ token_file = "{token}"
         assert_eq!(hub["usage"]["rows"][0]["bars"][0]["pct"], 33);
         assert_eq!(hub["version"], crate::VERSION);
         assert!(hub["logs"].is_array());
+        // The usage range (#338): `?period=` picks the history the hub sends.
+        // This fake worker has no `/usage/daily`, so it has no hourly data.
+        assert_eq!(hub["history"]["period"], "30d");
+        let (h24, week, bad) = tokio::task::spawn_blocking({
+            let base = base.clone();
+            move || {
+                let get = |q: &str| -> serde_json::Value {
+                    ureq::get(&format!("{base}/hub.json?{q}"))
+                        .call()
+                        .unwrap()
+                        .into_json()
+                        .unwrap()
+                };
+                (get("period=24h"), get("period=7d"), get("period=1y"))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h24["history"]["unit"], "hour", "{h24}");
+        assert_eq!(h24["history"]["days"].as_array().unwrap().len(), 24);
+        assert_eq!(h24["history"]["missing"][0], "no hourly data from up");
+        assert_eq!(week["history"]["label"], "last 7 days");
+        assert_eq!(week["history"]["days"].as_array().unwrap().len(), 7);
+        assert_eq!(bad["history"]["period"], "30d");
+        assert!(bad["history"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown period"));
         // This machine's own page moved to /machine and stays on the machine.
         assert!(machine_local.contains("Token savings"), "{machine_local}");
         assert_eq!(machine_far, 404);
@@ -2799,6 +2842,28 @@ token_file = "{token}"
             .unwrap();
         assert_eq!(d35["days"], 35);
         assert_eq!(d35["rows"].as_array().unwrap().len(), 2);
+
+        // `?hours=24` (#338): this hour's runs by UTC hour, redacted the same way.
+        let raw_hours = ureq::get(&format!("{base}/usage/daily?hours=24"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(!raw_hours.contains(TEST_TOKEN), "{raw_hours}");
+        let h: serde_json::Value = serde_json::from_str(&raw_hours).unwrap();
+        assert_eq!(h["hours"], 24);
+        let hrows = h["rows"].as_array().unwrap();
+        assert_eq!(hrows.len(), 1, "{h}");
+        assert_eq!(hrows[0]["hour"], crate::db::hour_of(today_ts));
+        assert_eq!(hrows[0]["provider"], "claude");
+        assert_eq!(hrows[0]["runs"], 2);
+        assert_eq!(hrows[0]["input"], 120);
+        for bad in ["hours=0", "hours=49", "hours=abc"] {
+            let err = ureq::get(&format!("{base}/usage/daily?{bad}"))
+                .call()
+                .unwrap_err();
+            assert_eq!(status_body(err).0, 400, "{bad}");
+        }
 
         // Invalid days queries return 400.
         for bad in ["days=36", "days=0", "days=-1", "days=abc", "days=", "days"] {
