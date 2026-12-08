@@ -374,12 +374,18 @@ pub(super) async fn run_claimed_with_proof_timings(
             );
         }
     }
-    let check_start_rev =
-        if ws_kind == crate::task::WorkspaceKind::Git && crate::worktree::is_git_repo(&wt) {
-            worktree::baseline_rev(&wt, &key, &start_rev)
-        } else {
-            start_rev.clone()
-        };
+    let check_only_baseline = if task.check_only
+        && ws_kind == crate::task::WorkspaceKind::Git
+        && crate::worktree::is_git_repo(&wt)
+    {
+        let check_start_rev = worktree::baseline_rev(&wt, &key, &start_rev);
+        Some(crate::output::CheckOnlyBaseline::capture(
+            &wt,
+            &check_start_rev,
+        ))
+    } else {
+        None
+    };
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
     // in their own worktree config: they share the user's repo. A hub review
     // lane (#356) is read-only: no push from its tree either.
@@ -1139,7 +1145,13 @@ pub(super) async fn run_claimed_with_proof_timings(
         && escaped.is_none()
         && !assistant;
     let check_only_changes = if check_only_ok && crate::worktree::is_git_repo(&wt) {
-        crate::output::check_only_changes(&wt, &check_start_rev)
+        let attachments = crate::intake::list_attachment_names(&cfg.state_db, &key);
+        match &check_only_baseline {
+            Some(baseline) => {
+                crate::output::check_only_changes_with_baseline(&wt, baseline, &attachments)
+            }
+            None => crate::output::check_only_changes_ignoring(&wt, &start_rev, &attachments),
+        }
     } else {
         crate::output::CheckOnlyChanges::default()
     };

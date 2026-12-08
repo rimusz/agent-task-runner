@@ -443,6 +443,45 @@ fn gc_checks(checks: &mut Vec<Check>, cfg: &Config) {
         let usage = crate::gc::usage(cfg, db);
         worktrees_check(checks, cfg, &usage, crate::gc::free_mb(cfg));
     }
+    broken_worktrees_check(checks, cfg);
+}
+
+pub(crate) fn broken_worktrees_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let entries = crate::worktree::broken_quarantine_entries(&cfg.worktree_root);
+    if entries.is_empty() {
+        return;
+    }
+    let n = entries.len();
+    let sample: Vec<String> = entries
+        .iter()
+        .take(3)
+        .map(|(p, _)| {
+            p.strip_prefix(&cfg.worktree_root)
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        })
+        .collect();
+    let more = if n > 3 {
+        format!(", +{} more", n - 3)
+    } else {
+        String::new()
+    };
+    push(
+        checks,
+        "broken worktrees",
+        Status::Warn,
+        format!(
+            "{n} quarantined broken worktree{} under {} ({}{more})",
+            if n == 1 { "" } else { "s" },
+            cfg.worktree_root.display(),
+            sample.join(", "),
+        ),
+        Some(
+            "inspect for uncommitted work or remove; `atr gc` deletes quarantines older than worktree_retention"
+                .into(),
+        ),
+    );
 }
 
 pub(crate) fn gc_schedule_check(checks: &mut Vec<Check>, cfg: &Config, last_day: Option<&str>) {
