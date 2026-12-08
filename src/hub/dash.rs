@@ -677,9 +677,35 @@ fn is_stuck(row: &Value) -> bool {
     row.get("stuck").is_some_and(|v| v.is_string())
 }
 
-/// Why a row counts as stuck, as its badge says it (#365).
+/// Why a row counts as stuck, as its badge says it (#365). Each kind has its
+/// own line under the headline, in this order: (row reason, one, many with
+/// `{n}`).
 const STUCK_FAILED: &str = "failed in the last 24 hours";
-const STUCK_SILENT: &str = "its machine is not answering";
+const STUCK_NEEDS: &str = "asked for you in the last 24 hours";
+const STUCK_SILENT: &str = "its machine stopped answering";
+const STUCK_CLOSED: &str = "the hub closed it: open too long";
+const STUCK_LINES: [(&str, &str, &str); 4] = [
+    (
+        STUCK_FAILED,
+        "1 task failed in the last 24 hours",
+        "{n} tasks failed in the last 24 hours",
+    ),
+    (
+        STUCK_NEEDS,
+        "1 task asked for you in the last 24 hours",
+        "{n} tasks asked for you in the last 24 hours",
+    ),
+    (
+        STUCK_SILENT,
+        "1 task is stuck on a machine that stopped answering",
+        "{n} tasks are stuck on machines that stopped answering",
+    ),
+    (
+        STUCK_CLOSED,
+        "1 task was closed by the hub (open too long)",
+        "{n} tasks were closed by the hub (open too long)",
+    ),
+];
 
 /// What finished in the picked range (#345), newest first, capped at
 /// [`DONE_CAP`], with the range in words for the tab.
@@ -814,33 +840,19 @@ pub fn build(i: &Input<'_>) -> Value {
     }
     // The stuck count, split by why, each line leading to the Failed tab
     // where those rows carry a "stuck" badge (#365).
-    let silent = groups
-        .stuck
-        .iter()
-        .filter(|r| r["stuck"] == STUCK_SILENT)
-        .count();
-    let failed = groups.stuck.len() - silent;
-    if failed > 0 {
-        problems.push(Problem {
-            tab: Some("failed"),
-            fail: false,
-            text: if failed == 1 {
-                "1 task failed in the last 24 hours".into()
-            } else {
-                format!("{failed} tasks failed in the last 24 hours")
-            },
-        });
-    }
-    if silent > 0 {
-        problems.push(Problem {
-            tab: Some("failed"),
-            fail: false,
-            text: if silent == 1 {
-                "1 task is on a machine that is not answering".into()
-            } else {
-                format!("{silent} tasks are on machines that are not answering")
-            },
-        });
+    for (kind, one, many) in STUCK_LINES {
+        let n = groups.stuck.iter().filter(|r| r["stuck"] == kind).count();
+        if n > 0 {
+            problems.push(Problem {
+                tab: Some("failed"),
+                fail: false,
+                text: if n == 1 {
+                    one.to_string()
+                } else {
+                    many.replace("{n}", &n.to_string())
+                },
+            });
+        }
     }
     let all_down = expected > 0 && up == 0;
     let none = i.cfg.workers.iter().filter(|w| w.enabled).count() == 0;
@@ -1921,7 +1933,11 @@ fn worker_rows(
                 row["cost_usd"] = json!(cost_usd);
             }
             if recent_failure {
-                row["stuck"] = json!(STUCK_FAILED);
+                row["stuck"] = json!(if status == "needs_attention" {
+                    STUCK_NEEDS
+                } else {
+                    STUCK_FAILED
+                });
                 out.stuck.push(row.clone());
             }
             group.push(row);
@@ -2081,19 +2097,25 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
             }
             "failed" | "expired" if created.is_some_and(|c| when.recent(c)) => {
                 let d = l.detail.trim();
-                let reason = if d.contains("no ack") {
-                    "no machine started it in time; the hub gave it back".to_string()
+                let (reason, kind) = if d.contains("no ack") {
+                    (
+                        "no machine started it in time; the hub gave it back".to_string(),
+                        STUCK_FAILED,
+                    )
                 } else if d.contains("unreachable") {
-                    format!("{} stopped answering while it had this task", l.worker)
+                    (
+                        format!("{} stopped answering while it had this task", l.worker),
+                        STUCK_SILENT,
+                    )
                 } else if l.state == "expired" {
-                    "open too long; the hub closed it".to_string()
+                    ("open too long; the hub closed it".to_string(), STUCK_CLOSED)
                 } else if d.is_empty() {
-                    "failed".to_string()
+                    ("failed".to_string(), STUCK_FAILED)
                 } else {
-                    format!("failed: {}", clip(d, 160))
+                    (format!("failed: {}", clip(d, 160)), STUCK_FAILED)
                 };
                 let mut r = row(reason, since);
-                r["stuck"] = json!(STUCK_FAILED);
+                r["stuck"] = json!(kind);
                 out.stuck.push(r.clone());
                 out.failed.push(r);
             }

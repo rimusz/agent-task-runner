@@ -619,19 +619,31 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     assert_eq!(pr["links"][1]["text"], "issue #406");
 
     assert_eq!(v["overall"]["level"], "attention");
-    assert!(v["overall"]["problems"]
+    // #365: a task that asks for a person is not called failed.
+    let lines: Vec<(&str, &str)> = v["overall"]["problems"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|p| p["text"] == "2 tasks failed in the last 24 hours" && p["tab"] == "failed"));
+        .map(|p| (p["text"].as_str().unwrap(), p["tab"].as_str().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("1 task failed in the last 24 hours", "failed"),
+            ("1 task asked for you in the last 24 hours", "failed"),
+        ]
+    );
     assert_eq!(
         v["overall"]["summary"],
         "2 of 2 machines up · 0 tasks running · 4 waiting · 2 stuck"
     );
-    // #365: the rows behind that line carry the badge's reason.
-    assert!(s
-        .iter()
-        .all(|r| r["stuck"] == "failed in the last 24 hours"));
+    // The rows behind those lines carry the badge's reason.
+    let stuck_of = |what: &str| s.iter().find(|r| r["what"] == what).unwrap()["stuck"].clone();
+    assert_eq!(
+        stuck_of("nixer-app #403"),
+        "asked for you in the last 24 hours"
+    );
+    assert_eq!(stuck_of("nixer-app #404"), "failed in the last 24 hours");
     assert!(f30
         .iter()
         .any(|r| r["what"] == "nixer-app #300" && r.get("stuck").is_none()));
@@ -667,6 +679,14 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
             misses: 1,
             ..lane(501, "ios", "m1", "assigned", "2026-10-24T10:00:00Z")
         },
+        // The machine stopped answering while it had it: not "failed".
+        HubLane {
+            detail: "worker unreachable".into(),
+            ..lane(520, "", "m1", "failed", "2026-12-03T09:00:00Z")
+        },
+        // Closed by the hub for being open too long: not "failed" either.
+        lane(530, "", "mini", "expired", "2026-12-03T08:00:00Z"),
+        lane(531, "", "mini", "expired", "2026-12-03T08:30:00Z"),
     ];
     let v = f.build();
     let probs: Vec<&Value> = v["overall"]["problems"]
@@ -680,7 +700,8 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
         texts,
         [
             "2 tasks failed in the last 24 hours",
-            "1 task is on a machine that is not answering",
+            "2 tasks are stuck on machines that stopped answering",
+            "2 tasks were closed by the hub (open too long)",
         ],
         "{}",
         v["overall"]["problems"]
@@ -699,7 +720,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
     assert!(v["overall"]["summary"]
         .as_str()
         .unwrap()
-        .ends_with(" · 3 stuck"));
+        .ends_with(" · 6 stuck"));
     for window in ["failed_7d", "failed_30d"] {
         let rows = rows(&v, window);
         let stuck: Vec<&str> = rows
@@ -707,15 +728,15 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
             .take_while(|r| r.get("stuck").is_some())
             .map(|r| r["stuck"].as_str().unwrap())
             .collect();
-        assert_eq!(stuck.len(), 3, "{window}: {rows:?}");
-        assert_eq!(
-            stuck
-                .iter()
-                .filter(|s| **s == "its machine is not answering")
-                .count(),
-            1
-        );
-        assert!(rows[3..].iter().all(|r| r.get("stuck").is_none()));
+        assert_eq!(stuck.len(), 6, "{window}: {rows:?}");
+        for (kind, n) in [
+            ("failed in the last 24 hours", 2),
+            ("its machine stopped answering", 2),
+            ("the hub closed it: open too long", 2),
+        ] {
+            assert_eq!(stuck.iter().filter(|s| **s == kind).count(), n, "{kind}");
+        }
+        assert!(rows[6..].iter().all(|r| r.get("stuck").is_none()));
         assert!(rows.iter().any(|r| r["what"] == "nixer-app #300"));
     }
 }
