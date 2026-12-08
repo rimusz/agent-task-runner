@@ -346,3 +346,58 @@ async fn check_only_committed_changes_report_ahead_count() {
         Some("check_only_modified")
     );
 }
+
+#[tokio::test]
+async fn check_only_with_attachment_and_artifacts_is_checked_and_frees_pool_slot() {
+    let h = Harness::with_providers(&[("grok", true, "check_only_artifacts")], "127.0.0.1:0").await;
+    h.install_gh_stub();
+    let state_db = h.shared.config.read().unwrap().state_db.clone();
+    atr::intake::store_attachments(
+        &state_db,
+        "demo-c5",
+        &[atr::intake::AttachFile {
+            name: "review-notes.txt".into(),
+            bytes: b"check this\n".to_vec(),
+        }],
+    )
+    .unwrap();
+    let repo = h.repo.display().to_string();
+    h.shared
+        .submit_with(
+            "demo-c5",
+            "# Review with attachment and artifacts\n\nrun checks",
+            "test",
+            Some(&repo),
+            None,
+            false,
+            false,
+            atr::SubmitOpts {
+                workspace_kind: Some("git".into()),
+                output_kind: Some("reply".into()),
+                source_kind: Some("cli".into()),
+                title: Some("Review with attachment".into()),
+                check_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.wait_status("demo-c5", &["needs_attention", "waiting"], 15000)
+        .await;
+    let t = h.shared.db.get_task("demo-c5").unwrap().unwrap();
+    assert_eq!(t.status, "waiting", "{}", t.result_text);
+    let runs = h.shared.db.list_runs(Some("demo-c5")).unwrap();
+    assert_eq!(runs.last().unwrap().outcome.as_deref(), Some("checked"));
+    let wt = std::path::PathBuf::from(t.worktree.as_deref().unwrap());
+    assert!(
+        wt.join("review-notes.txt").exists(),
+        "attachment was materialized in the worktree"
+    );
+    assert!(
+        !h.shared.db.pool_slot_holds_work("demo-c5", &wt).unwrap(),
+        "passed check-only task must not hold its pool slot for untracked artifacts"
+    );
+    assert!(
+        !atr::output::undelivered_notes(&h.shared.db).contains_key("demo-c5"),
+        "passed check-only task must not record an undelivered note"
+    );
+}

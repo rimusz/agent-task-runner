@@ -1080,7 +1080,8 @@ pub(super) async fn run_claimed_with_proof_timings(
         && escaped.is_none()
         && !assistant;
     let check_only_changes = if check_only_ok && crate::worktree::is_git_repo(&wt) {
-        crate::output::check_only_changes(&wt, &check_start_rev)
+        let attachments = crate::intake::list_attachment_names(&cfg.state_db, &key);
+        crate::output::check_only_changes_ignoring(&wt, &check_start_rev, &attachments)
     } else {
         crate::output::CheckOnlyChanges::default()
     };
