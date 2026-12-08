@@ -33,14 +33,56 @@ const GIT_GC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Time spent adding up one build directory before it is cleaned.
 const SIZE_BUDGET: Duration = Duration::from_secs(10);
 
-/// Every pool slot directory under `root`: `<root>/<repo>/.atr/wt/<name>`.
+/// Every pool slot directory under `root`: `<root>/<repo>/.atr/wt/<name>`,
+/// excluding `<slot>.broken-<ts>` quarantine folders.
 pub(crate) fn slot_dirs(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for repo in real_dirs(root) {
-        out.extend(real_dirs(&repo.join(".atr").join("wt")));
+        out.extend(
+            real_dirs(&repo.join(".atr").join("wt"))
+                .into_iter()
+                .filter(|p| worktree::broken_quarantine_ts(p).is_none()),
+        );
     }
     out.sort();
     out
+}
+
+/// Remove `<name>.broken-<unix-ts>` quarantine entries older than
+/// `[gc] worktree_retention` (0 means already expired, matching task-tree gc).
+fn prune_broken_quarantines(cfg: &Config, dry_run: bool, now: Timestamp, report: &mut GcReport) {
+    let retention = cfg.gc.worktree_retention.as_secs() as i64;
+    for (path, ts) in worktree::broken_quarantine_entries(&cfg.worktree_root) {
+        if now.as_second().saturating_sub(ts) < retention {
+            continue;
+        }
+        let shown = path.display().to_string();
+        if dry_run {
+            report.worktrees.push(shown);
+            continue;
+        }
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e),
+        };
+        match removed {
+            Ok(()) => {
+                tracing::info!(
+                    path = %shown,
+                    "gc removed expired broken worktree quarantine"
+                );
+                report.worktrees.push(shown);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %shown,
+                    "gc could not remove broken worktree quarantine: {e:#}"
+                );
+            }
+        }
+    }
 }
 
 /// Sub-directories of `dir`, symlinks left out.
@@ -186,11 +228,12 @@ pub(super) fn prune(
     pressure: bool,
     report: &mut GcReport,
 ) -> Result<()> {
+    let now = Timestamp::now();
+    prune_broken_quarantines(cfg, dry_run, now, report);
     let slots = slot_dirs(&cfg.worktree_root);
     if slots.is_empty() {
         return Ok(());
     }
-    let now = Timestamp::now();
     let mut repos: BTreeSet<PathBuf> = BTreeSet::new();
     for slot in slots {
         let shown = slot.display().to_string();
