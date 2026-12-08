@@ -472,7 +472,7 @@ impl HubConfig {
     }
 
     /// Worker names allowed for `repo` (GitHub slug) and class `kind`
-    /// (`coding`/`proof`/`research`). `None` = every worker. A worker must be
+    /// (`coding`/`proof`/`research`/`review`). `None` = every worker. A worker must be
     /// in both lists when both are set.
     pub fn allowed_for(&self, repo: &str, kind: &str) -> Option<Vec<String>> {
         let by_repo = self.allowed_workers.get(&repo.trim().to_ascii_lowercase());

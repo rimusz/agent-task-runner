@@ -168,6 +168,47 @@ fn a_review_lane_task_is_not_read_as_the_issue_s_coding_task() {
 }
 
 #[test]
+fn a_proof_label_waits_for_an_open_review_cycle_and_neither_side_drops_the_other() {
+    let r = review_rig("review_class_label = \"atr:reviewing\"");
+    r.gh.pr(REPO, 27, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert!(r.lanes(27).iter().all(|l| l.kind == "review"));
+    // A proof is asked for while the review runs: it waits.
+    let mut labels = r.gh.labels(27);
+    labels.push("atr:go".into());
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    r.gh.set_labels(27, &refs);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(27).iter().all(|l| l.kind == "review"));
+    assert!(r.gh.comments.lock().unwrap().is_empty());
+    let labels = r.gh.labels(27);
+    assert!(labels.contains(&"atr:go".to_string()), "{labels:?}");
+    assert!(labels.contains(&"atr:reviewing".to_string()), "{labels:?}");
+    // The review ends; the proof is claimed next and leaves review labels be.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                task("nixer-app-27-review-agy", 27, "waiting", "success"),
+                task("nixer-app-27-review-cli", 27, "waiting", "success"),
+            ],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(verdict(&r.lanes(27)), Some("passed"));
+    r.st.set("mini", Some(status(&[], vec![])));
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert!(r.lanes(27).iter().all(|l| l.kind == "proof"));
+    let labels = r.gh.labels(27);
+    assert!(!labels.contains(&"atr:go".to_string()), "{labels:?}");
+    assert!(
+        labels.contains(&"atr:mini:review-cli".to_string()),
+        "{labels:?}"
+    );
+}
+
+#[test]
 fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other() {
     let r = review_rig("proof_class_label = \"atr:test\"");
     r.gh.pr(REPO, 22, &["atr:go"], SHA);

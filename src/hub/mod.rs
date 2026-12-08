@@ -513,6 +513,8 @@ impl Hub<'_> {
                 && hub.coding_class_label.eq_ignore_ascii_case(label))
             || (!hub.research_class_label.is_empty()
                 && hub.research_class_label.eq_ignore_ascii_case(label))
+            || (!hub.review_class_label.is_empty()
+                && hub.review_class_label.eq_ignore_ascii_case(label))
             || self.cfg.is_class_list_label(label)
     }
 

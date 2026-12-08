@@ -2738,7 +2738,7 @@ fn hub_check(
             "hub allowed_workers",
             Status::Warn,
             problems.join("; "),
-            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research; values are [[worker]] names".into()),
+            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research/review; values are [[worker]] names".into()),
         );
     }
     let hm = cfg.display_timezone.now_local_hm();

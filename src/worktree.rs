@@ -1061,6 +1061,10 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     run(&["checkout", "-B", branch, main])?;
     run(&["reset", "--hard", main])?;
     run(&["clean", "-fd"])?;
+    // A read-only review lane (#356) blocks push in this slot's own
+    // `config.worktree` and `.atr/hooks`, which a reset keeps: the next task
+    // on the slot must be able to push. A hardened task sets it again.
+    let _ = clear_worktree_no_push(dest);
     // `.atr/` is git-excluded, so `clean -fd` keeps it: drop the previous
     // task's checklist so it never leaks into the next task's prompt.
     let _ = std::fs::remove_file(dest.join(crate::checklist::REL_PATH));
@@ -1315,6 +1319,14 @@ fn ensure_worktree_no_push_with_msg(worktree: &Path, msg: &str) -> Result<()> {
 
 /// Remove what [`ensure_worktree_no_push`] added (winner promotion).
 pub fn clear_worktree_no_push(worktree: &Path) -> Result<()> {
+    if !worktree
+        .join(".atr")
+        .join("hooks")
+        .join("pre-push")
+        .exists()
+    {
+        return Ok(());
+    }
     let _ = quiet_git()
         .current_dir(worktree)
         .args(["config", "--worktree", "--unset", "core.hooksPath"])
@@ -1978,6 +1990,44 @@ mod tests {
             !parent_hooks.status.success(),
             "shadow worktree must not set core.hooksPath on the parent repo"
         );
+    }
+
+    #[test]
+    fn a_pool_slot_drops_a_review_lane_s_push_block_for_the_next_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let a = acquire_pool_worktree(
+            &repo,
+            &root,
+            "claude",
+            0,
+            "acme-5-review-cli",
+            "atr",
+            "main",
+            true,
+            false,
+        )
+        .unwrap();
+        ensure_worktree_no_push(&a).unwrap();
+        let get = |wt: &Path, key: &str| {
+            capture_git()
+                .current_dir(wt)
+                .args(["config", "--get", key])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(get(&a, "core.hooksPath"), ".atr/hooks");
+        let b = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(get(&b, "core.hooksPath"), "");
+        assert_eq!(get(&b, "remote.origin.pushurl"), "");
+        assert!(!b.join(".atr/hooks/pre-push").exists());
     }
 
     #[test]
