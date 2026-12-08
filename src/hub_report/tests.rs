@@ -746,6 +746,90 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     assert_eq!(link().drain, None);
 }
 
+#[test]
+fn the_hub_answer_lists_the_worker_s_open_lanes_and_a_skip_goes_with_the_next_report() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let lane = |worker: &str, issue: i64, intake: &str, state: &str| crate::db::HubLane {
+        repo: "acme/nixer-app".into(),
+        issue,
+        intake: intake.into(),
+        kind: "coding".into(),
+        worker: worker.into(),
+        label: format!("atr:{worker}"),
+        state: state.into(),
+        ..crate::db::HubLane::default()
+    };
+    hub.db
+        .hub_replace_issue(
+            "acme/nixer-app",
+            410,
+            &[lane("m1", 410, "atr:code", "assigned")],
+        )
+        .unwrap();
+    // Another worker's lane, an observed lane (no intake) and a closed one
+    // are not this worker's assignment.
+    hub.db
+        .hub_replace_issue(
+            "acme/nixer-app",
+            411,
+            &[lane("mini", 411, "atr:code", "assigned")],
+        )
+        .unwrap();
+    hub.db
+        .hub_replace_issue("acme/nixer-app", 412, &[lane("m1", 412, "", "assigned")])
+        .unwrap();
+    hub.db
+        .hub_replace_issue(
+            "acme/nixer-app",
+            413,
+            &[lane("m1", 413, "atr:code", "failed")],
+        )
+        .unwrap();
+    let claimed = hub.db.hub_lanes_for("acme/nixer-app", 410).unwrap()[0]
+        .created
+        .clone();
+    let body = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            ..Report::default()
+        },
+    )
+    .body;
+    assert_eq!(
+        body["lanes"],
+        json!([{"repo": "acme/nixer-app", "issue": 410, "lane": "", "claimed_at": claimed}])
+    );
+
+    // The worker keeps the list; a hub that does not send one clears it.
+    let cfg = hub.config.read().unwrap().clone();
+    let mut rep = Reporter::default();
+    let first = rep.step(&hub, &cfg, &target(&cfg).unwrap()).unwrap();
+    rep.settle(&hub, first.events.len(), &Ok(body));
+    let link = delivery(&cfg, &hub.db).unwrap();
+    assert_eq!(link.lanes.len(), 1);
+    assert_eq!(link.lanes[0].claimed_at, claimed);
+
+    // A noted skip goes with the next report, once.
+    hub.hub_link.note_event(TaskEvent {
+        kind: "skip".into(),
+        task: "nixer-app-410".into(),
+        reason: "it needs attention".into(),
+        ..TaskEvent::default()
+    });
+    let next = rep.step(&hub, &cfg, &target(&cfg).unwrap()).unwrap();
+    assert_eq!(kinds(&next.events), vec![pair("skip", "nixer-app-410")]);
+    assert_eq!(next.events[0].reason, "it needs attention");
+    rep.settle(&hub, next.events.len(), &Ok(json!({"ok": true})));
+    assert!(delivery(&cfg, &hub.db).unwrap().lanes.is_empty());
+    assert!(hub.hub_link.take_events().is_empty());
+    // The hub takes it as a task report: it polls the worker now.
+    let r = receive(&hub, next);
+    assert_eq!(r.body["events"], 1);
+    assert!(hub.hub_link.take_pushed());
+}
+
 /// Everything `f` logs on this thread, one line per event, `DEBUG` and up.
 fn capture_logs(f: impl FnOnce()) -> String {
     use std::io::Write;

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 mod closed;
 mod delivery;
+mod kept_on_worker;
 mod reasons;
 mod wait_log;
 

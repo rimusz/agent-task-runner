@@ -1041,6 +1041,10 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
         "DELETE FROM meta WHERE key = ?1",
         params![crate::target_branch::meta_key(key)],
     )?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![crate::hub_claim::meta_key(key)],
+    )?;
     conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
     Ok(())
 }

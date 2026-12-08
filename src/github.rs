@@ -294,6 +294,14 @@ async fn poll_repo(
                     return Err(e);
                 }
             }
+            if existed {
+                // A hub assignment of a task this worker already has (#363).
+                if let Err(e) =
+                    crate::hub_claim::on_poll(shared, cfg, github, issue.number, lane, &key)
+                {
+                    tracing::warn!(task = %key, "hub assignment of an existing task: {e:#}");
+                }
+            }
             if !labels.is_empty() {
                 let _ = shared.db.set_task_labels(&key, &labels.join(","));
             }

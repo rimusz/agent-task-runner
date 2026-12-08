@@ -1102,6 +1102,11 @@ fn wording_helpers() {
     );
     assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
     assert_eq!(
+        event_text("ack_kept_on_worker", ""),
+        "the machine already had it from before and did not run it again, \
+         so the hub kept it there and did not move it"
+    );
+    assert_eq!(
         event_text("issue_closed", "merged"),
         "no longer open on GitHub; the hub dropped it and woke nobody (merged)"
     );

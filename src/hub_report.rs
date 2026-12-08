@@ -59,8 +59,11 @@ const MAX_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Task report kinds. `queue`: the task is waiting when the worker looks. The
 /// first report for a new task (`queue`, or `start` when an idle worker began
-/// it inside the same look) is the lane's ack.
-pub const KINDS: [&str; 4] = ["queue", "start", "finish", "fail"];
+/// it inside the same look) is the lane's ack. `skip`: the hub assigned a
+/// task the worker already has, and the worker will not run it again
+/// (`reason` says why, #363); the hub reads that from `/status`
+/// (`tasks[].hub_skip`) like everything else.
+pub const KINDS: [&str; 5] = ["queue", "start", "finish", "fail", "skip"];
 
 // ------------------------------------------------------------- settings
 
@@ -246,6 +249,40 @@ pub struct TaskEvent {
     /// Worker clock, RFC 3339.
     #[serde(default)]
     pub at: String,
+    /// Why, for a `skip`. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// A lane the hub claimed for this worker and has not closed, as the hub's
+/// reply to a report lists it (#363). The worker label of an issue can stay
+/// on it from one cycle to the next, so this is how a worker learns that the
+/// hub assigned a task it already has again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignedLane {
+    /// GitHub `owner/name`.
+    pub repo: String,
+    pub issue: i64,
+    /// `ios`, `android`, or empty for the whole issue.
+    #[serde(default)]
+    pub lane: String,
+    /// When the hub assigned the lane to this worker (RFC 3339).
+    pub claimed_at: String,
+}
+
+/// The hub's open, hub-claimed lanes of `worker` (observed lanes are not the
+/// hub's assignment).
+pub fn assigned_lanes(lanes: &[crate::db::HubLane], worker: &str) -> Vec<AssignedLane> {
+    lanes
+        .iter()
+        .filter(|l| l.worker == worker && l.state == "assigned" && !l.intake.is_empty())
+        .map(|l| AssignedLane {
+            repo: l.repo.clone(),
+            issue: l.issue,
+            lane: l.lane.clone(),
+            claimed_at: l.created.clone(),
+        })
+        .collect()
 }
 
 // ------------------------------------------------- worker: what changed
@@ -331,6 +368,7 @@ pub fn diff(
                     repo: clip(&row.repo),
                     issue: row.issue,
                     at: now.to_string(),
+                    reason: String::new(),
                 });
             }
         }
@@ -360,6 +398,8 @@ pub struct Reporter {
     /// What the hub last said about draining this worker; `None` = it never
     /// said (no answer yet, or a hub older than #242).
     drain: Option<bool>,
+    /// The hub's open lanes for this worker, from its last answer (#363).
+    lanes: Vec<AssignedLane>,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -411,6 +451,7 @@ impl Reporter {
         );
         self.prev = Some(next);
         self.queue.extend(events);
+        self.queue.extend(shared.hub_link.take_events());
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
             self.queue.drain(..drop);
@@ -455,6 +496,11 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
+                // An older hub sends no `lanes`: nothing is assigned again.
+                self.lanes = reply
+                    .get("lanes")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -490,6 +536,7 @@ impl Reporter {
             failures: self.failures,
             pending_events: self.queue.len(),
             drain: self.drain,
+            lanes: self.lanes.clone(),
         };
         // In the state db, not in memory: `atr status` and `atr doctor` are
         // other processes and must see the same delivery state as `/status`.
@@ -506,7 +553,7 @@ fn describe(t: &Target) -> String {
     }
 }
 
-fn clip(s: &str) -> String {
+pub(crate) fn clip(s: &str) -> String {
     crate::util::truncate_utf8(s, MAX_KEY_BYTES).to_string()
 }
 
@@ -660,6 +707,9 @@ pub struct Link {
     /// hub's config). `None` = the hub never said.
     #[serde(default)]
     pub drain: Option<bool>,
+    /// The hub's open lanes for this worker, from its last reply (#363).
+    #[serde(default)]
+    pub lanes: Vec<AssignedLane>,
 }
 
 /// How this host's reports to its hub are going, from the state db (the
@@ -689,6 +739,9 @@ pub fn delivery(cfg: &Config, db: &crate::db::Db) -> Option<Link> {
 pub struct Runtime {
     pushed: AtomicBool,
     wake: tokio::sync::Notify,
+    /// Worker side: events that are not a change of the task table (a
+    /// `skip`), sent with the next report.
+    events: std::sync::Mutex<Vec<TaskEvent>>,
 }
 
 impl Runtime {
@@ -701,6 +754,16 @@ impl Runtime {
     /// True once per [`Self::push`] (several pushes fold into one).
     pub fn take_pushed(&self) -> bool {
         self.pushed.swap(false, Ordering::SeqCst)
+    }
+
+    /// Worker side: send `e` with the next report.
+    pub fn note_event(&self, e: TaskEvent) {
+        crate::util::lock_or_recover(&self.events).push(e);
+    }
+
+    /// Worker side: the events noted since the last call.
+    pub fn take_events(&self) -> Vec<TaskEvent> {
+        std::mem::take(&mut *crate::util::lock_or_recover(&self.events))
     }
 
     /// A push the hub loop has not taken yet.
@@ -786,12 +849,22 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
         return refuse(500, "the hub could not store the report");
     }
     for e in &events {
-        tracing::info!(
-            worker = %worker.name,
-            kind = %e.kind,
-            task = %clean(&e.task),
-            "hub: worker report"
-        );
+        if e.reason.trim().is_empty() {
+            tracing::info!(
+                worker = %worker.name,
+                kind = %e.kind,
+                task = %clean(&e.task),
+                "hub: worker report"
+            );
+        } else {
+            tracing::info!(
+                worker = %worker.name,
+                kind = %e.kind,
+                task = %clean(&e.task),
+                reason = %clip(&clean(&e.reason)),
+                "hub: worker report"
+            );
+        }
     }
     let poll = !events.is_empty() || report.boot;
     if poll {
@@ -799,11 +872,8 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     } else {
         tracing::debug!(worker = %worker.name, "hub: heartbeat");
     }
-    let open_lanes = shared
-        .db
-        .hub_active_lanes()
-        .map(|l| l.iter().filter(|l| l.worker == worker.name).count())
-        .unwrap_or(0);
+    let active = shared.db.hub_active_lanes().unwrap_or_default();
+    let open_lanes = active.iter().filter(|l| l.worker == worker.name).count();
     Reply {
         code: 200,
         body: json!({
@@ -815,6 +885,9 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "open_lanes": open_lanes,
             // So the worker's own page can say it is draining (#242).
             "drain": worker.drain,
+            // So the worker runs again a task it already has when the hub
+            // assigns it again (#363).
+            "lanes": assigned_lanes(&active, &worker.name),
         }),
     }
 }

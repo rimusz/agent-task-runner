@@ -292,6 +292,7 @@ The worker looks at its own task table every 2 seconds and sends one `POST <hub_
 | `start` | a task goes to `running` |
 | `finish` | a task ends `done`, or parks (`waiting`) after a run that did not fail |
 | `fail` | a task ends `failed`, `needs_attention` or `cancelled`, or parks after a failed, stalled, timed-out or interrupted run |
+| `skip` | the hub assigned a task this worker already has and the worker will not run it again; the report carries the reason (see [A task the worker already has](#a-task-the-worker-already-has)) |
 | heartbeat | every `heartbeat_interval` when nothing else was sent. Every report carries it: running task keys, queued and held counts, intake paused, task-type slots, atr version. |
 
 A task gets one report per look, for the state it is in at that moment. An idle worker starts a new task inside the same 2 second look, so its first report is `start` and no `queue` is sent; on a busy worker the task waits and `queue` comes first. Whichever comes first is the ack for the lane: the hub reads `/status` and records the task.
@@ -311,6 +312,18 @@ On the hub (`POST /hub/report`):
 **One process as hub and worker** (`local = true`): it reports to itself in process. No `[hub_report]` and no HTTP are needed, and a local lane's result is read within seconds too.
 
 **Older versions.** A worker without `[hub_report]`, or an older atr, never reports: the hub follows it by polling alone, as before. A worker that reports to an older hub gets `404`, logs the warning once, and carries on.
+
+### A task the worker already has
+
+A worker label can stay on an issue from one cycle to the next (the claim keeps a worker label it would add again), so a new assignment of the same issue to the same worker does not show on GitHub. The hub's answer to every report lists that worker's open, hub-claimed lanes with the time each was assigned (`lanes`: `repo`, `issue`, `lane`, `claimed_at`). When the worker's GitHub poll finds the task of such a lane at rest since before that time (#363):
+
+| The task is | The worker |
+|---|---|
+| `failed`, `cancelled`, `done` | queues it again as a fresh attempt, the same as `atr retry <key>` (the provider is picked again). The `queue` and `start` reports ack the lane. Log: `github poll: hub assigned this task again; queued it as a fresh attempt`. |
+| `waiting` (its last run passed), `needs_attention` | does not run it. It sends a `skip` report with the reason and shows it in `/status` as `tasks[].hub_skip` (`claimed_at`, `reason`). The hub ends the lane at once with the task's recorded outcome, on that worker. To run it again, comment on the issue or `atr retry <key>` on the worker. |
+| `queued`, `held`, `running` | nothing to do: the task is the ack. |
+
+Each assignment is answered once (`meta` `hub_claim:<key>`), so a task that fails again under a label that stays is not queued again until the hub assigns it again. A worker without `[hub_report]` gets no `lanes` and never re-runs a task on its own; the hub's rule under [Fail path](#fail-path) still keeps the lane on it.
 
 ### What a worker-only host still polls
 
@@ -405,7 +418,8 @@ When `retry_once = true` (default) and the lane has not been retried or moved:
 
 - **Local worker**: `atr retry` in process (same code as `atr retry <key>`).
 - **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit`. The hub never calls a worker's `/mcp` and never copies a token.
-- **Unclaimed timeout (`ack_timeout`)**: if a hub-claimed lane never shows a task on its worker within `[hub] ack_timeout` (default `3m`, `0` = off; a reporting worker's first report for the task, `queue` or `start`, makes the hub see it within seconds), it is reassigned once to another healthy worker (with a `ack_timeout_reassigned` event in `hub_events` and a notify to the repo's `notify_agent`), or released (worker label removed, lane failed, `ack_timeout_released` event, urgent end-wake + kept class label removed) if no other worker can take it or it was already moved.
+- **Unclaimed timeout (`ack_timeout`)**: if a hub-claimed lane never shows a task on its worker within `[hub] ack_timeout` (default `3m`, `0` = off; a reporting worker's first report for the task, `queue` or `start`, makes the hub see it within seconds), it is reassigned once to another healthy worker (with a `ack_timeout_reassigned` event in `hub_events` and a notify to the repo's `notify_agent`), or released (worker label removed, lane failed, `ack_timeout_released` event, urgent end-wake + kept class label removed) if no other worker can take it or it was already moved. The detail and the `hub: reassigned unacked lane` / `hub: released unacked lane` log lines say why: `no ack: m1 showed no task for this lane (no start, finish or fail) within 180s; waited 184s`.
+- **The worker already has the task (#363)**: the ack timeout only moves a lane whose worker shows no task for it at all. When the worker's `/status` has the lane's task from before the assignment (it ran there in an earlier cycle and the issue was labelled again), the lane stays on that worker: a task that is `queued`, `held` or `running` is the ack; a new run after the assignment (a worker re-runs a `failed`, `cancelled` or `done` task the hub assigns again, see [A task the worker already has](#a-task-the-worker-already-has)) acks it as usual; a `hub_skip` for this assignment ends the lane at once; and with no new run within `ack_timeout` the lane ends with the task's recorded outcome (`passed` or `failed`, never retried or moved). Those last two record an `ack_kept_on_worker` event and log `hub: unacked lane kept on its worker, not reassigned` with the reason, for example `m1 has nixer-app-410 failed from before this assignment and started no new run in 184s; its last outcome stands (failed: agent_error)`. A lane the owner asked to reassign (`/hub reassign`) still moves.
 - **Open cycle max age (`cycle_max_age`)**: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale worker/class labels, records `cycle_expired` in `hub_events`, and sends an urgent end-wake. Use `atr hub cycles [--all] [--json]` to list cycles and `atr hub reset <repo>#<n>` to close one manually.
 - No healthy worker to move to, or already retried/moved once: **final fail**.
 

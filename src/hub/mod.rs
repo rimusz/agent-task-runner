@@ -26,8 +26,8 @@ pub use policy::{
     NOTHING_DELIVERED,
 };
 use policy::{
-    issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, status_repo_names,
-    updated_is_fresh, ObservedTask,
+    issue_should_seed, lane_name, observed_terminal_fail, prior_task, repo_names_match,
+    status_repo_names, updated_is_fresh, ObservedTask, PriorTask,
 };
 
 use crate::config::Config;
@@ -158,6 +158,10 @@ enum FailKind {
     TaskOrWorker,
     AckTimeout,
     ReassignRequested,
+    /// The worker already had the task when the lane was assigned and did
+    /// not run it again (#363): the lane ends with the worker's recorded
+    /// outcome, on that worker. Never retried or moved.
+    KeptOnWorker,
 }
 
 /// The reason the wait memo keeps for an issue whose cycle is still open.
@@ -1647,10 +1651,22 @@ impl Hub<'_> {
                 names.extend(status_repo_names(st, &lane.repo));
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
                 let (key, o) = lane_outcome_kind(st, &names, lane.issue, l, since, &lane.kind);
+                let acked = key.is_some();
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
-                if let Some((kind, why)) = self.ack_deadline(&lane, &o) {
+                let prior = (!acked && matches!(o, LaneOutcome::Pending))
+                    .then(|| self.unacked_prior(&lane, st, &names, l))
+                    .flatten();
+                if let Some(p) = prior {
+                    match self.kept_on_worker(&mut lane, p) {
+                        Some(LaneOutcome::Failed(why)) => {
+                            (LaneOutcome::Failed(why), FailKind::KeptOnWorker)
+                        }
+                        Some(other) => (other, FailKind::TaskOrWorker),
+                        None => (LaneOutcome::Pending, FailKind::TaskOrWorker),
+                    }
+                } else if let Some((kind, why)) = self.ack_deadline(&lane, &o) {
                     (LaneOutcome::Failed(why), kind)
                 } else {
                     (o, FailKind::TaskOrWorker)
@@ -1670,6 +1686,93 @@ impl Hub<'_> {
         }
         self.db.hub_update_lane(&lane)?;
         Ok(None)
+    }
+
+    /// The worker's task for a hub-claimed lane that shows nothing since the
+    /// claim, when the worker has one from before it (#363). Not for an
+    /// observed lane, an acked one, or one the owner asked to reassign.
+    fn unacked_prior(
+        &self,
+        lane: &HubLane,
+        st: &Value,
+        names: &[&str],
+        l: Option<&str>,
+    ) -> Option<PriorTask> {
+        if lane.intake.is_empty()
+            || !lane.task_key.is_empty()
+            || lane.detail == crate::db::HUB_REASSIGN_MARK
+        {
+            return None;
+        }
+        prior_task(st, names, lane.issue, l, &lane.kind, &lane.created)
+    }
+
+    /// The decision for a lane whose worker already has the task from before
+    /// the claim (#363). Such a lane is never moved by the ack timeout: the
+    /// worker knows the task, so the hub waits for it there. A worker re-runs
+    /// a finished task the hub assigns again (`hub_claim`), which shows as a
+    /// fresh task time and acks the lane the usual way. `None` = keep waiting.
+    ///
+    /// - the task is queued, held or running: that is the ack;
+    /// - the worker said it will not run it again (`hub_skip`): end now with
+    ///   the task's recorded outcome;
+    /// - no new run within `[hub] ack_timeout`: end with the recorded outcome
+    ///   too (a worker older than #363 never re-runs it).
+    fn kept_on_worker(&self, lane: &mut HubLane, p: PriorTask) -> Option<LaneOutcome> {
+        let recorded = match &p.outcome {
+            LaneOutcome::Pending => {
+                tracing::info!(
+                    repo = %lane.repo,
+                    issue = lane.issue,
+                    worker = %lane.worker,
+                    task = %p.key,
+                    status = %p.status,
+                    "hub: lane acked by the worker's existing task"
+                );
+                lane.task_key = p.key;
+                return None;
+            }
+            LaneOutcome::Passed(d) => format!("passed: {d}"),
+            LaneOutcome::Failed(why) => format!("failed: {why}"),
+        };
+        let why = if let Some(reason) = &p.skipped {
+            format!(
+                "{} did not run {} again: {reason}; its last outcome stands ({recorded})",
+                lane.worker, p.key
+            )
+        } else {
+            let limit = self.cfg.hub.ack_timeout;
+            let age = crate::rfc3339::parse(&lane.created)
+                .map(|at| jiff::Timestamp::now().duration_since(at).as_secs().max(0))?;
+            if limit.is_zero() || (age as u64) < limit.as_secs() {
+                return None;
+            }
+            format!(
+                "{} has {} {} from before this assignment and started no new run in {age}s; \
+                 its last outcome stands ({recorded})",
+                lane.worker, p.key, p.status
+            )
+        };
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            worker = %lane.worker,
+            task = %p.key,
+            %why,
+            "hub: unacked lane kept on its worker, not reassigned"
+        );
+        let _ = self.db.hub_record_event(
+            &lane.repo,
+            lane.issue,
+            &lane.lane,
+            "ack_kept_on_worker",
+            &why,
+        );
+        lane.task_key = p.key;
+        Some(match p.outcome {
+            LaneOutcome::Passed(_) => LaneOutcome::Passed(why),
+            _ => LaneOutcome::Failed(why),
+        })
     }
 
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
@@ -1701,9 +1804,11 @@ impl Hub<'_> {
             Some((
                 FailKind::AckTimeout,
                 format!(
-                    "no ack: {} showed no task within {}s",
+                    "no ack: {} showed no task for this lane (no start, finish or fail) \
+                     within {}s; waited {}s",
                     lane.worker,
-                    limit.as_secs()
+                    limit.as_secs(),
+                    age.as_secs().max(0)
                 ),
             ))
         } else {
@@ -1728,6 +1833,12 @@ impl Hub<'_> {
             return Ok(());
         }
         let observed = lane.intake.is_empty();
+        if fail_kind == FailKind::KeptOnWorker {
+            // `kept_on_worker` logged and recorded the decision.
+            lane.state = "failed".into();
+            lane.detail = why.to_string();
+            return self.db.hub_update_lane(&lane);
+        }
         if fail_kind == FailKind::AckTimeout {
             let prev_worker = lane.worker.clone();
             let prev_label = lane.label.clone();
@@ -1743,6 +1854,7 @@ impl Hub<'_> {
                                 issue = lane.issue,
                                 from = %prev_worker,
                                 to = %to,
+                                %why,
                                 "hub: reassigned unacked lane"
                             );
                             lane.detail = detail;
@@ -1814,6 +1926,13 @@ impl Hub<'_> {
             } else {
                 format!("released: {why}")
             };
+            tracing::info!(
+                repo = %lane.repo,
+                issue = lane.issue,
+                worker = %prev_worker,
+                why = %lane.detail,
+                "hub: released unacked lane"
+            );
             self.db.hub_update_lane(&lane)?;
             let _ = self.db.hub_record_event(
                 &lane.repo,

@@ -780,6 +780,66 @@ pub fn lane_outcome_kind(
     (Some(key), res)
 }
 
+/// The lane's task on a worker that is older than the lane's claim (#363):
+/// what [`lane_outcome_kind`] skips through `since`. A worker that already
+/// had the task when the hub assigned the lane again (it failed there
+/// before, someone re-labelled the issue) shows it here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorTask {
+    pub key: String,
+    /// The task's status on the worker (`failed`, `waiting`, `running`, ...).
+    pub status: String,
+    /// What the task's row says on its own: `Pending` while it is queued,
+    /// held or running, else its recorded pass or fail.
+    pub outcome: LaneOutcome,
+    /// The worker's reason for not running it again for this claim
+    /// (`tasks[].hub_skip`, only when its `claimed_at` is this claim or later).
+    pub skipped: Option<String>,
+}
+
+/// [`PriorTask`] for a lane claimed at `claimed_at`, ignoring task times.
+/// `None` when the worker has no task for the lane at all.
+pub fn prior_task(
+    status: &Value,
+    repo_names: &[&str],
+    issue: i64,
+    lane: Option<&str>,
+    kind: &str,
+    claimed_at: &str,
+) -> Option<PriorTask> {
+    let (key, outcome) = lane_outcome_kind(status, repo_names, issue, lane, None, kind);
+    let key = key?;
+    let row = status
+        .get("tasks")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|t| t.get("key").and_then(Value::as_str).map(str::trim) == Some(key.as_str()))?;
+    let claim = crate::rfc3339::parse(claimed_at);
+    let skipped = row.get("hub_skip").and_then(|s| {
+        let at = crate::rfc3339::parse(s.get("claimed_at")?.as_str()?)?;
+        if claim.is_some_and(|c| at < c) {
+            return None;
+        }
+        let reason = s.get("reason").and_then(Value::as_str).unwrap_or("").trim();
+        Some(if reason.is_empty() {
+            "no reason given".to_string()
+        } else {
+            reason.chars().take(200).collect()
+        })
+    });
+    Some(PriorTask {
+        key,
+        status: row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        outcome,
+        skipped,
+    })
+}
+
 pub(super) fn task_matches_lane(
     t: &Value,
     repo_names: &[&str],

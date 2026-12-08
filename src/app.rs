@@ -922,6 +922,7 @@ impl Shared {
         // What a resting task left undelivered in its worktree, recorded
         // when it finished (#299). One read; no git here.
         let undelivered = crate::output::undelivered_notes(&self.db);
+        let hub_skips = crate::hub_claim::skips(&self.db);
         let mut hidden_older_failing = 0usize;
         let mut hidden_older_done = 0usize;
         for t in &tasks {
@@ -990,6 +991,10 @@ impl Shared {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
                 }
+            }
+            // The worker did not run this task again for a hub assignment (#363).
+            if let Some(skip) = hub_skips.get(&t.key) {
+                val["hub_skip"] = skip.clone();
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);

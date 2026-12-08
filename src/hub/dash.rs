@@ -588,6 +588,10 @@ pub fn event_text(kind: &str, detail: &str) -> String {
             with("the machine did not start it in time, so the hub moved it")
         }
         "ack_timeout_released" => with("no machine started it in time; the hub gave it back"),
+        "ack_kept_on_worker" => with(
+            "the machine already had it from before and did not run it again, \
+             so the hub kept it there and did not move it",
+        ),
         "lane_moved" => with("it failed and the hub moved it to another machine"),
         "lane_reassigned" => with("moved to another machine on request"),
         "cycle_expired" => with("open too long; the hub closed it"),
