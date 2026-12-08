@@ -242,7 +242,7 @@ fn git_worktree_add(
 }
 
 /// The per-task tree [`ensure_worktree`] uses (no pool).
-fn task_tree_path(repo: &Path, root: &Path, key: &str) -> PathBuf {
+pub fn task_tree_path(repo: &Path, root: &Path, key: &str) -> PathBuf {
     let repo_name = repo
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -781,6 +781,36 @@ pub fn keep_pool_worktree(
         &branch_name(branch_prefix, key),
         existing_task_worktree,
     )
+}
+
+/// [`keep_pool_worktree`] for a task on a named branch (#302): the branch
+/// is shared by every task on it, so a slot is kept only when it is this
+/// task's own tree (its stored path, or the [`record_task_branch`] note
+/// names `key`), never because it is on the branch.
+pub fn keep_named_slot(dest: &Path, key: &str, existing_task_worktree: Option<&str>) -> bool {
+    dest_is_git(dest)
+        && (existing_task_worktree.is_some_and(|w| crate::config::paths_eq(Path::new(w), dest))
+            || noted_task_branch(dest, key).is_some())
+}
+
+/// True when the tree `wt` has no edits and every commit of HEAD is on a
+/// remote-tracking ref: detaching it loses nothing. Any git error is false.
+pub fn idle_and_on_remote(wt: &Path) -> bool {
+    if !dest_is_git(wt) || is_dirty(wt) {
+        return false;
+    }
+    capture_git()
+        .args(["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        .current_dir(wt)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+/// `git checkout --detach` in `wt` (HEAD and the files stay as they are).
+pub fn detach(wt: &Path) -> Result<()> {
+    git_ok(wt, &["checkout", "--detach"])
 }
 
 /// [`keep_pool_worktree`] for a task on the local branch `branch`.

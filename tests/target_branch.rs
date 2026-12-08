@@ -553,3 +553,116 @@ async fn mcp_add_task_refuses_like_atr_add() {
     let target = atr::target_branch::get(&h.shared.db, "m-2").unwrap();
     assert_eq!((target.branch.as_str(), target.base.as_str()), (BRANCH, ""));
 }
+
+/// Review of #335: a named branch is shared. A second task on it gets a
+/// slot reset to the fetched tip, with that tip recorded as its start, even
+/// when the slot (or another idle one) is still on the branch from the first.
+#[tokio::test]
+async fn a_second_task_on_the_branch_starts_at_its_tip_in_a_reused_slot() {
+    let (h, remote, tip) = harness(true).await;
+
+    submit(&h, "repo-410", "branch", BRANCH, "");
+    let first = settled(&h, "repo-410", "waiting").await;
+    let after_first = git(&remote, &["rev-parse", BRANCH]);
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        tip,
+        "{}",
+        first.result_text
+    );
+
+    submit(&h, "repo-411", "branch", BRANCH, "");
+    let second = settled(&h, "repo-411", "waiting").await;
+
+    assert_eq!(
+        git(&h.repo, &["rev-parse", "refs/atr/proof-start/repo-411"]),
+        after_first,
+        "the second task starts at the tip the first one pushed"
+    );
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        after_first,
+        "one commit of its own on top: {}",
+        second.result_text
+    );
+}
+
+/// A tree that holds work origin does not have stays on the branch: the
+/// next task on the branch fails instead of detaching it.
+#[tokio::test]
+async fn a_held_tree_with_unpushed_work_on_the_branch_stays_attached() {
+    let (h, remote, _) = harness(true).await;
+    reject_pushes(&remote);
+    submit(&h, "repo-412", "branch", BRANCH, "");
+    let held = settled(&h, "repo-412", "needs_attention").await;
+    let held_wt = PathBuf::from(held.worktree.unwrap());
+    let held_head = git(&held_wt, &["rev-parse", "HEAD"]);
+    std::fs::remove_file(remote.join("hooks").join("pre-receive")).unwrap();
+    // A second slot, so the next task does not wait for the held one.
+    for p in &mut h.shared.config.write().unwrap().providers {
+        p.max_parallel = 2;
+    }
+
+    submit(&h, "repo-413", "branch", BRANCH, "");
+    let t = settled(&h, "repo-413", "failed").await;
+
+    assert!(
+        t.result_text
+            .contains(&format!("branch `{BRANCH}` is checked out at "))
+            && t.result_text.contains(&format!(
+                "{}, the tree of task repo-412",
+                held_wt.file_name().unwrap().to_string_lossy()
+            )),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(git(&held_wt, &["branch", "--show-current"]), BRANCH);
+    assert_eq!(git(&held_wt, &["rev-parse", "HEAD"]), held_head);
+    assert_eq!(git(&h.repo, &["rev-parse", BRANCH]), held_head);
+}
+
+/// A pull request recorded by the first turn is not the delivery of a
+/// later turn whose push origin rejected.
+#[tokio::test]
+async fn a_later_turn_whose_push_is_rejected_is_not_delivered_by_the_old_pull_request() {
+    let (h, remote, _) = harness(false).await;
+    std::fs::write(
+        h.fake_dir.join("gh-pr-list.json"),
+        format!(r#"[{{"url":"{OPEN_PR}","baseRefName":"main"}}]"#),
+    )
+    .unwrap();
+    submit(&h, "repo-414", "pr", BRANCH, "");
+    let first = settled(&h, "repo-414", "waiting").await;
+    assert_eq!(first.result_pr_url, OPEN_PR);
+    let pushed = git(&remote, &["rev-parse", BRANCH]);
+
+    reject_pushes(&remote);
+    let repo = h.repo.display().to_string();
+    h.shared
+        .submit_with(
+            "repo-414",
+            "one more change",
+            "test",
+            Some(&repo),
+            None,
+            false,
+            false,
+            atr::SubmitOpts::default(),
+        )
+        .unwrap();
+    let t = settled(&h, "repo-414", "needs_attention").await;
+
+    assert_eq!(
+        t.result_text.lines().next(),
+        Some("passed with nothing delivered: 1 unpushed commit"),
+        "{}",
+        t.result_text
+    );
+    assert!(
+        t.result_text
+            .contains("Delivery failed: open pr: git push to origin failed"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(git(&remote, &["rev-parse", BRANCH]), pushed);
+}

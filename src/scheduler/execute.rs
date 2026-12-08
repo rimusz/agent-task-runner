@@ -168,22 +168,6 @@ pub(super) async fn run_claimed_with_proof_timings(
         let tip = tokio::task::spawn_blocking(move || crate::target_branch::fetch(&r2, &b2))
             .await
             .map_err(|e| anyhow::anyhow!("fetch task: {e}"))??;
-        let roots = [
-            cfg.worktree_root.clone(),
-            cfg.worktree_root
-                .canonicalize()
-                .unwrap_or_else(|_| cfg.worktree_root.clone()),
-        ];
-        if let Some(elsewhere) = crate::worktree::trees_on_branch(&repo, &t.branch)
-            .into_iter()
-            .find(|p| !roots.iter().any(|r| p.starts_with(r)))
-        {
-            anyhow::bail!(
-                "branch `{}` is checked out at {}; atr does not take a branch from a checkout it did not make",
-                t.branch,
-                elsewhere.display()
-            );
-        }
         start_rev = tip.clone();
         branch_tip = Some(tip);
     }
@@ -266,8 +250,25 @@ pub(super) async fn run_claimed_with_proof_timings(
                 };
                 // Same task/session (stall retry, resume, fork, follow-up):
                 // reuse the tree as-is, including detached HEAD. Reset only
-                // when this slot is going to a different task.
-                let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
+                // when this slot is going to a different task. A named
+                // branch is shared by every task on it, so only the task's
+                // own tree is kept, never a tree that is merely on it.
+                let keep = if target.is_some() {
+                    worktree::keep_named_slot(&dest, &key, existing_wt)
+                } else {
+                    worktree::keep_pool_worktree_on(&dest, &branch, existing_wt)
+                };
+                if target.is_some() && !cfg.dry_run {
+                    claim_named_branch(
+                        &shared.db,
+                        &cfg,
+                        &repo,
+                        &key,
+                        &branch,
+                        &dest,
+                        &inflight_keys,
+                    )?;
+                }
                 // The task comes back to its own slot and gc removed the
                 // idle tree meanwhile: continue on the task's branch.
                 let own_slot_gone = !keep
@@ -316,6 +317,22 @@ pub(super) async fn run_claimed_with_proof_timings(
                     })
                     .flatten();
                 fresh_tree = !exists && resume.is_none();
+                if target.is_some() && !cfg.dry_run {
+                    let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
+                        .keys()
+                        .cloned()
+                        .collect();
+                    let dest = worktree::task_tree_path(&repo, &cfg.worktree_root, &key);
+                    claim_named_branch(
+                        &shared.db,
+                        &cfg,
+                        &repo,
+                        &key,
+                        &branch,
+                        &dest,
+                        &inflight_keys,
+                    )?;
+                }
                 worktree::ensure_worktree_on(
                     &repo,
                     &cfg.worktree_root,
@@ -1639,6 +1656,54 @@ pub(super) async fn run_claimed_with_proof_timings(
 /// closed (#235): no worktree, no run, no agent. The task ends `cancelled`
 /// with `why` as its reason, its messages stay unread, and nobody is pinged
 /// about work GitHub already closed. Tasks waiting on it are held as usual.
+/// Before a task on a named branch (#302) takes `dest`: git lets a branch be
+/// checked out in one worktree only, and every task on that branch shares
+/// it. Another tree on the branch is left alone, and the task fails, when it
+/// is outside `worktree_root` (a checkout atr did not make), when another
+/// live task or undelivered work holds it, or when it has edits or commits
+/// no remote has. Only an idle tree whose work is all on a remote is
+/// detached: its HEAD stays, nothing is lost.
+fn claim_named_branch(
+    db: &crate::db::Db,
+    cfg: &Config,
+    repo: &std::path::Path,
+    key: &str,
+    branch: &str,
+    dest: &std::path::Path,
+    inflight: &[String],
+) -> Result<()> {
+    let roots = [
+        cfg.worktree_root.clone(),
+        cfg.worktree_root
+            .canonicalize()
+            .unwrap_or_else(|_| cfg.worktree_root.clone()),
+    ];
+    for other in worktree::trees_on_branch(repo, branch) {
+        if crate::config::paths_eq(&other, dest) {
+            continue;
+        }
+        let at = other.display();
+        if !roots.iter().any(|r| other.starts_with(r)) {
+            anyhow::bail!(
+                "branch `{branch}` is checked out at {at}; atr does not take a branch from a checkout it did not make"
+            );
+        }
+        if let Some(owner) = db.worktree_blocked_by(&other, key, inflight)? {
+            anyhow::bail!(
+                "branch `{branch}` is checked out at {at}, the tree of task {owner}; atr does not take it from another task"
+            );
+        }
+        if !worktree::idle_and_on_remote(&other) {
+            anyhow::bail!(
+                "branch `{branch}` is checked out at {at}, with work that is not on origin; atr does not take it from there"
+            );
+        }
+        tracing::info!(task = %key, branch = %branch, tree = %at, "detaching an idle tree from the named branch");
+        worktree::detach(&other)?;
+    }
+    Ok(())
+}
+
 fn refuse_finished_proof(
     shared: &Arc<Shared>,
     cfg: &Config,

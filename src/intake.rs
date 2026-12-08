@@ -369,8 +369,11 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         },
     )
     .map_err(|e| CreateError::BadRequest(e.to_string()))?;
+    let names_branch = spec.branch.as_deref().is_some_and(|b| !b.trim().is_empty());
     let output_kind = match spec.output.as_deref() {
         Some(o) => OutputKind::parse(o).map_err(|e| CreateError::BadRequest(e.to_string()))?,
+        // Like `atr add --branch`: a named branch is pushed to.
+        None if names_branch => OutputKind::Branch,
         None => OutputKind::Reply,
     };
     if output_kind.needs_git() && workspace_kind != WorkspaceKind::Git {

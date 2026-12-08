@@ -483,9 +483,10 @@ fn commits_ahead_known(wt: &Path, base: &str) -> Option<u64> {
 ///
 /// - files that are still uncommitted: always a gap, with or without a pull
 ///   request;
+/// - commits no remote has: always a gap too, even with a pull request
+///   recorded by an earlier turn (a push origin rejected);
 /// - else a recorded pull request is delivery;
-/// - else the branch needs at least one commit past the base branch, and
-///   none of its commits may be unpushed.
+/// - else the branch needs at least one commit past the base branch.
 pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> {
     if !delivery_checked(task) {
         return None;
@@ -514,6 +515,13 @@ pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> 
     if facts.changed > 0 {
         return Some(format!("{} in the worktree", describe(facts.changed, 0)));
     }
+    // A pull request recorded by an earlier turn is not this turn's
+    // delivery: commits origin does not have are a gap with or without it
+    // (a later push to the branch that origin rejected).
+    if facts.unpushed > 0 {
+        let suffix = if has_pr { "" } else { no_pr };
+        return Some(format!("{}{suffix}", describe(0, facts.unpushed)));
+    }
     if has_pr {
         return None;
     }
@@ -522,9 +530,6 @@ pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> 
     let base = crate::worktree::baseline_rev(wt, &task.key, &base_branch(cfg, task));
     if commits_ahead_known(wt, &base) == Some(0) {
         return Some(format!("no commit past {}{no_pr}", short_rev(&base)));
-    }
-    if facts.unpushed > 0 {
-        return Some(format!("{}{no_pr}", describe(0, facts.unpushed)));
     }
     None
 }
@@ -1462,6 +1467,13 @@ cli = "/bin/true"
     #[test]
     fn delivery_gap_names_uncommitted_edits_and_ends_with_the_pull_request() {
         let e = env();
+        // A pull request is opened from a pushed branch: origin takes it.
+        let remote = e.dir.path().join("remote.git");
+        git_ok(&e, &["init", "-q", "--bare", &remote.display().to_string()]);
+        git_ok(
+            &e,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
         task(&e, "g-pr", "pr", "", "github", "done");
         git_ok(&e, &["checkout", "-q", "-b", "atr/g-pr"]);
         // The state of #299: a green run, the edit still uncommitted.
@@ -1490,6 +1502,10 @@ cli = "/bin/true"
         );
         assert!(report.contains("The worktree is kept: "), "{report}");
         assert!(report.contains("Last model text: all done"), "{report}");
+        // A commit origin does not have is a gap too, pull request or not.
+        std::fs::remove_file(e.repo.join("NEW.md")).unwrap();
+        git_ok(&e, &["commit", "-q", "--allow-empty", "-m", "later turn"]);
+        assert_eq!(gap(&e, "g-pr").as_deref(), Some("1 unpushed commit"));
     }
 
     #[test]
