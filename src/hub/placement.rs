@@ -470,9 +470,32 @@ fn worker_why(v: &WorkerView, kind: &IntakeKind) -> String {
         (_, IntakeKind::Coding) => {
             slot_why(v, SlotNeed::Coding, 1).unwrap_or_else(|| NOT_CHOSEN.into())
         }
-        (_, IntakeKind::Research | IntakeKind::Review) => {
+        (_, IntakeKind::Research) => {
             slot_why(v, SlotNeed::Research, 1).unwrap_or_else(|| NOT_CHOSEN.into())
         }
+        // A review takes two lanes: on this worker alone, or with another.
+        (_, IntakeKind::Review) => slot_why(v, SlotNeed::Research, 1)
+            .or_else(|| {
+                slot_why(v, SlotNeed::Research, 2).map(|why| {
+                    format!(
+                        "{}; needs a second worker",
+                        why.replace("one proof lane only", "one review lane only")
+                    )
+                })
+            })
+            .or_else(|| {
+                (!v.fits_two).then(|| {
+                    format!(
+                        "room for one review lane only ({}); needs a second worker",
+                        if v.two_why.is_empty() {
+                            "load"
+                        } else {
+                            v.two_why.as_str()
+                        }
+                    )
+                })
+            })
+            .unwrap_or_else(|| NOT_CHOSEN.into()),
         (_, IntakeKind::Proof) => proof_why(v),
     }
 }

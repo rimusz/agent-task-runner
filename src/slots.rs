@@ -18,8 +18,12 @@
 //!    writes a tree), even when it also has a research label.
 //! 4. **Research** — label `research` or `atr:research`, a check-only scratch
 //!    task, output `text` / `triage` / `issue_comment`, or workspace `none`.
-//! 5. **Coding** — label `atr:code`, or any other git/dir task (reviews and
-//!    unlabelled coding work).
+//! 5. **Coding** — label `atr:code`, or any other git/dir task (unlabelled
+//!    coding work).
+//!
+//! A hub review lane (`<key>-review-cli|agy` with its `atr:review-*` label,
+//! #356) is research before any of these: it reads and answers, whatever
+//! class label the pull request carries.
 //!
 //! A research task that builds (step 3) or runs tests (step 2) is coding or
 //! testing. Research does not count against `max_total`. `max_total` is only

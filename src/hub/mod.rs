@@ -528,6 +528,24 @@ impl Hub<'_> {
     }
 
     fn class_list_for(&self, labels: &[String], kind: &IntakeKind) -> Vec<String> {
+        // A review lane's agent comes from its own label on the worker
+        // (`[labels."atr:review-cli"]`), never from the pull request's class
+        // or `provider:` labels, which the worker leaves off the task (#356).
+        if matches!(kind, IntakeKind::Review) {
+            let mut list: Vec<String> = Vec::new();
+            for lane in crate::hub_config::REVIEW_LANES {
+                let own = crate::hub_config::review_lane_task_label(lane);
+                for p in self.cfg.label_policy(&own).providers.unwrap_or_default() {
+                    if !list.contains(&p) {
+                        list.push(p);
+                    }
+                }
+            }
+            if !list.is_empty() {
+                return list;
+            }
+            return self.cfg.providers.iter().map(|p| p.name.clone()).collect();
+        }
         let mut combined: Vec<&str> = labels.iter().map(String::as_str).collect();
         let kind_s = placement::kind_str(kind);
         let cls = self.class_for_kind(kind_s);
@@ -545,7 +563,10 @@ impl Hub<'_> {
         self.cfg.providers.iter().map(|p| p.name.clone()).collect()
     }
 
-    fn strict_pin_for(labels: &[String]) -> Option<router::StrictPin> {
+    fn strict_pin_for(labels: &[String], kind: &IntakeKind) -> Option<router::StrictPin> {
+        if matches!(kind, IntakeKind::Review) {
+            return None;
+        }
         let (p, m) = crate::task::overrides_from_labels(labels);
         p.map(|provider| router::StrictPin { provider, model: m })
     }
@@ -1111,8 +1132,34 @@ impl Hub<'_> {
             return Ok(false);
         }
         let hub = &self.cfg.hub;
-        let (intake, kind) = if let Some(found) = hub.intake_labels.iter().find(|l| issue.has(l)) {
+        // A superseded cycle (new head SHA, label change) starts again on its
+        // own side: an intake label of the other side waiting on the issue
+        // is left for the claim after this cycle ends (#356). With no intake
+        // label of that side left, the old cycle's intake is claimed again.
+        let restart = superseded_from
+            .as_ref()
+            .and_then(|(old, _)| old.iter().find(|l| !l.intake.is_empty()))
+            .map(|l| {
+                (
+                    l.intake.clone(),
+                    l.kind.clone(),
+                    is_review_cycle(std::slice::from_ref(l)),
+                )
+            });
+        let found = hub.intake_labels.iter().find(|l| {
+            issue.has(l)
+                && restart
+                    .as_ref()
+                    .is_none_or(|(_, _, review)| self.is_review_side(l) == *review)
+        });
+        let (intake, kind) = if let Some(found) = found {
             (found.clone(), hub.kind_of(found))
+        } else if let Some((i, k, _)) = &restart {
+            let kind = match k.as_str() {
+                "coding" | "research" | "review" => placement::kind_from_lane(k),
+                _ => IntakeKind::Proof,
+            };
+            (i.clone(), kind)
         } else if let Some((i, k)) = fallback_intake {
             let kind = match k {
                 "coding" | "research" | "review" => placement::kind_from_lane(k),
@@ -1144,7 +1191,7 @@ impl Hub<'_> {
         let mut worker_decisions: Vec<Option<router::RouteDecision>> = vec![None; ws.len()];
         let tier = if hub.router_active() {
             let class_list = self.class_list_for(&issue.labels, &kind);
-            let pin = Self::strict_pin_for(&issue.labels);
+            let pin = Self::strict_pin_for(&issue.labels, &kind);
             let tier = router::classify_tier(&issue.labels, Some(&kind), &hub.router, 0);
             for (i, w) in ws.iter().enumerate() {
                 if matches!(views[i].avail, Avail::Blocked(_)) {
@@ -1992,7 +2039,7 @@ impl Hub<'_> {
                 .filter(|s| !s.is_empty())
                 .collect();
             let class_list = self.class_list_for(&sig_labels, &kind);
-            let pin = Self::strict_pin_for(&sig_labels);
+            let pin = Self::strict_pin_for(&sig_labels, &kind);
             let retries = (lane.tries.max(0) + 1) as u32;
             let tier =
                 router::classify_tier(&sig_labels, Some(&kind), &self.cfg.hub.router, retries);

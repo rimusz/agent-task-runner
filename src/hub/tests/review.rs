@@ -268,3 +268,82 @@ fn a_new_head_sha_supersedes_an_open_review_cycle() {
         .iter()
         .all(|l| l.kind == "review" && l.head_sha.starts_with("fedcba")));
 }
+
+/// Add `label` to issue `n`'s labels on the mock GitHub.
+fn add_label(r: &Rig, n: i64, label: &str) {
+    let mut labels = r.gh.labels(n);
+    labels.push(label.into());
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    r.gh.set_labels(n, &refs);
+}
+
+#[test]
+fn a_new_head_restarts_an_open_review_as_a_review_and_a_waiting_proof_keeps_waiting() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 28, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    add_label(&r, 28, "atr:go");
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    r.gh.set_head_sha(28, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    let lanes = r.lanes(28);
+    assert_eq!(lanes.len(), 2, "{lanes:?}");
+    assert!(
+        lanes
+            .iter()
+            .all(|l| l.kind == "review" && l.head_sha.starts_with("fedcba")),
+        "{lanes:?}"
+    );
+    assert!(lanes.iter().all(|l| l.intake == "atr:review"), "{lanes:?}");
+    assert!(r.gh.labels(28).contains(&"atr:go".to_string()));
+}
+
+#[test]
+fn a_new_head_restarts_an_open_proof_as_a_proof_and_a_waiting_review_keeps_waiting() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 29, &["atr:go"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    add_label(&r, 29, "atr:review");
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    r.gh.set_head_sha(29, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    let lanes = r.lanes(29);
+    assert!(!lanes.is_empty());
+    assert!(
+        lanes
+            .iter()
+            .all(|l| l.kind != "review" && l.head_sha.starts_with("fedcba")),
+        "{lanes:?}"
+    );
+    assert!(lanes.iter().all(|l| l.intake == "atr:go"), "{lanes:?}");
+    assert!(r.gh.labels(29).contains(&"atr:review".to_string()));
+}
+
+#[test]
+fn a_worker_with_room_for_one_review_lane_says_it_needs_a_second_worker() {
+    let mut tight = v(Avail::Free, 0);
+    tight.fits_two = false;
+    tight.two_why = "projected load 0.90/core > 0.85".into();
+    let why = placement::wait_reason(&[tight], &["mini"], &IntakeKind::Review);
+    assert!(
+        why.contains("room for one review lane only (projected load"),
+        "{why}"
+    );
+    assert!(why.contains("needs a second worker"), "{why}");
+    let one_slot = with_room(v(Avail::Free, 0), 0, 0, 1, 0);
+    let why = placement::wait_reason(&[one_slot], &["mini"], &IntakeKind::Review);
+    assert!(why.contains("one review lane only"), "{why}");
+}
+
+#[test]
+fn the_router_ignores_the_pull_request_s_provider_pin_for_a_review() {
+    let labels = vec!["provider:claude".to_string()];
+    assert!(Hub::strict_pin_for(&labels, &IntakeKind::Review).is_none());
+    assert!(Hub::strict_pin_for(&labels, &IntakeKind::Proof).is_some());
+    let r = review_rig("");
+    let list = r
+        .hub()
+        .class_list_for(&["atr:test".to_string()], &IntakeKind::Review);
+    let all: Vec<String> = r.cfg.providers.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(list, all);
+}
