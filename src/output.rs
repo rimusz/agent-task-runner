@@ -469,7 +469,15 @@ fn is_commit_creating_reflog(subject: &str) -> bool {
         return true;
     }
     if s.starts_with("merge ") || s.starts_with("merge:") || s.starts_with("pull") {
-        return s.contains("merge made by") || s.starts_with("merge:") || s.starts_with("merge ");
+        return s.contains("merge made by")
+            || s.starts_with("merge:")
+            || s.starts_with("merge ")
+            || s.contains("(pick)")
+            || s.contains("(reword)")
+            || s.contains("(edit)")
+            || s.contains("(squash)")
+            || s.contains("(fixup)")
+            || s.contains("(continue)");
     }
     if s.starts_with("rebase") {
         return !(s.starts_with("rebase (start)")
@@ -3069,5 +3077,23 @@ cli = "/bin/true"
             check_only_changes(&repo, &merge_base_sha).commits_ahead > 0,
             "real merge commit via pull must trip stateless guard"
         );
+
+        // 4. `pull --rebase` commit-rewriting reflog subjects are flagged while
+        // fast-forward pulls and rebase start/finish/abort are allowed.
+        assert!(is_commit_creating_reflog(
+            "pull origin pr-405 --rebase (pick): replay local commit"
+        ));
+        assert!(is_commit_creating_reflog(
+            "pull --rebase (squash): squash commits"
+        ));
+        assert!(!is_commit_creating_reflog(
+            "pull origin pr-405: Fast-forward"
+        ));
+        assert!(!is_commit_creating_reflog(
+            "rebase (start): checkout origin/pr-405"
+        ));
+        assert!(!is_commit_creating_reflog(
+            "rebase (finish): returning to refs/heads/pr-405"
+        ));
     }
 }

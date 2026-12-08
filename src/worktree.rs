@@ -240,8 +240,26 @@ pub fn broken_quarantine_ts(path: &Path) -> Option<i64> {
     ts_part.parse::<i64>().ok()
 }
 
-/// All `<name>.broken-<unix-ts>[-n]` quarantine entries under `worktree_root`
-/// (both per-task `<root>/<repo>/*` and pool `<root>/<repo>/.atr/wt/*`).
+/// Directory under `<root>/<repo>/.atr/broken` where broken worktrees are
+/// quarantined, kept separate from task keys (`<root>/<repo>/<key>`) and
+/// active pool slots (`<root>/<repo>/.atr/wt/<slot>`).
+fn broken_quarantine_dir(dest: &Path) -> PathBuf {
+    if let Some(parent) = dest.parent() {
+        if parent.file_name().is_some_and(|n| n == "wt") {
+            if let Some(atr_dir) = parent.parent() {
+                if atr_dir.file_name().is_some_and(|n| n == ".atr") {
+                    return atr_dir.join("broken");
+                }
+            }
+        }
+        return parent.join(".atr").join("broken");
+    }
+    PathBuf::from(".atr").join("broken")
+}
+
+/// All `<name>.broken-<unix-ts>[-n]` quarantine entries under
+/// `<worktree_root>/<repo>/.atr/broken/`. Live task trees under
+/// `<worktree_root>/<repo>/<key>` or `_none/` are never scanned.
 pub fn broken_quarantine_entries(root: &Path) -> Vec<(PathBuf, i64)> {
     let mut out = Vec::new();
     let Ok(repos) = std::fs::read_dir(root) else {
@@ -251,16 +269,14 @@ pub fn broken_quarantine_entries(root: &Path) -> Vec<(PathBuf, i64)> {
         if !repo.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let repo_path = repo.path();
-        for dir in [repo_path.clone(), repo_path.join(".atr").join("wt")] {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if let Some(ts) = broken_quarantine_ts(&p) {
-                    out.push((p, ts));
-                }
+        let dir = repo.path().join(".atr").join("broken");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if let Some(ts) = broken_quarantine_ts(&p) {
+                out.push((p, ts));
             }
         }
     }
@@ -268,7 +284,7 @@ pub fn broken_quarantine_entries(root: &Path) -> Vec<(PathBuf, i64)> {
     out
 }
 
-/// Pick a non-colliding sibling quarantine path `<dest>.broken-<unix-ts>[-n]`.
+/// Pick a non-colliding quarantine path under `.atr/broken/<base>.broken-<unix-ts>[-n]`.
 fn broken_quarantine_path(dest: &Path) -> PathBuf {
     let base = dest
         .file_name()
@@ -278,12 +294,13 @@ fn broken_quarantine_path(dest: &Path) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let candidate = dest.with_file_name(format!("{base}.broken-{ts}"));
+    let dir = broken_quarantine_dir(dest);
+    let candidate = dir.join(format!("{base}.broken-{ts}"));
     if std::fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     for n in 1u32..1000 {
-        let next = dest.with_file_name(format!("{base}.broken-{ts}-{n}"));
+        let next = dir.join(format!("{base}.broken-{ts}-{n}"));
         if std::fs::symlink_metadata(&next).is_err() {
             return next;
         }
@@ -292,9 +309,10 @@ fn broken_quarantine_path(dest: &Path) -> PathBuf {
 }
 
 /// Move a broken or non-git entry at `dest` out of the way before recreating
-/// the worktree. Symlinks and directories containing only `.atr`/`.git` are
-/// removed directly; anything else (which may hold uncommitted work) is
-/// atomically renamed aside to `<dest>.broken-<unix-ts>` and returned.
+/// the worktree. Symlinks and directories containing only `.atr` or a `.git`
+/// regular file are removed directly; anything else (which may hold
+/// uncommitted work or a `.git` directory) is atomically renamed into
+/// `<repo>/.atr/broken/<name>.broken-<unix-ts>` and returned.
 fn quarantine_broken_dest(dest: &Path) -> Result<Option<PathBuf>> {
     let meta = match std::fs::symlink_metadata(dest) {
         Ok(m) => m,
@@ -312,6 +330,10 @@ fn quarantine_broken_dest(dest: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let quarantine = broken_quarantine_path(dest);
+    if let Some(parent) = quarantine.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create quarantine dir {}", parent.display()))?;
+    }
     std::fs::rename(dest, &quarantine).with_context(|| {
         format!(
             "quarantine broken worktree {} -> {}",
@@ -2144,9 +2166,11 @@ mod tests {
     fn broken_siblings(dest: &Path) -> Vec<PathBuf> {
         let base = dest.file_name().unwrap().to_string_lossy();
         let prefix = format!("{base}.broken-");
-        std::fs::read_dir(dest.parent().unwrap())
-            .unwrap()
-            .flatten()
+        let dir = broken_quarantine_dir(dest);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        rd.flatten()
             .map(|e| e.path())
             .filter(|p| {
                 p.file_name()

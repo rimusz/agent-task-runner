@@ -141,11 +141,23 @@ pub fn measure(cfg: &Config, db: &Db, budget: Duration) -> Usage {
         for child in pool::real_dirs(&repo_dir) {
             if child.file_name().is_some_and(|n| n == ".atr") {
                 for slot in pool::real_dirs(&child.join("wt")) {
+                    if worktree::broken_quarantine_ts(&slot).is_some() {
+                        let size = walk_bytes(&slot, deadline);
+                        other = other.saturating_add(size.bytes);
+                        u.partial |= size.partial;
+                        continue;
+                    }
                     let size = walk_bytes(&slot, deadline);
                     u.pool_slots += 1;
                     u.pool_bytes = u.pool_bytes.saturating_add(size.bytes);
                     u.partial |= size.partial;
                     repos.extend(worktree::linked_common_dir(&slot));
+                }
+                let broken = child.join("broken");
+                if broken.is_dir() {
+                    let size = walk_bytes(&broken, deadline);
+                    other = other.saturating_add(size.bytes);
+                    u.partial |= size.partial;
                 }
                 continue;
             }
