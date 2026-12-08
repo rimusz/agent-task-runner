@@ -391,6 +391,12 @@ EOF
     fi
     exit 1
     ;;
+  quota_exit3)
+    # agy on the Mini and the M1 (2026-12-08, #361): one stderr line, nothing
+    # on stdout, exit 3.
+    echo "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s." >&2
+    exit 3
+    ;;
   unavailable)
     echo '{"type":"result","is_error":true,"result":"connection reset by peer"}'
     exit 1

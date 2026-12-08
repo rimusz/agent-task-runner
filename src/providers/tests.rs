@@ -1412,3 +1412,19 @@ fn grok_usage_cost_is_ticks_not_dollars() {
     assert!(cost < 1.0);
     assert_eq!(GROK_TICKS_PER_USD, 1e10);
 }
+
+#[test]
+fn stderr_quota_line_finds_agy_quota_errors_only() {
+    // #361: what agy printed on the Mini and the M1, exit 3, empty stdout.
+    let agy = "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s.";
+    assert_eq!(stderr_quota_line(agy), Some(agy));
+    let noisy = format!("loading config\n  {agy}\n");
+    assert_eq!(stderr_quota_line(&noisy), Some(agy));
+    assert!(stderr_quota_line("Error: quota exceeded for project").is_some());
+    // Not an error line, or not about a reached quota.
+    assert_eq!(stderr_quota_line("warning: quota reached 80%"), None);
+    assert_eq!(stderr_quota_line("reading quota.rs: quota reached?"), None);
+    assert_eq!(stderr_quota_line("error: connection reset"), None);
+    assert_eq!(stderr_quota_line("error: quota check failed"), None);
+    assert_eq!(stderr_quota_line(""), None);
+}

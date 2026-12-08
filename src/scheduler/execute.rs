@@ -1451,6 +1451,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             let quota_text = format!("{}\n{}", result.snippet, result.stderr);
             let switched = result.outcome == "limit"
                 && task.model_override.is_empty()
+                && !crate::model_fallback::is_account_quota(&quota_text)
                 && crate::model_fallback::has_fallback(&provider)
                 && crate::model_fallback::is_family_quota(
                     &provider.model,
@@ -1513,10 +1514,26 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &cooldown_rfc3339(provider.cooldown_after_limit),
                 )?;
             } else {
-                shared.db.set_cooldown(
-                    &provider.name,
-                    &cooldown_rfc3339(provider.cooldown_after_limit),
-                )?;
+                // A limit cools the provider until the reset the CLI stated
+                // (#361: agy `Resets in 1h27m34s`), else for
+                // `cooldown_after_limit`; then the task fails over.
+                let until = if result.outcome == "limit" {
+                    crate::quota::limit_cooldown_until(
+                        &result,
+                        provider.cooldown_after_limit,
+                        &Clock::system(),
+                    )
+                } else {
+                    cooldown_rfc3339(provider.cooldown_after_limit)
+                };
+                tracing::info!(
+                    provider = %provider.name,
+                    task = %key,
+                    outcome = %result.outcome,
+                    until = %until,
+                    "provider cooling; failing the task over"
+                );
+                shared.db.set_cooldown(&provider.name, &until)?;
                 shared.db.unconsume_run(run_id)?;
                 notify_run(
                     &shared,

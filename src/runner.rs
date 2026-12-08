@@ -1289,7 +1289,17 @@ pub(crate) async fn run_cli_with_options(
     .unwrap_or_default();
     let status = child.wait().await?;
     reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
-    let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+    let mut stderr_handle = stderr_handle;
+    if tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle)
+        .await
+        .is_err()
+        && !status.success()
+    {
+        // A failed CLI's stderr can be all atr has to go on (a quota line,
+        // #361): give a slow reader a little longer. The pipe ends at once
+        // unless a leftover child still holds it, so this rarely waits.
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut stderr_handle).await;
+    }
     let code = status.code();
     let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 {
@@ -1323,6 +1333,17 @@ pub(crate) async fn run_cli_with_options(
     // failed or emitted an error/result event that says so.
     if !saw_error_event && status.success() {
         classified = None;
+    }
+    // A CLI that failed with only a quota line on stderr (agy, #361) hit a
+    // limit: classify it so the provider cools until the stated reset and
+    // the task fails over, instead of ending `failed`.
+    if classified.is_none() && !status.success() {
+        if let Some(line) = crate::providers::stderr_quota_line(&stderr_text) {
+            classified = Some(ErrorClass::Limit);
+            if snippet.trim().is_empty() {
+                snippet = line.to_string();
+            }
+        }
     }
     // Every usage/result event counts. A recovered permission denial on an
     // earlier event must not return true from result_needs_attention, or a
