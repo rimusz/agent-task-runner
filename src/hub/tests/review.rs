@@ -64,6 +64,26 @@ fn a_review_label_on_a_plain_issue_is_not_claimed() {
 }
 
 #[test]
+fn a_review_label_listed_first_does_not_block_a_proof_on_a_plain_issue() {
+    let r = rig_with_hub(
+        "intake_labels = [\"atr:review\", \"atr:go\"]\n\
+         review_labels = [\"atr:review\"]\n",
+    );
+    super::super::import_history(&r.db, &r.cfg).unwrap();
+    r.gh.issue(REPO, 39, &["atr:review", "atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(39);
+    assert!(
+        !lanes.is_empty()
+            && lanes
+                .iter()
+                .all(|l| l.kind != "review" && l.intake == "atr:go"),
+        "{lanes:?}"
+    );
+    assert!(r.gh.labels(39).contains(&"atr:review".to_string()));
+}
+
+#[test]
 fn review_labels_are_off_by_default_and_must_be_intake_labels() {
     let r = rig("");
     assert!(r.cfg.hub.review_labels.is_empty());
@@ -415,4 +435,28 @@ fn the_router_ignores_the_pull_request_s_provider_pin_for_a_review() {
         .class_list_for(&["atr:test".to_string()], &IntakeKind::Review);
     let all: Vec<String> = r.cfg.providers.iter().map(|p| p.name.clone()).collect();
     assert_eq!(list, all);
+}
+
+#[test]
+fn a_worker_that_watches_only_one_review_lane_label_is_skipped() {
+    let r = review_rig("");
+    let watching = |w: &str, label: &str| {
+        let mut st = status(&[], vec![]);
+        st["repos"] = json!([
+            {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": label},
+        ]);
+        r.st.set(w, Some(st));
+    };
+    watching("mini", "atr:mini:review-cli");
+    watching("m1", "atr:m1:review-cli,atr:m1:review-agy");
+    r.gh.pr(REPO, 46, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(46);
+    assert_eq!(lanes.len(), 2);
+    assert!(lanes.iter().all(|l| l.worker == "m1"), "{lanes:?}");
+    // Nobody watches both: the review waits.
+    watching("m1", "atr:m1:review-agy");
+    r.gh.pr(REPO, 47, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(47).is_empty());
 }

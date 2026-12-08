@@ -1182,10 +1182,14 @@ impl Hub<'_> {
             Some((_, _, review)) => Some(*review),
             None => self.restart_side(repo, issue),
         };
-        let found = hub
-            .intake_labels
-            .iter()
-            .find(|l| issue.has(l) && side.is_none_or(|review| self.is_review_side(l) == review));
+        // A review is of a pull request's head: on a plain issue a review
+        // intake label is skipped, and any other intake label is claimed.
+        let is_pr = !issue.head_sha.trim().is_empty();
+        let found = hub.intake_labels.iter().find(|l| {
+            issue.has(l)
+                && side.is_none_or(|review| self.is_review_side(l) == review)
+                && (is_pr || !matches!(hub.kind_of(l), IntakeKind::Review))
+        });
         let (intake, kind) = if let Some(found) = found {
             (found.clone(), hub.kind_of(found))
         } else if let Some((i, k, _)) = &restart {
@@ -1203,8 +1207,7 @@ impl Hub<'_> {
         } else {
             return Ok(false);
         };
-        // A review is of a pull request's head: a plain issue has none.
-        if matches!(kind, IntakeKind::Review) && issue.head_sha.trim().is_empty() {
+        if matches!(kind, IntakeKind::Review) && !is_pr {
             if self
                 .db
                 .hub_note(repo, issue.number, "review_not_pr", &intake)
