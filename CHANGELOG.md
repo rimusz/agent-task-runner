@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.80 (2026-12-08)
+
 ### Added
 
 - A coding task stored as `reply` is named and can be repaired (#301).
@@ -15,6 +17,8 @@
 - CI (`.github/workflows/ci.yml`) time caps, a parallel macOS split and fixture lint (#294, #347). `macos` now runs clippy, the unit tests (`cargo test --lib --bins`) and the doc tests with a 25 minute cap (was 15; it timed out at 15m20s and 5 of 20 runs ended within 45 s of the cap). A new `macos-integration` job runs every `tests/*.rs` target (`cargo test --test '*'`, so a new file is picked up with no list to edit) in parallel, also with 25 minutes and the clean-checkout check. `linux-cross` goes from 20 to 30 minutes. Every job writes its wall time and status to the run summary (`$GITHUB_STEP_SUMMARY`). The `shellcheck` job also lints `tests/fixtures/*.sh` at `-S error` with no `-s`, so each fixture is checked as the shell its shebang or `# shellcheck shell=` line names. A change to `ci.yml` now runs the `shellcheck` job too, not only a change to a `.sh` file. `linux` still runs the full `cargo test --all`; the required check names are unchanged.
 - Hub dashboard: the Work tab **Done** follows the range picker (#345). It used to list only what finished today in the display timezone; it now lists what finished in the chosen range (Last 24 hours, Last 7 days, Last 30 days, This month or Custom, UTC days as in the usage section), and its tab says which (`Done · 7 d`). The hub picks the rows by each task's finish time from the worker `/status`, newest first, at most 100 (`tasks.done` in `/hub.json?period=…` gains `range` and `short`; `total` still counts all of them, and the page says how many more finished earlier in the range). The machine, provider and repo filters apply to those rows as before. Without `period` the hub answers the last 30 days. Failed keeps its own 7 / 30 days button; the other tabs are unchanged.
 - Hub dashboard: **Usage by provider** is under the machine cards again, and its range picker is back (#338). The picker beside the heading has Last 24 hours, Last 7 days, Last 30 days, This month and Custom (from and to dates, at most 92 days); it replaces the page-wide 7 / 30 days toggle, and the totals at the top follow it. A change asks the hub again: `GET /hub.json?period=24h|7d|30d|month|custom&from=…&to=…` builds `history` for that range (`unit`, `period`, `label` added; no `period` is the last 30 days as before, a bad one falls back to it with `history.error`). Last 24 hours is one bucket per UTC hour from the new worker `GET /usage/daily?hours=N` (`1..=48`, read-only, redacted, read by the hub at most once a minute while that range is shown); a worker on an older atr shows `no hourly data from <machine>` and the hub still answers. The Work tab has its own Failed 7 / 30 days button again.
+- Lint hygiene (#350, PR #351): the crate-wide `allow(clippy::too_many_arguments)` is gone and the 13 local allows that it made redundant are removed; test-only memory helpers in `tgagent/memory.rs` are `cfg(test)`.
+- Tests wait for a scheduler pass or self-heal tick instead of a fixed sleep (#348, #354; PRs #352, #359), so the "nothing happens" tests are fast and do not pass without checking anything under load.
 
 ### Fixed
 
