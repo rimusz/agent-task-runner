@@ -412,17 +412,33 @@ pub(crate) fn prune_worktrees(
             continue;
         };
         let dest = PathBuf::from(wt);
-        if !dest.exists() {
-            // The tree is gone but the row still names it, e.g. an earlier
-            // pass removed it and its `clear_worktree` failed (#349). Forget
-            // the path so the row heals on this pass.
-            if !dry_run {
-                heal_missing_worktree(db, &t.key, wt);
-            }
-            continue;
-        }
+        // Pool slots are pruned by `gc::pool` without clearing `tasks.worktree`:
+        // the scheduler uses that stored path (`own_slot_gone`) to resume on
+        // the task's branch on the next follow-up. Never touch pool rows here.
         if crate::worktree::is_pool_worktree(&dest) {
             continue;
+        }
+        match std::fs::symlink_metadata(&dest) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The tree is gone but the row still names it, e.g. an earlier
+                // pass removed it and its `clear_worktree` failed (#349). Forget
+                // the path so the row heals on this pass — only for per-task
+                // paths under `worktree_root`, never pool slots or outside paths.
+                if !dry_run && under_root(&dest, &cfg.worktree_root) {
+                    heal_missing_worktree(db, &t.key, wt, &dest);
+                }
+                continue;
+            }
+            Err(e) => {
+                // Do not treat transient stat, permission, or mount errors as missing.
+                tracing::warn!(
+                    key = %t.key,
+                    path = %dest.display(),
+                    "gc could not stat worktree (leaving tasks.worktree intact): {e:#}"
+                );
+                continue;
+            }
         }
         if !under_root(&dest, &cfg.worktree_root) {
             log_skip_outside(&dest);
@@ -474,8 +490,18 @@ pub(super) fn clear_worktree_logged(db: &Db, key: &str, dest: &Path) {
     }
 }
 
-/// Clear `tasks.worktree` of a resting task whose tree no longer exists.
-fn heal_missing_worktree(db: &Db, key: &str, path: &str) {
+/// Clear `tasks.worktree` of a resting task whose per-task tree is confirmed
+/// missing (`ErrorKind::NotFound`). Re-checks under `tree_gate_exclusive` so
+/// a task claimed and recreated at `dest` in the meantime cannot have its path
+/// cleared (#349).
+fn heal_missing_worktree(db: &Db, key: &str, path: &str, dest: &Path) {
+    let _gate = crate::worktree::tree_gate_exclusive();
+    if !matches!(
+        std::fs::symlink_metadata(dest),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return;
+    }
     match db.clear_missing_worktree(key, path) {
         Ok(true) => {
             tracing::info!(key = %key, path = %path, "gc cleared tasks.worktree of a worktree that is gone");
@@ -519,6 +545,25 @@ fn under_root(path: &Path, root: &Path) -> bool {
             .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             return false;
+        }
+        if let Ok(r) = root.canonicalize() {
+            // Resolve the nearest existing ancestor so symlinked roots (e.g.
+            // macOS `/var` -> `/private/var`) and symlinks under `worktree_root`
+            // are judged consistently even when `path` is gone.
+            let mut cur = path;
+            let mut tail = Vec::new();
+            while let Some(parent) = cur.parent() {
+                if let Some(name) = cur.file_name() {
+                    tail.push(name);
+                }
+                if let Ok(mut resolved) = parent.canonicalize() {
+                    for seg in tail.into_iter().rev() {
+                        resolved.push(seg);
+                    }
+                    return resolved.starts_with(&r);
+                }
+                cur = parent;
+            }
         }
         return path.starts_with(root);
     };
@@ -1451,5 +1496,202 @@ cli = "/bin/true"
             !logs3.contains("injected clear_worktree failure"),
             "{logs3}"
         );
+    }
+
+    #[test]
+    fn missing_pool_slot_and_outside_root_paths_are_not_cleared() {
+        let (dir, shared) = harness();
+        std::fs::create_dir_all(dir.path().join("work/repo")).unwrap();
+        let repo = dir.path().join("repo").display().to_string();
+
+        let pool_waiting = dir
+            .path()
+            .join("work/repo/.atr/wt/claude-1")
+            .display()
+            .to_string();
+        let pool_done = dir
+            .path()
+            .join("work/repo/.atr/wt/claude-2")
+            .display()
+            .to_string();
+        let outside = dir
+            .path()
+            .join("outside/repo/outside-waiting")
+            .display()
+            .to_string();
+        let traversal = dir
+            .path()
+            .join("work/../outside/traversal-done")
+            .display()
+            .to_string();
+        let per_task = dir
+            .path()
+            .join("work/repo/per-task-done")
+            .display()
+            .to_string();
+
+        // Pool slot with a fresh waiting task (reproduces the #355 review case)
+        // and an old done task.
+        shared.db.upsert_task("pool-waiting", &repo, None).unwrap();
+        shared
+            .db
+            .set_worktree("pool-waiting", &pool_waiting)
+            .unwrap();
+        shared.db.set_status("pool-waiting", "waiting").unwrap();
+
+        shared.db.upsert_task("pool-done", &repo, None).unwrap();
+        shared.db.set_worktree("pool-done", &pool_done).unwrap();
+        shared.db.set_status("pool-done", "done").unwrap();
+        shared
+            .db
+            .set_timestamps("pool-done", &old(20), &old(20))
+            .unwrap();
+
+        // Missing paths outside worktree_root (plain and `..` traversal).
+        shared
+            .db
+            .upsert_task("outside-waiting", &repo, None)
+            .unwrap();
+        shared.db.set_worktree("outside-waiting", &outside).unwrap();
+        shared.db.set_status("outside-waiting", "waiting").unwrap();
+        shared
+            .db
+            .set_timestamps("outside-waiting", &old(20), &old(20))
+            .unwrap();
+
+        shared
+            .db
+            .upsert_task("traversal-done", &repo, None)
+            .unwrap();
+        shared
+            .db
+            .set_worktree("traversal-done", &traversal)
+            .unwrap();
+        shared.db.set_status("traversal-done", "done").unwrap();
+        shared
+            .db
+            .set_timestamps("traversal-done", &old(20), &old(20))
+            .unwrap();
+
+        // Eligible per-task worktree under worktree_root still heals.
+        shared.db.upsert_task("per-task-done", &repo, None).unwrap();
+        shared.db.set_worktree("per-task-done", &per_task).unwrap();
+        shared.db.set_status("per-task-done", "done").unwrap();
+        shared
+            .db
+            .set_timestamps("per-task-done", &old(20), &old(20))
+            .unwrap();
+
+        let (res, logs) =
+            crate::util::warn_logs_of(|| run(&shared, false, false, None, None, None));
+        res.unwrap();
+        assert!(
+            !logs.contains("gc skip worktree outside worktree_root"),
+            "missing outside path should not emit outside-root warn: {logs}"
+        );
+
+        for (key, expected) in [
+            ("pool-waiting", pool_waiting.as_str()),
+            ("pool-done", pool_done.as_str()),
+            ("outside-waiting", outside.as_str()),
+            ("traversal-done", traversal.as_str()),
+        ] {
+            assert_eq!(
+                shared
+                    .db
+                    .get_task(key)
+                    .unwrap()
+                    .unwrap()
+                    .worktree
+                    .as_deref(),
+                Some(expected),
+                "{key} must keep its worktree path"
+            );
+        }
+        assert_eq!(
+            shared
+                .db
+                .get_task("per-task-done")
+                .unwrap()
+                .unwrap()
+                .worktree,
+            None,
+            "missing per-task worktree under worktree_root should heal"
+        );
+    }
+
+    #[test]
+    fn heal_missing_worktree_skips_when_dir_exists_at_recheck() {
+        let (dir, shared) = harness();
+        let repo = dir.path().join("repo").display().to_string();
+        let existing = dir.path().join("work/repo/reappeared");
+        std::fs::create_dir_all(&existing).unwrap();
+        let wt = existing.display().to_string();
+
+        shared.db.upsert_task("reappeared", &repo, None).unwrap();
+        shared.db.set_worktree("reappeared", &wt).unwrap();
+        shared.db.set_status("reappeared", "waiting").unwrap();
+
+        heal_missing_worktree(&shared.db, "reappeared", &wt, &existing);
+        assert_eq!(
+            shared
+                .db
+                .get_task("reappeared")
+                .unwrap()
+                .unwrap()
+                .worktree
+                .as_deref(),
+            Some(wt.as_str()),
+            "existing directory must not be cleared on recheck"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_error_other_than_not_found_does_not_clear_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, shared) = harness();
+        let repo = dir.path().join("repo").display().to_string();
+        let locked = dir.path().join("work/locked");
+        let wt = locked.join("repo/task-eacces");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt_str = wt.display().to_string();
+
+        shared.db.upsert_task("task-eacces", &repo, None).unwrap();
+        shared.db.set_worktree("task-eacces", &wt_str).unwrap();
+        shared.db.set_status("task-eacces", "waiting").unwrap();
+        shared
+            .db
+            .set_timestamps("task-eacces", &old(20), &old(20))
+            .unwrap();
+
+        // Remove search permission on parent dir so symlink_metadata fails with EACCES.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_perm_err = matches!(
+            std::fs::symlink_metadata(&wt),
+            Err(ref e) if e.kind() != std::io::ErrorKind::NotFound
+        );
+        if is_perm_err {
+            let (res, logs) =
+                crate::util::warn_logs_of(|| run(&shared, false, false, None, None, None));
+            res.unwrap();
+            assert_eq!(
+                shared
+                    .db
+                    .get_task("task-eacces")
+                    .unwrap()
+                    .unwrap()
+                    .worktree
+                    .as_deref(),
+                Some(wt_str.as_str()),
+                "EACCES stat error must not clear tasks.worktree"
+            );
+            assert!(logs.contains("WARN"), "{logs}");
+            assert!(logs.contains("task-eacces"), "{logs}");
+            assert!(logs.contains("leaving tasks.worktree intact"), "{logs}");
+        }
+        // Restore permissions so TempDir cleanup succeeds cleanly.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
