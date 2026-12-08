@@ -564,6 +564,48 @@ fn send_sighup(pid: i32) -> Result<()> {
 #[cfg(test)]
 pub(crate) static SIGHUPS_NOT_SENT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
+/// Run `f` on this thread and return what it logged at WARN and up, for a
+/// unit test that checks an error is not dropped without a log line.
+#[cfg(test)]
+pub(crate) fn warn_logs_of<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(Buf(buf.clone()))
+        .with_max_level(tracing::Level::WARN)
+        .with_target(false)
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (out, String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub fn backup_dir() -> PathBuf {
     crate::config::expand_path("~/.local/share/atr/backup")
 }
