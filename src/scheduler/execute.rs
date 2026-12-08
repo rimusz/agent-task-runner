@@ -220,7 +220,9 @@ pub(super) async fn run_claimed_with_proof_timings(
             } else if task.role == crate::compare::ARM_ROLE {
                 fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
                 worktree::ensure_worktree_on(&repo, &cfg.worktree_root, &key, &branch, &start_rev)?
-            } else if cfg.cache.worktree_pool {
+            } else if cfg.cache.worktree_pool && target.is_none() {
+                // A task on a named branch (#302) never takes a pool slot: the
+                // branch is only ever checked out in that task's own tree.
                 let existing_wt = task.worktree.as_deref().filter(|w| {
                     !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
                 });
@@ -259,32 +261,15 @@ pub(super) async fn run_claimed_with_proof_timings(
                 };
                 // Same task/session (stall retry, resume, fork, follow-up):
                 // reuse the tree as-is, including detached HEAD. Reset only
-                // when this slot is going to a different task. A named
-                // branch is shared by every task on it, so only the task's
-                // own tree is kept, never a tree that is merely on it.
-                let keep = if target.is_some() {
-                    worktree::keep_named_slot(&dest, &key, existing_wt)
-                } else {
-                    worktree::keep_pool_worktree_on(&dest, &branch, existing_wt)
-                };
-                if target.is_some() {
-                    claim_named_branch(
-                        &shared.db,
-                        &cfg,
-                        &repo,
-                        &key,
-                        &branch,
-                        &dest,
-                        &inflight_keys,
-                    )?;
-                }
+                // when this slot is going to a different task.
+                let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
                 // The task comes back to its own slot and gc removed the
                 // idle tree meanwhile: continue on the task's branch.
                 let own_slot_gone = !keep
                     && !dest.exists()
                     && existing_wt
                         .is_some_and(|w| crate::config::paths_eq(std::path::Path::new(w), &dest));
-                let resume = (own_slot_gone && target.is_none())
+                let resume = own_slot_gone
                     .then(|| {
                         resume_branch(
                             &shared.db,
@@ -307,7 +292,6 @@ pub(super) async fn run_claimed_with_proof_timings(
                     resume.as_deref().unwrap_or(&start_rev),
                     !keep,
                     false,
-                    target.is_none(),
                 )?
             } else {
                 let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
@@ -328,20 +312,8 @@ pub(super) async fn run_claimed_with_proof_timings(
                     .flatten();
                 fresh_tree = !exists && resume.is_none();
                 if target.is_some() {
-                    let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
-                        .keys()
-                        .cloned()
-                        .collect();
-                    let dest = worktree::task_tree_path(&repo, &cfg.worktree_root, &key);
-                    claim_named_branch(
-                        &shared.db,
-                        &cfg,
-                        &repo,
-                        &key,
-                        &branch,
-                        &dest,
-                        &inflight_keys,
-                    )?;
+                    let own = worktree::task_tree_path(&repo, &cfg.worktree_root, &key);
+                    claim_named_branch(&shared.db, &cfg, &repo, &key, &branch, &own)?;
                 }
                 worktree::ensure_worktree_on(
                     &repo,
@@ -1683,21 +1655,18 @@ pub(super) async fn run_claimed_with_proof_timings(
 /// closed (#235): no worktree, no run, no agent. The task ends `cancelled`
 /// with `why` as its reason, its messages stay unread, and nobody is pinged
 /// about work GitHub already closed. Tasks waiting on it are held as usual.
-/// Before a task on a named branch (#302) takes `dest`: git lets a branch be
-/// checked out in one worktree only, and every task on that branch shares
-/// it. Another tree on the branch is left alone, and the task fails, when it
-/// is outside `worktree_root` (a checkout atr did not make), when another
-/// live task or undelivered work holds it, or when it has edits or commits
-/// no remote has. Only an idle tree whose work is all on a remote is
-/// detached: its HEAD stays, nothing is lost.
+/// Before a task on a named branch (#302) makes or reuses its own tree
+/// `own`: git lets a branch be checked out in one worktree only, and atr
+/// never takes it from another one. Any other tree on the branch (a checkout
+/// atr did not make, or another task's tree, whatever its state) fails the
+/// task; nothing is detached or reset.
 fn claim_named_branch(
     db: &crate::db::Db,
     cfg: &Config,
     repo: &std::path::Path,
     key: &str,
     branch: &str,
-    dest: &std::path::Path,
-    inflight: &[String],
+    own: &std::path::Path,
 ) -> Result<()> {
     let roots = [
         cfg.worktree_root.clone(),
@@ -1706,7 +1675,7 @@ fn claim_named_branch(
             .unwrap_or_else(|_| cfg.worktree_root.clone()),
     ];
     for other in worktree::trees_on_branch(repo, branch) {
-        if crate::config::paths_eq(&other, dest) {
+        if crate::config::paths_eq(&other, own) {
             continue;
         }
         let at = other.display();
@@ -1719,22 +1688,13 @@ fn claim_named_branch(
                 "branch `{branch}` is checked out at {at}; atr does not take a branch from a checkout it did not make"
             );
         }
-        let owner = match db.worktree_blocked_by(&other, key, inflight)? {
-            Some(o) => Some(o),
-            None => db.queued_task_on_worktree(&other, key)?,
-        };
-        if let Some(owner) = owner {
-            anyhow::bail!(
-                "branch `{branch}` is checked out at {at}, the tree of task {owner}; atr does not take it from another task"
-            );
-        }
-        if !worktree::idle_and_on_remote(&other) {
-            anyhow::bail!(
-                "branch `{branch}` is checked out at {at}, with work that is not on a remote; atr does not take it from there"
-            );
-        }
-        tracing::info!(task = %key, branch = %branch, tree = %at, "detaching an idle tree from the named branch");
-        worktree::detach(&other)?;
+        let whose = db
+            .task_on_worktree(&other, key)?
+            .map(|k| format!(", the tree of task {k}"))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "branch `{branch}` is checked out at {at}{whose}; atr does not take a branch from another tree"
+        );
     }
     Ok(())
 }

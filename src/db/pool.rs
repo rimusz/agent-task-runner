@@ -125,14 +125,13 @@ impl Db {
         Ok(None)
     }
 
-    /// Another task that is queued or held with `path` as its worktree: it
-    /// will run there next, so the tree is not free to take (#302).
-    pub fn queued_task_on_worktree(&self, path: &Path, task_key: &str) -> Result<Option<String>> {
+    /// Another task whose worktree is `path`, whatever its status: a named
+    /// branch checked out there is that task's (#302).
+    pub fn task_on_worktree(&self, path: &Path, task_key: &str) -> Result<Option<String>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             r#"SELECT key, worktree FROM tasks
-               WHERE status IN ('queued', 'held') AND key != ?1
-                 AND worktree IS NOT NULL AND worktree != ''"#,
+               WHERE key != ?1 AND worktree IS NOT NULL AND worktree != ''"#,
         )?;
         let rows = stmt
             .query_map(params![task_key], |r| {

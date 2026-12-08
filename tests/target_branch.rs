@@ -144,12 +144,25 @@ async fn a_task_on_a_pull_request_branch_commits_on_top_and_updates_that_pull_re
     assert_eq!(git(&wt, &["branch", "--show-current"]), BRANCH);
 }
 
+/// With the pool on, a task on a named branch still gets a tree of its own
+/// (never a pool slot): the branch is only ever checked out there.
 #[tokio::test]
-async fn a_pool_slot_on_a_named_branch_pushes_to_it() {
+async fn with_the_pool_on_a_named_branch_task_uses_its_own_tree() {
     let (h, remote, tip) = harness(true).await;
 
     submit(&h, "repo-402", "branch", BRANCH, "");
     let t = settled(&h, "repo-402", "waiting").await;
+    let runs = h.shared.db.list_runs(Some("repo-402")).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(
+        h.shared.db.list_pool_slots().unwrap().is_empty(),
+        "no pool slot was taken"
+    );
+    assert_eq!(
+        PathBuf::from(t.worktree.clone().unwrap()),
+        h.dir.path().join("work").join("repo").join("repo-402"),
+        "its own tree"
+    );
 
     assert_eq!(
         git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
@@ -558,7 +571,7 @@ async fn mcp_add_task_refuses_like_atr_add() {
 /// slot reset to the fetched tip, with that tip recorded as its start, even
 /// when the slot (or another idle one) is still on the branch from the first.
 #[tokio::test]
-async fn a_second_task_on_the_branch_starts_at_its_tip_in_a_reused_slot() {
+async fn a_second_task_on_the_branch_starts_at_its_tip() {
     let (h, remote, tip) = harness(true).await;
 
     submit(&h, "repo-410", "branch", BRANCH, "");
@@ -598,10 +611,6 @@ async fn a_held_tree_with_unpushed_work_on_the_branch_stays_attached() {
     let held_wt = PathBuf::from(held.worktree.unwrap());
     let held_head = git(&held_wt, &["rev-parse", "HEAD"]);
     std::fs::remove_file(remote.join("hooks").join("pre-receive")).unwrap();
-    // A second slot, so the next task does not wait for the held one.
-    for p in &mut h.shared.config.write().unwrap().providers {
-        p.max_parallel = 2;
-    }
 
     submit(&h, "repo-413", "branch", BRANCH, "");
     let t = settled(&h, "repo-413", "failed").await;
@@ -667,22 +676,14 @@ async fn a_later_turn_whose_push_is_rejected_is_not_delivered_by_the_old_pull_re
     assert_eq!(git(&remote, &["rev-parse", BRANCH]), pushed);
 }
 
-/// Task A pushes to the branch, task B runs on it after A (and may detach
-/// A's idle tree), then a follow-up of A: its tree is put back on the branch
-/// at the tip and the follow-up's commit moves `origin/feature/x` forward.
+/// Task A pushes to the branch, then task B runs on it (A's delivered tree
+/// was removed at task end, so the branch is free), then a follow-up of A:
+/// a new tree at the tip B pushed, and its commit moves `origin/feature/x`.
 async fn follow_up_after_another_task(pool: bool) {
     let (h, remote, _) = harness(pool).await;
-    // Keep A's per-task tree after it ends, so B finds it on the branch.
-    let path = h.shared.config_path.clone();
-    let mut text = std::fs::read_to_string(&path).unwrap();
-    text.push_str("\n[gc]\non_task_end = \"off\"\n");
-    std::fs::write(&path, text).unwrap();
-    h.shared.reload().unwrap();
-    h.patient(common::Stall::Never);
 
     submit(&h, "repo-420", "branch", BRANCH, "");
-    let a = settled(&h, "repo-420", "waiting").await;
-    let a_wt = PathBuf::from(a.worktree.unwrap());
+    settled(&h, "repo-420", "waiting").await;
     let after_a = git(&remote, &["rev-parse", BRANCH]);
     submit(&h, "repo-421", "branch", BRANCH, "");
     let b = settled(&h, "repo-421", "waiting").await;
@@ -693,10 +694,6 @@ async fn follow_up_after_another_task(pool: bool) {
         "B is on top of A: {}",
         b.result_text
     );
-    if !pool {
-        // B took the branch: A's idle tree, all on origin, was detached.
-        assert_eq!(git(&a_wt, &["branch", "--show-current"]), "");
-    }
 
     let repo = h.repo.display().to_string();
     h.shared
@@ -1017,4 +1014,76 @@ async fn follow_ups_on_a_tree_at_the_tip_count_only_their_own_commits() {
         .await;
     let t = h.shared.db.get_task("repo-450").unwrap().unwrap();
     assert_eq!(last_outcome(&h), "no_op", "{} {}", t.status, t.result_text);
+}
+
+/// Review of #335: task A commits on the branch and is cancelled before it
+/// pushes. Task B on the branch fails rather than take the branch from A's
+/// tree, and the branch keeps A's commit.
+#[tokio::test]
+async fn a_cancelled_tasks_unpushed_commit_stays_on_the_branch() {
+    let (h, _, _) = harness(true).await;
+    std::fs::write(h.fake_dir.join("claude.behavior"), "hold").unwrap();
+    submit(&h, "repo-460", "branch", BRANCH, "");
+    h.wait_until("repo-460", common::PATIENT_MS, |h| {
+        h.shared
+            .db
+            .get_task("repo-460")
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "running" && t.worktree.is_some())
+            && h.shared
+                .db
+                .list_runs(Some("repo-460"))
+                .is_ok_and(|r| r.iter().any(|r| r.outcome.is_none()))
+    })
+    .await;
+    let a_wt = PathBuf::from(
+        h.shared
+            .db
+            .get_task("repo-460")
+            .unwrap()
+            .unwrap()
+            .worktree
+            .unwrap(),
+    );
+    // What the agent committed before it was stopped.
+    git(
+        &a_wt,
+        &["commit", "-q", "--allow-empty", "-m", "agent work"],
+    );
+    let a_commit = git(&a_wt, &["rev-parse", "HEAD"]);
+    h.shared.cancel("repo-460", true).unwrap();
+    h.wait_until("repo-460", common::PATIENT_MS, |h| {
+        h.shared
+            .db
+            .get_task("repo-460")
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "cancelled" || t.status == "failed")
+            && h.shared
+                .db
+                .list_runs(Some("repo-460"))
+                .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()))
+            && !h.shared.inflight.lock().unwrap().contains_key("repo-460")
+    })
+    .await;
+    std::fs::write(h.fake_dir.join("claude.behavior"), "edit_success").unwrap();
+
+    submit(&h, "repo-461", "branch", BRANCH, "");
+    let b = settled(&h, "repo-461", "failed").await;
+
+    assert!(
+        b.result_text
+            .contains(&format!("branch `{BRANCH}` is checked out at "))
+            && b.result_text.contains("the tree of task repo-460"),
+        "{}",
+        b.result_text
+    );
+    assert_eq!(
+        git(&h.repo, &["rev-parse", BRANCH]),
+        a_commit,
+        "the branch keeps A's commit"
+    );
+    assert_eq!(git(&a_wt, &["rev-parse", "HEAD"]), a_commit);
+    assert_eq!(git(&a_wt, &["branch", "--show-current"]), BRANCH);
 }

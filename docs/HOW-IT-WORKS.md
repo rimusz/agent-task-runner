@@ -736,16 +736,18 @@ Delivery pushes to the branch, which updates its open pull request; with
 `--base` only when the branch has none. A rejected push records no pull
 request: the task ends `needs_attention` with the unpushed commit, and the
 push error is in its result. `atr add`, `POST /tasks` and MCP `add_task`
-run the same checks before a task is made. A named branch is shared by every
-task on it: a pool slot is kept only for the task whose tree it is, never
-because it is on the branch, so a second task starts at the tip again. Git
-lets a branch be checked out in one tree only; atr detaches an idle tree of
-an earlier task whose work is all on origin, and fails the task when the
-branch is in a running or queued task's tree or one with work origin does
-not have. When a task runs again on a tree it kept (a follow-up), atr puts
-the tree back on the branch at the fetched tip if another task detached it
-or pushed since; a tree with commits that are not on the branch fails the
-task instead of committing on top of another history. A
+run the same checks before a task is made. A task on a named branch always
+works in a tree of its own (`<worktree_root>/<repo>/<key>`), never a pool
+slot, even with `[cache] worktree_pool` on, so the branch is only ever
+checked out in that task's tree. Git lets a branch be checked out in one
+tree only: when another tree has it (another task's, or a checkout atr did
+not make), the task fails and that tree is left as it is; atr never
+detaches or resets it. A delivered tree is removed at task end
+(`[gc] on_task_end`), which frees the branch for the next task. When a task
+runs again on a tree it kept (a follow-up), atr puts the tree back on the
+branch at the fetched tip if origin moved since; a tree with commits that
+are not on the branch fails the task instead of committing on top of
+another history. A
 commit origin does not have is "nothing delivered" even when an earlier turn
 recorded the pull request.
 
