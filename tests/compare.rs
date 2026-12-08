@@ -214,9 +214,8 @@ async fn strict_arm_waits_while_pinned_provider_cools_down() {
     h.shared.db.set_cooldown("claude", &until).unwrap();
     create(&h, "demo-c10");
     h.wait_status("demo-c10-b", &["waiting"], PATIENT_MS).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    h.shared.kick.notify_waiters();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Proof the scheduler looked at the cooling arm, not a fixed sleep (#354).
+    h.wait_scheduler_pass("demo-c10-a").await;
     let a = h.shared.db.get_task("demo-c10-a").unwrap().unwrap();
     assert_eq!(a.status, "queued", "arm must wait, not move or fail");
     assert!(run_providers(&h, "demo-c10-a").is_empty());
