@@ -79,7 +79,7 @@ Each worker watches both repos with the labels `atr:<name>,atr:<name>:ios,atr:<n
 
 ## What you need
 
-- The full commit sha under test, and a green `ci` run on it. `linux-cross` has a 20 minute cap; when only that job timed out, re-run that job (`gh run rerun <run id> --failed`) and wait for it. Do not rehearse a commit whose CI is red.
+- The full commit sha under test, and a green `ci` run on it. `linux-cross` has a 30 minute cap; when only that job timed out, re-run that job (`gh run rerun <run id> --failed`) and wait for it. Do not rehearse a commit whose CI is red.
 - On every machine: the tailnet up, a Rust toolchain (or a binary built on a machine of the same architecture), `git`, `curl`, `/usr/bin/python3`.
 - Each machine's tailnet IPv4 address (`tailscale ip -4`; on macOS the CLI may be `/Applications/Tailscale.app/Contents/MacOS/Tailscale`).
 - One person or bot per machine, and one of them as the lead.
@@ -911,7 +911,7 @@ These are the things that cost time in the first run, each already built into th
 | The workers listened on `0.0.0.0`, which is the local network too, not only the tailnet. | Only on a network you trust; otherwise the tailnet address. |
 | `atr status` on the hub printed none of the `hub waiting:` lines the docs promised (#252). | Fixed since (#272). The `placement` helper reads the same from the hub's `/status` and stays as a second look. |
 | The Mini also carries live work. | One heavy build at a time there, and only with the load under 6. |
-| `ci` on the commit showed `linux-cross` failed after 20 minutes. | It is the job's time cap. Re-run that job and wait. |
+| `ci` on the commit showed `linux-cross` failed after 30 minutes. | It is the job's time cap. Re-run that job and wait. |
 | In zsh a label written as `atr:$W:android` came out as a file path. | Write `${W}`. |
 
 When you run a rehearsal, add a dated line under [The first run](#the-first-run) with its result, add what surprised you to the table above or to the rough edges, and fix the step it belongs to.
