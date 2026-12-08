@@ -700,7 +700,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
         .as_str()
         .unwrap()
         .ends_with(" · 3 stuck"));
-    for window in ["failed_7d", "failed_30d"] {
+    for window in ["failed_1d", "failed_7d", "failed_30d"] {
         let rows = rows(&v, window);
         let stuck: Vec<&str> = rows
             .iter()
@@ -716,7 +716,12 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
             1
         );
         assert!(rows[3..].iter().all(|r| r.get("stuck").is_none()));
-        assert!(rows.iter().any(|r| r["what"] == "nixer-app #300"));
+        // #366: the 1 day window is exactly the stuck rows here.
+        assert_eq!(
+            rows.iter().any(|r| r["what"] == "nixer-app #300"),
+            window != "failed_1d",
+            "{window}: {rows:?}"
+        );
     }
 }
 
@@ -1255,15 +1260,15 @@ fn page_is_read_only() {
     assert!(!PAGE.to_ascii_lowercase().contains("method:"));
     // One request, a GET for the data. The buttons and the range picker only
     // change the view: the theme, the usage chart/table view, the Work tabs
-    // and their 7/30 day Failed range, a headline line that opens its tab
-    // (#365); the usage range (#338) asks the same GET again with `?period=`
-    // (they never send anything else).
+    // and a headline line that opens its tab (#365); the range picker (#338)
+    // asks the same GET again with `?period=` (they never send anything
+    // else), and also picks the Failed window (#366: no toggle of its own).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
-    assert_eq!(PAGE.matches("<button").count(), 6);
+    assert_eq!(PAGE.matches("<button").count(), 5);
     assert_eq!(PAGE.matches("data-goto=").count(), 1);
     assert_eq!(PAGE.matches("data-tab=").count(), 1);
-    assert_eq!(PAGE.matches("data-days=").count(), 1);
+    assert!(!PAGE.contains("data-days="));
     assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
     // Readable on a phone, light and dark.
@@ -1607,8 +1612,14 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
     ];
     tasks[1]["why"] = json!("stalled");
     let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let w1 = rows(&v, "failed_1d");
     let w7 = rows(&v, "failed_7d");
     let w30 = rows(&v, "failed_30d");
+    // #366: the last 24 hours, the same rows the headline counts as stuck.
+    assert_eq!(w1.len(), 1, "{w1:?}");
+    assert_eq!(w1[0]["what"], "nixer-app #1");
+    assert_eq!(w1[0]["stuck"], "failed in the last 24 hours");
+    assert_eq!(v["tasks"]["failed_1d"]["total"], 1);
     assert_eq!(w7.len(), 2, "{w7:?}");
     assert_eq!(w30.len(), 3, "{w30:?}");
     // Newest first.
@@ -1775,6 +1786,18 @@ const t = {{
 assert.strictEqual(tabLabel(t, "done", "Done", 7), "Done · 7 d");
 assert.strictEqual(tabLabel({{}}, "done", "Done", 7), "Done");
 assert.strictEqual(tabLabel(t, "failed", "Failed", 30), "Failed · 30 d");
+// #366: Failed follows the range picker: 24 h, 7 d, else 30 d.
+assert.deepStrictEqual(["24h", "7d", "30d", "month", "custom"].map(failedDays), [1, 7, 30, 30, 30]);
+const f1 = {{failed_1d: {{total: 1, rows: [row("m1", "codex", "app")]}}, failed_7d: {{total: 2, rows: []}}}};
+assert.strictEqual(tabGroup(f1, "failed", 1).total, 1);
+assert.strictEqual(tabGroup(f1, "failed", 7).total, 2);
+assert.strictEqual(tabGroup(f1, "failed", 3).total, 2);
+assert.strictEqual(tabLabel(f1, "failed", "Failed", 1), "Failed · 24 h");
+assert.strictEqual(emptyText(f1, "failed", 1), "Nothing failed in the last 24 hours.");
+assert.strictEqual(emptyText(f1, "failed", 30), "Nothing failed in the last 30 days.");
+assert.strictEqual(workRows(f1, {{tab: "failed", days: 1, machine: "m1", provider: "", repo: ""}}).length, 1);
+// The stuck drill-down (#365) opens Failed in the 1 day range too.
+assert.strictEqual(startTab({{running: {{total: 0}}, failed_1d: {{total: 1}}}}, [{{tab: "failed"}}], 1), "failed");
 assert.strictEqual(tabLabel(t, "running", "Running", 7), "Running");
 assert.strictEqual(emptyText(t, "done"), "Nothing finished in the chosen range (last 7 days).");
 assert.strictEqual(emptyText({{}}, "done"), "Nothing finished in this range.");
