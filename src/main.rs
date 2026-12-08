@@ -200,6 +200,20 @@ enum Cmd {
         /// Extra directory whose recent file writes count as heartbeat liveness (repeatable).
         #[arg(long = "liveness-path", value_name = "PATH")]
         liveness_paths: Vec<String>,
+        /// Commit on this existing branch of origin and push to it (an open
+        /// pull request of the branch is updated), instead of a new
+        /// `<prefix>/<key>` branch. Needs --repo; output defaults to `branch`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "repo",
+            conflicts_with = "compare"
+        )]
+        branch: Option<String>,
+        /// With --branch and --output pr: open a pull request against this
+        /// base when the branch has none.
+        #[arg(long, value_name = "BRANCH", requires = "branch")]
+        base: Option<String>,
     },
     /// One-shot in-process turn for CI and scripts (`atr serve` is not required).
     /// Never opens the interactive TUI.
@@ -1240,6 +1254,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             loop_flows,
             pr,
             liveness_paths,
+            branch,
+            base,
         } => {
             let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
             let needs = atr::task::parse_needs(&needs)?;
@@ -1263,6 +1279,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let title = title
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| atr::task::title_from_prompt(&text));
+            let mut gh_repo: Option<String> = None;
             // A key that names a stored task makes this a follow-up (#337):
             // without --output / --dir / --repo it keeps the task's own.
             let existing = match key.as_deref() {
@@ -1291,6 +1308,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     )
                 } else if let Some(r) = repo.as_deref() {
                     if let Some(entry) = cfg.resolve_repo_filter(r) {
+                        gh_repo = Some(entry.github.clone()).filter(|g| !g.is_empty());
                         (
                             atr::task::WorkspaceKind::Git,
                             Some(entry.path.display().to_string()),
@@ -1311,6 +1329,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 (Some(o), _) => atr::task::OutputKind::parse(o)?,
                 (None, Some(t)) => atr::task::OutputKind::parse(&t.output_kind)
                     .unwrap_or(atr::task::OutputKind::Reply),
+                (None, None) if branch.is_some() => atr::task::OutputKind::Branch,
                 (None, None) => atr::task::OutputKind::Reply,
             };
             // Checked on the pair the task ends up with, a kept output too:
@@ -1324,6 +1343,39 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 anyhow::bail!("output {} needs --repo", output_kind.as_str());
             }
+            let target_branch = match branch.as_deref() {
+                Some(b) => {
+                    if !matches!(
+                        output_kind,
+                        atr::task::OutputKind::Branch | atr::task::OutputKind::PullRequest
+                    ) {
+                        anyhow::bail!(
+                            "--branch needs --output branch or --output pr, not {}",
+                            output_kind.as_str()
+                        );
+                    }
+                    let repo_dir = PathBuf::from(repo_path.as_deref().unwrap_or_default());
+                    let (target, open) = atr::target_branch::check_for_add(
+                        &cfg,
+                        &shared.config_path,
+                        &repo_dir,
+                        gh_repo.as_deref(),
+                        b,
+                        base.as_deref(),
+                        output_kind == atr::task::OutputKind::PullRequest,
+                    )?;
+                    match open {
+                        Some(pr) => eprintln!("branch {}: updates {}", target.branch, pr.url),
+                        None if output_kind == atr::task::OutputKind::PullRequest => eprintln!(
+                            "branch {}: no open pull request; opens one against {}",
+                            target.branch, target.base
+                        ),
+                        None => eprintln!("branch {}: pushes to origin", target.branch),
+                    }
+                    Some(target)
+                }
+                None => None,
+            };
             let output_spec = webhook.or_else(|| patch.map(|p| p.display().to_string()));
             let key = match key {
                 Some(k) => k,
@@ -1378,6 +1430,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 loop_flows: loop_flows.as_deref(),
                 pr,
                 liveness_paths: liveness_paths.as_deref(),
+                target_branch: target_branch.as_ref(),
             }) {
                 println!("{key}");
                 return Ok(match status {
@@ -1415,6 +1468,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     pr,
                     changed_files: None,
                     liveness_paths,
+                    target_branch,
                 },
                 model.as_deref(),
             )?;
@@ -2317,6 +2371,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 loop_flows: None,
                 pr: None,
                 liveness_paths: None,
+                target_branch: None,
             }) {
                 println!("{key}");
                 return Ok(match status {

@@ -174,7 +174,7 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
                     }
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!(task = %task.key, "open pr: {e:#}"),
+                Err(e) => return Err(e.context("open pr")),
             }
             Ok(())
         }
@@ -433,10 +433,11 @@ pub fn noop_reason(cfg: &crate::config::Config, task: &Task, text: &str) -> Opti
             if !crate::worktree::is_git_repo(wt) {
                 return None;
             }
-            let base = base_branch(cfg, task);
+            let base = crate::worktree::baseline_rev(wt, &task.key, &base_branch(cfg, task));
             if worktree_unchanged(wt, &base) {
                 Some(format!(
-                    "no file changes in the worktree (nothing past {base}){leak}"
+                    "no file changes in the worktree (nothing past {}){leak}",
+                    short_rev(&base)
                 ))
             } else {
                 None
@@ -482,9 +483,10 @@ fn commits_ahead_known(wt: &Path, base: &str) -> Option<u64> {
 ///
 /// - files that are still uncommitted: always a gap, with or without a pull
 ///   request;
+/// - commits no remote has: always a gap too, even with a pull request
+///   recorded by an earlier turn (a push origin rejected);
 /// - else a recorded pull request is delivery;
-/// - else the branch needs at least one commit past the base branch, and
-///   none of its commits may be unpushed.
+/// - else the branch needs at least one commit past the base branch.
 pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> {
     if !delivery_checked(task) {
         return None;
@@ -513,15 +515,21 @@ pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> 
     if facts.changed > 0 {
         return Some(format!("{} in the worktree", describe(facts.changed, 0)));
     }
+    // A pull request recorded by an earlier turn is not this turn's
+    // delivery: commits origin does not have are a gap with or without it
+    // (a later push to the branch that origin rejected).
+    if facts.unpushed > 0 {
+        let suffix = if has_pr { "" } else { no_pr };
+        return Some(format!("{}{suffix}", describe(0, facts.unpushed)));
+    }
     if has_pr {
         return None;
     }
-    let base = base_branch(cfg, task);
+    // The commit the tree started at when that was not the base branch (a
+    // task on a named branch, a proof lane on a pull request head).
+    let base = crate::worktree::baseline_rev(wt, &task.key, &base_branch(cfg, task));
     if commits_ahead_known(wt, &base) == Some(0) {
-        return Some(format!("no commit past {base}{no_pr}"));
-    }
-    if facts.unpushed > 0 {
-        return Some(format!("{}{no_pr}", describe(0, facts.unpushed)));
+        return Some(format!("no commit past {}{no_pr}", short_rev(&base)));
     }
     None
 }
@@ -573,7 +581,14 @@ pub fn undelivered_notes(db: &crate::db::Db) -> std::collections::HashMap<String
 /// The text atr stores as the result of a task that ended green and
 /// delivered nothing (#299). The first line is what `atr status`, the hub
 /// and the end-wake show.
-pub fn undelivered_report(task: &Task, gap: &str, text: &str) -> String {
+/// `delivery_error` is what [`finalize`] returned, if anything (a rejected
+/// push, a refused pull request).
+pub fn undelivered_report(
+    task: &Task,
+    gap: &str,
+    delivery_error: Option<&str>,
+    text: &str,
+) -> String {
     let mut out = format!("{}: {gap}", crate::hub::NOTHING_DELIVERED);
     out.push_str(&format!(
         "\nThe run of {} ended green, but its work is not on the remote.",
@@ -581,6 +596,10 @@ pub fn undelivered_report(task: &Task, gap: &str, text: &str) -> String {
     ));
     if let Some(wt) = task.worktree.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(" The worktree is kept: {wt}"));
+    }
+    if let Some(e) = delivery_error.map(str::trim).filter(|e| !e.is_empty()) {
+        out.push_str("\nDelivery failed: ");
+        out.push_str(e);
     }
     let said = crate::triage::sanitize_comment(text);
     let said: String = said.chars().take(600).collect();
@@ -969,37 +988,93 @@ fn push_branch(shared: &Shared, task: &Task) -> Result<()> {
     push_head(task, wt)
 }
 
+/// The line of `git push` stderr that says why: the rejected ref, else a
+/// `fatal:` or `error:` line, else the first line.
+fn push_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.contains("rejected]"))
+        .or_else(|| {
+            text.lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        })
+        .map(|l| crate::target_branch::first_line(l.as_bytes()))
+        .unwrap_or_else(|| crate::target_branch::first_line(stderr))
+}
+
+/// `git push -u origin HEAD`. `Err` says why origin was not updated.
 fn push_head(task: &Task, wt: &Path) -> Result<()> {
     if nothing_to_push(wt) {
         tracing::info!(task = %task.key, "nothing to push");
         return Ok(());
     }
-    let status = crate::util::git_command()
+    let out = crate::util::git_capture()
         .args(["push", "-u", "origin", "HEAD"])
         .current_dir(wt)
-        .status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => {
-            tracing::warn!(task = %task.key, "git push failed ({s})");
-            Ok(())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let why = push_error(&o.stderr);
+            tracing::warn!(task = %task.key, "git push failed ({}): {why}", o.status);
+            anyhow::bail!("git push to origin failed: {why}")
         }
         Err(e) => {
             tracing::warn!(task = %task.key, "git push: {e}");
-            Ok(())
+            anyhow::bail!("git push: {e}")
         }
     }
 }
 
 /// Push the task branch and open a PR. `Ok(Some(url))` when one was created,
 /// `Ok(None)` when there is no worktree; `Err` says why nothing was opened.
+///
+/// A task on a named branch (`atr add --branch`, #302) updates the open pull
+/// request of that branch: the push is the update, and its address is
+/// recorded. A new one is opened only against the task's `--base`.
 pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<Option<String>> {
     let cfg = shared.config.read().unwrap().clone();
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
         return Ok(None);
     };
     commit_for_delivery(shared, task, wt);
-    let base = base_branch(&cfg, task);
+    let gh_repo = cfg
+        .repo_for_task(task)
+        .map(|e| e.github)
+        .filter(|g| !g.is_empty());
+    let target = crate::target_branch::get(&shared.db, &task.key);
+    let mut base = base_branch(&cfg, task);
+    if let Some(t) = target.as_ref() {
+        // The push is the update of the pull request: without it nothing is
+        // recorded, and `delivery_gap` still sees the unpushed commits.
+        push_head(task, wt)?;
+        let pr = crate::target_branch::open_pr(
+            &cfg,
+            &shared.config_path,
+            wt,
+            gh_repo.as_deref(),
+            &t.branch,
+        )?;
+        if let Some(pr) = pr {
+            tracing::info!(task = %task.key, branch = %t.branch, pr = %pr.url, "pushed to the branch of an open pull request");
+            let _ = shared.db.set_task_result(
+                &task.key,
+                &task.result_text,
+                &task.result_diff,
+                Some(&pr.url),
+            );
+            return Ok(Some(pr.url));
+        }
+        if t.base.is_empty() {
+            anyhow::bail!(
+                "branch {} has no open pull request and the task names no base to open one against",
+                t.branch
+            );
+        }
+        base = t.base.clone();
+    }
     if commits_ahead(wt, &base) == 0 {
         anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
@@ -1030,10 +1105,6 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         args.push("--head".into());
         args.push(branch);
     }
-    let gh_repo = cfg
-        .repo_for_task(task)
-        .map(|e| e.github)
-        .filter(|g| !g.is_empty());
     if let Some(ref g) = gh_repo {
         args.push("--repo".into());
         args.push(g.clone());
@@ -1079,7 +1150,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
             Ok(Some(url))
         }
         Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
+            let err = crate::github_auth::redact_secrets(&String::from_utf8_lossy(&o.stderr));
             tracing::warn!(task = %task.key, "gh pr create: {err}");
             let first = err
                 .lines()
@@ -1396,6 +1467,13 @@ cli = "/bin/true"
     #[test]
     fn delivery_gap_names_uncommitted_edits_and_ends_with_the_pull_request() {
         let e = env();
+        // A pull request is opened from a pushed branch: origin takes it.
+        let remote = e.dir.path().join("remote.git");
+        git_ok(&e, &["init", "-q", "--bare", &remote.display().to_string()]);
+        git_ok(
+            &e,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
         task(&e, "g-pr", "pr", "", "github", "done");
         git_ok(&e, &["checkout", "-q", "-b", "atr/g-pr"]);
         // The state of #299: a green run, the edit still uncommitted.
@@ -1417,13 +1495,17 @@ cli = "/bin/true"
             Some("1 uncommitted file in the worktree")
         );
         let t = e.shared.db.get_task("g-pr").unwrap().unwrap();
-        let report = undelivered_report(&t, &gap(&e, "g-pr").unwrap(), "all done");
+        let report = undelivered_report(&t, &gap(&e, "g-pr").unwrap(), None, "all done");
         assert_eq!(
             report.lines().next(),
             Some("passed with nothing delivered: 1 uncommitted file in the worktree")
         );
         assert!(report.contains("The worktree is kept: "), "{report}");
         assert!(report.contains("Last model text: all done"), "{report}");
+        // A commit origin does not have is a gap too, pull request or not.
+        std::fs::remove_file(e.repo.join("NEW.md")).unwrap();
+        git_ok(&e, &["commit", "-q", "--allow-empty", "-m", "later turn"]);
+        assert_eq!(gap(&e, "g-pr").as_deref(), Some("1 unpushed commit"));
     }
 
     #[test]
@@ -1437,8 +1519,10 @@ cli = "/bin/true"
             gap(&e, "g-br").as_deref(),
             Some("1 uncommitted file in the worktree")
         );
-        // Nothing takes the push: the commit exists on this machine only.
-        finalize(&e.shared, "g-br").unwrap();
+        // Nothing takes the push: the commit exists on this machine only,
+        // and delivery says why.
+        let err = format!("{:#}", finalize(&e.shared, "g-br").unwrap_err());
+        assert!(err.starts_with("git push to origin failed: "), "{err}");
         assert_eq!(gap(&e, "g-br").as_deref(), Some("1 unpushed commit"));
         // With a remote the same delivery pushes it.
         git_ok(
@@ -1525,7 +1609,8 @@ cli = "/bin/true"
         let cfg = e.shared.config.read().unwrap().clone();
         let why = noop_reason(&cfg, &t, "I already did it").unwrap();
         assert!(why.contains("no file changes"), "{why}");
-        finalize(&e.shared, "o-pr0").unwrap();
+        let err = format!("{:#}", finalize(&e.shared, "o-pr0").unwrap_err());
+        assert!(err.contains("nothing to open a PR for"), "{err}");
         assert!(gh_calls(&e).is_empty());
     }
 

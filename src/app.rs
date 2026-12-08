@@ -200,6 +200,9 @@ pub struct SubmitOpts {
     pub changed_files: Option<Vec<String>>,
     /// Per-task extra heartbeat liveness directories. `None` = inherit.
     pub liveness_paths: Option<Vec<String>>,
+    /// Work on this existing branch of origin instead of `<prefix>/<key>`
+    /// (`atr add --branch`, #302). `None` keeps what the task had.
+    pub target_branch: Option<crate::target_branch::Target>,
 }
 
 impl Shared {
@@ -417,7 +420,13 @@ impl Shared {
         )?;
         // A named model is one run on one provider: the planning turn would pin
         // the task to the driver and its subtasks would lose the override.
-        if existing.is_none() && model.is_none() && crate::plan::should_plan(&cfg, body) {
+        // A task on a named branch is one change on that branch: subtasks
+        // would each get a branch of their own.
+        if existing.is_none()
+            && model.is_none()
+            && opts.target_branch.is_none()
+            && crate::plan::should_plan(&cfg, body)
+        {
             let _ = self.db.set_task_role(key, "plan");
         }
         if let Some(title) = opts.title.as_deref().filter(|s| !s.is_empty()) {
@@ -452,6 +461,9 @@ impl Shared {
         }
         if let Some(paths) = opts.liveness_paths.as_deref() {
             self.db.set_liveness_paths(key, Some(paths))?;
+        }
+        if let Some(t) = opts.target_branch.as_ref() {
+            crate::target_branch::set(&self.db, key, t)?;
         }
         if let Some(h) = opts
             .provider_hint
