@@ -115,6 +115,7 @@ pub fn split_variable(rendered: &str) -> Option<(&str, &str)> {
     rendered.split_once(VARIABLE_MARKER)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     prefix: &str,
     task_key: &str,
@@ -184,6 +185,7 @@ Do not run `gh issue comment`, `gh pr create`, `gh pr comment`, `gh issue edit`,
 }
 
 /// Variable tail only (no stable prefix). Used when the CLI has a system-prompt slot.
+#[allow(clippy::too_many_arguments)]
 pub fn render_variable(
     task_key: &str,
     worktree: &Path,

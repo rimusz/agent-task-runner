@@ -9,7 +9,6 @@ use atr::config::LabelPolicy;
 use atr::SubmitOpts;
 use common::Harness;
 use jiff::{SignedDuration, Timestamp};
-use std::time::Duration;
 
 async fn harness(grok: &str) -> Harness {
     Harness::with_providers(
@@ -107,7 +106,7 @@ async fn cooling_listed_provider_does_not_use_an_unlisted_one() {
     class_list(&h, "atr:test", &["grok"], false, 0);
     cool(&h, "grok");
     submit(&h, "t1", "atr:test");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.wait_scheduler_pass("t1").await;
     let task = h.shared.db.get_task("t1").unwrap().unwrap();
     assert_eq!(task.status, "queued");
     assert!(runs(&h, "t1").is_empty(), "claude is not on the class list");
@@ -134,7 +133,7 @@ async fn strict_disabled_list_stays_queued_and_status_names_it() {
     class_list(&h, "atr:code", &["grok"], true, 10);
     h.shared.db.set_enabled_override("grok", false).unwrap();
     submit(&h, "t1", "atr:code");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.wait_scheduler_pass("t1").await;
     let task = h.shared.db.get_task("t1").unwrap().unwrap();
     assert_eq!(task.status, "queued");
     assert!(runs(&h, "t1").is_empty());

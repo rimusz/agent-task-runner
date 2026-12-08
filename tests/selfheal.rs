@@ -91,7 +91,8 @@ async fn hanging_live_cli_is_not_reaped() {
         atr::SubmitOutcome::Accepted
     );
     h.wait_status("demo-hang", &["running"], 8000).await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Proof the reaper looked at the hanging run, not a fixed sleep (#348).
+    h.wait_selfheal_tick("demo-hang").await;
     assert_eq!(
         h.shared.db.get_task("demo-hang").unwrap().unwrap().status,
         "running"

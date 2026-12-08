@@ -430,7 +430,7 @@ fn git_worktree_add(
 }
 
 /// The per-task tree [`ensure_worktree`] uses (no pool).
-fn task_tree_path(repo: &Path, root: &Path, key: &str) -> PathBuf {
+pub fn task_tree_path(repo: &Path, root: &Path, key: &str) -> PathBuf {
     let repo_name = repo
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -443,11 +443,29 @@ pub fn task_tree_exists(repo: &Path, root: &Path, key: &str) -> bool {
     dest_is_git(&task_tree_path(repo, root, key))
 }
 
+/// `<prefix>/<key>`: the branch a task works on unless it names one of its
+/// own (`atr add --branch`, [`crate::target_branch`]).
+pub fn branch_name(branch_prefix: &str, key: &str) -> String {
+    format!("{branch_prefix}/{key}")
+}
+
 pub fn ensure_worktree(
     repo: &Path,
     root: &Path,
     key: &str,
     branch_prefix: &str,
+    main: &str,
+) -> Result<PathBuf> {
+    ensure_worktree_on(repo, root, key, &branch_name(branch_prefix, key), main)
+}
+
+/// [`ensure_worktree`] on the local branch `branch`, made (or reset) at
+/// `main` when the tree is new.
+pub fn ensure_worktree_on(
+    repo: &Path,
+    root: &Path,
+    key: &str,
+    branch: &str,
     main: &str,
 ) -> Result<PathBuf> {
     crate::intake::validate_task_key(key).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -468,17 +486,16 @@ pub fn ensure_worktree(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create worktree parent {}", parent.display()))?;
     }
-    let branch = format!("{branch_prefix}/{key}");
     // When recovering an existing broken directory, keep the task's existing
     // branch commits instead of force-moving `branch` back to `main`.
     let had_broken_entry = std::fs::symlink_metadata(&dest).is_ok();
     let start_ref =
         if had_broken_entry && resolve_commit(repo, &format!("refs/heads/{branch}")).is_some() {
-            branch.as_str()
+            branch
         } else {
             main
         };
-    let status = git_worktree_add(repo, &dest, &["-B", &branch], start_ref)?;
+    let status = git_worktree_add(repo, &dest, &["-B", branch], start_ref)?;
     if !status.success() {
         if dest_is_valid_git(&dest) {
             ensure_atr_exclude(&dest)?;
@@ -650,6 +667,29 @@ impl Undelivered {
     }
 }
 
+/// Where a tree on a named branch (`atr add --branch`, #302) says whose it
+/// is: `<task key>\t<branch>`. A branch named after the key needs no note.
+const TASK_BRANCH_REL_PATH: &str = ".atr/task-branch";
+
+/// Note that the tree `wt` of task `key` is on its own branch `branch`, so
+/// [`undelivered`] and [`tree_facts`] treat that branch like `<prefix>/<key>`
+/// (it is not "another branch that has the commits").
+pub fn record_task_branch(wt: &Path, key: &str, branch: &str) -> Result<()> {
+    let path = wt.join(TASK_BRANCH_REL_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, format!("{key}\t{branch}\n"))
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// The branch [`record_task_branch`] noted for `key` in `wt`.
+fn noted_task_branch(wt: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(wt.join(TASK_BRANCH_REL_PATH)).ok()?;
+    let (k, b) = text.trim_end().split_once('\t')?;
+    (k == key && !b.is_empty()).then(|| b.to_string())
+}
+
 /// True when `wt` still holds work task `key` has not delivered (#183):
 /// uncommitted edits, or commits on HEAD that no remote-tracking ref and no
 /// other local branch contains (unpushed, never merged).
@@ -672,8 +712,9 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     if key.is_empty() || !dest_is_git(wt) {
         return None;
     }
+    let own = noted_task_branch(wt, key);
     if let Some(b) = current_branch(wt) {
-        if b != key && !b.ends_with(&format!("/{key}")) {
+        if b != key && !b.ends_with(&format!("/{key}")) && own.as_deref() != Some(b.as_str()) {
             return None;
         }
     }
@@ -688,13 +729,14 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     };
     let status = out(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
     let changed = changed_paths(&status, ignore).len();
-    let unpushed = unpushed_commits(wt, key);
+    let unpushed = unpushed_commits(wt, key, own.as_deref());
     (changed > 0 || unpushed > 0).then_some(Undelivered { changed, unpushed })
 }
 
 /// `git rev-list` arguments that count the commits on HEAD no
-/// remote-tracking ref and no other local branch has.
-fn unpushed_args(key: &str) -> Vec<String> {
+/// remote-tracking ref and no other local branch has. `own` is the task's
+/// named branch ([`record_task_branch`]), which does not count either.
+fn unpushed_args(key: &str, own: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "rev-list".into(),
         "--count".into(),
@@ -704,23 +746,28 @@ fn unpushed_args(key: &str) -> Vec<String> {
     ];
     // The task's own branch (`<key>` or `<prefix>/<key>`) does not count as
     // delivered, even when HEAD is detached on top of it.
-    let glob: String = key
-        .chars()
-        .flat_map(|c| {
-            let esc = matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\');
-            esc.into_iter().chain(std::iter::once(c))
-        })
-        .collect();
+    let escape = |name: &str| -> String {
+        name.chars()
+            .flat_map(|c| {
+                let esc = matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\');
+                esc.into_iter().chain(std::iter::once(c))
+            })
+            .collect()
+    };
+    let glob = escape(key);
     args.push(format!("--exclude={glob}"));
     args.push(format!("--exclude=*/{glob}"));
+    if let Some(own) = own {
+        args.push(format!("--exclude={}", escape(own)));
+    }
     args.push("--branches".into());
     args
 }
 
 /// Commits on HEAD that no remote-tracking ref and no other local branch has.
-fn unpushed_commits(wt: &Path, key: &str) -> u64 {
+fn unpushed_commits(wt: &Path, key: &str, own: Option<&str>) -> u64 {
     capture_git()
-        .args(unpushed_args(key))
+        .args(unpushed_args(key, own))
         .current_dir(wt)
         .output()
         .ok()
@@ -832,7 +879,7 @@ pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<Tr
     let unpushed = if key.is_empty() {
         0
     } else {
-        count(&unpushed_args(key))?
+        count(&unpushed_args(key, noted_task_branch(wt, key).as_deref()))?
     };
     let unreachable = count(&owned(&[
         "rev-list",
@@ -856,7 +903,7 @@ pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<Tr
 /// comes back after gc removed its tree continues there, not from the base
 /// branch (#282): the branch outlives the tree.
 pub fn task_branch(repo: &Path, branch_prefix: &str, key: &str) -> Option<String> {
-    let branch = format!("{branch_prefix}/{key}");
+    let branch = branch_name(branch_prefix, key);
     resolve_commit(repo, &format!("refs/heads/{branch}")).map(|_| branch)
 }
 
@@ -957,14 +1004,53 @@ pub fn keep_pool_worktree(
     branch_prefix: &str,
     existing_task_worktree: Option<&str>,
 ) -> bool {
+    keep_pool_worktree_on(
+        dest,
+        &branch_name(branch_prefix, key),
+        existing_task_worktree,
+    )
+}
+
+/// Put the tree `wt` of a task on a named branch (#302) on `branch` at the
+/// fetched `tip` before the agent runs. A tree another task detached, or one
+/// that is behind origin, moves to the tip (`Ok(true)`); a tree already at
+/// the tip, or on the branch with commits of its own that origin does not
+/// have yet, stays (`Ok(false)`). HEAD with commits that are not on the
+/// branch is an error: atr does not commit on top of another history.
+pub fn align_named_branch(wt: &Path, branch: &str, tip: &str) -> Result<bool> {
+    let head = resolve_commit(wt, "HEAD").context("read HEAD")?;
+    let on_branch = current_branch(wt).as_deref() == Some(branch);
+    if head == tip && on_branch {
+        return Ok(false);
+    }
+    if is_merged_into(wt, &head, tip) {
+        git_ok(wt, &["checkout", "-q", "-B", branch, tip])?;
+        return Ok(head != tip);
+    }
+    if on_branch && is_merged_into(wt, tip, &head) {
+        return Ok(false);
+    }
+    bail!(
+        "the tree at {} has commits that are not on branch `{branch}` (HEAD {}, origin {}); atr does not commit them on top of another history",
+        wt.display(),
+        &head[..head.len().min(8)],
+        &tip[..tip.len().min(8)]
+    )
+}
+
+/// [`keep_pool_worktree`] for a task on the local branch `branch`.
+pub fn keep_pool_worktree_on(
+    dest: &Path,
+    branch: &str,
+    existing_task_worktree: Option<&str>,
+) -> bool {
     if !dest_is_git(dest) {
         return false;
     }
     if existing_task_worktree.is_some_and(|w| crate::config::paths_eq(Path::new(w), dest)) {
         return true;
     }
-    let branch = format!("{branch_prefix}/{key}");
-    current_branch(dest).as_deref() == Some(branch.as_str())
+    current_branch(dest).as_deref() == Some(branch)
 }
 
 /// PIDs whose cwd is this worktree (or a subdirectory). Linux `/proc` only.
@@ -1016,6 +1102,7 @@ pub fn slot_from_pool_path(path: &Path, provider: &str) -> Option<u32> {
 /// `occupied_by_other` is the hard stop: do not create, checkout, reset, or
 /// clean a worktree another live task owns. Callers learn that from
 /// `Db::worktree_blocked_by`. This does not consult `/proc` (macOS has none).
+#[allow(clippy::too_many_arguments)]
 pub fn acquire_pool_worktree(
     repo: &Path,
     root: &Path,
@@ -1027,6 +1114,32 @@ pub fn acquire_pool_worktree(
     reset: bool,
     occupied_by_other: bool,
 ) -> Result<PathBuf> {
+    acquire_pool_worktree_on(
+        repo,
+        root,
+        provider,
+        slot,
+        key,
+        &branch_name(branch_prefix, key),
+        main,
+        reset,
+        occupied_by_other,
+    )
+}
+
+/// [`acquire_pool_worktree`] with the slot on the local branch `branch`.
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_pool_worktree_on(
+    repo: &Path,
+    root: &Path,
+    provider: &str,
+    slot: u32,
+    key: &str,
+    branch: &str,
+    main: &str,
+    reset: bool,
+    occupied_by_other: bool,
+) -> Result<PathBuf> {
     let dest = pool_slot_path(root, repo, provider, slot);
     if occupied_by_other {
         bail!(
@@ -1034,15 +1147,14 @@ pub fn acquire_pool_worktree(
             dest.display()
         );
     }
-    let branch = format!("{branch_prefix}/{key}");
     if dest_is_valid_git(&dest) {
         if !reset {
             let _ = ensure_atr_exclude(&dest);
             return Ok(dest);
         }
         warn_if_worktree_busy(&dest, key);
-        detach_branch_elsewhere(repo, &dest, &branch);
-        reset_pool_slot(&dest, key, &branch, main)?;
+        detach_branch_elsewhere(repo, &dest, branch);
+        reset_pool_slot(&dest, key, branch, main)?;
         ensure_atr_exclude(&dest)?;
         return Ok(dest);
     }
@@ -1057,11 +1169,11 @@ pub fn acquire_pool_worktree(
     {
         let _ = std::fs::remove_dir(&dest);
     }
-    detach_branch_elsewhere(repo, &dest, &branch);
+    detach_branch_elsewhere(repo, &dest, branch);
     // On a resume/follow-up (`reset=false`) whose slot was broken, preserve
     // existing commits on `branch` rather than force-moving `branch` to `main`.
     let start_ref = if !reset && resolve_commit(repo, &format!("refs/heads/{branch}")).is_some() {
-        branch.as_str()
+        branch
     } else {
         main
     };
@@ -1069,7 +1181,7 @@ pub fn acquire_pool_worktree(
     let status = git_worktree_add(repo, &dest, &["--detach"], start_ref)?;
     if !status.success() {
         if dest_is_valid_git(&dest) {
-            reset_pool_slot(&dest, key, &branch, start_ref)?;
+            reset_pool_slot(&dest, key, branch, start_ref)?;
             ensure_atr_exclude(&dest)?;
             return Ok(dest);
         }
@@ -1079,13 +1191,13 @@ pub fn acquire_pool_worktree(
             dest.display()
         );
     }
-    reset_pool_slot(&dest, key, &branch, start_ref)?;
+    reset_pool_slot(&dest, key, branch, start_ref)?;
     ensure_atr_exclude(&dest)?;
     Ok(dest)
 }
 
-/// `git checkout -B <branch>` fails if another worktree already has it.
-fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
+/// Every worktree of `repo` that has the local branch `branch` checked out.
+pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
     let out = capture_git()
         .args([
             "-C",
@@ -1096,37 +1208,38 @@ fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
         ])
         .output();
     let Ok(out) = out else {
-        return;
+        return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    trees_on_branch_in(&String::from_utf8_lossy(&out.stdout), branch)
+}
+
+fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let mut current: Option<PathBuf> = None;
-    let mut current_branch = String::new();
-    let flush = |path: Option<PathBuf>, br: &str| {
-        let Some(path) = path else {
-            return;
-        };
-        if crate::config::paths_eq(&path, keep) {
-            return;
+    for line in porcelain.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(p));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            let short = b.strip_prefix("refs/heads/").unwrap_or(b);
+            if short == branch {
+                found.extend(current.take());
+            }
         }
-        let short = br.strip_prefix("refs/heads/").unwrap_or(br);
-        if short != branch {
-            return;
+    }
+    found
+}
+
+/// `git checkout -B <branch>` fails if another worktree already has it.
+fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
+    for path in trees_on_branch(repo, branch) {
+        if crate::config::paths_eq(&path, keep) {
+            continue;
         }
         let _ = quiet_git()
             .args(["checkout", "--detach"])
             .current_dir(&path)
             .status();
-    };
-    for line in text.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            flush(current.take(), &current_branch);
-            current = Some(PathBuf::from(p));
-            current_branch.clear();
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            current_branch = b.to_string();
-        }
     }
-    flush(current, &current_branch);
 }
 
 /// `key` is the task the slot is being prepared for; it only names the task
@@ -1182,6 +1295,7 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     let _ = std::fs::remove_file(dest.join(crate::checklist::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REVERTED_REL_PATH));
+    let _ = std::fs::remove_file(dest.join(TASK_BRANCH_REL_PATH));
     Ok(())
 }
 
@@ -1297,7 +1411,7 @@ pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
     if let Some(saved) = save_leftovers(dest, &branch)? {
         return Ok(Some(saved));
     }
-    if unpushed_commits(dest, key) == 0 {
+    if unpushed_commits(dest, key, noted_task_branch(dest, key).as_deref()) == 0 {
         return Ok(None);
     }
     let name = leftover_ref_name(dest);
@@ -1588,6 +1702,69 @@ mod tests {
         assert!(!undelivered_work(&wt, "k"), "commit is on another branch");
     }
 
+    #[test]
+    fn a_kept_tree_is_put_back_on_its_named_branch_only_when_nothing_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        let base = git_out(&wt, &["rev-parse", "HEAD"]);
+        git_in(&wt, &["checkout", "-q", "-b", "feature/x"]);
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "tip"]);
+        let tip = git_out(&wt, &["rev-parse", "HEAD"]);
+        // At the tip on the branch: nothing to do.
+        assert!(!align_named_branch(&wt, "feature/x", &tip).unwrap());
+        // Detached behind the tip (another task took the branch): moved.
+        git_in(&wt, &["checkout", "-q", "--detach", &base]);
+        assert!(align_named_branch(&wt, "feature/x", &tip).unwrap());
+        assert_eq!(current_branch(&wt).as_deref(), Some("feature/x"));
+        assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), tip);
+        // On the branch with a commit of its own origin lacks: kept.
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let mine = git_out(&wt, &["rev-parse", "HEAD"]);
+        assert!(!align_named_branch(&wt, "feature/x", &tip).unwrap());
+        assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), mine);
+        // Detached with a commit that is not on the branch: refused.
+        git_in(&wt, &["checkout", "-q", "--detach", &base]);
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        let err = align_named_branch(&wt, "feature/x", &tip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("commits that are not on branch `feature/x`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_noted_task_branch_is_the_tasks_own_and_not_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        ensure_atr_exclude(&wt).unwrap();
+        git_in(&wt, &["checkout", "-q", "-b", "feature/x"]);
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        git_in(&wt, &["add", "new.txt"]);
+        git_in(&wt, &["commit", "-qm", "c"]);
+        // Without the note, feature/x is someone else's branch.
+        assert!(undelivered(&wt, "k").is_none());
+        assert_eq!(tree_facts(&wt, "k").unwrap().unpushed, 0);
+        record_task_branch(&wt, "k", "feature/x").unwrap();
+        assert_eq!(
+            undelivered(&wt, "k"),
+            Some(Undelivered {
+                changed: 0,
+                unpushed: 1
+            })
+        );
+        assert_eq!(tree_facts(&wt, "k").unwrap().unpushed, 1);
+        assert!(!is_dirty(&wt), ".atr/ is excluded");
+        // The note is for task k only.
+        assert!(undelivered(&wt, "other").is_none());
+        // Another local branch with the commit is still delivery elsewhere.
+        git_in(&wt, &["branch", "-q", "kept"]);
+        assert!(undelivered(&wt, "k").is_none());
+    }
+
     fn task_tree(dir: &Path) -> PathBuf {
         let wt = dir.join("claude-0");
         init_sample_repo(&wt).unwrap();
@@ -1784,6 +1961,23 @@ mod tests {
         assert_eq!(u(27, 0), "27 uncommitted files");
         assert_eq!(u(0, 1), "1 unpushed commit");
         assert_eq!(u(1, 3), "1 uncommitted file, 3 unpushed commits");
+    }
+
+    #[test]
+    fn trees_on_branch_reads_worktree_list_porcelain() {
+        let list = "worktree /src/repo\nHEAD aaa\nbranch refs/heads/feature/x\n\n\
+                    worktree /work/repo/k\nHEAD bbb\nbranch refs/heads/atr/k\n\n\
+                    worktree /work/pool/claude-0\nHEAD ccc\ndetached\n\n\
+                    worktree /work/repo/j\nHEAD aaa\nbranch refs/heads/feature/x\n";
+        assert_eq!(
+            trees_on_branch_in(list, "feature/x"),
+            vec![PathBuf::from("/src/repo"), PathBuf::from("/work/repo/j")]
+        );
+        assert_eq!(
+            trees_on_branch_in(list, "atr/k"),
+            vec![PathBuf::from("/work/repo/k")]
+        );
+        assert!(trees_on_branch_in(list, "feature").is_empty());
     }
 
     #[test]

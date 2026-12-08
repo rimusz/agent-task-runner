@@ -21,6 +21,7 @@ fn day_range_bounds(from_day: &str, to_day: &str) -> (String, String) {
 }
 
 impl Db {
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_usage(
         &self,
         run_id: i64,
@@ -49,6 +50,7 @@ impl Db {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_usage_at(
         &self,
         run_id: i64,
@@ -257,6 +259,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_provider_usage(
         &self,
         provider: &str,

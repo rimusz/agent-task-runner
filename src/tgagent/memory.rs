@@ -43,8 +43,9 @@ fn set_mode(path: &Path, mode: u32) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn ensure(cfg: &Config) -> Result<PathBuf> {
+/// Test helper: production paths call `ensure_locked` under their own lock.
+#[cfg(test)]
+pub(crate) fn ensure(cfg: &Config) -> Result<PathBuf> {
     let _g = LOCK.lock().unwrap();
     ensure_locked(cfg)
 }
@@ -740,8 +741,8 @@ enum DigestTier {
 
 /// Produce a compact digest of read-only markdown files (plain files,
 /// directories, or `*.md` globs) that strictly fits inside `budget` chars.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compact_digest(entries: &[PathBuf], budget: usize) -> String {
+#[cfg(test)]
+fn compact_digest(entries: &[PathBuf], budget: usize) -> String {
     if budget == 0 {
         return String::new();
     }

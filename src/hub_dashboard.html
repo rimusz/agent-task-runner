@@ -508,16 +508,29 @@ function machine(w) {
 // Work tabs. The tab, the 7/30 day range and the filters are kept between
 // refreshes. The helpers below take the data and a state and return rows, so
 // they hold no page state of their own.
+// BEGIN work helpers (pure; tested under node by src/hub/dash/tests.rs)
 const TABS = [
   ["running", "Running", "Nothing is running."],
   ["waiting", "Waiting", "Nothing is waiting."],
   ["held", "Held", "Nothing is on hold."],
   ["failed", "Failed", "Nothing failed in this period."],
-  ["done", "Done today", "Nothing has finished today yet."],
+  ["done", "Done", "Nothing finished in this range."],
 ];
 const work = {tab: "running", days: 7, machine: "", provider: "", repo: ""};
 function tabGroup(t, tab, days) {
   return t[tab === "failed" ? "failed_" + (days === 30 ? 30 : 7) + "d" : tab] || {rows: [], total: 0};
+}
+// Done follows the usage range picker (#345): the hub lists what finished in
+// the range it was asked for, and says which (`short`, `range`).
+function tabLabel(t, key, title, days) {
+  if (key === "failed") return "Failed · " + days + " d";
+  const s = key === "done" && (t.done || {}).short;
+  return s ? title + " · " + s : title;
+}
+function emptyText(t, key) {
+  const r = key === "done" && (t.done || {}).range;
+  if (r) return "Nothing finished in the chosen range (" + r + ").";
+  return (TABS.find(x => x[0] === key) || [])[2];
 }
 function providerName(r) { return String(r.provider || "").split(" / ")[0]; }
 function matches(r, f) {
@@ -528,6 +541,7 @@ function matches(r, f) {
 function workRows(t, st) {
   return (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
 }
+// END work helpers
 function filterValues(t, field) {
   const seen = new Set();
   TABS.forEach(([k]) => (tabGroup(t, k, 30).rows || []).forEach(r => {
@@ -554,14 +568,14 @@ function workRow(r) {
 function tasks(t) {
   const tabs = TABS.map(([key, title]) => {
     const g = tabGroup(t, key, work.days);
-    const label = key === "failed" ? "Failed · " + work.days + " d" : title;
+    const label = tabLabel(t, key, title, work.days);
     return '<button type="button" role="tab" data-tab="' + key + '" aria-selected="' + (work.tab === key) + '">' +
       esc(label) + '<span class="count">' + (g.total || 0) + "</span></button>";
   }).join("");
   const g = tabGroup(t, work.tab, work.days);
   const rows = workRows(t, work);
   const hidden = (g.total || 0) - (g.rows || []).length;
-  const none = (TABS.find(x => x[0] === work.tab) || [])[2];
+  const none = emptyText(t, work.tab);
   const days = '<button type="button" data-days="' + (work.days === 7 ? 30 : 7) + '" title="Failed tasks reach back 7 or 30 days">' +
     "Failed: " + work.days + " days</button>";
   return '<div class="bar"><div class="tabs" role="tablist">' + tabs + "</div>" +
@@ -574,7 +588,7 @@ function tasks(t) {
         esc(work.tab === "failed" ? "Failed" : work.tab === "done" ? "Finished" : work.tab === "running" ? "For" : "Waiting") +
         "</th><th>Reason</th></tr></thead><tbody>" + rows.map(workRow).join("") + "</tbody></table></div>"
       : '<div class="empty">' + esc(none) + "</div>") +
-    (hidden > 0 ? '<div class="more">and ' + hidden + " more</div>" : "");
+    (hidden > 0 ? '<div class="more">and ' + hidden + (work.tab === "done" ? " more that finished earlier in this range" : " more") + "</div>" : "");
 }
 
 // BEGIN usage helpers (pure; tested under node by src/hub/dash/tests.rs)
