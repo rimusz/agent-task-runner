@@ -27,13 +27,9 @@ pub async fn check_version(p: &Provider) -> VersionCheck {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let result = timeout(
-        Duration::from_secs(10),
-        crate::util::output_retry_busy(&mut cmd),
-    )
-    .await;
+    let result = crate::util::output_retry_busy_timeout(&mut cmd, Duration::from_secs(10)).await;
     match result {
-        Ok(Ok(out)) => {
+        Ok(out) => {
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -50,7 +46,15 @@ pub async fn check_version(p: &Provider) -> VersionCheck {
                 keychain_locked,
             }
         }
-        Ok(Err(e)) => {
+        Err(e) if e.downcast_ref::<crate::util::TimedOut>().is_some() => VersionCheck {
+            name: p.name.clone(),
+            cli: p.cli.clone(),
+            ok_path: true,
+            version_text: None,
+            error: Some("version check timed out".into()),
+            keychain_locked: false,
+        },
+        Err(e) => {
             let keychain_locked = looks_like_keychain_lock(&e.to_string());
             VersionCheck {
                 name: p.name.clone(),
@@ -65,14 +69,6 @@ pub async fn check_version(p: &Provider) -> VersionCheck {
                 keychain_locked,
             }
         }
-        Err(_) => VersionCheck {
-            name: p.name.clone(),
-            cli: p.cli.clone(),
-            ok_path: true,
-            version_text: None,
-            error: Some("version check timed out".into()),
-            keychain_locked: false,
-        },
     }
 }
 
