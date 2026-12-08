@@ -355,21 +355,43 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| task::title_from_prompt(body));
-    let (workspace_kind, repo_path, allow_empty) = task::resolve_intake_workspace(
-        spec.dir.as_deref(),
-        spec.repo.as_deref(),
-        spec.workspace.as_deref(),
-        |r| {
-            cfg.resolve_repo_filter(r)
-                .map(|e| e.path.display().to_string())
-        },
-    )
-    .map_err(|e| CreateError::BadRequest(e.to_string()))?;
+    // A key that names a stored task makes this a follow-up (#337): what the
+    // request does not name (output, workspace) stays as the task has it.
+    let existing = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => shared.db.get_task(k).map_err(CreateError::Internal)?,
+        None => None,
+    };
+    let named = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let keeps_workspace =
+        existing.is_some() && !named(&spec.dir) && !named(&spec.repo) && !named(&spec.workspace);
+    let keeps_output = existing.is_some() && !named(&spec.output);
+    let (workspace_kind, repo_path, allow_empty) =
+        match existing.as_ref().filter(|_| keeps_workspace) {
+            Some(t) => (
+                WorkspaceKind::parse(&t.workspace_kind).unwrap_or(WorkspaceKind::None),
+                None,
+                false,
+            ),
+            None => task::resolve_intake_workspace(
+                spec.dir.as_deref(),
+                spec.repo.as_deref(),
+                spec.workspace.as_deref(),
+                |r| {
+                    cfg.resolve_repo_filter(r)
+                        .map(|e| e.path.display().to_string())
+                },
+            )
+            .map_err(|e| CreateError::BadRequest(e.to_string()))?,
+        };
     let output_kind = match spec.output.as_deref() {
+        _ if keeps_output => existing
+            .as_ref()
+            .and_then(|t| OutputKind::parse(&t.output_kind).ok())
+            .unwrap_or(OutputKind::Reply),
         Some(o) => OutputKind::parse(o).map_err(|e| CreateError::BadRequest(e.to_string()))?,
         None => OutputKind::Reply,
     };
-    if output_kind.needs_git() && workspace_kind != WorkspaceKind::Git {
+    if !keeps_output && output_kind.needs_git() && workspace_kind != WorkspaceKind::Git {
         return Err(CreateError::BadRequest(format!(
             "output {} needs a git workspace",
             output_kind.as_str()
@@ -450,8 +472,8 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         spec.shadow,
         spec.tests_ok,
         SubmitOpts {
-            workspace_kind: Some(workspace_kind.as_str().into()),
-            output_kind: Some(output_kind.as_str().into()),
+            workspace_kind: (!keeps_workspace).then(|| workspace_kind.as_str().into()),
+            output_kind: (!keeps_output).then(|| output_kind.as_str().into()),
             output_spec,
             source_kind: Some(spec.source_kind.clone()),
             title: Some(title.clone()),
@@ -913,6 +935,44 @@ cli = "/bin/true"
             other => panic!("{other:?}"),
         }
         assert_eq!(s.db.list_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_on_an_existing_key_keeps_its_output_unless_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path());
+        let mut first = spec("fix it");
+        first.key = Some("lane-1".into());
+        first.workspace = Some("git".into());
+        first.output = Some("pr".into());
+        create(&s, first).unwrap();
+
+        let mut follow_up = spec("one more thing");
+        follow_up.key = Some("lane-1".into());
+        follow_up.workspace = None;
+        follow_up.output = None;
+        let out = create(&s, follow_up).unwrap();
+        assert_eq!(out.output, "pr");
+        assert_eq!(out.workspace, "git");
+        let t = s.db.get_task("lane-1").unwrap().unwrap();
+        assert_eq!(t.output_kind, "pr");
+        assert_eq!(t.workspace_kind, "git");
+
+        let mut switch = spec("push a branch instead");
+        switch.key = Some("lane-1".into());
+        switch.workspace = None;
+        switch.output = Some("branch".into());
+        assert_eq!(create(&s, switch).unwrap().output, "branch");
+        assert_eq!(
+            s.db.get_task("lane-1").unwrap().unwrap().output_kind,
+            "branch"
+        );
+
+        let mut fresh = spec("what is 2+2?");
+        fresh.key = Some("q-1".into());
+        fresh.workspace = None;
+        fresh.output = None;
+        assert_eq!(create(&s, fresh).unwrap().output, "reply");
     }
 
     #[test]
