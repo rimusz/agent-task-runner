@@ -360,13 +360,16 @@ pub(super) async fn run_claimed_with_proof_timings(
         worktree::record_task_branch(&wt, &key, &t.branch)?;
         // A kept tree may have been detached by another task on the branch,
         // or be behind what was pushed since: back on the branch at the tip.
-        if let Some(tip) = branch_tip.as_deref().filter(|_| !fresh_tree) {
-            if worktree::align_named_branch(&wt, &t.branch, tip)? {
-                if let Err(e) = worktree::record_proof_start(&repo, &key, tip) {
-                    tracing::warn!(task = %key, "could not record the start commit: {e:#}");
-                }
+        if let Some(tip) = branch_tip.as_deref() {
+            if !fresh_tree && worktree::align_named_branch(&wt, &t.branch, tip)? {
                 tracing::info!(task = %key, branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
             }
+            // Every run starts at the tip it fetched: what earlier turns
+            // pushed is on origin and not this run's work (no-op, delivery,
+            // protect_tests). Without the note they would count, so a
+            // failure here fails the run.
+            worktree::record_proof_start(&repo, &key, tip)
+                .map_err(|e| e.context("record the start commit of the named branch"))?;
         }
     }
     drop(tree_gate);
@@ -1707,7 +1710,11 @@ fn claim_named_branch(
             continue;
         }
         let at = other.display();
-        if !roots.iter().any(|r| other.starts_with(r)) {
+        let real = other.canonicalize().unwrap_or_else(|_| other.clone());
+        if !roots
+            .iter()
+            .any(|r| other.starts_with(r) || real.starts_with(r))
+        {
             anyhow::bail!(
                 "branch `{branch}` is checked out at {at}; atr does not take a branch from a checkout it did not make"
             );

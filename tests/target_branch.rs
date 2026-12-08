@@ -902,3 +902,119 @@ async fn two_tasks_claiming_the_branch_at_once_in_a_pool_one_wins() {
 async fn two_tasks_claiming_the_branch_at_once_per_task_one_wins() {
     two_tasks_claim_the_branch_at_once(false).await;
 }
+
+/// Review of #335: follow-ups on the same kept tree, already at the tip of
+/// the branch. Each run starts at the tip it fetched, so the previous
+/// turn's commits are not this run's work: test edits of an earlier turn
+/// are not `tests_modified` now, and a turn that changes nothing is a no-op.
+#[tokio::test]
+async fn follow_ups_on_a_tree_at_the_tip_count_only_their_own_commits() {
+    let (h, remote, _) = harness(false).await;
+    let path = h.shared.config_path.clone();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n[gc]\non_task_end = \"off\"\n");
+    std::fs::write(&path, text).unwrap();
+    h.shared.reload().unwrap();
+    h.patient(common::Stall::Never);
+    // The pull request branch has a passing test.
+    git(&h.repo, &["fetch", "-q", "origin"]);
+    git(
+        &h.repo,
+        &["checkout", "-q", "-b", BRANCH, &format!("origin/{BRANCH}")],
+    );
+    std::fs::create_dir_all(h.repo.join("tests")).unwrap();
+    std::fs::write(h.repo.join("tests/check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git(&h.repo, &["add", "tests/check.sh"]);
+    git(&h.repo, &["commit", "-q", "-m", "test"]);
+    git(&h.repo, &["push", "-q", "origin", BRANCH]);
+    git(&h.repo, &["checkout", "-q", "main"]);
+    git(&h.repo, &["branch", "-q", "-D", BRANCH]);
+    let verify = |protect: bool| {
+        let mut cfg = h.shared.config.write().unwrap();
+        cfg.verify.enabled = true;
+        cfg.verify.protect_tests = protect;
+        cfg.verify.only_listed_repos = false;
+        cfg.verify.max_retries = 0;
+        cfg.verify.timeout = std::time::Duration::from_secs(30);
+        cfg.verify.commands = vec!["sh tests/check.sh".into()];
+    };
+    let behave = |b: &str| std::fs::write(h.fake_dir.join("claude.behavior"), b).unwrap();
+    let repo = h.repo.display().to_string();
+    let follow_up = |body: &str| {
+        h.shared
+            .submit_with(
+                "repo-450",
+                body,
+                "test",
+                Some(&repo),
+                None,
+                false,
+                false,
+                atr::SubmitOpts::default(),
+            )
+            .unwrap();
+    };
+    let turn_done = |n: usize| {
+        move |h: &Harness| {
+            h.shared
+                .db
+                .list_runs(Some("repo-450"))
+                .is_ok_and(|r| r.len() == n && r.iter().all(|r| r.outcome.is_some()))
+                && h.shared
+                    .db
+                    .get_task("repo-450")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.status != "running" && t.status != "queued")
+                && !h.shared.inflight.lock().unwrap().contains_key("repo-450")
+        }
+    };
+    let last_outcome = |h: &Harness| {
+        h.shared
+            .db
+            .list_runs(Some("repo-450"))
+            .unwrap()
+            .last()
+            .and_then(|r| r.outcome.clone())
+            .unwrap_or_default()
+    };
+
+    // Turn 1 edits the test (allowed: protect_tests is off) and pushes.
+    verify(false);
+    behave("weaken_tests");
+    submit(&h, "repo-450", "branch", BRANCH, "");
+    let t = settled(&h, "repo-450", "waiting").await;
+    let wt = PathBuf::from(t.worktree.unwrap());
+    let after_1 = git(&remote, &["rev-parse", BRANCH]);
+    assert!(
+        git(&remote, &["show", &format!("{BRANCH}:tests/check.sh")]).contains("AGENT"),
+        "turn 1 pushed its test edit"
+    );
+
+    // Turn 2 on the same tree, at the tip: it edits other files only.
+    verify(true);
+    behave("edit_success");
+    follow_up("# Two\n\nedit the notes");
+    h.wait_until("repo-450", common::PATIENT_MS, turn_done(2))
+        .await;
+    assert_eq!(
+        last_outcome(&h),
+        "success",
+        "turn 1's test edit is not turn 2's"
+    );
+    let t = h.shared.db.get_task("repo-450").unwrap().unwrap();
+    assert_eq!(t.status, "waiting", "{}", t.result_text);
+    assert_eq!(PathBuf::from(t.worktree.unwrap()), wt, "the same tree");
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        after_1
+    );
+
+    // Turn 3 changes nothing: a no-op, not "passed" on earlier commits.
+    behave("success");
+    follow_up("# Three\n\nlook again");
+    h.wait_until("repo-450", common::PATIENT_MS, turn_done(3))
+        .await;
+    let t = h.shared.db.get_task("repo-450").unwrap().unwrap();
+    assert_eq!(last_outcome(&h), "no_op", "{} {}", t.status, t.result_text);
+}

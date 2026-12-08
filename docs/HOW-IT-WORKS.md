@@ -728,8 +728,9 @@ A task added with `atr add --branch <name>` (#302) works on that existing
 branch of `origin`, not on `<worktree_branch_prefix>/<key>`. When the tree is
 made, atr fetches the branch and starts the tree at its tip (a branch that is
 gone fails the task; one that is checked out in a checkout atr did not make is
-left alone and the task fails). That tip is the task's start commit: the
-no-op and delivery checks and `protect_tests` count only commits past it.
+left alone and the task fails). The tip fetched for a run is that run's start
+commit, on every run (a follow-up too): the no-op and delivery checks and
+`protect_tests` count only commits past it, not what earlier turns pushed.
 Delivery pushes to the branch, which updates its open pull request; with
 `--output pr` atr records that pull request, and opens a new one against
 `--base` only when the branch has none. A rejected push records no pull
