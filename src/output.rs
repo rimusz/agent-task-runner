@@ -143,6 +143,10 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
     if task.shadow {
         return Ok(());
     }
+    // A proof lane's PASS / FLAKY / FAIL for the hub's `atr/ios` and
+    // `atr/android` statuses (#356), check-only or not.
+    let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    crate::lane_verdict::note_proof(shared, &task, text);
     if task.check_only {
         return Ok(());
     }
@@ -2242,6 +2246,37 @@ cli = "/bin/true"
             "no second comment: {calls}"
         );
         assert!(calls.contains(": CHANGES"), "{calls}");
+    }
+
+    #[test]
+    fn a_finished_lane_records_its_verdict_for_the_hub() {
+        let e = env();
+        let sha = crate::worktree::resolve_commit(&e.repo, "HEAD").unwrap();
+        task(
+            &e,
+            "acme-5-ios",
+            "reply",
+            "",
+            "github",
+            "loops done\nFLAKY 3/5",
+        );
+        crate::worktree::record_proof_start(&e.repo, "acme-5-ios", &sha).unwrap();
+        finalize(&e.shared, "acme-5-ios").unwrap();
+        let all = crate::lane_verdict::all(&e.shared.db);
+        let v = &all["acme-5-ios"];
+        assert_eq!(v["lane"], "ios");
+        assert_eq!(v["sha"], sha.as_str());
+        assert_eq!(v["verdict"], "FLAKY");
+        assert_eq!((v["passes"].as_u64(), v["of"].as_u64()), (Some(3), Some(5)));
+        // A review lane records PASS / CHANGES on the commit it reviewed.
+        let (e, sha) = review_env(|_| "[]".into());
+        finalize(&e.shared, "acme-5-review-cli").unwrap();
+        let all = crate::lane_verdict::all(&e.shared.db);
+        let v = &all["acme-5-review-cli"];
+        assert_eq!(
+            (v["lane"].as_str(), v["verdict"].as_str(), v["sha"].as_str()),
+            (Some("review-cli"), Some("CHANGES"), Some(sha.as_str()))
+        );
     }
 
     #[test]

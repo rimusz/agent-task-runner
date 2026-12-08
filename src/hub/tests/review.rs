@@ -577,3 +577,162 @@ fn a_worker_that_watches_only_one_review_lane_label_is_skipped() {
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert!(r.lanes(47).is_empty());
 }
+
+// ---- commit statuses (#356, part 2) -----------------------------------
+
+fn with_verdict(mut t: Value, v: Value) -> Value {
+    t["verdict"] = v;
+    t
+}
+
+#[test]
+fn a_review_claim_sets_both_review_statuses_pending_on_the_head() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 30, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    for ctx in ["nixer/review-cli", "nixer/review-agy"] {
+        let (state, _) = r.gh.status_of(SHA, ctx).expect(ctx);
+        assert_eq!(state, "pending", "{ctx}");
+    }
+    assert!(r.gh.status_of(SHA, "atr/ios").is_none());
+    // Polled again: no second write of the same state.
+    let n = r.gh.statuses.lock().unwrap().len();
+    r.hub().intake_tick().unwrap();
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.gh.statuses.lock().unwrap().len(), n);
+}
+
+#[test]
+fn each_review_lane_sets_its_status_from_the_worker_s_verdict() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 31, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                with_verdict(
+                    task("nixer-app-31-review-agy", 31, "waiting", "success"),
+                    json!({"lane":"review-agy","sha":SHA,"verdict":"CHANGES"}),
+                ),
+                with_verdict(
+                    task("nixer-app-31-review-cli", 31, "waiting", "success"),
+                    json!({"lane":"review-cli","sha":SHA,"verdict":"PASS"}),
+                ),
+            ],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        r.gh.status_of(SHA, "nixer/review-cli"),
+        Some(("success".into(), "PASS".into()))
+    );
+    assert_eq!(
+        r.gh.status_of(SHA, "nixer/review-agy"),
+        Some(("failure".into(), "CHANGES".into()))
+    );
+}
+
+#[test]
+fn a_review_lane_on_a_worker_that_went_away_is_error_never_failure() {
+    let r = review_rig("retry_once = false");
+    r.gh.pr(REPO, 32, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    r.st.set("mini", None);
+    for _ in 0..MISS_LIMIT {
+        r.hub().outcome_tick().unwrap();
+    }
+    for ctx in ["nixer/review-cli", "nixer/review-agy"] {
+        let (state, desc) = r.gh.status_of(SHA, ctx).expect(ctx);
+        assert_eq!(state, "error", "{ctx}: {desc}");
+        assert!(desc.contains("unreachable"), "{desc}");
+    }
+    assert!(!r
+        .gh
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.state == "failure"));
+}
+
+#[test]
+fn proof_lanes_mirror_pass_and_flaky_into_atr_ios_and_atr_android() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 33, &["atr:go"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.gh.status_of(SHA, "atr/ios").unwrap().0, "pending");
+    assert_eq!(r.gh.status_of(SHA, "atr/android").unwrap().0, "pending");
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![with_verdict(
+                task("nixer-app-33-ios", 33, "waiting", "success"),
+                json!({"lane":"ios","sha":SHA,"verdict":"PASS","passes":5,"of":5}),
+            )],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![with_verdict(
+                task("nixer-app-33-android", 33, "waiting", "success"),
+                json!({"lane":"android","sha":SHA,"verdict":"FLAKY","passes":3,"of":5}),
+            )],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        r.gh.status_of(SHA, "atr/ios"),
+        Some(("success".into(), "PASS 5/5".into()))
+    );
+    assert_eq!(
+        r.gh.status_of(SHA, "atr/android"),
+        Some(("failure".into(), "flaky 3/5".into()))
+    );
+}
+
+#[test]
+fn a_lane_that_ran_on_another_commit_reports_there_and_errors_the_head() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 34, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let other = "1111111111111111111111111111111111111111";
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![with_verdict(
+                task("nixer-app-34-review-cli", 34, "waiting", "success"),
+                json!({"lane":"review-cli","sha":other,"verdict":"PASS"}),
+            )],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        r.gh.status_of(other, "nixer/review-cli").unwrap().0,
+        "success"
+    );
+    let (state, desc) = r.gh.status_of(SHA, "nixer/review-cli").unwrap();
+    assert_eq!(state, "error");
+    assert!(desc.contains("ran on 1111111"), "{desc}");
+}
+
+#[test]
+fn without_review_labels_the_hub_writes_no_status() {
+    let r = rig("");
+    r.gh.pr(REPO, 35, &["atr:go"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-35-ios", 35, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert!(r.gh.statuses.lock().unwrap().is_empty());
+}

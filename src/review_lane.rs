@@ -172,6 +172,18 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     };
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let (verdict, findings) = parse(text);
+    // For the hub's `nixer/review-cli|agy` status, whatever the comment does.
+    crate::lane_verdict::record(
+        shared,
+        &task.key,
+        &crate::lane_verdict::LaneVerdict {
+            lane: lane.to_string(),
+            sha: sha.clone(),
+            verdict: verdict.word().to_string(),
+            passes: None,
+            of: None,
+        },
+    );
     let body = comment_body(lane, &sha, verdict, &findings);
     let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
         .unwrap_or_else(|_| PathBuf::from(&cfg.github.cli));

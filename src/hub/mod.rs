@@ -12,6 +12,7 @@ pub mod placement;
 mod policy;
 pub mod quota_trend;
 pub mod router;
+pub mod statuses;
 
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,16 @@ pub trait GhApi {
     /// One edit: add and remove labels together.
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()>;
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()>;
+    /// One commit status on `sha` (#356): `state` is `pending`, `success`,
+    /// `failure` or `error`. Information only; never a required check.
+    fn set_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()>;
 }
 
 /// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
@@ -1076,6 +1087,7 @@ impl Hub<'_> {
             labels = %chosen_labels.join(","),
             "hub: adopted explicit worker labels"
         );
+        self.status_pending(&lanes);
         Ok(true)
     }
 
@@ -1410,6 +1422,7 @@ impl Hub<'_> {
         let _ = self
             .db
             .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+        self.status_pending(&lanes);
         if hub.audit_comment {
             let what = lanes
                 .iter()
@@ -1635,6 +1648,7 @@ impl Hub<'_> {
                 if let Err(e) = self.on_failure(lane.clone(), &why, fail_kind, &statuses) {
                     tracing::warn!(repo = %lane.repo, issue = lane.issue, "hub lane failure handling failed: {e:#}");
                 }
+                self.status_after_failure(&lane.repo, lane.issue, &lane.lane);
             }
         }
         for (repo, issue) in self.db.hub_unwoken_issues()? {
@@ -1955,11 +1969,13 @@ impl Hub<'_> {
                 }
             }
         };
+        let mut passed = false;
         match outcome {
             LaneOutcome::Pending => {}
             LaneOutcome::Passed(d) => {
                 lane.state = "passed".into();
                 lane.detail = d;
+                passed = true;
             }
             LaneOutcome::Failed(why) => {
                 self.db.hub_update_lane(&lane)?;
@@ -1967,6 +1983,9 @@ impl Hub<'_> {
             }
         }
         self.db.hub_update_lane(&lane)?;
+        if let (true, Some(st)) = (passed, status) {
+            self.status_passed(&lane, st);
+        }
         Ok(None)
     }
 

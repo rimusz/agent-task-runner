@@ -230,6 +230,45 @@ impl GhApi for RealGh<'_> {
         .collect();
         self.run(repo, &args).map(|_| ())
     }
+
+    fn set_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()> {
+        self.run(
+            repo,
+            &gh_status_args(repo, sha, context, state, description),
+        )
+        .map(|_| ())
+    }
+}
+
+/// `gh api repos/<repo>/statuses/<sha>` with the state, context and a
+/// description cut to GitHub's 140 characters.
+pub(super) fn gh_status_args(
+    repo: &str,
+    sha: &str,
+    context: &str,
+    state: &str,
+    description: &str,
+) -> Vec<String> {
+    let description: String = description.chars().take(140).collect();
+    vec![
+        "api".into(),
+        "-X".into(),
+        "POST".into(),
+        format!("repos/{repo}/statuses/{sha}"),
+        "-f".into(),
+        format!("state={state}"),
+        "-f".into(),
+        format!("context={context}"),
+        "-f".into(),
+        format!("description={description}"),
+    ]
 }
 
 pub struct RealStatus {

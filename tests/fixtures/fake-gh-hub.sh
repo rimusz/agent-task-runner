@@ -7,6 +7,9 @@
 #   <state>/<owner>__<repo>/<N>.labels   one label per line
 #   <state>/<owner>__<repo>/<N>.title    optional
 #   <state>/<owner>__<repo>/<N>.state    optional: CLOSED or MERGED (absent = OPEN)
+#   <state>/<owner>__<repo>/<N>.head     optional: a pull request's head commit
+#                                        (absent = a plain issue)
+#   <state>/<owner>__<repo>/statuses/<sha>  commit statuses, one JSON per line
 #   <state>/gh.log                       every invocation
 #   <state>/comments.log                 `issue comment` bodies
 #
@@ -16,6 +19,8 @@
 #   fake-gh-hub.sh close <owner/repo> <N> [merged]   close it, or merge it;
 #                                                    like GitHub, labels stay
 #   fake-gh-hub.sh reopen <owner/repo> <N>
+#   fake-gh-hub.sh head <owner/repo> <N> <sha>      make it a pull request whose
+#                                                    head is <sha> (or move it)
 #   fake-gh-hub.sh show
 #
 # Like gh, `issue list` returns open issues only, and `issue view` reports
@@ -26,6 +31,11 @@
 # `closed`, and a merged one is `closed` with `pull_request.merged_at` set.
 # `api repos/<owner>/<repo>/pulls/<N>` answers for a merged one only; anything
 # else here is an issue, not a pull request, so that is a 404 as on GitHub.
+# `api -X POST repos/<owner>/<repo>/statuses/<sha> -f state=… -f context=…
+# -f description=…` stores a commit status, and `api
+# repos/<owner>/<repo>/commits/<sha>/statuses` lists them newest first, as
+# GitHub does (#356). A pull request (`head` above) is listed by `pr list`
+# with its `headRefOid` and answers `pr view`; `issue list` leaves it out.
 # Every other `api` path (comments, files) answers `[]`.
 set -euo pipefail
 
@@ -115,6 +125,49 @@ if [[ "$cmd" == "close" || "$cmd" == "reopen" ]]; then
   exit 0
 fi
 
+if [[ "$cmd" == "head" ]]; then
+  dir=$(repo_dir "$2")
+  if [[ ! -f "$dir/$3.labels" ]]; then
+    echo "fake-gh-hub: no issue $3" >&2
+    exit 1
+  fi
+  printf '%s' "$4" > "$dir/$3.head"
+  exit 0
+fi
+
+pr_json() {
+  local dir="$1" n="$2" title="pr $2"
+  if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
+  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","headRefOid":"%s","labels":%s}' \
+    "$n" "$title" "$(state_of "$dir" "$n")" "$(cat "$dir/$n.head")" "$(labels_json "$dir/$n.labels")"
+}
+
+if [[ "$cmd" == "pr" && ( "$sub" == "list" || "$sub" == "view" ) ]]; then
+  dir=$(repo_dir "$(flag --repo "$@")")
+  if [[ "$sub" == "view" ]]; then
+    if [[ ! -f "$dir/$3.head" ]]; then
+      echo "fake-gh-hub: no pull request $3" >&2
+      exit 1
+    fi
+    pr_json "$dir" "$3"
+    echo
+    exit 0
+  fi
+  label=$(flag --label "$@")
+  out=""
+  for f in "$dir"/*.labels; do
+    [[ -e "$f" ]] || continue
+    n=$(basename "$f" .labels)
+    [[ -f "$dir/$n.head" ]] || continue
+    if [[ "$(state_of "$dir" "$n")" != "OPEN" ]]; then continue; fi
+    if has_label "$f" "$label"; then
+      out="$out${out:+,}$(pr_json "$dir" "$n")"
+    fi
+  done
+  printf '[%s]\n' "$out"
+  exit 0
+fi
+
 if [[ "$cmd" == "show" ]]; then
   for f in "$STATE"/*/*.labels; do
     [[ -e "$f" ]] || continue
@@ -134,6 +187,8 @@ if [[ "$cmd" == "issue" && "$sub" == "list" ]]; then
     n=$(basename "$f" .labels)
     # gh lists open issues unless asked otherwise; atr always asks for open.
     if [[ "$(state_of "$dir" "$n")" != "OPEN" ]]; then continue; fi
+    # `gh issue list` does not return pull requests.
+    if [[ -f "$dir/$n.head" ]]; then continue; fi
     if has_label "$f" "$label"; then
       out="$out${out:+,}$(issue_json "$dir" "$n")"
     fi
@@ -194,6 +249,39 @@ if [[ "$cmd" == "api" ]]; then
       repos/*|/repos/*) path="${a#/}" ;;
     esac
   done
+  if [[ "$path" =~ ^repos/([^/]+/[^/]+)/statuses/([0-9a-fA-F]+)$ ]]; then
+    dir="$(repo_dir "${BASH_REMATCH[1]}")/statuses"
+    sha="${BASH_REMATCH[2]}"
+    mkdir -p "$dir"
+    state=""; context=""; description=""
+    prev=""
+    for a in "${@:2}"; do
+      if [[ "$prev" == "-f" || "$prev" == "--raw-field" ]]; then
+        case "$a" in
+          state=*) state="${a#state=}" ;;
+          context=*) context="${a#context=}" ;;
+          description=*) description="${a#description=}" ;;
+        esac
+      fi
+      prev="$a"
+    done
+    # A plain JSON string: no quotes or backslashes in a test's description.
+    line=$(printf '{"state":"%s","context":"%s","description":"%s"}' \
+      "$state" "$context" "${description//\"/\'}")
+    printf '%s\n' "$line" >> "$dir/$sha"
+    printf '%s\n' "$line"
+    exit 0
+  fi
+  if [[ "$path" =~ ^repos/([^/]+/[^/]+)/commits/([0-9a-fA-F]+)/statuses$ ]]; then
+    file="$(repo_dir "${BASH_REMATCH[1]}")/statuses/${BASH_REMATCH[2]}"
+    if [[ ! -f "$file" ]]; then
+      echo '[]'
+      exit 0
+    fi
+    # Newest first, like GitHub.
+    printf '[%s]\n' "$(awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$file" | paste -sd, -)"
+    exit 0
+  fi
   if [[ "$path" =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)$ ]]; then
     dir=$(repo_dir "${BASH_REMATCH[1]}")
     what="${BASH_REMATCH[2]}"
@@ -225,12 +313,5 @@ if [[ "$cmd" == "api" ]]; then
   fi
 fi
 
-# Not a pull request: the hub falls back to `issue view`.
-if [[ "$cmd" == "pr" && "$sub" == "view" ]]; then
-  echo "fake-gh-hub: no pull request $3" >&2
-  exit 1
-fi
-
-# `pr list`, any other `api` path (comments, files) and anything else:
-# nothing there.
+# Any other `api` path (comments, files) and anything else: nothing there.
 echo '[]'

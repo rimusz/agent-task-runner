@@ -541,6 +541,7 @@ struct MockGh {
     issues: Mutex<Vec<(String, HubIssue)>>,
     edits: Mutex<Vec<Edit>>,
     comments: Mutex<Vec<String>>,
+    statuses: Mutex<Vec<Status>>,
     fail_edit: Mutex<bool>,
     /// Issues GitHub has merged or closed. Anything else is open.
     not_open: Mutex<HashMap<i64, GhState>>,
@@ -691,6 +692,48 @@ impl GhApi for MockGh {
     fn comment(&self, _: &str, _: i64, body: &str) -> Result<()> {
         self.comments.lock().unwrap().push(body.into());
         Ok(())
+    }
+
+    fn set_status(
+        &self,
+        _: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()> {
+        if *self.fail_edit.lock().unwrap() {
+            anyhow::bail!("boom");
+        }
+        self.statuses.lock().unwrap().push(Status {
+            sha: sha.into(),
+            context: context.into(),
+            state: state.into(),
+            description: description.into(),
+        });
+        Ok(())
+    }
+}
+
+/// One commit status the hub set (#356).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Status {
+    sha: String,
+    context: String,
+    state: String,
+    description: String,
+}
+
+impl MockGh {
+    /// The last state of each context on `sha`, like GitHub's combined view.
+    fn status_of(&self, sha: &str, context: &str) -> Option<(String, String)> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.sha == sha && s.context == context)
+            .map(|s| (s.state.clone(), s.description.clone()))
     }
 }
 

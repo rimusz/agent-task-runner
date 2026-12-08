@@ -922,6 +922,8 @@ impl Shared {
         // What a resting task left undelivered in its worktree, recorded
         // when it finished (#299). One read; no git here.
         let undelivered = crate::output::undelivered_notes(&self.db);
+        // A hub lane's verdict (#356), recorded when its turn ended.
+        let verdicts = crate::lane_verdict::all(&self.db);
         let mut hidden_older_failing = 0usize;
         let mut hidden_older_done = 0usize;
         for t in &tasks {
@@ -990,6 +992,9 @@ impl Shared {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
                 }
+            }
+            if let Some(v) = verdicts.get(&t.key) {
+                val["verdict"] = v.clone();
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);
