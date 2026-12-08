@@ -4,7 +4,16 @@ Releases happen only when you ask for one. A push or merge to `main` just builds
 
 ## Before a release
 
-- The `ci` run on the `main` commit you release must be green. `linux-cross` has a 20 minute cap; when only that job timed out, re-run that job and wait for it.
+- Cut `CHANGELOG.md` for the version you are about to release:
+  1. Rename `## Unreleased` to `## vX.Y.Z (YYYY-MM-DD)` (UTC release date) and add a fresh, empty `## Unreleased` heading above it.
+  2. Check the cut locally:
+
+     ```sh
+     sh contrib/changelog-check.sh --release vX.Y.Z
+     ```
+
+  3. Merge that commit to `main` before triggering the release workflow or pushing the tag. `contrib/release-decide.sh` runs `contrib/changelog-check.sh --release vX.Y.Z` inside `release.yml` and refuses to release when `## Unreleased` still has entries or `## vX.Y.Z (YYYY-MM-DD)` is not the top release section.
+- The `ci` run on the `main` commit you release (including the changelog cut) must be green. `linux-cross` has a 20 minute cap; when only that job timed out, re-run that job and wait for it.
 - A change to the hub, the workers, reports, placement or the service split is worth a rehearsal on real machines first: [runbooks/PRE-RELEASE-HUB-REHEARSAL.md](runbooks/PRE-RELEASE-HUB-REHEARSAL.md). It runs the commit as a temporary hub and temporary workers, never touches the installed atr, and ends with a GO / NO-GO list.
 - After the release, the live hosts are upgraded workers first and the hub last: [hub-and-workers.md](hub-and-workers.md#upgrade-order).
 
@@ -28,4 +37,4 @@ The tag is the version. The build sets `ATR_RELEASE_VERSION` (read by `build.rs`
 ## Rules
 
 - Never force-push or delete `main` or release tags. An existing tag or release is never overwritten; pick the next version instead.
-- `contrib/release-decide.sh` picks the version; its cases are in `tests/release-decide.sh`.
+- `contrib/release-decide.sh` picks the version and checks `CHANGELOG.md` via `contrib/changelog-check.sh`; their cases are in `tests/release-decide.sh` and `tests/changelog-check.sh` (run on every PR by `ci.yml`).

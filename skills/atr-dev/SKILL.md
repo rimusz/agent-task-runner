@@ -48,7 +48,7 @@ atr is a single Rust binary (`atr`, edition 2021, MSRV 1.89) that runs as a long
 | `src/hub/placement.rs` `WaitSay` | hub log volume (#255): `Memo::say_wait` decides what the log says about a wait the hub meets on every intake poll: `Started` / `Changed` / `Reminder` (one per `WAIT_REMIND`, 10 minutes) are INFO, `Quiet` is DEBUG. `Hub::log_wait` (`hub: waiting`) and `Hub::log_cycle_open` (`hub: cycle still open; not claiming again`) go through it; `clear_wait` and `retain_waits` forget a wait that ended. A new per-poll hub line goes through `say_wait` too. Tests: `src/hub/tests/wait_log.rs` (captures the log; `Memo::advance` moves the clock) |
 | `src/hub/placement.rs` `worker_why`, `nobody_can_take` | what a waiting reason says per worker (#306). `wait_reason(views, names, kind)` gives each worker that may take the task one reason from `worker_why`: a worker that is out says its `Avail::Blocked` text, a worker that is up says the condition of `policy::decide` it fails for that kind (`slot_why`: the full cap with free and max from `WorkerView::slots` / `slot_max` and the lanes handed over but not started; `proof_why`: the platform it lacks from `WorkerView::lane_gap`, then slots, then room for one lane only with `two_why`). There is no catch-all: a new rule in `decide` that can leave a free worker out needs its own text here (`NOT_CHOSEN` is what shows otherwise, and `hub::tests::reasons` asserts it never does). `busy (coding)` is a reason for coding work only, `busy (proof lane)` not for research. `nobody_can_take` is per kind: for a proof it is true when one platform has no worker left (every worker out for good or without it), so such a wait starts `NO_TAKER`. A platform is closed with `WorkerView::close_lane(i, LaneGap)` (`view_for` for config and live capability, `Hub::block_unwatched` for a lane label), never by setting `ios` / `android` alone, or the reason has no words for it. `with_gap` keeps `draining` / `disabled` in front of a watch gap (`OPERATOR_STATES`) and lets a passing state give way to it (#253). The dashboard passes the text on and only says `machine` for `worker` (`dash::unplaced_reason`). Tests: `src/hub/tests/reasons.rs` (the wait of nixer-app #399 through a whole intake pass, then one case per reason), `src/hub/dash/tests.rs` |
 | `tests/` | integration tests (`e2e.rs`, `init.rs`, `readme.rs` docs checks, `release_decide.rs`, shell tests, `fixtures/` fake CLIs), `run-isolated.sh` (the cargo runner, see "Test isolation") and `isolation.rs` (its tests) |
-| `contrib/` | service units, `release-decide.sh`, `next-version.sh` |
+| `contrib/` | service units, `release-decide.sh`, `next-version.sh`, `changelog-check.sh` |
 | `src/worker_page.rs` | a worker's own small page (#242): pure `build` over this process's `/status` and the `hub_report::Link`, `render` to HTML with no script and no JSON route; local requests only (`dashboard::is_local`) |
 | `docs/` | user docs (CONFIG, HOW-IT-WORKS, TROUBLESHOOTING, USAGE, INSTALL, DESIGN, RELEASING, …). Hub: `docs/HUB.md` (rules: labels, claim, placement, outcomes, end-wake), `docs/hub-and-workers.md` (operating it), `docs/runbooks/HUB-MIGRATION.md` (move a host to two services), `docs/runbooks/PRE-RELEASE-HUB-REHEARSAL.md` (try an unreleased commit with a temp hub and workers on several machines) |
 | `skills/atr-hub-ops/SKILL.md` | hub operator skill (install, drain, upgrade order, diagnose, rehearsal). Not embedded in the binary and has no copy to keep in sync |
@@ -74,7 +74,8 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all -- --test-threads=4
 cargo test --test readme          # docs checks only (README.md, docs/*.md)
-sh tests/release-decide.sh        # release version rules
+sh tests/release-decide.sh        # release version rules + changelog check
+sh tests/changelog-check.sh       # CHANGELOG.md structure and release-cut cases
 sh tests/skills-sync.sh           # skill copies/symlinks have not drifted
 shellcheck -s sh -S error install.sh contrib/*.sh tests/*.sh
 cargo deny check                  # licenses/advisories (CI: deny job)
@@ -141,6 +142,7 @@ A change under `.github/workflows/` needs a token with the `workflow` scope to p
 ## Release rule
 
 - Release **only when Rimas asks**.
+- Cut `CHANGELOG.md` first (rename `## Unreleased` to `## vX.Y.Z (YYYY-MM-DD)`, add a fresh empty `## Unreleased` above it, verify with `sh contrib/changelog-check.sh --release vX.Y.Z`) and merge to `main`. `contrib/release-decide.sh` enforces this in `release.yml`.
 - Only after the post-merge `ci` run on `main` HEAD has finished **green** (wait for it; do not release while it is running).
 - Then: `gh workflow run release.yml -R rimusz/agent-task-runner --ref main -f bump=patch`, wait for success, confirm the `vX.Y.Z` release.
 - Docs-only changes do not need a release. A merge to `main` never releases by itself. Details: `docs/RELEASING.md`.
