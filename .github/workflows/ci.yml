@@ -45,7 +45,8 @@ jobs:
           # tests/readme.rs checks README.md and docs/*.md.
           readme=$(printf '%s\n' "$files" | grep -E '^(README\.md|docs/)' || true)
           echo "readme=$([ -n "$readme" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          shell=$(printf '%s\n' "$files" | grep -E '\.sh$' || true)
+          # A change to the lint lines themselves (this file) runs shellcheck too.
+          shell=$(printf '%s\n' "$files" | grep -E '(\.sh$)|(^\.github/workflows/ci\.yml$)' || true)
           echo "shell=$([ -n "$shell" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Job timing
         if: always()
