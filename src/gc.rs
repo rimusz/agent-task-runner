@@ -337,7 +337,9 @@ pub fn run_with(
     report.events = db.prune_events(&cutoff(cfg.gc.event_retention), dry_run)?;
     report.runs = db.prune_runs(&cutoff(cfg.gc.run_retention), dry_run)?;
     if !dry_run {
-        let _ = db.expire_lessons(&cutoff(cfg.lessons.ttl));
+        if let Err(e) = db.expire_lessons(&cutoff(cfg.lessons.ttl)) {
+            tracing::warn!("gc could not expire old lessons: {e:#}");
+        }
     }
     if cfg.gc.session_files {
         report.sessions = prune_session_files(cfg, db, home, dry_run)?;
@@ -411,6 +413,12 @@ pub(crate) fn prune_worktrees(
         };
         let dest = PathBuf::from(wt);
         if !dest.exists() {
+            // The tree is gone but the row still names it, e.g. an earlier
+            // pass removed it and its `clear_worktree` failed (#349). Forget
+            // the path so the row heals on this pass.
+            if !dry_run {
+                heal_missing_worktree(db, &t.key, wt);
+            }
             continue;
         }
         if crate::worktree::is_pool_worktree(&dest) {
@@ -448,10 +456,35 @@ pub(crate) fn prune_worktrees(
         if let Err(e) = crate::worktree::remove_worktree(&repo, &dest, force) {
             tracing::warn!(path = %dest.display(), "gc worktree remove: {e:#}");
         } else {
-            let _ = db.clear_worktree(&t.key);
+            clear_worktree_logged(db, &t.key, &dest);
         }
     }
     Ok(())
+}
+
+/// Clear `tasks.worktree` after gc removes a tree, logging any DB error so it
+/// is visible and the next gc pass can heal the row (#349).
+pub(super) fn clear_worktree_logged(db: &Db, key: &str, dest: &Path) {
+    if let Err(e) = db.clear_worktree(key) {
+        tracing::warn!(
+            key = %key,
+            path = %dest.display(),
+            "gc removed the worktree but could not clear tasks.worktree (the next gc pass retries): {e:#}"
+        );
+    }
+}
+
+/// Clear `tasks.worktree` of a resting task whose tree no longer exists.
+fn heal_missing_worktree(db: &Db, key: &str, path: &str) {
+    match db.clear_missing_worktree(key, path) {
+        Ok(true) => {
+            tracing::info!(key = %key, path = %path, "gc cleared tasks.worktree of a worktree that is gone");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(key = %key, path = %path, "gc could not clear tasks.worktree of a worktree that is gone: {e:#}");
+        }
+    }
 }
 
 fn is_done_or_cancelled(status: &str) -> bool {
@@ -675,7 +708,9 @@ fn maybe_daily(shared: &Shared) {
     if shared.db.meta_get("gc_daily").ok().flatten().as_deref() == Some(today.as_str()) {
         return;
     }
-    let _ = shared.db.meta_set("gc_daily", &today);
+    if let Err(e) = shared.db.meta_set("gc_daily", &today) {
+        tracing::warn!(day = %today, "gc could not record daily run marker: {e:#}");
+    }
     match run(shared, false, false, None, None, None) {
         Ok(r) => log_run("gc daily", &r),
         Err(e) => tracing::warn!("daily gc failed: {e:#}"),
@@ -1214,5 +1249,207 @@ cli = "/bin/true"
             "new outside-root path must still be skipped"
         );
         std::mem::forget(dir);
+    }
+
+    #[test]
+    fn heals_missing_worktree_path_and_skips_running_and_held_tasks() {
+        let (dir, shared) = harness();
+        let repo = dir.path().join("repo").display().to_string();
+        let missing = |name: &str| {
+            dir.path()
+                .join("work")
+                .join("repo")
+                .join(name)
+                .display()
+                .to_string()
+        };
+
+        for (key, status) in [
+            ("gone-done", "done"),
+            ("gone-waiting", "waiting"),
+            ("gone-failed", "failed"),
+            ("gone-cancelled", "cancelled"),
+            ("gone-running", "running"),
+            ("gone-queued", "queued"),
+            ("gone-held", "held"),
+            ("gone-attn", "needs_attention"),
+        ] {
+            shared.db.upsert_task(key, &repo, None).unwrap();
+            shared.db.set_worktree(key, &missing(key)).unwrap();
+            shared.db.set_status(key, status).unwrap();
+            shared.db.set_timestamps(key, &old(20), &old(20)).unwrap();
+        }
+
+        // Dry run leaves every tasks.worktree intact.
+        run(&shared, true, false, None, None, None).unwrap();
+        for key in ["gone-done", "gone-waiting", "gone-running", "gone-held"] {
+            assert!(
+                shared.db.get_task(key).unwrap().unwrap().worktree.is_some(),
+                "dry run must not clear {key}"
+            );
+        }
+
+        // Real run heals resting removable tasks and leaves live/kept ones alone.
+        run(&shared, false, false, None, None, None).unwrap();
+        for key in ["gone-done", "gone-waiting", "gone-failed", "gone-cancelled"] {
+            assert_eq!(
+                shared.db.get_task(key).unwrap().unwrap().worktree,
+                None,
+                "missing worktree on {key} should be cleared"
+            );
+        }
+        for key in ["gone-running", "gone-queued", "gone-held", "gone-attn"] {
+            assert_eq!(
+                shared
+                    .db
+                    .get_task(key)
+                    .unwrap()
+                    .unwrap()
+                    .worktree
+                    .as_deref(),
+                Some(missing(key).as_str()),
+                "{key} must keep its worktree"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_missing_worktree_is_race_safe_against_claim_and_path_change() {
+        let (dir, shared) = harness();
+        let repo = dir.path().join("repo").display().to_string();
+        let old_wt = dir.path().join("work/repo/race-1").display().to_string();
+        let new_wt = dir
+            .path()
+            .join("work/repo/race-1-new")
+            .display()
+            .to_string();
+
+        // Claimed concurrently -> status is running, so clear_missing_worktree refuses.
+        shared.db.upsert_task("race-claimed", &repo, None).unwrap();
+        shared.db.set_worktree("race-claimed", &old_wt).unwrap();
+        shared.db.set_status("race-claimed", "waiting").unwrap();
+        assert!(shared.db.claim_task("race-claimed").unwrap());
+        assert!(!shared
+            .db
+            .clear_missing_worktree("race-claimed", &old_wt)
+            .unwrap());
+        assert_eq!(
+            shared
+                .db
+                .get_task("race-claimed")
+                .unwrap()
+                .unwrap()
+                .worktree
+                .as_deref(),
+            Some(old_wt.as_str())
+        );
+
+        // Path updated concurrently -> stale path does not clobber the new path.
+        shared.db.upsert_task("race-moved", &repo, None).unwrap();
+        shared.db.set_worktree("race-moved", &new_wt).unwrap();
+        shared.db.set_status("race-moved", "waiting").unwrap();
+        assert!(!shared
+            .db
+            .clear_missing_worktree("race-moved", &old_wt)
+            .unwrap());
+        assert_eq!(
+            shared
+                .db
+                .get_task("race-moved")
+                .unwrap()
+                .unwrap()
+                .worktree
+                .as_deref(),
+            Some(new_wt.as_str())
+        );
+
+        // Resting row with matching path clears cleanly.
+        assert!(shared
+            .db
+            .clear_missing_worktree("race-moved", &new_wt)
+            .unwrap());
+        assert_eq!(
+            shared.db.get_task("race-moved").unwrap().unwrap().worktree,
+            None
+        );
+    }
+
+    #[test]
+    fn logs_warning_when_clear_worktree_fails_and_heals_on_next_pass() {
+        let (dir, shared) = harness();
+        let repo = dir.path().join("repo");
+        worktree::init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let clean = worktree::ensure_worktree(&repo, &root, "demo-heal", "atr", "main").unwrap();
+
+        shared
+            .db
+            .upsert_task("demo-heal", &repo.display().to_string(), None)
+            .unwrap();
+        shared
+            .db
+            .set_worktree("demo-heal", &clean.display().to_string())
+            .unwrap();
+        shared.db.set_status("demo-heal", "waiting").unwrap();
+        shared
+            .db
+            .set_timestamps("demo-heal", &old(20), &old(20))
+            .unwrap();
+
+        let db_path = dir.path().join("s.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_clear_wt
+             BEFORE UPDATE OF worktree ON tasks
+             WHEN NEW.worktree IS NULL
+             BEGIN
+               SELECT RAISE(ABORT, 'injected clear_worktree failure');
+             END;",
+        )
+        .unwrap();
+
+        // First gc removes the tree from disk, fails clear_worktree, and logs WARN.
+        let (res, logs) =
+            crate::util::warn_logs_of(|| run(&shared, false, false, None, None, None));
+        res.unwrap();
+        assert!(!clean.exists(), "worktree should be removed from disk");
+        assert_eq!(
+            shared
+                .db
+                .get_task("demo-heal")
+                .unwrap()
+                .unwrap()
+                .worktree
+                .as_deref(),
+            Some(clean.to_str().unwrap()),
+            "stale worktree path remains while trigger blocks the clear"
+        );
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("demo-heal"), "{logs}");
+        assert!(logs.contains("injected clear_worktree failure"), "{logs}");
+
+        // Second gc with trigger still active hits !dest.exists() and logs WARN on heal failure.
+        let (res2, logs2) =
+            crate::util::warn_logs_of(|| run(&shared, false, false, None, None, None));
+        res2.unwrap();
+        assert!(logs2.contains("WARN"), "{logs2}");
+        assert!(logs2.contains("demo-heal"), "{logs2}");
+        assert!(logs2.contains("injected clear_worktree failure"), "{logs2}");
+
+        // Once DB writes succeed again, the next gc pass heals tasks.worktree.
+        conn.execute_batch("DROP TRIGGER fail_clear_wt;").unwrap();
+        drop(conn);
+        let (res3, logs3) =
+            crate::util::warn_logs_of(|| run(&shared, false, false, None, None, None));
+        res3.unwrap();
+        assert_eq!(
+            shared.db.get_task("demo-heal").unwrap().unwrap().worktree,
+            None,
+            "next gc pass should heal missing worktree path"
+        );
+        assert!(
+            !logs3.contains("injected clear_worktree failure"),
+            "{logs3}"
+        );
     }
 }

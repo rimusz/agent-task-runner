@@ -192,7 +192,7 @@ pub(super) fn settle(cfg: &Config, db: &Db, key: &str, dry_run: bool) -> Outcome
         Plan::Keep { dest, why } => Outcome::Kept { dest, why },
         Plan::Remove { dest } => match remove_checked(&dest, key, worktree::TreeFacts::delivered) {
             Ok(()) => {
-                let _ = db.clear_worktree(key);
+                super::clear_worktree_logged(db, key, &dest);
                 Outcome::Removed { dest }
             }
             Err(e) => Outcome::Kept {
@@ -202,7 +202,7 @@ pub(super) fn settle(cfg: &Config, db: &Db, key: &str, dry_run: bool) -> Outcome
         },
         Plan::SaveRemove { dest } => match save_then_remove(&dest, key) {
             Ok(leftover) => {
-                let _ = db.clear_worktree(key);
+                super::clear_worktree_logged(db, key, &dest);
                 Outcome::Saved { dest, leftover }
             }
             Err(e) => Outcome::Kept {

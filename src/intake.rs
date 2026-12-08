@@ -459,7 +459,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
 
     if let Err(e) = store_attachments(&cfg.state_db, &key, &spec.files) {
         if let Some(id_key) = spec.idempotency_key.as_deref() {
-            let _ = shared.db.delete_idempotency(id_key);
+            forget_idempotency(&shared.db, id_key, &key);
         }
         return Err(CreateError::BadRequest(e.to_string()));
     }
@@ -505,7 +505,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         Err(e) => {
             remove_attachments(&cfg.state_db, &key);
             if let Some(id_key) = spec.idempotency_key.as_deref() {
-                let _ = shared.db.delete_idempotency(id_key);
+                forget_idempotency(&shared.db, id_key, &key);
             }
             let msg = e.to_string();
             if msg.contains("loop-flows") {
@@ -519,7 +519,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         SubmitOutcome::Queued => "queued",
     };
     if let Some(id_key) = spec.idempotency_key.as_deref() {
-        let _ = shared.db.complete_idempotency(id_key, status);
+        record_idempotency(&shared.db, id_key, &key, status);
     }
     Ok(CreateOut {
         key,
@@ -529,6 +529,33 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         status,
         replayed: false,
     })
+}
+
+/// Drop the idempotency row of a create that failed, so a retry with the
+/// same key starts again. A failed delete is logged (#349): until the row is
+/// gone a retry with that key gets the in-progress answer.
+fn forget_idempotency(db: &crate::db::Db, id_key: &str, key: &str) {
+    if let Err(e) = db.delete_idempotency(id_key) {
+        tracing::warn!(
+            idempotency_key = %id_key,
+            key = %key,
+            "intake could not delete the idempotency row of a failed create; a retry with this key is blocked until it is gone: {e:#}"
+        );
+    }
+}
+
+/// Store the outcome of an accepted create on its idempotency row. A failed
+/// write is logged (#349): the row stays pending, so a retry with the same
+/// key gets the in-progress answer for a task that was accepted.
+fn record_idempotency(db: &crate::db::Db, id_key: &str, key: &str, status: &str) {
+    if let Err(e) = db.complete_idempotency(id_key, status) {
+        tracing::warn!(
+            idempotency_key = %id_key,
+            key = %key,
+            status = %status,
+            "intake could not record the outcome on the idempotency row; a retry with this key may get the in-progress answer: {e:#}"
+        );
+    }
 }
 
 fn replay_if_ready(
@@ -1268,6 +1295,99 @@ cli = "/bin/true"
         assert!(
             victim.join("keep.txt").exists(),
             "victim directory must not be deleted by invalid task key"
+        );
+    }
+
+    #[test]
+    fn logs_warning_when_complete_idempotency_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+        let db_path = crate::util::read_or_recover(&s.config).state_db.clone();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_complete_idem
+             BEFORE UPDATE ON idempotency
+             BEGIN
+               SELECT RAISE(ABORT, 'injected complete_idempotency failure');
+             END;",
+        )
+        .unwrap();
+
+        let (res, logs) = crate::util::warn_logs_of(|| {
+            create(
+                &s,
+                CreateIn {
+                    idempotency_key: Some("idem-complete-err".into()),
+                    ..spec("do the thing")
+                },
+            )
+        });
+        let out = res.expect("create still succeeds even if complete_idempotency fails");
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("idem-complete-err"), "{logs}");
+        assert!(logs.contains(&out.key), "{logs}");
+        assert!(
+            logs.contains("injected complete_idempotency failure"),
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn logs_warning_when_delete_idempotency_fails_on_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+        let db_path = crate::util::read_or_recover(&s.config).state_db.clone();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_delete_idem
+             BEFORE DELETE ON idempotency
+             BEGIN
+               SELECT RAISE(ABORT, 'injected delete_idempotency failure');
+             END;",
+        )
+        .unwrap();
+
+        // Error path 1: submit_with_model fails (unknown loop-flows).
+        let (res1, logs1) = crate::util::warn_logs_of(|| {
+            create(
+                &s,
+                CreateIn {
+                    idempotency_key: Some("idem-submit-err".into()),
+                    loop_flows: Some("nope".into()),
+                    ..spec("x")
+                },
+            )
+        });
+        assert!(res1.is_err());
+        assert!(logs1.contains("WARN"), "{logs1}");
+        assert!(logs1.contains("idem-submit-err"), "{logs1}");
+        assert!(
+            logs1.contains("injected delete_idempotency failure"),
+            "{logs1}"
+        );
+
+        // Error path 2: store_attachments fails (attachments path blocked by a regular file).
+        let attach_root = db_path.parent().unwrap().join("attachments");
+        std::fs::write(&attach_root, b"not a dir").unwrap();
+        let (res2, logs2) = crate::util::warn_logs_of(|| {
+            create(
+                &s,
+                CreateIn {
+                    idempotency_key: Some("idem-attach-err".into()),
+                    files: vec![AttachFile {
+                        name: "note.txt".into(),
+                        bytes: b"hello".to_vec(),
+                    }],
+                    ..spec("x")
+                },
+            )
+        });
+        assert!(res2.is_err());
+        assert!(logs2.contains("WARN"), "{logs2}");
+        assert!(logs2.contains("idem-attach-err"), "{logs2}");
+        assert!(
+            logs2.contains("injected delete_idempotency failure"),
+            "{logs2}"
         );
     }
 }

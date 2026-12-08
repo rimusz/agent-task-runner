@@ -315,7 +315,9 @@ pub fn block_for_task(
     if !cfg.lessons_enabled_for(task) {
         return None;
     }
-    let _ = db.expire_lessons(&cutoff(cfg.lessons.ttl));
+    if let Err(e) = db.expire_lessons(&cutoff(cfg.lessons.ttl)) {
+        tracing::warn!(key = %task.key, "lessons could not expire old lessons: {e:#}");
+    }
     let repo = cfg.task_repo_name(task);
     let lessons = db.list_lessons(Some(&repo)).ok()?;
     render_block(&lessons, cfg.lessons.max_bytes)
@@ -666,7 +668,9 @@ pub async fn reflect(
         return skip(report, "reflect provider over quota");
     }
     let repo = cfg.task_repo_name(&task);
-    let _ = shared.db.expire_lessons(&cutoff(cfg.lessons.ttl));
+    if let Err(e) = shared.db.expire_lessons(&cutoff(cfg.lessons.ttl)) {
+        tracing::warn!(key = %key, "lessons reflect could not expire old lessons: {e:#}");
+    }
 
     let runs = shared.db.list_runs(Some(key)).unwrap_or_default();
     let last = runs.last();
@@ -739,9 +743,7 @@ pub async fn reflect(
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            let _ = shared.db.finish_run(run_id, "failed", None);
-            let _ = shared.db.finish_turn(turn_id, "failed");
-            let _ = shared.db.set_status(&rkey, "failed");
+            record_reflect_failure(&shared.db, &rkey, run_id, turn_id);
             return Err(e);
         }
     };
@@ -777,13 +779,45 @@ pub async fn reflect(
         &texts,
         &mut report,
     )?;
-    let _ = shared.db.insert_event(
+    if let Err(e) = shared.db.insert_event(
         run_id,
         "reflect",
         &serde_json::to_string(&report).unwrap_or_default(),
-    );
+    ) {
+        tracing::warn!(
+            key = %rkey,
+            run_id,
+            "lessons reflect could not record reflect event: {e:#}"
+        );
+    }
     shared.db.set_status(&rkey, "done")?;
     Ok(report)
+}
+
+/// Mark a reflect run, turn, and hidden task failed when `run_cli` itself
+/// errored. A failed DB write is logged (#349): otherwise the run or turn
+/// stays open and the caller only sees the CLI error.
+fn record_reflect_failure(db: &Db, rkey: &str, run_id: i64, turn_id: i64) {
+    if let Err(e) = db.finish_run(run_id, "failed", None) {
+        tracing::warn!(
+            key = %rkey,
+            run_id,
+            "lessons reflect could not finish failed run: {e:#}"
+        );
+    }
+    if let Err(e) = db.finish_turn(turn_id, "failed") {
+        tracing::warn!(
+            key = %rkey,
+            turn_id,
+            "lessons reflect could not finish failed turn: {e:#}"
+        );
+    }
+    if let Err(e) = db.set_status(rkey, "failed") {
+        tracing::warn!(
+            key = %rkey,
+            "lessons reflect could not mark reflect task failed: {e:#}"
+        );
+    }
 }
 
 /// Markdown export for promoting lessons into AGENTS.md by hand.
@@ -1210,5 +1244,73 @@ mod tests {
         assert!(md.contains("- Run npm ci first. (pinned)"));
         assert!(md.contains("evidence: app-7 run 3"));
         assert!(export_markdown("app", &[]).contains("(none)"));
+    }
+
+    #[test]
+    fn record_reflect_failure_logs_db_errors_and_attempts_all_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s.db");
+        let db = Db::open(&db_path).unwrap();
+        let rkey = reflect_key("app-9");
+        db.upsert_task_spec(
+            &rkey,
+            "",
+            None,
+            Some("none"),
+            Some("text"),
+            None,
+            Some("cli"),
+        )
+        .unwrap();
+        db.set_task_role(&rkey, "reflect").unwrap();
+        db.set_status(&rkey, "running").unwrap();
+        let run_id = db.start_run(&rkey, "claude", "sonnet").unwrap();
+        let turn_id = db.start_turn(run_id, &rkey).unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_runs_upd
+             BEFORE UPDATE ON runs
+             BEGIN
+               SELECT RAISE(ABORT, 'injected finish_run failure');
+             END;
+             CREATE TRIGGER fail_turns_upd
+             BEFORE UPDATE ON turns
+             BEGIN
+               SELECT RAISE(ABORT, 'injected finish_turn failure');
+             END;
+             CREATE TRIGGER fail_tasks_upd
+             BEFORE UPDATE ON tasks
+             BEGIN
+               SELECT RAISE(ABORT, 'injected set_status failure');
+             END;",
+        )
+        .unwrap();
+
+        let ((), logs) =
+            crate::util::warn_logs_of(|| record_reflect_failure(&db, &rkey, run_id, turn_id));
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains(&rkey), "{logs}");
+        assert!(logs.contains("injected finish_run failure"), "{logs}");
+        assert!(logs.contains("injected finish_turn failure"), "{logs}");
+        assert!(logs.contains("injected set_status failure"), "{logs}");
+
+        // Once writes work again, all three records transition to failed cleanly.
+        conn.execute_batch(
+            "DROP TRIGGER fail_runs_upd;
+             DROP TRIGGER fail_turns_upd;
+             DROP TRIGGER fail_tasks_upd;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ((), logs_ok) =
+            crate::util::warn_logs_of(|| record_reflect_failure(&db, &rkey, run_id, turn_id));
+        assert!(logs_ok.is_empty(), "expected no warnings, got: {logs_ok}");
+        assert_eq!(db.get_task(&rkey).unwrap().unwrap().status, "failed");
+        let runs = db.list_runs(Some(&rkey)).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome.as_deref(), Some("failed"));
+        assert!(!db.has_open_run(&rkey).unwrap());
     }
 }
