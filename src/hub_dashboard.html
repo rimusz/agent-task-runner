@@ -556,8 +556,8 @@ function matches(r, f) {
 function workRows(t, st) {
   return (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
 }
-// Until a tab is picked, the page opens on Running, or, when nothing runs, on
-// the tab that holds the rows of the first headline problem that has any (#365).
+// The page opens on Running, or, when nothing runs, on the tab that holds the
+// rows of the first headline problem that has any (#365).
 function startTab(t, problems, days) {
   if ((tabGroup(t, "running", days).total || 0) > 0) return "running";
   const p = (problems || []).find(q => q.tab && TABS.some(x => x[0] === q.tab) && (tabGroup(t, q.tab, days).total || 0) > 0);
@@ -804,9 +804,14 @@ function behind(d) {
 }
 
 let lastGood = null, lastTasks = {}, lastData = null;
+// The page picks the opening tab once, on the first data it gets, so a later
+// refresh never moves the view (#365).
 function paintWork() {
   work.days = failedDays(range.period);
-  if (!work.picked) work.tab = startTab(lastTasks, lastData && lastData.overall && lastData.overall.problems, work.days);
+  if (!work.picked && lastData) {
+    work.tab = startTab(lastTasks, lastData.overall && lastData.overall.problems, work.days);
+    work.picked = true;
+  }
   $("tasks").innerHTML = tasks(lastTasks);
 }
 // The range picker (#338) drives the KPIs, the usage section and the Done
