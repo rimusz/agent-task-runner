@@ -587,6 +587,61 @@ pub enum LaneOutcome {
     Pending,
     Passed(String),
     Failed(String),
+    /// A proof lane whose task ended green while its own verdict is
+    /// `NOT PROVEN` or `FLAKY`, or that wrote no verdict line (#362). Final:
+    /// no retry and no move; the lane rests `not_proven`.
+    NotProven(String),
+    /// A proof lane whose verdict is `FAIL` (#362). Final like
+    /// [`LaneOutcome::NotProven`] (the lane ran and the change does not
+    /// work, so a retry or a move proves nothing new); the lane rests `failed`.
+    ProofFailed(String),
+}
+
+/// Lane state of a proof lane that did not prove its change (#362).
+pub const NOT_PROVEN: &str = "not_proven";
+
+/// Whether a lane must carry a verdict to pass (#362): every proof lane (an
+/// `ios`/`android` lane, or a whole-issue lane of kind `proof`).
+pub fn needs_verdict(kind: &str, lane: Option<&str>) -> bool {
+    kind == "proof" || lane.is_some_and(|l| !l.is_empty())
+}
+
+/// What a green proof lane's verdict means for the lane, read from the
+/// worker's `/status` row (`verdict`, `verdict_line`). A worker older than
+/// #362 has no `verdict` field at all; a newer one shows null when the
+/// agent wrote no verdict line.
+pub(super) fn verdict_outcome(t: &Value) -> LaneOutcome {
+    let line = t
+        .get("verdict_line")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let word = match t.get("verdict") {
+        None => {
+            return LaneOutcome::NotProven(
+                "no verdict: the worker reports none (its atr is older than the lane verdict \
+                 rule; upgrade it)"
+                    .into(),
+            )
+        }
+        Some(v) => v.as_str().and_then(crate::lane_verdict::Verdict::from_word),
+    };
+    let shown = |v: crate::lane_verdict::Verdict| {
+        if line.is_empty() {
+            format!("VERDICT: {}", v.as_str())
+        } else {
+            line.to_string()
+        }
+    };
+    use crate::lane_verdict::Verdict;
+    match word {
+        Some(Verdict::Pass) => LaneOutcome::Passed(shown(Verdict::Pass)),
+        Some(Verdict::Fail) => LaneOutcome::ProofFailed(shown(Verdict::Fail)),
+        Some(v) => LaneOutcome::NotProven(shown(v)),
+        None => LaneOutcome::NotProven(
+            "no verdict: the lane's final message has no VERDICT line".into(),
+        ),
+    }
 }
 
 /// How a green run that delivered nothing is named, on a worker (the first
@@ -771,6 +826,8 @@ pub fn lane_outcome_kind(
                 LaneOutcome::Failed(line(outcome))
             } else if let Some(gap) = (kind == "coding").then(|| coding_gap(t)).flatten() {
                 LaneOutcome::Failed(format!("{NOTHING_DELIVERED}: {gap}"))
+            } else if needs_verdict(kind, lane) {
+                verdict_outcome(t)
             } else {
                 LaneOutcome::Passed(line(status_s))
             }
@@ -824,9 +881,19 @@ pub(super) fn lane_name(l: &HubLane) -> &str {
 
 /// The single end-wake text. Pure.
 pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) -> String {
-    let mut out = format!(
-        "atr-hub: {repo}#{issue} {verdict}\nissue: https://github.com/{repo}/issues/{issue}"
-    );
+    // A cycle that did not pass names the lanes that did not (#362).
+    let short: Vec<String> = lanes
+        .iter()
+        .filter(|l| verdict != "passed" && l.state != "passed")
+        .map(|l| format!("{} {}", lane_name(l), l.state))
+        .collect();
+    let head = if short.is_empty() {
+        verdict.to_string()
+    } else {
+        format!("{verdict} ({})", short.join(", "))
+    };
+    let mut out =
+        format!("atr-hub: {repo}#{issue} {head}\nissue: https://github.com/{repo}/issues/{issue}");
     for l in lanes {
         let key = if l.task_key.is_empty() {
             String::new()
@@ -849,7 +916,8 @@ pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) ->
 }
 
 /// `failed` when any lane has finally failed. `expired` when any lane hit
-/// `[hub] cycle_max_age`. `passed` when every lane passed.
+/// `[hub] cycle_max_age`. `passed` when every lane passed, `not_proven` when
+/// every lane ended and at least one proof lane did not prove its change.
 /// A proof issue (any non-empty lane, or `kind = proof`) passes only once both
 /// `ios` and `android` rows exist, so one observed success cannot wake before
 /// the other lane has been seen. A fail or expiry does not wait for the sibling.
@@ -873,7 +941,15 @@ pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
             return None;
         }
     }
-    if lanes.iter().all(|l| l.state == "passed") {
+    // A lane that did not prove its change ends the cycle `not_proven` once
+    // every lane has ended (#362); it never reads as passed.
+    if lanes
+        .iter()
+        .all(|l| l.state == "passed" || l.state == NOT_PROVEN)
+    {
+        if lanes.iter().any(|l| l.state == NOT_PROVEN) {
+            return Some(NOT_PROVEN);
+        }
         return Some("passed");
     }
     None

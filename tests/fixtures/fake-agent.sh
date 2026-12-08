@@ -538,6 +538,10 @@ PY
   assistant)
     TEXT="${ATR_FAKE_ASSISTANT_TEXT:-Add Kimi with the built-in preset (key → shadow.env).
 ATR: /providers disable grok}"
+    # A test's own final message (#362), kept beside its other fake state.
+    if [[ -f "$DIR/assistant.txt" ]]; then
+      TEXT=$(cat "$DIR/assistant.txt")
+    fi
     python3 - "$TEXT" "$sid" <<'PY'
 import json, sys
 text, sid = sys.argv[1], sys.argv[2]

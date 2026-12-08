@@ -1674,6 +1674,32 @@ fn worker_rows(
             ))
         })
         .collect();
+    // #362: a proof lane that ended green without `VERDICT: PASS` did not
+    // pass. Only a row with a `verdict` field (a proof lane on a worker that
+    // reads verdicts) is judged.
+    let proof_miss: HashMap<&str, String> = st
+        .get("tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let verdict = t.get("verdict")?;
+            let key = t.get("key")?.as_str()?;
+            let word = verdict.as_str().unwrap_or("").trim();
+            if word.eq_ignore_ascii_case("PASS") {
+                return None;
+            }
+            let line = clip(s(t, "verdict_line"), 160);
+            let reason = match (word, line.is_empty()) {
+                ("", _) => "not proven: its last message has no verdict".to_string(),
+                (w, true) if w.eq_ignore_ascii_case("FAIL") => "proof failed".to_string(),
+                (w, false) if w.eq_ignore_ascii_case("FAIL") => format!("proof failed: {line}"),
+                (w, true) => format!("not proven: {}", w.to_lowercase()),
+                (_, false) => format!("not proven: {line}"),
+            };
+            Some((key, reason))
+        })
+        .collect();
     let name_of = |key: &str| {
         issue_names
             .get(key)
@@ -1709,7 +1735,22 @@ fn worker_rows(
             let status = s(t, "status");
             let why = clip(s(t, "why"), 160);
             let mut recent_failure = false;
+            let missed = (bucket == Bucket::Done)
+                .then(|| proof_miss.get(key))
+                .flatten();
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {
+                // A proof lane that did not pass is listed with the failures.
+                Bucket::Done if missed.is_some() => {
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[1] * 86_400) {
+                        continue;
+                    }
+                    recent_failure = at.is_none_or(|a| when.recent(a));
+                    (
+                        &mut out.failed,
+                        missed.cloned().unwrap_or_default(),
+                        at.map(|a| when.ago(a)).unwrap_or_default(),
+                    )
+                }
                 Bucket::Running => {
                     let since = t
                         .get("elapsed_s")
@@ -2029,9 +2070,15 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 }
                 out.waiting.push(row(reason, since));
             }
-            "failed" | "expired" if created.is_some_and(|c| when.recent(c)) => {
+            "failed" | "expired" | "not_proven" if created.is_some_and(|c| when.recent(c)) => {
                 let d = l.detail.trim();
-                let reason = if d.contains("no ack") {
+                let reason = if l.state == super::policy::NOT_PROVEN {
+                    if d.is_empty() {
+                        "not proven".to_string()
+                    } else {
+                        format!("not proven: {}", clip(d, 160))
+                    }
+                } else if d.contains("no ack") {
                     "no machine started it in time; the hub gave it back".to_string()
                 } else if d.contains("unreachable") {
                     format!("{} stopped answering while it had this task", l.worker)

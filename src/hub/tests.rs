@@ -5,6 +5,7 @@ use std::sync::Mutex;
 mod closed;
 mod delivery;
 mod reasons;
+mod verdict;
 mod wait_log;
 
 // ---- pure decisions -------------------------------------------------
@@ -177,17 +178,30 @@ fn status(running: &[&str], tasks: Vec<Value>) -> Value {
     })
 }
 
+/// A worker task row. A resting one says `VERDICT: PASS`, as a proof lane on
+/// a current worker does (#362); tests of the verdict rule set their own.
 fn task(key: &str, issue: i64, st: &str, outcome: &str) -> Value {
-    json!({"key": key, "issue": issue, "repo": "nixer-app", "role": "worker",
-           "parent": null, "status": st, "last_outcome": outcome, "why": ""})
+    let mut t = json!({"key": key, "issue": issue, "repo": "nixer-app", "role": "worker",
+           "parent": null, "status": st, "last_outcome": outcome, "why": ""});
+    pass_verdict(&mut t);
+    t
+}
+
+fn pass_verdict(t: &mut Value) {
+    if matches!(t["status"].as_str(), Some("done" | "waiting")) {
+        t["verdict"] = json!("PASS");
+        t["verdict_line"] = json!("VERDICT: PASS");
+    }
 }
 
 /// A dispatcher key: null issue, repo as the worker reports it, no `updated`
 /// unless the caller sets it. This is the shape atr 0.1.69 puts on `/status`.
 fn cli_task(key: &str, repo: &str, st: &str, outcome: &str) -> Value {
-    json!({"key": key, "issue": null, "repo": repo, "role": "worker",
+    let mut t = json!({"key": key, "issue": null, "repo": repo, "role": "worker",
            "parent": null, "status": st, "last_outcome": outcome, "why": "",
-           "retry_next_at": ""})
+           "retry_next_at": ""});
+    pass_verdict(&mut t);
+    t
 }
 
 #[test]
@@ -1998,6 +2012,7 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
             "role": "worker",
             "status": "done",
             "last_outcome": "success",
+            "verdict": "PASS",
             "updated": "2026-11-30T10:00:00Z"
         }]
     });
@@ -2033,6 +2048,7 @@ fn lane_outcome_since_reads_the_finish_time_not_the_last_write() {
                 "role": "worker",
                 "status": "done",
                 "last_outcome": "success",
+                "verdict": "PASS",
                 "updated": updated,
                 "finished_at": finished_at,
             }]

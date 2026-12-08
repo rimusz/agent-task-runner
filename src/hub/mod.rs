@@ -1663,6 +1663,9 @@ impl Hub<'_> {
                 lane.state = "passed".into();
                 lane.detail = d;
             }
+            // The lane's own verdict (#362): final, no retry and no move.
+            LaneOutcome::NotProven(d) => self.end_on_verdict(&mut lane, policy::NOT_PROVEN, d),
+            LaneOutcome::ProofFailed(d) => self.end_on_verdict(&mut lane, "failed", d),
             LaneOutcome::Failed(why) => {
                 self.db.hub_update_lane(&lane)?;
                 return Ok(Some((lane, why, fail_kind)));
@@ -1670,6 +1673,23 @@ impl Hub<'_> {
         }
         self.db.hub_update_lane(&lane)?;
         Ok(None)
+    }
+
+    /// A proof lane ends on its own verdict (#362): `not_proven` or `failed`,
+    /// final, with no retry and no move (the lane ran; another run proves
+    /// nothing new). The cycle's verdict and end-wake follow from the state.
+    fn end_on_verdict(&self, lane: &mut HubLane, state: &str, detail: String) {
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            lane = %lane_name(lane),
+            worker = %lane.worker,
+            task = %lane.task_key,
+            state,
+            "hub: proof lane did not pass: {detail}"
+        );
+        lane.state = state.into();
+        lane.detail = detail;
     }
 
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
