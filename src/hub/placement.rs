@@ -47,7 +47,8 @@ impl Pending {
     pub fn add_kind(&mut self, kind: &str) {
         match kind {
             "proof" => self.proof += 1,
-            "research" => self.research += 1,
+            // A review lane is as light as research (#356).
+            "research" | "review" => self.research += 1,
             _ => self.coding += 1,
         }
     }
@@ -244,7 +245,8 @@ pub fn constrain(
             Err(r) => v.avail = Avail::Blocked(r),
             Ok(p) => {
                 v.headroom = bucket(p.headroom);
-                if matches!(kind, IntakeKind::Proof) {
+                // Proof and review put both lanes on one worker when it fits two.
+                if matches!(kind, IntakeKind::Proof | IntakeKind::Review) {
                     let two = project(
                         &c,
                         cost,

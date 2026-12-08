@@ -44,6 +44,26 @@ fn a_review_takes_research_slots_on_one_worker_or_two_and_never_a_testing_slot()
 }
 
 #[test]
+fn a_review_needs_room_for_two_projected_tasks_to_put_both_lanes_on_one_worker() {
+    let mut tight = v(Avail::Free, 0);
+    tight.fits_two = false;
+    let d = decide(&IntakeKind::Review, &[tight, v(Avail::Free, 0)]);
+    assert_eq!(
+        lanes_of(&d),
+        vec![(Some("review-cli"), 1), (Some("review-agy"), 1)]
+    );
+}
+
+#[test]
+fn a_review_label_on_a_plain_issue_is_not_claimed() {
+    let r = review_rig("");
+    r.gh.issue(REPO, 26, &["atr:review"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(26).is_empty());
+    assert!(r.gh.edits.lock().unwrap().is_empty());
+}
+
+#[test]
 fn review_labels_are_off_by_default_and_must_be_intake_labels() {
     let r = rig("");
     assert!(r.cfg.hub.review_labels.is_empty());

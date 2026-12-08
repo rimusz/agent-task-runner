@@ -298,7 +298,7 @@ bind = "127.0.0.1"
 # Keep a repo, or a kind of work, on named workers. No entry = every worker.
 # [hub.allowed_workers]
 # "owner/my-repo" = ["mini", "m1"]
-# coding = ["mini"]               # coding, proof or research
+# coding = ["mini"]               # coding, proof, research or review
 #
 # What one task is expected to use, for the load check. Defaults shown.
 # [hub.cost.coding]

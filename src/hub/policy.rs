@@ -370,9 +370,15 @@ fn decide_review(views: &[WorkerView]) -> Decision {
         Avail::ProofBusy => 2,
         Avail::Blocked(_) => 9,
     };
+    // Both lanes on one worker need two research slots and room for two
+    // projected tasks (`fits_two`, as for a proof).
     let ranked_for = |n: u32| {
         let mut idx: Vec<usize> = (0..views.len())
-            .filter(|i| tier(&views[*i]) < 9 && views[*i].slots.fits(SlotNeed::Research, n))
+            .filter(|i| {
+                tier(&views[*i]) < 9
+                    && views[*i].slots.fits(SlotNeed::Research, n)
+                    && (n < 2 || views[*i].fits_two)
+            })
             .collect();
         idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
         idx

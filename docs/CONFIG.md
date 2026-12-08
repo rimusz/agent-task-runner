@@ -1642,7 +1642,7 @@ placement_max_load = 0.85     # per-core limit when a worker does not report its
 
 [hub.allowed_workers]         # absent key = every worker; repo and class lists combine (both must allow)
 "acme/app" = ["mini", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
-coding = ["mini", "m1"]       # class: coding | proof | research
+coding = ["mini", "m1"]       # class: coding | proof | research | review
 
 [hub.cost.coding]             # estimated cost of one task; defaults shown
 cores = 4.0

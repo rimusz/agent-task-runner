@@ -385,6 +385,9 @@ pub(super) async fn run_claimed_with_proof_timings(
     // lane (#356) is read-only: no push from its tree either.
     let hardened =
         task.shadow || task.role == crate::compare::ARM_ROLE || crate::slots::is_review_lane(&task);
+    // Shadow runs and compare arms are compared afterwards; a review lane is
+    // not, so it leaves no `shadow_results` row.
+    let records_shadow = task.shadow || task.role == crate::compare::ARM_ROLE;
     if task.shadow {
         worktree::ensure_shadow_no_push(&wt)?;
     } else if hardened {
@@ -895,7 +898,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &format!("fallback {key} {} (spawn)", provider.name),
                 &task,
             );
-            if hardened {
+            if records_shadow {
                 let _ = crate::shadow::record_after_run(
                     &cfg,
                     &shared.db,
@@ -1218,7 +1221,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         );
     }
 
-    if hardened {
+    if records_shadow {
         let _ = crate::shadow::record_after_run(
             &cfg,
             &shared.db,

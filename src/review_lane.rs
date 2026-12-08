@@ -75,6 +75,12 @@ fn verdict_of_line(line: &str) -> Option<Verdict> {
         .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>'))
         .collect();
     let clean = clean.trim();
+    // A line naming both words quotes the brief ("VERDICT: PASS or
+    // VERDICT: CHANGES"); it is not the answer.
+    let upper = clean.to_ascii_uppercase();
+    if upper.contains("PASS") && upper.contains("CHANGES") {
+        return None;
+    }
     let prefix = crate::hub_config::REVIEW_VERDICT_PREFIX;
     if clean.len() < prefix.len() || !clean[..prefix.len()].eq_ignore_ascii_case(prefix) {
         return None;
@@ -259,6 +265,12 @@ mod tests {
         let (v, f) = parse("verdict: changes\nsrc/x.rs:10 unwrap on None\nVERDICT: PASS");
         assert_eq!(v, Verdict::Changes);
         assert!(f.starts_with("src/x.rs:10"), "{f}");
+        // A quote of the brief is not the answer.
+        let (v, _) =
+            parse("I must answer `VERDICT: PASS` or `VERDICT: CHANGES`.\nVERDICT: CHANGES\nx");
+        assert_eq!(v, Verdict::Changes);
+        let (v, _) = parse("VERDICT: PASS or VERDICT: CHANGES\nVERDICT: PASS");
+        assert_eq!(v, Verdict::Pass);
     }
 
     #[test]

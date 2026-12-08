@@ -2888,6 +2888,38 @@ fn placement_counts_unstarted_hub_lanes_and_heavy_caps() {
 }
 
 #[test]
+fn unstarted_review_lanes_count_as_research_not_coding() {
+    let hub = hub_cfg("");
+    let w = worker("a", "");
+    let lane = |l: &str| HubLane {
+        repo: REPO.into(),
+        issue: 9,
+        kind: "review".into(),
+        lane: l.into(),
+        worker: "a".into(),
+        state: "assigned".into(),
+        ..HubLane::default()
+    };
+    // 6 of 14 cores busy, heavy cap 2: two lanes counted as coding (+8
+    // cores, 2 heavy) would block a coding claim; as research (+1) it fits.
+    let mut st = status_compute(6.0, 14, 30_000);
+    st["host"]["limits"]["max_heavy"] = json!(2);
+    let lanes = [lane("review-cli"), lane("review-agy")];
+    let mut v = vec![view_for(&w, Some(&st), &lanes, (12, 0))];
+    assert_eq!(v[0].pending.research, 2);
+    assert_eq!(v[0].pending.coding, 0);
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        !matches!(&v[0].avail, Avail::Blocked(r) if r.contains("projected load") || r.contains("heavy")),
+        "{v:?}"
+    );
+    // A review fits two lanes on this host.
+    let mut v = vec![view_for(&w, Some(&st), &[], (12, 0))];
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Review, &hub);
+    assert!(v[0].fits_two, "{v:?}");
+}
+
+#[test]
 fn placement_respects_allowed_workers_and_time_windows() {
     let hub = hub_cfg(
         "[hub.allowed_workers]\n\"acme/nixer-app\" = [\"mini\", \"laptop\"]\ncoding = [\"laptop\", \"m1\"]\n",

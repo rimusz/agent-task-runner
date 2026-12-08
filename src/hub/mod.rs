@@ -1120,6 +1120,21 @@ impl Hub<'_> {
         } else {
             return Ok(false);
         };
+        // A review is of a pull request's head: a plain issue has none.
+        if matches!(kind, IntakeKind::Review) && issue.head_sha.trim().is_empty() {
+            if self
+                .db
+                .hub_note(repo, issue.number, "review_not_pr", &intake)
+                .is_ok()
+            {
+                tracing::debug!(
+                    repo,
+                    issue = issue.number,
+                    "hub: review label on an issue, not a pull request; skipped"
+                );
+            }
+            return Ok(false);
+        }
         let (ws, mut views) = self.views(statuses)?;
         let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
         placement::constrain(&mut views, &names, repo, &kind, hub);
