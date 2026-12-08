@@ -83,8 +83,58 @@ pub fn failed_status(lane: &str, detail: &str) -> (&'static str, String) {
     (state, detail.to_string())
 }
 
+/// What `atr doctor` found out about the hub token and commit statuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusWrite {
+    /// The token may write statuses on the repo.
+    Yes,
+    /// GitHub refused: the token cannot write statuses there.
+    No(String),
+    /// No answer that says either way (offline, gh missing).
+    Unknown(String),
+}
+
+/// A commit that cannot exist: a status posted on it is refused with 422
+/// by a token allowed to write statuses, 403/404 by one that is not, and
+/// nothing is ever written.
+const PROBE_SHA: &str = "0000000000000000000000000000000000000000";
+
+/// `gh` arguments of the doctor's status-write probe on `repo`.
+pub fn status_probe_args(repo: &str) -> Vec<String> {
+    super::io::gh_status_args(repo, PROBE_SHA, "atr/doctor", "pending", "atr doctor probe")
+}
+
+/// Read the probe's answer. Pure.
+pub fn read_status_probe(ok: bool, stderr: &str) -> StatusWrite {
+    let err = crate::github_auth::redact_secrets(stderr.trim());
+    let first = err.lines().next().unwrap_or("").to_string();
+    if ok || err.contains("HTTP 422") {
+        StatusWrite::Yes
+    } else if err.contains("HTTP 403") || err.contains("HTTP 404") || err.contains("HTTP 401") {
+        StatusWrite::No(first)
+    } else {
+        StatusWrite::Unknown(first)
+    }
+}
+
+/// Ask GitHub whether the hub's token for `repo` may write commit statuses,
+/// with the same `gh` and token the hub uses. Writes nothing.
+pub fn probe_status_write(cfg: &Config, config_path: &std::path::Path, repo: &str) -> StatusWrite {
+    let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| cfg.github.cli.clone());
+    let mut cmd = std::process::Command::new(&gh);
+    crate::gh_token::apply_std(&mut cmd, cfg, Some(config_path), Some(repo));
+    cmd.args(status_probe_args(repo))
+        .stdin(std::process::Stdio::null());
+    match crate::util::output_with_timeout(&mut cmd, Duration::from_secs(20)) {
+        Ok(out) => read_status_probe(out.status.success(), &String::from_utf8_lossy(&out.stderr)),
+        Err(e) => StatusWrite::Unknown(format!("{e:#}")),
+    }
+}
+
 /// A task's row on a worker's `/status`, by key.
-fn task_row<'a>(st: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn task_row<'a>(st: &'a Value, key: &str) -> Option<&'a Value> {
     st.get("tasks")?
         .as_array()?
         .iter()
@@ -110,11 +160,10 @@ impl Hub<'_> {
         }
         let description: String = description.chars().take(140).collect();
         let sig = format!("{sha} {context} {state} {description}");
-        if self
-            .db
-            .hub_noted(&lane.repo, lane.issue, NOTE_STATUS, &sig)
-            .unwrap_or(false)
-        {
+        // Only a repeat of the last status of this context on this commit is
+        // skipped: `pending` after an `error` (a new claim) is written again.
+        let last = self.last_status(&lane.repo, lane.issue, sha, context);
+        if last.is_some_and(|(s, d)| s == state && d == description) {
             return;
         }
         match self
@@ -123,11 +172,58 @@ impl Hub<'_> {
             .set_status(&lane.repo, sha, context, state, &description)
         {
             Ok(()) => {
-                let _ = self.db.hub_note(&lane.repo, lane.issue, NOTE_STATUS, &sig);
+                let _ = self
+                    .db
+                    .hub_note_latest(&lane.repo, lane.issue, NOTE_STATUS, &sig);
                 tracing::info!(repo = %lane.repo, issue = lane.issue, %context, %state, sha = %short_sha(sha), "hub: commit status");
             }
             Err(e) => {
                 tracing::warn!(repo = %lane.repo, issue = lane.issue, %context, "hub: commit status failed: {e:#}")
+            }
+        }
+    }
+
+    /// The last status this hub wrote for `context` on `sha`, as
+    /// `(state, description)`.
+    pub(super) fn last_status(
+        &self,
+        repo: &str,
+        issue: i64,
+        sha: &str,
+        context: &str,
+    ) -> Option<(String, String)> {
+        let prefix = format!("{} {context} ", sha.trim());
+        self.db
+            .hub_notes_of(repo, issue, NOTE_STATUS)
+            .ok()?
+            .into_iter()
+            .find_map(|sig| {
+                let rest = sig.strip_prefix(&prefix)?;
+                let (state, desc) = rest.split_once(' ').unwrap_or((rest, ""));
+                Some((state.to_string(), desc.to_string()))
+            })
+    }
+
+    /// A new head SHA replaced the cycle of `old` lanes: every status still
+    /// `pending` on the old head becomes `error: superseded`, so the old
+    /// commit does not show a review or proof that will never finish.
+    pub(super) fn status_superseded(&self, old: &[HubLane], new_sha: &str) {
+        if !self.statuses_on() {
+            return;
+        }
+        for l in old {
+            let Some(context) = context_of(&l.lane) else {
+                continue;
+            };
+            let sha = l.head_sha.trim();
+            if sha.is_empty() || sha.eq_ignore_ascii_case(new_sha.trim()) {
+                continue;
+            }
+            if self
+                .last_status(&l.repo, l.issue, sha, context)
+                .is_some_and(|(s, _)| s == "pending")
+            {
+                self.put_status(l, sha, "error", "superseded");
             }
         }
     }
@@ -228,6 +324,31 @@ mod tests {
         );
         assert_eq!(passed_status("ios", Some(&v("FAIL"))).0, "failure");
         assert_eq!(passed_status("ios", None).0, "error");
+    }
+
+    #[test]
+    fn the_status_probe_reads_422_as_allowed_and_403_as_refused() {
+        assert_eq!(
+            read_status_probe(false, "gh: No commit found for SHA: 0000 (HTTP 422)"),
+            StatusWrite::Yes
+        );
+        assert!(matches!(
+            read_status_probe(
+                false,
+                "gh: Resource not accessible by personal access token (HTTP 403)"
+            ),
+            StatusWrite::No(_)
+        ));
+        assert!(matches!(
+            read_status_probe(false, "gh: Not Found (HTTP 404)"),
+            StatusWrite::No(_)
+        ));
+        assert!(matches!(
+            read_status_probe(false, "error connecting to api.github.com"),
+            StatusWrite::Unknown(_)
+        ));
+        let args = status_probe_args("o/r");
+        assert_eq!(args[3], format!("repos/o/r/statuses/{PROBE_SHA}"));
     }
 
     #[test]

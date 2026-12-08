@@ -86,6 +86,14 @@ pub fn record_proof_start(repo: &Path, key: &str, sha: &str) -> Result<()> {
     git_ok(repo, &["update-ref", &proof_start_ref(key), sha])
 }
 
+/// Move a kept read-only tree (a review lane, #356) to `head`: drop what an
+/// earlier run left in it and check out that commit. Ignored files (build
+/// caches) stay. Never used on a tree that may hold work to deliver.
+pub fn reset_read_only_tree(wt: &Path, head: &str) -> Result<()> {
+    git_ok(wt, &["reset", "-q", "--hard", head])?;
+    git_ok(wt, &["clean", "-fdq"])
+}
+
 /// Forget [`record_proof_start`]: the tree was reset to something else.
 pub fn clear_proof_start(repo: &Path, key: &str) {
     let name = proof_start_ref(key);
@@ -2817,6 +2825,32 @@ mod tests {
             "index and worktree must match the proof commit, not develop: {}",
             String::from_utf8_lossy(&dirty.stdout)
         );
+    }
+
+    #[test]
+    fn a_read_only_tree_moves_to_a_new_head_and_drops_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let first = head_sha(&repo);
+        std::fs::write(repo.join("README.md"), "second\n").unwrap();
+        git_in(&repo, &["commit", "-am", "second"]);
+        let second = head_sha(&repo);
+        let wt = ensure_worktree(
+            &repo,
+            &dir.path().join("work"),
+            "acme-7-review-cli",
+            "atr",
+            &first,
+        )
+        .unwrap();
+        assert_eq!(head_sha(&wt), first);
+        std::fs::write(wt.join("README.md"), "edited\n").unwrap();
+        std::fs::write(wt.join("notes.txt"), "scratch\n").unwrap();
+        reset_read_only_tree(&wt, &second).unwrap();
+        assert_eq!(head_sha(&wt), second);
+        assert!(!is_dirty(&wt));
+        assert!(!wt.join("notes.txt").exists());
     }
 
     #[test]

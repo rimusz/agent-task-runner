@@ -523,6 +523,21 @@ impl Db {
         Ok(())
     }
 
+    /// Record a hub note as the newest of its kind: a repeat of an older
+    /// signature moves it to the front of [`Self::hub_notes_of`].
+    pub fn hub_note_latest(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+        )?;
+        conn.execute(
+            "INSERT INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![repo, issue, kind, sig, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     /// When this hub note was last written, if ever.
     pub fn hub_note_at(
         &self,

@@ -1644,6 +1644,9 @@ placement_max_load = 0.85     # per-core limit when a worker does not report its
 "acme/app" = ["mini", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
 coding = ["mini", "m1"]       # class: coding | proof | research | review
 
+[hub.author_agents]           # review end-wake (#356): pull request author's GitHub login -> Tincan agent; others get notify_agent
+"my-bot" = "codex-win"
+
 [hub.cost.coding]             # estimated cost of one task; defaults shown
 cores = 4.0
 memory_mb = 4096
@@ -1665,6 +1668,12 @@ class, a repo that is not in `[hub] repos`, a name that is not a `[[worker]]`,
 or a list with no enabled worker still loads; `atr doctor` (`hub
 allowed_workers`) and `atr worker list` (`allowed: warning: …`) say what is
 wrong. Recipe: [hub-and-workers.md](hub-and-workers.md#keep-a-repo-on-named-workers).
+
+`[hub.author_agents]` (#356) sends the end-wake of a review cycle
+(`review_labels`) to the agent of the pull request's author: key = GitHub
+login (any case), value = Tincan agent name (checked like `notify_agent`).
+An author not listed, and every other cycle, wakes `notify_agent` as before.
+Empty (the default) changes nothing.
 
 Smart router inside the hub (all optional; see [hub-and-workers.md](hub-and-workers.md#smart-router)):
 

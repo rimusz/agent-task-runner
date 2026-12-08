@@ -560,6 +560,7 @@ impl MockGh {
                 title: format!("issue {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
                 head_sha: String::new(),
+                author: String::new(),
             },
         ));
     }
@@ -572,6 +573,7 @@ impl MockGh {
                 title: format!("pr {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
                 head_sha: head_sha.into(),
+                author: "codex-bot".into(),
             },
         ));
     }
@@ -1502,6 +1504,7 @@ fn labelled_list_unions_issues_and_pull_requests() {
             title: "pr".into(),
             labels: vec!["atr:test".into(), "owner:nixer".into()],
             head_sha: "abc1234def5678".into(),
+            ..HubIssue::default()
         },
         HubIssue {
             number: 10,

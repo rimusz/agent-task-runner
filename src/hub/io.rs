@@ -18,6 +18,18 @@ pub(super) struct RawIssue {
     head_sha: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    author: Option<Author>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(super) struct Author {
+    #[serde(default)]
+    login: String,
+}
+
+fn login(a: Option<Author>) -> String {
+    a.map(|a| a.login).unwrap_or_default()
 }
 
 // ------------------------------------------------------------ real world
@@ -57,7 +69,7 @@ impl RealGh<'_> {
 /// not return pull requests (gh 2.103), so intake must ask both and union.
 pub(super) fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
     let fields = if kind == "pr" {
-        "number,title,labels,headRefOid"
+        "number,title,labels,headRefOid,author"
     } else {
         "number,title,labels"
     };
@@ -79,6 +91,7 @@ pub(super) fn parse_hub_issues(raw: &[u8]) -> Result<Vec<HubIssue>> {
             title: r.title,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             head_sha: r.head_sha,
+            author: login(r.author),
         })
         .collect())
 }
@@ -96,6 +109,7 @@ pub(super) fn parse_hub_issue_view(raw: &[u8]) -> Result<Option<HubIssue>> {
         title: r.title,
         labels: r.labels.into_iter().map(|l| l.name).collect(),
         head_sha: r.head_sha,
+        author: login(r.author),
     }))
 }
 
@@ -167,7 +181,7 @@ impl GhApi for RealGh<'_> {
             "--repo",
             repo,
             "--json",
-            "number,title,labels,headRefOid,state",
+            "number,title,labels,headRefOid,state,author",
         ]
         .iter()
         .map(|s| s.to_string())

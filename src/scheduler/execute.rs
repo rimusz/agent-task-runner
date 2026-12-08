@@ -344,6 +344,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                 .map_err(|e| e.context("record the start commit of the named branch"))?;
         }
     }
+    // A review lane (#356) got its kept tree back for a follow-up after a
+    // new push: it reviews the new pull request head, not the old one.
+    if let Some(head) = pr_head.as_deref() {
+        if !fresh_tree
+            && crate::slots::is_review_lane(&task)
+            && worktree::resolve_commit(&wt, "HEAD").as_deref() != Some(head)
+        {
+            worktree::reset_read_only_tree(&wt, head)
+                .map_err(|e| e.context("reset the review tree to the pull request head"))?;
+            fresh_tree = true;
+            tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
+        }
+    }
     drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
         if fresh_tree {

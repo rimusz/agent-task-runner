@@ -18,6 +18,9 @@ pub(crate) struct Issue {
     pub(crate) body: Option<String>,
     #[serde(default)]
     pub(crate) labels: Vec<Label>,
+    /// Head commit of a pull request (`gh pr list`); empty for an issue.
+    #[serde(default, rename = "headRefOid")]
+    pub(crate) head: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,6 +317,9 @@ async fn poll_repo(
                     return Err(e);
                 }
             }
+            if lane_label.is_some() {
+                rerun_review_on_new_head(shared, &key, issue.number, &issue.head, existed)?;
+            }
             if !labels.is_empty() {
                 let _ = shared.db.set_task_labels(&key, &labels.join(","));
             }
@@ -433,23 +439,65 @@ pub fn coding_tasks_stored_as_reply(
 /// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
 /// not return pull requests (gh 2.103+), so worker polling asks both and merges.
 fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
+    // A pull request's head: a review lane reruns on a new one (#356).
+    let fields = if kind == "pr" {
+        "number,title,body,labels,headRefOid"
+    } else {
+        "number,title,body,labels"
+    };
     [
-        kind,
-        "list",
-        "--repo",
-        repo,
-        "--label",
-        label,
-        "--state",
-        "open",
-        "--limit",
-        "50",
-        "--json",
-        "number,title,body,labels",
+        kind, "list", "--repo", repo, "--label", label, "--state", "open", "--limit", "50",
+        "--json", fields,
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect()
+}
+
+/// `meta` key prefix: the pull request head a review lane task was last
+/// asked to review.
+const REVIEW_HEAD_META: &str = "review_head:";
+
+/// A review lane (#356) reviews one head. While its label is on the pull
+/// request (the hub takes it off when the review is done), a new head gets
+/// one follow-up that reviews it again; the run resets the tree to that
+/// head. A new task, or one from before this note existed, only notes the
+/// head it starts at.
+fn rerun_review_on_new_head(
+    shared: &Shared,
+    key: &str,
+    number: i64,
+    head: &str,
+    existed: bool,
+) -> Result<()> {
+    let head = head.trim();
+    if head.is_empty() {
+        return Ok(());
+    }
+    let meta = format!("{REVIEW_HEAD_META}{key}");
+    let last = shared.db.meta_get(&meta)?;
+    if last.as_deref() == Some(head) {
+        return Ok(());
+    }
+    if existed && last.is_some() {
+        let short: String = head.chars().take(12).collect();
+        shared.submit(
+            key,
+            &format!(
+                "The pull request has a new head commit {short}. Your tree is reset to it. \
+                 Review the pull request again at that commit, from scratch, and end with the \
+                 VERDICT line as before."
+            ),
+            "github",
+            None,
+            Some(number),
+            false,
+            false,
+        )?;
+        tracing::info!(task = %key, head = %short, "review lane: new pull request head, reviewing again");
+    }
+    shared.db.meta_set(&meta, head)?;
+    Ok(())
 }
 
 /// Issues first, then PRs. Same number (shared GitHub number space) keeps
@@ -467,6 +515,9 @@ fn merge_issues(issues: Vec<Issue>, prs: Vec<Issue>) -> Vec<Issue> {
                 && pr.body.as_deref().is_some_and(|b| !b.is_empty())
             {
                 existing.body = pr.body;
+            }
+            if existing.head.is_empty() {
+                existing.head = pr.head;
             }
         } else {
             out.push(pr);
@@ -961,6 +1012,46 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
         poll_once(&s).await.unwrap();
         let t = s.db.get_task("acme-5-review-agy").unwrap().unwrap();
         assert!(t.labels.starts_with("atr:review-agy"), "{}", t.labels);
+    }
+
+    #[tokio::test]
+    async fn a_review_lane_reviews_a_new_pull_request_head_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        let pr = |head: &str| {
+            std::fs::write(
+                fake.join("gh-prs.json"),
+                format!(
+                    r#"[{{"number":7,"title":"Fix","body":"b","headRefOid":"{head}","labels":[{{"name":"atr:m1:review-cli"}}]}}]"#
+                ),
+            )
+            .unwrap();
+        };
+        pr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let extra = LANE_EXTRA.replace("atr:m1:android\"", "atr:m1:android,atr:m1:review-cli\"");
+        let s = shared_with_pr_gh(dir.path(), &extra);
+        let key = "acme-7-review-cli";
+        let reruns = |s: &Shared| {
+            s.db.pending_messages(key)
+                .unwrap()
+                .iter()
+                .filter(|m| m.body.contains("new head commit"))
+                .count()
+        };
+        poll_once(&s).await.unwrap();
+        assert!(s.db.get_task(key).unwrap().is_some());
+        poll_once(&s).await.unwrap();
+        assert_eq!(reruns(&s), 0, "same head: no rerun");
+        pr("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        poll_once(&s).await.unwrap();
+        poll_once(&s).await.unwrap();
+        assert_eq!(reruns(&s), 1, "one rerun per new head");
+        let msgs = s.db.pending_messages(key).unwrap();
+        assert!(
+            msgs.iter().any(|m| m.body.contains("bbbbbbbbbbbb")),
+            "{msgs:?}"
+        );
     }
 
     #[tokio::test]
@@ -1476,6 +1567,7 @@ output = "pull-request"
                     name: (*name).into(),
                 })
                 .collect(),
+            head: String::new(),
         }
     }
 
@@ -1503,7 +1595,10 @@ output = "pull-request"
         let pr_args = gh_labelled_list_args("pr", "o/r", "atr:m1:ios");
         assert!(issue_args.starts_with(&["issue".into(), "list".into()]));
         assert!(pr_args.starts_with(&["pr".into(), "list".into()]));
-        for args in [&issue_args, &pr_args] {
+        for (args, fields) in [
+            (&issue_args, "number,title,body,labels"),
+            (&pr_args, "number,title,body,labels,headRefOid"),
+        ] {
             assert_eq!(
                 &args[2..],
                 &[
@@ -1516,7 +1611,7 @@ output = "pull-request"
                     "--limit",
                     "50",
                     "--json",
-                    "number,title,body,labels",
+                    fields,
                 ]
             );
         }
