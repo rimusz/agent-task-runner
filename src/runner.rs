@@ -1479,6 +1479,7 @@ async fn read_grok_usage(cli: &Path, sid: &str) -> Option<UsageNumbers> {
     crate::providers::parse_grok_usage_cli(&v)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_event(
     kind: &str,
     ev: ParsedEvent,
@@ -1549,6 +1550,7 @@ fn apply_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     outcome: &str,
     exit_code: Option<i32>,

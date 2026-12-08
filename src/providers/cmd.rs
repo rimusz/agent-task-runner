@@ -32,6 +32,7 @@ pub fn build_command(
 
 /// `fork_from` is the original Grok session to `-r` when retrying via
 /// `--fork-session -s <new uuid>` so the original is not overwritten.
+#[allow(clippy::too_many_arguments)]
 pub fn build_command_opts(
     p: &Provider,
     worktree: &Path,

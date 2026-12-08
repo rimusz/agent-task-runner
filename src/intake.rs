@@ -68,6 +68,10 @@ pub struct CreateIn {
     /// Pull request number used when deriving touched flows.
     pub pr: Option<u64>,
     pub liveness_paths: Option<Vec<String>>,
+    /// Existing branch of origin to commit on (`atr add --branch`, #302).
+    pub branch: Option<String>,
+    /// Base of a pull request atr opens for `branch` when it has none.
+    pub base: Option<String>,
     pub files: Vec<AttachFile>,
     pub idempotency_key: Option<String>,
     /// MCP uses the watch-repo name as the allocated-key prefix when that
@@ -383,12 +387,15 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             )
             .map_err(|e| CreateError::BadRequest(e.to_string()))?,
         };
+    let names_branch = spec.branch.as_deref().is_some_and(|b| !b.trim().is_empty());
     let output_kind = match spec.output.as_deref() {
         _ if keeps_output => existing
             .as_ref()
             .and_then(|t| OutputKind::parse(&t.output_kind).ok())
             .unwrap_or(OutputKind::Reply),
         Some(o) => OutputKind::parse(o).map_err(|e| CreateError::BadRequest(e.to_string()))?,
+        // Like `atr add --branch`: a named branch is pushed to.
+        None if names_branch => OutputKind::Branch,
         None => OutputKind::Reply,
     };
     // Checked on the pair the task ends up with, a kept output too: a `pr`
@@ -404,6 +411,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             output_kind.as_str()
         )));
     }
+    let target_branch = target_branch_of(&spec, workspace_kind, output_kind)?;
     if let Err(e) = cfg.ensure_one_class_label(&spec.labels) {
         return Err(CreateError::BadRequest(e.to_string()));
     }
@@ -429,6 +437,31 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         if let Some(out) = replay_if_ready(shared, id_key, &hash)? {
             return Ok(out);
         }
+    }
+    if let Some(t) = target_branch.as_ref() {
+        // The same refusals as `atr add --branch` (#302).
+        // A follow-up that keeps its workspace checks the task's own repo.
+        let repo = repo_path
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .or_else(|| existing.as_ref().and_then(|t| t.repo.as_deref()))
+            .filter(|r| !r.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cfg.repo_path.clone());
+        let gh_repo = cfg
+            .repo_for_path(&repo)
+            .map(|e| e.github)
+            .filter(|g| !g.is_empty());
+        crate::target_branch::check_on_origin(
+            &cfg,
+            &shared.config_path,
+            &repo,
+            gh_repo.as_deref(),
+            &t.branch,
+            (!t.base.is_empty()).then_some(t.base.as_str()),
+            output_kind == OutputKind::PullRequest,
+        )
+        .map_err(|e| CreateError::BadRequest(format!("{e:#}")))?;
     }
 
     let proposed_key = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -498,6 +531,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             pr: spec.pr,
             changed_files: None,
             liveness_paths: spec.liveness_paths.clone(),
+            target_branch,
         },
         spec.model.as_deref(),
     ) {
@@ -733,6 +767,22 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     if let Some(paths) = &spec.liveness_paths {
         put(&mut h, b"liveness_paths", paths.join("\n").as_bytes());
     }
+    if let Some(b) = spec
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put(&mut h, b"branch", b.as_bytes());
+    }
+    if let Some(b) = spec
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put(&mut h, b"base", b.as_bytes());
+    }
     for f in &spec.files {
         put(&mut h, b"file.name", f.name.as_bytes());
         put(
@@ -742,6 +792,48 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
         );
     }
     crate::util::sha256_digest_hex(&h.finish())
+}
+
+/// The named branch of a create request (#302). Only a git task that pushes
+/// (`branch` or `pr` output) can name one; `base` needs a branch. The branch
+/// on origin and its pull request are checked by
+/// [`crate::target_branch::check_on_origin`] before the task is made.
+fn target_branch_of(
+    spec: &CreateIn,
+    workspace: WorkspaceKind,
+    output: OutputKind,
+) -> Result<Option<crate::target_branch::Target>, CreateError> {
+    let named = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let (branch, base) = (named(&spec.branch), named(&spec.base));
+    let Some(branch) = branch else {
+        if base.is_some() {
+            return Err(CreateError::BadRequest("base needs a branch".into()));
+        }
+        return Ok(None);
+    };
+    if workspace != WorkspaceKind::Git {
+        return Err(CreateError::BadRequest("branch needs a git repo".into()));
+    }
+    if !matches!(output, OutputKind::Branch | OutputKind::PullRequest) {
+        return Err(CreateError::BadRequest(format!(
+            "branch needs output branch or pr, not {}",
+            output.as_str()
+        )));
+    }
+    let bad = |e: anyhow::Error| CreateError::BadRequest(e.to_string());
+    Ok(Some(crate::target_branch::Target {
+        branch: crate::target_branch::check_name(&branch).map_err(bad)?,
+        base: base
+            .map(|b| crate::target_branch::check_name(&b))
+            .transpose()
+            .map_err(bad)?
+            .unwrap_or_default(),
+    }))
 }
 
 fn put(h: &mut ring::digest::Context, label: &[u8], value: &[u8]) {
@@ -854,6 +946,47 @@ cli = "/bin/true"
             output: Some("text".into()),
             ..CreateIn::default()
         }
+    }
+
+    #[test]
+    fn a_named_branch_needs_a_git_task_that_pushes() {
+        let with = |workspace: WorkspaceKind, output: OutputKind, branch: &str, base: &str| {
+            let named = |v: &str| (!v.is_empty()).then(|| v.to_string());
+            let spec = CreateIn {
+                branch: named(branch),
+                base: named(base),
+                ..spec("x")
+            };
+            target_branch_of(&spec, workspace, output).map_err(|e| match e {
+                CreateError::BadRequest(m) => m,
+                other => panic!("{other:?}"),
+            })
+        };
+        let git = WorkspaceKind::Git;
+        assert_eq!(with(git, OutputKind::PullRequest, "", ""), Ok(None));
+        assert_eq!(
+            with(git, OutputKind::PullRequest, " origin/feature/x ", "main"),
+            Ok(Some(crate::target_branch::Target {
+                branch: "feature/x".into(),
+                base: "main".into(),
+            }))
+        );
+        assert!(with(git, OutputKind::Branch, "feature/x", "")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            with(git, OutputKind::Reply, "feature/x", ""),
+            Err("branch needs output branch or pr, not reply".into())
+        );
+        assert_eq!(
+            with(WorkspaceKind::None, OutputKind::Branch, "feature/x", ""),
+            Err("branch needs a git repo".into())
+        );
+        assert_eq!(
+            with(git, OutputKind::Branch, "", "main"),
+            Err("base needs a branch".into())
+        );
+        assert!(with(git, OutputKind::Branch, "a..b", "").is_err());
     }
 
     #[test]

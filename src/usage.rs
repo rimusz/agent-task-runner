@@ -277,6 +277,7 @@ impl Acc {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_from_sums(
     provider: &str,
     kind: &str,

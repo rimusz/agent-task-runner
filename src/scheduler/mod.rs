@@ -391,13 +391,15 @@ pub(super) fn finish_waiting(
             .get_task(key)?
             .is_some_and(|t| crate::output::delivery_checked(&t));
     if checked {
-        if let Err(e) = crate::output::finalize(shared, key) {
+        let delivery_error = crate::output::finalize(shared, key).err().map(|e| {
             tracing::warn!(task = %key, "output delivery: {e:#}");
-        }
+            format!("{e:#}")
+        });
         let task = shared.db.get_task(key)?.unwrap_or_default();
         if let Some(gap) = crate::output::delivery_gap(cfg, &task) {
             let text = crate::output::last_text(shared, key);
-            let report = crate::output::undelivered_report(&task, &gap, &text);
+            let report =
+                crate::output::undelivered_report(&task, &gap, delivery_error.as_deref(), &text);
             shared
                 .db
                 .set_task_result(key, &report, &task.result_diff, None)?;

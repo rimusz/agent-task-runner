@@ -139,6 +139,44 @@ impl Range {
         }
     }
 
+    /// The instants the range covers, `from` included and `to` (when there is
+    /// one) left out (#345). Days are whole UTC days, so `to` is the start of
+    /// the day after the last; the last N hours have no end, so a worker clock
+    /// a little ahead of the hub's still counts.
+    pub fn window(&self, now: Timestamp) -> (Timestamp, Option<Timestamp>) {
+        let midnight = |d: jiff::civil::Date| {
+            d.to_datetime(jiff::civil::Time::midnight())
+                .in_tz("UTC")
+                .map(|z| z.timestamp())
+        };
+        match self {
+            Range::Hours(h) => (now - jiff::SignedDuration::from_hours(i64::from(*h)), None),
+            Range::Days { from, to, .. } => {
+                let start = midnight(*from).unwrap_or(now);
+                let end = to.tomorrow().and_then(midnight).ok();
+                (start, end)
+            }
+        }
+    }
+
+    /// Whether `t` falls in [`Range::window`].
+    pub fn holds(&self, now: Timestamp, t: Timestamp) -> bool {
+        let (from, to) = self.window(now);
+        t >= from && to.is_none_or(|end| t < end)
+    }
+
+    /// The short form a tab or a total says: "24 h", "7 d", "this month".
+    pub fn short(&self) -> String {
+        match self {
+            Range::Hours(h) => format!("{h} h"),
+            Range::Days { period, .. } if period == "month" => "this month".into(),
+            Range::Days { from, to, .. } => {
+                let days = to.since(*from).map(|s| s.get_days()).unwrap_or(0) + 1;
+                format!("{days} d")
+            }
+        }
+    }
+
     /// What the section heading says: "last 7 days", "1 to 14 Nov 2026".
     pub fn label(&self) -> String {
         match self {
@@ -870,6 +908,33 @@ status_url = "http://127.0.0.1:2/status"
             label("period=custom&from=2026-11-01&to=2026-11-14"),
             "2026-11-01 to 2026-11-14"
         );
+    }
+
+    #[test]
+    fn a_range_covers_whole_utc_days_or_the_last_hours() {
+        let r = |q: &str| Range::from_query(Some(q), now()).unwrap();
+        let t = |s: &str| crate::rfc3339::parse(s).unwrap();
+        let custom = r("period=custom&from=2026-11-19&to=2026-11-21");
+        assert_eq!(
+            custom.window(now()),
+            (t("2026-11-19T00:00:00Z"), Some(t("2026-11-22T00:00:00Z")))
+        );
+        assert!(custom.holds(now(), t("2026-11-19T00:00:00Z")));
+        assert!(custom.holds(now(), t("2026-11-21T23:59:59Z")));
+        assert!(!custom.holds(now(), t("2026-11-22T00:00:00Z")));
+        assert!(!custom.holds(now(), t("2026-11-18T23:59:59Z")));
+        assert_eq!(custom.short(), "3 d");
+        let hours = r("period=24h");
+        let from = now() - jiff::SignedDuration::from_hours(24);
+        assert_eq!(hours.window(now()), (from, None));
+        assert!(hours.holds(now(), from));
+        assert!(!hours.holds(now(), from - jiff::SignedDuration::from_secs(1)));
+        // A worker clock a little ahead still counts.
+        assert!(hours.holds(now(), now() + jiff::SignedDuration::from_secs(30)));
+        assert_eq!(hours.short(), "24 h");
+        assert_eq!(r("period=7d").short(), "7 d");
+        assert_eq!(r("period=30d").short(), "30 d");
+        assert_eq!(r("period=month").short(), "this month");
     }
 
     #[test]

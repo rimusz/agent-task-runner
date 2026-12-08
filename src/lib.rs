@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 pub mod app;
 pub mod auth_probe;
 pub mod bootlog;
@@ -82,6 +80,7 @@ pub mod slots;
 pub mod split;
 pub mod status;
 pub mod swarm;
+pub mod target_branch;
 pub mod task;
 pub mod telegram;
 pub mod telegram_health;
