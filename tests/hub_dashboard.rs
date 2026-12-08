@@ -451,7 +451,7 @@ status_url = "http://127.0.0.1:{dead}/status"
     // A worker is not a hub: its `atr status` asks nobody and has no hub line.
     assert!(!atr_out(&wdir, &["status"]).contains("hub workers:"));
 
-    // The agent finishes: the task moves to Done today.
+    // The agent finishes: the task moves to Done.
     std::fs::write(wdir.join("fake/claude.release"), "").unwrap();
     wait("issue 7 to finish", &hdir, || {
         row(&hub_json(), "done", "what", "app #7").is_some()
@@ -459,6 +459,14 @@ status_url = "http://127.0.0.1:{dead}/status"
     let d = row(&hub_json(), "done", "what", "app #7").unwrap();
     assert_eq!(d["reason"], "finished", "{d}");
     assert!(d["since"].as_str().unwrap().ends_with(" Dubai)"), "{d}");
+    // #345: Done follows the range the page asks for.
+    let ranged = |q: &str| json(&format!("{}/hub.json?{q}", hub.base));
+    let v = ranged("period=24h");
+    assert!(row(&v, "done", "what", "app #7").is_some(), "{v}");
+    assert_eq!(v["tasks"]["done"]["short"], "24 h", "{v}");
+    let v = ranged("period=custom&from=2020-01-01&to=2020-01-31");
+    assert!(row(&v, "done", "what", "app #7").is_none(), "{v}");
+    assert_eq!(v["tasks"]["done"]["total"], 0, "{v}");
 
     // The worker goes away: the same page says so, in words.
     drop(worker);

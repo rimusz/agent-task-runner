@@ -34,6 +34,9 @@ const RECENT_HOURS: i64 = 24;
 const FAILED_DAYS: [i64; 2] = [7, 30];
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
+/// Rows the Done tab sends at most (#345): enough for the filters to work
+/// over a long range, newest first; the rest is a count.
+const DONE_CAP: usize = 100;
 const RECENT_CAP: usize = 5;
 const LOG_LINES: usize = 40;
 /// Issues named in the "cannot be taken" problem line; the rest are counted.
@@ -229,6 +232,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         waiting: &waiting,
         heartbeats: &heartbeats,
         worker_samples: &worker_samples,
+        range,
         hub_version: crate::VERSION,
         intake_paused: shared
             .intake_paused
@@ -261,6 +265,9 @@ pub struct Input<'a> {
     pub intake_paused: bool,
     /// Load/memory samples of the last 24 h, per worker, oldest first.
     pub worker_samples: &'a HashMap<String, Vec<HubWorkerSample>>,
+    /// The range the page picked (`?period=`): the Done tab lists what
+    /// finished in it (#345).
+    pub range: &'a super::history::Range,
 }
 
 /// How long `hub_worker_samples` rows are kept.
@@ -490,10 +497,6 @@ impl When<'_> {
         }
     }
 
-    fn is_today(&self, t: Timestamp) -> bool {
-        self.tz.day(t) == self.tz.day(self.now)
-    }
-
     fn recent(&self, t: Timestamp) -> bool {
         self.secs_since(t) <= RECENT_HOURS * 3600
     }
@@ -663,6 +666,20 @@ fn failed_window(rows: &[Value], days: i64) -> Value {
     json!({
         "total": keep.len(),
         "rows": keep.into_iter().take(GROUP_CAP).cloned().collect::<Vec<_>>(),
+    })
+}
+
+/// What finished in the picked range (#345), newest first, capped at
+/// [`DONE_CAP`], with the range in words for the tab.
+fn done_window(mut rows: Vec<Value>, range: &super::history::Range) -> Value {
+    rows.sort_by_key(|r| r["age_s"].as_i64().unwrap_or(i64::MAX));
+    let total = rows.len();
+    rows.truncate(DONE_CAP);
+    json!({
+        "total": total,
+        "rows": rows,
+        "range": range.label(),
+        "short": range.short(),
     })
 }
 
@@ -883,7 +900,7 @@ pub fn build(i: &Input<'_>) -> Value {
             "held": cap(groups.held),
             "failed_7d": failed_window(&groups.failed, FAILED_DAYS[0]),
             "failed_30d": failed_window(&groups.failed, FAILED_DAYS[1]),
-            "done": cap(groups.done),
+            "done": done_window(groups.done, i.range),
         },
         "usage": usage(i, &when),
         "hub": {
@@ -1745,7 +1762,7 @@ fn worker_rows(
                     )
                 }
                 Bucket::Done => {
-                    if !at.is_some_and(|a| when.is_today(a)) {
+                    if !at.is_some_and(|a| i.range.holds(i.now, a)) {
                         continue;
                     }
                     let outcome = s(t, "last_outcome");
