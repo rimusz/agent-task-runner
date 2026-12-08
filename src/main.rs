@@ -141,7 +141,8 @@ enum Cmd {
         /// Git repository workspace (worktree / branch). Name, owner/name, or path.
         #[arg(long)]
         repo: Option<String>,
-        /// reply (default), pr, issue-comment, branch, patch, text, webhook, triage
+        /// reply (default), pr, issue-comment, branch, patch, text, webhook, triage.
+        /// An existing --key keeps its own output unless this is given.
         #[arg(long)]
         output: Option<String>,
         #[arg(long)]
@@ -1279,38 +1280,67 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| atr::task::title_from_prompt(&text));
             let mut gh_repo: Option<String> = None;
-            let (workspace_kind, repo_path, allow_empty) = if let Some(d) = dir {
-                let p = atr::task::resolve_dir(&d.display().to_string())?;
-                (
-                    atr::task::WorkspaceKind::Dir,
-                    Some(p.display().to_string()),
-                    false,
-                )
-            } else if let Some(r) = repo.as_deref() {
-                if let Some(entry) = cfg.resolve_repo_filter(r) {
-                    gh_repo = Some(entry.github.clone()).filter(|g| !g.is_empty());
+            // A key that names a stored task makes this a follow-up (#337):
+            // without --output / --dir / --repo it keeps the task's own.
+            let existing = match key.as_deref() {
+                Some(k) => shared.db.get_task(k)?,
+                None => None,
+            };
+            let output = output.filter(|s| !s.trim().is_empty());
+            // --compare judges arms on a git diff: it still needs --repo.
+            let keeps_workspace =
+                existing.is_some() && dir.is_none() && repo.is_none() && compare.is_none();
+            let keeps_output = existing.is_some() && output.is_none();
+            let (workspace_kind, repo_path, allow_empty) =
+                if let Some(t) = existing.as_ref().filter(|_| keeps_workspace) {
                     (
-                        atr::task::WorkspaceKind::Git,
-                        Some(entry.path.display().to_string()),
+                        atr::task::WorkspaceKind::parse(&t.workspace_kind)
+                            .unwrap_or(atr::task::WorkspaceKind::None),
+                        None,
                         false,
                     )
-                } else {
-                    let p = atr::task::resolve_git_repo(r)?;
+                } else if let Some(d) = dir {
+                    let p = atr::task::resolve_dir(&d.display().to_string())?;
                     (
-                        atr::task::WorkspaceKind::Git,
+                        atr::task::WorkspaceKind::Dir,
                         Some(p.display().to_string()),
                         false,
                     )
-                }
-            } else {
-                (atr::task::WorkspaceKind::None, None, true)
+                } else if let Some(r) = repo.as_deref() {
+                    if let Some(entry) = cfg.resolve_repo_filter(r) {
+                        gh_repo = Some(entry.github.clone()).filter(|g| !g.is_empty());
+                        (
+                            atr::task::WorkspaceKind::Git,
+                            Some(entry.path.display().to_string()),
+                            false,
+                        )
+                    } else {
+                        let p = atr::task::resolve_git_repo(r)?;
+                        (
+                            atr::task::WorkspaceKind::Git,
+                            Some(p.display().to_string()),
+                            false,
+                        )
+                    }
+                } else {
+                    (atr::task::WorkspaceKind::None, None, true)
+                };
+            let output_kind = match (output.as_deref(), existing.as_ref()) {
+                (Some(o), _) => atr::task::OutputKind::parse(o)?,
+                (None, Some(t)) => atr::task::OutputKind::parse(&t.output_kind)
+                    .unwrap_or(atr::task::OutputKind::Reply),
+                (None, None) if branch.is_some() => atr::task::OutputKind::Branch,
+                (None, None) => atr::task::OutputKind::Reply,
             };
-            let output_kind = match output.as_deref() {
-                Some(o) => atr::task::OutputKind::parse(o)?,
-                None if branch.is_some() => atr::task::OutputKind::Branch,
-                None => atr::task::OutputKind::Reply,
-            };
+            // Checked on the pair the task ends up with, a kept output too:
+            // a `pr` task moved to --dir must not push from that folder.
             if output_kind.needs_git() && workspace_kind != atr::task::WorkspaceKind::Git {
+                if keeps_output {
+                    anyhow::bail!(
+                        "this task's output {} needs --repo; pass --output to change it",
+                        output_kind.as_str()
+                    );
+                }
                 anyhow::bail!("output {} needs --repo", output_kind.as_str());
             }
             let target_branch = match branch.as_deref() {
@@ -1383,8 +1413,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 key: &key,
                 body: &text,
                 repo: repo_path.as_deref(),
-                workspace: workspace_kind.as_str(),
-                output: output_kind.as_str(),
+                workspace: (!keeps_workspace).then_some(workspace_kind.as_str()),
+                output: (!keeps_output).then_some(output_kind.as_str()),
                 output_spec: output_spec.as_deref(),
                 title: title.as_str(),
                 provider: provider.as_deref(),
@@ -1419,8 +1449,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 false,
                 false,
                 atr::SubmitOpts {
-                    workspace_kind: Some(workspace_kind.as_str().into()),
-                    output_kind: Some(output_kind.as_str().into()),
+                    workspace_kind: (!keeps_workspace).then(|| workspace_kind.as_str().into()),
+                    output_kind: (!keeps_output).then(|| output_kind.as_str().into()),
                     output_spec,
                     source_kind: Some("cli".into()),
                     title: Some(title),
@@ -2324,8 +2354,8 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 key: &key,
                 body: &text,
                 repo: Some(&repo_path),
-                workspace: atr::task::WorkspaceKind::Git.as_str(),
-                output: atr::task::OutputKind::Triage.as_str(),
+                workspace: Some(atr::task::WorkspaceKind::Git.as_str()),
+                output: Some(atr::task::OutputKind::Triage.as_str()),
                 output_spec: Some(&spec),
                 title: title.as_str(),
                 provider: provider.as_deref(),

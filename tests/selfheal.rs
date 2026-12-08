@@ -7,9 +7,10 @@ use std::time::Duration;
 async fn fake_provider_that_dies_mid_run_is_not_left_running() {
     let h = Harness::with_providers(&[("claude", true, "die")], "127.0.0.1:0").await;
     // The fake CLI prints and exits by itself, so every timer of the run
-    // gets a long budget: on a loaded host the 2s startup budget of the
-    // harness could end the run as `unavailable` before the script had
-    // started, and then no CLI died mid-run (#276).
+    // gets a long budget: on a loaded host a 2s startup budget could end the
+    // run as `unavailable` before the script had started, and then no CLI
+    // died mid-run (#276). The harness has long ones by default now (#285);
+    // the heartbeat is lifted here too.
     let long = Duration::from_secs(120);
     {
         let mut cfg = h.shared.config.write().unwrap();

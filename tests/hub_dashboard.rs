@@ -5,17 +5,14 @@
 //! #242: a worker serves its own small page at `/`, to this machine only,
 //! also when its hub runs on the same host.
 
+mod serve_child;
+
+use serve_child::{Said, WAIT_LIMIT};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const REPO: &str = "acme/app";
-
-/// How long a wait may take before the test gives up. Every wait here is on
-/// a condition (a node answers, a page says something) and returns the
-/// moment it holds, so this is only the limit for a broken test: far above
-/// what a loaded host needs (#280).
-const WAIT_LIMIT: Duration = Duration::from_secs(300);
 
 /// A running `atr serve`, stopped when dropped.
 struct Serve {
@@ -128,55 +125,20 @@ reported_usage = "claude_stream"
         .env_remove("ATR_FAKE_GH_STATE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // A start error (a config that does not load, a port that is taken)
-        // goes to stderr only. It used to go to /dev/null, and a node that
-        // had exited at once looked like one that "never listened".
-        .stderr(std::fs::File::create(dir.join(STDERR_FILE)).unwrap())
+        .stderr(serve_child::stderr_file(dir))
         .spawn()
         .expect("start atr serve");
     let mut s = Serve {
         child,
         base: format!("http://127.0.0.1:{port}"),
     };
-    // The node is ready when it answers. A node that has exited never will:
-    // say so at once, with its exit status, instead of waiting out the limit.
-    // Each try has its own limit: a port that something else holds can take
-    // the connection and never answer.
-    let probe = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .build();
-    let start = Instant::now();
-    while probe.get(&format!("{}/health", s.base)).call().is_err() {
-        if let Some(status) = s.child.try_wait().expect("look at atr serve") {
-            panic!("{role} exited before it listened: {status}\n{}", said(dir));
-        }
-        if start.elapsed() > WAIT_LIMIT {
-            panic!(
-                "{role} is still running but did not listen in {WAIT_LIMIT:?}\n{}",
-                said(dir)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    serve_child::wait_listening(&mut s.child, &s.base, role, &Said::in_dir(dir));
     s
 }
 
-/// Where a node's stderr goes, inside its own folder.
-const STDERR_FILE: &str = "serve.stderr";
-
 /// What a node wrote: the end of its stderr and of its log.
 fn said(node: &Path) -> String {
-    let tail = |file: &str| {
-        let text = std::fs::read_to_string(node.join(file)).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().rev().take(40).collect();
-        let lines: Vec<&str> = lines.into_iter().rev().collect();
-        lines.join("\n")
-    };
-    format!(
-        "--- stderr ---\n{}\n--- atr.log ---\n{}",
-        tail(STDERR_FILE),
-        tail("atr.log")
-    )
+    Said::in_dir(node).tail()
 }
 
 /// Poll until `ready`; at the limit fail with what that node wrote.

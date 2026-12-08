@@ -864,7 +864,9 @@ async fn two_tasks_claim_the_branch_at_once(pool: bool) {
     assert!(
         lost.result_text
             .contains(&format!("branch `{BRANCH}` is checked out at "))
-            && lost.result_text.contains(&format!("the tree of task {winner}")),
+            && lost
+                .result_text
+                .contains(&format!("the tree of task {winner}")),
         "{}",
         lost.result_text
     );

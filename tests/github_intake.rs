@@ -2,6 +2,9 @@
 //! again by SIGHUP. The log says when the label poller stops and starts and
 //! why, and `atr status`, `/status` and `atr doctor` name the same state.
 
+mod serve_child;
+
+use serve_child::Said;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -179,16 +182,14 @@ fn a_sighup_that_turns_github_off_and_on_is_logged_and_shown() {
     let child = atr_cmd(dir)
         .args(["serve"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(serve_child::stderr_file(dir))
         .spawn()
         .expect("start atr serve");
-    let s = Serve {
+    let mut s = Serve {
         child,
         base: format!("http://127.0.0.1:{port}"),
     };
-    wait("atr to listen", dir, || {
-        ureq::get(&format!("{}/health", s.base)).call().is_ok()
-    });
+    serve_child::wait_listening(&mut s.child, &s.base, "atr", &Said::in_dir(dir));
 
     // On: one line at start, and every surface agrees.
     wait("the start line", dir, || poller_lines(dir) == [STARTED]);

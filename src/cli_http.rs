@@ -26,8 +26,10 @@ pub(crate) struct HttpCreateReq<'a> {
     pub(crate) key: &'a str,
     pub(crate) body: &'a str,
     pub(crate) repo: Option<&'a str>,
-    pub(crate) workspace: &'a str,
-    pub(crate) output: &'a str,
+    /// `None`: not named, so a follow-up keeps the task's own (#337).
+    pub(crate) workspace: Option<&'a str>,
+    /// `None`: not named, so a follow-up keeps the task's own (#337).
+    pub(crate) output: Option<&'a str>,
     pub(crate) output_spec: Option<&'a str>,
     pub(crate) title: &'a str,
     pub(crate) provider: Option<&'a str>,
@@ -121,9 +123,13 @@ pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
         "body": r.body,
         "title": r.title,
         "source": "cli",
-        "workspace": r.workspace,
-        "output": r.output,
     });
+    if let Some(w) = r.workspace {
+        payload["workspace"] = serde_json::Value::String(w.into());
+    }
+    if let Some(o) = r.output {
+        payload["output"] = serde_json::Value::String(o.into());
+    }
     if r.as_dir {
         if let Some(d) = r.repo {
             payload["dir"] = serde_json::Value::String(d.into());
@@ -174,11 +180,11 @@ pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
         }
     }
     if let Some(spec) = r.output_spec {
-        if r.output == "webhook" {
+        if r.output == Some("webhook") {
             payload["webhook"] = serde_json::Value::String(spec.into());
-        } else if r.output == "patch" {
+        } else if r.output == Some("patch") {
             payload["patch"] = serde_json::Value::String(spec.into());
-        } else if r.output == "triage" {
+        } else if r.output == Some("triage") {
             payload["triage"] = serde_json::Value::String(spec.into());
         }
     }
