@@ -370,7 +370,11 @@ fn is_slot_ignored(path: &str, ignore: &[String]) -> bool {
     })
 }
 
-fn parse_check_only_status(porcelain_z: &str, slot_ignore: &[String]) -> Vec<String> {
+fn parse_check_only_status(
+    porcelain_z: &str,
+    slot_ignore: &[String],
+    exact_ignore: &[String],
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut fields = porcelain_z.split('\0');
     while let Some(entry) = fields.next() {
@@ -381,7 +385,11 @@ fn parse_check_only_status(porcelain_z: &str, slot_ignore: &[String]) -> Vec<Str
         if xy.contains('R') || xy.contains('C') {
             fields.next();
         }
-        if xy == "??" && (is_check_only_artifact(path) || is_slot_ignored(path, slot_ignore)) {
+        if xy == "??"
+            && (is_check_only_artifact(path)
+                || is_slot_ignored(path, slot_ignore)
+                || exact_ignore.iter().any(|name| path == name))
+        {
             continue;
         }
         out.push(path.to_string());
@@ -395,8 +403,8 @@ pub fn check_only_uncommitted_paths(wt: &Path) -> Vec<String> {
     check_only_uncommitted_paths_ignoring(wt, &[])
 }
 
-/// [`check_only_uncommitted_paths`] with additional untracked paths to ignore
-/// (e.g. task attachments materialized by atr into the worktree).
+/// [`check_only_uncommitted_paths`] with additional exact untracked file names
+/// to ignore (e.g. task attachments materialized by atr into the worktree root).
 pub fn check_only_uncommitted_paths_ignoring(wt: &Path, extra_ignored: &[String]) -> Vec<String> {
     let Some(status) = git_out(
         wt,
@@ -404,24 +412,25 @@ pub fn check_only_uncommitted_paths_ignoring(wt: &Path, extra_ignored: &[String]
     ) else {
         return Vec::new();
     };
-    let mut ignore = crate::worktree::slot_ignore_untracked();
-    for item in extra_ignored {
-        let trimmed = item.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            ignore.push(trimmed.to_string());
-        }
-    }
-    parse_check_only_status(&status, &ignore)
+    let slot_ignore = crate::worktree::slot_ignore_untracked();
+    let exact_ignore: Vec<String> = extra_ignored
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    parse_check_only_status(&status, &slot_ignore, &exact_ignore)
 }
 
-/// Snapshot of remote refs and HEAD reflog taken before a check-only run starts,
-/// so post-run checks can distinguish a checkout of an existing remote/PR commit
-/// from commits the agent created (even if the agent also pushed them).
+/// Snapshot of remote refs, HEAD reflog, and capture time taken before a
+/// check-only run starts, so post-run checks can distinguish a checkout of an
+/// existing remote/PR commit from commits the agent created (even if pushed).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CheckOnlyBaseline {
     pub start_rev: String,
     pub pre_remote_tips: Vec<String>,
     pub pre_reflog_len: usize,
+    pub captured_at: i64,
 }
 
 impl CheckOnlyBaseline {
@@ -441,10 +450,15 @@ impl CheckOnlyBaseline {
         pre_remote_tips.extend(fetch_head_shas(wt));
         pre_remote_tips.sort();
         pre_remote_tips.dedup();
+        let captured_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         Self {
             start_rev: start_rev.to_string(),
             pre_remote_tips,
             pre_reflog_len: head_reflog_len(wt),
+            captured_at,
         }
     }
 }
@@ -575,12 +589,36 @@ fn head_in_fetch_head(wt: &Path, head: &str) -> bool {
     fetch_head_shas(wt).iter().any(|s| s == head)
 }
 
+/// True when `start_rev..HEAD` has at least one commit and every commit in that
+/// range has a committer Unix timestamp strictly before `captured_at`.
+fn all_commits_before(wt: &Path, start_rev: &str, captured_at: i64) -> bool {
+    if captured_at <= 0 {
+        return false;
+    }
+    let range = format!("{start_rev}..HEAD");
+    let Some(out) = git_out(wt, &["log", "--format=%ct", &range]) else {
+        return false;
+    };
+    let mut saw_any = false;
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(ct) = line.parse::<i64>() else {
+            return false;
+        };
+        if ct >= captured_at {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
+}
+
 /// Commits on HEAD ahead of `baseline.start_rev` for check-only tasks.
 ///
 /// Treats a checkout or fast-forward (detached or local branch, e.g.
-/// `gh pr checkout`) onto a pre-run remote/fetched commit or a PR fetched
-/// during the run as 0 commits ahead, while catching commits created locally
-/// (including real merges / `pull: Merge made by`) even if also pushed.
+/// `gh pr checkout`, even if a later `git fetch` clobbers `FETCH_HEAD`) onto
+/// an existing remote/PR commit as 0 commits ahead, while catching commits
+/// created locally (including real merges / `pull: Merge made by`) even if
+/// also pushed.
 pub fn check_only_commits_ahead_with_baseline(wt: &Path, baseline: &CheckOnlyBaseline) -> u64 {
     let ahead = commits_ahead(wt, &baseline.start_rev);
     if ahead == 0 {
@@ -597,15 +635,29 @@ pub fn check_only_commits_ahead_with_baseline(wt: &Path, baseline: &CheckOnlyBas
         return ahead;
     }
     // Allow a PR fetched during the run (`gh pr checkout`, `git fetch origin
-    // pull/N/head && git checkout / merge --ff-only FETCH_HEAD`) when reflog
-    // confirms HEAD moved via non-commit actions (or HEAD is detached if
-    // reflog is unavailable).
+    // pull/N/head && git checkout / merge --ff-only FETCH_HEAD`), including
+    // when a subsequent `git fetch origin main` clobbered `FETCH_HEAD`:
+    // - `FETCH_HEAD` match or pre-baseline commit timestamps when reflog moved
+    //   cleanly (or HEAD is detached if reflog is unavailable),
+    // - current `refs/remotes` reachability when reflog confirms HEAD moved
+    //   without any commit-creating entry.
     let reflog_moved_cleanly = head_reflog_len(wt) > baseline.pre_reflog_len;
     let detached = crate::worktree::current_branch(wt).is_none();
     if (reflog_moved_cleanly || detached)
         && git_out(wt, &["rev-parse", "--verify", "HEAD"])
             .map(|s| s.trim().to_string())
             .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
+    {
+        return 0;
+    }
+    if reflog_moved_cleanly
+        && git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+            .is_some_and(|u| u.trim() == "0")
+    {
+        return 0;
+    }
+    if (reflog_moved_cleanly || detached)
+        && all_commits_before(wt, &baseline.start_rev, baseline.captured_at)
     {
         return 0;
     }
@@ -2673,13 +2725,27 @@ cli = "/bin/true"
             check_only_changes(&repo, "main")
         );
 
-        // Materialized task attachments are ignored when untracked, caught when not listed.
+        // Materialized task attachments are ignored only by exact file name
+        // (never as a directory prefix), and caught when not listed.
         std::fs::write(repo.join("spec.txt"), "attached\n").unwrap();
         assert_eq!(
             check_only_changes(&repo, "main").paths,
             vec!["spec.txt".to_string()]
         );
         assert!(check_only_changes_ignoring(&repo, "main", &["spec.txt".to_string()]).is_empty());
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/extra.rs"), "fn f() {}\n").unwrap();
+        assert_eq!(
+            check_only_changes_ignoring(
+                &repo,
+                "main",
+                &["spec.txt".to_string(), "src".to_string()]
+            )
+            .paths,
+            vec!["src/extra.rs".to_string()],
+            "attachment ignore must be an exact file-name match, not a directory prefix"
+        );
+        std::fs::remove_file(repo.join("src/extra.rs")).unwrap();
 
         // Tracked files inside artifact dirs or matching attachment names are still caught.
         std::fs::write(repo.join("dist/tracked.js"), "v1\n").unwrap();
@@ -3180,5 +3246,138 @@ cli = "/bin/true"
         assert!(!is_commit_creating_reflog(
             "rebase (finish): returning to refs/heads/pr-405"
         ));
+    }
+
+    #[test]
+    fn check_only_pr_checkout_survives_later_fetch_clobbering_fetch_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} in {}",
+                cwd.display()
+            );
+        };
+        run_in(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        run_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Separate author clone pushes two PRs after the review repo already exists:
+        // 1) refs/pull/406/head (not in refs/remotes/*) with a pre-run committer timestamp.
+        // 2) a remote branch `pr-407` with current wall-clock committer timestamp.
+        let author = dir.path().join("author");
+        assert!(Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "-b",
+                "main",
+                &remote.display().to_string(),
+                &author.display().to_string(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        run_in(&author, &["checkout", "-q", "-b", "pr-406"]);
+        std::fs::write(author.join("pr406.txt"), "pr 406\n").unwrap();
+        run_in(&author, &["add", "pr406.txt"]);
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr 406 commit",
+            ])
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .current_dir(&author)
+            .status()
+            .unwrap()
+            .success());
+        let pr406_sha = git_out(&author, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_in(
+            &author,
+            &["push", "-q", "origin", "HEAD:refs/pull/406/head"],
+        );
+
+        run_in(&author, &["checkout", "-q", "-b", "pr-407", "main"]);
+        std::fs::write(author.join("pr407.txt"), "pr 407\n").unwrap();
+        run_in(&author, &["add", "pr407.txt"]);
+        run_in(
+            &author,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr 407 commit",
+            ],
+        );
+        run_in(&author, &["push", "-q", "origin", "pr-407"]);
+
+        // Capture pre-run baseline at `main` (neither PR is in pre_remote_tips).
+        let baseline = CheckOnlyBaseline::capture(&repo, "main");
+
+        // Case 1: Fetch refs/pull/406/head, check it out onto a local branch, then
+        // clobber FETCH_HEAD with `git fetch origin main`.
+        run_in(&repo, &["fetch", "-q", "origin", "refs/pull/406/head"]);
+        run_in(&repo, &["checkout", "-q", "-b", "pr-406", "FETCH_HEAD"]);
+        run_in(&repo, &["fetch", "-q", "origin", "main"]);
+        assert!(
+            !head_in_fetch_head(&repo, &pr406_sha),
+            "FETCH_HEAD must have been clobbered by git fetch origin main"
+        );
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "PR checkout followed by git fetch origin main must stay clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+
+        // Case 2: Detached PR checkout followed by `git fetch origin main`.
+        run_in(&repo, &["checkout", "-q", "--detach", &pr406_sha]);
+        run_in(&repo, &["fetch", "-q", "origin", "main"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "detached PR checkout followed by git fetch origin main must stay clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+
+        // Case 3: Remote PR branch fetched during the run (even with current timestamp)
+        // followed by `git fetch origin main` clobbering FETCH_HEAD.
+        run_in(&repo, &["checkout", "-q", "main"]);
+        let baseline_407 = CheckOnlyBaseline::capture(&repo, "main");
+        run_in(&repo, &["fetch", "-q", "origin", "pr-407"]);
+        run_in(&repo, &["checkout", "-q", "-b", "pr-407", "origin/pr-407"]);
+        run_in(&repo, &["fetch", "-q", "origin", "main"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline_407, &[]).is_empty(),
+            "remote PR branch checkout followed by git fetch origin main must stay clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline_407, &[])
+        );
     }
 }

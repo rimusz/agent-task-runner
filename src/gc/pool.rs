@@ -49,12 +49,9 @@ pub(crate) fn slot_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Remove `<name>.broken-<unix-ts>` quarantine entries older than
-/// `[gc] worktree_retention`.
+/// `[gc] worktree_retention` (0 means already expired, matching task-tree gc).
 fn prune_broken_quarantines(cfg: &Config, dry_run: bool, now: Timestamp, report: &mut GcReport) {
     let retention = cfg.gc.worktree_retention.as_secs() as i64;
-    if retention <= 0 {
-        return;
-    }
     for (path, ts) in worktree::broken_quarantine_entries(&cfg.worktree_root) {
         if now.as_second().saturating_sub(ts) < retention {
             continue;

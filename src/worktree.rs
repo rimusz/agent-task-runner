@@ -344,10 +344,13 @@ fn quarantine_broken_dest(dest: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(quarantine))
 }
 
+/// True when git's stderr indicates `dest` has missing/stale worktree
+/// registration (never matches `"already used by worktree"`, which means a
+/// branch is checked out in another active worktree).
 fn stderr_names_stale_worktree(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("already registered")
-        || lower.contains("already used by worktree")
+    lower.contains("missing but already registered")
+        || (lower.contains("already registered") && lower.contains("worktree"))
         || lower.contains("prunable")
 }
 
@@ -2553,6 +2556,33 @@ mod tests {
         assert!(
             worktree_registered(&repo, &other),
             "unrelated missing worktree metadata must not be pruned when dest was not registered"
+        );
+    }
+
+    #[test]
+    fn ensure_worktree_branch_in_use_does_not_prune_unrelated_missing_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+
+        // An unrelated missing worktree (e.g. on an unmounted volume) stays registered.
+        let other = ensure_worktree(&repo, &root, "other-task", "atr", "main").unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        assert!(worktree_registered(&repo, &other));
+
+        // Another active worktree already holds `atr/shared-branch`.
+        let holder =
+            ensure_worktree_on(&repo, &root, "holder", "atr/shared-branch", "main").unwrap();
+        assert!(dest_is_valid_git(&holder));
+
+        // Adding a second worktree on the same branch fails with `'atr/shared-branch'
+        // is already used by worktree`; this must NOT trigger repo-wide prune.
+        let err = ensure_worktree_on(&repo, &root, "contender", "atr/shared-branch", "main");
+        assert!(err.is_err(), "branch-in-use worktree add must fail");
+        assert!(
+            worktree_registered(&repo, &other),
+            "branch-in-use failure must not prune unrelated missing worktree metadata"
         );
     }
 

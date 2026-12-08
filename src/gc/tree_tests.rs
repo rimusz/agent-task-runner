@@ -1085,4 +1085,17 @@ fn gc_expires_old_broken_quarantines_and_doctor_reports_remaining() {
     crate::doctor::broken_worktrees_check(&mut after, &cfg);
     assert_eq!(after.len(), 1);
     assert!(after[0].detail.contains("1 quarantined broken worktree "));
+
+    // `worktree_retention = 0` treats quarantines as already expired (matching task-tree gc).
+    r.shared.config.write().unwrap().gc.worktree_retention = std::time::Duration::ZERO;
+    let zero = r.gc(false);
+    assert!(
+        zero.worktrees.contains(&recent.display().to_string()),
+        "{:?}",
+        zero.worktrees
+    );
+    assert!(
+        !recent.exists(),
+        "0s retention must expire recent quarantine"
+    );
 }
