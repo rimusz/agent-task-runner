@@ -746,3 +746,157 @@ async fn a_follow_up_after_another_task_on_the_branch_moves_origin_forward_in_a_
 async fn a_follow_up_after_another_task_on_the_branch_moves_origin_forward_per_task() {
     follow_up_after_another_task(false).await;
 }
+
+/// Review of #335: a second task on the branch while the first one is
+/// running (pool slots, two of them) fails, and the running task's tree is
+/// never detached under it.
+#[tokio::test]
+async fn a_second_task_while_the_first_runs_on_the_branch_fails_and_leaves_it_attached() {
+    let (h, _, _) = harness(true).await;
+    for p in &mut h.shared.config.write().unwrap().providers {
+        p.max_parallel = 2;
+    }
+    std::fs::write(h.fake_dir.join("claude.behavior"), "hold").unwrap();
+
+    submit(&h, "repo-430", "branch", BRANCH, "");
+    h.wait_until("repo-430", common::PATIENT_MS, |h| {
+        let running = h
+            .shared
+            .db
+            .get_task("repo-430")
+            .ok()
+            .flatten()
+            .filter(|t| t.status == "running");
+        let wt = running.and_then(|t| t.worktree).map(PathBuf::from);
+        wt.is_some_and(|wt| {
+            atr::worktree::current_branch(&wt).as_deref() == Some(BRANCH)
+                && h.shared
+                    .db
+                    .list_runs(Some("repo-430"))
+                    .is_ok_and(|r| r.iter().any(|r| r.outcome.is_none()))
+        })
+    })
+    .await;
+    let a_wt = PathBuf::from(
+        h.shared
+            .db
+            .get_task("repo-430")
+            .unwrap()
+            .unwrap()
+            .worktree
+            .unwrap(),
+    );
+
+    submit(&h, "repo-431", "branch", BRANCH, "");
+    let b = settled(&h, "repo-431", "failed").await;
+    assert!(
+        b.result_text
+            .contains(&format!("branch `{BRANCH}` is checked out at "))
+            && b.result_text.contains("the tree of task repo-430"),
+        "{}",
+        b.result_text
+    );
+    assert_eq!(
+        atr::worktree::current_branch(&a_wt).as_deref(),
+        Some(BRANCH),
+        "the running task keeps the branch"
+    );
+    assert_ne!(
+        PathBuf::from(b.worktree.unwrap_or_default()),
+        a_wt,
+        "B was not given A's tree"
+    );
+
+    std::fs::write(h.fake_dir.join("claude.release"), "").unwrap();
+    h.wait_until("repo-430", common::PATIENT_MS, |h| {
+        h.shared
+            .db
+            .list_runs(Some("repo-430"))
+            .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()))
+            && !h.shared.inflight.lock().unwrap().contains_key("repo-430")
+    })
+    .await;
+}
+
+/// Review of #335: two tasks on the same branch start at the same moment
+/// (two slots, both dispatched together). Exactly one gets the branch; the
+/// other fails in the branch check, and the winner keeps the branch while
+/// its agent runs.
+async fn two_tasks_claim_the_branch_at_once(pool: bool) {
+    let (h, _, _) = harness(pool).await;
+    for p in &mut h.shared.config.write().unwrap().providers {
+        p.max_parallel = 2;
+    }
+    std::fs::write(h.fake_dir.join("claude.behavior"), "hold").unwrap();
+
+    submit(&h, "repo-440", "branch", BRANCH, "");
+    submit(&h, "repo-441", "branch", BRANCH, "");
+    let status = |h: &Harness, k: &str| h.shared.db.get_task(k).unwrap().unwrap();
+    let holding = |h: &Harness, k: &str| {
+        let t = status(h, k);
+        t.status == "running"
+            && t.worktree.as_deref().is_some_and(|w| {
+                atr::worktree::current_branch(Path::new(w)).as_deref() == Some(BRANCH)
+            })
+            && h.shared
+                .db
+                .list_runs(Some(k))
+                .is_ok_and(|r| r.iter().any(|r| r.outcome.is_none()))
+    };
+    h.wait_until("repo-440", common::PATIENT_MS, |h| {
+        let failed = ["repo-440", "repo-441"]
+            .iter()
+            .filter(|k| status(h, k).status == "failed")
+            .count();
+        let running = ["repo-440", "repo-441"]
+            .iter()
+            .filter(|k| holding(h, k))
+            .count();
+        failed == 1 && running == 1
+    })
+    .await;
+    let (winner, loser) = if holding(&h, "repo-440") {
+        ("repo-440", "repo-441")
+    } else {
+        ("repo-441", "repo-440")
+    };
+    let lost = status(&h, loser);
+    assert!(
+        lost.result_text
+            .contains(&format!("branch `{BRANCH}` is checked out at "))
+            && lost.result_text.contains(&format!("the tree of task {winner}")),
+        "{}",
+        lost.result_text
+    );
+    assert!(
+        h.shared.db.list_runs(Some(loser)).unwrap().is_empty(),
+        "no agent ran for the loser"
+    );
+    let won = PathBuf::from(status(&h, winner).worktree.unwrap());
+    assert_eq!(
+        atr::worktree::current_branch(&won).as_deref(),
+        Some(BRANCH),
+        "the running task keeps the branch"
+    );
+
+    std::fs::write(h.fake_dir.join("claude.release"), "").unwrap();
+    h.wait_until(winner, common::PATIENT_MS, |h| {
+        h.shared
+            .db
+            .list_runs(Some(winner))
+            .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()))
+            && !h.shared.inflight.lock().unwrap().contains_key(winner)
+    })
+    .await;
+    assert_eq!(atr::worktree::current_branch(&won).as_deref(), Some(BRANCH));
+}
+
+#[tokio::test]
+async fn two_tasks_claiming_the_branch_at_once_in_a_pool_one_wins() {
+    two_tasks_claim_the_branch_at_once(true).await;
+}
+
+#[tokio::test]
+async fn two_tasks_claiming_the_branch_at_once_per_task_one_wins() {
+    two_tasks_claim_the_branch_at_once(false).await;
+}

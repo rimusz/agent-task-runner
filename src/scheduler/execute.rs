@@ -183,7 +183,14 @@ pub(super) async fn run_claimed_with_proof_timings(
     // gc removes a tree only under the exclusive side of this gate, after it
     // read the task again (#282). This task is already `running`, so gc
     // leaves its tree alone from here on. No `.await` while it is held.
-    let tree_gate = worktree::tree_gate_shared();
+    // A task on a named branch holds the gate alone from its check of the
+    // other trees on the branch until its own tree is on it: two tasks on
+    // the same branch cannot both pass the check (#302).
+    let tree_gate = if target.is_some() {
+        (None, Some(worktree::tree_gate_exclusive()))
+    } else {
+        (Some(worktree::tree_gate_shared()), None)
+    };
     let wt = match ws_kind {
         crate::task::WorkspaceKind::None => {
             worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
@@ -300,6 +307,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                     resume.as_deref().unwrap_or(&start_rev),
                     !keep,
                     false,
+                    target.is_none(),
                 )?
             } else {
                 let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
@@ -346,6 +354,9 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
     };
     if let Some(t) = target.as_ref() {
+        // On record before the gate opens: the next task's check of the
+        // branch must see this tree as a running task's, not an idle one.
+        shared.db.set_worktree(&key, &wt.display().to_string())?;
         worktree::record_task_branch(&wt, &key, &t.branch)?;
         // A kept tree may have been detached by another task on the branch,
         // or be behind what was pushed since: back on the branch at the tip.
@@ -366,15 +377,16 @@ pub(super) async fn run_claimed_with_proof_timings(
             // written down; a tree reset to anything else drops the old note.
             // A task on a named branch starts at that branch's tip: the
             // same note, so verify and the no-op check see only its commits.
-            match pr_head.as_deref().or(branch_tip.as_deref()) {
+            // The named branch wins: its tip is where the tree was made.
+            match branch_tip.as_deref().or(pr_head.as_deref()) {
                 Some(head) => {
                     if let Err(e) = worktree::record_proof_start(&repo, &key, head) {
                         tracing::warn!(task = %key, "could not record the start commit: {e:#}");
                     }
-                    if pr_head.is_some() {
-                        tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
-                    } else {
+                    if branch_tip.is_some() {
                         tracing::info!(task = %key, branch = %branch, head = %head, "task starts at the tip of its branch on origin");
+                    } else {
+                        tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
                     }
                 }
                 None => worktree::clear_proof_start(&repo, &key),
@@ -1711,7 +1723,7 @@ fn claim_named_branch(
         }
         if !worktree::idle_and_on_remote(&other) {
             anyhow::bail!(
-                "branch `{branch}` is checked out at {at}, with work that is not on origin; atr does not take it from there"
+                "branch `{branch}` is checked out at {at}, with work that is not on a remote; atr does not take it from there"
             );
         }
         tracing::info!(task = %key, branch = %branch, tree = %at, "detaching an idle tree from the named branch");

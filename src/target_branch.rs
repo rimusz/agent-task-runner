@@ -129,6 +129,10 @@ fn parse_ls_remote(text: &str, refname: &str) -> Option<String> {
 /// Fetch `branch` from `origin` into `refs/remotes/origin/<branch>` and give
 /// its commit. A branch that is not on the remote (any more) is an error.
 pub fn fetch(repo: &Path, branch: &str) -> Result<String> {
+    // Two tasks on one branch start together: one fetch at a time, or the
+    // second fails on git's lock of `refs/remotes/origin/<branch>`.
+    static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = FETCH.lock().unwrap_or_else(|e| e.into_inner());
     remote_tip(repo, branch)?;
     let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     let mut cmd = crate::util::git_capture();
@@ -213,6 +217,9 @@ pub fn decide(
     pr: Option<&OpenPr>,
 ) -> Result<Target> {
     let base = base.map(str::trim).filter(|b| !b.is_empty());
+    if !wants_pr && base.is_some() {
+        bail!("--base only applies to output pr (it is the base of a pull request atr opens)");
+    }
     if wants_pr && pr.is_none() && base.is_none() {
         bail!(
             "branch `{branch}` has no open pull request; pass --base <branch> to open one, \
@@ -341,6 +348,12 @@ mod tests {
         assert_eq!(on_pr.base, "");
         // Only pushing needs no pull request at all.
         assert!(decide("feature/x", None, false, None).is_ok());
+        // A base is the base of a pull request: not for output branch.
+        let err = decide("feature/x", Some("main"), false, None).unwrap_err();
+        assert!(
+            err.to_string().contains("--base only applies to output pr"),
+            "{err}"
+        );
     }
 
     #[test]

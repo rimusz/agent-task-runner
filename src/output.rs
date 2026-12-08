@@ -1150,7 +1150,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
             Ok(Some(url))
         }
         Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
+            let err = crate::github_auth::redact_secrets(&String::from_utf8_lossy(&o.stderr));
             tracing::warn!(task = %task.key, "gh pr create: {err}");
             let first = err
                 .lines()

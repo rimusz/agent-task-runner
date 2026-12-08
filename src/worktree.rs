@@ -925,10 +925,15 @@ pub fn acquire_pool_worktree(
         main,
         reset,
         occupied_by_other,
+        true,
     )
 }
 
 /// [`acquire_pool_worktree`] with the slot on the local branch `branch`.
+/// `take_branch`: detach any other tree that has `branch` checked out first
+/// (a task's own `<prefix>/<key>`). A named branch is shared (#302): there
+/// the caller has checked the other trees, and `checkout -B` fails if one
+/// still has it.
 #[allow(clippy::too_many_arguments)]
 pub fn acquire_pool_worktree_on(
     repo: &Path,
@@ -940,6 +945,7 @@ pub fn acquire_pool_worktree_on(
     main: &str,
     reset: bool,
     occupied_by_other: bool,
+    take_branch: bool,
 ) -> Result<PathBuf> {
     let dest = pool_slot_path(root, repo, provider, slot);
     if occupied_by_other {
@@ -954,7 +960,9 @@ pub fn acquire_pool_worktree_on(
             return Ok(dest);
         }
         warn_if_worktree_busy(&dest, key);
-        detach_branch_elsewhere(repo, &dest, branch);
+        if take_branch {
+            detach_branch_elsewhere(repo, &dest, branch);
+        }
         reset_pool_slot(&dest, key, branch, main)?;
         ensure_atr_exclude(&dest)?;
         return Ok(dest);
@@ -970,7 +978,9 @@ pub fn acquire_pool_worktree_on(
     {
         let _ = std::fs::remove_dir(&dest);
     }
-    detach_branch_elsewhere(repo, &dest, branch);
+    if take_branch {
+        detach_branch_elsewhere(repo, &dest, branch);
+    }
     // --detach so two providers can share a task key (branch name) across slots.
     let status = git_worktree_add(repo, &dest, &["--detach"], main)?;
     if !status.success() {
@@ -1527,6 +1537,62 @@ mod tests {
             err.contains("commits that are not on branch `feature/x`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_pool_slot_on_a_named_branch_never_takes_it_from_another_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let root = dir.path().join("work");
+        init_sample_repo(&repo).unwrap();
+        git_in(&repo, &["branch", "feature/x"]);
+        let first = acquire_pool_worktree_on(
+            &repo,
+            &root,
+            "claude",
+            0,
+            "a",
+            "feature/x",
+            "main",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(current_branch(&first).as_deref(), Some("feature/x"));
+        // A second slot for another task on the same branch: refused, and
+        // the first tree keeps the branch (no detach behind its back).
+        let err = acquire_pool_worktree_on(
+            &repo,
+            &root,
+            "claude",
+            1,
+            "b",
+            "feature/x",
+            "main",
+            true,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("checkout -B feature/x"), "{err:#}");
+        assert_eq!(current_branch(&first).as_deref(), Some("feature/x"));
+        // `<prefix>/<key>` branches still move to the slot that asks.
+        let own = acquire_pool_worktree_on(
+            &repo,
+            &root,
+            "claude",
+            1,
+            "b",
+            "feature/x",
+            "main",
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(current_branch(&own).as_deref(), Some("feature/x"));
+        assert_eq!(current_branch(&first), None);
     }
 
     #[test]
