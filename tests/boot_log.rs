@@ -3,11 +3,12 @@
 //! The real `atr serve` and the real launcher script, each with its stderr
 //! appended to a file in the test's temp dir, the way launchd does it.
 
+mod serve_child;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -183,17 +184,16 @@ cli = "/bin/true"
         .stderr(appending(err))
         .spawn()
         .expect("start atr serve");
-    let s = Serve { child };
-    let health = format!("http://127.0.0.1:{port}/health");
-    let start = Instant::now();
-    while ureq::get(&health).call().is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(90),
-            "atr serve did not listen\n{}",
-            std::fs::read_to_string(err).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let mut s = Serve { child };
+    serve_child::wait_listening(
+        &mut s.child,
+        &format!("http://127.0.0.1:{port}"),
+        "atr serve",
+        &serve_child::Said {
+            stderr: err.to_path_buf(),
+            log: dir.join("atr.log"),
+        },
+    );
     s
 }
 

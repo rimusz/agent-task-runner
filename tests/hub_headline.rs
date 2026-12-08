@@ -4,6 +4,9 @@
 //! `m1` only, whose GitHub intake is off, and `reh-beta` on `mini` only,
 //! which the operator drains.
 
+mod serve_child;
+
+use serve_child::Said;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -128,16 +131,14 @@ reported_usage = "claude_stream"
     let child = atr_cmd(dir)
         .args(["serve", "--role", role])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(serve_child::stderr_file(dir))
         .spawn()
         .expect("start atr serve");
-    let s = Serve {
+    let mut s = Serve {
         child,
         base: format!("http://127.0.0.1:{port}"),
     };
-    wait(&format!("{role} to listen"), dir, || {
-        ureq::get(&format!("{}/health", s.base)).call().is_ok()
-    });
+    serve_child::wait_listening(&mut s.child, &s.base, role, &Said::in_dir(dir));
     s
 }
 

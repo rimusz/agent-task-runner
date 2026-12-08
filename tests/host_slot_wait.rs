@@ -3,6 +3,9 @@
 //! `atr status` and `atr tasks <id>`, run as their own processes, name the
 //! lane that is in the way.
 
+mod serve_child;
+
+use serve_child::Said;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -188,16 +191,14 @@ fn a_lane_behind_the_testing_slot_says_which_lane_it_waits_for() {
     let child = atr_cmd(dir)
         .args(["serve"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(serve_child::stderr_file(dir))
         .spawn()
         .expect("start atr serve");
-    let s = Serve {
+    let mut s = Serve {
         child,
         base: format!("http://127.0.0.1:{port}"),
     };
-    wait("atr to listen", dir, || {
-        ureq::get(&format!("{}/health", s.base)).call().is_ok()
-    });
+    serve_child::wait_listening(&mut s.child, &s.base, "atr", &Said::in_dir(dir));
 
     // The iOS lane takes the one testing slot.
     atr(dir, &["submit", IOS, "--body", "prove ios"]);
