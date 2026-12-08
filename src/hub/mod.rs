@@ -168,6 +168,10 @@ fn waited(d: Duration) -> String {
     crate::duration::format_duration(Duration::from_secs(d.as_secs() / 60 * 60))
 }
 
+/// `hub_notes` kind: the side (`review` or `other`) of a superseded cycle
+/// whose restart had to wait; the next claim takes that side first (#356).
+const NOTE_RESTART_SIDE: &str = "restart_side";
+
 /// The lanes are a review cycle (#356).
 fn is_review_cycle(lanes: &[HubLane]) -> bool {
     lanes.iter().any(|l| l.kind == "review")
@@ -323,6 +327,32 @@ impl Hub<'_> {
             .into_iter()
             .filter(|l| self.is_review_side(l) == review)
             .collect()
+    }
+
+    /// The side of a superseded cycle whose restart had to wait
+    /// (`Some(true)` = review), while an intake label of that side is still
+    /// on the issue. Someone took that label off: the note is dropped.
+    fn restart_side(&self, repo: &str, issue: &HubIssue) -> Option<bool> {
+        let noted = self
+            .db
+            .hub_notes_of(repo, issue.number, NOTE_RESTART_SIDE)
+            .ok()?
+            .into_iter()
+            .next()?;
+        let review = noted == "review";
+        let present = self
+            .cfg
+            .hub
+            .intake_labels
+            .iter()
+            .any(|l| issue.has(l) && self.is_review_side(l) == review);
+        if !present {
+            let _ = self
+                .db
+                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+            return None;
+        }
+        Some(review)
     }
 
     /// `[hub] review_labels` is set (#356).
@@ -1133,9 +1163,11 @@ impl Hub<'_> {
         }
         let hub = &self.cfg.hub;
         // A superseded cycle (new head SHA, label change) starts again on its
-        // own side: an intake label of the other side waiting on the issue
-        // is left for the claim after this cycle ends (#356). With no intake
+        // own side (#356). An intake label of the other side waiting on the
+        // issue is left for the claim after this cycle ends. With no intake
         // label of that side left, the old cycle's intake is claimed again.
+        // A restart that had to wait is remembered (`NOTE_RESTART_SIDE`), so
+        // the next claim takes that side first, not the waiting one.
         let restart = superseded_from
             .as_ref()
             .and_then(|(old, _)| old.iter().find(|l| !l.intake.is_empty()))
@@ -1146,12 +1178,14 @@ impl Hub<'_> {
                     is_review_cycle(std::slice::from_ref(l)),
                 )
             });
-        let found = hub.intake_labels.iter().find(|l| {
-            issue.has(l)
-                && restart
-                    .as_ref()
-                    .is_none_or(|(_, _, review)| self.is_review_side(l) == *review)
-        });
+        let side: Option<bool> = match &restart {
+            Some((_, _, review)) => Some(*review),
+            None => self.restart_side(repo, issue),
+        };
+        let found = hub
+            .intake_labels
+            .iter()
+            .find(|l| issue.has(l) && side.is_none_or(|review| self.is_review_side(l) == review));
         let (intake, kind) = if let Some(found) = found {
             (found.clone(), hub.kind_of(found))
         } else if let Some((i, k, _)) = &restart {
@@ -1221,25 +1255,43 @@ impl Hub<'_> {
                         &format!("wait: {}; {why}", t.label()),
                     );
                 }
+                // A superseded cycle that cannot be placed again goes back to
+                // where it was before its claim: lane labels off, its intake
+                // label back on (unless one of its side is still there), and
+                // its side noted so the next claim restarts it first.
                 if let Some((old_lanes, _)) = &superseded_from {
                     let remove: Vec<String> = old_lanes
                         .iter()
                         .map(|l| l.label.clone())
                         .filter(|l| !l.is_empty() && issue.has(l))
                         .collect();
+                    let review = matches!(kind, IntakeKind::Review);
                     let mut add: Vec<String> = Vec::new();
-                    if let Some((fb_intake, _)) = fallback_intake {
-                        if !fb_intake.is_empty() && !hub.intake_labels.iter().any(|l| issue.has(l))
-                        {
-                            add.push(fb_intake.to_string());
-                        }
+                    if !intake.is_empty()
+                        && !hub
+                            .intake_labels
+                            .iter()
+                            .any(|l| issue.has(l) && self.is_review_side(l) == review)
+                    {
+                        add.push(intake.clone());
                     }
-                    if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
-                        tracing::warn!(
+                    match self.edit_labels_if_any(repo, issue.number, &add, &remove) {
+                        Ok(()) => {
+                            let _ = self
+                                .db
+                                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+                            let _ = self.db.hub_note(
+                                repo,
+                                issue.number,
+                                NOTE_RESTART_SIDE,
+                                if review { "review" } else { "other" },
+                            );
+                        }
+                        Err(e) => tracing::warn!(
                             repo,
                             issue = issue.number,
                             "hub supersede wait edit failed: {e:#}"
-                        );
+                        ),
                     }
                 }
                 self.log_wait(repo, issue.number, &why);
@@ -1333,6 +1385,9 @@ impl Hub<'_> {
             return Err(e.context("gh issue edit"));
         }
         tracing::info!(repo, issue = issue.number, labels = %add.join(","), "hub: assigned");
+        let _ = self
+            .db
+            .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
         if hub.audit_comment {
             let what = lanes
                 .iter()

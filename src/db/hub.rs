@@ -480,6 +480,28 @@ impl Db {
         Ok(())
     }
 
+    /// Every note of one kind for an issue, newest first.
+    pub fn hub_notes_of(&self, repo: &str, issue: i64, kind: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT sig FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 ORDER BY rowid DESC",
+        )?;
+        let rows = st
+            .query_map(params![repo, issue, kind], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forget every hub note of one kind for an issue.
+    pub fn hub_notes_clear(&self, repo: &str, issue: i64, kind: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, issue, kind],
+        )?;
+        Ok(())
+    }
+
     /// Record a hub note, or move its time to now when it is already there.
     pub fn hub_note_touch(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
         let conn = self.lock();

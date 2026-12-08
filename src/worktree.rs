@@ -1319,14 +1319,6 @@ fn ensure_worktree_no_push_with_msg(worktree: &Path, msg: &str) -> Result<()> {
 
 /// Remove what [`ensure_worktree_no_push`] added (winner promotion).
 pub fn clear_worktree_no_push(worktree: &Path) -> Result<()> {
-    if !worktree
-        .join(".atr")
-        .join("hooks")
-        .join("pre-push")
-        .exists()
-    {
-        return Ok(());
-    }
     let _ = quiet_git()
         .current_dir(worktree)
         .args(["config", "--worktree", "--unset", "core.hooksPath"])

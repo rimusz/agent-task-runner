@@ -257,6 +257,9 @@ fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other
 
 #[test]
 fn a_new_head_sha_supersedes_an_open_review_cycle() {
+    // Hub side only: the lanes are handed out again on the new head. The
+    // worker reviewing that head again (a finished task under the same key)
+    // is part 3 of #356.
     let r = review_rig("");
     r.gh.pr(REPO, 23, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
@@ -296,6 +299,72 @@ fn a_new_head_restarts_an_open_review_as_a_review_and_a_waiting_proof_keeps_wait
     );
     assert!(lanes.iter().all(|l| l.intake == "atr:review"), "{lanes:?}");
     assert!(r.gh.labels(28).contains(&"atr:go".to_string()));
+}
+
+/// Every worker of the rig stops answering, or answers again (idle).
+fn workers_up(r: &Rig, up: bool) {
+    for w in ["mini", "m1"] {
+        r.st.set(w, up.then(|| status(&[], vec![])));
+    }
+}
+
+#[test]
+fn a_restart_that_has_to_wait_stays_a_review_and_the_waiting_proof_keeps_waiting() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 37, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    add_label(&r, 37, "atr:go");
+    // A push while no worker can take the restart: it waits.
+    workers_up(&r, false);
+    r.gh.set_head_sha(37, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    assert!(r.lanes(37).is_empty(), "{:?}", r.lanes(37));
+    let labels = r.gh.labels(37);
+    assert!(labels.contains(&"atr:review".to_string()), "{labels:?}");
+    assert!(labels.contains(&"atr:go".to_string()), "{labels:?}");
+    assert!(!labels.iter().any(|l| l.contains(":review-")), "{labels:?}");
+    // Still nobody: nothing else starts.
+    r.hub().intake_tick().unwrap();
+    assert!(r.lanes(37).is_empty());
+    // Workers back: the review restarts on the new head, the proof waits.
+    workers_up(&r, true);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(37);
+    assert!(
+        lanes
+            .iter()
+            .all(|l| l.kind == "review" && l.head_sha.starts_with("fedcba")),
+        "{lanes:?}"
+    );
+    assert!(r.gh.labels(37).contains(&"atr:go".to_string()));
+}
+
+#[test]
+fn a_restart_that_has_to_wait_stays_a_proof_and_the_waiting_review_keeps_waiting() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 38, &["atr:go"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    add_label(&r, 38, "atr:review");
+    workers_up(&r, false);
+    r.gh.set_head_sha(38, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    assert!(r.lanes(38).is_empty(), "{:?}", r.lanes(38));
+    let labels = r.gh.labels(38);
+    assert!(labels.contains(&"atr:go".to_string()), "{labels:?}");
+    assert!(labels.contains(&"atr:review".to_string()), "{labels:?}");
+    r.hub().intake_tick().unwrap();
+    assert!(r.lanes(38).is_empty());
+    workers_up(&r, true);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lanes = r.lanes(38);
+    assert!(
+        !lanes.is_empty()
+            && lanes
+                .iter()
+                .all(|l| l.kind != "review" && l.head_sha.starts_with("fedcba")),
+        "{lanes:?}"
+    );
+    assert!(r.gh.labels(38).contains(&"atr:review".to_string()));
 }
 
 #[test]
