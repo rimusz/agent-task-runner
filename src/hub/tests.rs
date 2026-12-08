@@ -5,6 +5,7 @@ use std::sync::Mutex;
 mod closed;
 mod delivery;
 mod reasons;
+mod review;
 mod wait_log;
 
 // ---- pure decisions -------------------------------------------------
@@ -764,6 +765,13 @@ fn rig(hub_extra: &str) -> Rig {
 }
 
 fn new_rig(hub_extra: &str) -> Rig {
+    rig_with_hub(&format!(
+        "intake_labels = [\"atr:go\", \"atr:code\"]\ncoding_labels = [\"atr:code\"]\n{hub_extra}"
+    ))
+}
+
+/// [`new_rig`] with the whole `[hub]` body (after `enabled = true`) given.
+fn rig_with_hub(hub_body: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::parse_config_toml(&format!(
         r#"
@@ -778,9 +786,7 @@ github = "{REPO}"
 label = "atr:mini,atr:mini:ios,atr:mini:android"
 [hub]
 enabled = true
-intake_labels = ["atr:go", "atr:code"]
-coding_labels = ["atr:code"]
-{hub_extra}
+{hub_body}
 [[worker]]
 name = "mini"
 local = true

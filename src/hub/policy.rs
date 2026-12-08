@@ -283,6 +283,7 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                 None => Decision::Wait,
             }
         }
+        IntakeKind::Review => decide_review(views),
         IntakeKind::Proof => {
             let ios_free = free_only(views, Some("ios"), SlotNeed::Testing);
             let and_free = free_only(views, Some("android"), SlotNeed::Testing);
@@ -355,6 +356,53 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                 _ => Decision::Wait,
             }
         }
+    }
+}
+
+/// A review (#356): the CLI lane and the agy lane, each on a worker with a
+/// free research slot (reviews are light and never take a testing slot).
+/// Both go to one worker when it has room for two, else to two workers, else
+/// it waits. Free workers first, then coding-busy, then proof-busy.
+fn decide_review(views: &[WorkerView]) -> Decision {
+    let tier = |v: &WorkerView| match v.avail {
+        Avail::Free => 0,
+        Avail::CodingBusy => 1,
+        Avail::ProofBusy => 2,
+        Avail::Blocked(_) => 9,
+    };
+    let ranked_for = |n: u32| {
+        let mut idx: Vec<usize> = (0..views.len())
+            .filter(|i| tier(&views[*i]) < 9 && views[*i].slots.fits(SlotNeed::Research, n))
+            .collect();
+        idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
+        idx
+    };
+    let [cli, agy] = crate::hub_config::REVIEW_LANES;
+    if let Some(w) = ranked_for(2).first() {
+        return Decision::Assign(vec![
+            Pick {
+                lane: Some(cli),
+                worker: *w,
+            },
+            Pick {
+                lane: Some(agy),
+                worker: *w,
+            },
+        ]);
+    }
+    let one = ranked_for(1);
+    match (one.first(), one.get(1)) {
+        (Some(a), Some(b)) => Decision::Assign(vec![
+            Pick {
+                lane: Some(cli),
+                worker: *a,
+            },
+            Pick {
+                lane: Some(agy),
+                worker: *b,
+            },
+        ]),
+        _ => Decision::Wait,
     }
 }
 
@@ -542,9 +590,17 @@ pub fn view_for(
         .filter(|l| l.worker == w.name && l.state == "assigned")
         .collect();
     let proof = running.iter().any(|k| is_proof_key(k)) || mine.iter().any(|l| l.kind == "proof");
+    // A running review lane (#356) is a light read-only turn, like research
+    // on the hub's side: it does not make the worker coding-busy.
+    let review_running = running
+        .iter()
+        .filter(|k| crate::hub_config::review_lane_of_key(k).is_some())
+        .count() as i64;
     let coding = mine.iter().any(|l| l.kind == "coding")
-        || running.iter().any(|k| !is_proof_key(k))
-        || inflight > 0;
+        || running
+            .iter()
+            .any(|k| !is_proof_key(k) && crate::hub_config::review_lane_of_key(k).is_none())
+        || inflight > review_running;
     let avail = if proof {
         Avail::ProofBusy
     } else if coding {
@@ -810,7 +866,11 @@ pub(super) fn task_matches_lane(
                 && key.ends_with(&format!("-{l}"));
             by_key || by_field
         }
-        None => !is_proof_key(key) && t.get("issue").and_then(|i| i.as_i64()) == Some(issue),
+        None => {
+            !is_proof_key(key)
+                && crate::hub_config::review_lane_of_key(key).is_none()
+                && t.get("issue").and_then(|i| i.as_i64()) == Some(issue)
+        }
     }
 }
 
@@ -862,6 +922,19 @@ pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
     }
     if lanes.iter().any(|l| l.state == "expired") {
         return Some("expired");
+    }
+    if lanes.iter().any(|l| l.kind == "review") {
+        // A review passes only once both review lanes have rows (#356).
+        let all = crate::hub_config::REVIEW_LANES
+            .iter()
+            .all(|r| lanes.iter().any(|l| l.lane == *r));
+        if !all {
+            return None;
+        }
+        return lanes
+            .iter()
+            .all(|l| l.state == "passed")
+            .then_some("passed");
     }
     let proof = lanes
         .iter()

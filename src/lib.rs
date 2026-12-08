@@ -63,6 +63,7 @@ pub mod repos;
 pub mod reset;
 pub mod retry;
 pub mod review;
+pub mod review_lane;
 pub mod rfc3339;
 pub mod runner;
 pub mod runnerlock;

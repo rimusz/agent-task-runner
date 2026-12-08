@@ -152,7 +152,9 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
         .unwrap_or_else(|_| crate::task::infer_workspace_kind(task.repo.as_deref().unwrap_or("")));
     match output {
         OutputKind::Reply => deliver_reply(shared, &task, source, &payload),
-        OutputKind::Text => Ok(()),
+        // A hub review lane (#356) posts its verdict comment; any other
+        // `text` task keeps its result in atr only.
+        OutputKind::Text => crate::review_lane::deliver(shared, &task, &payload),
         OutputKind::Webhook => post_webhook(&task.output_spec, &payload),
         OutputKind::Patch => write_patch(&task, workspace, &payload),
         OutputKind::Branch => push_branch(shared, &task),
@@ -1793,6 +1795,95 @@ cli = "/bin/true"
             calls.contains("END-OF-LONG-ANSWER"),
             "comment was truncated"
         );
+    }
+
+    /// A review lane task (#356) in `e`'s repo, which now has a GitHub slug,
+    /// with a gh that answers the comment list from `comments.json`, written
+    /// by `comments` from the sample repo's head.
+    fn review_env(comments: impl Fn(&str) -> String) -> (Env, String) {
+        let e = env();
+        let d = e.dir.path();
+        let sha = crate::worktree::resolve_commit(&e.repo, "HEAD").unwrap();
+        std::fs::write(d.join("comments.json"), comments(&sha)).unwrap();
+        std::fs::write(
+            d.join("gh"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\ncase \"$*\" in *--body-file*|*--input*) cat >> '{log}';; esac\necho '---' >> '{log}'\ncase \"$*\" in *comments\\ --paginate*) cat '{c}';; esac\nexit 0\n",
+                log = e.gh_log.display(),
+                c = d.join("comments.json").display()
+            ),
+        )
+        .unwrap();
+        {
+            let mut cfg = e.shared.config.write().unwrap();
+            let mut repo = cfg.shorthand_repo();
+            repo.name = "acme".into();
+            repo.path = e.repo.clone();
+            repo.github = "o/r".into();
+            repo.shorthand = false;
+            cfg.repos = vec![repo];
+        }
+        let key = "acme-5-review-cli";
+        task(
+            &e,
+            key,
+            "text",
+            "",
+            "github",
+            "Checked.\nVERDICT: CHANGES\nsrc/a.rs:3 off by one",
+        );
+        e.shared
+            .db
+            .set_task_labels(key, "atr:review-cli,atr:m1:review-cli")
+            .unwrap();
+        (e, sha)
+    }
+
+    #[test]
+    fn a_review_lane_posts_one_verdict_comment_for_its_head() {
+        let (e, sha) = review_env(|_| "[]".into());
+        finalize(&e.shared, "acme-5-review-cli").unwrap();
+        let calls = gh_calls(&e);
+        assert!(
+            calls.contains("api\nrepos/o/r/issues/5/comments\n--paginate"),
+            "{calls}"
+        );
+        assert!(calls.contains("issue\ncomment\n5\n--repo\no/r"), "{calls}");
+        assert!(
+            calls.contains(&format!(
+                "atr review (cli) {sha}: CHANGES\n\nsrc/a.rs:3 off by one"
+            )),
+            "{calls}"
+        );
+        assert!(!calls.contains("PATCH"), "{calls}");
+    }
+
+    #[test]
+    fn a_review_lane_rerun_on_the_same_head_edits_its_comment() {
+        let (e, _) = review_env(|sha| {
+            format!(
+                r#"[[{{"id":40,"body":"atr review (cli) 0000000: PASS"}},{{"id":41,"body":"atr review (cli) {sha}: PASS\n\nNo findings."}}]]"#
+            )
+        });
+        finalize(&e.shared, "acme-5-review-cli").unwrap();
+        let calls = gh_calls(&e);
+        assert!(
+            calls.contains("api\n-X\nPATCH\nrepos/o/r/issues/comments/41"),
+            "{calls}"
+        );
+        assert!(
+            !calls.contains("issue\ncomment"),
+            "no second comment: {calls}"
+        );
+        assert!(calls.contains(": CHANGES"), "{calls}");
+    }
+
+    #[test]
+    fn a_plain_text_task_posts_nothing() {
+        let e = env();
+        task(&e, "o-text", "text", "", "cli", "VERDICT: PASS");
+        finalize(&e.shared, "o-text").unwrap();
+        assert!(gh_calls(&e).is_empty());
     }
 
     #[test]

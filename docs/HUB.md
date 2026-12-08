@@ -41,8 +41,10 @@ sequenceDiagram
 | `atr:<worker>` | hub | Whole issue, one task (coding). |
 | `atr:<worker>:ios`, `atr:<worker>:android` | hub | That proof lane only. |
 | `[hub] proof_class_label` / `coding_class_label` (example `atr:test`, `atr:code`) | hub, on claim | Class label added in the same edit. Empty = off. May also be an intake label; then the claim keeps it and the end of the cycle removes it. |
+| `atr:review` (config: `[hub] review_labels`, default none) | PR author | "Review this pull request." A read-only CLI review lane and a read-only agy review lane ([Review lanes](#review-lanes)). |
+| `atr:<worker>:review-cli`, `atr:<worker>:review-agy` | hub | That review lane only. |
 
-Intake labels have a kind: **proof** (split into iOS and Android lanes), **coding** (one worker, whole issue), or **research** (one worker, whole issue, light slot). List coding intake labels in `[hub] coding_labels` and research intake labels in `[hub] research_labels`. Every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only. `research_labels` defaults to empty, so an existing hub config does not gain a research kind.
+Intake labels have a kind: **proof** (split into iOS and Android lanes), **coding** (one worker, whole issue), **research** (one worker, whole issue, light slot), or **review** (a pull request's CLI and agy review lanes, light slots; [Review lanes](#review-lanes)). List coding intake labels in `[hub] coding_labels`, research intake labels in `[hub] research_labels` and review intake labels in `[hub] review_labels`. Every other intake label is a proof label (`proof_labels` is accepted to say so explicitly). With only `atr:go` configured it is a proof label. No other label names are built in; the final test/coding intake names are not decided yet and are config only. `research_labels` defaults to empty, so an existing hub config does not gain a research kind.
 
 The hub never puts two plain worker labels on one issue. The labels must exist in the GitHub repo (`gh issue edit --add-label` fails on a missing label; the hub logs that and retries on the next poll).
 
@@ -57,6 +59,16 @@ A lane label gives a lane-scoped task on the worker (`src/github.rs`):
 - every issue label is copied onto each lane task, so a class label already on the issue (`atr:test`, `atr:code`) applies to both lanes. The worker's `[labels.<name>]` then picks the provider list. The hub does not invent a class from the intake kind.
 
 This applies on every atr, hub or not, because workers do not know whether a hub exists.
+
+### Review lanes
+
+With `[hub] review_labels = ["atr:review"]` (the label must also be in `intake_labels`; empty, the default, turns the review kind off and changes nothing) a pull request labelled `atr:review` gets two read-only review lanes on its head commit (#356):
+
+- **Claim.** One edit adds `atr:<worker>:review-cli` and `atr:<worker>:review-agy` (and `[hub] review_class_label` when set) and removes `atr:review`. The cycle has exactly these two lanes (`hub_lanes.kind = review`) and records the head SHA. Each lane needs a free research slot: both lanes go to one worker with room for two, else one to each of two workers, else the pull request waits. A review never takes a testing or coding slot, and a running review does not make a worker coding-busy. `[hub.allowed_workers] review = [...]` limits which workers review.
+- **The worker.** `atr:<worker>:review-cli` gives the task `<repo>-<n>-review-cli` (and `-review-agy` likewise). It must be in that worker's `[[repo]] label`, like the proof lane labels; the hub skips a worker that does not watch both. The task is read-only: its tree is reset to the pull request head (a merged or closed pull request is refused, as for a proof lane), pushing from it is blocked, its output is `text` (the agent posts nothing), and its brief asks for a first line `VERDICT: PASS` or `VERDICT: CHANGES` followed by the findings. It also carries the label `atr:review-cli` or `atr:review-agy` first, so the worker's `[labels."atr:review-cli"] providers = ["grok"]` and `[labels."atr:review-agy"] providers = ["agy"]` choose each lane's agent; that label is never put on GitHub.
+- **The comment.** When the task's turn ends, atr posts its answer as one comment `atr review (cli) <sha>: PASS|CHANGES` (or `(agy)`), followed by the findings. A run of the same lane on the same commit edits that comment instead of adding one. An answer without a verdict line is posted as `CHANGES` with a note. Workers do not read comments starting `atr review (` into a task, like `atr-hub:` lines.
+- **Outcome.** A review lane passes when its task has answered, whatever the verdict (the verdict is in the comment); it fails like any lane when the task fails or the worker is unreachable. The cycle ends when both lanes have passed, or one has finally failed.
+- **Beside a proof.** A pull request has one open cycle at a time. A review label added while a proof or coding cycle is open waits for that cycle to end (it neither supersedes it nor counts as a second class label), and a proof label added during a review waits the same way. A claim of either side leaves the other side's labels alone. A new head SHA supersedes an open review cycle as it does a proof cycle.
 
 ## Claim
 
@@ -494,6 +506,8 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 `POST /hub/report` on the hub takes no token, like `/status`, and sits behind the same `Host` check. It accepts only a configured `[[worker]]` name, reads at most 64 KiB, bounds every stored field, refuses a request with a foreign browser `Origin`, and never changes a lane, a label or a task by itself: it stores one heartbeat row and asks for an early `/status` read. The report holds task keys, counts and slot numbers, no prompt text and no secrets. `hub_url` must be a plain base URL (no user, query or fragment), since it is shown in `/status`.
 
 ## Open follow-ups
+
+- **Review lanes (#356), still to come.** Commit statuses on the reviewed SHA (`nixer/review-cli`, `nixer/review-agy`, and `atr/ios` / `atr/android` from the proof lanes), the wake to the pull request author's agent (`[hub] author_agents`), marking a superseded SHA's statuses, and a `doctor` check that the token may write statuses. Until then the end of a review cycle wakes `notify_agent` like any other cycle.
 
 - **Hub to worker is still by label.** Workers push task reports and heartbeats over HTTP (`POST /hub/report`, above), but the hub has no push to a worker: a hand-over is a GitHub label the worker's own poller picks up, so a start waits for that worker's `[github] poll_interval`. Tincan is not used for either direction (`src/tincan.rs` is send-only), and `[hub] listen_agent` stays parsed but unused.
 - **Lane never started.** A hub-claimed lane whose worker never shows a task times out after `[hub] ack_timeout` (default 3m, checked at the status poll), is reassigned once with a `hub_events` record and `notify_agent` notice, or is released (`no ack`, label removed, urgent end-wake). Check `atr worker list` and the worker's `[[repo]] label`.

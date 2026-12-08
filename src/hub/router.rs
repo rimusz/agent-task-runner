@@ -163,7 +163,7 @@ pub fn classify_tier<S: AsRef<str>>(
         DifficultyTier::Easy
     } else {
         match kind {
-            Some(IntakeKind::Research) => DifficultyTier::Easy,
+            Some(IntakeKind::Research | IntakeKind::Review) => DifficultyTier::Easy,
             Some(IntakeKind::Proof) => DifficultyTier::Normal,
             Some(IntakeKind::Coding) => DifficultyTier::Hard,
             None => DifficultyTier::Normal,

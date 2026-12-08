@@ -75,6 +75,12 @@ fn proof_start_ref(key: &str) -> String {
     format!("refs/atr/proof-start/{safe}")
 }
 
+/// The pull request head [`record_proof_start`] wrote for `key`, if any.
+/// `repo` may be the repo or any of its worktrees (they share refs).
+pub fn proof_start(repo: &Path, key: &str) -> Option<String> {
+    resolve_commit(repo, &proof_start_ref(key))
+}
+
 /// Remember the pull request head a proof lane's tree was reset to (#235).
 pub fn record_proof_start(repo: &Path, key: &str, sha: &str) -> Result<()> {
     git_ok(repo, &["update-ref", &proof_start_ref(key), sha])

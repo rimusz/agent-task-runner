@@ -102,6 +102,11 @@ pub fn classify(cfg: &Config, task: &Task) -> TaskSlot {
     if exempt(task) {
         return TaskSlot::Exempt;
     }
+    // A review lane is a read-only answer (#356), whatever class label the
+    // pull request carries.
+    if is_review_lane(task) {
+        return TaskSlot::Research;
+    }
     if is_testing(cfg, task) {
         return TaskSlot::Testing;
     }
@@ -122,7 +127,14 @@ fn exempt(task: &Task) -> bool {
 }
 
 pub(crate) fn is_proof_lane(cfg: &Config, task: &Task) -> bool {
-    !exempt(task) && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
+    !exempt(task)
+        && !is_review_lane(task)
+        && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
+}
+
+/// A hub review lane task (`<key>-review-cli` / `-review-agy`, #356).
+pub(crate) fn is_review_lane(task: &Task) -> bool {
+    crate::hub_config::review_lane_of_task(&task.key, &task.labels).is_some()
 }
 
 fn is_testing(cfg: &Config, task: &Task) -> bool {
@@ -466,7 +478,7 @@ pub fn reserve_kind(room: &mut SlotRoom, kind: &str) {
             sub(&mut room.testing);
             sub(&mut room.total);
         }
-        "research" => sub(&mut room.research),
+        "research" | "review" => sub(&mut room.research),
         _ => {
             sub(&mut room.coding);
             sub(&mut room.total);
@@ -568,6 +580,27 @@ impl Caps {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn a_review_lane_is_research_even_on_a_pull_request_labelled_for_proof() {
+        let cfg = cfg();
+        let t = Task {
+            key: "nixer-app-5-review-agy".into(),
+            labels: "atr:review-agy,atr:test".into(),
+            output_kind: "text".into(),
+            ..Task::default()
+        };
+        assert!(is_review_lane(&t));
+        assert!(!is_proof_lane(&cfg, &t));
+        assert_eq!(classify(&cfg, &t), TaskSlot::Research);
+        // Without the lane label it is what its labels say, as before.
+        let plain = Task {
+            labels: "atr:test".into(),
+            ..t
+        };
+        assert!(!is_review_lane(&plain));
+        assert_eq!(classify(&cfg, &plain), TaskSlot::Testing);
+    }
 
     fn host(total: u32, testing: u32, coding: u32, research: u32) -> HostConfig {
         HostConfig {

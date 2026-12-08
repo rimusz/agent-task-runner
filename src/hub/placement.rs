@@ -267,6 +267,7 @@ pub fn kind_str(kind: &IntakeKind) -> &'static str {
         IntakeKind::Coding => "coding",
         IntakeKind::Proof => "proof",
         IntakeKind::Research => "research",
+        IntakeKind::Review => "review",
     }
 }
 
@@ -274,6 +275,7 @@ pub fn kind_from_lane(kind: &str) -> IntakeKind {
     match kind {
         "proof" => IntakeKind::Proof,
         "research" => IntakeKind::Research,
+        "review" => IntakeKind::Review,
         _ => IntakeKind::Coding,
     }
 }
@@ -466,7 +468,7 @@ fn worker_why(v: &WorkerView, kind: &IntakeKind) -> String {
         (_, IntakeKind::Coding) => {
             slot_why(v, SlotNeed::Coding, 1).unwrap_or_else(|| NOT_CHOSEN.into())
         }
-        (_, IntakeKind::Research) => {
+        (_, IntakeKind::Research | IntakeKind::Review) => {
             slot_why(v, SlotNeed::Research, 1).unwrap_or_else(|| NOT_CHOSEN.into())
         }
         (_, IntakeKind::Proof) => proof_why(v),

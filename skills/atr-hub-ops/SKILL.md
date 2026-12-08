@@ -91,7 +91,7 @@ Before a release that touches the hub, the workers, reports, placement or the se
 
 ## Keep a repo on named workers
 
-`[hub.allowed_workers]` on the hub, keyed by `[[repo]]` name or GitHub slug (or a class: `coding`, `proof`, `research`), value = worker names. The repo must also be in `[hub] repos` (or `repos` empty). Example: `atr = ["rsmbp"]`, `nixer-app = ["mini", "m1"]`. An issue of a listed repo waits rather than spill onto another worker. `atr worker list` prints `allowed: <repo> -> <workers>` and `allowed: warning: …` for a key or name that cannot work; `atr doctor` warns the same (`hub allowed_workers`). On the hub host the poller ignores hub intake labels of a hub-routed repo. Recipe: `docs/hub-and-workers.md#keep-a-repo-on-named-workers`.
+`[hub.allowed_workers]` on the hub, keyed by `[[repo]]` name or GitHub slug (or a class: `coding`, `proof`, `research`, `review`), value = worker names. The repo must also be in `[hub] repos` (or `repos` empty). Example: `atr = ["rsmbp"]`, `nixer-app = ["mini", "m1"]`. An issue of a listed repo waits rather than spill onto another worker. `atr worker list` prints `allowed: <repo> -> <workers>` and `allowed: warning: …` for a key or name that cannot work; `atr doctor` warns the same (`hub allowed_workers`). On the hub host the poller ignores hub intake labels of a hub-routed repo. Recipe: `docs/hub-and-workers.md#keep-a-repo-on-named-workers`.
 
 ## Smart router
 
@@ -100,6 +100,10 @@ Before a release that touches the hub, the workers, reports, placement or the se
 - **`agy` chain:** `gemini-pro-orchestrator-neon` (Gemini) -> `claude-sonnet-5-5-medium` -> `claude-opus-5-5-medium` -> next provider; no OpenAI models.
 - **Strict pins win:** `provider:`/`model:` labels, `--provider`, and `--model` bypass the router and record `strict pin: ... (router bypassed; ...)`.
 - Every decision records a one-line reason in `atr tasks <key>`, `atr hub cycles`, `/status`, and `dashboard.json` (`route_reason` and `hub_routing`).
+
+## Review lanes (`atr:review`, #356)
+
+Off unless the hub sets `[hub] review_labels = ["atr:review"]` (also in `intake_labels`). A labelled pull request gets `atr:<worker>:review-cli` + `atr:<worker>:review-agy` (research slots, never a testing slot); each reviewing worker lists both in its `[[repo]] label` and picks the agents with `[labels."atr:review-cli"]` / `[labels."atr:review-agy"]`. The tasks are read-only at the PR head; atr posts one `atr review (cli|agy) <sha>: PASS|CHANGES` comment per lane and head and edits it on a rerun. A review waits for an open proof or coding cycle on the same PR and the other way round. Steps: `docs/hub-and-workers.md#review-a-pull-request-with-atrreview`.
 
 ## Shared config (same provider and repo lists everywhere)
 

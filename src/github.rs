@@ -21,7 +21,7 @@ pub(crate) struct Issue {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Comment {
+pub struct Comment {
     pub(crate) id: i64,
     pub(crate) body: Option<String>,
     pub(crate) user: Option<User>,
@@ -246,6 +246,26 @@ async fn poll_repo(
         // anything else is the single task under the plain key, as before.
         for lane in crate::hub_config::lanes_for_issue(&watched, &labels) {
             let key = crate::hub_config::lane_task_key(&base, lane);
+            // A review lane (#356) carries its own label first, so
+            // `[labels."atr:review-cli"]` / `[labels."atr:review-agy"]` picks
+            // its provider. The pull request's own class labels and
+            // `provider:` / `model:` labels are left off: they choose the
+            // proof's or the coding's agent, not the reviewer, and a second
+            // class label would park the task.
+            let lane_label = lane
+                .filter(|l| crate::hub_config::is_review_lane(l))
+                .map(crate::hub_config::review_lane_task_label);
+            let labels: Vec<&str> = match lane_label.as_deref() {
+                Some(own) => std::iter::once(own)
+                    .chain(labels.iter().copied().filter(|l| {
+                        let low = l.trim().to_ascii_lowercase();
+                        !cfg.is_class_list_label(l)
+                            && !low.starts_with("provider:")
+                            && !low.starts_with("model:")
+                    }))
+                    .collect(),
+                None => labels.clone(),
+            };
             let existed = shared.db.get_task(&key)?.is_some();
             if !existed {
                 let mut body = format!(
@@ -310,7 +330,9 @@ async fn poll_repo(
 
 /// Output for a GitHub intake task (#183).
 ///
-/// A lane-scoped proof task (`atr:<worker>:ios|android`) always replies.
+/// A lane-scoped proof task (`atr:<worker>:ios|android`) always replies. A
+/// review lane (`atr:<worker>:review-cli|review-agy`, #356) is `text`: the
+/// agent posts nothing, and atr posts its verdict as the review comment.
 /// Otherwise the first `[labels.<name>] output` on the issue wins; then a
 /// proof label (`[hub] proof_labels` / `proof_class_label`) keeps `reply`;
 /// then a coding label (`[github] coding_labels`, `[hub] coding_labels`,
@@ -323,6 +345,9 @@ pub(crate) fn intake_output_kind(
     lane: Option<&str>,
 ) -> &'static str {
     const REPLY: &str = "reply";
+    if lane.is_some_and(crate::hub_config::is_review_lane) {
+        return "text";
+    }
     if lane.is_some() {
         return REPLY;
     }
@@ -372,12 +397,16 @@ pub(crate) fn labelled_output(
     if labels.is_empty() {
         return None;
     }
-    let lane = crate::hub_config::LANES.iter().copied().find(|lane| {
-        task.key.ends_with(&format!("-{lane}"))
-            && labels
-                .iter()
-                .any(|l| crate::hub_config::lane_of_label(l) == Some(*lane))
-    });
+    let lane = crate::hub_config::LANES
+        .iter()
+        .chain(crate::hub_config::REVIEW_LANES.iter())
+        .copied()
+        .find(|lane| {
+            task.key.ends_with(&format!("-{lane}"))
+                && labels
+                    .iter()
+                    .any(|l| crate::hub_config::lane_of_label(l) == Some(*lane))
+        });
     Some(intake_output_kind(cfg, &labels, lane)).filter(|out| *out != "reply")
 }
 
@@ -490,7 +519,7 @@ async fn list_issues(
     Ok(merge_issues(issues, prs))
 }
 
-pub(crate) fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
+pub fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Vec::new());
     }
@@ -538,8 +567,14 @@ pub(crate) fn ingest_parsed_comments(
         if body.trim().is_empty() {
             continue;
         }
-        // The hub's audit line is for people, not a follow-up for the agent.
-        if skip_atr_hub && body.trim_start().starts_with("atr-hub:") {
+        // The hub's audit line and atr's own review verdicts (#356) are for
+        // people, not a follow-up for the agent.
+        if skip_atr_hub
+            && (body.trim_start().starts_with("atr-hub:")
+                || body
+                    .trim_start()
+                    .starts_with(crate::review_lane::COMMENT_PREFIX))
+        {
             continue;
         }
         let text = format!("GitHub comment by {login}:\n{body}");
@@ -885,6 +920,50 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
     }
 
     #[tokio::test]
+    async fn review_lane_labels_make_read_only_text_tasks_with_their_own_label() {
+        let dir = tempfile::tempdir().unwrap();
+        lane_issue(
+            dir.path(),
+            r#"{"name":"atr:m1:review-cli"},{"name":"atr:m1:review-agy"},{"name":"atr:test"},{"name":"provider:claude"},{"name":"bug"}"#,
+        );
+        let extra = LANE_EXTRA.replace(
+            "atr:m1:android\"",
+            "atr:m1:android,atr:m1:review-cli,atr:m1:review-agy\"",
+        ) + "[labels.\"atr:test\"]\nproviders = [\"claude\"]\n[labels.\"atr:review-cli\"]\nproviders = [\"claude\"]\n";
+        let s = shared(dir.path(), &extra);
+        poll_once(&s).await.unwrap();
+        assert!(s.db.get_task("acme-5").unwrap().is_none());
+        for (key, own) in [
+            ("acme-5-review-cli", "atr:review-cli"),
+            ("acme-5-review-agy", "atr:review-agy"),
+        ] {
+            let t = s.db.get_task(key).unwrap().expect(key);
+            assert_eq!(t.output_kind, "text", "{key}");
+            let labels: Vec<&str> = t.labels.split(',').map(str::trim).collect();
+            assert_eq!(labels[0], own, "{key} {labels:?}: lane label first");
+            assert!(labels.contains(&"bug"), "{labels:?}");
+            // The proof's class label and a provider pin are not the reviewer's.
+            assert!(!labels.contains(&"atr:test"), "{labels:?}");
+            assert!(!labels.contains(&"provider:claude"), "{labels:?}");
+            let cfg = s.config.read().unwrap().clone();
+            assert!(cfg.class_labels_of(&t.labels).len() <= 1, "{labels:?}");
+            assert!(crate::slots::is_review_lane(&t), "{key}");
+            assert!(!crate::slots::is_proof_lane(&cfg, &t), "{key}");
+            assert_eq!(
+                crate::slots::classify(&cfg, &t),
+                crate::slots::TaskSlot::Research
+            );
+            let msgs = s.db.pending_messages(key).unwrap();
+            assert!(msgs[0].body.contains("VERDICT: PASS"), "{}", msgs[0].body);
+            assert!(msgs[0].body.contains("read-only"), "{}", msgs[0].body);
+        }
+        // A second poll keeps the lane label on the task.
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-5-review-agy").unwrap().unwrap();
+        assert!(t.labels.starts_with("atr:review-agy"), "{}", t.labels);
+    }
+
+    #[tokio::test]
     async fn hub_audit_comments_are_not_ingested_as_follow_ups() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("fake");
@@ -897,6 +976,7 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
         std::fs::write(
             fake.join("gh-comments.json"),
             r#"[{"id":98,"body":"atr-hub: assigned ios -> mini","user":{"login":"rimusz","type":"User"}},
+                {"id":97,"body":"atr review (cli) abc: PASS\n\nNo findings.","user":{"login":"rimusz","type":"User"}},
                 {"id":99,"body":"real follow-up","user":{"login":"alice","type":"User"}}]"#,
         )
         .unwrap();
@@ -907,6 +987,10 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
         assert!(
             !msgs.iter().any(|m| m.body.contains("atr-hub:")),
             "{msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.body.contains("atr review (")),
+            "a review verdict is not a follow-up: {msgs:?}"
         );
     }
 

@@ -168,6 +168,11 @@ fn waited(d: Duration) -> String {
     crate::duration::format_duration(Duration::from_secs(d.as_secs() / 60 * 60))
 }
 
+/// The lanes are a review cycle (#356).
+fn is_review_cycle(lanes: &[HubLane]) -> bool {
+    lanes.iter().any(|l| l.kind == "review")
+}
+
 fn short_sha(sha: &str) -> &str {
     let s = sha.trim();
     &s[..s.len().min(7)]
@@ -248,6 +253,17 @@ impl Hub<'_> {
             let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
                 continue;
             };
+            if matches!(kind, IntakeKind::Review) {
+                // Both review lanes may land on this worker: it must watch
+                // both lane labels (#356).
+                let why = crate::hub_config::REVIEW_LANES
+                    .iter()
+                    .find_map(|l| watch_gap(st, repo, &w.lane_label(l)));
+                if let Some(why) = why {
+                    v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
+                }
+                continue;
+            }
             if !matches!(kind, IntakeKind::Proof) {
                 if let Some(why) = watch_gap(st, repo, &w.label) {
                     v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
@@ -284,12 +300,52 @@ impl Hub<'_> {
     }
 
     /// Every label the hub owns on an issue: intake and all worker labels.
+    /// With `[hub] review_labels` set, also each worker's review lane labels.
     fn managed_labels(&self) -> Vec<String> {
         let mut v = self.cfg.hub.intake_labels.clone();
         for w in &self.cfg.workers {
             v.extend(w.all_labels());
+            if self.review_on() {
+                v.extend(
+                    crate::hub_config::REVIEW_LANES
+                        .iter()
+                        .map(|l| w.lane_label(l)),
+                );
+            }
         }
         v
+    }
+
+    /// The labels a claim of this side may remove: a review claim touches
+    /// only review labels, any other claim leaves them alone (#356).
+    fn managed_labels_of_side(&self, review: bool) -> Vec<String> {
+        self.managed_labels()
+            .into_iter()
+            .filter(|l| self.is_review_side(l) == review)
+            .collect()
+    }
+
+    /// `[hub] review_labels` is set (#356).
+    fn review_on(&self) -> bool {
+        !self.cfg.hub.review_labels.is_empty()
+    }
+
+    /// A label of a review cycle (#356): a review intake label, the review
+    /// class label, or a worker's `atr:<name>:review-cli|review-agy`. A review
+    /// and a proof or coding cycle look at separate labels: a review label
+    /// neither supersedes nor counts as a class of the other side, and the
+    /// other way round. Always false with `review_labels` empty, so nothing
+    /// changes for a hub without reviews.
+    fn is_review_side(&self, label: &str) -> bool {
+        if !self.review_on() {
+            return false;
+        }
+        let hub = &self.cfg.hub;
+        let l = label.trim();
+        hub.review_labels.iter().any(|r| r.eq_ignore_ascii_case(l))
+            || (!hub.review_class_label.is_empty()
+                && hub.review_class_label.eq_ignore_ascii_case(l))
+            || crate::hub_config::lane_of_label(l).is_some_and(crate::hub_config::is_review_lane)
     }
 
     /// One intake pass over every hub repo. Returns how many issues it claimed.
@@ -430,7 +486,7 @@ impl Hub<'_> {
         let mut names: Vec<String> = issue
             .labels
             .iter()
-            .filter(|l| self.is_hub_class_label(l))
+            .filter(|l| self.is_hub_class_label(l) && !self.is_review_side(l))
             .cloned()
             .collect();
         let mut seen: Vec<String> = Vec::new();
@@ -464,6 +520,7 @@ impl Hub<'_> {
         match kind {
             "coding" => self.cfg.hub.coding_class_label.as_str(),
             "research" => self.cfg.hub.research_class_label.as_str(),
+            "review" => self.cfg.hub.review_class_label.as_str(),
             _ => self.cfg.hub.proof_class_label.as_str(),
         }
     }
@@ -625,10 +682,12 @@ impl Hub<'_> {
         label.trim().to_ascii_lowercase().starts_with("atr:") || self.is_hub_class_label(label)
     }
 
-    fn hub_label_sig(&self, labels: &[String]) -> String {
+    /// The labels of one side (`review` or not, #356) that make a cycle's
+    /// signature: a change among them supersedes an open cycle of that side.
+    fn hub_label_sig(&self, labels: &[String], review: bool) -> String {
         let mut out: Vec<String> = labels
             .iter()
-            .filter(|l| self.is_sig_label(l))
+            .filter(|l| self.is_sig_label(l) && self.is_review_side(l) == review)
             .map(|l| l.trim().to_ascii_lowercase())
             .filter(|l| !l.is_empty())
             .collect();
@@ -658,7 +717,7 @@ impl Hub<'_> {
                 labels.push(class.to_string());
             }
         }
-        self.hub_label_sig(&labels)
+        self.hub_label_sig(&labels, is_review_cycle(lanes))
     }
 
     fn post_edit_labels(current: &[String], add: &[String], remove: &[String]) -> Vec<String> {
@@ -703,7 +762,7 @@ impl Hub<'_> {
         } else if !labels.iter().any(|s| s.eq_ignore_ascii_case(new_label)) {
             labels.push(new_label.to_string());
         }
-        let sig = self.hub_label_sig(&labels);
+        let sig = self.hub_label_sig(&labels, is_review_cycle(&lanes));
         self.db.hub_set_labels_sig(repo, issue, &sig)
     }
 
@@ -723,7 +782,7 @@ impl Hub<'_> {
             ));
         }
         let expected = self.expected_labels_sig(lanes);
-        let current = self.hub_label_sig(&issue.labels);
+        let current = self.hub_label_sig(&issue.labels, is_review_cycle(lanes));
         if !expected.is_empty() && current != expected {
             return Some(format!("label change ({expected} -> {current})"));
         }
@@ -863,11 +922,7 @@ impl Hub<'_> {
         let hub = &self.cfg.hub;
         let issue_intake = hub.intake_labels.iter().find(|l| issue.has(l)).cloned();
         let (intake, kind_s) = if let Some(ref lbl) = issue_intake {
-            let k = match hub.kind_of(lbl) {
-                IntakeKind::Coding => "coding",
-                IntakeKind::Research => "research",
-                IntakeKind::Proof => "proof",
-            };
+            let k = placement::kind_str(&hub.kind_of(lbl));
             (lbl.clone(), k.to_string())
         } else if let Some((i, k)) = fallback_intake {
             (i.to_string(), k.to_string())
@@ -911,7 +966,7 @@ impl Hub<'_> {
         }
         let chosen_labels: Vec<String> = chosen.iter().map(|(_, _, l)| l.clone()).collect();
         let remove: Vec<String> = self
-            .managed_labels()
+            .managed_labels_of_side(false)
             .into_iter()
             .filter(|l| {
                 issue.has(l)
@@ -919,7 +974,8 @@ impl Hub<'_> {
                     && (class.is_empty() || !l.eq_ignore_ascii_case(class))
             })
             .collect();
-        let labels_sig = self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove));
+        let labels_sig =
+            self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove), false);
         let lanes: Vec<HubLane> = chosen
             .iter()
             .map(|(worker, lane, lbl)| HubLane {
@@ -1057,8 +1113,7 @@ impl Hub<'_> {
             (found.clone(), hub.kind_of(found))
         } else if let Some((i, k)) = fallback_intake {
             let kind = match k {
-                "coding" => IntakeKind::Coding,
-                "research" => IntakeKind::Research,
+                "coding" | "research" | "review" => placement::kind_from_lane(k),
                 _ => IntakeKind::Proof,
             };
             (i.to_string(), kind)
@@ -1131,11 +1186,7 @@ impl Hub<'_> {
                 p
             }
         };
-        let kind_s = match kind {
-            IntakeKind::Coding => "coding",
-            IntakeKind::Research => "research",
-            IntakeKind::Proof => "proof",
-        };
+        let kind_s = placement::kind_str(&kind);
         let mut add: Vec<String> = Vec::new();
         let mut lanes: Vec<HubLane> = Vec::new();
         for p in &picks {
@@ -1173,6 +1224,7 @@ impl Hub<'_> {
             IntakeKind::Proof => hub.proof_class_label.as_str(),
             IntakeKind::Coding => hub.coding_class_label.as_str(),
             IntakeKind::Research => hub.research_class_label.as_str(),
+            IntakeKind::Review => hub.review_class_label.as_str(),
         };
         if !class.is_empty()
             && !issue.has(class)
@@ -1184,8 +1236,9 @@ impl Hub<'_> {
         // earlier (half-applied or finished) cycle that is not in the new set.
         // The class label stays even when it is the triggering intake label
         // (or was already on the issue): the end of the cycle removes it.
+        let review = matches!(kind, IntakeKind::Review);
         let remove: Vec<String> = self
-            .managed_labels()
+            .managed_labels_of_side(review)
             .into_iter()
             .filter(|l| {
                 issue.has(l)
@@ -1193,7 +1246,10 @@ impl Hub<'_> {
                     && (class.is_empty() || !l.eq_ignore_ascii_case(class))
             })
             .collect();
-        let labels_sig = self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove));
+        let labels_sig = self.hub_label_sig(
+            &Self::post_edit_labels(&issue.labels, &add, &remove),
+            review,
+        );
         for l in &mut lanes {
             l.labels_sig = labels_sig.clone();
         }
@@ -1939,6 +1995,7 @@ impl Hub<'_> {
         let l = (!lane.lane.is_empty()).then(|| {
             crate::hub_config::LANES
                 .iter()
+                .chain(crate::hub_config::REVIEW_LANES.iter())
                 .copied()
                 .find(|x| *x == lane.lane)
         });
@@ -1949,7 +2006,7 @@ impl Hub<'_> {
             .unwrap_or(usize::MAX);
         let need = match lane.kind.as_str() {
             "proof" => SlotNeed::Testing,
-            "research" => SlotNeed::Research,
+            "research" | "review" => SlotNeed::Research,
             _ => SlotNeed::Coding,
         };
         Ok(pick_other(&views, l, exclude, need).map(|i| {

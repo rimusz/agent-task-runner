@@ -603,6 +603,8 @@ fn lane_word(lane: &str) -> &'static str {
     match lane {
         "ios" => "iOS",
         "android" => "Android",
+        "review-cli" => "CLI review",
+        "review-agy" => "agy review",
         _ => "",
     }
 }
@@ -612,6 +614,10 @@ pub(crate) fn key_lane(key: &str) -> &'static str {
         "iOS"
     } else if key.ends_with("-android") || key.contains("-android-r") {
         "Android"
+    } else if key.ends_with("-review-cli") {
+        "CLI review"
+    } else if key.ends_with("-review-agy") {
+        "agy review"
     } else {
         ""
     }
@@ -1464,7 +1470,7 @@ fn pr_label(url: &str) -> String {
 fn task_class(t: &Value, lane_kind: Option<&str>) -> &'static str {
     match lane_kind {
         Some("proof") => return "testing",
-        Some("research") => return "research",
+        Some("research" | "review") => return "research",
         Some("coding") => return "coding",
         _ => {}
     }
@@ -1925,6 +1931,7 @@ fn lane_what(l: &HubLane) -> String {
         "proof" => "test",
         "coding" => "code",
         "research" => "research",
+        "review" => "",
         other => other,
     };
     let mut parts = vec![format!("{} #{}", l.repo, l.issue)];

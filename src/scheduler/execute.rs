@@ -381,8 +381,10 @@ pub(super) async fn run_claimed_with_proof_timings(
             start_rev.clone()
         };
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
-    // in their own worktree config: they share the user's repo.
-    let hardened = task.shadow || task.role == crate::compare::ARM_ROLE;
+    // in their own worktree config: they share the user's repo. A hub review
+    // lane (#356) is read-only: no push from its tree either.
+    let hardened =
+        task.shadow || task.role == crate::compare::ARM_ROLE || crate::slots::is_review_lane(&task);
     if task.shadow {
         worktree::ensure_shadow_no_push(&wt)?;
     } else if hardened {

@@ -1,0 +1,209 @@
+//! The review intake kind (#356): `[hub] review_labels` puts a read-only CLI
+//! review lane and a read-only agy review lane on a pull request.
+
+use super::*;
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn review_rig(extra: &str) -> Rig {
+    let r = rig_with_hub(&format!(
+        "intake_labels = [\"atr:go\", \"atr:code\", \"atr:review\"]\n\
+         coding_labels = [\"atr:code\"]\n\
+         review_labels = [\"atr:review\"]\n{extra}"
+    ));
+    super::super::import_history(&r.db, &r.cfg).unwrap();
+    r
+}
+
+#[test]
+fn a_review_takes_research_slots_on_one_worker_or_two_and_never_a_testing_slot() {
+    // Room for two research tasks: both lanes on the best worker.
+    let d = decide(&IntakeKind::Review, &[v(Avail::Free, 0), v(Avail::Free, 0)]);
+    assert_eq!(
+        lanes_of(&d),
+        vec![(Some("review-cli"), 0), (Some("review-agy"), 0)]
+    );
+    // One research slot each: one lane per worker.
+    let a = with_room(v(Avail::Free, 0), 0, 0, 1, 0);
+    let b = with_room(v(Avail::ProofBusy, 2), 0, 0, 1, 0);
+    let d = decide(&IntakeKind::Review, &[a.clone(), b]);
+    assert_eq!(
+        lanes_of(&d),
+        vec![(Some("review-cli"), 0), (Some("review-agy"), 1)]
+    );
+    // A testing slot is no help, and one research slot is not two lanes.
+    let testing_only = with_room(v(Avail::Free, 0), 2, 2, 0, 2);
+    assert_eq!(
+        decide(&IntakeKind::Review, &[testing_only, a]),
+        Decision::Wait
+    );
+    assert_eq!(
+        decide(&IntakeKind::Review, &[v(Avail::Blocked("x".into()), 0)]),
+        Decision::Wait
+    );
+}
+
+#[test]
+fn review_labels_are_off_by_default_and_must_be_intake_labels() {
+    let r = rig("");
+    assert!(r.cfg.hub.review_labels.is_empty());
+    assert_eq!(r.cfg.hub.kind_of("atr:go"), IntakeKind::Proof);
+    let bad = crate::config::parse_config_toml(
+        "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n[hub]\nenabled=true\nreview_labels=[\"atr:review\"]\n",
+    );
+    assert!(
+        format!("{:#}", bad.unwrap_err()).contains("not in intake_labels"),
+        "a review label must be an intake label"
+    );
+    let r = review_rig("");
+    assert_eq!(r.cfg.hub.kind_of("atr:review"), IntakeKind::Review);
+}
+
+#[test]
+fn labelling_a_pr_for_review_queues_one_cli_and_one_agy_lane_on_its_head() {
+    let r = review_rig("audit_comment = true");
+    r.gh.pr(REPO, 20, &["atr:review", "bug"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let edits = r.gh.edits.lock().unwrap().clone();
+    assert_eq!(edits.len(), 1, "one edit per claim");
+    assert_eq!(
+        edits[0].1,
+        vec![
+            "atr:mini:review-cli".to_string(),
+            "atr:mini:review-agy".to_string()
+        ]
+    );
+    assert_eq!(edits[0].2, vec!["atr:review".to_string()]);
+    let lanes = r.lanes(20);
+    assert_eq!(lanes.len(), 2, "exactly two lanes and nothing else");
+    for l in &lanes {
+        assert_eq!(l.kind, "review");
+        assert_eq!(l.head_sha, SHA);
+        assert_eq!(l.state, "assigned");
+        assert_eq!(l.intake, "atr:review");
+    }
+    let mut names: Vec<&str> = lanes.iter().map(|l| l.lane.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["review-agy", "review-cli"]);
+    // Polled again: nothing new.
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert_eq!(r.gh.edits.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_review_passes_when_both_lanes_answered_and_wakes_once() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 21, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    // One lane answered: still open, no wake.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-21-review-cli", 21, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    assert_eq!(verdict(&r.lanes(21)), None);
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                task("nixer-app-21-review-agy", 21, "waiting", "success"),
+                task("nixer-app-21-review-cli", 21, "waiting", "success"),
+            ],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(verdict(&r.lanes(21)), Some("passed"));
+    r.hub().outcome_tick().unwrap();
+    let wakes = r.act.wakes.lock().unwrap().clone();
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0].1.contains("review-cli"), "{}", wakes[0].1);
+    assert!(wakes[0].1.contains("review-agy"), "{}", wakes[0].1);
+}
+
+#[test]
+fn a_review_lane_task_is_not_read_as_the_issue_s_coding_task() {
+    let st = status(
+        &[],
+        vec![task("nixer-app-5-review-cli", 5, "waiting", "success")],
+    );
+    let (key, o) = lane_outcome(&st, "nixer-app", 5, None);
+    assert_eq!((key, o), (None, LaneOutcome::Pending));
+    let (key, o) = lane_outcome(&st, "nixer-app", 5, Some("review-cli"));
+    assert_eq!(key.as_deref(), Some("nixer-app-5-review-cli"));
+    assert!(matches!(o, LaneOutcome::Passed(_)));
+    // A running review does not make the worker coding-busy.
+    let w = worker("mini", "local = true");
+    let busy = view_for(
+        &w,
+        Some(&status(&["nixer-app-5-review-cli"], vec![])),
+        &[],
+        (12, 0),
+    );
+    assert_eq!(busy.avail, Avail::Free);
+}
+
+#[test]
+fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other() {
+    let r = review_rig("proof_class_label = \"atr:test\"");
+    r.gh.pr(REPO, 22, &["atr:go"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.lanes(22)[0].kind, "proof");
+    // The author asks for a review while the proof runs: no supersede, no
+    // "more than one class label" comment, the proof lanes stay.
+    let mut labels = r.gh.labels(22);
+    labels.push("atr:review".into());
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    r.gh.set_labels(22, &refs);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(22).iter().all(|l| l.kind == "proof"));
+    assert!(r.gh.comments.lock().unwrap().is_empty());
+    assert!(r.gh.labels(22).contains(&"atr:review".to_string()));
+    // The proof passes; the review is claimed next, and its claim leaves the
+    // kept proof class label alone.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-22-ios", 22, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-22-android", 22, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(verdict(&r.lanes(22)), Some("passed"));
+    r.st.set("mini", Some(status(&[], vec![])));
+    r.st.set("m1", Some(status(&[], vec![])));
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert!(r.lanes(22).iter().all(|l| l.kind == "review"));
+    let labels = r.gh.labels(22);
+    assert!(labels.contains(&"atr:test".to_string()), "{labels:?}");
+    assert!(!labels.contains(&"atr:review".to_string()), "{labels:?}");
+    assert!(
+        labels.contains(&"atr:mini:review-cli".to_string()),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn a_new_head_sha_supersedes_an_open_review_cycle() {
+    let r = review_rig("");
+    r.gh.pr(REPO, 23, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    r.gh.set_head_sha(23, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    let lanes = r.lanes(23);
+    assert_eq!(lanes.len(), 2);
+    assert!(lanes
+        .iter()
+        .all(|l| l.kind == "review" && l.head_sha.starts_with("fedcba")));
+}
