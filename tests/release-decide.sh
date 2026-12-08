@@ -3,7 +3,8 @@
 # Run: sh tests/release-decide.sh
 set -eu
 
-script=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)/contrib/release-decide.sh
+tests_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+script=$(CDPATH= cd -- "$tests_dir/.." && pwd)/contrib/release-decide.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
@@ -52,8 +53,60 @@ check tag-push no v0.4.0 TAG=v0.4.0
 check tag-push-ref no v0.4.0 TAG=refs/tags/v0.4.0
 check tag-invalid error "" TAG=vfoo
 
+# When CHANGELOG.md exists, release-decide enforces contrib/changelog-check.sh
+# for any non-skipped release (skip=no), while skip=yes still skips cleanly.
+cat > CHANGELOG.md <<'EOF'
+# Changelog
+
+## Unreleased
+
+### Fixed
+
+- Pending fix not yet cut for release.
+
+## v0.1.1 (2026-12-01)
+
+### Added
+
+- Initial release.
+EOF
+git add CHANGELOG.md && git commit -qm "add uncut changelog"
+
+check changelog-uncut-blocks-bump error ""
+check changelog-uncut-blocks-version error "" VERSION=0.3.0
+check changelog-uncut-blocks-tag error "" TAG=v0.4.0
+check changelog-uncut-allows-skip-exists yes v0.1.1 VERSION=0.1.1
+
+cat > CHANGELOG.md <<'EOF'
+# Changelog
+
+## Unreleased
+
+## v0.1.2 (2026-12-08)
+
+### Fixed
+
+- Cut fix for release.
+
+## v0.1.1 (2026-12-01)
+
+### Added
+
+- Initial release.
+EOF
+git add CHANGELOG.md && git commit -qm "cut changelog for v0.1.2"
+
+check changelog-cut-allows-bump no v0.1.2
+check changelog-cut-blocks-wrong-version error "" VERSION=0.2.0
+git tag v0.1.2
+check changelog-tagged-skips yes v0.1.2
+
 if [ "$fails" -ne 0 ]; then
     echo "$fails case(s) failed"
     exit 1
 fi
 echo "all release-decide cases passed"
+
+# Also run changelog-check cases (and check the repository CHANGELOG.md)
+# under CI's always-on release-rule job.
+sh "$tests_dir/changelog-check.sh"

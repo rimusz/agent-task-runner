@@ -15,6 +15,8 @@
 #   VERSION set  -> release vVERSION; skip (reason=exists) if that tag exists.
 #   neither      -> bump BUMP from the latest v* tag (first release v0.1.1);
 #                   skip (reason=tagged) if HEAD is already a release tag.
+#   CHANGELOG.md -> when releasing (skip=no) in a repo with CHANGELOG.md,
+#                   contrib/changelog-check.sh --release v<ver> must pass.
 set -euf
 
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -24,6 +26,12 @@ valid() {
     printf '%s\n' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
 }
 out() {
+    if [ "$1" = no ]; then
+        top=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+        if [ -f "$top/CHANGELOG.md" ]; then
+            sh "$here/changelog-check.sh" --release "v$3" "$top/CHANGELOG.md" >/dev/null || exit 1
+        fi
+    fi
     echo "skip=$1"
     echo "reason=$2"
     echo "ver=$3"
