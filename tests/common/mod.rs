@@ -315,6 +315,29 @@ impl Harness {
         }
     }
 
+    /// Wait until the scheduler has finished a whole dispatch pass that
+    /// began after this call, so a test that checks nothing was started
+    /// asserts after the scheduler looked, not after a fixed sleep (#348).
+    /// A pass already going at the call may have read the state before the
+    /// test's change; the second pass to end began after it.
+    pub async fn wait_scheduler_pass(&self, key: &str) {
+        let start = self.shared.scheduler_passes.load(Ordering::SeqCst);
+        self.wait_until(key, PATIENT_MS, |h| {
+            h.shared.scheduler_passes.load(Ordering::SeqCst) >= start + 2
+        })
+        .await;
+    }
+
+    /// Same as [`Harness::wait_scheduler_pass`] for the self-heal sweep
+    /// (reaper, settle, cleanup).
+    pub async fn wait_selfheal_tick(&self, key: &str) {
+        let start = self.shared.selfheal_ticks.load(Ordering::SeqCst);
+        self.wait_until(key, PATIENT_MS, |h| {
+            h.shared.selfheal_ticks.load(Ordering::SeqCst) >= start + 2
+        })
+        .await;
+    }
+
     /// Wait until `pred` holds. `ms` is the deadline the test names; the
     /// harness waits at least [`PATIENT_MS`] (#285), and returns the moment
     /// `pred` holds.

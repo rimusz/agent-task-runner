@@ -13,7 +13,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -41,6 +41,13 @@ pub struct Shared {
     /// run that ends because of the stop is not a failed run (#292).
     pub stopping: AtomicBool,
     pub kick: Notify,
+    /// Dispatch passes [`scheduler::scheduler_loop`] has finished. A test
+    /// that checks nothing was started waits for a pass instead of a fixed
+    /// sleep (#348).
+    pub scheduler_passes: AtomicU64,
+    /// Self-heal ticks [`crate::selfheal::selfheal_loop`] has finished
+    /// (reaper, settle, cleanup), for the same reason.
+    pub selfheal_ticks: AtomicU64,
     pub intake_paused: AtomicBool,
     /// Wakes the GitHub poller when the config was reloaded or intake was
     /// paused or resumed, so it logs a start or stop at once (#245).
@@ -214,6 +221,8 @@ impl Shared {
             run_tasks: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             kick: Notify::new(),
+            scheduler_passes: AtomicU64::new(0),
+            selfheal_ticks: AtomicU64::new(0),
             intake_paused: AtomicBool::new(paused),
             github_wake: Notify::new(),
             last_host_start: Mutex::new(None),

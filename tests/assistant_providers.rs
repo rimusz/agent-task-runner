@@ -108,7 +108,7 @@ async fn waits_while_listed_providers_are_only_cooling() {
     let h = harness("success", true, &["grok"]).await;
     cool(&h, "grok");
     ask(&h);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.wait_scheduler_pass("tg42").await;
     let task = h.shared.db.get_task("tg42").unwrap().unwrap();
     assert_eq!(task.status, "queued");
     assert!(run_providers(&h).is_empty());
