@@ -220,9 +220,10 @@ pub fn worktree_unchanged(wt: &Path, base: &str) -> bool {
     !has_uncommitted(wt) && commits_ahead(wt, base) == 0
 }
 
-/// Lowercase directory component names whose untracked files are build/test
-/// artifacts for check-only tasks (Maestro output, Expo prebuild, Metro cache).
-const CHECK_ONLY_ARTIFACT_DIRS: &[&str] = &[
+/// Unambiguous build/test/tool cache directory names (lowercase) whose
+/// untracked files are ignored at any depth for check-only tasks (Maestro,
+/// Expo, Metro, Xcode/Swift, Gradle, JS/TS frameworks, Python caches).
+const CHECK_ONLY_TOOL_DIRS: &[&str] = &[
     "ios",
     "android",
     ".expo",
@@ -236,7 +237,43 @@ const CHECK_ONLY_ARTIFACT_DIRS: &[&str] = &[
     "pods",
     "node_modules",
     ".cache",
+    ".build",
+    ".swiftpm",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".vite",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".angular",
+    ".astro",
+    ".nyc_output",
+    "test-results",
+    "playwright-report",
+    "blob-report",
+    ".jest",
+    ".vitest",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".hypothesis",
+    ".venv",
+    "htmlcov",
+    ".eggs",
+    "xcuserdata",
+    ".kotlin",
+    ".cxx",
+    "cmakefiles",
 ];
+
+/// Generic build/output directory names (lowercase) ignored only at the
+/// repository root so untracked source files under e.g. `scripts/build/` or
+/// `packages/x/dist/` are still caught by the check-only guard.
+const CHECK_ONLY_ROOT_ARTIFACT_DIRS: &[&str] =
+    &["target", "build", "dist", "coverage", "venv", ".tmp"];
 
 fn short_rev(rev: &str) -> String {
     let t = rev.trim();
@@ -247,14 +284,19 @@ fn short_rev(rev: &str) -> String {
     }
 }
 
-fn is_check_only_artifact_dir(seg_lower: &str) -> bool {
-    CHECK_ONLY_ARTIFACT_DIRS.contains(&seg_lower)
+fn is_check_only_artifact_dir(seg_lower: &str, depth: usize) -> bool {
+    CHECK_ONLY_TOOL_DIRS.contains(&seg_lower)
+        || (depth == 0 && CHECK_ONLY_ROOT_ARTIFACT_DIRS.contains(&seg_lower))
         || seg_lower.starts_with("maestro-")
         || seg_lower.starts_with("maestro_")
         || seg_lower.starts_with(".maestro-")
         || seg_lower.starts_with(".maestro_")
         || seg_lower.starts_with("metro-cache")
         || seg_lower.starts_with(".metro-cache")
+        || seg_lower.starts_with("cmake-build-")
+        || seg_lower.ends_with(".xcresult")
+        || seg_lower.ends_with(".egg-info")
+        || seg_lower.ends_with(".xcuserdatad")
 }
 
 fn is_check_only_artifact(path: &str) -> bool {
@@ -269,9 +311,9 @@ fn is_check_only_artifact(path: &str) -> bool {
     } else {
         parts.len().saturating_sub(1)
     };
-    for seg in &parts[..dir_count] {
+    for (depth, seg) in parts[..dir_count].iter().enumerate() {
         let lower = seg.to_ascii_lowercase();
-        if is_check_only_artifact_dir(&lower) {
+        if is_check_only_artifact_dir(&lower, depth) {
             return true;
         }
     }
@@ -283,6 +325,33 @@ fn is_check_only_artifact(path: &str) -> bool {
                 || lower.starts_with(".metro-health-check")
                 || lower == "expo-env.d.ts"
                 || lower == ".expo-env.d.ts"
+                || lower == ".ds_store"
+                || lower == ".coverage"
+                || lower.starts_with(".coverage.")
+                || lower == ".eslintcache"
+                || lower == ".stylelintcache"
+                || lower == ".prettiercache"
+                || lower == "junit.xml"
+                || (lower.starts_with("junit-") && lower.ends_with(".xml"))
+                || lower == "coverage.xml"
+                || lower == "coverage.out"
+                || lower == "cover.out"
+                || lower.ends_with(".pyc")
+                || lower.ends_with(".pyo")
+                || lower.ends_with(".tsbuildinfo")
+                || lower.ends_with(".profraw")
+                || lower.ends_with(".profdata")
+                || lower.ends_with(".gcda")
+                || lower.ends_with(".gcno")
+                || lower.ends_with(".gcov")
+                || lower.ends_with(".xcresult")
+                || lower.ends_with(".swp")
+                || lower.ends_with(".swo")
+                || lower.starts_with("npm-debug.log")
+                || lower.starts_with("yarn-debug.log")
+                || lower.starts_with("yarn-error.log")
+                || lower.starts_with("pnpm-debug.log")
+                || (lower.starts_with("hs_err_pid") && lower.ends_with(".log"))
             {
                 return true;
             }
@@ -301,7 +370,11 @@ fn is_slot_ignored(path: &str, ignore: &[String]) -> bool {
     })
 }
 
-fn parse_check_only_status(porcelain_z: &str, slot_ignore: &[String]) -> Vec<String> {
+fn parse_check_only_status(
+    porcelain_z: &str,
+    slot_ignore: &[String],
+    exact_ignore: &[String],
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut fields = porcelain_z.split('\0');
     while let Some(entry) = fields.next() {
@@ -312,7 +385,11 @@ fn parse_check_only_status(porcelain_z: &str, slot_ignore: &[String]) -> Vec<Str
         if xy.contains('R') || xy.contains('C') {
             fields.next();
         }
-        if xy == "??" && (is_check_only_artifact(path) || is_slot_ignored(path, slot_ignore)) {
+        if xy == "??"
+            && (is_check_only_artifact(path)
+                || is_slot_ignored(path, slot_ignore)
+                || exact_ignore.iter().any(|name| path == name))
+        {
             continue;
         }
         out.push(path.to_string());
@@ -323,37 +400,302 @@ fn parse_check_only_status(porcelain_z: &str, slot_ignore: &[String]) -> Vec<Str
 /// Uncommitted paths in `wt` that trip the check-only guard (tracked edits and
 /// non-artifact untracked files).
 pub fn check_only_uncommitted_paths(wt: &Path) -> Vec<String> {
+    check_only_uncommitted_paths_ignoring(wt, &[])
+}
+
+/// [`check_only_uncommitted_paths`] with additional exact untracked file names
+/// to ignore (e.g. task attachments materialized by atr into the worktree root).
+pub fn check_only_uncommitted_paths_ignoring(wt: &Path, extra_ignored: &[String]) -> Vec<String> {
     let Some(status) = git_out(
         wt,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
     ) else {
         return Vec::new();
     };
-    let ignore = crate::worktree::slot_ignore_untracked();
-    parse_check_only_status(&status, &ignore)
+    let slot_ignore = crate::worktree::slot_ignore_untracked();
+    let exact_ignore: Vec<String> = extra_ignored
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    parse_check_only_status(&status, &slot_ignore, &exact_ignore)
 }
 
-/// Commits on HEAD ahead of `start_rev` for check-only tasks, treating a
-/// detached checkout of an existing fetched/remote PR tip as 0 commits ahead.
+/// Snapshot of remote refs, HEAD reflog, and capture time taken before a
+/// check-only run starts, so post-run checks can distinguish a checkout of an
+/// existing remote/PR commit from commits the agent created (even if pushed).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckOnlyBaseline {
+    pub start_rev: String,
+    pub pre_remote_tips: Vec<String>,
+    pub pre_reflog_len: usize,
+    pub captured_at: i64,
+}
+
+impl CheckOnlyBaseline {
+    pub fn capture(wt: &Path, start_rev: &str) -> Self {
+        let mut pre_remote_tips: Vec<String> = git_out(
+            wt,
+            &["for-each-ref", "--format=%(objectname)", "refs/remotes"],
+        )
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+        pre_remote_tips.extend(fetch_head_shas(wt));
+        pre_remote_tips.sort();
+        pre_remote_tips.dedup();
+        let captured_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self {
+            start_rev: start_rev.to_string(),
+            pre_remote_tips,
+            pre_reflog_len: head_reflog_len(wt),
+            captured_at,
+        }
+    }
+}
+
+fn head_reflog_len(wt: &Path) -> usize {
+    git_out(wt, &["rev-list", "-g", "--count", "HEAD"])
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn is_commit_creating_reflog(subject: &str) -> bool {
+    let s = subject.trim().to_ascii_lowercase();
+    if s.ends_with(": fast-forward") {
+        return false;
+    }
+    if s.starts_with("commit:")
+        || s.starts_with("commit (")
+        || s.starts_with("cherry-pick:")
+        || s.starts_with("revert:")
+        || s.starts_with("am:")
+    {
+        return true;
+    }
+    if s.starts_with("merge ") || s.starts_with("merge:") || s.starts_with("pull") {
+        return s.contains("merge made by")
+            || s.starts_with("merge:")
+            || s.starts_with("merge ")
+            || s.contains("(pick)")
+            || s.contains("(reword)")
+            || s.contains("(edit)")
+            || s.contains("(squash)")
+            || s.contains("(fixup)")
+            || s.contains("(continue)");
+    }
+    if s.starts_with("rebase") {
+        return !(s.starts_with("rebase (start)")
+            || s.starts_with("rebase (finish)")
+            || s.starts_with("rebase (abort)")
+            || s.starts_with("rebase -i (start)")
+            || s.starts_with("rebase -i (finish)")
+            || s.starts_with("rebase -i (abort)"));
+    }
+    false
+}
+
+/// True when any reflog entry added to `HEAD` after `pre_reflog_len` created a
+/// local commit (`commit`, `commit (amend)`, `cherry-pick`, real `merge` /
+/// `pull: Merge made by`, commit-rewriting `rebase`, `revert`, `am`).
+/// Fast-forward merges/pulls and `rebase (start)/(finish)/(abort)` return false.
+fn reflog_created_commits_since(wt: &Path, pre_reflog_len: usize) -> bool {
+    let cur = head_reflog_len(wt);
+    let added = cur.saturating_sub(pre_reflog_len);
+    if added == 0 {
+        return false;
+    }
+    let n = added.to_string();
+    git_out(wt, &["log", "-g", "-n", &n, "--format=%gs", "HEAD"])
+        .is_some_and(|text| text.lines().any(is_commit_creating_reflog))
+}
+
+fn latest_head_reflog_subject(wt: &Path) -> Option<String> {
+    git_out(wt, &["log", "-g", "-1", "--format=%gs", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// True when every commit reachable from `HEAD` is also reachable from at least
+/// one of `tips` (passing revisions on stdin to avoid OS argv limits).
+fn head_reachable_from_tips(wt: &Path, tips: &[String]) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    if tips.is_empty() {
+        return false;
+    }
+    let mut cmd = crate::util::git_capture();
+    cmd.args(["rev-list", "--count", "--stdin"])
+        .current_dir(wt)
+        .stdin(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "HEAD");
+        for tip in tips {
+            let _ = writeln!(stdin, "^{tip}");
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return false;
+    };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0"
+}
+
+/// Commit SHAs listed in this worktree's `FETCH_HEAD` (handles single-ref,
+/// multi-ref, and `not-for-merge` fetches).
+fn fetch_head_shas(wt: &Path) -> Vec<String> {
+    let mut shas = Vec::new();
+    if let Some(fh) = git_out(wt, &["rev-parse", "--verify", "FETCH_HEAD"]) {
+        let fh = fh.trim();
+        if !fh.is_empty() {
+            shas.push(fh.to_string());
+        }
+    }
+    if let Some(rel) = git_out(wt, &["rev-parse", "--git-path", "FETCH_HEAD"]) {
+        let rel = rel.trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            let path = if p.is_absolute() { p } else { wt.join(p) };
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for line in text.lines() {
+                    if let Some(tok) = line.split_whitespace().next() {
+                        if tok.len() >= 40 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+                            shas.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    shas.sort();
+    shas.dedup();
+    shas
+}
+
+/// True when `head` appears as a fetched commit SHA in this worktree's
+/// `FETCH_HEAD` (handles single-ref, multi-ref, and `not-for-merge` fetches).
+fn head_in_fetch_head(wt: &Path, head: &str) -> bool {
+    fetch_head_shas(wt).iter().any(|s| s == head)
+}
+
+/// True when `start_rev..HEAD` has at least one commit and every commit in that
+/// range has a committer Unix timestamp strictly before `captured_at`.
+fn all_commits_before(wt: &Path, start_rev: &str, captured_at: i64) -> bool {
+    if captured_at <= 0 {
+        return false;
+    }
+    let range = format!("{start_rev}..HEAD");
+    let Some(out) = git_out(wt, &["log", "--format=%ct", &range]) else {
+        return false;
+    };
+    let mut saw_any = false;
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(ct) = line.parse::<i64>() else {
+            return false;
+        };
+        if ct >= captured_at {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
+}
+
+/// Commits on HEAD ahead of `baseline.start_rev` for check-only tasks.
+///
+/// Treats a checkout or fast-forward (detached or local branch, e.g.
+/// `gh pr checkout`, even if a later `git fetch` clobbers `FETCH_HEAD`) onto
+/// an existing remote/PR commit as 0 commits ahead, while catching commits
+/// created locally (including real merges / `pull: Merge made by`) even if
+/// also pushed.
+pub fn check_only_commits_ahead_with_baseline(wt: &Path, baseline: &CheckOnlyBaseline) -> u64 {
+    let ahead = commits_ahead(wt, &baseline.start_rev);
+    if ahead == 0 {
+        return 0;
+    }
+    // A commit already reachable from pre-run remote tips or pre-run
+    // FETCH_HEAD cannot have been created during this run.
+    if head_reachable_from_tips(wt, &baseline.pre_remote_tips) {
+        return 0;
+    }
+    // Any local commit, real merge, pull-merge, or rebase rewrite created
+    // during this run trips the guard, even if pushed or fetched back.
+    if reflog_created_commits_since(wt, baseline.pre_reflog_len) {
+        return ahead;
+    }
+    // Allow a PR fetched during the run (`gh pr checkout`, `git fetch origin
+    // pull/N/head && git checkout / merge --ff-only FETCH_HEAD`), including
+    // when a subsequent `git fetch origin main` clobbered `FETCH_HEAD`:
+    // - `FETCH_HEAD` match or pre-baseline commit timestamps when reflog moved
+    //   cleanly (or HEAD is detached if reflog is unavailable),
+    // - current `refs/remotes` reachability when reflog confirms HEAD moved
+    //   without any commit-creating entry.
+    let reflog_moved_cleanly = head_reflog_len(wt) > baseline.pre_reflog_len;
+    let detached = crate::worktree::current_branch(wt).is_none();
+    if (reflog_moved_cleanly || detached)
+        && git_out(wt, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
+    {
+        return 0;
+    }
+    if reflog_moved_cleanly
+        && git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+            .is_some_and(|u| u.trim() == "0")
+    {
+        return 0;
+    }
+    if (reflog_moved_cleanly || detached)
+        && all_commits_before(wt, &baseline.start_rev, baseline.captured_at)
+    {
+        return 0;
+    }
+    ahead
+}
+
+/// Stateless variant of [`check_only_commits_ahead_with_baseline`] when no
+/// pre-run baseline was captured. Still rejects `HEAD` created by a local
+/// commit (even after `git push`) by checking `HEAD`'s latest reflog action.
 pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
     let ahead = commits_ahead(wt, start_rev);
     if ahead == 0 {
         return 0;
     }
-    if crate::worktree::current_branch(wt).is_none() {
-        let head = git_out(wt, &["rev-parse", "--verify", "HEAD"]);
-        let fetch_head = git_out(wt, &["rev-parse", "--verify", "FETCH_HEAD"]);
-        if let (Some(h), Some(fh)) = (head, fetch_head) {
-            if h.trim() == fh.trim() && !h.trim().is_empty() {
-                return 0;
-            }
-        }
-        if let Some(unpushed) = git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
-        {
-            if unpushed.trim() == "0" {
-                return 0;
-            }
-        }
+    let latest_reflog = latest_head_reflog_subject(wt);
+    if latest_reflog
+        .as_deref()
+        .is_some_and(is_commit_creating_reflog)
+    {
+        return ahead;
+    }
+    let detached = crate::worktree::current_branch(wt).is_none();
+    if (detached || latest_reflog.is_some())
+        && git_out(wt, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
+    {
+        return 0;
+    }
+    // Without a pre-run remote snapshot, only allow a remote-tracking match
+    // when HEAD is detached or its latest reflog entry confirms a non-commit
+    // move (e.g. `checkout:`, `merge ...: Fast-forward`). If reflog is
+    // disabled on a branch, do not let a pushed local commit bypass the guard.
+    if (detached || latest_reflog.is_some())
+        && git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+            .is_some_and(|u| u.trim() == "0")
+    {
+        return 0;
     }
     ahead
 }
@@ -363,8 +705,8 @@ pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
 pub struct CheckOnlyChanges {
     /// Modified/staged/deleted tracked paths and non-artifact untracked paths.
     pub paths: Vec<String>,
-    /// Commits on HEAD ahead of `start_rev` (excluding detached checkouts of
-    /// an existing fetched/remote PR tip).
+    /// Commits on HEAD ahead of `start_rev` (excluding checkouts of an
+    /// existing fetched/remote commit).
     pub commits_ahead: u64,
     /// The revision HEAD was compared against.
     pub start_rev: String,
@@ -403,10 +745,34 @@ impl CheckOnlyChanges {
 
 /// Inspect `wt` for check-only guard violations relative to `start_rev`.
 pub fn check_only_changes(wt: &Path, start_rev: &str) -> CheckOnlyChanges {
+    check_only_changes_ignoring(wt, start_rev, &[])
+}
+
+/// Inspect `wt` for check-only guard violations relative to `start_rev`,
+/// ignoring additional untracked paths (e.g. materialized task attachments).
+pub fn check_only_changes_ignoring(
+    wt: &Path,
+    start_rev: &str,
+    extra_ignored: &[String],
+) -> CheckOnlyChanges {
     CheckOnlyChanges {
-        paths: check_only_uncommitted_paths(wt),
+        paths: check_only_uncommitted_paths_ignoring(wt, extra_ignored),
         commits_ahead: check_only_commits_ahead(wt, start_rev),
         start_rev: start_rev.to_string(),
+    }
+}
+
+/// Inspect `wt` for check-only guard violations relative to a pre-run
+/// [`CheckOnlyBaseline`], ignoring additional untracked paths.
+pub fn check_only_changes_with_baseline(
+    wt: &Path,
+    baseline: &CheckOnlyBaseline,
+    extra_ignored: &[String],
+) -> CheckOnlyChanges {
+    CheckOnlyChanges {
+        paths: check_only_uncommitted_paths_ignoring(wt, extra_ignored),
+        commits_ahead: check_only_commits_ahead_with_baseline(wt, baseline),
+        start_rev: baseline.start_rev.clone(),
     }
 }
 
@@ -552,7 +918,7 @@ pub fn note_undelivered(shared: &Shared, key: &str) {
         .get_task(key)
         .ok()
         .flatten()
-        .filter(|t| !t.shadow && !delivery_checked(t))
+        .filter(|t| !t.shadow && !t.check_only && !delivery_checked(t))
         .and_then(|t| {
             let wt = t.worktree.as_deref().filter(|s| !s.is_empty())?;
             crate::worktree::undelivered(Path::new(wt), &t.key)
@@ -2308,5 +2674,710 @@ cli = "/bin/true"
             .success());
         let c = check_only_changes(&repo, "main");
         assert!(c.commits_ahead > 0, "{c:?}");
+    }
+
+    #[test]
+    fn check_only_ignores_common_ecosystem_artifacts_and_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+
+        for rel in [
+            "target/debug/app",
+            "build/output.bin",
+            "dist/bundle.js",
+            ".next/cache/webpack/data",
+            ".turbo/cache/abc",
+            ".vite/deps/chunk.js",
+            "coverage/lcov.info",
+            "test-results/run-1/trace.zip",
+            "playwright-report/index.html",
+            "__pycache__/mod.cpython-312.pyc",
+            ".pytest_cache/v/cache/lastfailed",
+            ".mypy_cache/3.12/app.meta.json",
+            ".ruff_cache/0.4.0/data",
+            "htmlcov/index.html",
+            "pkg.egg-info/PKG-INFO",
+            ".build/debug/bin",
+            "TestResults.xcresult/Info.plist",
+            "cmake-build-debug/Makefile",
+            ".DS_Store",
+            "subdir/.DS_Store",
+            ".coverage",
+            ".coverage.host.123",
+            ".eslintcache",
+            "tsconfig.tsbuildinfo",
+            "junit.xml",
+            "junit-unit.xml",
+            "coverage.out",
+            "default.profraw",
+            "npm-debug.log.0",
+            "helper.pyc",
+        ] {
+            let p = repo.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "artifact\n").unwrap();
+        }
+        assert!(has_uncommitted(&repo));
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "{:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // Materialized task attachments are ignored only by exact file name
+        // (never as a directory prefix), and caught when not listed.
+        std::fs::write(repo.join("spec.txt"), "attached\n").unwrap();
+        assert_eq!(
+            check_only_changes(&repo, "main").paths,
+            vec!["spec.txt".to_string()]
+        );
+        assert!(check_only_changes_ignoring(&repo, "main", &["spec.txt".to_string()]).is_empty());
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/extra.rs"), "fn f() {}\n").unwrap();
+        assert_eq!(
+            check_only_changes_ignoring(
+                &repo,
+                "main",
+                &["spec.txt".to_string(), "src".to_string()]
+            )
+            .paths,
+            vec!["src/extra.rs".to_string()],
+            "attachment ignore must be an exact file-name match, not a directory prefix"
+        );
+        std::fs::remove_file(repo.join("src/extra.rs")).unwrap();
+
+        // Tracked files inside artifact dirs or matching attachment names are still caught.
+        std::fs::write(repo.join("dist/tracked.js"), "v1\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "-f", "dist/tracked.js"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "track dist file",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("dist/tracked.js"), "v2\n").unwrap();
+        let c = check_only_changes_ignoring(&repo, "HEAD", &["spec.txt".to_string()]);
+        assert_eq!(c.paths, vec!["dist/tracked.js".to_string()]);
+
+        // Generic names (`build`, `dist`, `target`, ...) are ignored only at
+        // repo root: nested `scripts/build/` or `packages/x/dist/` are caught.
+        assert!(Command::new("git")
+            .args(["checkout", "-q", "--", "dist/tracked.js"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        for nested in ["scripts/build/helper.sh", "packages/x/dist/new.ts"] {
+            let p = repo.join(nested);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "code\n").unwrap();
+        }
+        let c = check_only_changes_ignoring(&repo, "HEAD", &["spec.txt".to_string()]);
+        assert_eq!(
+            c.paths,
+            vec![
+                "packages/x/dist/new.ts".to_string(),
+                "scripts/build/helper.sh".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn check_only_allows_branch_checkout_of_fetched_pr_or_remote_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        run(&["remote", "add", "origin", &remote.display().to_string()]);
+        run(&["push", "-q", "-u", "origin", "main"]);
+
+        // Push a PR ref (not a remote branch) and a normal remote feature branch.
+        run(&["checkout", "-q", "-b", "pr-src"]);
+        std::fs::write(repo.join("pr.txt"), "pr\n").unwrap();
+        run(&["add", "pr.txt"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "pr commit",
+        ]);
+        let pr_sha = git_out(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run(&["push", "-q", "origin", "HEAD:refs/pull/405/head"]);
+
+        run(&["checkout", "-q", "main"]);
+        run(&["checkout", "-q", "-b", "feature-remote"]);
+        std::fs::write(repo.join("feat.txt"), "feat\n").unwrap();
+        run(&["add", "feat.txt"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "feature commit",
+        ]);
+        run(&["push", "-q", "-u", "origin", "feature-remote"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["branch", "-q", "-D", "pr-src", "feature-remote"]);
+
+        // 1. `gh pr checkout 405` style: fetch pull/405/head and checkout a local branch.
+        run(&["fetch", "-q", "origin", "refs/pull/405/head"]);
+        run(&["checkout", "-q", "-b", "pr-405", "FETCH_HEAD"]);
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "local branch checked out at FETCH_HEAD must not trip: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 2. Multi-ref fetch where PR commit is on line 2 of FETCH_HEAD.
+        run(&[
+            "fetch",
+            "-q",
+            "origin",
+            "refs/heads/main",
+            "refs/pull/405/head",
+        ]);
+        run(&["checkout", "-q", "-B", "pr-405-multi", &pr_sha]);
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "multi-ref FETCH_HEAD checkout must not trip: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 3. Local branch tracking an existing remote branch (`origin/feature-remote`).
+        run(&["checkout", "-q", "feature-remote"]);
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "existing remote branch checkout must not trip: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 4. Making an actual local commit on top of that branch MUST still trip.
+        std::fs::write(repo.join("agent.txt"), "local\n").unwrap();
+        run(&["add", "agent.txt"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "local edit",
+        ]);
+        let c = check_only_changes(&repo, "main");
+        assert!(
+            c.commits_ahead > 0,
+            "local commit on top of remote branch must trip: {c:?}"
+        );
+    }
+
+    #[test]
+    fn check_only_catches_pushed_local_commits_stateless_and_with_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        run(&["remote", "add", "origin", &remote.display().to_string()]);
+        run(&["push", "-q", "-u", "origin", "main"]);
+
+        // Pre-existing remote feature branch and PR ref.
+        run(&["checkout", "-q", "-b", "feature-pre"]);
+        std::fs::write(repo.join("pre.txt"), "pre\n").unwrap();
+        run(&["add", "pre.txt"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "pre-existing feature",
+        ]);
+        run(&["push", "-q", "-u", "origin", "feature-pre"]);
+        run(&["push", "-q", "origin", "HEAD:refs/pull/405/head"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["branch", "-q", "-D", "feature-pre"]);
+
+        // Capture pre-run baseline on `atr/demo` at `main`.
+        run(&["checkout", "-q", "-b", "atr/demo"]);
+        let baseline = CheckOnlyBaseline::capture(&repo, "main");
+
+        // 1. Checking out a pre-existing remote branch or fetched PR stays clean.
+        run(&["checkout", "-q", "feature-pre"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "pre-existing remote branch checkout must be clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+        run(&["fetch", "-q", "origin", "refs/pull/405/head"]);
+        run(&["checkout", "-q", "-b", "pr-405", "FETCH_HEAD"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "fetched PR checkout must be clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+
+        // 2. Exact repro from PR review: commit on atr/demo AND push to origin.
+        run(&["checkout", "-q", "atr/demo"]);
+        let baseline = CheckOnlyBaseline::capture(&repo, "main");
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "agent commit",
+        ]);
+        run(&["push", "-q", "origin", "atr/demo"]);
+        // Verify HEAD --not --remotes is now 0, yet BOTH stateless and baseline catch it!
+        assert_eq!(
+            git_out(
+                &repo,
+                &["rev-list", "--count", "HEAD", "--not", "--remotes"]
+            )
+            .unwrap()
+            .trim(),
+            "0"
+        );
+        assert_eq!(
+            check_only_changes(&repo, "main").commits_ahead,
+            1,
+            "stateless check must still catch a pushed local commit"
+        );
+        assert_eq!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).commits_ahead,
+            1,
+            "baseline check must catch a pushed local commit"
+        );
+
+        // 3. Even if the agent also fetches its pushed commit and bounces HEAD via checkout,
+        // the baseline reflog + pre_remote_tips check still catches it.
+        run(&["fetch", "-q", "origin", "atr/demo"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["checkout", "-q", "atr/demo"]);
+        assert_eq!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).commits_ahead,
+            1,
+            "commit + push + fetch + checkout bounce must still trip the guard"
+        );
+
+        // 4. Even with reflog disabled, pre_remote_tips + stateless branch guard catch a pushed commit.
+        run(&["checkout", "-q", "-b", "atr/noreflog", "main"]);
+        run(&["config", "core.logAllRefUpdates", "false"]);
+        let _ = std::fs::remove_dir_all(repo.join(".git/logs"));
+        let baseline_no_reflog = CheckOnlyBaseline::capture(&repo, "main");
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "agent commit without reflog",
+        ]);
+        run(&["push", "-q", "origin", "atr/noreflog"]);
+        assert_eq!(
+            check_only_changes_with_baseline(&repo, &baseline_no_reflog, &[]).commits_ahead,
+            1,
+            "baseline check must catch pushed commit even with reflog disabled"
+        );
+        assert_eq!(
+            check_only_changes(&repo, "main").commits_ahead,
+            1,
+            "stateless check must catch pushed branch commit when reflog is absent"
+        );
+        // Even fetching the pushed commit back into FETCH_HEAD with reflog disabled
+        // must not fool either baseline or stateless branch checks.
+        run(&["fetch", "-q", "origin", "atr/noreflog"]);
+        assert_eq!(
+            check_only_changes_with_baseline(&repo, &baseline_no_reflog, &[]).commits_ahead,
+            1,
+            "reflog-disabled commit + push + fetch must still trip baseline guard"
+        );
+        assert_eq!(
+            check_only_changes(&repo, "main").commits_ahead,
+            1,
+            "reflog-disabled commit + push + fetch must still trip stateless guard"
+        );
+    }
+
+    #[test]
+    fn check_only_fast_forward_and_noop_rebase_are_clean_while_real_merges_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} in {}",
+                cwd.display()
+            );
+        };
+        run_in(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        run_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Earlier review left local branch `pr-405` at commit 1 on origin/pr-405.
+        run_in(&repo, &["checkout", "-q", "-b", "pr-405"]);
+        std::fs::write(repo.join("pr.txt"), "v1\n").unwrap();
+        run_in(&repo, &["add", "pr.txt"]);
+        run_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr v1",
+            ],
+        );
+        run_in(&repo, &["push", "-q", "-u", "origin", "pr-405"]);
+        run_in(&repo, &["checkout", "-q", "main"]);
+
+        // Simulate PR author pushing commit 2 from a separate clone.
+        let author = dir.path().join("author");
+        assert!(Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "-b",
+                "pr-405",
+                &remote.display().to_string(),
+                &author.display().to_string(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(author.join("pr.txt"), "v2\n").unwrap();
+        run_in(&author, &["add", "pr.txt"]);
+        run_in(
+            &author,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr v2",
+            ],
+        );
+        run_in(&author, &["push", "-q", "origin", "pr-405"]);
+
+        // 1. Re-review (`gh pr checkout 405` onto existing local `pr-405`):
+        // fetch during the run, checkout existing local branch, merge --ff-only.
+        let baseline = CheckOnlyBaseline::capture(&repo, "main");
+        run_in(&repo, &["fetch", "-q", "origin", "pr-405"]);
+        run_in(&repo, &["checkout", "-q", "pr-405"]);
+        run_in(
+            &repo,
+            &["merge", "-q", "--ff-only", "refs/remotes/origin/pr-405"],
+        );
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "fast-forward merge onto fetched PR tip must be clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "stateless check must treat fast-forward merge onto PR tip as clean: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 2. Fast-forward `git rebase origin/pr-405` with no local commits
+        // (`rebase (start)` + `rebase (finish)`) must also be clean.
+        run_in(&repo, &["checkout", "-q", "-b", "pr-405-rebased", "main"]);
+        let baseline_rebase = CheckOnlyBaseline::capture(&repo, "main");
+        run_in(&repo, &["rebase", "-q", "origin/pr-405"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline_rebase, &[]).is_empty(),
+            "fast-forward rebase onto pre-run remote tip must be clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline_rebase, &[])
+        );
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "stateless check must treat fast-forward rebase as clean: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 3. A real merge (`git pull --no-rebase`) that creates a new merge commit,
+        // even if pushed and fetched back into FETCH_HEAD, MUST trip the guard.
+        run_in(&repo, &["checkout", "-q", "-b", "atr/merge-test", "main"]);
+        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+        run_in(&repo, &["add", "side.txt"]);
+        run_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "base side commit",
+            ],
+        );
+        let merge_base_sha = git_out(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let baseline_merge = CheckOnlyBaseline::capture(&repo, &merge_base_sha);
+        run_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "pull",
+                "-q",
+                "--no-rebase",
+                "--no-edit",
+                "origin",
+                "pr-405",
+            ],
+        );
+        run_in(&repo, &["push", "-q", "origin", "atr/merge-test"]);
+        run_in(&repo, &["fetch", "-q", "origin", "atr/merge-test"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline_merge, &[]).commits_ahead > 0,
+            "real merge commit via pull + push + fetch must trip baseline guard"
+        );
+        assert!(
+            check_only_changes(&repo, &merge_base_sha).commits_ahead > 0,
+            "real merge commit via pull must trip stateless guard"
+        );
+
+        // 4. `pull --rebase` commit-rewriting reflog subjects are flagged while
+        // fast-forward pulls and rebase start/finish/abort are allowed.
+        assert!(is_commit_creating_reflog(
+            "pull origin pr-405 --rebase (pick): replay local commit"
+        ));
+        assert!(is_commit_creating_reflog(
+            "pull --rebase (squash): squash commits"
+        ));
+        assert!(!is_commit_creating_reflog(
+            "pull origin pr-405: Fast-forward"
+        ));
+        assert!(!is_commit_creating_reflog(
+            "rebase (start): checkout origin/pr-405"
+        ));
+        assert!(!is_commit_creating_reflog(
+            "rebase (finish): returning to refs/heads/pr-405"
+        ));
+    }
+
+    #[test]
+    fn check_only_pr_checkout_survives_later_fetch_clobbering_fetch_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} in {}",
+                cwd.display()
+            );
+        };
+        run_in(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        run_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Separate author clone pushes two PRs after the review repo already exists:
+        // 1) refs/pull/406/head (not in refs/remotes/*) with a pre-run committer timestamp.
+        // 2) a remote branch `pr-407` with current wall-clock committer timestamp.
+        let author = dir.path().join("author");
+        assert!(Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "-b",
+                "main",
+                &remote.display().to_string(),
+                &author.display().to_string(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        run_in(&author, &["checkout", "-q", "-b", "pr-406"]);
+        std::fs::write(author.join("pr406.txt"), "pr 406\n").unwrap();
+        run_in(&author, &["add", "pr406.txt"]);
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr 406 commit",
+            ])
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .current_dir(&author)
+            .status()
+            .unwrap()
+            .success());
+        let pr406_sha = git_out(&author, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_in(
+            &author,
+            &["push", "-q", "origin", "HEAD:refs/pull/406/head"],
+        );
+
+        run_in(&author, &["checkout", "-q", "-b", "pr-407", "main"]);
+        std::fs::write(author.join("pr407.txt"), "pr 407\n").unwrap();
+        run_in(&author, &["add", "pr407.txt"]);
+        run_in(
+            &author,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr 407 commit",
+            ],
+        );
+        run_in(&author, &["push", "-q", "origin", "pr-407"]);
+
+        // Capture pre-run baseline at `main` (neither PR is in pre_remote_tips).
+        let baseline = CheckOnlyBaseline::capture(&repo, "main");
+
+        // Case 1: Fetch refs/pull/406/head, check it out onto a local branch, then
+        // clobber FETCH_HEAD with `git fetch origin main`.
+        run_in(&repo, &["fetch", "-q", "origin", "refs/pull/406/head"]);
+        run_in(&repo, &["checkout", "-q", "-b", "pr-406", "FETCH_HEAD"]);
+        run_in(&repo, &["fetch", "-q", "origin", "main"]);
+        assert!(
+            !head_in_fetch_head(&repo, &pr406_sha),
+            "FETCH_HEAD must have been clobbered by git fetch origin main"
+        );
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "PR checkout followed by git fetch origin main must stay clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+
+        // Case 2: Detached PR checkout followed by `git fetch origin main`.
+        run_in(&repo, &["checkout", "-q", "--detach", &pr406_sha]);
+        run_in(&repo, &["fetch", "-q", "origin", "main"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "detached PR checkout followed by git fetch origin main must stay clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+
+        // Case 3: Remote PR branch fetched during the run (even with current timestamp)
+        // followed by `git fetch origin main` clobbering FETCH_HEAD.
+        run_in(&repo, &["checkout", "-q", "main"]);
+        let baseline_407 = CheckOnlyBaseline::capture(&repo, "main");
+        run_in(&repo, &["fetch", "-q", "origin", "pr-407"]);
+        run_in(&repo, &["checkout", "-q", "-b", "pr-407", "origin/pr-407"]);
+        run_in(&repo, &["fetch", "-q", "origin", "main"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline_407, &[]).is_empty(),
+            "remote PR branch checkout followed by git fetch origin main must stay clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline_407, &[])
+        );
     }
 }
