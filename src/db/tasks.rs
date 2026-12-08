@@ -629,6 +629,22 @@ impl Db {
         Ok(())
     }
 
+    /// Forget a worktree path that no longer exists on disk (#349), only
+    /// while the row still names `path` and the task rests in a status gc may
+    /// clean up (`waiting`, `failed`, `done`, `cancelled`). A task the
+    /// scheduler claimed in the meantime is `running` and keeps its path.
+    /// Returns whether the row was changed.
+    pub fn clear_missing_worktree(&self, key: &str, path: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE tasks SET worktree = NULL, updated = ?1
+             WHERE key = ?2 AND worktree = ?3
+               AND status IN ('waiting', 'failed', 'done', 'cancelled')",
+            params![now_rfc3339(), key, path],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Backdate a task (tests). A resting task's finish time moves with
     /// `updated`, so the row reads as one that finished then.
     pub fn set_timestamps(&self, key: &str, created: &str, updated: &str) -> Result<()> {
