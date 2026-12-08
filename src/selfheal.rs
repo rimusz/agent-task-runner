@@ -92,6 +92,9 @@ pub async fn selfheal_loop(shared: Arc<Shared>) {
         if let Err(e) = tick(&shared) {
             tracing::warn!("selfheal tick: {e:#}");
         }
+        shared
+            .selfheal_ticks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if cfg.selfheal.check {
             let due = (Timestamp::now() - last_check)
                 .try_into()

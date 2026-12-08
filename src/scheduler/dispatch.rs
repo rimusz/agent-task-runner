@@ -12,6 +12,9 @@ pub async fn scheduler_loop(shared: Arc<Shared>) {
         if let Err(e) = dispatch_available(&shared).await {
             tracing::error!("dispatch: {e:#}");
         }
+        shared
+            .scheduler_passes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
