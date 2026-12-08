@@ -125,6 +125,26 @@ impl Db {
         Ok(None)
     }
 
+    /// Another task that is queued or held with `path` as its worktree: it
+    /// will run there next, so the tree is not free to take (#302).
+    pub fn queued_task_on_worktree(&self, path: &Path, task_key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT key, worktree FROM tasks
+               WHERE status IN ('queued', 'held') AND key != ?1
+                 AND worktree IS NOT NULL AND worktree != ''"#,
+        )?;
+        let rows = stmt
+            .query_map(params![task_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .find(|(_, wt)| crate::config::paths_eq(Path::new(wt), path))
+            .map(|(key, _)| key))
+    }
+
     /// True while `task_key` must keep `path` because its tree there still
     /// has undelivered work (self-heal and gc ask before dropping a slot).
     pub fn pool_slot_holds_work(&self, task_key: &str, path: &Path) -> Result<bool> {

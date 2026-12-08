@@ -808,6 +808,33 @@ pub fn idle_and_on_remote(wt: &Path) -> bool {
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
 }
 
+/// Put the tree `wt` of a task on a named branch (#302) on `branch` at the
+/// fetched `tip` before the agent runs. A tree another task detached, or one
+/// that is behind origin, moves to the tip (`Ok(true)`); a tree already at
+/// the tip, or on the branch with commits of its own that origin does not
+/// have yet, stays (`Ok(false)`). HEAD with commits that are not on the
+/// branch is an error: atr does not commit on top of another history.
+pub fn align_named_branch(wt: &Path, branch: &str, tip: &str) -> Result<bool> {
+    let head = resolve_commit(wt, "HEAD").context("read HEAD")?;
+    let on_branch = current_branch(wt).as_deref() == Some(branch);
+    if head == tip && on_branch {
+        return Ok(false);
+    }
+    if is_merged_into(wt, &head, tip) {
+        git_ok(wt, &["checkout", "-q", "-B", branch, tip])?;
+        return Ok(head != tip);
+    }
+    if on_branch && is_merged_into(wt, tip, &head) {
+        return Ok(false);
+    }
+    bail!(
+        "the tree at {} has commits that are not on branch `{branch}` (HEAD {}, origin {}); atr does not commit them on top of another history",
+        wt.display(),
+        &head[..head.len().min(8)],
+        &tip[..tip.len().min(8)]
+    )
+}
+
 /// `git checkout --detach` in `wt` (HEAD and the files stay as they are).
 pub fn detach(wt: &Path) -> Result<()> {
     git_ok(wt, &["checkout", "--detach"])
@@ -1467,6 +1494,39 @@ mod tests {
         assert!(undelivered_work(&wt, "k"), "detached HEAD still holds");
         git(&["branch", "-q", "merged"]);
         assert!(!undelivered_work(&wt, "k"), "commit is on another branch");
+    }
+
+    #[test]
+    fn a_kept_tree_is_put_back_on_its_named_branch_only_when_nothing_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        let base = git_out(&wt, &["rev-parse", "HEAD"]);
+        git_in(&wt, &["checkout", "-q", "-b", "feature/x"]);
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "tip"]);
+        let tip = git_out(&wt, &["rev-parse", "HEAD"]);
+        // At the tip on the branch: nothing to do.
+        assert!(!align_named_branch(&wt, "feature/x", &tip).unwrap());
+        // Detached behind the tip (another task took the branch): moved.
+        git_in(&wt, &["checkout", "-q", "--detach", &base]);
+        assert!(align_named_branch(&wt, "feature/x", &tip).unwrap());
+        assert_eq!(current_branch(&wt).as_deref(), Some("feature/x"));
+        assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), tip);
+        // On the branch with a commit of its own origin lacks: kept.
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let mine = git_out(&wt, &["rev-parse", "HEAD"]);
+        assert!(!align_named_branch(&wt, "feature/x", &tip).unwrap());
+        assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), mine);
+        // Detached with a commit that is not on the branch: refused.
+        git_in(&wt, &["checkout", "-q", "--detach", &base]);
+        git_in(&wt, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        let err = align_named_branch(&wt, "feature/x", &tip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("commits that are not on branch `feature/x`"),
+            "{err}"
+        );
     }
 
     #[test]

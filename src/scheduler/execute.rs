@@ -159,11 +159,13 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     // `atr add --branch` (#302): the tree starts at the tip of that branch
     // on origin, and a branch that is gone fails the task here.
-    let target = (ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow)
-        .then(|| crate::target_branch::get(&shared.db, &key))
-        .flatten();
+    // A dry run leaves the named branch alone (no fetch, no ref moved).
+    let target =
+        (ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow && !cfg.dry_run)
+            .then(|| crate::target_branch::get(&shared.db, &key))
+            .flatten();
     let mut branch_tip: Option<String> = None;
-    if let Some(t) = target.as_ref().filter(|_| !cfg.dry_run) {
+    if let Some(t) = target.as_ref() {
         let (r2, b2) = (repo.clone(), t.branch.clone());
         let tip = tokio::task::spawn_blocking(move || crate::target_branch::fetch(&r2, &b2))
             .await
@@ -258,7 +260,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 } else {
                     worktree::keep_pool_worktree_on(&dest, &branch, existing_wt)
                 };
-                if target.is_some() && !cfg.dry_run {
+                if target.is_some() {
                     claim_named_branch(
                         &shared.db,
                         &cfg,
@@ -317,7 +319,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                     })
                     .flatten();
                 fresh_tree = !exists && resume.is_none();
-                if target.is_some() && !cfg.dry_run {
+                if target.is_some() {
                     let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
                         .keys()
                         .cloned()
@@ -345,6 +347,16 @@ pub(super) async fn run_claimed_with_proof_timings(
     };
     if let Some(t) = target.as_ref() {
         worktree::record_task_branch(&wt, &key, &t.branch)?;
+        // A kept tree may have been detached by another task on the branch,
+        // or be behind what was pushed since: back on the branch at the tip.
+        if let Some(tip) = branch_tip.as_deref().filter(|_| !fresh_tree) {
+            if worktree::align_named_branch(&wt, &t.branch, tip)? {
+                if let Err(e) = worktree::record_proof_start(&repo, &key, tip) {
+                    tracing::warn!(task = %key, "could not record the start commit: {e:#}");
+                }
+                tracing::info!(task = %key, branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
+            }
+        }
     }
     drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
@@ -1688,7 +1700,11 @@ fn claim_named_branch(
                 "branch `{branch}` is checked out at {at}; atr does not take a branch from a checkout it did not make"
             );
         }
-        if let Some(owner) = db.worktree_blocked_by(&other, key, inflight)? {
+        let owner = match db.worktree_blocked_by(&other, key, inflight)? {
+            Some(o) => Some(o),
+            None => db.queued_task_on_worktree(&other, key)?,
+        };
+        if let Some(owner) = owner {
             anyhow::bail!(
                 "branch `{branch}` is checked out at {at}, the tree of task {owner}; atr does not take it from another task"
             );

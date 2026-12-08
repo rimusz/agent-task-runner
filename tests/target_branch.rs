@@ -666,3 +666,83 @@ async fn a_later_turn_whose_push_is_rejected_is_not_delivered_by_the_old_pull_re
     );
     assert_eq!(git(&remote, &["rev-parse", BRANCH]), pushed);
 }
+
+/// Task A pushes to the branch, task B runs on it after A (and may detach
+/// A's idle tree), then a follow-up of A: its tree is put back on the branch
+/// at the tip and the follow-up's commit moves `origin/feature/x` forward.
+async fn follow_up_after_another_task(pool: bool) {
+    let (h, remote, _) = harness(pool).await;
+    // Keep A's per-task tree after it ends, so B finds it on the branch.
+    let path = h.shared.config_path.clone();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n[gc]\non_task_end = \"off\"\n");
+    std::fs::write(&path, text).unwrap();
+    h.shared.reload().unwrap();
+    h.patient(common::Stall::Never);
+
+    submit(&h, "repo-420", "branch", BRANCH, "");
+    let a = settled(&h, "repo-420", "waiting").await;
+    let a_wt = PathBuf::from(a.worktree.unwrap());
+    let after_a = git(&remote, &["rev-parse", BRANCH]);
+    submit(&h, "repo-421", "branch", BRANCH, "");
+    let b = settled(&h, "repo-421", "waiting").await;
+    let after_b = git(&remote, &["rev-parse", BRANCH]);
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        after_a,
+        "B is on top of A: {}",
+        b.result_text
+    );
+    if !pool {
+        // B took the branch: A's idle tree, all on origin, was detached.
+        assert_eq!(git(&a_wt, &["branch", "--show-current"]), "");
+    }
+
+    let repo = h.repo.display().to_string();
+    h.shared
+        .submit_with(
+            "repo-420",
+            "# One more\n\none more change",
+            "test",
+            Some(&repo),
+            None,
+            false,
+            false,
+            atr::SubmitOpts::default(),
+        )
+        .unwrap();
+    h.wait_until("repo-420", common::PATIENT_MS, |h| {
+        h.shared
+            .db
+            .list_runs(Some("repo-420"))
+            .is_ok_and(|r| r.len() == 2 && r.iter().all(|r| r.outcome.is_some()))
+            && h.shared
+                .db
+                .get_task("repo-420")
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status != "running" && t.status != "queued")
+            && !h.shared.inflight.lock().unwrap().contains_key("repo-420")
+    })
+    .await;
+    let t = h.shared.db.get_task("repo-420").unwrap().unwrap();
+
+    assert_eq!(t.status, "waiting", "{}", t.result_text);
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),
+        after_b,
+        "the follow-up of A adds one commit on top of B"
+    );
+    let wt = PathBuf::from(t.worktree.unwrap());
+    assert_eq!(git(&wt, &["branch", "--show-current"]), BRANCH);
+}
+
+#[tokio::test]
+async fn a_follow_up_after_another_task_on_the_branch_moves_origin_forward_in_a_pool() {
+    follow_up_after_another_task(true).await;
+}
+
+#[tokio::test]
+async fn a_follow_up_after_another_task_on_the_branch_moves_origin_forward_per_task() {
+    follow_up_after_another_task(false).await;
+}

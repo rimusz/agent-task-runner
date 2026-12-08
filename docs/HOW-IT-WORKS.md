@@ -739,7 +739,11 @@ task on it: a pool slot is kept only for the task whose tree it is, never
 because it is on the branch, so a second task starts at the tip again. Git
 lets a branch be checked out in one tree only; atr detaches an idle tree of
 an earlier task whose work is all on origin, and fails the task when the
-branch is in a running task's tree or one with work origin does not have. A
+branch is in a running or queued task's tree or one with work origin does
+not have. When a task runs again on a tree it kept (a follow-up), atr puts
+the tree back on the branch at the fetched tip if another task detached it
+or pushed since; a tree with commits that are not on the branch fails the
+task instead of committing on top of another history. A
 commit origin does not have is "nothing delivered" even when an earlier turn
 recorded the pull request.
 
