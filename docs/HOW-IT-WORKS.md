@@ -718,7 +718,8 @@ other label keep `reply`. `[labels.<name>] output` overrides per label. See
 [CONFIG.md](CONFIG.md#github-intake-output).
 
 The output is set when the task is created; a comment (a follow-up) never
-changes it. A `pr` or `branch` task rests as `waiting` only after its work is
+changes it, and neither does `atr add --key <key>` (or `POST /tasks` with that
+`key`) without `--output`: only an output named in the request changes it (#337). A `pr` or `branch` task rests as `waiting` only after its work is
 on the remote: with no pushed commit and no pull request for its branch, or
 with files still uncommitted, it ends `needs_attention` (`passed with nothing
 delivered: …`) and keeps its worktree (#299).
