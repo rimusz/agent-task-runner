@@ -17,6 +17,8 @@ jobs:
       readme: ${{ steps.diff.outputs.readme }}
       shell: ${{ steps.diff.outputs.shell }}
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -45,6 +47,14 @@ jobs:
           echo "readme=$([ -n "$readme" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           shell=$(printf '%s\n' "$files" | grep -E '\.sh$' || true)
           echo "shell=$([ -n "$shell" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   # Docs-only change touching README or docs/: run just the README test.
   readme:
@@ -53,10 +63,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: readme test
         run: cargo test --test readme
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   shellcheck:
     needs: changes
@@ -64,20 +84,44 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: shellcheck
         run: shellcheck -s sh -S error install.sh contrib/*.sh tests/*.sh
+      # No -s: each fixture is linted as the shell its shebang (or
+      # `# shellcheck shell=` directive) names; four of them are bash (#347).
+      - name: shellcheck fixtures
+        run: shellcheck -S error tests/fixtures/*.sh
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   # Release rule: only shipped-file changes publish a version. Fast, always on.
   release-rule:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: release-decide cases
         run: sh tests/release-decide.sh
       - name: skills in sync
         run: sh tests/skills-sync.sh
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   linux:
     needs: changes
@@ -85,6 +129,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -103,21 +149,37 @@ jobs:
             echo "::error::cargo test changed files in the checkout"
             exit 1
           fi
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
+  # macOS tests are split into unit+doc (`macos`, required check) and all
+  # `tests/*.rs` integration targets (`macos-integration`) in parallel so
+  # macOS wall time stays well under the timeout without dropping coverage (#294).
   macos:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: test
-        run: cargo test --all -- --test-threads=4
+      - name: unit and doc tests
+        run: |
+          set -euo pipefail
+          cargo test --lib --bins -- --test-threads=4
+          cargo test --doc -- --test-threads=4
       - name: tests left the checkout clean
         run: |
           out=$(git status --porcelain)
@@ -126,6 +188,43 @@ jobs:
             echo "::error::cargo test changed files in the checkout"
             exit 1
           fi
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
+
+  macos-integration:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: integration tests
+        run: cargo test --test '*' -- --test-threads=4
+      - name: tests left the checkout clean
+        run: |
+          out=$(git status --porcelain)
+          if [ -n "$out" ]; then
+            echo "$out"
+            echo "::error::cargo test changed files in the checkout"
+            exit 1
+          fi
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   deny:
     needs: changes
@@ -133,10 +232,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   # Coverage report (informational, never fails the build on a number).
   # Runs only when code changes, like the other Rust jobs.
@@ -146,6 +255,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -166,11 +277,21 @@ jobs:
           name: lcov
           path: lcov.info
           retention-days: 14
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   gitleaks:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -184,13 +305,23 @@ jobs:
           gitleaks version
       - name: Scan
         run: gitleaks detect --source . --verbose --redact --config .gitleaks.toml
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
 
   linux-cross:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
+      - name: Start timer
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -207,3 +338,11 @@ jobs:
           cargo build --release --target x86_64-unknown-linux-gnu
           cargo build --release --target aarch64-unknown-linux-gnu
           cargo build --release --target x86_64-unknown-linux-musl
+      - name: Job timing
+        if: always()
+        run: |
+          end=$(date +%s)
+          elapsed=$((end - ${JOB_START:-$end}))
+          printf '\n| Job | Status | Wall time |\n| --- | --- | --- |\n| %s | %s | %dm%02ds |\n' \
+            "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
+            >> "$GITHUB_STEP_SUMMARY"
