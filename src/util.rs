@@ -71,7 +71,7 @@ pub struct TimedOut(pub Duration);
 
 impl std::fmt::Display for TimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "command timed out after {}s", self.0.as_secs())
+        write!(f, "command timed out after {:?}", self.0)
     }
 }
 
@@ -129,6 +129,12 @@ pub async fn output_retry_busy_timeout(
             }
             _ = tokio::time::sleep(OUTPUT_TICK), if exited.is_some() => {}
         }
+        // A pipe that never runs dry (a holder that writes without a pause)
+        // keeps the `wait` arm above from being polled: look at the command
+        // after every event, as `output_with_timeout` does.
+        if exited.is_none() {
+            exited = child.try_wait()?;
+        }
         let timed_out = tokio::time::Instant::now() >= deadline;
         let Some(status) = exited else {
             if !timed_out {
@@ -141,7 +147,7 @@ pub async fn output_retry_busy_timeout(
             }
             // Reap it, so a timed-out command leaves no zombie behind.
             let _ = child.start_kill();
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             tracing::warn!(
                 command = %name,
                 timeout_secs = timeout.as_secs_f32(),
@@ -1193,6 +1199,81 @@ exit 3
         assert!(gone, "pid {pid} is still there after the timeout");
     }
 
+    /// Prints `hello` and exits; a child it forked (`setsid` or in the
+    /// command's own group) writes `chunk` bytes to stdout every `pause`
+    /// seconds (0: without a pause, so the pipe never runs dry) until
+    /// `<dir>/release` appears or `<dir>` is gone. It leaves `<dir>/held`
+    /// once the command has exited (it is no longer its parent) and it
+    /// writes, and `<dir>/released` when it lets go. When the reader
+    /// is gone it stops writing but keeps holding until it is released, so a
+    /// test never sees `released` before it asked for it.
+    const WRITING_CHILD: &str = r#"
+import os, sys, time
+d, mode, pause, chunk = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
+sys.stdout.write("hello")
+sys.stdout.flush()
+parent = os.getpid()
+if os.fork() == 0:
+    if mode == "setsid":
+        os.setsid()
+    data = b"." * chunk
+    while os.getppid() == parent:
+        try:
+            os.write(1, data)
+        except OSError:
+            break
+        time.sleep(pause)
+    open(os.path.join(d, "held"), "w").close()
+    writing = True
+    while os.path.isdir(d) and not os.path.exists(os.path.join(d, "release")):
+        if writing:
+            try:
+                os.write(1, data)
+            except OSError:
+                writing = False
+        if pause or not writing:
+            time.sleep(pause or 0.01)
+    if os.path.isdir(d):
+        open(os.path.join(d, "released"), "w").close()
+    os._exit(0)
+"#;
+
+    /// [`output_retry_busy_timeout`] on [`WRITING_CHILD`], with an outer
+    /// limit that only ends a broken run. The result, how long it took, and
+    /// what it logged.
+    fn writing_child_output(
+        dir: &Path,
+        mode: &str,
+        pause: &str,
+        chunk: usize,
+        timeout: Duration,
+    ) -> (Result<std::process::Output>, Duration, String) {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c")
+            .arg(WRITING_CHILD)
+            .arg(dir)
+            .arg(mode)
+            .arg(pause)
+            .arg(chunk.to_string());
+        let started = std::time::Instant::now();
+        let (res, log) = logged(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut cmd = tokio::process::Command::from(cmd);
+            rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(120),
+                    output_retry_busy_timeout(&mut cmd, timeout),
+                )
+                .await
+            })
+        });
+        let res = res.expect("the call never returned");
+        (res, started.elapsed(), log)
+    }
+
     /// #285 review: the command has exited and a process outside its group
     /// keeps writing to its pipe every millisecond. The call still returns
     /// the command's output at once, not at the 600s timeout: the loop
@@ -1201,49 +1282,79 @@ exit 3
     /// 10s bound is far above what the call needs and far below that.
     #[test]
     fn async_output_returns_while_a_detached_child_keeps_writing_to_the_pipe() {
-        const DRIPPING_CHILD: &str = r#"
-import os, sys, time
-d = sys.argv[1]
-sys.stdout.write("hello")
-sys.stdout.flush()
-if os.fork() == 0:
-    os.setsid()
-    open(os.path.join(d, "held"), "w").close()
-    while os.path.isdir(d) and not os.path.exists(os.path.join(d, "release")):
-        try:
-            os.write(1, b".")
-        except OSError:
-            break
-        time.sleep(0.001)
-    if os.path.isdir(d):
-        open(os.path.join(d, "released"), "w").close()
-    os._exit(0)
-"#;
         let dir = tempfile::tempdir().unwrap();
-        let mut cmd = Command::new("python3");
-        cmd.arg("-c").arg(DRIPPING_CHILD).arg(dir.path());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut cmd = tokio::process::Command::from(cmd);
-        let started = std::time::Instant::now();
-        let res = rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                output_retry_busy_timeout(&mut cmd, Duration::from_secs(600)),
-            )
-            .await
-        });
-        let out = res.expect("the call never returned").unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
+        let (res, took, _) =
+            writing_child_output(dir.path(), "setsid", "0.001", 1, Duration::from_secs(600));
+        let out = res.unwrap();
+        assert!(took < Duration::from_secs(10), "{took:?}");
         assert!(out.status.success(), "{:?}", out.status);
         assert!(out.stdout.starts_with(b"hello"), "{:?}", out.stdout);
         assert_still_held_then_release(dir.path());
+    }
+
+    /// #285 review (grok): a holder outside the group writes without a
+    /// pause, so the pipe never runs dry and the `wait` arm of the select is
+    /// never polled. The command's exit is still seen (`try_wait` after every
+    /// event), and its output comes back at once instead of a `TimedOut`
+    /// with the group killed at the 600s deadline.
+    #[test]
+    fn async_output_returns_while_a_detached_child_floods_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (res, took, _) = writing_child_output(
+            dir.path(),
+            "setsid",
+            "0",
+            16 * 1024,
+            Duration::from_secs(600),
+        );
+        let out = res.unwrap();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert!(out.status.success(), "{:?}", out.status);
+        assert!(out.stdout.starts_with(b"hello"), "{:?}", &out.stdout[..5]);
+        assert_still_held_then_release(dir.path());
+    }
+
+    /// #285 review (grok): the command has exited and a process of its own
+    /// group writes without a pause. That one may still write, so the call
+    /// waits for the timeout, and then returns what was written (not
+    /// `TimedOut`) and leaves the group alone: the holder lets go only when
+    /// the test asks. Only a run in which the holder started is judged
+    /// (#230).
+    #[test]
+    fn async_output_returns_at_the_timeout_when_its_group_floods_the_pipe() {
+        let mut timeout = Duration::from_millis(300);
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            let (res, took, log) =
+                writing_child_output(dir.path(), "group", "0", 16 * 1024, timeout);
+            match res {
+                Ok(out) => {
+                    assert!(out.status.success(), "{:?}", out.status);
+                    assert!(out.stdout.starts_with(b"hello"), "{:?}", &out.stdout[..5]);
+                    assert!(took >= timeout, "{took:?}");
+                    assert!(
+                        log.contains("a process it left running holds its output pipe"),
+                        "{log}"
+                    );
+                    assert_still_held_then_release(dir.path());
+                    return;
+                }
+                // python had not even exited inside the timeout (a loaded
+                // host): the plain timeout, not the case under test.
+                Err(e) => {
+                    assert!(e.downcast_ref::<TimedOut>().is_some(), "{e:#}");
+                    assert!(
+                        !dir.path().join("held").exists(),
+                        "the command had exited and was still reported as timed out: {e:#}"
+                    );
+                }
+            }
+            timeout *= 2;
+            assert!(
+                timeout < Duration::from_secs(120),
+                "python never finished inside the timeout"
+            );
+        }
     }
 
     /// #285: the command has exited and a child it detached keeps the pipe
