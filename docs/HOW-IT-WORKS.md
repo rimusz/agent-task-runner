@@ -724,6 +724,33 @@ on the remote: with no pushed commit and no pull request for its branch, or
 with files still uncommitted, it ends `needs_attention` (`passed with nothing
 delivered: …`) and keeps its worktree (#299).
 
+A task added with `atr add --branch <name>` (#302) works on that existing
+branch of `origin`, not on `<worktree_branch_prefix>/<key>`. When the tree is
+made, atr fetches the branch and starts the tree at its tip (a branch that is
+gone fails the task; one that is checked out in a checkout atr did not make is
+left alone and the task fails). The tip fetched for a run is that run's start
+commit, on every run (a follow-up too): the no-op and delivery checks and
+`protect_tests` count only commits past it, not what earlier turns pushed.
+Delivery pushes to the branch, which updates its open pull request; with
+`--output pr` atr records that pull request, and opens a new one against
+`--base` only when the branch has none. A rejected push records no pull
+request: the task ends `needs_attention` with the unpushed commit, and the
+push error is in its result. `atr add`, `POST /tasks` and MCP `add_task`
+run the same checks before a task is made. A task on a named branch always
+works in a tree of its own (`<worktree_root>/<repo>/<key>`), never a pool
+slot, even with `[cache] worktree_pool` on, so the branch is only ever
+checked out in that task's tree. Git lets a branch be checked out in one
+tree only: when another tree has it (another task's, or a checkout atr did
+not make), the task fails and that tree is left as it is; atr never
+detaches or resets it. A delivered tree is removed at task end
+(`[gc] on_task_end`), which frees the branch for the next task. When a task
+runs again on a tree it kept (a follow-up), atr puts the tree back on the
+branch at the fetched tip if origin moved since; a tree with commits that
+are not on the branch fails the task instead of committing on top of
+another history. A
+commit origin does not have is "nothing delivered" even when an earlier turn
+recorded the pull request.
+
 ### GitHub comments are untrusted context
 
 The issue's title and body are the task. A comment is not: anyone who can

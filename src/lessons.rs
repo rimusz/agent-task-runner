@@ -461,6 +461,7 @@ pub struct ReflectReport {
 
 /// Store reflected lesson texts: cap count and length, scrub, dedupe
 /// against the repo's lessons (Jaccard ≥ 0.6 bumps the existing one).
+#[allow(clippy::too_many_arguments)]
 pub fn store_reflected(
     db: &Db,
     cfg: &Config,

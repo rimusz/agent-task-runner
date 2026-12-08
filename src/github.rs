@@ -500,6 +500,7 @@ pub(crate) fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     Ok(serde_json::from_slice::<Vec<Comment>>(bytes)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ingest_parsed_comments(
     shared: &Shared,
     key: &str,

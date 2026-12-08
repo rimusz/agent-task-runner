@@ -563,6 +563,7 @@ fn truncate_bytes(s: &str, max: usize) -> String {
     format!("{}…[truncated]", &s[..end])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_for_switch(
     cfg: &Config,
     db: &Db,

@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     db: &Db,
     provider: &Provider,

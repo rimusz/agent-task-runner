@@ -114,6 +114,7 @@ struct Fix {
     hub_version: String,
     paused: bool,
     worker_samples: HashMap<String, Vec<HubWorkerSample>>,
+    range: super::super::history::Range,
 }
 
 impl Fix {
@@ -129,7 +130,13 @@ impl Fix {
             hub_version: crate::VERSION.to_string(),
             paused: false,
             worker_samples: HashMap::new(),
+            range: super::super::history::Range::from_query(None, now()).unwrap(),
         }
+    }
+    /// The range the page asked for (`?period=…`).
+    fn period(mut self, query: &str) -> Self {
+        self.range = super::super::history::Range::from_query(Some(query), now()).unwrap();
+        self
     }
     fn snap(mut self, name: &str, s: Snap) -> Self {
         self.snaps.insert(name.into(), s);
@@ -148,6 +155,7 @@ impl Fix {
             hub_version: &self.hub_version,
             intake_paused: self.paused,
             worker_samples: &self.worker_samples,
+            range: &self.range,
         })
     }
 }
@@ -521,9 +529,8 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     let cancelled = task("nixer-app-405", 405, "cancelled", "2026-12-03T08:05:00Z");
     let mut done = task("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
     done["pr_url"] = json!("https://github.com/acme/nixer-app/pull/410");
-    // Done yesterday in Dubai: 2026-12-02 19:00 UTC is 23:00 on Dec 2 there.
+    // Both finished the day before; the default range (30 days) holds them.
     let done_yesterday = task("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
-    // 21:00 UTC on Dec 2 is already Dec 3 in Dubai: counts as today.
     let done_early = task("nixer-app-391", 391, "waiting", "2026-12-02T21:00:00Z");
     let chat = task("tg42", 0, "waiting", "2026-12-03T10:00:00Z");
     let tui = task("cli-default", 0, "waiting", "2026-12-03T10:00:00Z");
@@ -595,8 +602,12 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
 
     let d = rows(&v, "done");
     let whats: Vec<&str> = d.iter().map(|r| r["what"].as_str().unwrap()).collect();
-    assert_eq!(whats.len(), 2, "{whats:?}");
-    assert!(whats.contains(&"nixer-app #406") && whats.contains(&"nixer-app #391"));
+    // Newest first.
+    assert_eq!(
+        whats,
+        ["nixer-app #406", "nixer-app #391", "nixer-app #390"],
+        "{whats:?}"
+    );
     let pr = d.iter().find(|r| r["what"] == "nixer-app #406").unwrap();
     assert_eq!(pr["reason"], "finished");
     assert_eq!(pr["since"], "07:00 UTC (11:00 Dubai)");
@@ -966,7 +977,7 @@ fn finished_rows_use_the_finish_time_not_the_last_write() {
         t
     };
     let done = fin("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
-    // Yesterday in Dubai, though its row was written a moment ago.
+    // The day before, though its row was written a moment ago.
     let done_yesterday = fin("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
     let failed = fin("nixer-app-404", 404, "failed", "2026-12-03T08:05:00Z");
     let old_failed = fin("nixer-app-300", 300, "failed", "2026-11-20T08:05:00Z");
@@ -984,6 +995,7 @@ fn finished_rows_use_the_finish_time_not_the_last_write() {
             ),
         )
         .snap("m1", up(status(vec![legacy]), 2))
+        .period("period=custom&from=2026-12-03&to=2026-12-03")
         .build();
 
     let d = rows(&v, "done");
@@ -1500,6 +1512,182 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
         .contains("1 stuck"));
 }
 
+/// #345: the Done tab lists what finished in the range the page picked,
+/// counted on the hub; no `?period=` is the last 30 days.
+#[test]
+fn done_follows_the_chosen_range() {
+    // NOW is 2026-12-03 11:05 UTC.
+    let fin = |key: &str, issue: i64, finished_at: &str| {
+        let mut t = task(key, issue, "done", "2026-12-03T11:04:55Z");
+        t["finished_at"] = json!(finished_at);
+        t
+    };
+    let mut on_m1 = fin("nixer-app-500", 500, "2026-12-03T10:05:00Z"); // 1 h ago
+    on_m1["provider"] = json!("codex");
+    let mini = vec![
+        fin("nixer-app-501", 501, "2026-12-02T05:05:00Z"), // 30 h ago
+        fin("nixer-app-502", 502, "2026-11-28T09:00:00Z"), // 5 days ago
+        fin("nixer-app-503", 503, "2026-11-13T09:00:00Z"), // 20 days ago
+        fin("nixer-app-504", 504, "2026-10-24T09:00:00Z"), // 40 days ago
+    ];
+    let base = || {
+        Fix::new("")
+            .snap("mini", up(status(mini.clone()), 2))
+            .snap("m1", up(status(vec![on_m1.clone()]), 2))
+    };
+    let done = |f: Fix| {
+        let v = f.build();
+        let d = v["tasks"]["done"].clone();
+        let whats: Vec<String> = d["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["what"].as_str().unwrap().to_string())
+            .collect();
+        (d, whats)
+    };
+
+    // The default range: the last 30 days.
+    let (d, whats) = done(base());
+    assert_eq!(
+        whats,
+        [
+            "nixer-app #500",
+            "nixer-app #501",
+            "nixer-app #502",
+            "nixer-app #503"
+        ]
+    );
+    assert_eq!(d["total"], 4);
+    assert_eq!(d["range"], "last 30 days");
+    assert_eq!(d["short"], "30 d");
+    let (d30, _) = done(base().period("period=30d"));
+    assert_eq!(d30, d);
+
+    let (d, whats) = done(base().period("period=24h"));
+    assert_eq!(whats, ["nixer-app #500"]);
+    assert_eq!(d["total"], 1);
+    assert_eq!(d["range"], "last 24 hours");
+    assert_eq!(d["short"], "24 h");
+
+    let (d, whats) = done(base().period("period=7d"));
+    assert_eq!(
+        whats,
+        ["nixer-app #500", "nixer-app #501", "nixer-app #502"]
+    );
+    assert_eq!(d["short"], "7 d");
+
+    let (d, whats) = done(base().period("period=month"));
+    assert_eq!(whats, ["nixer-app #500", "nixer-app #501"]);
+    assert_eq!(d["short"], "this month");
+
+    // Whole UTC days, both ends included.
+    let (d, whats) = done(base().period("period=custom&from=2026-11-13&to=2026-11-28"));
+    assert_eq!(whats, ["nixer-app #502", "nixer-app #503"]);
+    assert_eq!(d["range"], "2026-11-13 to 2026-11-28");
+    assert_eq!(d["short"], "16 d");
+    let (d, _) = done(base().period("period=custom&from=2026-11-14&to=2026-11-27"));
+    assert_eq!(d["total"], 0);
+
+    // Each row keeps what the machine, provider and repo filters match on.
+    let (d, _) = done(base());
+    let r = &d["rows"][0];
+    assert_eq!(
+        (&r["machine"], &r["provider"], &r["repo"]),
+        (&json!("m1"), &json!("codex"), &json!("nixer-app"))
+    );
+    assert!(d["rows"].as_array().unwrap()[1..]
+        .iter()
+        .all(|r| r["machine"] == "mini" && r["provider"] == "claude"));
+
+    // The range does not reach the other tabs.
+    let mut failed = task("nixer-app-505", 505, "failed", "2026-11-20T08:05:00Z");
+    failed["finished_at"] = json!("2026-11-20T08:05:00Z");
+    let v = Fix::new("")
+        .snap("mini", up(status(vec![failed]), 2))
+        .period("period=24h")
+        .build();
+    assert_eq!(v["tasks"]["failed_30d"]["total"], 1);
+}
+
+#[test]
+fn done_is_capped_newest_first_and_the_total_kept() {
+    let tasks: Vec<Value> = (0..(DONE_CAP as i64 + 5))
+        .map(|n| {
+            let mut t = task(
+                &format!("nixer-app-{n}"),
+                n + 1,
+                "done",
+                "2026-12-03T11:04:55Z",
+            );
+            let at = now() - jiff::SignedDuration::from_mins(10 * (n + 1));
+            t["finished_at"] = json!(crate::rfc3339::secs(at));
+            t
+        })
+        .collect();
+    let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let d = rows(&v, "done");
+    assert_eq!(d.len(), DONE_CAP);
+    assert_eq!(v["tasks"]["done"]["total"], DONE_CAP + 5);
+    assert_eq!(d[0]["what"], "nixer-app #1");
+    assert!(d
+        .windows(2)
+        .all(|w| w[0]["age_s"].as_i64() <= w[1]["age_s"].as_i64()));
+}
+
+/// The page's Work tab helpers, run under node: the Done tab says its range,
+/// and the filters apply to the rows the hub sent for that range (#345).
+#[test]
+fn the_work_helpers_label_done_by_range_and_filter_it() {
+    let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        eprintln!("node is not installed: skipping");
+        return;
+    };
+    assert!(node.status.success());
+    let begin = PAGE.find("// BEGIN work helpers").unwrap();
+    let end = PAGE.find("// END work helpers").unwrap();
+    let helpers = &PAGE[begin..end];
+    let script = format!(
+        r#"{helpers}
+const assert = require("assert");
+const row = (machine, provider, repo) => ({{machine, provider, repo}});
+const t = {{
+  done: {{total: 3, short: "7 d", range: "last 7 days", rows: [
+    row("mini", "claude / opus", "app"), row("m1", "codex", "app"), row("mini", "claude", "site"),
+  ]}},
+  failed_7d: {{total: 0, rows: []}},
+}};
+assert.strictEqual(tabLabel(t, "done", "Done", 7), "Done · 7 d");
+assert.strictEqual(tabLabel({{}}, "done", "Done", 7), "Done");
+assert.strictEqual(tabLabel(t, "failed", "Failed", 30), "Failed · 30 d");
+assert.strictEqual(tabLabel(t, "running", "Running", 7), "Running");
+assert.strictEqual(emptyText(t, "done"), "Nothing finished in the chosen range (last 7 days).");
+assert.strictEqual(emptyText({{}}, "done"), "Nothing finished in this range.");
+const st = (machine, provider, repo) => ({{tab: "done", days: 7, machine, provider, repo}});
+assert.strictEqual(workRows(t, st("", "", "")).length, 3);
+assert.strictEqual(workRows(t, st("mini", "", "")).length, 2);
+assert.strictEqual(workRows(t, st("mini", "claude", "app")).length, 1);
+assert.strictEqual(workRows(t, st("", "codex", "")).length, 1);
+assert.strictEqual(workRows(t, st("", "", "site")).length, 1);
+assert.strictEqual(workRows(t, st("m1", "", "site")).length, 0);
+"#
+    );
+    let dir = std::env::temp_dir().join(format!("atr-hub-work-js-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("work.js");
+    std::fs::write(&file, script).unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn failed_windows_are_capped_and_totals_kept() {
     let tasks: Vec<Value> = (0..(GROUP_CAP as i64 + 5))
@@ -1531,7 +1719,7 @@ fn page_orders_work_above_machines_above_usage_and_has_tabs_and_filters() {
         "Waiting",
         "Held",
         "Failed",
-        "Done today",
+        r#"["done", "Done""#,
         r#""failed_""#,
     ] {
         assert!(p.contains(needle), "{needle}");

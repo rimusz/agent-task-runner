@@ -13,7 +13,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -41,6 +41,13 @@ pub struct Shared {
     /// run that ends because of the stop is not a failed run (#292).
     pub stopping: AtomicBool,
     pub kick: Notify,
+    /// Dispatch passes [`scheduler::scheduler_loop`] has finished. A test
+    /// that checks nothing was started waits for a pass instead of a fixed
+    /// sleep (#348).
+    pub scheduler_passes: AtomicU64,
+    /// Self-heal ticks [`crate::selfheal::selfheal_loop`] has finished
+    /// (reaper, settle, cleanup), for the same reason.
+    pub selfheal_ticks: AtomicU64,
     pub intake_paused: AtomicBool,
     /// Wakes the GitHub poller when the config was reloaded or intake was
     /// paused or resumed, so it logs a start or stop at once (#245).
@@ -193,6 +200,9 @@ pub struct SubmitOpts {
     pub changed_files: Option<Vec<String>>,
     /// Per-task extra heartbeat liveness directories. `None` = inherit.
     pub liveness_paths: Option<Vec<String>>,
+    /// Work on this existing branch of origin instead of `<prefix>/<key>`
+    /// (`atr add --branch`, #302). `None` keeps what the task had.
+    pub target_branch: Option<crate::target_branch::Target>,
 }
 
 impl Shared {
@@ -214,6 +224,8 @@ impl Shared {
             run_tasks: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             kick: Notify::new(),
+            scheduler_passes: AtomicU64::new(0),
+            selfheal_ticks: AtomicU64::new(0),
             intake_paused: AtomicBool::new(paused),
             github_wake: Notify::new(),
             last_host_start: Mutex::new(None),
@@ -249,6 +261,7 @@ impl Shared {
         Ok(cfg)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &self,
         key: &str,
@@ -407,7 +420,13 @@ impl Shared {
         )?;
         // A named model is one run on one provider: the planning turn would pin
         // the task to the driver and its subtasks would lose the override.
-        if existing.is_none() && model.is_none() && crate::plan::should_plan(&cfg, body) {
+        // A task on a named branch is one change on that branch: subtasks
+        // would each get a branch of their own.
+        if existing.is_none()
+            && model.is_none()
+            && opts.target_branch.is_none()
+            && crate::plan::should_plan(&cfg, body)
+        {
             let _ = self.db.set_task_role(key, "plan");
         }
         if let Some(title) = opts.title.as_deref().filter(|s| !s.is_empty()) {
@@ -442,6 +461,9 @@ impl Shared {
         }
         if let Some(paths) = opts.liveness_paths.as_deref() {
             self.db.set_liveness_paths(key, Some(paths))?;
+        }
+        if let Some(t) = opts.target_branch.as_ref() {
+            crate::target_branch::set(&self.db, key, t)?;
         }
         if let Some(h) = opts
             .provider_hint

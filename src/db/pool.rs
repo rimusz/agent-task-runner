@@ -125,20 +125,56 @@ impl Db {
         Ok(None)
     }
 
+    /// Another task whose worktree is `path`, whatever its status: a named
+    /// branch checked out there is that task's (#302).
+    pub fn task_on_worktree(&self, path: &Path, task_key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT key, worktree FROM tasks
+               WHERE key != ?1 AND worktree IS NOT NULL AND worktree != ''"#,
+        )?;
+        let rows = stmt
+            .query_map(params![task_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .find(|(_, wt)| crate::config::paths_eq(Path::new(wt), path))
+            .map(|(key, _)| key))
+    }
+
     /// True while `task_key` must keep `path` because its tree there still
     /// has undelivered work (self-heal and gc ask before dropping a slot).
     pub fn pool_slot_holds_work(&self, task_key: &str, path: &Path) -> Result<bool> {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT status, worktree FROM tasks WHERE key = ?1",
+                "SELECT t.status, t.worktree, t.check_only,
+                        (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
+                 FROM tasks t WHERE t.key = ?1",
                 params![task_key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
             )
             .optional()?;
         drop(conn);
-        Ok(row
-            .is_some_and(|(status, wt)| holds_undelivered(&status, wt.as_deref(), task_key, path)))
+        Ok(row.is_some_and(|(status, wt, check_only, last_outcome)| {
+            holds_undelivered(
+                &status,
+                wt.as_deref(),
+                check_only,
+                last_outcome.as_deref(),
+                task_key,
+                path,
+            )
+        }))
     }
 
     /// Who holds each of `candidates`, when none of them is free for
@@ -242,9 +278,11 @@ impl Db {
         }
         // Parked tasks on a pool path that has no row yet.
         let mut stmt = conn.prepare(
-            "SELECT key, status, worktree FROM tasks
-             WHERE status IN ('waiting', 'needs_attention')
-               AND worktree IS NOT NULL AND worktree != ''",
+            "SELECT t.key, t.status, t.worktree, t.check_only,
+                    (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
+             FROM tasks t
+             WHERE t.status IN ('waiting', 'needs_attention')
+               AND t.worktree IS NOT NULL AND t.worktree != ''",
         )?;
         let parked = stmt
             .query_map([], |r| {
@@ -252,13 +290,15 @@ impl Db {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         // One `git` call per tree, not per finished task that once used it:
         // a tree on another task's branch is not held for this one.
         let mut branches: HashMap<String, Option<String>> = HashMap::new();
-        for (key, status, wt) in parked {
+        for (key, status, wt, check_only, last_outcome) in parked {
             let path = Path::new(&wt);
             if !crate::worktree::is_pool_worktree(path)
                 || out
@@ -273,7 +313,14 @@ impl Db {
             if branch
                 .as_deref()
                 .is_some_and(|b| b != key && !b.ends_with(&format!("/{key}")))
-                || !holds_undelivered(&status, Some(&wt), &key, path)
+                || !holds_undelivered(
+                    &status,
+                    Some(&wt),
+                    check_only,
+                    last_outcome.as_deref(),
+                    &key,
+                    path,
+                )
             {
                 continue;
             }
@@ -423,12 +470,21 @@ fn pool_slot_hold(
 ) -> Result<(Hold, String)> {
     let row = conn
         .query_row(
-            "SELECT status, worktree FROM tasks WHERE key = ?1",
+            "SELECT t.status, t.worktree, t.check_only,
+                    (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
+             FROM tasks t WHERE t.key = ?1",
             params![task_key],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((status, worktree)) = row else {
+    let Some((status, worktree, check_only, last_outcome)) = row else {
         return Ok((Hold::No, String::new()));
     };
     if status == "running" || inflight.iter().any(|k| k == task_key) {
@@ -444,7 +500,14 @@ fn pool_slot_hold(
             }
         }
     }
-    let hold = if holds_undelivered(&status, worktree.as_deref(), task_key, path) {
+    let hold = if holds_undelivered(
+        &status,
+        worktree.as_deref(),
+        check_only,
+        last_outcome.as_deref(),
+        task_key,
+        path,
+    ) {
         Hold::Parked
     } else {
         Hold::No
@@ -470,8 +533,19 @@ fn status_may_hold_work(status: &str) -> bool {
 
 /// A finished (`waiting`) or `needs_attention` task keeps `path` while its
 /// tree there still has undelivered git work (#183): uncommitted edits or
-/// unpushed commits. Delivered, done, cancelled, failed, or clean trees do not.
-fn holds_undelivered(status: &str, worktree: Option<&str>, task_key: &str, path: &Path) -> bool {
+/// unpushed commits. Delivered, done, cancelled, failed, clean trees, and
+/// passed (`waiting` with latest run outcome `checked`) check-only tasks do not.
+fn holds_undelivered(
+    status: &str,
+    worktree: Option<&str>,
+    check_only: bool,
+    last_outcome: Option<&str>,
+    task_key: &str,
+    path: &Path,
+) -> bool {
+    if check_only && status == "waiting" && last_outcome == Some("checked") {
+        return false;
+    }
     status_may_hold_work(status)
         && worktree
             .filter(|w| !w.is_empty())
@@ -482,9 +556,11 @@ fn holds_undelivered(status: &str, worktree: Option<&str>, task_key: &str, path:
 /// Tasks parked on one of `paths` with undelivered work there (#183).
 fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT key, status, worktree FROM tasks
-         WHERE status IN ('waiting', 'needs_attention')
-           AND worktree IS NOT NULL AND worktree != ''",
+        "SELECT t.key, t.status, t.worktree, t.check_only,
+                (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
+         FROM tasks t
+         WHERE t.status IN ('waiting', 'needs_attention')
+           AND t.worktree IS NOT NULL AND t.worktree != ''",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -492,18 +568,27 @@ fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
-    for (key, status, wt) in rows {
+    for (key, status, wt, check_only, last_outcome) in rows {
         let Some(path) = paths
             .iter()
             .find(|p| crate::config::paths_eq(Path::new(&wt), p))
         else {
             continue;
         };
-        if holds_undelivered(&status, Some(&wt), &key, path) {
+        if holds_undelivered(
+            &status,
+            Some(&wt),
+            check_only,
+            last_outcome.as_deref(),
+            &key,
+            path,
+        ) {
             out.push((key, wt));
         }
     }
