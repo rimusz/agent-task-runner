@@ -1102,6 +1102,14 @@ fn wording_helpers() {
     );
     assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
     assert_eq!(
+        event_text("ack_existing_task", "m1 already has k in flight"),
+        "the machine already had it in progress, so the hub kept it there (m1 already has k in flight)"
+    );
+    assert_eq!(
+        event_text("ack_prior_outcome", ""),
+        "the machine had already run it before this hand-over and did not run it again; the hub kept that result"
+    );
+    assert_eq!(
         event_text("issue_closed", "merged"),
         "no longer open on GitHub; the hub dropped it and woke nobody (merged)"
     );

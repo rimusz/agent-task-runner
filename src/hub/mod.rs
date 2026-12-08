@@ -158,6 +158,11 @@ enum FailKind {
     TaskOrWorker,
     AckTimeout,
     ReassignRequested,
+    /// The ack timed out, but the worker already holds this lane's task in a
+    /// failed state from before the assignment (#363): a re-label does not
+    /// run it again there, and moving it would re-run it elsewhere against
+    /// the same cause. The lane ends with that outcome, no retry, no move.
+    PriorOutcome,
 }
 
 /// The reason the wait memo keeps for an issue whose cycle is still open.
@@ -1650,10 +1655,19 @@ impl Hub<'_> {
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
-                if let Some((kind, why)) = self.ack_deadline(&lane, &o) {
-                    (LaneOutcome::Failed(why), kind)
-                } else {
-                    (o, FailKind::TaskOrWorker)
+                match self.ack_deadline(&lane, &o) {
+                    Some((FailKind::AckTimeout, why)) => {
+                        // Before a move: the worker may already hold this
+                        // lane's task from before the assignment (#363).
+                        let (prior_key, prior) =
+                            lane_outcome_kind(st, &names, lane.issue, l, None, &lane.kind);
+                        match prior_key {
+                            Some(k) => self.on_prior_task(&mut lane, k, prior),
+                            None => (LaneOutcome::Failed(why), FailKind::AckTimeout),
+                        }
+                    }
+                    Some((kind, why)) => (LaneOutcome::Failed(why), kind),
+                    None => (o, FailKind::TaskOrWorker),
                 }
             }
         };
@@ -1670,6 +1684,69 @@ impl Hub<'_> {
         }
         self.db.hub_update_lane(&lane)?;
         Ok(None)
+    }
+
+    /// The ack timed out, but the worker shows this lane's task from before
+    /// the assignment (#363): `/status` hides a task that last moved before
+    /// the lane's `created`, and a re-label does not run a finished task
+    /// again. The lane is never moved off a worker that has the task:
+    /// - still live (queued, running, held, a retry pending): acked against it;
+    /// - failed: the lane ends failed with that reason (no retry, no move);
+    /// - passed: the lane ends passed with that run's result.
+    fn on_prior_task(
+        &self,
+        lane: &mut HubLane,
+        key: String,
+        prior: LaneOutcome,
+    ) -> (LaneOutcome, FailKind) {
+        let age = crate::rfc3339::parse(&lane.created)
+            .map(|at| jiff::Timestamp::now().duration_since(at).as_secs().max(0))
+            .unwrap_or(0);
+        let worker = lane.worker.clone();
+        lane.task_key = key.clone();
+        let (decision, event, detail, res) = match prior {
+            LaneOutcome::Pending => (
+                "acked against the worker's existing task",
+                "ack_existing_task",
+                format!("{worker} already has {key} in flight"),
+                (LaneOutcome::Pending, FailKind::TaskOrWorker),
+            ),
+            LaneOutcome::Failed(why) => {
+                let d = format!(
+                    "ended: {worker} already failed {key} before this assignment and did not run it again: {why}"
+                );
+                (
+                    "ended with the worker's earlier failure",
+                    "ack_prior_outcome",
+                    d.clone(),
+                    (LaneOutcome::Failed(d), FailKind::PriorOutcome),
+                )
+            }
+            LaneOutcome::Passed(d) => {
+                let d = format!(
+                    "{worker} already finished {key} before this assignment and did not run it again: {d}"
+                );
+                (
+                    "ended with the worker's earlier result",
+                    "ack_prior_outcome",
+                    d.clone(),
+                    (LaneOutcome::Passed(d), FailKind::TaskOrWorker),
+                )
+            }
+        };
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            lane = %lane_name(lane),
+            worker = %worker,
+            task = %key,
+            waited_secs = age,
+            "hub: unacked lane not reassigned: {decision}"
+        );
+        let _ = self
+            .db
+            .hub_record_event(&lane.repo, lane.issue, &lane.lane, event, &detail);
+        res
     }
 
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
@@ -1701,9 +1778,10 @@ impl Hub<'_> {
             Some((
                 FailKind::AckTimeout,
                 format!(
-                    "no ack: {} showed no task within {}s",
+                    "no ack: {} showed no start, finish or fail for this lane within {}s (waited {}s)",
                     lane.worker,
-                    limit.as_secs()
+                    limit.as_secs(),
+                    age.as_secs().max(0)
                 ),
             ))
         } else {
@@ -1728,6 +1806,11 @@ impl Hub<'_> {
             return Ok(());
         }
         let observed = lane.intake.is_empty();
+        if fail_kind == FailKind::PriorOutcome {
+            lane.state = "failed".into();
+            lane.detail = why.to_string();
+            return self.db.hub_update_lane(&lane);
+        }
         if fail_kind == FailKind::AckTimeout {
             let prev_worker = lane.worker.clone();
             let prev_label = lane.label.clone();
@@ -1743,6 +1826,7 @@ impl Hub<'_> {
                                 issue = lane.issue,
                                 from = %prev_worker,
                                 to = %to,
+                                reason = %why,
                                 "hub: reassigned unacked lane"
                             );
                             lane.detail = detail;

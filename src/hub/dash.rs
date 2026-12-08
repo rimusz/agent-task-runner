@@ -588,6 +588,10 @@ pub fn event_text(kind: &str, detail: &str) -> String {
             with("the machine did not start it in time, so the hub moved it")
         }
         "ack_timeout_released" => with("no machine started it in time; the hub gave it back"),
+        "ack_existing_task" => with("the machine already had it in progress, so the hub kept it there"),
+        "ack_prior_outcome" => with(
+            "the machine had already run it before this hand-over and did not run it again; the hub kept that result",
+        ),
         "lane_moved" => with("it failed and the hub moved it to another machine"),
         "lane_reassigned" => with("moved to another machine on request"),
         "cycle_expired" => with("open too long; the hub closed it"),
@@ -1904,6 +1908,8 @@ fn last_event(i: &Input<'_>, when: &When<'_>, repo: &str, issue: i64) -> Option<
                 e.kind.as_str(),
                 "ack_timeout_reassigned"
                     | "ack_timeout_released"
+                    | "ack_existing_task"
+                    | "ack_prior_outcome"
                     | "lane_moved"
                     | "lane_reassigned"
             )
