@@ -197,37 +197,91 @@ fn worktree_registered(repo: &Path, dest: &Path) -> bool {
     })
 }
 
-/// `git worktree prune --expire now` in `repo` to drop stale worktree metadata.
+/// `git worktree prune` in `repo` to drop stale worktree metadata.
 fn git_worktree_prune(repo: &Path) -> bool {
     quiet_git()
-        .args([
-            "-C",
-            &repo.to_string_lossy(),
-            "worktree",
-            "prune",
-            "--expire",
-            "now",
-        ])
+        .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
         .status()
         .is_ok_and(|s| s.success())
 }
 
-/// Remove a broken or non-git entry at `dest` (directory, file, or symlink)
-/// without following symlinks.
-fn remove_broken_dest(dest: &Path) -> Result<()> {
+/// True when `dir` is empty or contains only atr/git metadata (`.atr`, `.git`),
+/// with no user/worktree files to preserve.
+fn dir_has_only_metadata(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd {
+        let Ok(ent) = ent else {
+            return false;
+        };
+        let name = ent.file_name();
+        if name != ".atr" && name != ".git" {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pick a non-colliding sibling quarantine path `<dest>.broken-<unix-ts>[-n]`.
+fn broken_quarantine_path(dest: &Path) -> PathBuf {
+    let base = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "worktree".into());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let candidate = dest.with_file_name(format!("{base}.broken-{ts}"));
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    for n in 1u32..1000 {
+        let next = dest.with_file_name(format!("{base}.broken-{ts}-{n}"));
+        if std::fs::symlink_metadata(&next).is_err() {
+            return next;
+        }
+    }
+    candidate
+}
+
+/// Move a broken or non-git entry at `dest` out of the way before recreating
+/// the worktree. Symlinks and directories containing only `.atr`/`.git` are
+/// removed directly; anything else (which may hold uncommitted work) is
+/// atomically renamed aside to `<dest>.broken-<unix-ts>` and returned.
+fn quarantine_broken_dest(dest: &Path) -> Result<Option<PathBuf>> {
     let meta = match std::fs::symlink_metadata(dest) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("stat {}", dest.display())),
     };
-    if meta.file_type().is_dir() {
-        std::fs::remove_dir_all(dest)
-            .with_context(|| format!("remove broken worktree dir {}", dest.display()))?;
-    } else {
+    if meta.file_type().is_symlink() {
         std::fs::remove_file(dest)
-            .with_context(|| format!("remove broken worktree entry {}", dest.display()))?;
+            .with_context(|| format!("remove broken worktree symlink {}", dest.display()))?;
+        return Ok(None);
     }
-    Ok(())
+    if meta.file_type().is_dir() && dir_has_only_metadata(dest) {
+        std::fs::remove_dir_all(dest)
+            .with_context(|| format!("remove empty/metadata worktree dir {}", dest.display()))?;
+        return Ok(None);
+    }
+    let quarantine = broken_quarantine_path(dest);
+    std::fs::rename(dest, &quarantine).with_context(|| {
+        format!(
+            "quarantine broken worktree {} -> {}",
+            dest.display(),
+            quarantine.display()
+        )
+    })?;
+    Ok(Some(quarantine))
+}
+
+fn stderr_names_stale_worktree(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("already registered")
+        || lower.contains("already used by worktree")
+        || lower.contains("prunable")
 }
 
 /// `git worktree prune` in `repo` when `dest` is gone but still registered.
@@ -242,50 +296,70 @@ fn prune_if_registered_missing(repo: &Path, dest: &Path) -> bool {
 ///
 /// When the first attempt fails (e.g. exit status 128 from stale worktree
 /// metadata or a broken/non-git directory at `dest`) and `dest` is not a valid
-/// git worktree, removes any broken entry at `dest`, runs `git worktree prune`
-/// so stale metadata pointing at `dest` (or elsewhere) is cleared, and retries
-/// once. `-f` is used on retry only when `dest` is absent and still registered.
+/// git worktree, moves any broken entry at `dest` aside (quarantining user
+/// files to `<dest>.broken-<unix-ts>` rather than deleting them), runs
+/// `git worktree prune` only when `dest` is registered or git reported stale
+/// metadata, and retries once. `-f` is used on retry only when `dest` is
+/// absent and still registered.
 fn git_worktree_add(
     repo: &Path,
     dest: &Path,
     flags_before_dest: &[&str],
     rev: &str,
 ) -> Result<std::process::ExitStatus> {
-    let once = |force: bool| -> Result<std::process::ExitStatus> {
-        let mut cmd = quiet_git();
+    let once = |force: bool| -> Result<std::process::Output> {
+        let mut cmd = capture_git();
         cmd.arg("-C").arg(repo).args(["worktree", "add"]);
         if force {
             cmd.arg("-f");
         }
         cmd.args(flags_before_dest).arg(dest).arg(rev);
-        cmd.status().context("git worktree add")
+        cmd.output().context("git worktree add")
     };
     let _ = prune_if_registered_missing(repo, dest);
-    let status = once(false)?;
-    if status.success() || dest_is_valid_git(dest) {
-        return Ok(status);
+    let out = once(false)?;
+    if out.status.success() || dest_is_valid_git(dest) {
+        return Ok(out.status);
     }
+    let stderr = String::from_utf8_lossy(&out.stderr);
     let had_entry = std::fs::symlink_metadata(dest).is_ok();
-    if had_entry {
-        tracing::warn!(
-            repo = %repo.display(),
-            dest = %dest.display(),
-            status = %status,
-            "git worktree add failed with broken/non-git path at dest; removing and pruning before retry"
-        );
-        remove_broken_dest(dest)?;
+    let quarantined = if had_entry {
+        quarantine_broken_dest(dest)?
     } else {
+        None
+    };
+    let needs_prune = worktree_registered(repo, dest) || stderr_names_stale_worktree(&stderr);
+    if !had_entry && !needs_prune {
+        return Ok(out.status);
+    }
+    if let Some(q) = &quarantined {
         tracing::warn!(
             repo = %repo.display(),
             dest = %dest.display(),
-            status = %status,
-            "git worktree add failed; running git worktree prune before retry"
+            quarantined = %q.display(),
+            status = %out.status,
+            "git worktree add failed with broken/non-git path at dest; quarantined aside before retry"
+        );
+    } else if had_entry {
+        tracing::warn!(
+            repo = %repo.display(),
+            dest = %dest.display(),
+            status = %out.status,
+            "git worktree add failed with broken/non-git path at dest; cleaned up before retry"
         );
     }
-    let _ = git_worktree_prune(repo);
+    if needs_prune {
+        tracing::warn!(
+            repo = %repo.display(),
+            dest = %dest.display(),
+            status = %out.status,
+            "git worktree add failed with stale worktree metadata; running git worktree prune before retry"
+        );
+        let _ = git_worktree_prune(repo);
+    }
     // Path is absent after cleanup, so -f cannot clobber a checkout that is still there.
     let force = !dest.exists() && worktree_registered(repo, dest);
-    once(force)
+    Ok(once(force)?.status)
 }
 
 /// The per-task tree [`ensure_worktree`] uses (no pool).
@@ -328,7 +402,16 @@ pub fn ensure_worktree(
             .with_context(|| format!("create worktree parent {}", parent.display()))?;
     }
     let branch = format!("{branch_prefix}/{key}");
-    let status = git_worktree_add(repo, &dest, &["-B", &branch], main)?;
+    // When recovering an existing broken directory, keep the task's existing
+    // branch commits instead of force-moving `branch` back to `main`.
+    let had_broken_entry = std::fs::symlink_metadata(&dest).is_ok();
+    let start_ref =
+        if had_broken_entry && resolve_commit(repo, &format!("refs/heads/{branch}")).is_some() {
+            branch.as_str()
+        } else {
+            main
+        };
+    let status = git_worktree_add(repo, &dest, &["-B", &branch], start_ref)?;
     if !status.success() {
         if dest_is_valid_git(&dest) {
             ensure_atr_exclude(&dest)?;
@@ -769,11 +852,16 @@ fn dest_is_git(dest: &Path) -> bool {
 /// True when `dest` has a `.git` entry AND git recognizes `dest` itself as a
 /// working tree root (rules out a dangling `.git` gitdir pointer, corrupt
 /// `.git` file, or empty `.git` directory, even under an ancestor git repo).
+/// Clears inherited `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` and does not
+/// classify `safe.directory` dubious-ownership errors as a broken tree.
 fn dest_is_valid_git(dest: &Path) -> bool {
     if !dest_is_git(dest) {
         return false;
     }
     let Ok(out) = capture_git()
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dest)
         .output()
@@ -781,6 +869,10 @@ fn dest_is_valid_git(dest: &Path) -> bool {
         return false;
     };
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("dubious ownership") {
+            return true;
+        }
         return false;
     }
     let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -899,11 +991,18 @@ pub fn acquire_pool_worktree(
         let _ = std::fs::remove_dir(&dest);
     }
     detach_branch_elsewhere(repo, &dest, &branch);
+    // On a resume/follow-up (`reset=false`) whose slot was broken, preserve
+    // existing commits on `branch` rather than force-moving `branch` to `main`.
+    let start_ref = if !reset && resolve_commit(repo, &format!("refs/heads/{branch}")).is_some() {
+        branch.as_str()
+    } else {
+        main
+    };
     // --detach so two providers can share a task key (branch name) across slots.
-    let status = git_worktree_add(repo, &dest, &["--detach"], main)?;
+    let status = git_worktree_add(repo, &dest, &["--detach"], start_ref)?;
     if !status.success() {
         if dest_is_valid_git(&dest) {
-            reset_pool_slot(&dest, key, &branch, main)?;
+            reset_pool_slot(&dest, key, &branch, start_ref)?;
             ensure_atr_exclude(&dest)?;
             return Ok(dest);
         }
@@ -913,7 +1012,7 @@ pub fn acquire_pool_worktree(
             dest.display()
         );
     }
-    reset_pool_slot(&dest, key, &branch, main)?;
+    reset_pool_slot(&dest, key, &branch, start_ref)?;
     ensure_atr_exclude(&dest)?;
     Ok(dest)
 }
@@ -1997,6 +2096,21 @@ mod tests {
         assert!(plain_again.join(".git").exists());
     }
 
+    fn broken_siblings(dest: &Path) -> Vec<PathBuf> {
+        let base = dest.file_name().unwrap().to_string_lossy();
+        let prefix = format!("{base}.broken-");
+        std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+            })
+            .collect()
+    }
+
     #[test]
     fn pool_add_recovers_from_non_empty_non_git_directory_and_stale_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -2004,8 +2118,9 @@ mod tests {
         init_sample_repo(&repo).unwrap();
         let root = dir.path().join("work");
 
-        // Case 1: existing pool slot had `.git` deleted, leaving non-empty files
+        // Case 1: existing pool slot had `.git` deleted, leaving user files
         // AND stale git worktree metadata in `repo/.git/worktrees/`.
+        // User files are quarantined (not deleted), stale metadata is pruned.
         let pool = acquire_pool_worktree(
             &repo, &root, "grok", 0, "task-a", "atr", "main", true, false,
         )
@@ -2023,12 +2138,22 @@ mod tests {
         assert!(dest_is_valid_git(&recovered));
         assert_eq!(current_branch(&recovered).as_deref(), Some("atr/task-b"));
         assert!(!recovered.join("stale.txt").exists());
+        let quarantined = broken_siblings(&pool);
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "expected quarantine dir for stale.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(quarantined[0].join("stale.txt")).unwrap(),
+            "stale\n"
+        );
 
-        // Case 2: brand new slot path already occupied by a non-empty non-.git directory
-        // (no prior worktree registration).
+        // Case 2: brand new slot path with ONLY `.atr/` metadata is removed
+        // cleanly without creating a `.broken-*` quarantine folder.
         let slot1 = pool_slot_path(&root, &repo, "grok", 1);
-        std::fs::create_dir_all(slot1.join("nested")).unwrap();
-        std::fs::write(slot1.join("nested/junk.txt"), "junk\n").unwrap();
+        std::fs::create_dir_all(slot1.join(".atr")).unwrap();
+        std::fs::write(slot1.join(".atr/prompt.md"), "atr only\n").unwrap();
 
         let created = acquire_pool_worktree(
             &repo, &root, "grok", 1, "task-c", "atr", "main", true, false,
@@ -2037,21 +2162,31 @@ mod tests {
         assert_eq!(created, slot1);
         assert!(dest_is_valid_git(&created));
         assert_eq!(current_branch(&created).as_deref(), Some("atr/task-c"));
-        assert!(!created.join("nested/junk.txt").exists());
+        assert!(
+            broken_siblings(&slot1).is_empty(),
+            "atr-only broken dir should be cleaned without quarantine clutter"
+        );
     }
 
     #[test]
-    fn pool_add_recovers_from_broken_git_pointer_and_prune_expire_config() {
+    fn pool_resume_on_broken_slot_quarantines_uncommitted_files_and_keeps_branch_commits() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         init_sample_repo(&repo).unwrap();
         let root = dir.path().join("work");
 
-        // Case 1: `.git` file points to a missing/pruned worktree admin dir.
+        // Task commits work on `atr/task-a` AND leaves an uncommitted file.
         let pool = acquire_pool_worktree(
             &repo, &root, "claude", 0, "task-a", "atr", "main", true, false,
         )
         .unwrap();
+        std::fs::write(pool.join("committed.txt"), "saved commit\n").unwrap();
+        git_in(&pool, &["add", "committed.txt"]);
+        git_in(&pool, &["commit", "-qm", "task-a progress"]);
+        let task_tip = head_sha(&pool);
+        std::fs::write(pool.join("uncommitted.txt"), "unsaved work\n").unwrap();
+
+        // Break the slot by removing its worktree admin dir (dangling `.git`).
         let wt_admin = repo.join(".git/worktrees");
         for ent in std::fs::read_dir(&wt_admin).unwrap().flatten() {
             std::fs::remove_dir_all(ent.path()).unwrap();
@@ -2061,7 +2196,9 @@ mod tests {
             !dest_is_valid_git(&pool),
             "dangling .git pointer must not be treated as a valid worktree"
         );
-        // Recovery works for both reset=true and reset=false when the slot is broken.
+
+        // Resume (`reset = false`) must quarantine uncommitted files and keep
+        // `atr/task-a` at `task_tip` rather than force-moving it to `main`.
         let recovered = acquire_pool_worktree(
             &repo, &root, "claude", 0, "task-a", "atr", "main", false, false,
         )
@@ -2069,8 +2206,25 @@ mod tests {
         assert_eq!(recovered, pool);
         assert!(dest_is_valid_git(&recovered));
         assert_eq!(current_branch(&recovered).as_deref(), Some("atr/task-a"));
+        assert_eq!(
+            head_sha(&recovered),
+            task_tip,
+            "resume must preserve existing commits on atr/task-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(recovered.join("committed.txt")).unwrap(),
+            "saved commit\n"
+        );
+        let quarantined = broken_siblings(&pool);
+        assert_eq!(quarantined.len(), 1, "broken slot must be quarantined");
+        assert_eq!(
+            std::fs::read_to_string(quarantined[0].join("uncommitted.txt")).unwrap(),
+            "unsaved work\n",
+            "uncommitted work must survive in quarantine"
+        );
 
-        // Case 2: corrupt `.git` file + non-empty directory.
+        // Corrupt `.git` file on a reset (`reset = true`) for a new task still
+        // quarantines user files and resets to `main`.
         std::fs::write(pool.join(".git"), "not a valid gitdir pointer\n").unwrap();
         std::fs::write(pool.join("junk.txt"), "junk\n").unwrap();
         assert!(!dest_is_valid_git(&pool));
@@ -2082,28 +2236,61 @@ mod tests {
         assert!(dest_is_valid_git(&recovered2));
         assert_eq!(current_branch(&recovered2).as_deref(), Some("atr/task-b"));
         assert!(!recovered2.join("junk.txt").exists());
+        assert!(
+            broken_siblings(&pool)
+                .iter()
+                .any(|q| q.join("junk.txt").exists()),
+            "junk.txt must be quarantined aside"
+        );
 
-        // Case 3: `gc.worktreePruneExpire = 1.day.ago` must not prevent pruning a
-        // deleted registered worktree.
-        git_in(&repo, &["config", "gc.worktreePruneExpire", "1.day.ago"]);
-        std::fs::remove_dir_all(&pool).unwrap();
-        assert!(worktree_registered(&repo, &pool));
-        let recovered3 = acquire_pool_worktree(
-            &repo, &root, "claude", 0, "task-c", "atr", "main", true, false,
-        )
-        .unwrap();
-        assert_eq!(recovered3, pool);
-        assert!(dest_is_valid_git(&recovered3));
-        assert_eq!(current_branch(&recovered3).as_deref(), Some("atr/task-c"));
-
-        // Case 4: `ensure_worktree` also recovers from a broken non-git directory.
+        // `ensure_worktree` recovering a broken tree also quarantines uncommitted
+        // files and preserves commits already on `atr/acme-2`.
         let plain = ensure_worktree(&repo, &root, "acme-2", "atr", "main").unwrap();
+        std::fs::write(plain.join("work.txt"), "committed\n").unwrap();
+        git_in(&plain, &["add", "work.txt"]);
+        git_in(&plain, &["commit", "-qm", "acme-2 commit"]);
+        let plain_tip = head_sha(&plain);
         std::fs::remove_file(plain.join(".git")).unwrap();
-        std::fs::write(plain.join("stray.txt"), "stray\n").unwrap();
+        std::fs::write(plain.join("draft.txt"), "draft\n").unwrap();
         let plain_recovered = ensure_worktree(&repo, &root, "acme-2", "atr", "main").unwrap();
         assert_eq!(plain_recovered, plain);
         assert!(dest_is_valid_git(&plain_recovered));
-        assert!(!plain_recovered.join("stray.txt").exists());
+        assert_eq!(head_sha(&plain_recovered), plain_tip);
+        assert!(
+            broken_siblings(&plain)
+                .iter()
+                .any(|q| q.join("draft.txt").exists()),
+            "draft.txt must survive in quarantine"
+        );
+    }
+
+    #[test]
+    fn pool_add_does_not_prune_unrelated_missing_worktree_for_unregistered_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+
+        // An unrelated missing worktree (e.g. on an unmounted volume) stays registered.
+        let other = ensure_worktree(&repo, &root, "other-task", "atr", "main").unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        assert!(worktree_registered(&repo, &other));
+
+        // Recovering an unregistered non-git directory at slot 1 must not prune `other`.
+        let slot1 = pool_slot_path(&root, &repo, "grok", 1);
+        std::fs::create_dir_all(slot1.join("nested")).unwrap();
+        std::fs::write(slot1.join("nested/junk.txt"), "junk\n").unwrap();
+
+        let created = acquire_pool_worktree(
+            &repo, &root, "grok", 1, "task-c", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(created, slot1);
+        assert!(dest_is_valid_git(&created));
+        assert!(
+            worktree_registered(&repo, &other),
+            "unrelated missing worktree metadata must not be pruned when dest was not registered"
+        );
     }
 
     #[test]

@@ -400,4 +400,13 @@ async fn check_only_with_attachment_and_artifacts_is_checked_and_frees_pool_slot
         !atr::output::undelivered_notes(&h.shared.db).contains_key("demo-c5"),
         "passed check-only task must not record an undelivered note"
     );
+    // A check-only task whose latest run outcome is NOT `checked` (e.g. a plan
+    // or assistant run that skipped the guard) must still hold its pool slot
+    // when the tree has uncommitted files.
+    let last_run_id = runs.last().unwrap().id;
+    h.shared.db.set_run_outcome(last_run_id, "success").unwrap();
+    assert!(
+        h.shared.db.pool_slot_holds_work("demo-c5", &wt).unwrap(),
+        "only outcome=checked should exempt a waiting check-only task from holding its slot"
+    );
 }
