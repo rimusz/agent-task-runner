@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # Stand-ins for the restore block that `atr service upgrade` prints (#289).
 # A test puts this text in front of the printed block and runs both in one
 # shell, so the block's `launchctl`, `systemctl`, `sleep` and `cp` are the
