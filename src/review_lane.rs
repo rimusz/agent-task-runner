@@ -82,7 +82,10 @@ fn verdict_of_line(line: &str) -> Option<Verdict> {
         return None;
     }
     let prefix = crate::hub_config::REVIEW_VERDICT_PREFIX;
-    if clean.len() < prefix.len() || !clean[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    // `get`, not slicing: a line of non-ASCII text may have no char
+    // boundary at the prefix length, and is simply not a verdict line.
+    let head = clean.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
         return None;
     }
     let word: String = clean[prefix.len()..]
@@ -271,6 +274,22 @@ mod tests {
         assert_eq!(v, Verdict::Changes);
         let (v, _) = parse("VERDICT: PASS or VERDICT: CHANGES\nVERDICT: PASS");
         assert_eq!(v, Verdict::Pass);
+    }
+
+    #[test]
+    fn non_ascii_lines_before_the_verdict_do_not_panic() {
+        // Byte 8 falls inside a character on each of these first lines.
+        for first in [
+            "审查结果如下",
+            "ab—cdefgh",
+            "1234567😀 ok",
+            "é".repeat(9).as_str(),
+        ] {
+            let (v, f) = parse(&format!("{first}\nVERDICT: PASS\n- fine"));
+            assert_eq!(v, Verdict::Pass, "{first}");
+            assert_eq!(f, "- fine");
+        }
+        assert_eq!(parse("审查").0, Verdict::Changes);
     }
 
     #[test]
