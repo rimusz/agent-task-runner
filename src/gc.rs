@@ -692,11 +692,13 @@ pub async fn daily_loop(shared: Arc<Shared>) {
     }
 }
 
-/// Once a minute: tasks that ended without a run, the disk threshold, and
-/// the daily run.
+/// Once a minute: tasks that ended without a run, held pool slots past
+/// `[worktree] held_slot_release_after` (#364), the disk threshold, and the
+/// daily run.
 fn tick(shared: &Shared) {
     if shared.role().runs_tasks() {
         task_end::sweep_recent(shared, task_end::RECENT);
+        crate::poolslots::auto_release(shared, Timestamp::now());
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         if maybe_low_disk(shared, disk::free_mb(&cfg), Timestamp::now()) {
             return;

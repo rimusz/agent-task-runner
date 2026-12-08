@@ -356,6 +356,60 @@ fn held_slots_check(checks: &mut Vec<Check>, cfg: &Config) {
         return;
     };
     held_slots_check_with_db(checks, cfg, &db);
+    held_slot_age_check_with_db(checks, cfg, &db, jiff::Timestamp::now());
+}
+
+/// Slots finished tasks have held too long (#364): with `[worktree]
+/// held_slot_release_after` off, any held past its 24h default; with it on,
+/// any already due (atr serve releases those within a minute, so one that
+/// stays means serve is not running or the release keeps failing).
+pub(crate) fn held_slot_age_check_with_db(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    db: &crate::db::Db,
+    now: jiff::Timestamp,
+) {
+    let Ok(held) = crate::poolslots::held(cfg, db, now) else {
+        return;
+    };
+    let limit = cfg
+        .worktree
+        .held_slot_release_after
+        .unwrap_or(crate::config::HELD_SLOT_RELEASE_AFTER_DEFAULT);
+    let over: Vec<String> = held
+        .iter()
+        .filter(|h| match h.release {
+            crate::poolslots::AutoRelease::Off => h.held_for(now).is_some_and(|d| d > limit),
+            crate::poolslots::AutoRelease::Due => true,
+            _ => false,
+        })
+        .map(|h| {
+            format!(
+                "{} ({}) held by {} for {}",
+                h.name,
+                h.repo,
+                h.holder.task,
+                h.held_for(now)
+                    .map(crate::poolslots::human_age)
+                    .unwrap_or_else(|| "?".into())
+            )
+        })
+        .collect();
+    if over.is_empty() {
+        return;
+    }
+    let hint = if cfg.worktree.held_slot_release_after.is_none() {
+        "auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)"
+    } else {
+        "past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"
+    };
+    push(
+        checks,
+        "held slot age",
+        Status::Warn,
+        over.join("; "),
+        Some(hint.into()),
+    );
 }
 
 pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db: &crate::db::Db) {

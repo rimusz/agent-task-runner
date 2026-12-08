@@ -212,6 +212,31 @@ one of them still counts once it changes. The default is `.boost` and
 `..` is skipped with a warning. See
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for held slots and `atr slots`.
 
+### Held worktree slots (`[worktree]`)
+
+```toml
+[worktree]
+held_slot_release_after = "24h"
+```
+
+A finished task (`idle` or `needs_attention`) whose pool tree still has
+undelivered work keeps its slot (#183). Once the task has rested this long,
+atr releases the slot by itself, the same way `atr slots release <task>`
+does: the uncommitted and unpushed work is saved under
+`refs/atr/leftover/<slot>-<unix-ts>` first, the tree is cleaned, and the task
+keeps its status and history (#364). The check runs once a minute in
+`atr serve` (worker role). A running task, a queued one, a task with a live
+run (an open session turn), and TUI and Telegram assistant sessions are never
+released. Default `24h`; `off` (or `0s`) never releases a slot, and then
+`atr doctor` warns (`held slot age`) about a slot held longer than 24 hours.
+Each release logs `auto-released held worktree slot` with the task, the slot,
+the reason (`needs_attention for 1d 2h (held_slot_release_after 1d)`) and the
+leftover ref. `atr status` lists every held slot with its age and when it is
+released (`held slot claude-0 (app): nixer-app-359 needs_attention; held 26h
+3m; auto-release due now`; `/status` `held_slots`). A slot whose work is all
+delivered is never held, so it needs no timeout. Set it with
+`atr config set worktree.held_slot_release_after 12h` (or `off`).
+
 Per provider: `cache_window` (Claude default `5m`, others `60m`),
 `system_prompt_flag`, `keep_alive` (Ollama default `24h`). `avoidable_miss_warn_rate`
 sets the 24 h avoidable prompt-cache miss rate above which `atr doctor` warns
