@@ -40,7 +40,7 @@ cli = "/bin/true"
     (dir, cfg, repo)
 }
 
-fn atr_add(dir: &Path, cfg: &Path, args: &[&str]) -> String {
+fn try_add(dir: &Path, cfg: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_atr"))
         .arg("add")
         .args(args)
@@ -53,7 +53,12 @@ fn atr_add(dir: &Path, cfg: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.status.success(), "atr add {args:?}: {text}");
+    (out.status.success(), text)
+}
+
+fn atr_add(dir: &Path, cfg: &Path, args: &[&str]) -> String {
+    let (ok, text) = try_add(dir, cfg, args);
+    assert!(ok, "atr add {args:?}: {text}");
     text
 }
 
@@ -98,7 +103,66 @@ fn add_key_without_output_keeps_the_stored_output() {
             "push a branch instead",
         ],
     );
-    assert_eq!(task(dir.path(), "lane-1").output_kind, "branch");
+    let t = task(dir.path(), "lane-1");
+    assert_eq!(t.output_kind, "branch");
+    assert_eq!(t.workspace_kind, "git");
+    assert_eq!(t.repo.as_deref(), Some(repo.as_str()));
+}
+
+#[test]
+fn add_key_moving_a_pr_task_off_git_needs_an_output() {
+    let (dir, cfg, repo) = setup();
+    let repo = repo.display().to_string();
+    let notes = dir.path().join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    let notes = notes.display().to_string();
+    atr_add(
+        dir.path(),
+        &cfg,
+        &[
+            "--key", "lane-1", "--repo", &repo, "--output", "pr", "fix it",
+        ],
+    );
+
+    // A kept `pr` on a folder would commit and push from that folder.
+    let (ok, out) = try_add(dir.path(), &cfg, &["--key", "lane-1", "--dir", &notes, "x"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("output pr needs --repo"), "{out}");
+    let t = task(dir.path(), "lane-1");
+    assert_eq!(t.output_kind, "pr");
+    assert_eq!(t.workspace_kind, "git");
+
+    // --compare still needs --repo on a stored key.
+    atr_add(
+        dir.path(),
+        &cfg,
+        &["--key", "ask-1", "--repo", &repo, "look"],
+    );
+    let (ok, out) = try_add(
+        dir.path(),
+        &cfg,
+        &["--key", "ask-1", "--compare", "claude,claude", "x"],
+    );
+    assert!(!ok, "{out}");
+    assert!(out.contains("--compare needs --repo"), "{out}");
+
+    // Naming the output with the move is fine.
+    atr_add(
+        dir.path(),
+        &cfg,
+        &[
+            "--key",
+            "lane-1",
+            "--dir",
+            &notes,
+            "--output",
+            "reply",
+            "notes only",
+        ],
+    );
+    let t = task(dir.path(), "lane-1");
+    assert_eq!(t.output_kind, "reply");
+    assert_eq!(t.workspace_kind, "dir");
 }
 
 #[test]

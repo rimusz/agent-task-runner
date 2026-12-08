@@ -391,9 +391,16 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         Some(o) => OutputKind::parse(o).map_err(|e| CreateError::BadRequest(e.to_string()))?,
         None => OutputKind::Reply,
     };
-    if !keeps_output && output_kind.needs_git() && workspace_kind != WorkspaceKind::Git {
+    // Checked on the pair the task ends up with, a kept output too: a `pr`
+    // task moved to a dir or no workspace must not push from there.
+    if output_kind.needs_git() && workspace_kind != WorkspaceKind::Git {
+        let hint = if keeps_output {
+            " (the task's stored output; name an output to change it)"
+        } else {
+            ""
+        };
         return Err(CreateError::BadRequest(format!(
-            "output {} needs a git workspace",
+            "output {} needs a git workspace{hint}",
             output_kind.as_str()
         )));
     }
@@ -967,6 +974,23 @@ cli = "/bin/true"
             s.db.get_task("lane-1").unwrap().unwrap().output_kind,
             "branch"
         );
+
+        // A kept `pr` / `branch` on no workspace would push from nowhere.
+        let mut off_git = spec("no repo now");
+        off_git.key = Some("lane-1".into());
+        off_git.output = None;
+        match create(&s, off_git) {
+            Err(CreateError::BadRequest(e)) => assert!(e.contains("needs a git workspace"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            s.db.get_task("lane-1").unwrap().unwrap().workspace_kind,
+            "git"
+        );
+        let mut to_reply = spec("no repo now");
+        to_reply.key = Some("lane-1".into());
+        to_reply.output = Some("reply".into());
+        assert_eq!(create(&s, to_reply).unwrap().workspace, "none");
 
         let mut fresh = spec("what is 2+2?");
         fresh.key = Some("q-1".into());

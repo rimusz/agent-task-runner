@@ -1269,7 +1269,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Some(k) => shared.db.get_task(k)?,
                 None => None,
             };
-            let keeps_workspace = existing.is_some() && dir.is_none() && repo.is_none();
+            let output = output.filter(|s| !s.trim().is_empty());
+            // --compare judges arms on a git diff: it still needs --repo.
+            let keeps_workspace =
+                existing.is_some() && dir.is_none() && repo.is_none() && compare.is_none();
             let keeps_output = existing.is_some() && output.is_none();
             let (workspace_kind, repo_path, allow_empty) =
                 if let Some(t) = existing.as_ref().filter(|_| keeps_workspace) {
@@ -1310,10 +1313,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     .unwrap_or(atr::task::OutputKind::Reply),
                 (None, None) => atr::task::OutputKind::Reply,
             };
-            if !keeps_output
-                && output_kind.needs_git()
-                && workspace_kind != atr::task::WorkspaceKind::Git
-            {
+            // Checked on the pair the task ends up with, a kept output too:
+            // a `pr` task moved to --dir must not push from that folder.
+            if output_kind.needs_git() && workspace_kind != atr::task::WorkspaceKind::Git {
+                if keeps_output {
+                    anyhow::bail!(
+                        "this task's output {} needs --repo; pass --output to change it",
+                        output_kind.as_str()
+                    );
+                }
                 anyhow::bail!("output {} needs --repo", output_kind.as_str());
             }
             let output_spec = webhook.or_else(|| patch.map(|p| p.display().to_string()));
