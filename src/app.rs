@@ -249,6 +249,7 @@ impl Shared {
         Ok(cfg)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &self,
         key: &str,

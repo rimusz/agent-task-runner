@@ -1123,6 +1123,7 @@ unhealthy_cooldown = "20s"
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_agent(
         root: &Path,
         lock: &Path,

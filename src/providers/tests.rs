@@ -14,6 +14,7 @@ fn build_command(
         .expect("build_command")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_command_opts(
     p: &Provider,
     worktree: &Path,

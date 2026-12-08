@@ -1757,6 +1757,7 @@ pub(super) fn ensure_session(
 /// it is never used while another live task owns that directory. `None` also
 /// means the directory we would have checked out belongs to someone else; the
 /// claim is dropped so the next pass can take a different slot.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_pool_slot(
     db: &Db,
     root: &std::path::Path,
