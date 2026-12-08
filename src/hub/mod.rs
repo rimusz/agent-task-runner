@@ -1692,7 +1692,10 @@ impl Hub<'_> {
     /// again. The lane is never moved off a worker that has the task:
     /// - still live (queued, running, held, a retry pending): acked against it;
     /// - failed: the lane ends failed with that reason (no retry, no move);
-    /// - passed: the lane ends passed with that run's result.
+    /// - passed: the lane also ends failed (`not run: …`, no retry, no move).
+    ///   An earlier pass is never this cycle's result: a new head commit
+    ///   supersedes a cycle, and the worker does not run its task again for
+    ///   it, so passing here would close the new cycle green with no run.
     fn on_prior_task(
         &self,
         lane: &mut HubLane,
@@ -1722,15 +1725,18 @@ impl Hub<'_> {
                     (LaneOutcome::Failed(d), FailKind::PriorOutcome),
                 )
             }
+            // Fail closed: an earlier pass is not this cycle's result. A new
+            // cycle (a re-label, a new head commit) wants a new run, and a
+            // label does not start one on this worker.
             LaneOutcome::Passed(d) => {
                 let d = format!(
-                    "{worker} already finished {key} before this assignment and did not run it again: {d}"
+                    "not run: {worker} already finished {key} before this assignment and did not run it again (earlier result: {d}); this cycle has no result of its own"
                 );
                 (
-                    "ended with the worker's earlier result",
+                    "ended failed: the worker's earlier pass is not this cycle's result",
                     "ack_prior_outcome",
                     d.clone(),
-                    (LaneOutcome::Passed(d), FailKind::TaskOrWorker),
+                    (LaneOutcome::Failed(d), FailKind::PriorOutcome),
                 )
             }
         };

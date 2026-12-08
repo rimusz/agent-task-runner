@@ -186,8 +186,12 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
     );
 }
 
+/// Fail closed: an earlier pass never closes a new cycle green. A new head
+/// commit supersedes the cycle, and the worker does not run a finished task
+/// again for it, so the lane ends failed with "not run" and nobody is told
+/// it passed.
 #[test]
-fn d_assignment_after_a_prior_pass_ends_with_that_result() {
+fn d_assignment_after_a_prior_pass_ends_failed_not_passed() {
     let r = rig("");
     two_lane_issue(&r, 505);
     backdate(&r, 505, "android", 400);
@@ -204,9 +208,20 @@ fn d_assignment_after_a_prior_pass_ends_with_that_result() {
     );
     r.hub().outcome_tick().unwrap();
     let a = android(&r, 505);
-    assert_eq!((a.worker.as_str(), a.state.as_str()), ("m1", "passed"));
-    assert!(a.detail.contains("already finished"), "{}", a.detail);
+    assert_eq!(
+        (a.worker.as_str(), a.state.as_str(), a.tries),
+        ("m1", "failed", 0)
+    );
+    assert!(
+        a.detail
+            .starts_with("not run: m1 already finished nixer-app-505-android")
+            && a.detail.contains("no result of its own"),
+        "{}",
+        a.detail
+    );
     assert!(kinds(&r, 505).contains(&"ack_prior_outcome".to_string()));
+    assert!(!r.gh.labels(505).contains(&"atr:mini:android".to_string()));
+    assert!(r.act.retries.lock().unwrap().is_empty());
 }
 
 #[test]

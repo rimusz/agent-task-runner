@@ -1107,7 +1107,7 @@ fn wording_helpers() {
     );
     assert_eq!(
         event_text("ack_prior_outcome", ""),
-        "the machine had already run it before this hand-over and did not run it again; the hub kept that result"
+        "the machine had already run it before this hand-over and did not run it again, so the hub ended it"
     );
     assert_eq!(
         event_text("issue_closed", "merged"),
