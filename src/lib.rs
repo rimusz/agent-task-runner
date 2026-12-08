@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 pub mod app;
 pub mod auth_probe;
 pub mod bootlog;

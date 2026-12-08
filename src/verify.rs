@@ -248,6 +248,7 @@ pub async fn run(
     run_with_pre_run(cfg, db, key, repo, worktree, run_id, task, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_with_pre_run(
     cfg: &Config,
     db: &Db,

@@ -904,6 +904,7 @@ pub fn build(i: &Input<'_>) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_card(
     i: &Input<'_>,
     when: &When<'_>,

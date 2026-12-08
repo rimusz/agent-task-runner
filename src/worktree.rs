@@ -788,6 +788,7 @@ pub fn slot_from_pool_path(path: &Path, provider: &str) -> Option<u32> {
 /// `occupied_by_other` is the hard stop: do not create, checkout, reset, or
 /// clean a worktree another live task owns. Callers learn that from
 /// `Db::worktree_blocked_by`. This does not consult `/proc` (macOS has none).
+#[allow(clippy::too_many_arguments)]
 pub fn acquire_pool_worktree(
     repo: &Path,
     root: &Path,
