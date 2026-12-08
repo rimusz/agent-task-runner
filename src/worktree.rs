@@ -205,8 +205,9 @@ fn git_worktree_prune(repo: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// True when `dir` is empty or contains only atr/git metadata (`.atr`, `.git`),
-/// with no user/worktree files to preserve.
+/// True when `dir` is empty or contains only disposable atr/linked-worktree
+/// metadata (`.atr` and/or a `.git` regular file pointer), with no user files
+/// or standalone `.git` directory/object database to preserve.
 fn dir_has_only_metadata(dir: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return false;
@@ -216,11 +217,55 @@ fn dir_has_only_metadata(dir: &Path) -> bool {
             return false;
         };
         let name = ent.file_name();
-        if name != ".atr" && name != ".git" {
-            return false;
+        if name == ".atr" {
+            continue;
         }
+        if name == ".git" && ent.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        return false;
     }
     true
+}
+
+/// Parse the unix timestamp from a quarantine entry named `<base>.broken-<ts>`
+/// or `<base>.broken-<ts>-<n>`.
+pub fn broken_quarantine_ts(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let (_, rest) = name.rsplit_once(".broken-")?;
+    let ts_part = rest.split('-').next()?;
+    if ts_part.is_empty() || !ts_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    ts_part.parse::<i64>().ok()
+}
+
+/// All `<name>.broken-<unix-ts>[-n]` quarantine entries under `worktree_root`
+/// (both per-task `<root>/<repo>/*` and pool `<root>/<repo>/.atr/wt/*`).
+pub fn broken_quarantine_entries(root: &Path) -> Vec<(PathBuf, i64)> {
+    let mut out = Vec::new();
+    let Ok(repos) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for repo in repos.flatten() {
+        if !repo.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let repo_path = repo.path();
+        for dir in [repo_path.clone(), repo_path.join(".atr").join("wt")] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Some(ts) = broken_quarantine_ts(&p) {
+                    out.push((p, ts));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// Pick a non-colliding sibling quarantine path `<dest>.broken-<unix-ts>[-n]`.
@@ -2291,6 +2336,39 @@ mod tests {
             worktree_registered(&repo, &other),
             "unrelated missing worktree metadata must not be pruned when dest was not registered"
         );
+    }
+
+    #[test]
+    fn pool_add_quarantines_corrupt_dot_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+
+        // A corrupt `.git` directory (standalone object database, not a linked
+        // `.git` regular file) must be quarantined, never deleted by remove_dir_all.
+        let slot0 = pool_slot_path(&root, &repo, "grok", 0);
+        std::fs::create_dir_all(slot0.join(".git/objects")).unwrap();
+        std::fs::write(slot0.join(".git/objects/saved-blob"), "blob\n").unwrap();
+        assert!(!dest_is_valid_git(&slot0));
+
+        let recovered = acquire_pool_worktree(
+            &repo, &root, "grok", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(recovered, slot0);
+        assert!(dest_is_valid_git(&recovered));
+        let quarantined = broken_siblings(&slot0);
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "corrupt .git directory must be quarantined, not deleted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(quarantined[0].join(".git/objects/saved-blob")).unwrap(),
+            "blob\n"
+        );
+        assert_eq!(broken_quarantine_entries(&root).len(), 1);
     }
 
     #[test]

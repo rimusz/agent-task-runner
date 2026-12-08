@@ -438,6 +438,7 @@ impl CheckOnlyBaseline {
                 .collect()
         })
         .unwrap_or_default();
+        pre_remote_tips.extend(fetch_head_shas(wt));
         pre_remote_tips.sort();
         pre_remote_tips.dedup();
         Self {
@@ -456,19 +457,35 @@ fn head_reflog_len(wt: &Path) -> usize {
 
 fn is_commit_creating_reflog(subject: &str) -> bool {
     let s = subject.trim().to_ascii_lowercase();
-    s.starts_with("commit:")
+    if s.ends_with(": fast-forward") {
+        return false;
+    }
+    if s.starts_with("commit:")
         || s.starts_with("commit (")
         || s.starts_with("cherry-pick:")
-        || s.starts_with("merge ")
-        || s.starts_with("merge:")
-        || s.starts_with("rebase")
         || s.starts_with("revert:")
         || s.starts_with("am:")
+    {
+        return true;
+    }
+    if s.starts_with("merge ") || s.starts_with("merge:") || s.starts_with("pull") {
+        return s.contains("merge made by") || s.starts_with("merge:") || s.starts_with("merge ");
+    }
+    if s.starts_with("rebase") {
+        return !(s.starts_with("rebase (start)")
+            || s.starts_with("rebase (finish)")
+            || s.starts_with("rebase (abort)")
+            || s.starts_with("rebase -i (start)")
+            || s.starts_with("rebase -i (finish)")
+            || s.starts_with("rebase -i (abort)"));
+    }
+    false
 }
 
 /// True when any reflog entry added to `HEAD` after `pre_reflog_len` created a
-/// local commit (`commit`, `commit (amend)`, `cherry-pick`, `merge`, `rebase`,
-/// `revert`, `am`).
+/// local commit (`commit`, `commit (amend)`, `cherry-pick`, real `merge` /
+/// `pull: Merge made by`, commit-rewriting `rebase`, `revert`, `am`).
+/// Fast-forward merges/pulls and `rebase (start)/(finish)/(abort)` return false.
 fn reflog_created_commits_since(wt: &Path, pre_reflog_len: usize) -> bool {
     let cur = head_reflog_len(wt);
     let added = cur.saturating_sub(pre_reflog_len);
@@ -513,52 +530,75 @@ fn head_reachable_from_tips(wt: &Path, tips: &[String]) -> bool {
     out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0"
 }
 
+/// Commit SHAs listed in this worktree's `FETCH_HEAD` (handles single-ref,
+/// multi-ref, and `not-for-merge` fetches).
+fn fetch_head_shas(wt: &Path) -> Vec<String> {
+    let mut shas = Vec::new();
+    if let Some(fh) = git_out(wt, &["rev-parse", "--verify", "FETCH_HEAD"]) {
+        let fh = fh.trim();
+        if !fh.is_empty() {
+            shas.push(fh.to_string());
+        }
+    }
+    if let Some(rel) = git_out(wt, &["rev-parse", "--git-path", "FETCH_HEAD"]) {
+        let rel = rel.trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            let path = if p.is_absolute() { p } else { wt.join(p) };
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for line in text.lines() {
+                    if let Some(tok) = line.split_whitespace().next() {
+                        if tok.len() >= 40 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+                            shas.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    shas.sort();
+    shas.dedup();
+    shas
+}
+
 /// True when `head` appears as a fetched commit SHA in this worktree's
 /// `FETCH_HEAD` (handles single-ref, multi-ref, and `not-for-merge` fetches).
 fn head_in_fetch_head(wt: &Path, head: &str) -> bool {
-    if let Some(fh) = git_out(wt, &["rev-parse", "--verify", "FETCH_HEAD"]) {
-        if fh.trim() == head {
-            return true;
-        }
-    }
-    let Some(rel) = git_out(wt, &["rev-parse", "--git-path", "FETCH_HEAD"]) else {
-        return false;
-    };
-    let rel = rel.trim();
-    if rel.is_empty() {
-        return false;
-    }
-    let p = PathBuf::from(rel);
-    let path = if p.is_absolute() { p } else { wt.join(p) };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    text.lines()
-        .any(|line| line.split_whitespace().next() == Some(head))
+    fetch_head_shas(wt).iter().any(|s| s == head)
 }
 
 /// Commits on HEAD ahead of `baseline.start_rev` for check-only tasks.
 ///
-/// Treats a checkout (detached or local branch, e.g. `gh pr checkout`) of an
-/// existing fetched or pre-run remote commit as 0 commits ahead, while catching
-/// commits the agent created locally even if the agent also pushed them.
+/// Treats a checkout or fast-forward (detached or local branch, e.g.
+/// `gh pr checkout`) onto a pre-run remote/fetched commit or a PR fetched
+/// during the run as 0 commits ahead, while catching commits created locally
+/// (including real merges / `pull: Merge made by`) even if also pushed.
 pub fn check_only_commits_ahead_with_baseline(wt: &Path, baseline: &CheckOnlyBaseline) -> u64 {
     let ahead = commits_ahead(wt, &baseline.start_rev);
     if ahead == 0 {
         return 0;
     }
-    // Any local commit created during this run trips the guard, even if pushed
-    // or followed by a fetch/checkout.
+    // A commit already reachable from pre-run remote tips or pre-run
+    // FETCH_HEAD cannot have been created during this run.
+    if head_reachable_from_tips(wt, &baseline.pre_remote_tips) {
+        return 0;
+    }
+    // Any local commit, real merge, pull-merge, or rebase rewrite created
+    // during this run trips the guard, even if pushed or fetched back.
     if reflog_created_commits_since(wt, baseline.pre_reflog_len) {
         return ahead;
     }
-    if let Some(head) = git_out(wt, &["rev-parse", "--verify", "HEAD"]) {
-        let h = head.trim();
-        if !h.is_empty() && head_in_fetch_head(wt, h) {
-            return 0;
-        }
-    }
-    if head_reachable_from_tips(wt, &baseline.pre_remote_tips) {
+    // Allow a PR fetched during the run (`gh pr checkout`, `git fetch origin
+    // pull/N/head && git checkout / merge --ff-only FETCH_HEAD`) when reflog
+    // confirms HEAD moved via non-commit actions (or HEAD is detached if
+    // reflog is unavailable).
+    let reflog_moved_cleanly = head_reflog_len(wt) > baseline.pre_reflog_len;
+    let detached = crate::worktree::current_branch(wt).is_none();
+    if (reflog_moved_cleanly || detached)
+        && git_out(wt, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
+    {
         return 0;
     }
     ahead
@@ -579,17 +619,18 @@ pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
     {
         return ahead;
     }
-    if let Some(head) = git_out(wt, &["rev-parse", "--verify", "HEAD"]) {
-        let h = head.trim();
-        if !h.is_empty() && head_in_fetch_head(wt, h) {
-            return 0;
-        }
+    let detached = crate::worktree::current_branch(wt).is_none();
+    if (detached || latest_reflog.is_some())
+        && git_out(wt, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
+    {
+        return 0;
     }
     // Without a pre-run remote snapshot, only allow a remote-tracking match
     // when HEAD is detached or its latest reflog entry confirms a non-commit
-    // move (e.g. `checkout:`). If reflog is disabled on a branch, do not let a
-    // pushed local commit bypass the guard.
-    let detached = crate::worktree::current_branch(wt).is_none();
+    // move (e.g. `checkout:`, `merge ...: Fast-forward`). If reflog is
+    // disabled on a branch, do not let a pushed local commit bypass the guard.
     if (detached || latest_reflog.is_some())
         && git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
             .is_some_and(|u| u.trim() == "0")
@@ -2848,6 +2889,185 @@ cli = "/bin/true"
             check_only_changes(&repo, "main").commits_ahead,
             1,
             "stateless check must catch pushed branch commit when reflog is absent"
+        );
+        // Even fetching the pushed commit back into FETCH_HEAD with reflog disabled
+        // must not fool either baseline or stateless branch checks.
+        run(&["fetch", "-q", "origin", "atr/noreflog"]);
+        assert_eq!(
+            check_only_changes_with_baseline(&repo, &baseline_no_reflog, &[]).commits_ahead,
+            1,
+            "reflog-disabled commit + push + fetch must still trip baseline guard"
+        );
+        assert_eq!(
+            check_only_changes(&repo, "main").commits_ahead,
+            1,
+            "reflog-disabled commit + push + fetch must still trip stateless guard"
+        );
+    }
+
+    #[test]
+    fn check_only_fast_forward_and_noop_rebase_are_clean_while_real_merges_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} in {}",
+                cwd.display()
+            );
+        };
+        run_in(
+            &repo,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        run_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Earlier review left local branch `pr-405` at commit 1 on origin/pr-405.
+        run_in(&repo, &["checkout", "-q", "-b", "pr-405"]);
+        std::fs::write(repo.join("pr.txt"), "v1\n").unwrap();
+        run_in(&repo, &["add", "pr.txt"]);
+        run_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr v1",
+            ],
+        );
+        run_in(&repo, &["push", "-q", "-u", "origin", "pr-405"]);
+        run_in(&repo, &["checkout", "-q", "main"]);
+
+        // Simulate PR author pushing commit 2 from a separate clone.
+        let author = dir.path().join("author");
+        assert!(Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "-b",
+                "pr-405",
+                &remote.display().to_string(),
+                &author.display().to_string(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(author.join("pr.txt"), "v2\n").unwrap();
+        run_in(&author, &["add", "pr.txt"]);
+        run_in(
+            &author,
+            &[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@e",
+                "commit",
+                "-q",
+                "-m",
+                "pr v2",
+            ],
+        );
+        run_in(&author, &["push", "-q", "origin", "pr-405"]);
+
+        // 1. Re-review (`gh pr checkout 405` onto existing local `pr-405`):
+        // fetch during the run, checkout existing local branch, merge --ff-only.
+        let baseline = CheckOnlyBaseline::capture(&repo, "main");
+        run_in(&repo, &["fetch", "-q", "origin", "pr-405"]);
+        run_in(&repo, &["checkout", "-q", "pr-405"]);
+        run_in(
+            &repo,
+            &["merge", "-q", "--ff-only", "refs/remotes/origin/pr-405"],
+        );
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline, &[]).is_empty(),
+            "fast-forward merge onto fetched PR tip must be clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        );
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "stateless check must treat fast-forward merge onto PR tip as clean: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 2. Fast-forward `git rebase origin/pr-405` with no local commits
+        // (`rebase (start)` + `rebase (finish)`) must also be clean.
+        run_in(&repo, &["checkout", "-q", "-b", "pr-405-rebased", "main"]);
+        let baseline_rebase = CheckOnlyBaseline::capture(&repo, "main");
+        run_in(&repo, &["rebase", "-q", "origin/pr-405"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline_rebase, &[]).is_empty(),
+            "fast-forward rebase onto pre-run remote tip must be clean: {:?}",
+            check_only_changes_with_baseline(&repo, &baseline_rebase, &[])
+        );
+        assert!(
+            check_only_changes(&repo, "main").is_empty(),
+            "stateless check must treat fast-forward rebase as clean: {:?}",
+            check_only_changes(&repo, "main")
+        );
+
+        // 3. A real merge (`git pull --no-rebase`) that creates a new merge commit,
+        // even if pushed and fetched back into FETCH_HEAD, MUST trip the guard.
+        run_in(&repo, &["checkout", "-q", "-b", "atr/merge-test", "main"]);
+        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+        run_in(&repo, &["add", "side.txt"]);
+        run_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "base side commit",
+            ],
+        );
+        let merge_base_sha = git_out(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let baseline_merge = CheckOnlyBaseline::capture(&repo, &merge_base_sha);
+        run_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "pull",
+                "-q",
+                "--no-rebase",
+                "--no-edit",
+                "origin",
+                "pr-405",
+            ],
+        );
+        run_in(&repo, &["push", "-q", "origin", "atr/merge-test"]);
+        run_in(&repo, &["fetch", "-q", "origin", "atr/merge-test"]);
+        assert!(
+            check_only_changes_with_baseline(&repo, &baseline_merge, &[]).commits_ahead > 0,
+            "real merge commit via pull + push + fetch must trip baseline guard"
+        );
+        assert!(
+            check_only_changes(&repo, &merge_base_sha).commits_ahead > 0,
+            "real merge commit via pull must trip stateless guard"
         );
     }
 }

@@ -1005,3 +1005,48 @@ fn worktree_retention_keeps_held_and_needs_attention_trees() {
     }
     assert!(!gone.exists(), "a finished old tree is still removed");
 }
+
+#[test]
+fn gc_expires_old_broken_quarantines_and_doctor_reports_remaining() {
+    let r = rig("", true);
+    let wt_dir = r.root.join("repo/.atr/wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let now = Timestamp::now().as_second();
+    // Expired (> 14 days old) and recent (1 hour old) broken quarantine dirs.
+    let expired = wt_dir.join(format!("claude-0.broken-{}", now - 30 * 86_400));
+    let recent = wt_dir.join(format!("claude-1.broken-{}", now - 3_600));
+    std::fs::create_dir_all(&expired).unwrap();
+    std::fs::write(expired.join("old.txt"), "old\n").unwrap();
+    std::fs::create_dir_all(&recent).unwrap();
+    std::fs::write(recent.join("fresh.txt"), "fresh\n").unwrap();
+
+    // Doctor reports both before gc.
+    let cfg = r.shared.config.read().unwrap().clone();
+    let mut checks = Vec::new();
+    crate::doctor::broken_worktrees_check(&mut checks, &cfg);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "broken worktrees");
+    assert!(checks[0].detail.contains("2 quarantined broken worktrees"));
+
+    // Dry-run lists only the expired quarantine and deletes neither.
+    let dry = r.gc(true);
+    assert!(
+        dry.worktrees.contains(&expired.display().to_string()),
+        "{:?}",
+        dry.worktrees
+    );
+    assert!(!dry.worktrees.contains(&recent.display().to_string()));
+    assert!(expired.exists() && recent.exists());
+
+    // Real gc removes the expired quarantine and keeps the recent one.
+    let real = r.gc(false);
+    assert!(real.worktrees.contains(&expired.display().to_string()));
+    assert!(!expired.exists(), "expired quarantine should be removed");
+    assert!(recent.exists(), "recent quarantine should be kept");
+
+    // Doctor now reports only the 1 remaining quarantine.
+    let mut after = Vec::new();
+    crate::doctor::broken_worktrees_check(&mut after, &cfg);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].detail.contains("1 quarantined broken worktree "));
+}
