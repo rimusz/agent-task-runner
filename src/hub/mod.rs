@@ -1716,7 +1716,7 @@ impl Hub<'_> {
             ),
             LaneOutcome::Failed(why) => {
                 let d = format!(
-                    "ended: {worker} already failed {key} before this assignment and did not run it again: {why}"
+                    "ended: {worker} already ended {key} without a pass before this assignment and did not run it again: {why}"
                 );
                 (
                     "ended with the worker's earlier failure",

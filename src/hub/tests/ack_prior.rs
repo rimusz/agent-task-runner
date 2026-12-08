@@ -146,7 +146,8 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
     );
     assert_eq!(a.task_key, "nixer-app-504-android");
     assert!(
-        a.detail.contains("m1 already failed nixer-app-504-android")
+        a.detail
+            .contains("m1 already ended nixer-app-504-android without a pass")
             && a.detail.contains("agy quota"),
         "{}",
         a.detail
