@@ -391,6 +391,23 @@ EOF
     fi
     exit 1
     ;;
+  quota_exit3)
+    # agy on the Mini and the M1 (2026-12-08, #361): one stderr line, nothing
+    # on stdout, exit 3.
+    echo "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s." >&2
+    exit 3
+    ;;
+  model_quota_once)
+    # A quota of one model family with a stated reset, on the first run
+    # only; later runs succeed (#361 review: the model chain must still walk).
+    if [[ ! -f "$DIR/${KIND}.quota_once" ]]; then
+      : > "$DIR/${KIND}.quota_once"
+      echo "error: Gemini quota exceeded for this model. Resets in 1h." >&2
+      exit 1
+    fi
+    emit_success
+    exit 0
+    ;;
   unavailable)
     echo '{"type":"result","is_error":true,"result":"connection reset by peer"}'
     exit 1

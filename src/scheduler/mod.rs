@@ -40,8 +40,8 @@ pub use dispatch::{
 };
 pub(crate) use pick::pick_driver_fallback;
 pub use pick::{
-    apply_task_model, assistant_provider_now, listed_provider_now, pick_provider, provider_has,
-    provider_skip_reason, slot_wait_reason, strict_wait_reason,
+    apply_task_model, assistant_provider_now, cooldown_wait_reason, listed_provider_now,
+    pick_provider, provider_has, provider_skip_reason, slot_wait_reason, strict_wait_reason,
 };
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{

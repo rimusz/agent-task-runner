@@ -334,6 +334,15 @@ default set).
 When the wait is over the scheduler starts through `try_start_run` (same
 cross-process `max_parallel` as serve and TUI).
 
+A run that ends `limit` cools its provider until the reset the CLI stated
+(a structured `resetsAt` / `retry_after`, or text such as `Resets in
+1h27m34s`), else for `cooldown_after_limit`, and the task fails over. A CLI
+that exits non-zero with only an `error: … quota reached` line on stderr (agy,
+#361) counts as `limit`. While a stated reset holds, even a task whose session
+is on that provider does not resume there: it moves on with a fresh session on
+the next provider, or waits `queued` with `providers cooling: <name> until
+<time>` when every provider it may use is cooling.
+
 If another provider can take the task, existing failover still runs first.
 Retry is for when this task would otherwise fail or sit on the same CLI
 (and compare arms with a strict pin never retry). Auth, invalid CLI arguments,

@@ -332,6 +332,18 @@ impl Db {
         Ok(v)
     }
 
+    /// Forget the provider-level reset `record_limit` stored. For a limit of
+    /// one model when the provider walks on to its next model (#361 review):
+    /// a provider-level reset would hold the whole provider.
+    pub fn clear_quota_reset(&self, name: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE provider_state SET quota_reset_at = NULL WHERE name = ?1",
+            params![name],
+        )?;
+        Ok(())
+    }
+
     pub fn quota_reset_at(&self, name: &str) -> Result<Option<String>> {
         let conn = self.lock();
         let v = conn
