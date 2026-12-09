@@ -995,6 +995,14 @@ impl Shared {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
                 }
+                // #362: a proof lane says whether it proved anything on its
+                // last `VERDICT:` line. Null when it wrote none; the hub
+                // passes a proof lane only on `PASS`.
+                if crate::slots::is_proof_lane(&cfg, t) {
+                    let found = crate::lane_verdict::parse(&t.result_text);
+                    val["verdict"] = json!(found.as_ref().map(|(v, _)| v.as_str()));
+                    val["verdict_line"] = json!(found.map(|(_, line)| line));
+                }
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);

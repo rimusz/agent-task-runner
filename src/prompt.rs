@@ -278,14 +278,29 @@ const PROOF_PREAUTH_NIXER: &str = "\
 For nixer-app this is Rimas's standing proof OK. It covers the proof workers (the Mini and \
 the M1), and a proof lane atr starts on this machine runs under it.";
 
-/// The pre-authorization block of a proof/test lane (`slots::is_proof_lane`).
-/// `nixer` adds whose standing approval it is for nixer-app.
+/// Heading of the verdict rule every proof/test lane gets (#362).
+pub const PROOF_VERDICT_HEADING: &str = "## Proof lane: verdict";
+
+const PROOF_VERDICT: &str = "\
+End your final message with one verdict line, on a line of its own and spelled exactly \
+like one of these: `VERDICT: PASS`, `VERDICT: FAIL`, `VERDICT: FLAKY` or \
+`VERDICT: NOT PROVEN`. PASS only when the lane ran what it was asked to run and it proved \
+the change works. FAIL when it ran and the change does not work. FLAKY when the same run \
+gave different results. NOT PROVEN when the lane could not run or could not show it \
+(setup, fixtures, device, build or time). You may add a short reason after the word \
+(`VERDICT: NOT PROVEN - the Preview fixtures were not reset`). atr reads the last such \
+line; anything but PASS, and a message with no verdict line, is not a pass.";
+
+/// The pre-authorization block of a proof/test lane (`slots::is_proof_lane`),
+/// then the verdict rule (#362). `nixer` adds whose standing approval it is
+/// for nixer-app.
 pub fn proof_preauth(nixer: bool) -> String {
     let mut out = format!("{PROOF_PREAUTH_HEADING}\n{PROOF_PREAUTH}\n");
     if nixer {
         out.push_str(PROOF_PREAUTH_NIXER);
         out.push('\n');
     }
+    out.push_str(&format!("\n{PROOF_VERDICT_HEADING}\n{PROOF_VERDICT}\n"));
     out
 }
 
@@ -660,7 +675,8 @@ permission_mode = "bypassPermissions"
             "{block}"
         );
         let nixer = proof_preauth(true);
-        assert!(nixer.starts_with(block.as_str()), "{nixer}");
+        let (auth, _) = block.split_once(PROOF_VERDICT_HEADING).unwrap();
+        assert!(nixer.starts_with(auth.trim_end()), "{nixer}");
         for word in [
             "nixer-app",
             "Rimas's standing proof OK",
@@ -668,6 +684,40 @@ permission_mode = "bypassPermissions"
             "the M1",
         ] {
             assert!(nixer.contains(word), "{word}: {nixer}");
+        }
+    }
+
+    #[test]
+    fn a_proof_lane_is_told_to_end_with_a_verdict_line_atr_can_read() {
+        for nixer in [false, true] {
+            let block = proof_preauth(nixer);
+            let at = block.find(PROOF_VERDICT_HEADING).expect("verdict heading");
+            assert!(at > block.find(PROOF_PREAUTH_HEADING).unwrap(), "{block}");
+            for word in [
+                "VERDICT: PASS",
+                "VERDICT: FAIL",
+                "VERDICT: FLAKY",
+                "VERDICT: NOT PROVEN",
+                "final message",
+                "last such line",
+            ] {
+                assert!(block.contains(word), "{word}: {block}");
+            }
+            // Every example the prompt gives parses to its own word.
+            for (example, want) in [
+                ("`VERDICT: PASS`", "PASS"),
+                ("`VERDICT: FAIL`", "FAIL"),
+                ("`VERDICT: FLAKY`", "FLAKY"),
+                ("`VERDICT: NOT PROVEN`", "NOT PROVEN"),
+                (
+                    "(`VERDICT: NOT PROVEN - the Preview fixtures were not reset`)",
+                    "NOT PROVEN",
+                ),
+            ] {
+                assert!(block.contains(example), "{example}");
+                let got = crate::lane_verdict::parse(example.trim_matches(['(', ')']));
+                assert_eq!(got.map(|(v, _)| v.as_str()), Some(want), "{example}");
+            }
         }
     }
 

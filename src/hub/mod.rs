@@ -1737,6 +1737,9 @@ impl Hub<'_> {
                 lane.state = "passed".into();
                 lane.detail = d;
             }
+            // The lane's own verdict (#362): final, no retry and no move.
+            LaneOutcome::NotProven(d) => self.end_on_verdict(&mut lane, policy::NOT_PROVEN, d),
+            LaneOutcome::ProofFailed(d) => self.end_on_verdict(&mut lane, "failed", d),
             LaneOutcome::Failed(why) => {
                 self.db.hub_update_lane(&lane)?;
                 return Ok(Some((lane, why, fail_kind)));
@@ -1744,6 +1747,23 @@ impl Hub<'_> {
         }
         self.db.hub_update_lane(&lane)?;
         Ok(None)
+    }
+
+    /// A proof lane ends on its own verdict (#362): `not_proven` or `failed`,
+    /// final, with no retry and no move (the lane ran; another run proves
+    /// nothing new). The cycle's verdict and end-wake follow from the state.
+    fn end_on_verdict(&self, lane: &mut HubLane, state: &str, detail: String) {
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            lane = %lane_name(lane),
+            worker = %lane.worker,
+            task = %lane.task_key,
+            state,
+            "hub: proof lane did not pass: {detail}"
+        );
+        lane.state = state.into();
+        lane.detail = detail;
     }
 
     /// The ack timed out, but the worker holds this lane's task from a run
@@ -1784,7 +1804,9 @@ impl Hub<'_> {
                 return self.db.hub_update_lane(&lane);
             }
             LaneOutcome::Passed(d) => format!("it passed: {d}"),
-            LaneOutcome::Failed(why) => format!("it ended without a pass: {why}"),
+            LaneOutcome::Failed(why)
+            | LaneOutcome::NotProven(why)
+            | LaneOutcome::ProofFailed(why) => format!("it ended without a pass: {why}"),
         };
         lane.task_key = key.clone();
         lane.state = "failed".into();

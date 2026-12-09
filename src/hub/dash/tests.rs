@@ -2319,6 +2319,108 @@ fn usage_range_picker_has_every_period_and_asks_again() {
     assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));
 }
 
+/// #362: a proof lane that ended green without `VERDICT: PASS` is not
+/// "finished": it is listed with the failures, in words, and so is a hub
+/// lane that ended `not_proven` where no worker row stands for it.
+#[test]
+fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
+    let verdict = |key: &str, issue: i64, v: Value, line: Value| {
+        let mut t = task(key, issue, "waiting", "2026-12-03T10:00:00Z");
+        t["verdict"] = v;
+        t["verdict_line"] = line;
+        t
+    };
+    let not_proven = verdict(
+        "nixer-app-432-ios",
+        432,
+        json!("NOT PROVEN"),
+        json!("VERDICT: NOT PROVEN — the Preview fixtures were not reset"),
+    );
+    let flaky = verdict("nixer-app-433-ios", 433, json!("FLAKY"), Value::Null);
+    let failed = verdict(
+        "nixer-app-434-android",
+        434,
+        json!("FAIL"),
+        json!("VERDICT: FAIL — sign-in crashes"),
+    );
+    let silent = verdict("nixer-app-435-ios", 435, Value::Null, Value::Null);
+    let passed = verdict(
+        "nixer-app-436-ios",
+        436,
+        json!("PASS"),
+        json!("VERDICT: PASS"),
+    );
+    // A coding task carries no verdict field and reads as before.
+    let coding = task("nixer-app-437", 437, "waiting", "2026-12-03T10:00:00Z");
+    let mut f = Fix::new("")
+        .snap(
+            "mini",
+            up(
+                status(vec![not_proven, flaky, failed, silent, passed, coding]),
+                2,
+            ),
+        )
+        .snap("m1", up(status(vec![]), 2));
+    // A lane the hub ended `not_proven` whose task m1 no longer lists.
+    let mut gone = lane(438, "android", "m1", "not_proven", "2026-12-03T10:30:00Z");
+    gone.detail = "VERDICT: NOT PROVEN — emulator never booted".into();
+    f.lanes.push(gone);
+    let v = f.build();
+
+    let failed_rows = rows(&v, "failed_7d");
+    let reason = |what: &str| {
+        failed_rows
+            .iter()
+            .find(|r| r["what"].as_str().is_some_and(|w| w.starts_with(what)))
+            .unwrap_or_else(|| panic!("{what} not in {failed_rows:?}"))["reason"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        reason("nixer-app #432"),
+        "not proven: VERDICT: NOT PROVEN — the Preview fixtures were not reset"
+    );
+    assert_eq!(reason("nixer-app #433"), "not proven: flaky");
+    assert_eq!(
+        reason("nixer-app #434"),
+        "proof failed: VERDICT: FAIL — sign-in crashes"
+    );
+    assert_eq!(
+        reason("nixer-app #435"),
+        "not proven: its last message has no verdict"
+    );
+    let hub_row = failed_rows
+        .iter()
+        .find(|r| r["id"] == "hub/acme/nixer-app#438/android")
+        .unwrap_or_else(|| panic!("{failed_rows:?}"));
+    assert_eq!(
+        hub_row["reason"],
+        "not proven: VERDICT: NOT PROVEN — emulator never booted"
+    );
+
+    let done: Vec<&str> = rows(&v, "done")
+        .iter()
+        .map(|r| r["what"].as_str().unwrap())
+        .collect();
+    assert!(
+        done.iter().any(|w| w.starts_with("nixer-app #436")),
+        "{done:?}"
+    );
+    assert!(
+        done.iter().any(|w| w.starts_with("nixer-app #437")),
+        "{done:?}"
+    );
+    for n in 432..=435 {
+        assert!(
+            !done
+                .iter()
+                .any(|w| w.starts_with(&format!("nixer-app #{n}"))),
+            "{n}: {done:?}"
+        );
+    }
+}
+
 /// #363: a lane held on a machine that still has a run of it from before the
 /// hand-over says so, instead of promising a move that will not happen.
 #[test]
@@ -2337,4 +2439,32 @@ fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
         w[0]["reason"],
         "handed to m1, which is still busy with a run of it from before; only a new run counts"
     );
+}
+
+/// #362: a proof lane that did not pass stays in Failed as long as any
+/// other failure (30 days), not only 7: from day 8 it was in neither list.
+#[test]
+fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
+    let mut old = task("nixer-app-440-ios", 440, "waiting", "2026-11-20T10:00:00Z");
+    old["verdict"] = json!("NOT PROVEN");
+    old["verdict_line"] = json!("VERDICT: NOT PROVEN — no simulator");
+    let mut too_old = task("nixer-app-441-ios", 441, "waiting", "2026-10-20T10:00:00Z");
+    too_old["verdict"] = json!("FLAKY");
+    let v = Fix::new("")
+        .snap("mini", up(status(vec![old, too_old]), 2))
+        .snap("m1", up(status(vec![]), 2))
+        .build();
+    let has = |group: &str, n: i64| {
+        rows(&v, group).iter().any(|r| {
+            r["what"]
+                .as_str()
+                .is_some_and(|w| w.starts_with(&format!("nixer-app #{n}")))
+        })
+    };
+    assert!(has("failed_30d", 440), "{}", v["tasks"]);
+    assert!(!has("failed_7d", 440));
+    assert!(!has("done", 440));
+    // Past 30 days it ages out like any failure, and is still not "finished".
+    assert!(!has("failed_30d", 441));
+    assert!(!has("done", 441));
 }
