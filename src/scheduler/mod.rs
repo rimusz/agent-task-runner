@@ -433,6 +433,11 @@ pub(super) fn finish_waiting(
         // see a resting coding task with nothing said about its tree.
         if !more {
             crate::output::note_undelivered(shared, key);
+            // The turn's final message too (#362): a proof lane's verdict is
+            // read from it the moment the task shows `waiting`, and
+            // `finalize` below stores it only after a `git diff`. The diff
+            // stays the previous one until `finalize` replaces it.
+            store_final_text(shared, key)?;
         }
         shared
             .db
@@ -454,6 +459,18 @@ pub(super) fn finish_waiting(
     );
     maybe_finish_parent(shared, key)?;
     Ok(())
+}
+
+/// Store the task's last agent message as its result, keeping its diff and
+/// pull request as they are (#362).
+fn store_final_text(shared: &Shared, key: &str) -> Result<()> {
+    let Some(task) = shared.db.get_task(key)? else {
+        return Ok(());
+    };
+    let text = crate::output::last_text(shared, key);
+    shared
+        .db
+        .set_task_result(key, &text, &task.result_diff, None)
 }
 
 pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()> {
