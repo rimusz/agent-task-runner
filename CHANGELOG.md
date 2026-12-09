@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Hub dashboard: the **Failed** tab follows the range picker, and a 1 day window is there (#366). The tab had its own `Failed: 7 days` / `30 days` button and no shorter window; the button is gone, and the one range picker (beside **Usage by provider**) now drives the totals, the usage section, Done and Failed: Last 24 hours shows what failed in the last 24 hours (the same window as the `stuck` count, so the #365 drill-down lands on exactly those rows), Last 7 days the last 7 days, and Last 30 days, This month and Custom the last 30 days. The tab says its window (`Failed · 24 h`). `/hub.json` adds `tasks.failed_1d` beside `failed_7d` and `failed_30d`.
+
 ## v0.1.80 (2026-12-08)
 
 ### Added
