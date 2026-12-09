@@ -111,15 +111,26 @@ pub trait GhApi {
     /// One edit: add and remove labels together.
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()>;
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()>;
+    /// Every label defined in `repo` (`gh label list`). `Err` when it could
+    /// not be read: the hub then tries its edits as before (#369).
+    fn labels(&self, _repo: &str) -> Result<Vec<String>> {
+        anyhow::bail!("label list not available")
+    }
 }
 
 /// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
 /// one tick, so however many steps ask (adopt, the open-cycle sweep, retry
 /// or move, expiry, the end-wake), an issue costs one `gh` call per tick.
 /// `None` is "GitHub did not answer", kept too so a failing `gh` is not run
-/// again and again inside the tick.
+/// again and again inside the tick. A repo's label list is read at most once
+/// a tick too (`None`: it could not be read), and a missing worker label is
+/// logged once a tick.
 #[derive(Debug, Default)]
-pub struct GhSeen(std::cell::RefCell<HashMap<(String, i64), Option<GhState>>>);
+pub struct GhSeen {
+    states: std::cell::RefCell<HashMap<(String, i64), Option<GhState>>>,
+    labels: std::cell::RefCell<HashMap<String, Option<Vec<String>>>>,
+    missing_logged: std::cell::RefCell<std::collections::HashSet<(String, String)>>,
+}
 
 pub trait StatusApi {
     /// The worker's `/status` JSON (local worker: this process).
@@ -233,6 +244,11 @@ impl Hub<'_> {
     /// limits) is checked as well: one that could never take this repo says
     /// so, instead of naming a state that will pass (#253). Only a worker
     /// `[hub.allowed_workers]` already keeps off the repo is left alone.
+    ///
+    /// A worker whose hand-over label does not exist in the GitHub repo is out
+    /// the same way (#369): `gh issue edit --add-label` would fail, so the
+    /// hub could neither give it the lane nor move a lane to it. That is
+    /// checked even when the worker's `/status` is not known.
     fn block_unwatched(
         &self,
         ws: &[&WorkerEntry],
@@ -245,19 +261,18 @@ impl Hub<'_> {
             if placement::is_not_allowed(&v.avail) {
                 continue;
             }
-            let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
-                continue;
+            let st = statuses.get(&w.name).and_then(|s| s.as_ref());
+            let gap = |label: &str| {
+                st.and_then(|st| watch_gap(st, repo, label))
+                    .or_else(|| self.missing_label_gap(repo, &w.name, label))
             };
             if !matches!(kind, IntakeKind::Proof) {
-                if let Some(why) = watch_gap(st, repo, &w.label) {
+                if let Some(why) = gap(&w.label) {
                     v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
                 }
                 continue;
             }
-            let gaps = [
-                watch_gap(st, repo, &w.lane_label("ios")),
-                watch_gap(st, repo, &w.lane_label("android")),
-            ];
+            let gaps = [gap(&w.lane_label("ios")), gap(&w.lane_label("android"))];
             if matches!(v.avail, Avail::Blocked(_)) {
                 // Already out: only "watches neither lane" is said as well
                 // (after `draining`) or instead (of a state that passes).
@@ -281,6 +296,54 @@ impl Hub<'_> {
                 }
             }
         }
+    }
+
+    /// Why `label` cannot be put on an issue of `repo`: GitHub has no such
+    /// label there (#369). `None` when it exists, or when the repo's label
+    /// list could not be read (the edit is then tried as before). Logged once
+    /// a tick per repo and label, with the command that creates it; the hub
+    /// never creates a label itself.
+    fn missing_label_gap(&self, repo: &str, worker: &str, label: &str) -> Option<String> {
+        let key = repo.trim().to_ascii_lowercase();
+        let cached = self.gh_seen.labels.borrow().get(&key).cloned();
+        let have = match cached {
+            Some(h) => h,
+            None => {
+                let h = match self.env.gh.labels(repo) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::debug!(%repo, "hub: repo labels unknown: {e:#}");
+                        None
+                    }
+                };
+                self.gh_seen
+                    .labels
+                    .borrow_mut()
+                    .insert(key.clone(), h.clone());
+                h
+            }
+        }?;
+        if have
+            .iter()
+            .any(|l| l.trim().eq_ignore_ascii_case(label.trim()))
+        {
+            return None;
+        }
+        if self
+            .gh_seen
+            .missing_logged
+            .borrow_mut()
+            .insert((key, label.to_ascii_lowercase()))
+        {
+            tracing::warn!(
+                %repo,
+                %worker,
+                %label,
+                create = %crate::doctor::gh_label_create_cmd(repo, label),
+                "hub: skipping worker: its label does not exist in the GitHub repo"
+            );
+        }
+        Some(format!("label {label} does not exist on {repo}"))
     }
 
     /// Every label the hub owns on an issue: intake and all worker labels.
@@ -1294,7 +1357,7 @@ impl Hub<'_> {
     /// answer; nothing is decided on that.
     fn gh_state(&self, repo: &str, issue: i64) -> Option<GhState> {
         let key = (repo.to_string(), issue);
-        if let Some(seen) = self.gh_seen.0.borrow().get(&key) {
+        if let Some(seen) = self.gh_seen.states.borrow().get(&key) {
             return *seen;
         }
         let state = match self.env.gh.state(repo, issue) {
@@ -1304,7 +1367,7 @@ impl Hub<'_> {
                 None
             }
         };
-        self.gh_seen.0.borrow_mut().insert(key, state);
+        self.gh_seen.states.borrow_mut().insert(key, state);
         state
     }
 
@@ -1650,10 +1713,21 @@ impl Hub<'_> {
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
-                if let Some((kind, why)) = self.ack_deadline(&lane, &o) {
-                    (LaneOutcome::Failed(why), kind)
-                } else {
-                    (o, FailKind::TaskOrWorker)
+                match self.ack_deadline(&lane, &o) {
+                    Some((FailKind::AckTimeout, why)) => {
+                        // Before a move: the worker may already hold this
+                        // lane's task from before the assignment (#363).
+                        let (prior_key, prior) =
+                            lane_outcome_kind(st, &names, lane.issue, l, None, &lane.kind);
+                        match prior_key {
+                            Some(k) => {
+                                return self.on_prior_task(lane, k, prior).map(|()| None);
+                            }
+                            None => (LaneOutcome::Failed(why), FailKind::AckTimeout),
+                        }
+                    }
+                    Some((kind, why)) => (LaneOutcome::Failed(why), kind),
+                    None => (o, FailKind::TaskOrWorker),
                 }
             }
         };
@@ -1692,6 +1766,73 @@ impl Hub<'_> {
         lane.detail = detail;
     }
 
+    /// The ack timed out, but the worker holds this lane's task from a run
+    /// that started before the assignment (#363). The cutoff hides such a run
+    /// (`policy::cycle_time`), and a re-label does not run a task again (only
+    /// a comment or `atr retry` does), so a move would re-run it elsewhere
+    /// against the same cause. The lane is never moved or released here:
+    /// - the task is still live (queued, running, held, a retry pending): the
+    ///   lane waits on that worker. A run that starts now is this cycle's and
+    ///   ends the lane as usual; the old run's own end comes back here;
+    /// - the task rests (whatever its result): the lane ends `failed`, not run
+    ///   in this cycle, with no retry and no move. Never `passed`: an earlier
+    ///   run is not this cycle's result (a new head commit supersedes a cycle
+    ///   and the worker does not run its finished task again for it).
+    fn on_prior_task(&self, mut lane: HubLane, key: String, prior: LaneOutcome) -> Result<()> {
+        let worker = lane.worker.clone();
+        let waited = crate::rfc3339::parse(&lane.created)
+            .map(|at| jiff::Timestamp::now().duration_since(at).as_secs().max(0))
+            .unwrap_or(0);
+        let earlier = match prior {
+            LaneOutcome::Pending => {
+                let detail = format!(
+                    "waiting: {worker} already had {key} before this assignment and it has not ended; only a run that starts after the assignment counts"
+                );
+                if lane.detail != detail {
+                    tracing::info!(
+                        repo = %lane.repo,
+                        issue = lane.issue,
+                        lane = %lane_name(&lane),
+                        worker = %worker,
+                        task = %key,
+                        waited_secs = waited,
+                        "hub: unacked lane not reassigned: the worker still has the task from before the assignment"
+                    );
+                    lane.detail = detail;
+                }
+                // `task_key` stays empty, so the next pass looks again.
+                return self.db.hub_update_lane(&lane);
+            }
+            LaneOutcome::Passed(d) => format!("it passed: {d}"),
+            LaneOutcome::Failed(why)
+            | LaneOutcome::NotProven(why)
+            | LaneOutcome::ProofFailed(why) => format!("it ended without a pass: {why}"),
+        };
+        lane.task_key = key.clone();
+        lane.state = "failed".into();
+        lane.detail = format!(
+            "not run in this cycle: {worker} ran {key} before this assignment and has not run it since ({earlier}); comment on the issue or `atr retry {key}` on {worker} to run it again"
+        );
+        self.db.hub_update_lane(&lane)?;
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            lane = %lane_name(&lane),
+            worker = %worker,
+            task = %key,
+            waited_secs = waited,
+            "hub: unacked lane not reassigned: ended failed, not run in this cycle"
+        );
+        let _ = self.db.hub_record_event(
+            &lane.repo,
+            lane.issue,
+            &lane.lane,
+            "ack_prior_outcome",
+            &lane.detail,
+        );
+        Ok(())
+    }
+
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
     /// otherwise it times out so it is reassigned or released. `created` is the
     /// claim time (reset on a move).
@@ -1721,9 +1862,10 @@ impl Hub<'_> {
             Some((
                 FailKind::AckTimeout,
                 format!(
-                    "no ack: {} showed no task within {}s",
+                    "no ack: {} showed no start, finish or fail for this lane within {}s (waited {}s)",
                     lane.worker,
-                    limit.as_secs()
+                    limit.as_secs(),
+                    age.as_secs().max(0)
                 ),
             ))
         } else {
@@ -1763,6 +1905,7 @@ impl Hub<'_> {
                                 issue = lane.issue,
                                 from = %prev_worker,
                                 to = %to,
+                                reason = %why,
                                 "hub: reassigned unacked lane"
                             );
                             lane.detail = detail;

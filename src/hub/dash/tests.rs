@@ -1241,6 +1241,10 @@ fn wording_helpers() {
     );
     assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
     assert_eq!(
+        event_text("ack_prior_outcome", ""),
+        "the machine ran it before this hand-over and has not run it since, so the hub ended it"
+    );
+    assert_eq!(
         event_text("issue_closed", "merged"),
         "no longer open on GitHub; the hub dropped it and woke nobody (merged)"
     );
@@ -2415,4 +2419,52 @@ fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
             "{n}: {done:?}"
         );
     }
+}
+
+/// #363: a lane held on a machine that still has a run of it from before the
+/// hand-over says so, instead of promising a move that will not happen.
+#[test]
+fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 2))
+        .snap("m1", up(status(vec![]), 2));
+    f.lanes = vec![HubLane {
+        detail: "waiting: m1 already had nixer-app-502-ios before this assignment".into(),
+        ..lane(502, "ios", "m1", "assigned", "2026-12-03T10:55:00Z")
+    }];
+    let v = f.build();
+    let w = rows(&v, "waiting");
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(
+        w[0]["reason"],
+        "handed to m1, which is still busy with a run of it from before; only a new run counts"
+    );
+}
+
+/// #362: a proof lane that did not pass stays in Failed as long as any
+/// other failure (30 days), not only 7: from day 8 it was in neither list.
+#[test]
+fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
+    let mut old = task("nixer-app-440-ios", 440, "waiting", "2026-11-20T10:00:00Z");
+    old["verdict"] = json!("NOT PROVEN");
+    old["verdict_line"] = json!("VERDICT: NOT PROVEN — no simulator");
+    let mut too_old = task("nixer-app-441-ios", 441, "waiting", "2026-10-20T10:00:00Z");
+    too_old["verdict"] = json!("FLAKY");
+    let v = Fix::new("")
+        .snap("mini", up(status(vec![old, too_old]), 2))
+        .snap("m1", up(status(vec![]), 2))
+        .build();
+    let has = |group: &str, n: i64| {
+        rows(&v, group).iter().any(|r| {
+            r["what"]
+                .as_str()
+                .is_some_and(|w| w.starts_with(&format!("nixer-app #{n}")))
+        })
+    };
+    assert!(has("failed_30d", 440), "{}", v["tasks"]);
+    assert!(!has("failed_7d", 440));
+    assert!(!has("done", 440));
+    // Past 30 days it ages out like any failure, and is still not "finished".
+    assert!(!has("failed_30d", 441));
+    assert!(!has("done", 441));
 }

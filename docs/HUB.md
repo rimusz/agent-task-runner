@@ -206,6 +206,25 @@ worker's `/status` and skips one that would never start it:
 | that row is disabled | `its [[repo]] for owner/repo is disabled` |
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
+**The label must exist in the GitHub repo** (#369). GitHub refuses to put a
+label on an issue when the repo does not define it (`'atr:rsmbp' not
+found`), so the hub reads the repo's labels (`gh label list`, once a tick per
+repo) and skips a worker whose hand-over label is not there: `label
+atr:<name> does not exist on owner/repo` (per proof lane: `label
+atr:<name>:ios …`; both lanes: `labels atr:<name>:ios and
+atr:<name>:android do not exist on owner/repo`). Only a person can end it,
+so a wait that it alone causes starts `no worker can take it`. This is checked even when the worker's `/status` is not
+known, and the hub's log says it once a tick with the `gh label create`
+command (`hub: skipping worker: its label does not exist in the GitHub
+repo`). The hub never creates a label. When the list cannot be read (`gh`
+fails), nothing is skipped for it and the edit is tried as before. An
+ack-timeout or failure move therefore goes to the next worker instead of
+failing on the missing label and leaving the lane to be released.
+`atr doctor` on the hub warns (`hub labels <repo>`) about every enabled
+`[[worker]]` label (its lane labels only for the platforms in its
+`capabilities`) the repo lacks, and on a worker (`labels <repo>`) about every
+`[[repo]] label` the repo lacks, with the commands that create them.
+
 A proof worker that watches only one lane label gets only that lane, and one
 that watches neither says both in one part (`does not watch atr:<name>:ios or
 atr:<name>:android on owner/repo`). A worker
@@ -227,7 +246,8 @@ after `ack_timeout`.
 instead of `no worker under limits (…)`: every worker is out for a reason that
 needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
 `GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
-…`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
+…`, `its [[repo]] for … is disabled`, `does not watch …`, `label … does not
+exist on …`). One worker that is
 only busy, over a limit, out of free slots, behind a runner lock, short of
 provider quota or outside its daytime window keeps the old start. A proof
 needs a worker for each platform, so its wait also starts `no worker can take
@@ -409,6 +429,7 @@ When `retry_once = true` (default) and the lane has not been retried or moved:
 - **Local worker**: `atr retry` in process (same code as `atr retry <key>`).
 - **Remote worker**: move the lane. The hub swaps that worker's lane label for a free, healthy other worker's lane label in one `gh issue edit`. The hub never calls a worker's `/mcp` and never copies a token.
 - **Unclaimed timeout (`ack_timeout`)**: if a hub-claimed lane never shows a task on its worker within `[hub] ack_timeout` (default `3m`, `0` = off; a reporting worker's first report for the task, `queue` or `start`, makes the hub see it within seconds), it is reassigned once to another healthy worker (with a `ack_timeout_reassigned` event in `hub_events` and a notify to the repo's `notify_agent`), or released (worker label removed, lane failed, `ack_timeout_released` event, urgent end-wake + kept class label removed) if no other worker can take it or it was already moved.
+  - **A worker that already has the task is never left (#363).** A run counts for a cycle only when it started after the lane was handed over: the hub compares the lane's claim time with the task's `run_started_at` (the start of its latest run, on `/status` since #363), and falls back to `finished_at` / `updated` for a task that never ran and for an older worker. `updated` alone is not enough: a label poll rewrites it while an old run goes on, so that run read as the new cycle's ack and its pass passed the lane. A re-label does not run a task again (only a new comment or `atr retry` does), so before it moves or releases a timed-out lane the hub looks for the lane's task on that worker with no time limit. Still live (queued, running, held, a retry pending): the lane waits on that worker (its detail starts `waiting:`, the dashboard says the machine is still busy with a run from before, log `hub: unacked lane not reassigned: the worker still has the task from before the assignment` once); a run that starts after the assignment is the ack and ends the lane as usual. Resting, whatever its result (passed, failed, `needs_attention`, `cancelled`): the lane ends `failed` on that worker with `not run in this cycle: <worker> ran <key> before this assignment and has not run it since (<earlier result>); comment on the issue or `atr retry <key>` on <worker> to run it again`, no retry and no move (`ack_prior_outcome` event, log `hub: unacked lane not reassigned: ended failed, not run in this cycle`). An earlier pass never passes the lane: a new head commit supersedes a cycle and the worker does not run its finished task again for it. Only a lane whose worker shows no task for it at all is reassigned or released; its log line `hub: reassigned unacked lane` carries `reason="no ack: <worker> showed no start, finish or fail for this lane within <limit>s (waited <n>s)"`.
 - **Open cycle max age (`cycle_max_age`)**: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale worker/class labels, records `cycle_expired` in `hub_events`, and sends an urgent end-wake. Use `atr hub cycles [--all] [--json]` to list cycles and `atr hub reset <repo>#<n>` to close one manually.
 - No healthy worker to move to, or already retried/moved once: **final fail**.
 
@@ -484,6 +505,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `groups.failing[].why`: for a `failed`, `needs_attention` or `cancelled` task, the first line of its result (else its last run's outcome). Not new, but the hub now reads it: `tasks[]` rows carry no reason, so a failed lane and its end-wake said only `needs_attention` (#299). - `tasks[].undelivered`: on a `waiting` or `done` task that is not a `pr` or `branch` task, what its last turn left in its worktree (`3 uncommitted files`, `1 unpushed commit`, or both). Recorded once when the turn ends, so reading `/status` runs no git; absent when the tree is clean or the task has none. With `tasks[].pr_url` and `tasks[].check_only` it is what the coding-lane rule in [Outcomes](#outcomes) reads (#299).
 - `tasks[].verdict`, `tasks[].verdict_line` (#362): on a `waiting` or `done` proof/test lane only, the word of the last `VERDICT:` line of its result (`PASS`, `FAIL`, `FLAKY`, `NOT PROVEN`) and that line without markdown (at most 200 characters); both null when it wrote none. A task's `finish` report carries the same word as `verdict` (`none` for no line), and the hub's `hub: worker report` log line shows it; the lane's outcome still comes from `/status`.
+- `tasks[].run_started_at` (#363): RFC 3339, when the task's latest run started; null for a task that never ran. Unlike `updated` it does not move on a label poll. The hub's lane cutoff reads it first (see the ack-timeout rule in the fail path).
 - `tasks[].finished_at`: RFC 3339, when the task reached the status it rests in (`waiting`, `done`, `failed`, `cancelled`, `needs_attention`); `null` while it is queued, running or held. The hub reads this, not `updated`, as the finish time: for the 24 hour adoption window above, to tell this cycle's run from an earlier one (a task that finished before the hub handed the lane over is not this cycle's result), and for the times on the hub dashboard. `tasks[].updated` is the last write to the task's row for any reason (a changed label, a comment cursor, a cleared owner, a released worktree slot). A worker older than #246 sends no `finished_at`; the hub then falls back to its `updated`.
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.
 - `hub_heartbeats` (hub only): one object per `[[worker]]` that has reported: `worker`, `at`, `age_secs`, `stale`, `interval_secs`, `version`, `running`, `queued`, `last_event`, `last_event_at`, `last_event_age_secs`, `reports`, and `detail` (the heartbeat body). `null` when the hub is off.
@@ -501,7 +523,7 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 ## Open follow-ups
 
 - **Hub to worker is still by label.** Workers push task reports and heartbeats over HTTP (`POST /hub/report`, above), but the hub has no push to a worker: a hand-over is a GitHub label the worker's own poller picks up, so a start waits for that worker's `[github] poll_interval`. Tincan is not used for either direction (`src/tincan.rs` is send-only), and `[hub] listen_agent` stays parsed but unused.
-- **Lane never started.** A hub-claimed lane whose worker never shows a task times out after `[hub] ack_timeout` (default 3m, checked at the status poll), is reassigned once with a `hub_events` record and `notify_agent` notice, or is released (`no ack`, label removed, urgent end-wake). Check `atr worker list` and the worker's `[[repo]] label`.
+- **Lane never started.** A hub-claimed lane whose worker never shows a task times out after `[hub] ack_timeout` (default 3m, checked at the status poll), is reassigned once with a `hub_events` record and `notify_agent` notice, or is released (`no ack`, label removed, urgent end-wake). Check `atr worker list` and the worker's `[[repo]] label`. A worker that holds the lane's task from a run that started before the assignment keeps the lane: it waits while that task is live and ends `failed` (`not run in this cycle`) once it rests (#363).
 - **Remote retry on the same host.** A failed remote lane is moved, never retried on the same host (a retry would need a remote write path). With one worker only, a remote failure is final.
 - **Repo-name matching.** The hub finds a lane's task by repo and issue number. The repo is the hub's `[[repo]] name`, the GitHub slug, or the name the worker's own `/status` `repos` row gives that slug, so the hub and a worker may name one GitHub repo differently (`atr` on the hub, `agent-task-runner` on the worker). A worker that reports no `repos` list (older atr) still needs the same name as the hub.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.

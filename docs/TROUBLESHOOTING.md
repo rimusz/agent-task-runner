@@ -43,6 +43,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `expected_version` | — (info only) | — | Old config key, ignored since CLI version pins were removed; delete it from `[[provider]]` |
 | `repo_path`, `listen`, `system_prompt` | — | path missing / port busy | Fix the path, or stop whatever holds the port |
 | `host slots` | a hub with a `local = true` worker and no `[host]` task cap set (`ok` with the same text on a hub-only config and on any non-hub host) | — | `atr config set host.max_coding <n>`, and `host.max_testing`, `host.max_total`, `host.max_research`, `host.max_heavy` ([CONFIG.md](CONFIG.md#host-resource-gate)) |
+| `labels <repo>` (a worker), `hub labels <repo>` (a hub) | a `[[repo]] label` (worker) or an enabled `[[worker]]` label (hub; lane labels only for its `capabilities`) is not defined in that GitHub repo, so no issue can carry it: the hub skips that worker for the repo (#369). `ok` when all exist, or when `gh label list` could not be read (`not looked up: …`) | — | Run the `gh label create … --repo owner/repo` commands the hint prints; atr never creates labels |
 | `hub slots <worker>` | that remote worker reports no task caps, or its `/status` has no `host.slots` (older atr) | — | Set the same keys on that worker (not on the hub), or upgrade atr there |
 | `telegram reachability` | 3+ failed polls | unreachable 15+ min | network/DNS/proxy to api.telegram.org |
 | `telegram`, `telegram token`, `telegram chat` | config incomplete | token set but unusable / no chat | `atr telegram setup`, then `atr telegram test` |

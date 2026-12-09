@@ -30,11 +30,14 @@ pub struct RealGh<'a> {
 
 impl RealGh<'_> {
     fn run(&self, repo: &str, args: &[String]) -> Result<Vec<u8>> {
+        self.run_for(repo, args, Duration::from_secs(60))
+    }
+
+    fn run_for(&self, repo: &str, args: &[String], limit: Duration) -> Result<Vec<u8>> {
         let mut cmd = std::process::Command::new(&self.gh);
         crate::gh_token::apply_std(&mut cmd, self.cfg, Some(self.config_path), Some(repo));
         cmd.args(args).stdin(std::process::Stdio::null());
-        let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(60))
-            .context("run gh")?;
+        let out = crate::util::output_with_timeout(&mut cmd, limit).context("run gh")?;
         crate::gh_token::observe_gh(
             self.cfg,
             Some(self.config_path),
@@ -127,6 +130,21 @@ pub(super) fn parse_gh_state(raw: &[u8]) -> Result<GhState> {
     }
 }
 
+/// `gh label list` for every label of `repo` (GitHub's default page is 30).
+pub(super) fn gh_label_list_args(repo: &str) -> Vec<String> {
+    [
+        "label", "list", "--repo", repo, "--limit", "1000", "--json", "name",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub(super) fn parse_label_names(raw: &[u8]) -> Result<Vec<String>> {
+    let names: Vec<LabelName> = serde_json::from_slice(raw)?;
+    Ok(names.into_iter().map(|l| l.name).collect())
+}
+
 /// Issues first, then PRs. Same number (shared GitHub number space) keeps
 /// the first title and the union of labels.
 pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec<HubIssue> {
@@ -147,6 +165,15 @@ pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec
     }
     out.sort_by_key(|i| i.number);
     out
+}
+
+impl RealGh<'_> {
+    /// Every label defined in `repo`, within `limit` (`atr doctor` uses a
+    /// shorter one than the hub).
+    pub fn repo_labels(&self, repo: &str, limit: Duration) -> Result<Vec<String>> {
+        let out = self.run_for(repo, &gh_label_list_args(repo), limit)?;
+        parse_label_names(&out).context("parse gh label list")
+    }
 }
 
 impl GhApi for RealGh<'_> {
@@ -213,6 +240,10 @@ impl GhApi for RealGh<'_> {
             args.push(remove.join(","));
         }
         self.run(repo, &args).map(|_| ())
+    }
+
+    fn labels(&self, repo: &str) -> Result<Vec<String>> {
+        self.repo_labels(repo, Duration::from_secs(60))
     }
 
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()> {

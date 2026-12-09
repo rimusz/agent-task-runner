@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use std::sync::Mutex;
 
+mod ack_prior;
 mod closed;
 mod delivery;
 mod reasons;
@@ -561,6 +562,9 @@ struct MockGh {
     state_calls: Mutex<Vec<i64>>,
     /// GitHub does not answer `state`.
     fail_state: Mutex<bool>,
+    /// The labels defined in the repo (`gh label list`). `None`: the list
+    /// cannot be read. When set, adding a label not in it fails like `gh`.
+    repo_labels: Mutex<Option<Vec<String>>>,
 }
 
 impl MockGh {
@@ -683,6 +687,14 @@ impl GhApi for MockGh {
         if *self.fail_edit.lock().unwrap() {
             anyhow::bail!("boom");
         }
+        if let Some(have) = self.repo_labels.lock().unwrap().as_ref() {
+            if let Some(a) = add
+                .iter()
+                .find(|a| !have.iter().any(|h| h.eq_ignore_ascii_case(a)))
+            {
+                anyhow::bail!("failed to update issue {n}: '{a}' not found");
+            }
+        }
         self.edits
             .lock()
             .unwrap()
@@ -704,6 +716,13 @@ impl GhApi for MockGh {
     fn comment(&self, _: &str, _: i64, body: &str) -> Result<()> {
         self.comments.lock().unwrap().push(body.into());
         Ok(())
+    }
+
+    fn labels(&self, _: &str) -> Result<Vec<String>> {
+        match self.repo_labels.lock().unwrap().as_ref() {
+            Some(l) => Ok(l.clone()),
+            None => anyhow::bail!("gh label list failed"),
+        }
     }
 }
 
@@ -2148,6 +2167,93 @@ fn unacked_remote_lane_is_reassigned_after_the_ack_timeout() {
         .find(|l| l.lane == "android")
         .unwrap();
     assert_eq!((a.worker.as_str(), a.tries), ("mini", 1));
+}
+
+/// #369: a worker whose label does not exist in the GitHub repo is never
+/// given a lane there (GitHub would refuse the edit), and an ack-timeout move
+/// goes to the next worker instead of failing on it.
+#[test]
+fn a_worker_whose_label_is_missing_in_the_repo_is_skipped_for_placement_and_moves() {
+    // rsmbp comes first and has no load, so it would be picked first.
+    let r = rig(r#"
+[[worker]]
+name = "rsmbp"
+status_url = "https://rsmbp.example.ts.net/status"
+"#);
+    r.st.set("rsmbp", Some(status(&[], vec![])));
+    *r.gh.repo_labels.lock().unwrap() = Some(
+        [
+            "atr:go",
+            "atr:code",
+            "atr:mini",
+            "atr:mini:ios",
+            "atr:mini:android",
+            "atr:m1",
+            "atr:m1:ios",
+            "atr:m1:android",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    two_lane_issue(&r, 369);
+    let lanes = r.lanes(369);
+    assert!(
+        lanes.iter().all(|l| l.worker != "rsmbp"),
+        "rsmbp has no label in the repo: {lanes:?}"
+    );
+    let android = lanes.iter().find(|l| l.lane == "android").unwrap();
+    assert_eq!(android.worker, "m1");
+    // mini finishes ios; m1 never acks android.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![task("nixer-app-369-ios", 369, "waiting", "success")],
+        )),
+    );
+    backdate(&r, 369, "android", 400);
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(369)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(
+        (a.worker.as_str(), a.tries, a.state.as_str()),
+        ("mini", 1, "assigned"),
+        "{a:?}"
+    );
+    assert!(r.gh.labels(369).contains(&"atr:mini:android".to_string()));
+    assert!(r
+        .gh
+        .edits
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, add, _)| add.iter().all(|l| !l.starts_with("atr:rsmbp"))));
+
+    // When the label list cannot be read, the hub works as before (the
+    // worker is not skipped on a guess).
+    *r.gh.repo_labels.lock().unwrap() = None;
+    let gap = r.hub().missing_label_gap(REPO, "rsmbp", "atr:rsmbp");
+    assert_eq!(gap, None);
+}
+
+#[test]
+fn missing_label_gap_names_the_label_and_reads_the_list_once_a_tick() {
+    let r = rig("");
+    *r.gh.repo_labels.lock().unwrap() = Some(vec!["ATR:Mini".into()]);
+    let hub = r.hub();
+    assert_eq!(hub.missing_label_gap(REPO, "mini", "atr:mini"), None);
+    assert_eq!(
+        hub.missing_label_gap(REPO, "rsmbp", "atr:rsmbp").as_deref(),
+        Some(format!("label atr:rsmbp does not exist on {REPO}").as_str())
+    );
+    // Same tick: the cached list answers even after GitHub changed.
+    *r.gh.repo_labels.lock().unwrap() = Some(vec!["atr:rsmbp".into()]);
+    assert!(hub.missing_label_gap(REPO, "rsmbp", "atr:rsmbp").is_some());
+    // Next tick reads it again.
+    assert_eq!(r.hub().missing_label_gap(REPO, "rsmbp", "atr:rsmbp"), None);
 }
 
 #[test]
@@ -4147,4 +4253,139 @@ fn a_state_db_that_already_holds_cycles_keeps_adopting_after_an_upgrade() {
         .unwrap()
         .iter()
         .all(|(_, key, _)| key.is_empty()));
+}
+
+/// #369: through the real `gh` wrapper and the stateful fake, `label list`
+/// is the repo's labels, a label it lacks cannot be added, and a repo whose
+/// labels are not known is an error (the hub then checks nothing).
+#[test]
+fn real_gh_lists_repo_labels_and_the_fake_refuses_a_missing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    // A copy keeps the fixture's state (gh-state/ beside it) in the temp dir.
+    let gh = dir.path().join("fake-gh-hub.sh");
+    std::fs::write(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&gh).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&gh, p).unwrap();
+    }
+    let run = |args: &[&str]| {
+        crate::util::retry_exec_busy(|| std::process::Command::new(&gh).args(args).output())
+            .unwrap()
+    };
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+    )
+    .unwrap();
+    let api = RealGh {
+        cfg: &cfg,
+        config_path: &dir.path().join("config.toml"),
+        gh: gh.display().to_string(),
+    };
+    let err = api.labels(REPO).unwrap_err();
+    assert!(format!("{err:#}").contains("no labels seeded"), "{err:#}");
+
+    assert!(run(&["seed", REPO, "410", "atr:go"]).status.success());
+    assert!(run(&["labels", REPO, "atr:go,atr:mini,atr:mini:ios"])
+        .status
+        .success());
+    assert_eq!(
+        api.labels(REPO).unwrap(),
+        vec!["atr:go", "atr:mini", "atr:mini:ios"]
+    );
+    let err = api
+        .edit(REPO, 410, &["atr:rsmbp".into()], &["atr:go".into()])
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("'atr:rsmbp' not found"),
+        "{err:#}"
+    );
+    api.edit(REPO, 410, &["atr:mini".into()], &["atr:go".into()])
+        .unwrap();
+    let issue = api.inspect(REPO, 410).unwrap().unwrap();
+    assert_eq!(issue.labels, vec!["atr:mini"]);
+}
+
+/// #369 review: a worker kept out only by a label the repo lacks needs a
+/// person (`gh label create`), so the wait starts `no worker can take it`,
+/// for coding and for a worker that is also unreachable.
+#[test]
+fn a_wait_on_missing_repo_labels_says_no_worker_can_take_it() {
+    let r = rig("");
+    // The repo has the intake labels only.
+    *r.gh.repo_labels.lock().unwrap() = Some(vec!["atr:go".into(), "atr:code".into()]);
+    r.st.set("m1", None);
+    r.gh.issue(REPO, 3691, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
+    let reason = st["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#3691"))
+        .unwrap_or_else(|| panic!("no wait in {st}"))["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        reason,
+        format!(
+            "no worker can take it (mini: label atr:mini does not exist on {REPO}; \
+             m1: label atr:m1 does not exist on {REPO})"
+        )
+    );
+
+    // A proof: both lane labels of both workers are missing.
+    r.gh.issue(REPO, 3692, &["atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
+    let reason = st["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#3692"))
+        .unwrap_or_else(|| panic!("no wait in {st}"))["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.starts_with("no worker can take it ("), "{reason}");
+    assert!(
+        reason.contains(&format!(
+            "labels atr:mini:ios and atr:mini:android do not exist on {REPO}"
+        )),
+        "{reason}"
+    );
+}
+
+#[test]
+fn both_gaps_joins_two_missing_lane_labels() {
+    assert_eq!(
+        placement::both_gaps(
+            "label atr:m1:ios does not exist on o/r",
+            "label atr:m1:android does not exist on o/r"
+        ),
+        "labels atr:m1:ios and atr:m1:android do not exist on o/r"
+    );
+    assert_eq!(
+        placement::both_gaps(
+            "does not watch atr:m1:ios on o/r",
+            "does not watch atr:m1:android on o/r"
+        ),
+        "does not watch atr:m1:ios or atr:m1:android on o/r"
+    );
+    // Different kinds of gap: the first is said.
+    assert_eq!(
+        placement::both_gaps(
+            "does not watch atr:m1:ios on o/r",
+            "label atr:m1:android does not exist on o/r"
+        ),
+        "does not watch atr:m1:ios on o/r"
+    );
 }
