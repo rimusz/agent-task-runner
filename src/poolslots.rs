@@ -236,6 +236,9 @@ impl Released {
             )),
             None => out.push_str("nothing to save: the tree had no undelivered work\n"),
         }
+        out.push_str(
+            "the files stay in the tree until the next task takes the slot (it saves leftovers before its reset)\n",
+        );
         out
     }
 }
@@ -244,9 +247,10 @@ impl Released {
 /// slot path, or a `<provider>-<n>` name when only one repo has it).
 ///
 /// Safe by construction: only a `waiting` / `needs_attention` holder with no
-/// live run is released, and its work is saved under `refs/atr/leftover/...`
-/// before the tree is cleaned. The task keeps its status and history; it just
-/// no longer points at the tree.
+/// live run is released, its work is saved under `refs/atr/leftover/...`,
+/// and its files are left in the tree (the next task on the slot saves and
+/// resets it as usual). The task keeps its status and history; it just no
+/// longer points at the tree.
 pub fn release(shared: &Shared, target: &str) -> Result<Released> {
     let views = list(&shared.db)?;
     let matches: Vec<&SlotView> = views
@@ -281,36 +285,28 @@ pub fn release(shared: &Shared, target: &str) -> Result<Released> {
     release_holder(shared, &v.holder, &v.name)
 }
 
-/// Save the work of a parked `holder`, clean its tree and free the slot: the
-/// one release path of `atr slots release` and the automatic release.
+/// Save the work of a parked `holder` and free its slot, files untouched:
+/// the one release path of `atr slots release` and the automatic release.
 fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Released> {
     let task = holder.task.as_str();
     let path = Path::new(&holder.path);
-    // The scheduler allocates and prepares a pool tree only under the shared
-    // side of this gate, so while it is held nobody else touches the tree.
+    // Not at the same time as the scheduler preparing a pool tree (git in
+    // the same tree).
     let _gate = crate::worktree::tree_gate_exclusive();
-    // Save first: it changes nothing in the tree.
+    // Save a copy of the work, then give up the slot in the state db. The
+    // tree itself is never touched here (#364): a follow-up that claims the
+    // task at any moment finds its files as they were, and the next task
+    // that takes the slot saves leftovers and resets it the normal way.
     let saved = crate::worktree::save_slot_work(path, task)?;
-    let moved_on = || {
+    let in_flight = crate::util::lock_or_recover(&shared.inflight).contains_key(task);
+    if in_flight || !shared.db.release_parked_slot(task, path)? {
         let kept = saved
             .as_deref()
             .map(|r| format!(" A copy of its work was saved as {r}."))
             .unwrap_or_default();
-        anyhow::anyhow!(
-            "task {task} started again while its slot was being released; it keeps the slot and its tree as they were.{kept}"
-        )
-    };
-    // Give up the slot in the state db before the tree is touched: the
-    // update checks status, tree, live run and waiting follow-ups in one
-    // transaction, and a task that moved on keeps its files.
-    let in_flight = crate::util::lock_or_recover(&shared.inflight).contains_key(task);
-    if in_flight || !shared.db.release_parked_slot(task, path)? {
-        return Err(moved_on());
-    }
-    if let Err(e) = crate::worktree::clean_slot_tree(path) {
-        // The slot is free; the next task on it saves leftovers before its
-        // reset, and the work is already saved above.
-        tracing::warn!(task = %task, slot = %holder.path, "released slot not cleaned: {e:#}");
+        bail!(
+            "task {task} started again while its slot was being released; it keeps the slot.{kept}"
+        );
     }
     tracing::info!(
         task = %task,

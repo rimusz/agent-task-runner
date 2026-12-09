@@ -223,8 +223,10 @@ A finished task (`idle` or `needs_attention`) whose pool tree still has
 undelivered work keeps its slot (#183). Once the task has rested this long,
 atr releases the slot by itself, the same way `atr slots release <task>`
 does: the uncommitted and unpushed work is saved under
-`refs/atr/leftover/<slot>-<unix-ts>` first, the tree is cleaned, and the task
-keeps its status and history (#364). The check runs once a minute in
+`refs/atr/leftover/<slot>-<unix-ts>`, the slot is freed, and the task keeps
+its status and history (#364). The tree's files are never touched by the
+release: a follow-up of that task takes the slot back as it is, and another
+task saves leftovers before its usual reset. The check runs once a minute in
 `atr serve` (worker role). A running task, a queued one, a task with a live
 run (an open session turn), and TUI and Telegram assistant sessions are never
 released. Default `24h`; `off` (or `0s`) never releases a slot, and then

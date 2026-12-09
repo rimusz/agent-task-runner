@@ -3350,8 +3350,8 @@ fn slots_release_saves_the_work_and_frees_the_slot() {
     assert!(done.text().contains(&saved), "{}", done.text());
     assert_eq!(
         std::fs::read_to_string(wt.join("README.md")).unwrap(),
-        "test repo\n",
-        "the tree is clean again"
+        "undelivered edit\n",
+        "the release leaves the files; the next task on the slot resets it"
     );
 
     // The task keeps its status and history; it no longer points at the tree.
@@ -3507,7 +3507,8 @@ fn held_slot_past_the_threshold_is_released_with_its_work_saved() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "undelivered edit\n");
     assert_eq!(
         std::fs::read_to_string(wt.join("README.md")).unwrap(),
-        "test repo\n"
+        "undelivered edit\n",
+        "the files stay until the next task takes the slot"
     );
     let holder = shared.db.get_task("gh-1").unwrap().unwrap();
     assert_eq!(
@@ -3641,15 +3642,16 @@ fn auto_release_decision_by_age_and_state() {
     );
 }
 
-/// #364 review: a holder that moves on between the listing and the release
-/// (a follow-up waiting, claimed into flight, or queued) keeps its slot and
-/// its files: the state db gives the slot up first, and the tree is cleaned
-/// only after that succeeded.
+/// #364 review: the release never touches the tree's files, so a follow-up
+/// that arrives at any moment keeps its work. Before the release a task that
+/// moved on keeps its slot; after it, the files are still in the tree and
+/// the task's next turn takes the slot back on its own branch as it is (the
+/// scheduler's `keep_pool_worktree_on`), with no reset.
 #[test]
-fn a_holder_that_moved_on_keeps_its_dirty_tree() {
+fn a_follow_up_around_the_release_keeps_its_tree() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_release_after = \"1h\"\n";
-    let (shared, _repo, wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let (shared, repo, wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
     let dirty = || std::fs::read_to_string(wt.join("README.md")).unwrap();
     let kept = |shared: &Shared| {
         assert_eq!(
@@ -3658,20 +3660,7 @@ fn a_holder_that_moved_on_keeps_its_dirty_tree() {
         );
     };
 
-    // A follow-up is waiting: the listing still says parked.
-    let msg = shared
-        .db
-        .enqueue_message("gh-1", "one more thing", "test")
-        .unwrap();
-    assert!(crate::poolslots::list(&shared.db).unwrap()[0].holder.parked);
-    let err = crate::poolslots::release(&shared, "gh-1").unwrap_err();
-    assert!(err.to_string().contains("keeps the slot"), "{err}");
-    assert!(crate::poolslots::auto_release(&shared, hours_from_now(48)).is_empty());
-    assert_eq!(dirty(), "undelivered edit\n", "files kept");
-    kept(&shared);
-    shared.db.mark_consumed(&[msg], 0).unwrap();
-
-    // Claimed into flight by the scheduler.
+    // Claimed into flight, or queued, before the db is asked: no release.
     crate::util::lock_or_recover(&shared.inflight).insert(
         "gh-1".into(),
         InFlight {
@@ -3682,15 +3671,11 @@ fn a_holder_that_moved_on_keeps_its_dirty_tree() {
             shadow: false,
         },
     );
-    assert!(crate::poolslots::auto_release(&shared, hours_from_now(48)).is_empty());
-    assert_eq!(dirty(), "undelivered edit\n");
-    kept(&shared);
+    let err = crate::poolslots::release(&shared, "gh-1").unwrap_err();
+    assert!(err.to_string().contains("keeps the slot"), "{err}");
     crate::util::lock_or_recover(&shared.inflight).clear();
-
-    // Queued (or running) by the time the db is asked: no release.
     shared.db.set_status("gh-1", "queued").unwrap();
     assert!(!shared.db.release_parked_slot("gh-1", &wt).unwrap());
-    // On another tree: no release either.
     shared.db.set_status("gh-1", "needs_attention").unwrap();
     assert!(!shared
         .db
@@ -3699,10 +3684,29 @@ fn a_holder_that_moved_on_keeps_its_dirty_tree() {
     assert_eq!(dirty(), "undelivered edit\n");
     kept(&shared);
 
-    // Once nothing holds it back, the release goes through.
+    // A follow-up is already waiting when the release runs: it goes through,
+    // and the files stay.
+    shared
+        .db
+        .enqueue_message("gh-1", "open the PR", "test")
+        .unwrap();
     let done = crate::poolslots::auto_release(&shared, hours_from_now(48));
     assert_eq!(done.len(), 1, "{done:?}");
-    assert_eq!(dirty(), "test repo\n");
+    assert!(done[0].released.saved.is_some());
+    assert_eq!(
+        dirty(),
+        "undelivered edit\n",
+        "the release leaves the files"
+    );
+    let holder = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(holder.worktree, None);
+    assert_eq!(holder.status, "needs_attention");
+
+    // The follow-up's turn gets the slot back on its own branch, kept as is.
+    let branch = worktree::branch_name("atr", "gh-1");
+    assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-1"), Some(0));
+    assert!(worktree::keep_pool_worktree_on(&wt, &branch, None));
+    assert_eq!(dirty(), "undelivered edit\n");
 }
 
 /// #362: a resting task's final message is stored before its status says
@@ -3831,4 +3835,43 @@ fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() 
         .expect("a reason");
     assert!(why.starts_with("providers cooling: claude until "), "{why}");
     assert!(why.contains(", grok until "), "{why}");
+}
+
+/// #364: a Telegram assistant chat never loses its slot; `atr doctor` warns
+/// about a due slot only once serve had time to release it.
+#[test]
+fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
+    use crate::poolslots::{auto_release_decision as decide, AutoRelease};
+    let now = jiff::Timestamp::now();
+    let key = "tg42".to_string();
+    assert!(crate::telegram::is_assistant_key(&key), "{key}");
+    let day = Some(std::time::Duration::from_secs(24 * 3600));
+    let old = Some(now - SignedDuration::from_hours(99));
+    assert_eq!(
+        decide(true, "waiting", &key, old, day, now),
+        AutoRelease::Never
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"24h\"\n";
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut checks = Vec::new();
+    // Due for 5 minutes: serve releases it within a minute; no warning yet.
+    let just_due = jiff::Timestamp::now() + SignedDuration::from_mins(24 * 60 + 5);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, just_due);
+    assert!(checks.is_empty(), "{:?}", checks.first().map(|c| &c.detail));
+    let long_due = jiff::Timestamp::now() + SignedDuration::from_hours(26);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, long_due);
+    assert_eq!(checks.len(), 1);
+    assert!(
+        checks[0].detail.contains("held by gh-1 for 1d 2h"),
+        "{}",
+        checks[0].detail
+    );
+    assert!(checks[0]
+        .hint
+        .as_deref()
+        .unwrap()
+        .contains("held slot auto-release skipped"));
 }

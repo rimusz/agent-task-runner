@@ -521,8 +521,9 @@ a `wait` line in `atr tasks`. (A task behind a `[host]` slot cap such as
 the same two places; that is a different limit, see
 [CONFIG.md](CONFIG.md#host-resource-gate).) `atr slots release <task>` frees a held slot: the
 uncommitted and unpushed work is saved under
-`refs/atr/leftover/<slot>-<unix-ts>` first, then the tree is cleaned. The task
-keeps its status. A slot a live task is using is refused. A slot held longer
+`refs/atr/leftover/<slot>-<unix-ts>` and the slot is freed; the files stay in
+the tree until the next task takes the slot (it saves leftovers before its
+reset). The task keeps its status. A slot a live task is using is refused. A slot held longer
 than `[worktree] held_slot_release_after` (default `24h`) is released the same
 way by `atr serve` itself; `atr status` shows each held slot's age and when
 that happens ([CONFIG.md](CONFIG.md#held-worktree-slots-worktree)). See
