@@ -852,6 +852,29 @@ pub async fn run_with_listen(
         }
     }
 
+    // Commit statuses (#356): the hub's token must be allowed to write them.
+    if cfg.hub.enabled && !cfg.hub.review_labels.is_empty() {
+        let (c2, p2) = (cfg.clone(), config_path.to_path_buf());
+        match tokio::task::spawn_blocking(move || {
+            let mut extra = Vec::new();
+            hub_status_check(&mut extra, &c2, &|repo| {
+                crate::hub::statuses::probe_status_write(&c2, &p2, repo)
+            });
+            extra
+        })
+        .await
+        {
+            Ok(extra) => checks.extend(extra),
+            Err(_) => push(
+                &mut checks,
+                "hub commit statuses",
+                Status::Warn,
+                "check task failed".into(),
+                None,
+            ),
+        }
+    }
+
     // Worker -> hub reports (#211): this worker's last delivery, and on a
     // hub each worker's last heartbeat. Both read from the state db.
     // Nothing is opened (or created) unless this host is a hub or reports to one.
@@ -2960,6 +2983,54 @@ fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
 /// `[hub]` / `[[worker]]` health. Remote workers are read from their
 /// `/status` through `fetch` (injected for tests). A `daytime_only` worker
 /// that is off outside its window is a warning, never a failure.
+/// With `[hub] review_labels` set, the hub writes commit statuses on each
+/// repo it watches (#356). One line per repo: a token that GitHub refuses
+/// is a failure, no answer is a warning.
+fn hub_status_check(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    probe: &dyn Fn(&str) -> crate::hub::statuses::StatusWrite,
+) {
+    use crate::hub::statuses::StatusWrite;
+    if !cfg.hub.enabled || cfg.hub.review_labels.is_empty() {
+        return;
+    }
+    let repos: Vec<String> = cfg
+        .enabled_watch_repos()
+        .into_iter()
+        .filter(|r| cfg.hub_watches(r))
+        .map(|r| r.github.trim().to_string())
+        .collect();
+    for repo in repos {
+        let name = format!("hub commit statuses {repo}");
+        match probe(&repo) {
+            StatusWrite::Yes => push(
+                checks,
+                &name,
+                Status::Ok,
+                "token can write commit statuses".into(),
+                None,
+            ),
+            StatusWrite::No(why) => push(
+                checks,
+                &name,
+                Status::Fail,
+                format!("token cannot write commit statuses: {why}"),
+                Some(
+                    "give the hub's GitHub token Commit statuses: Read and write on this repo (fine-grained PAT), or repo:status (classic)".into(),
+                ),
+            ),
+            StatusWrite::Unknown(why) => push(
+                checks,
+                &name,
+                Status::Warn,
+                format!("could not check: {why}"),
+                None,
+            ),
+        }
+    }
+}
+
 fn hub_check(
     checks: &mut Vec<Check>,
     cfg: &Config,
@@ -3019,7 +3090,7 @@ fn hub_check(
             "hub allowed_workers",
             Status::Warn,
             problems.join("; "),
-            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research; values are [[worker]] names".into()),
+            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research/review; values are [[worker]] names".into()),
         );
     }
     let hm = cfg.display_timezone.now_local_hm();
@@ -4469,6 +4540,30 @@ window = "00:00-00:01"
 "#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn hub_status_check_fails_a_token_that_cannot_write_statuses() {
+        use crate::hub::statuses::StatusWrite;
+        let cfg = hub_cfg("");
+        let mut checks = Vec::new();
+        hub_status_check(&mut checks, &cfg, &|_| panic!("review off: no probe"));
+        assert!(checks.is_empty());
+        let mut cfg = cfg;
+        cfg.hub.review_labels = vec!["atr:review".into()];
+        let mut checks = Vec::new();
+        hub_status_check(&mut checks, &cfg, &|_| {
+            StatusWrite::No("Resource not accessible by personal access token (HTTP 403)".into())
+        });
+        assert!(!checks.is_empty());
+        assert!(
+            checks.iter().all(|c| matches!(c.status, Status::Fail)),
+            "{checks:?}"
+        );
+        assert!(checks[0].name.starts_with("hub commit statuses "));
+        let mut checks = Vec::new();
+        hub_status_check(&mut checks, &cfg, &|_| StatusWrite::Yes);
+        assert!(checks.iter().all(|c| matches!(c.status, Status::Ok)));
     }
 
     #[test]

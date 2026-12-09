@@ -18,6 +18,18 @@ pub(super) struct RawIssue {
     head_sha: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    author: Option<Author>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(super) struct Author {
+    #[serde(default)]
+    login: String,
+}
+
+fn login(a: Option<Author>) -> String {
+    a.map(|a| a.login).unwrap_or_default()
 }
 
 // ------------------------------------------------------------ real world
@@ -60,7 +72,7 @@ impl RealGh<'_> {
 /// not return pull requests (gh 2.103), so intake must ask both and union.
 pub(super) fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
     let fields = if kind == "pr" {
-        "number,title,labels,headRefOid"
+        "number,title,labels,headRefOid,author"
     } else {
         "number,title,labels"
     };
@@ -82,6 +94,7 @@ pub(super) fn parse_hub_issues(raw: &[u8]) -> Result<Vec<HubIssue>> {
             title: r.title,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             head_sha: r.head_sha,
+            author: login(r.author),
         })
         .collect())
 }
@@ -99,6 +112,7 @@ pub(super) fn parse_hub_issue_view(raw: &[u8]) -> Result<Option<HubIssue>> {
         title: r.title,
         labels: r.labels.into_iter().map(|l| l.name).collect(),
         head_sha: r.head_sha,
+        author: login(r.author),
     }))
 }
 
@@ -194,7 +208,7 @@ impl GhApi for RealGh<'_> {
             "--repo",
             repo,
             "--json",
-            "number,title,labels,headRefOid,state",
+            "number,title,labels,headRefOid,state,author",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -261,6 +275,45 @@ impl GhApi for RealGh<'_> {
         .collect();
         self.run(repo, &args).map(|_| ())
     }
+
+    fn set_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()> {
+        self.run(
+            repo,
+            &gh_status_args(repo, sha, context, state, description),
+        )
+        .map(|_| ())
+    }
+}
+
+/// `gh api repos/<repo>/statuses/<sha>` with the state, context and a
+/// description cut to GitHub's 140 characters.
+pub(super) fn gh_status_args(
+    repo: &str,
+    sha: &str,
+    context: &str,
+    state: &str,
+    description: &str,
+) -> Vec<String> {
+    let description: String = description.chars().take(140).collect();
+    vec![
+        "api".into(),
+        "-X".into(),
+        "POST".into(),
+        format!("repos/{repo}/statuses/{sha}"),
+        "-f".into(),
+        format!("state={state}"),
+        "-f".into(),
+        format!("context={context}"),
+        "-f".into(),
+        format!("description={description}"),
+    ]
 }
 
 pub struct RealStatus {

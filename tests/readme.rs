@@ -576,7 +576,7 @@ fn is_hub_table(table: &str) -> bool {
 /// Tables whose keys are the operator's own names (repos, classes), not
 /// settings: only the table itself is compared.
 fn is_free_form(table: &str) -> bool {
-    table == "hub.allowed_workers"
+    table == "hub.allowed_workers" || table == "hub.author_agents"
 }
 
 fn hub_keys(all: BTreeSet<(String, String)>) -> BTreeSet<(String, String)> {

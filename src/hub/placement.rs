@@ -47,7 +47,8 @@ impl Pending {
     pub fn add_kind(&mut self, kind: &str) {
         match kind {
             "proof" => self.proof += 1,
-            "research" => self.research += 1,
+            // A review lane is as light as research (#356).
+            "research" | "review" => self.research += 1,
             _ => self.coding += 1,
         }
     }
@@ -244,7 +245,8 @@ pub fn constrain(
             Err(r) => v.avail = Avail::Blocked(r),
             Ok(p) => {
                 v.headroom = bucket(p.headroom);
-                if matches!(kind, IntakeKind::Proof) {
+                // Proof and review put both lanes on one worker when it fits two.
+                if matches!(kind, IntakeKind::Proof | IntakeKind::Review) {
                     let two = project(
                         &c,
                         cost,
@@ -267,6 +269,7 @@ pub fn kind_str(kind: &IntakeKind) -> &'static str {
         IntakeKind::Coding => "coding",
         IntakeKind::Proof => "proof",
         IntakeKind::Research => "research",
+        IntakeKind::Review => "review",
     }
 }
 
@@ -274,6 +277,7 @@ pub fn kind_from_lane(kind: &str) -> IntakeKind {
     match kind {
         "proof" => IntakeKind::Proof,
         "research" => IntakeKind::Research,
+        "review" => IntakeKind::Review,
         _ => IntakeKind::Coding,
     }
 }
@@ -480,6 +484,29 @@ fn worker_why(v: &WorkerView, kind: &IntakeKind) -> String {
         (_, IntakeKind::Research) => {
             slot_why(v, SlotNeed::Research, 1).unwrap_or_else(|| NOT_CHOSEN.into())
         }
+        // A review takes two lanes: on this worker alone, or with another.
+        (_, IntakeKind::Review) => slot_why(v, SlotNeed::Research, 1)
+            .or_else(|| {
+                slot_why(v, SlotNeed::Research, 2).map(|why| {
+                    format!(
+                        "{}; needs a second worker",
+                        why.replace("one proof lane only", "one review lane only")
+                    )
+                })
+            })
+            .or_else(|| {
+                (!v.fits_two).then(|| {
+                    format!(
+                        "room for one review lane only ({}); needs a second worker",
+                        if v.two_why.is_empty() {
+                            "load"
+                        } else {
+                            v.two_why.as_str()
+                        }
+                    )
+                })
+            })
+            .unwrap_or_else(|| NOT_CHOSEN.into()),
         (_, IntakeKind::Proof) => proof_why(v),
     }
 }

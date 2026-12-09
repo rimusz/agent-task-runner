@@ -6,6 +6,7 @@ mod ack_prior;
 mod closed;
 mod delivery;
 mod reasons;
+mod review;
 mod verdict;
 mod wait_log;
 
@@ -555,6 +556,7 @@ struct MockGh {
     issues: Mutex<Vec<(String, HubIssue)>>,
     edits: Mutex<Vec<Edit>>,
     comments: Mutex<Vec<String>>,
+    statuses: Mutex<Vec<Status>>,
     fail_edit: Mutex<bool>,
     /// Issues GitHub has merged or closed. Anything else is open.
     not_open: Mutex<HashMap<i64, GhState>>,
@@ -576,6 +578,7 @@ impl MockGh {
                 title: format!("issue {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
                 head_sha: String::new(),
+                author: String::new(),
             },
         ));
     }
@@ -588,6 +591,7 @@ impl MockGh {
                 title: format!("pr {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
                 head_sha: head_sha.into(),
+                author: "codex-bot".into(),
             },
         ));
     }
@@ -724,6 +728,48 @@ impl GhApi for MockGh {
             None => anyhow::bail!("gh label list failed"),
         }
     }
+
+    fn set_status(
+        &self,
+        _: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()> {
+        if *self.fail_edit.lock().unwrap() {
+            anyhow::bail!("boom");
+        }
+        self.statuses.lock().unwrap().push(Status {
+            sha: sha.into(),
+            context: context.into(),
+            state: state.into(),
+            description: description.into(),
+        });
+        Ok(())
+    }
+}
+
+/// One commit status the hub set (#356).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Status {
+    sha: String,
+    context: String,
+    state: String,
+    description: String,
+}
+
+impl MockGh {
+    /// The last state of each context on `sha`, like GitHub's combined view.
+    fn status_of(&self, sha: &str, context: &str) -> Option<(String, String)> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.sha == sha && s.context == context)
+            .map(|s| (s.state.clone(), s.description.clone()))
+    }
 }
 
 #[derive(Default)]
@@ -797,6 +843,13 @@ fn rig(hub_extra: &str) -> Rig {
 }
 
 fn new_rig(hub_extra: &str) -> Rig {
+    rig_with_hub(&format!(
+        "intake_labels = [\"atr:go\", \"atr:code\"]\ncoding_labels = [\"atr:code\"]\n{hub_extra}"
+    ))
+}
+
+/// [`new_rig`] with the whole `[hub]` body (after `enabled = true`) given.
+fn rig_with_hub(hub_body: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::parse_config_toml(&format!(
         r#"
@@ -811,9 +864,7 @@ github = "{REPO}"
 label = "atr:mini,atr:mini:ios,atr:mini:android"
 [hub]
 enabled = true
-intake_labels = ["atr:go", "atr:code"]
-coding_labels = ["atr:code"]
-{hub_extra}
+{hub_body}
 [[worker]]
 name = "mini"
 local = true
@@ -1486,6 +1537,7 @@ fn labelled_list_unions_issues_and_pull_requests() {
             title: "pr".into(),
             labels: vec!["atr:test".into(), "owner:nixer".into()],
             head_sha: "abc1234def5678".into(),
+            ..HubIssue::default()
         },
         HubIssue {
             number: 10,
@@ -3001,6 +3053,38 @@ fn placement_counts_unstarted_hub_lanes_and_heavy_caps() {
         matches!(&v[0].avail, Avail::Blocked(r) if r.contains("heavy runs full (2/2)")),
         "{v:?}"
     );
+}
+
+#[test]
+fn unstarted_review_lanes_count_as_research_not_coding() {
+    let hub = hub_cfg("");
+    let w = worker("a", "");
+    let lane = |l: &str| HubLane {
+        repo: REPO.into(),
+        issue: 9,
+        kind: "review".into(),
+        lane: l.into(),
+        worker: "a".into(),
+        state: "assigned".into(),
+        ..HubLane::default()
+    };
+    // 6 of 14 cores busy, heavy cap 2: two lanes counted as coding (+8
+    // cores, 2 heavy) would block a coding claim; as research (+1) it fits.
+    let mut st = status_compute(6.0, 14, 30_000);
+    st["host"]["limits"]["max_heavy"] = json!(2);
+    let lanes = [lane("review-cli"), lane("review-agy")];
+    let mut v = vec![view_for(&w, Some(&st), &lanes, (12, 0))];
+    assert_eq!(v[0].pending.research, 2);
+    assert_eq!(v[0].pending.coding, 0);
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        !matches!(&v[0].avail, Avail::Blocked(r) if r.contains("projected load") || r.contains("heavy")),
+        "{v:?}"
+    );
+    // A review fits two lanes on this host.
+    let mut v = vec![view_for(&w, Some(&st), &[], (12, 0))];
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Review, &hub);
+    assert!(v[0].fits_two, "{v:?}");
 }
 
 #[test]

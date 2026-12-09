@@ -231,3 +231,15 @@ fn a_green_run_ends_the_cycle_by_its_verdict() {
         assert_eq!(state_of(&r, n, "ios").state, lane_state);
     }
 }
+
+/// #356 with #362: a review lane has its own PASS/CHANGES comment and no
+/// proof verdict; a finished review task ends its lane as before.
+#[test]
+fn a_review_lane_is_not_held_to_the_proof_verdict() {
+    assert!(!policy::needs_verdict("review", Some("review-cli")));
+    assert!(!policy::needs_verdict("", Some("review-agy")));
+    assert!(policy::needs_verdict("", Some("ios")));
+    let t = proof("nixer-app-432-review-cli", 432, "waiting", None);
+    let o = outcome(t, Some("review-cli"), "review");
+    assert!(matches!(o, LaneOutcome::Passed(_)), "{o:?}");
+}

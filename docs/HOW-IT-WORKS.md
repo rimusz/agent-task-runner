@@ -36,8 +36,8 @@ each process registers as an owner (pid + start token) and stamps the runs
 it starts. `reap_orphans_at_start` and `reconcile` skip a run whose owner
 is still alive (including a `held` or retry-waiting row); a dead owner is
 still reaped. After a serve restart, `recover_restart_orphans` re-queues a
-task whose in-flight turn died only because serve exited (process gone,
-worktree still present, a run had started) and prepends a recovery note on
+task whose in-flight turn died only because serve exited (process gone, or
+exited and not yet collected, worktree still present, a run had started) and prepends a recovery note on
 the next resume. That restart counts as the one automatic re-queue:
 `[selfheal]` then marks a second death `needs_attention` instead of looping.
 A missing worktree or a dead PID with no prior resume is re-queued once
