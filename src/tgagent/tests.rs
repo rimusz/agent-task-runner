@@ -875,3 +875,24 @@ fn shared_brain_never_follows_a_symlink() {
     assert!(e.contains("symlink"), "{e}");
     assert_eq!(fs::read_to_string(&victim).unwrap(), "SECRET-ISH CONTENT\n");
 }
+
+#[test]
+fn topic_notes_survive_a_full_memory_block() {
+    // #381 review: facts and logs that fill `max_inject_chars` must not
+    // push `### Topics` out, also when the facts budget is 0.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    for extra in ["", "facts_inject_chars = 0\n"] {
+        let shared = shared_with(
+            &agent_toml(extra).replace("max_inject_chars = 12000", "max_inject_chars = 3000"),
+        );
+        let cfg = shared.config.read().unwrap().clone();
+        for i in 0..60 {
+            memory::remember(&cfg, &format!("fact {i} {}", "f".repeat(80))).unwrap();
+            memory::append_log(&cfg, &format!("- turn {i} {}", "l".repeat(200))).unwrap();
+        }
+        memory::note(&cfg, "hub", "TOPIC-LINE-KEPT drain first").unwrap();
+        let block = memory::inject_block(&cfg);
+        assert!(block.chars().count() <= 3000, "{}", block.len());
+        assert!(block.contains("TOPIC-LINE-KEPT"), "{extra}: {block}");
+    }
+}

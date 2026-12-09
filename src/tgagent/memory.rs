@@ -239,7 +239,7 @@ pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
     Ok(format!("noted in {topic}.md: {text}"))
 }
 
-/// Topic notes: (topic, lines), newest file first by name order.
+/// Topic notes: (topic, lines), by topic name.
 fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
     let Ok(rd) = fs::read_dir(dir_of(cfg)) else {
         return Vec::new();
@@ -273,7 +273,12 @@ fn topics_block(cfg: &Config, cap: usize) -> String {
 }
 
 fn read_memory(cfg: &Config) -> String {
-    fs::read_to_string(dir_of(cfg).join("MEMORY.md")).unwrap_or_default()
+    let path = dir_of(cfg).join("MEMORY.md");
+    // A planted link is never read into the prompt (#381 review).
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return String::new();
+    }
+    fs::read_to_string(path).unwrap_or_default()
 }
 
 pub fn bullets(text: &str) -> Vec<String> {
@@ -524,7 +529,14 @@ pub fn inject_block(cfg: &Config) -> String {
         String::new()
     };
 
-    let framing = section_framing_chars(has_facts, has_logs, has_context, has_digest);
+    // #381 review: topic notes get their own reserve from the pool and sit
+    // right after the facts, so a full log can never cut them off.
+    let topics = topics_block(cfg, TOPICS_INJECT_CHARS);
+    let topics_section =
+        (!topics.trim().is_empty()).then(|| format!("### Topics\n{}", topics.trim_end()));
+    let topics_reserve = topics_section.as_ref().map_or(0, |t| t.chars().count() + 2);
+    let framing =
+        section_framing_chars(has_facts, has_logs, has_context, has_digest) + topics_reserve;
     let budgets = resolve_budgets(
         mem,
         [has_facts, has_logs, has_context, has_digest],
@@ -540,6 +552,9 @@ pub fn inject_block(cfg: &Config) -> String {
     let mut sections: Vec<String> = Vec::new();
     if has_facts && budgets.facts > 0 {
         sections.push(truncate_end(&facts_raw, budgets.facts));
+    }
+    if let Some(t) = topics_section {
+        sections.push(t);
     }
     if has_logs && budgets.logs > 0 {
         sections.push(format!(
@@ -557,13 +572,6 @@ pub fn inject_block(cfg: &Config) -> String {
         let digest = compact_digest_from_docs(&digest_docs, budgets.digest);
         if !digest.is_empty() {
             sections.push(format!("### Context digest\n{digest}"));
-        }
-    }
-
-    if has_facts {
-        let topics = topics_block(cfg, TOPICS_INJECT_CHARS);
-        if !topics.trim().is_empty() {
-            sections.push(format!("### Topics\n{}", topics.trim_end()));
         }
     }
 

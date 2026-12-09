@@ -274,3 +274,94 @@ async fn default_order_fails_over_when_grok_is_limited() {
     let providers: Vec<String> = runs(&h).into_iter().map(|r| r.provider).collect();
     assert_eq!(providers, vec!["grok", "claude"]);
 }
+
+#[tokio::test]
+async fn empty_answer_waits_for_a_cooling_next_provider_instead_of_failing() {
+    // #381 review: grok answers nothing, claude is only cooling: the
+    // question is kept and runs on claude once it is back.
+    let h = harness(
+        &[
+            ("grok", true, "empty_answer"),
+            ("claude", true, "assistant"),
+        ],
+        &["grok", "claude"],
+    )
+    .await;
+    let until = atr::rfc3339::auto(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10));
+    h.shared.db.set_cooldown("claude", &until).unwrap();
+    ask(&h, "hello, what can you do for me");
+    h.wait_until(KEY, 60_000, |h| {
+        let r = runs(h);
+        r.len() == 1
+            && r[0].outcome.as_deref() == Some("empty_reply")
+            && h.shared
+                .db
+                .get_task(KEY)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == "queued")
+    })
+    .await;
+    h.wait_scheduler_pass(KEY).await;
+    let task = h.shared.db.get_task(KEY).unwrap().unwrap();
+    assert_eq!(task.status, "queued", "kept, not failed");
+    assert!(task.tried.as_deref().unwrap_or("").contains("grok"));
+    assert_eq!(runs(&h).len(), 1, "grok is not asked again");
+    let past = atr::rfc3339::auto(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1));
+    h.shared.db.set_cooldown("claude", &past).unwrap();
+    h.shared.kick.notify_waiters();
+    settle(&h, &["waiting"]).await;
+    let all = runs(&h);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].provider, "claude");
+    let asked: Vec<String> = h
+        .shared
+        .db
+        .messages_for_run(all[1].id)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(asked, vec!["hello, what can you do for me".to_string()]);
+}
+
+#[tokio::test]
+async fn after_a_failed_turn_the_next_question_starts_with_grok_again() {
+    // #381 review: a failed turn must not leave `tried` behind.
+    let h = harness(
+        &[
+            ("grok", true, "empty_answer"),
+            ("claude", true, "empty_answer"),
+        ],
+        &["grok", "claude"],
+    )
+    .await;
+    ask(&h, "first");
+    settle(&h, &["failed"]).await;
+    assert_eq!(
+        run_summary(&h)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect::<Vec<_>>(),
+        vec!["grok", "claude"]
+    );
+    assert!(h
+        .shared
+        .db
+        .get_task(KEY)
+        .unwrap()
+        .unwrap()
+        .tried
+        .unwrap_or_default()
+        .is_empty());
+    behave(&h, "grok", "success");
+    ask(&h, "second");
+    settle(&h, &["waiting"]).await;
+    let all = runs(&h);
+    assert_eq!(
+        all.last().unwrap().provider,
+        "grok",
+        "{:?}",
+        run_summary(&h)
+    );
+}

@@ -214,7 +214,12 @@ pub fn run(cmd: &DiagCmd, config_path: &Path, secrets: &[String]) -> String {
         head_chars(&text, MAX_OUTPUT_CHARS)
     };
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let text = crate::github_auth::redact_secrets(&super::sanitize(&text, &refs));
+    // Redact only: `sanitize` would cap at 3500 and blank a prompt-looking text.
+    let mut text = text;
+    for s in refs.iter().filter(|s| s.len() >= 8) {
+        text = text.replace(s, "[redacted]");
+    }
+    let text = crate::github_auth::redact_secrets(&text);
     if text.trim().is_empty() {
         "(no output)".into()
     } else {
