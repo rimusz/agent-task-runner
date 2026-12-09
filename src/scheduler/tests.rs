@@ -1564,6 +1564,41 @@ fn recover_restart_orphans_resumes_once_with_note() {
     assert!(prompt::RESTART_PREAMBLE.contains("git push"));
 }
 
+/// #379: the CLI of a killed `atr serve` dies of its broken pipe on its
+/// own. Until it is collected `kill -0` still finds it and `ps` may no
+/// longer name its command. The next start must neither take it for an
+/// unrelated live process nor leave the task: it resumes it.
+#[test]
+fn a_cli_that_exited_but_is_not_collected_yet_is_resumed_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let wt = dir.path().join("wt");
+    let run = orphaned_running_with_worktree(&shared, "task-zombie", &wt);
+    let mut child = std::process::Command::new("sleep")
+        .arg("120")
+        .spawn()
+        .unwrap();
+    let pid = i64::from(child.id());
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    child.kill().unwrap();
+    // Killed, and not collected by this process (its parent) yet.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reconcile::pid_exited(pid) {
+        assert!(std::time::Instant::now() < end, "the child never exited");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(pid_alive(pid), "the test wants an uncollected process");
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+    let t = shared.db.get_task("task-zombie").unwrap().unwrap();
+    assert_eq!(t.status, "queued", "{}", t.result_text);
+    let runs = shared.db.list_runs(Some("task-zombie")).unwrap();
+    let finished = runs.iter().find(|r| r.id == run).unwrap();
+    assert_eq!(finished.outcome.as_deref(), Some("restarted"));
+    child.wait().unwrap();
+}
+
 #[test]
 fn restart_resume_keeps_its_pool_slot() {
     let dir = tempfile::tempdir().unwrap();
