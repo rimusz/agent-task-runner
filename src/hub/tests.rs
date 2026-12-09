@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use std::sync::Mutex;
 
+mod ack_prior;
 mod closed;
 mod delivery;
 mod reasons;

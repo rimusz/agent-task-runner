@@ -1241,6 +1241,10 @@ fn wording_helpers() {
     );
     assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
     assert_eq!(
+        event_text("ack_prior_outcome", ""),
+        "the machine ran it before this hand-over and has not run it since, so the hub ended it"
+    );
+    assert_eq!(
         event_text("issue_closed", "merged"),
         "no longer open on GitHub; the hub dropped it and woke nobody (merged)"
     );
@@ -2313,4 +2317,24 @@ fn usage_range_picker_has_every_period_and_asks_again() {
     assert!(PAGE.contains("id=\"from\"") && PAGE.contains("id=\"to\""));
     assert!(PAGE.contains("addEventListener(\"change\", setRange)"));
     assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));
+}
+
+/// #363: a lane held on a machine that still has a run of it from before the
+/// hand-over says so, instead of promising a move that will not happen.
+#[test]
+fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 2))
+        .snap("m1", up(status(vec![]), 2));
+    f.lanes = vec![HubLane {
+        detail: "waiting: m1 already had nixer-app-502-ios before this assignment".into(),
+        ..lane(502, "ios", "m1", "assigned", "2026-12-03T10:55:00Z")
+    }];
+    let v = f.build();
+    let w = rows(&v, "waiting");
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(
+        w[0]["reason"],
+        "handed to m1, which is still busy with a run of it from before; only a new run counts"
+    );
 }

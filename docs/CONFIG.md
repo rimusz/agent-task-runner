@@ -1596,7 +1596,7 @@ retry_once = true             # retry a local lane / move a remote lane once
 notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
 listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
-ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off)
+ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off); a worker that already has the lane's task keeps it (#363)
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
 
 [[worker]]
