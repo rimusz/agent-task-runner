@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- `atr submit KEY "message"` works (#371): the message can be the second argument (`-` reads stdin), as well as `--body` or `--body-file`. Two message sources (the argument with a flag, or `--body` with `--body-file`) are refused with an error that names both; before, `--body` silently won over `--body-file`. `atr submit --help` now says what `--body` and `--body-file` send and shows examples.
+
 ## v0.1.80 (2026-12-08)
 
 ### Added
