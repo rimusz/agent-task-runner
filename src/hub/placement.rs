@@ -313,20 +313,31 @@ pub fn with_gap(avail: &Avail, gap: String) -> String {
 /// One reason for a worker that watches neither proof lane label:
 /// `does not watch atr:m1:ios or atr:m1:android on owner/repo` when the two
 /// gaps differ only in the label, else the first (`has no [[repo]] for …`
-/// is the same text for both).
+/// is the same text for both). Two missing GitHub labels (#369) read
+/// `labels atr:m1:ios and atr:m1:android do not exist on owner/repo`.
 pub fn both_gaps(ios: &str, android: &str) -> String {
     const LEAD: &str = "does not watch ";
-    let parts = |s: &str| {
+    let watch = |s: &str| {
         s.strip_prefix(LEAD)
             .and_then(|r| r.split_once(" on "))
             .map(|(label, repo)| (label.to_string(), repo.to_string()))
     };
-    match (parts(ios), parts(android)) {
-        (Some((a, repo)), Some((b, repo_b))) if repo == repo_b && a != b => {
-            format!("{LEAD}{a} or {b} on {repo}")
+    let missing = |s: &str| {
+        s.strip_prefix("label ")
+            .and_then(|r| r.split_once(" does not exist on "))
+            .map(|(label, repo)| (label.to_string(), repo.to_string()))
+    };
+    if let (Some((a, repo)), Some((b, repo_b))) = (watch(ios), watch(android)) {
+        if repo == repo_b && a != b {
+            return format!("{LEAD}{a} or {b} on {repo}");
         }
-        _ => ios.to_string(),
     }
+    if let (Some((a, repo)), Some((b, repo_b))) = (missing(ios), missing(android)) {
+        if repo == repo_b && a != b {
+            return format!("labels {a} and {b} do not exist on {repo}");
+        }
+    }
+    ios.to_string()
 }
 
 /// `0 of 2 free`, with the lanes the hub handed over that the worker has not
@@ -563,11 +574,16 @@ fn needs_a_person(reason: &str) -> bool {
         "GitHub intake off",
         "intake paused",
     ];
-    const STARTS: [&str; 4] = [
+    const STARTS: [&str; 6] = [
         "not allowed for ",
         "has no [[repo]] for ",
         "its [[repo]] for ",
         "does not watch ",
+        // `label atr:<name> does not exist on owner/repo` and the proof form
+        // `labels … and … do not exist on …` (#369): only `gh label create`
+        // ends it.
+        "label ",
+        "labels ",
     ];
     // `draining (does not watch …)`: see [`with_gap`].
     let operator = |r: &str| {
