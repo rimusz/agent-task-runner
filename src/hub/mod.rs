@@ -1662,7 +1662,10 @@ impl Hub<'_> {
                         let (prior_key, prior) =
                             lane_outcome_kind(st, &names, lane.issue, l, None, &lane.kind);
                         match prior_key {
-                            Some(k) => self.on_prior_task(&mut lane, k, prior),
+                            Some(k) => {
+                                let started = task_started(st, &k);
+                                self.on_prior_task(&mut lane, k, prior, started)
+                            }
                             None => (LaneOutcome::Failed(why), FailKind::AckTimeout),
                         }
                     }
@@ -1701,6 +1704,7 @@ impl Hub<'_> {
         lane: &mut HubLane,
         key: String,
         prior: LaneOutcome,
+        started: bool,
     ) -> (LaneOutcome, FailKind) {
         let age = crate::rfc3339::parse(&lane.created)
             .map(|at| jiff::Timestamp::now().duration_since(at).as_secs().max(0))
@@ -1708,6 +1712,19 @@ impl Hub<'_> {
         let worker = lane.worker.clone();
         lane.task_key = key.clone();
         let (decision, event, detail, res) = match prior {
+            // Fail closed: a task already running/held began on an older tree,
+            // and its later pass would be accepted by `finished_at`.
+            LaneOutcome::Pending if started => {
+                let d = format!(
+                    "not run: {worker} already had {key} running before this assignment; its result is not this cycle's and it is not run again"
+                );
+                (
+                    "ended failed: the worker's running task predates this cycle",
+                    "ack_prior_outcome",
+                    d.clone(),
+                    (LaneOutcome::Failed(d), FailKind::PriorOutcome),
+                )
+            }
             LaneOutcome::Pending => (
                 "acked against the worker's existing task",
                 "ack_existing_task",
@@ -2232,4 +2249,18 @@ fn log_resume(db: &Db) {
         issues = issues.len(),
         "hub: started; resuming in-flight lanes from the state db: {list}"
     );
+}
+
+/// True when the worker's task `key` is already `running` or `held`: it
+/// began before this lane's assignment, on whatever tree it had then.
+fn task_started(status: &Value, key: &str) -> bool {
+    status
+        .get("tasks")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|t| t.get("key").and_then(Value::as_str) == Some(key))
+        })
+        .and_then(|t| t.get("status").and_then(Value::as_str))
+        .is_some_and(|s| matches!(s, "running" | "held"))
 }

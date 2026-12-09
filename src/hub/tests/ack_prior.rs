@@ -256,3 +256,21 @@ fn a_live_task_from_before_the_assignment_is_the_ack() {
     r.hub().outcome_tick().unwrap();
     assert_eq!(android(&r, 506).state, "passed");
 }
+
+#[test]
+fn a_running_task_from_before_the_assignment_fails_closed() {
+    let r = rig("");
+    two_lane_issue(&r, 507);
+    backdate(&r, 507, "android", 400);
+    set_m1(
+        &r,
+        507,
+        vec![task_at("nixer-app-507-android", 507, "running", "", 600)],
+    );
+    r.hub().outcome_tick().unwrap();
+    let a = android(&r, 507);
+    assert_eq!(a.state, "failed");
+    assert!(a.detail.starts_with("not run:"), "{}", a.detail);
+    assert!(kinds(&r, 507).contains(&"ack_prior_outcome".to_string()));
+    assert!(!kinds(&r, 507).contains(&"ack_existing_task".to_string()));
+}
