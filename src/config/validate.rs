@@ -143,6 +143,7 @@ pub(super) fn known_field_names() -> Vec<String> {
     for fields in [
         introspect::fields::<RawConfig>(),
         introspect::fields::<RawCache>(),
+        introspect::fields::<RawWorktree>(),
         introspect::fields::<RawTui>(),
         introspect::fields::<RawUi>(),
         introspect::fields::<RawMcp>(),

@@ -286,10 +286,20 @@ To free a held slot:
   A clean tree, or one whose branch is pushed, is free on the next pass.
 - `atr slots release <task>` frees it now and loses nothing. The uncommitted
   and unpushed work is saved as a commit under
-  `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), the
-  tree is cleaned, and the task keeps its status and history but no longer
-  points at the tree. The command prints the ref and how to inspect or restore
+  `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), and
+  the task keeps its status, history and stored tree but no longer holds the
+  slot. The files stay in the tree: the task's next turn prefers that
+  directory and takes it back as it is (also with a detached HEAD) when no
+  other task took the slot meanwhile; if one did, that task saves leftovers
+  before its reset, the released task forgets the directory, and the work is
+  in the ref (#364). The command prints the ref and how to inspect or restore
   it. A slot a live task is using is refused.
+- Wait: past `[worktree] held_slot_release_after` (default `24h` after the
+  task came to rest) atr releases it by itself the same way, work saved first
+  (#364). `atr status` shows each held slot's age and when it is released
+  (`held slot claude-0 (app): nixer-app-359 needs_attention; held 26h 3m;
+  auto-release due now`). With the setting `off`, `atr doctor` warns
+  (`held slot age`) about a slot held longer than 24 hours.
 - `atr cancel <key>` also releases it (the next task saves any uncommitted
   leftovers before reusing the slot).
 - Raising `max_parallel` for the provider adds slots.
