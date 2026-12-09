@@ -85,7 +85,11 @@ async fn a_slot_held_past_the_threshold_is_released_and_its_work_saved() {
 
     let task = h.shared.db.get_task("demo-364").unwrap().unwrap();
     assert_eq!(task.status, rested, "the task keeps its status");
-    assert_eq!(task.worktree, None);
+    assert_eq!(
+        task.worktree.as_deref(),
+        Some(wt.as_str()),
+        "kept as the preferred tree"
+    );
     assert!(atr::poolslots::held(&cfg, &h.shared.db, later)
         .unwrap()
         .is_empty());

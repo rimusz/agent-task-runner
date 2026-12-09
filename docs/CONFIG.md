@@ -225,8 +225,10 @@ atr releases the slot by itself, the same way `atr slots release <task>`
 does: the uncommitted and unpushed work is saved under
 `refs/atr/leftover/<slot>-<unix-ts>`, the slot is freed, and the task keeps
 its status and history (#364). The tree's files are never touched by the
-release: a follow-up of that task takes the slot back as it is, and another
-task saves leftovers before its usual reset. The check runs once a minute in
+release, and the task keeps its stored tree as the directory its next turn
+prefers: a follow-up takes that slot back as it is when it is still free.
+Another task may take the slot meanwhile; it saves leftovers before its usual
+reset, and the work stays in the leftover ref. The check runs once a minute in
 `atr serve` (worker role). A running task, a queued one, a task with a live
 run (an open session turn), and TUI and Telegram assistant sessions are never
 released. Default `24h`; `off` (or `0s`) never releases a slot, and then

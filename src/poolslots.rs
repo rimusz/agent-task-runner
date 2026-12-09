@@ -249,8 +249,8 @@ impl Released {
 /// Safe by construction: only a `waiting` / `needs_attention` holder with no
 /// live run is released, its work is saved under `refs/atr/leftover/...`,
 /// and its files are left in the tree (the next task on the slot saves and
-/// resets it as usual). The task keeps its status and history; it just no
-/// longer points at the tree.
+/// resets it as usual). The task keeps its status, history and stored tree
+/// (the directory its next turn prefers); it just no longer holds the slot.
 pub fn release(shared: &Shared, target: &str) -> Result<Released> {
     let views = list(&shared.db)?;
     let matches: Vec<&SlotView> = views

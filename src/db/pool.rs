@@ -150,9 +150,11 @@ impl Db {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT t.status, t.worktree, t.check_only,
+                &format!(
+                    "SELECT t.status, {HELD_WORKTREE}, t.check_only,
                         (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
-                 FROM tasks t WHERE t.key = ?1",
+                 FROM tasks t WHERE t.key = ?1"
+                ),
                 params![task_key],
                 |r| {
                     Ok((
@@ -277,13 +279,14 @@ impl Db {
             });
         }
         // Parked tasks on a pool path that has no row yet.
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT t.key, t.status, t.worktree, t.check_only,
                     (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
              FROM tasks t
              WHERE t.status IN ('waiting', 'needs_attention')
-               AND t.worktree IS NOT NULL AND t.worktree != ''",
-        )?;
+               AND t.worktree IS NOT NULL AND t.worktree != ''
+               AND NOT {RELEASED}"
+        ))?;
         let parked = stmt
             .query_map([], |r| {
                 Ok((
@@ -344,8 +347,9 @@ impl Db {
     }
 
     /// Operator and automatic release (#212, #364): a parked task gives up
-    /// the pool tree at `path`. Clears its stored worktree and its slot rows
-    /// in one transaction, only while it is still `waiting` /
+    /// the pool tree at `path`. Drops its slot rows and marks the tree
+    /// released (`tasks.worktree` stays, as the directory its next turn
+    /// prefers) in one transaction, only while it is still `waiting` /
     /// `needs_attention` on that tree with no live run. Returns false when
     /// the task moved on meanwhile. The tree's files are left alone.
     pub fn release_parked_slot(&self, task_key: &str, path: &Path) -> Result<bool> {
@@ -366,9 +370,16 @@ impl Db {
             tx.commit()?;
             return Ok(false);
         }
+        // `tasks.worktree` stays: the task's next turn prefers that directory
+        // and takes it back as it is when it is still free. The marker makes
+        // the hold rules ignore it until then.
         tx.execute(
-            "UPDATE tasks SET worktree = NULL WHERE key = ?1",
-            params![task_key],
+            r#"INSERT INTO meta (key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+            params![
+                slot_released_key(task_key),
+                path.to_string_lossy().to_string()
+            ],
         )?;
         tx.execute(
             "DELETE FROM pool_slots WHERE task_key = ?1",
@@ -479,9 +490,11 @@ fn pool_slot_hold(
 ) -> Result<(Hold, String)> {
     let row = conn
         .query_row(
-            "SELECT t.status, t.worktree, t.check_only,
+            &format!(
+                "SELECT t.status, {HELD_WORKTREE}, t.check_only,
                     (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
-             FROM tasks t WHERE t.key = ?1",
+             FROM tasks t WHERE t.key = ?1"
+            ),
             params![task_key],
             |r| {
                 Ok((
@@ -540,6 +553,22 @@ fn status_may_hold_work(status: &str) -> bool {
     matches!(status, "waiting" | "needs_attention")
 }
 
+/// `meta` key that marks a task's stored tree as released (#364): the task
+/// keeps `tasks.worktree` as the directory its next turn prefers, but no
+/// longer holds the slot. The value is that path; a later claim drops it.
+pub(crate) fn slot_released_key(task_key: &str) -> String {
+    format!("slot_released:{task_key}")
+}
+
+/// SQL: the task's stored tree was released (its marker names that tree).
+const RELEASED: &str = "EXISTS (SELECT 1 FROM meta m
+     WHERE m.key = 'slot_released:' || t.key AND m.value = t.worktree)";
+
+/// SQL: the tree a task holds: its stored tree unless that was released.
+const HELD_WORKTREE: &str = "CASE WHEN EXISTS (SELECT 1 FROM meta m
+     WHERE m.key = 'slot_released:' || t.key AND m.value = t.worktree)
+     THEN NULL ELSE t.worktree END";
+
 /// A finished (`waiting`) or `needs_attention` task keeps `path` while its
 /// tree there still has undelivered git work (#183): uncommitted edits or
 /// unpushed commits. Delivered, done, cancelled, failed, clean trees, and
@@ -564,13 +593,14 @@ fn holds_undelivered(
 
 /// Tasks parked on one of `paths` with undelivered work there (#183).
 fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT t.key, t.status, t.worktree, t.check_only,
                 (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
          FROM tasks t
          WHERE t.status IN ('waiting', 'needs_attention')
-           AND t.worktree IS NOT NULL AND t.worktree != ''",
-    )?;
+           AND t.worktree IS NOT NULL AND t.worktree != ''
+           AND NOT {RELEASED}"
+    ))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -664,6 +694,10 @@ fn live_worktrees(conn: &Connection, inflight: &[String]) -> Result<Vec<(String,
 }
 
 fn claim_pool_slot(conn: &Connection, task_key: &str, slot: u32, path: &Path) -> Result<()> {
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![slot_released_key(task_key)],
+    )?;
     let rows = load_pool_slots(conn)?;
     conn.execute(
         "DELETE FROM pool_slots WHERE task_key = ?1",

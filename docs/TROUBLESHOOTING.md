@@ -287,9 +287,11 @@ To free a held slot:
 - `atr slots release <task>` frees it now and loses nothing. The uncommitted
   and unpushed work is saved as a commit under
   `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), and
-  the task keeps its status and history but no longer points at the tree. The
-  files stay in the tree: the task's own next turn takes the slot back as it
-  is, and another task saves leftovers again before its reset (#364). The command prints the ref and how to inspect or restore
+  the task keeps its status, history and stored tree but no longer holds the
+  slot. The files stay in the tree: the task's next turn prefers that
+  directory and takes it back as it is (also with a detached HEAD) when no
+  other task took the slot meanwhile; if one did, that task saves leftovers
+  before its reset and the work is in the ref (#364). The command prints the ref and how to inspect or restore
   it. A slot a live task is using is refused.
 - Wait: past `[worktree] held_slot_release_after` (default `24h` after the
   task came to rest) atr releases it by itself the same way, work saved first

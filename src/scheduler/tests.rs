@@ -3354,10 +3354,11 @@ fn slots_release_saves_the_work_and_frees_the_slot() {
         "the release leaves the files; the next task on the slot resets it"
     );
 
-    // The task keeps its status and history; it no longer points at the tree.
+    // The task keeps its status, history and stored tree (the directory its
+    // next turn prefers); it no longer holds the slot.
     let holder = shared.db.get_task("gh-1").unwrap().unwrap();
     assert_eq!(holder.status, "needs_attention");
-    assert_eq!(holder.worktree, None);
+    assert_eq!(holder.worktree, Some(wt_s.clone()));
     assert!(crate::poolslots::list(&shared.db).unwrap().is_empty());
     let sp = slot_pick(&shared, "gh-2");
     assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("claude"));
@@ -3515,7 +3516,7 @@ fn held_slot_past_the_threshold_is_released_with_its_work_saved() {
         holder.status, "needs_attention",
         "the task keeps its status"
     );
-    assert_eq!(holder.worktree, None);
+    assert_eq!(holder.worktree, Some(wt.display().to_string()));
     assert!(crate::poolslots::held(&cfg, &shared.db, later)
         .unwrap()
         .is_empty());
@@ -3530,7 +3531,7 @@ fn held_slot_past_the_threshold_is_released_with_its_work_saved() {
 fn an_idle_holder_is_released_after_the_threshold_too() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_release_after = \"6h\"\n";
-    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "waiting");
+    let (shared, _repo, wt) = held_slot_fixture(dir.path(), extra, "waiting");
     assert!(crate::poolslots::auto_release(&shared, hours_from_now(5)).is_empty());
     let done = crate::poolslots::auto_release(&shared, hours_from_now(7));
     assert_eq!(done.len(), 1);
@@ -3541,7 +3542,7 @@ fn an_idle_holder_is_released_after_the_threshold_too() {
     );
     let holder = shared.db.get_task("gh-1").unwrap().unwrap();
     assert_eq!(holder.status, "waiting");
-    assert_eq!(holder.worktree, None);
+    assert_eq!(holder.worktree, Some(wt.display().to_string()));
 }
 
 /// #364: never a running task, a live session turn, or with the setting off.
@@ -3699,14 +3700,178 @@ fn a_follow_up_around_the_release_keeps_its_tree() {
         "the release leaves the files"
     );
     let holder = shared.db.get_task("gh-1").unwrap().unwrap();
-    assert_eq!(holder.worktree, None);
+    assert_eq!(holder.worktree, Some(wt.display().to_string()));
     assert_eq!(holder.status, "needs_attention");
 
-    // The follow-up's turn gets the slot back on its own branch, kept as is.
+    // The follow-up's turn prefers its stored tree and keeps it as is.
     let branch = worktree::branch_name("atr", "gh-1");
-    assert_eq!(next_slot(&shared, dir.path(), &repo, "gh-1"), Some(0));
-    assert!(worktree::keep_pool_worktree_on(&wt, &branch, None));
+    shared.db.set_status("gh-1", "running").unwrap();
+    let (slot, dest) = prepare_pool_slot(
+        &shared.db,
+        dir.path(),
+        &repo,
+        "claude",
+        "gh-1",
+        Some(&wt),
+        1,
+        &[],
+    )
+    .unwrap()
+    .expect("its slot is free");
+    assert_eq!((slot, dest.as_path()), (0, wt.as_path()));
+    assert!(worktree::keep_pool_worktree_on(
+        &wt,
+        &branch,
+        Some(&wt.display().to_string())
+    ));
     assert_eq!(dirty(), "undelivered edit\n");
+}
+
+/// A pool of two slots for `repo`: `gh-0` running on slot 0, `gh-1` on slot
+/// 1 with an edit and a detached HEAD, resting `needs_attention`.
+fn detached_holder_on_slot_1(
+    shared: &Shared,
+    root: &std::path::Path,
+    repo: &std::path::Path,
+) -> std::path::PathBuf {
+    for (key, want) in [("gh-0", 0), ("gh-1", 1)] {
+        shared
+            .db
+            .upsert_task(key, &repo.display().to_string(), None)
+            .unwrap();
+        shared.db.set_status(key, "running").unwrap();
+        let (slot, _) = prepare_pool_slot(&shared.db, root, repo, "claude", key, None, 2, &[])
+            .unwrap()
+            .expect("free slot");
+        assert_eq!(slot, want);
+        let wt = worktree::acquire_pool_worktree(
+            repo, root, "claude", slot, key, "atr", "main", true, false,
+        )
+        .unwrap();
+        shared
+            .db
+            .set_worktree(key, &wt.display().to_string())
+            .unwrap();
+    }
+    let wt1 = worktree::pool_slot_path(root, repo, "claude", 1);
+    git_ok(&wt1, &["checkout", "-q", "--detach"]);
+    std::fs::write(wt1.join("README.md"), "undelivered edit\n").unwrap();
+    shared.db.set_status("gh-1", "needs_attention").unwrap();
+    wt1
+}
+
+/// #364 review (4th round): a detached dirty tree on slot 1, slot 0 free,
+/// released; the task's follow-up gets slot 1 back with its files, not the
+/// lowest free slot with a reset.
+#[test]
+fn a_released_detached_tree_on_a_higher_slot_comes_back_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shared = Shared::from_config(root.join("c.toml"), slot_cfg(root, "")).unwrap();
+    let repo = root.join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    let wt1 = detached_holder_on_slot_1(&shared, root, &repo);
+    shared.db.set_status("gh-0", "done").unwrap();
+
+    let done = crate::poolslots::release(&shared, "gh-1").unwrap();
+    assert_eq!(done.slot, "claude-1");
+    assert!(done.saved.is_some());
+    let task = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(task.worktree, Some(wt1.display().to_string()));
+    assert!(crate::poolslots::list(&shared.db).unwrap().is_empty());
+
+    // The follow-up is claimed: it prefers its stored tree, slot 1.
+    shared.db.set_status("gh-1", "running").unwrap();
+    let existing = task.worktree.clone().unwrap();
+    let (slot, dest) = prepare_pool_slot(
+        &shared.db,
+        root,
+        &repo,
+        "claude",
+        "gh-1",
+        Some(std::path::Path::new(&existing)),
+        2,
+        &[],
+    )
+    .unwrap()
+    .expect("its slot is free");
+    assert_eq!(slot, 1, "not the lowest free slot");
+    let branch = worktree::branch_name("atr", "gh-1");
+    let keep = worktree::keep_pool_worktree_on(&dest, &branch, Some(&existing));
+    assert!(keep, "a detached tree of its own is kept");
+    worktree::acquire_pool_worktree_on(
+        &repo, root, "claude", slot, "gh-1", &branch, "main", !keep, false,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt1.join("README.md")).unwrap(),
+        "undelivered edit\n",
+        "the follow-up finds its files"
+    );
+    assert_eq!(worktree::current_branch(&wt1), None, "still detached");
+}
+
+/// #364 review (4th round): another task took the released slot first. The
+/// work is in the leftover ref, the new holder's tree is never touched by
+/// the released task, and its follow-up waits for a slot.
+#[test]
+fn a_released_slot_another_task_took_is_left_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shared = Shared::from_config(root.join("c.toml"), slot_cfg(root, "")).unwrap();
+    let repo = root.join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    let wt1 = detached_holder_on_slot_1(&shared, root, &repo);
+    let saved = crate::poolslots::release(&shared, "gh-1")
+        .unwrap()
+        .saved
+        .expect("leftover ref");
+
+    // gh-2 starts while gh-0 still runs on slot 0: it gets slot 1.
+    shared
+        .db
+        .upsert_task("gh-2", &repo.display().to_string(), None)
+        .unwrap();
+    shared.db.set_status("gh-2", "running").unwrap();
+    let (slot, _) = prepare_pool_slot(&shared.db, root, &repo, "claude", "gh-2", None, 2, &[])
+        .unwrap()
+        .expect("the released slot is free");
+    assert_eq!(slot, 1);
+    worktree::acquire_pool_worktree(&repo, root, "claude", 1, "gh-2", "atr", "main", true, false)
+        .unwrap();
+    shared
+        .db
+        .set_worktree("gh-2", &wt1.display().to_string())
+        .unwrap();
+    std::fs::write(wt1.join("GH2.md"), "gh-2 work\n").unwrap();
+
+    // gh-1's follow-up: its stored tree is gh-2's now, so it waits.
+    shared.db.set_status("gh-1", "running").unwrap();
+    assert_eq!(
+        prepare_pool_slot(
+            &shared.db,
+            root,
+            &repo,
+            "claude",
+            "gh-1",
+            Some(&wt1),
+            2,
+            &[]
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt1.join("GH2.md")).unwrap(),
+        "gh-2 work\n",
+        "nothing is wiped under the new holder"
+    );
+    let out = std::process::Command::new("git")
+        .args(["show", &format!("{saved}:README.md")])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "undelivered edit\n");
 }
 
 /// #362: a resting task's final message is stored before its status says
