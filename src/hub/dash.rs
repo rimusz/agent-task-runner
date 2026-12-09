@@ -588,9 +588,8 @@ pub fn event_text(kind: &str, detail: &str) -> String {
             with("the machine did not start it in time, so the hub moved it")
         }
         "ack_timeout_released" => with("no machine started it in time; the hub gave it back"),
-        "ack_existing_task" => with("the machine already had it in progress, so the hub kept it there"),
         "ack_prior_outcome" => with(
-            "the machine had already run it before this hand-over and did not run it again, so the hub ended it",
+            "the machine ran it before this hand-over and has not run it since, so the hub ended it",
         ),
         "lane_moved" => with("it failed and the hub moved it to another machine"),
         "lane_reassigned" => with("moved to another machine on request"),
@@ -1973,7 +1972,6 @@ fn last_event(i: &Input<'_>, when: &When<'_>, repo: &str, issue: i64) -> Option<
                 e.kind.as_str(),
                 "ack_timeout_reassigned"
                     | "ack_timeout_released"
-                    | "ack_existing_task"
                     | "ack_prior_outcome"
                     | "lane_moved"
                     | "lane_reassigned"
@@ -2093,7 +2091,13 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
             "assigned" => {
                 let limit = i.cfg.hub.ack_timeout;
                 let mut reason = format!("handed to {}, not started yet", l.worker);
-                if !limit.is_zero() && !l.intake.is_empty() {
+                // #363: the machine still has a run from before the hand-over.
+                if l.detail.starts_with("waiting: ") {
+                    reason = format!(
+                        "handed to {}, which is still busy with a run of it from before; only a new run counts",
+                        l.worker
+                    );
+                } else if !limit.is_zero() && !l.intake.is_empty() {
                     reason.push_str(&format!(
                         "; the hub moves it if it has not started within {}",
                         span_text(limit.as_secs() as i64)

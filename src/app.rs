@@ -986,6 +986,11 @@ impl Shared {
             if pr.starts_with("http://") || pr.starts_with("https://") {
                 val["pr_url"] = json!(pr);
             }
+            // #363: when the task's latest run started, null when it never
+            // ran. Unlike `updated` (a label poll rewrites it) this never
+            // moves, so the hub can tell a run of its own cycle from one that
+            // began before the lane was handed over.
+            val["run_started_at"] = json!(latest_by_key.get(&t.key).map(|r| r.started.as_str()));
             if matches!(t.status.as_str(), "waiting" | "done") {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
@@ -4038,6 +4043,22 @@ status_url = "http://127.0.0.1:1/status"
             assert!(t.get("cost_usd").is_none(), "{t}");
             assert!(t.get("elapsed_s").is_none(), "{t}");
         }
+        // #363: `tasks[].run_started_at` is the start of the latest run (not
+        // an earlier one), null for a task that never ran.
+        let row = |key: &str| {
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["key"] == key)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("done-full")["run_started_at"], "2026-12-03T09:00:00Z");
+        assert!(row("done-norun")["run_started_at"].is_null());
+        // Queued again after a run: that run's start, which the hub reads as
+        // older than any lane handed over since.
+        assert!(row("queued-1")["run_started_at"].is_string());
         std::mem::forget(dir);
     }
 }

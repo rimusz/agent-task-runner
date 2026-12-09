@@ -158,11 +158,6 @@ enum FailKind {
     TaskOrWorker,
     AckTimeout,
     ReassignRequested,
-    /// The ack timed out, but the worker already holds this lane's task in a
-    /// failed state from before the assignment (#363): a re-label does not
-    /// run it again there, and moving it would re-run it elsewhere against
-    /// the same cause. The lane ends with that outcome, no retry, no move.
-    PriorOutcome,
 }
 
 /// The reason the wait memo keeps for an issue whose cycle is still open.
@@ -1663,8 +1658,7 @@ impl Hub<'_> {
                             lane_outcome_kind(st, &names, lane.issue, l, None, &lane.kind);
                         match prior_key {
                             Some(k) => {
-                                let started = task_started(st, &k);
-                                self.on_prior_task(&mut lane, k, prior, started)
+                                return self.on_prior_task(lane, k, prior).map(|()| None);
                             }
                             None => (LaneOutcome::Failed(why), FailKind::AckTimeout),
                         }
@@ -1689,87 +1683,69 @@ impl Hub<'_> {
         Ok(None)
     }
 
-    /// The ack timed out, but the worker shows this lane's task from before
-    /// the assignment (#363): `/status` hides a task that last moved before
-    /// the lane's `created`, and a re-label does not run a finished task
-    /// again. The lane is never moved off a worker that has the task:
-    /// - still live (queued, running, held, a retry pending): acked against it;
-    /// - failed: the lane ends failed with that reason (no retry, no move);
-    /// - passed: the lane also ends failed (`not run: …`, no retry, no move).
-    ///   An earlier pass is never this cycle's result: a new head commit
-    ///   supersedes a cycle, and the worker does not run its task again for
-    ///   it, so passing here would close the new cycle green with no run.
-    fn on_prior_task(
-        &self,
-        lane: &mut HubLane,
-        key: String,
-        prior: LaneOutcome,
-        started: bool,
-    ) -> (LaneOutcome, FailKind) {
-        let age = crate::rfc3339::parse(&lane.created)
+    /// The ack timed out, but the worker holds this lane's task from a run
+    /// that started before the assignment (#363). The cutoff hides such a run
+    /// (`policy::cycle_time`), and a re-label does not run a task again (only
+    /// a comment or `atr retry` does), so a move would re-run it elsewhere
+    /// against the same cause. The lane is never moved or released here:
+    /// - the task is still live (queued, running, held, a retry pending): the
+    ///   lane waits on that worker. A run that starts now is this cycle's and
+    ///   ends the lane as usual; the old run's own end comes back here;
+    /// - the task rests (whatever its result): the lane ends `failed`, not run
+    ///   in this cycle, with no retry and no move. Never `passed`: an earlier
+    ///   run is not this cycle's result (a new head commit supersedes a cycle
+    ///   and the worker does not run its finished task again for it).
+    fn on_prior_task(&self, mut lane: HubLane, key: String, prior: LaneOutcome) -> Result<()> {
+        let worker = lane.worker.clone();
+        let waited = crate::rfc3339::parse(&lane.created)
             .map(|at| jiff::Timestamp::now().duration_since(at).as_secs().max(0))
             .unwrap_or(0);
-        let worker = lane.worker.clone();
-        lane.task_key = key.clone();
-        let (decision, event, detail, res) = match prior {
-            // Fail closed: a task already running/held began on an older tree,
-            // and its later pass would be accepted by `finished_at`.
-            LaneOutcome::Pending if started => {
-                let d = format!(
-                    "not run: {worker} already had {key} running before this assignment; its result is not this cycle's and it is not run again"
+        let earlier = match prior {
+            LaneOutcome::Pending => {
+                let detail = format!(
+                    "waiting: {worker} already had {key} before this assignment and it has not ended; only a run that starts after the assignment counts"
                 );
-                (
-                    "ended failed: the worker's running task predates this cycle",
-                    "ack_prior_outcome",
-                    d.clone(),
-                    (LaneOutcome::Failed(d), FailKind::PriorOutcome),
-                )
+                if lane.detail != detail {
+                    tracing::info!(
+                        repo = %lane.repo,
+                        issue = lane.issue,
+                        lane = %lane_name(&lane),
+                        worker = %worker,
+                        task = %key,
+                        waited_secs = waited,
+                        "hub: unacked lane not reassigned: the worker still has the task from before the assignment"
+                    );
+                    lane.detail = detail;
+                }
+                // `task_key` stays empty, so the next pass looks again.
+                return self.db.hub_update_lane(&lane);
             }
-            LaneOutcome::Pending => (
-                "acked against the worker's existing task",
-                "ack_existing_task",
-                format!("{worker} already has {key} in flight"),
-                (LaneOutcome::Pending, FailKind::TaskOrWorker),
-            ),
-            LaneOutcome::Failed(why) => {
-                let d = format!(
-                    "ended: {worker} already ended {key} without a pass before this assignment and did not run it again: {why}"
-                );
-                (
-                    "ended with the worker's earlier failure",
-                    "ack_prior_outcome",
-                    d.clone(),
-                    (LaneOutcome::Failed(d), FailKind::PriorOutcome),
-                )
-            }
-            // Fail closed: an earlier pass is not this cycle's result. A new
-            // cycle (a re-label, a new head commit) wants a new run, and a
-            // label does not start one on this worker.
-            LaneOutcome::Passed(d) => {
-                let d = format!(
-                    "not run: {worker} already finished {key} before this assignment and did not run it again (earlier result: {d}); this cycle has no result of its own"
-                );
-                (
-                    "ended failed: the worker's earlier pass is not this cycle's result",
-                    "ack_prior_outcome",
-                    d.clone(),
-                    (LaneOutcome::Failed(d), FailKind::PriorOutcome),
-                )
-            }
+            LaneOutcome::Passed(d) => format!("it passed: {d}"),
+            LaneOutcome::Failed(why) => format!("it ended without a pass: {why}"),
         };
+        lane.task_key = key.clone();
+        lane.state = "failed".into();
+        lane.detail = format!(
+            "not run in this cycle: {worker} ran {key} before this assignment and has not run it since ({earlier}); comment on the issue or `atr retry {key}` on {worker} to run it again"
+        );
+        self.db.hub_update_lane(&lane)?;
         tracing::info!(
             repo = %lane.repo,
             issue = lane.issue,
-            lane = %lane_name(lane),
+            lane = %lane_name(&lane),
             worker = %worker,
             task = %key,
-            waited_secs = age,
-            "hub: unacked lane not reassigned: {decision}"
+            waited_secs = waited,
+            "hub: unacked lane not reassigned: ended failed, not run in this cycle"
         );
-        let _ = self
-            .db
-            .hub_record_event(&lane.repo, lane.issue, &lane.lane, event, &detail);
-        res
+        let _ = self.db.hub_record_event(
+            &lane.repo,
+            lane.issue,
+            &lane.lane,
+            "ack_prior_outcome",
+            &lane.detail,
+        );
+        Ok(())
     }
 
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
@@ -1829,11 +1805,6 @@ impl Hub<'_> {
             return Ok(());
         }
         let observed = lane.intake.is_empty();
-        if fail_kind == FailKind::PriorOutcome {
-            lane.state = "failed".into();
-            lane.detail = why.to_string();
-            return self.db.hub_update_lane(&lane);
-        }
         if fail_kind == FailKind::AckTimeout {
             let prev_worker = lane.worker.clone();
             let prev_label = lane.label.clone();
@@ -2249,18 +2220,4 @@ fn log_resume(db: &Db) {
         issues = issues.len(),
         "hub: started; resuming in-flight lanes from the state db: {list}"
     );
-}
-
-/// True when the worker's task `key` is already `running` or `held`: it
-/// began before this lane's assignment, on whatever tree it had then.
-fn task_started(status: &Value, key: &str) -> bool {
-    status
-        .get("tasks")
-        .and_then(Value::as_array)
-        .and_then(|rows| {
-            rows.iter()
-                .find(|t| t.get("key").and_then(Value::as_str) == Some(key))
-        })
-        .and_then(|t| t.get("status").and_then(Value::as_str))
-        .is_some_and(|s| matches!(s, "running" | "held"))
 }
