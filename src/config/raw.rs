@@ -90,6 +90,9 @@ pub struct RawConfig {
     pub mcp: RawMcp,
     #[serde(default)]
     pub cache: RawCache,
+    /// `[worktree]`: held pool slots (#364).
+    #[serde(default)]
+    pub worktree: RawWorktree,
     /// Optional TUI / ask provider order (bare `atr` / `atr tui` / `atr ask`). Empty = global `[[provider]]`.
     #[serde(default)]
     pub tui: RawTui,
@@ -176,6 +179,16 @@ impl Default for RawCache {
             slot_ignore_untracked: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawWorktree {
+    /// Release a pool slot a finished task (`needs_attention` or idle) holds
+    /// with undelivered work once the task has rested this long, saving the
+    /// work under `refs/atr/leftover/...` first (#364). `off` or `0s` never
+    /// releases one. Absent means `24h`.
+    #[serde(default)]
+    pub held_slot_release_after: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

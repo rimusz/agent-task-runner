@@ -1220,6 +1220,11 @@ impl Shared {
             "selfheal": crate::selfheal::status_json(self),
             "driver": cfg.driver_name(),
             "class_lists": cfg.class_lists_value(),
+            "held_slots": if cfg.cache.worktree_pool {
+                crate::poolslots::held_json(&cfg, &self.db, Timestamp::now())
+            } else {
+                json!([])
+            },
             "planner": cfg.planner.mode.as_str(),
             "review": cfg.review.enabled,
             "cache": cache,
@@ -2181,6 +2186,12 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         out.push('\n');
     }
     out.push_str(&format!("running: {running}\n"));
+    if let Some(held) = v.get("held_slots") {
+        for line in crate::poolslots::held_status_lines(held) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
     if let Some(line) = v
         .get("host")
         .and_then(|h| h.get("line"))

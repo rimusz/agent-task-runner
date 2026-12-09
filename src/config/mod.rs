@@ -67,7 +67,7 @@ pub use raw::{
     RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
     RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource, RawSwarmAwareness,
     RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny,
-    RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo,
+    RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo, RawWorktree,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -404,6 +404,7 @@ pub struct Config {
     pub plugin: PluginConfig,
     pub mcp: McpConfig,
     pub cache: CacheConfig,
+    pub worktree: WorktreeConfig,
     pub tui: TuiConfig,
     /// Explicit `[[source]]` entries. Empty means built-in defaults.
     pub sources: Vec<SourceEntry>,
@@ -466,6 +467,45 @@ pub struct CacheConfig {
     /// Untracked paths (relative to the worktree root) that never count as
     /// undelivered work in a pool slot. Default `.boost`, `.boostgraph`.
     pub slot_ignore_untracked: Vec<String>,
+}
+
+/// `[worktree]` (#364).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeConfig {
+    /// How long a finished task may hold a pool slot with undelivered work
+    /// before atr releases it like `atr slots release`. `None` = never.
+    pub held_slot_release_after: Option<Duration>,
+}
+
+/// The default of `[worktree] held_slot_release_after`, and the age past
+/// which `atr doctor` warns about a held slot while auto-release is off.
+pub const HELD_SLOT_RELEASE_AFTER_DEFAULT: Duration = Duration::from_secs(24 * 3600);
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            held_slot_release_after: Some(HELD_SLOT_RELEASE_AFTER_DEFAULT),
+        }
+    }
+}
+
+/// `held_slot_release_after`: absent = 24h; `off`, `never`, `none`, `0`,
+/// `0s` or empty = never.
+pub(crate) fn parse_held_slot_release_after(raw: Option<&str>) -> Result<Option<Duration>> {
+    let Some(raw) = raw else {
+        return Ok(Some(HELD_SLOT_RELEASE_AFTER_DEFAULT));
+    };
+    let t = raw.trim();
+    if t.is_empty()
+        || matches!(
+            t.to_ascii_lowercase().as_str(),
+            "off" | "never" | "none" | "0"
+        )
+    {
+        return Ok(None);
+    }
+    let d = parse_duration(t).context("[worktree] held_slot_release_after")?;
+    Ok((!d.is_zero()).then_some(d))
 }
 
 #[derive(Debug, Clone)]
@@ -1846,6 +1886,11 @@ impl Config {
                         })
                         .collect(),
                 },
+            },
+            worktree: WorktreeConfig {
+                held_slot_release_after: parse_held_slot_release_after(
+                    raw.worktree.held_slot_release_after.as_deref(),
+                )?,
             },
             tui: TuiConfig {
                 providers: {

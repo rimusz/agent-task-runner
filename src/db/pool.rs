@@ -150,9 +150,11 @@ impl Db {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT t.status, t.worktree, t.check_only,
+                &format!(
+                    "SELECT t.status, {HELD_WORKTREE}, t.check_only,
                         (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
-                 FROM tasks t WHERE t.key = ?1",
+                 FROM tasks t WHERE t.key = ?1"
+                ),
                 params![task_key],
                 |r| {
                     Ok((
@@ -277,13 +279,14 @@ impl Db {
             });
         }
         // Parked tasks on a pool path that has no row yet.
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT t.key, t.status, t.worktree, t.check_only,
                     (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
              FROM tasks t
              WHERE t.status IN ('waiting', 'needs_attention')
-               AND t.worktree IS NOT NULL AND t.worktree != ''",
-        )?;
+               AND t.worktree IS NOT NULL AND t.worktree != ''
+               AND NOT {RELEASED}"
+        ))?;
         let parked = stmt
             .query_map([], |r| {
                 Ok((
@@ -343,30 +346,51 @@ impl Db {
         Ok(out)
     }
 
-    /// Operator release (#212): a parked task gives up the pool tree it
-    /// holds. Clears its stored worktree and its slot rows in one step, only
-    /// while it is still `waiting` / `needs_attention` with no live run.
-    /// Returns false when the task moved on (queued, running) meanwhile.
-    pub fn release_parked_slot(&self, task_key: &str) -> Result<bool> {
+    /// Operator and automatic release (#212, #364): a parked task gives up
+    /// the pool tree at `path`. Drops its slot rows and marks the tree
+    /// released (`tasks.worktree` stays, as the directory its next turn
+    /// prefers) in one transaction, only while it is still `waiting` /
+    /// `needs_attention` on that tree with no live run. Returns false when
+    /// the task moved on meanwhile. The tree's files are left alone.
+    pub fn release_parked_slot(&self, task_key: &str, path: &Path) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT status, worktree FROM tasks WHERE key = ?1",
+                params![task_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        // The stored text itself goes into the marker: the hold rules match
+        // it against `tasks.worktree` with `=`.
+        let stored = row.and_then(|(status, wt)| {
+            wt.filter(|w| {
+                status_may_hold_work(&status) && crate::config::paths_eq(Path::new(w), path)
+            })
+        });
+        let Some(stored) = stored else {
+            tx.commit()?;
+            return Ok(false);
+        };
         if task_open_run_live(&tx, task_key)? {
             tx.commit()?;
             return Ok(false);
         }
-        let n = tx.execute(
-            "UPDATE tasks SET worktree = NULL
-             WHERE key = ?1 AND status IN ('waiting', 'needs_attention')",
+        // `tasks.worktree` stays: the task's next turn prefers that directory
+        // and takes it back as it is when it is still free. The marker makes
+        // the hold rules ignore it until then.
+        tx.execute(
+            r#"INSERT INTO meta (key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+            params![slot_released_key(task_key), stored],
+        )?;
+        tx.execute(
+            "DELETE FROM pool_slots WHERE task_key = ?1",
             params![task_key],
         )?;
-        if n > 0 {
-            tx.execute(
-                "DELETE FROM pool_slots WHERE task_key = ?1",
-                params![task_key],
-            )?;
-        }
         tx.commit()?;
-        Ok(n > 0)
+        Ok(true)
     }
 
     /// Pool slot rows (path, task_key) for cleanup.
@@ -470,9 +494,11 @@ fn pool_slot_hold(
 ) -> Result<(Hold, String)> {
     let row = conn
         .query_row(
-            "SELECT t.status, t.worktree, t.check_only,
+            &format!(
+                "SELECT t.status, {HELD_WORKTREE}, t.check_only,
                     (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
-             FROM tasks t WHERE t.key = ?1",
+             FROM tasks t WHERE t.key = ?1"
+            ),
             params![task_key],
             |r| {
                 Ok((
@@ -531,6 +557,22 @@ fn status_may_hold_work(status: &str) -> bool {
     matches!(status, "waiting" | "needs_attention")
 }
 
+/// `meta` key that marks a task's stored tree as released (#364): the task
+/// keeps `tasks.worktree` as the directory its next turn prefers, but no
+/// longer holds the slot. The value is that path; a later claim drops it.
+pub(crate) fn slot_released_key(task_key: &str) -> String {
+    format!("slot_released:{task_key}")
+}
+
+/// SQL: the task's stored tree was released (its marker names that tree).
+const RELEASED: &str = "EXISTS (SELECT 1 FROM meta m
+     WHERE m.key = 'slot_released:' || t.key AND m.value = t.worktree)";
+
+/// SQL: the tree a task holds: its stored tree unless that was released.
+const HELD_WORKTREE: &str = "CASE WHEN EXISTS (SELECT 1 FROM meta m
+     WHERE m.key = 'slot_released:' || t.key AND m.value = t.worktree)
+     THEN NULL ELSE t.worktree END";
+
 /// A finished (`waiting`) or `needs_attention` task keeps `path` while its
 /// tree there still has undelivered git work (#183): uncommitted edits or
 /// unpushed commits. Delivered, done, cancelled, failed, clean trees, and
@@ -555,13 +597,14 @@ fn holds_undelivered(
 
 /// Tasks parked on one of `paths` with undelivered work there (#183).
 fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT t.key, t.status, t.worktree, t.check_only,
                 (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
          FROM tasks t
          WHERE t.status IN ('waiting', 'needs_attention')
-           AND t.worktree IS NOT NULL AND t.worktree != ''",
-    )?;
+           AND t.worktree IS NOT NULL AND t.worktree != ''
+           AND NOT {RELEASED}"
+    ))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -655,6 +698,35 @@ fn live_worktrees(conn: &Connection, inflight: &[String]) -> Result<Vec<(String,
 }
 
 fn claim_pool_slot(conn: &Connection, task_key: &str, slot: u32, path: &Path) -> Result<()> {
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![slot_released_key(task_key)],
+    )?;
+    // Another task released this tree earlier and kept it as its preferred
+    // directory (#364). Once a different task takes it, that tree is no
+    // longer the one the release left: the earlier task forgets it, so its
+    // next turn is allocated and reset the normal way (its work is in the
+    // leftover ref).
+    let mut stmt = conn.prepare(
+        "SELECT substr(key, length('slot_released:') + 1), value FROM meta
+         WHERE key LIKE 'slot_released:%'",
+    )?;
+    let released = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (key, wt) in released {
+        if key != task_key && crate::config::paths_eq(Path::new(&wt), path) {
+            conn.execute(
+                "UPDATE tasks SET worktree = NULL WHERE key = ?1 AND worktree = ?2",
+                params![key, wt],
+            )?;
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![slot_released_key(&key)],
+            )?;
+        }
+    }
     let rows = load_pool_slots(conn)?;
     conn.execute(
         "DELETE FROM pool_slots WHERE task_key = ?1",
