@@ -769,7 +769,8 @@ by the assistant as an `ATR:` line): atr pulls, appends `- <date> <text>` to
 that file under `subdir`, commits as `atr assistant` and pushes to `branch`;
 on any failure the clone is reset and nothing is left behind. `/brain` shows
 the source (without credentials), commit, last pull and last error;
-`/brain pull` pulls now.
+`/brain pull` starts a pull now (or says one is already running). A
+`subdir` that is a symlink, and links inside the brain, are never read.
 
 `/hosts` (aliases `/hub`, `/swarm`) prints workers, queue and host load with no LLM turn, with the agent on or off. `/whoami` prints
 the name, the chat provider list, and whether memory is on. `/label <repo>
