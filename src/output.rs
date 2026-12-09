@@ -2276,6 +2276,43 @@ cli = "/bin/true"
         );
     }
 
+    /// Review on #357: after a failed edit sent the verdict as a new
+    /// comment, the next finalize on the same head edits that newer comment
+    /// and posts nothing, so failing edits never pile up comments.
+    #[test]
+    fn a_second_finalize_after_a_failed_edit_edits_the_newer_comment() {
+        let (e, sha) = review_env(|sha| {
+            format!(
+                r#"[[{{"id":41,"body":"atr review (cli) {sha}: PASS","user":{{"login":"atr-bot"}}}}]]"#
+            )
+        });
+        let d = e.dir.path().to_path_buf();
+        std::fs::write(d.join("patch-fails"), "").unwrap();
+        finalize(&e.shared, "acme-5-review-cli").unwrap();
+        assert!(gh_calls(&e).contains("issue\ncomment\n5"), "the fallback");
+        // GitHub now lists the fallback too, and edits work again.
+        std::fs::write(
+            d.join("comments.json"),
+            format!(
+                r#"[[{{"id":41,"body":"atr review (cli) {sha}: PASS","user":{{"login":"atr-bot"}}}},{{"id":57,"body":"atr review (cli) {sha}: CHANGES","user":{{"login":"atr-bot"}}}}]]"#
+            ),
+        )
+        .unwrap();
+        std::fs::remove_file(d.join("patch-fails")).unwrap();
+        std::fs::write(&e.gh_log, "").unwrap();
+        finalize(&e.shared, "acme-5-review-cli").unwrap();
+        let calls = gh_calls(&e);
+        assert!(
+            calls.contains("PATCH\nrepos/o/r/issues/comments/57"),
+            "{calls}"
+        );
+        assert!(!calls.contains("comments/41"), "{calls}");
+        assert!(
+            !calls.contains("issue\ncomment"),
+            "no third comment: {calls}"
+        );
+    }
+
     #[test]
     fn a_finished_lane_records_its_verdict_for_the_hub() {
         let e = env();

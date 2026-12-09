@@ -138,7 +138,10 @@ pub fn reviewed_sha(task: &Task) -> Option<String> {
 /// Only a comment written by `me` (the GitHub login of the token that posts
 /// verdicts) is ours to edit: anyone who can comment on the pull request can
 /// write a body that starts the same way. With `me` unknown nothing matches,
-/// so the verdict is posted as a new comment.
+/// so the verdict is posted as a new comment. Of several own comments the
+/// newest (highest id) is the one to edit: after an edit failed and the
+/// verdict went out as a new comment, the next rerun edits that one instead
+/// of failing on the old one again and adding a comment every time.
 pub fn existing_comment(
     comments: &[crate::github::Comment],
     lane: &str,
@@ -149,7 +152,7 @@ pub fn existing_comment(
     let head = comment_head(lane, sha);
     comments
         .iter()
-        .find(|c| {
+        .filter(|c| {
             let mine = c
                 .user
                 .as_ref()
@@ -161,6 +164,7 @@ pub fn existing_comment(
                 .is_some_and(|b| b.trim_start().starts_with(&head))
         })
         .map(|c| c.id)
+        .max()
 }
 
 /// Post (or edit) the verdict comment of a finished review lane task. Does
@@ -499,6 +503,43 @@ mod tests {
         gh.run().unwrap();
         assert!(!gh.patched(), "{:?}", gh.calls.borrow());
         assert_eq!(gh.posted.borrow().len(), 1);
+    }
+
+    /// Review on #357: the newest own comment is edited, so a fallback
+    /// comment posted after a failed edit is the one the next rerun edits,
+    /// and comments do not pile up while edits keep failing.
+    #[test]
+    fn the_newest_own_comment_is_edited() {
+        let comments: Vec<crate::github::Comment> = serde_json::from_str(
+            r#"[{"id":41,"body":"atr review (cli) bbb: PASS","user":{"login":"atr-bot"}},
+                {"id":45,"body":"atr review (cli) bbb: PASS","user":{"login":"mallory"}},
+                {"id":50,"body":"atr review (cli) bbb: CHANGES","user":{"login":"atr-bot"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            existing_comment(&comments, "review-cli", "bbb", ME),
+            Some(50)
+        );
+    }
+
+    const BOTH: &str = r#"[[{"id":41,"body":"atr review (cli) bbb: PASS","user":{"login":"atr-bot"}},{"id":50,"body":"atr review (cli) bbb: CHANGES","user":{"login":"atr-bot"}}]]"#;
+
+    #[test]
+    fn a_rerun_after_a_failed_edit_edits_the_fallback_and_posts_nothing() {
+        let gh = FakeGh::new(Some("atr-bot"), BOTH, true);
+        gh.run().unwrap();
+        let calls = gh.calls.borrow();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("repos/o/r/issues/comments/50")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("comments/41")),
+            "{calls:?}"
+        );
+        assert!(gh.posted.borrow().is_empty());
     }
 
     #[test]
