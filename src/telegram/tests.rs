@@ -1639,6 +1639,27 @@ fn assistant_reply_stalled_says_timed_out() {
 }
 
 #[test]
+fn assistant_reply_without_text_is_not_reported_as_success() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.db.upsert_task("tg42", "/repo", None).unwrap();
+    let run = shared.db.start_run("tg42", "grok", "m").unwrap();
+    let outs = assistant_reply(&shared, "tg42", run, "success");
+    assert!(outs[0].text.contains("without an answer"), "{outs:?}");
+    assert!(outs[0].text.contains("grok"), "{outs:?}");
+    assert_ne!(outs[0].text.trim(), "success");
+}
+
+#[test]
+fn stale_session_detection() {
+    let old = crate::rfc3339::secs(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(7200));
+    let fresh = crate::rfc3339::secs(jiff::Timestamp::now());
+    assert!(assistant::session_is_stale(&old, 3600));
+    assert!(!assistant::session_is_stale(&fresh, 3600));
+    assert!(!assistant::session_is_stale("garbage", 3600));
+}
+
+#[test]
 fn assistant_keys_parse_negative_chat() {
     assert_eq!(assistant_task_key(-100), "tg-100");
     assert_eq!(chat_from_assistant_key("tg-100"), Some(-100));

@@ -137,6 +137,16 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
     handle_assistant(shared, chat, rest, Some(name))
 }
 
+/// A resumed assistant session idle longer than this starts fresh.
+const ASSISTANT_SESSION_MAX_IDLE_SECS: i64 = 3600;
+
+pub(super) fn session_is_stale(updated: &str, max_idle_secs: i64) -> bool {
+    let Some(t) = crate::rfc3339::parse(updated) else {
+        return false;
+    };
+    jiff::Timestamp::now().as_second() - t.as_second() > max_idle_secs
+}
+
 fn assistant_running(shared: &Shared, chat: i64) -> bool {
     let key = assistant_task_key(chat);
     if shared
@@ -419,6 +429,17 @@ pub(super) fn handle_assistant(
         .or_else(|| chat_assistant_provider(shared, chat))
         .or_else(|| crate::scheduler::assistant_provider_now(shared))
         .unwrap_or_default();
+    // A session idle for over an hour is stale (provider cache is gone and
+    // `--resume` of it returned an empty turn): start fresh instead.
+    if shared
+        .db
+        .get_task(&key)
+        .ok()
+        .flatten()
+        .is_some_and(|t| session_is_stale(&t.updated, ASSISTANT_SESSION_MAX_IDLE_SECS))
+    {
+        let _ = shared.db.clear_task_sessions(&key);
+    }
     let existing_sid = if pin.is_empty() {
         None
     } else {
@@ -592,16 +613,29 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         }];
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
-    let raw = crate::handoff::last_assistant_text(&events)
-        .or_else(|| {
-            shared
-                .db
-                .list_runs(Some(key))
-                .ok()
-                .and_then(|runs| runs.into_iter().rev().find(|r| r.id == run_id))
-                .and_then(|r| r.outcome.clone())
-        })
-        .unwrap_or_else(|| "(no assistant text)".into());
+    // An empty answer is never a success: do not fall back to the run's
+    // outcome word ("success") as if it were reply text.
+    let Some(raw) = crate::handoff::last_assistant_text(&events).filter(|t| !t.trim().is_empty())
+    else {
+        let provider = shared
+            .db
+            .list_runs(Some(key))
+            .ok()
+            .and_then(|runs| runs.into_iter().rev().find(|r| r.id == run_id))
+            .map(|r| r.provider)
+            .unwrap_or_else(|| "-".into());
+        return vec![Outgoing {
+            chat_id: chat,
+            text: format!(
+                "The assistant ({provider}) finished without an answer. Send it again, or /new for a fresh chat."
+            ),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        }];
+    };
     let mut cmds = parse_atr_commands(&raw);
     // telegram agent: /remember and /label are driveable only while the agent is on.
     if shared.config.read().unwrap().telegram.agent.enabled {
@@ -640,6 +674,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     outs
 }
 
+fn run_has_reply(shared: &Shared, run_id: i64) -> bool {
+    let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    crate::handoff::last_assistant_text(&events).is_some_and(|t| !t.trim().is_empty())
+}
+
 pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
     if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
         crate::slack::deliver_assistant_result(shared, &channel, key, run_id, outcome);
@@ -659,7 +698,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
             &cfg,
             chat,
             provider.as_deref(),
-            outcome == "success",
+            outcome == "success" && run_has_reply(shared, run_id),
         )
         .map(|(provider, secs)| assistant_footer_html(&provider, secs))
     } else {
@@ -669,7 +708,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
         .into_iter()
         .enumerate()
     {
-        if i == 0 && outcome == "success" {
+        if i == 0 && outcome == "success" && run_has_reply(shared, run_id) {
             send_one_markdown_footer(&cfg, o.chat_id, &o.text, o.markup, footer.as_deref());
         } else {
             send_one(&cfg, o.chat_id, &o.text, o.markup);
