@@ -439,6 +439,8 @@ status_url = "http://127.0.0.1:{dead}/status"
     let ranged = |q: &str| json(&format!("{}/hub.json?{q}", hub.base));
     let v = ranged("period=24h");
     assert!(row(&v, "done", "what", "app #7").is_some(), "{v}");
+    // #366: the page's Failed tab takes the 1 day window for this range.
+    assert_eq!(v["tasks"]["failed_1d"]["total"], 0, "{v}");
     assert_eq!(v["tasks"]["done"]["short"], "24 h", "{v}");
     let v = ranged("period=custom&from=2020-01-01&to=2020-01-31");
     assert!(row(&v, "done", "what", "app #7").is_none(), "{v}");
