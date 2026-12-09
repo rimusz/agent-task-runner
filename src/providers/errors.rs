@@ -118,6 +118,28 @@ pub(super) fn classify_structured_fields(
     None
 }
 
+/// The quota line of a failed CLI's stderr, when it printed one as an error
+/// (#361). agy has no structured error for it: it prints
+/// `error: Individual quota reached. Please upgrade your subscription to
+/// increase your limits. Resets in 1h27m34s.` and exits 3, with nothing on
+/// stdout. Only a line that starts with `error` and says the quota was
+/// reached, exceeded or exhausted (those words next to each other) counts;
+/// the caller reads it only for a CLI that exited non-zero without a
+/// structured error event.
+pub fn stderr_quota_line(stderr: &str) -> Option<&str> {
+    const PHRASES: &[&str] = &[
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "exceeded your quota",
+        "exceeded quota",
+    ];
+    stderr.lines().map(str::trim).find(|line| {
+        let l = line.to_ascii_lowercase();
+        l.starts_with("error") && PHRASES.iter().any(|p| l.contains(p))
+    })
+}
+
 pub fn looks_like_keychain_lock(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     if t.contains("user interaction is not allowed") {

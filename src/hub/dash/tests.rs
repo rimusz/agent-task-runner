@@ -721,7 +721,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
         .as_str()
         .unwrap()
         .ends_with(" · 6 stuck"));
-    for window in ["failed_7d", "failed_30d"] {
+    for window in ["failed_1d", "failed_7d", "failed_30d"] {
         let rows = rows(&v, window);
         let stuck: Vec<&str> = rows
             .iter()
@@ -737,7 +737,12 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
             assert_eq!(stuck.iter().filter(|s| **s == kind).count(), n, "{kind}");
         }
         assert!(rows[6..].iter().all(|r| r.get("stuck").is_none()));
-        assert!(rows.iter().any(|r| r["what"] == "nixer-app #300"));
+        // #366: the 1 day window is exactly the stuck rows here.
+        assert_eq!(
+            rows.iter().any(|r| r["what"] == "nixer-app #300"),
+            window != "failed_1d",
+            "{window}: {rows:?}"
+        );
     }
 }
 
@@ -1236,6 +1241,10 @@ fn wording_helpers() {
     );
     assert_eq!(event_text("brand_new_kind", "x"), "brand new kind (x)");
     assert_eq!(
+        event_text("ack_prior_outcome", ""),
+        "the machine ran it before this hand-over and has not run it since, so the hub ended it"
+    );
+    assert_eq!(
         event_text("issue_closed", "merged"),
         "no longer open on GitHub; the hub dropped it and woke nobody (merged)"
     );
@@ -1276,15 +1285,15 @@ fn page_is_read_only() {
     assert!(!PAGE.to_ascii_lowercase().contains("method:"));
     // One request, a GET for the data. The buttons and the range picker only
     // change the view: the theme, the usage chart/table view, the Work tabs
-    // and their 7/30 day Failed range, a headline line that opens its tab
-    // (#365); the usage range (#338) asks the same GET again with `?period=`
-    // (they never send anything else).
+    // and a headline line that opens its tab (#365); the range picker (#338)
+    // asks the same GET again with `?period=` (they never send anything
+    // else), and also picks the Failed window (#366: no toggle of its own).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
-    assert_eq!(PAGE.matches("<button").count(), 6);
+    assert_eq!(PAGE.matches("<button").count(), 5);
     assert_eq!(PAGE.matches("data-goto=").count(), 1);
     assert_eq!(PAGE.matches("data-tab=").count(), 1);
-    assert_eq!(PAGE.matches("data-days=").count(), 1);
+    assert!(!PAGE.contains("data-days="));
     assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
     // Readable on a phone, light and dark.
@@ -1628,8 +1637,14 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
     ];
     tasks[1]["why"] = json!("stalled");
     let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let w1 = rows(&v, "failed_1d");
     let w7 = rows(&v, "failed_7d");
     let w30 = rows(&v, "failed_30d");
+    // #366: the last 24 hours, the same rows the headline counts as stuck.
+    assert_eq!(w1.len(), 1, "{w1:?}");
+    assert_eq!(w1[0]["what"], "nixer-app #1");
+    assert_eq!(w1[0]["stuck"], "failed in the last 24 hours");
+    assert_eq!(v["tasks"]["failed_1d"]["total"], 1);
     assert_eq!(w7.len(), 2, "{w7:?}");
     assert_eq!(w30.len(), 3, "{w30:?}");
     // Newest first.
@@ -1796,6 +1811,18 @@ const t = {{
 assert.strictEqual(tabLabel(t, "done", "Done", 7), "Done · 7 d");
 assert.strictEqual(tabLabel({{}}, "done", "Done", 7), "Done");
 assert.strictEqual(tabLabel(t, "failed", "Failed", 30), "Failed · 30 d");
+// #366: Failed follows the range picker: 24 h, 7 d, else 30 d.
+assert.deepStrictEqual(["24h", "7d", "30d", "month", "custom"].map(failedDays), [1, 7, 30, 30, 30]);
+const f1 = {{failed_1d: {{total: 1, rows: [row("m1", "codex", "app")]}}, failed_7d: {{total: 2, rows: []}}}};
+assert.strictEqual(tabGroup(f1, "failed", 1).total, 1);
+assert.strictEqual(tabGroup(f1, "failed", 7).total, 2);
+assert.strictEqual(tabGroup(f1, "failed", 3).total, 2);
+assert.strictEqual(tabLabel(f1, "failed", "Failed", 1), "Failed · 24 h");
+assert.strictEqual(emptyText(f1, "failed", 1), "Nothing failed in the last 24 hours.");
+assert.strictEqual(emptyText(f1, "failed", 30), "Nothing failed in the last 30 days.");
+assert.strictEqual(workRows(f1, {{tab: "failed", days: 1, machine: "m1", provider: "", repo: ""}}).length, 1);
+// The stuck drill-down (#365) opens Failed in the 1 day range too.
+assert.strictEqual(startTab({{running: {{total: 0}}, failed_1d: {{total: 1}}}}, [{{tab: "failed"}}], 1), "failed");
 assert.strictEqual(tabLabel(t, "running", "Running", 7), "Running");
 assert.strictEqual(emptyText(t, "done"), "Nothing finished in the chosen range (last 7 days).");
 assert.strictEqual(emptyText({{}}, "done"), "Nothing finished in this range.");
@@ -2290,4 +2317,154 @@ fn usage_range_picker_has_every_period_and_asks_again() {
     assert!(PAGE.contains("id=\"from\"") && PAGE.contains("id=\"to\""));
     assert!(PAGE.contains("addEventListener(\"change\", setRange)"));
     assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));
+}
+
+/// #362: a proof lane that ended green without `VERDICT: PASS` is not
+/// "finished": it is listed with the failures, in words, and so is a hub
+/// lane that ended `not_proven` where no worker row stands for it.
+#[test]
+fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
+    let verdict = |key: &str, issue: i64, v: Value, line: Value| {
+        let mut t = task(key, issue, "waiting", "2026-12-03T10:00:00Z");
+        t["verdict"] = v;
+        t["verdict_line"] = line;
+        t
+    };
+    let not_proven = verdict(
+        "nixer-app-432-ios",
+        432,
+        json!("NOT PROVEN"),
+        json!("VERDICT: NOT PROVEN — the Preview fixtures were not reset"),
+    );
+    let flaky = verdict("nixer-app-433-ios", 433, json!("FLAKY"), Value::Null);
+    let failed = verdict(
+        "nixer-app-434-android",
+        434,
+        json!("FAIL"),
+        json!("VERDICT: FAIL — sign-in crashes"),
+    );
+    let silent = verdict("nixer-app-435-ios", 435, Value::Null, Value::Null);
+    let passed = verdict(
+        "nixer-app-436-ios",
+        436,
+        json!("PASS"),
+        json!("VERDICT: PASS"),
+    );
+    // A coding task carries no verdict field and reads as before.
+    let coding = task("nixer-app-437", 437, "waiting", "2026-12-03T10:00:00Z");
+    let mut f = Fix::new("")
+        .snap(
+            "mini",
+            up(
+                status(vec![not_proven, flaky, failed, silent, passed, coding]),
+                2,
+            ),
+        )
+        .snap("m1", up(status(vec![]), 2));
+    // A lane the hub ended `not_proven` whose task m1 no longer lists.
+    let mut gone = lane(438, "android", "m1", "not_proven", "2026-12-03T10:30:00Z");
+    gone.detail = "VERDICT: NOT PROVEN — emulator never booted".into();
+    f.lanes.push(gone);
+    let v = f.build();
+
+    let failed_rows = rows(&v, "failed_7d");
+    let reason = |what: &str| {
+        failed_rows
+            .iter()
+            .find(|r| r["what"].as_str().is_some_and(|w| w.starts_with(what)))
+            .unwrap_or_else(|| panic!("{what} not in {failed_rows:?}"))["reason"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        reason("nixer-app #432"),
+        "not proven: VERDICT: NOT PROVEN — the Preview fixtures were not reset"
+    );
+    assert_eq!(reason("nixer-app #433"), "not proven: flaky");
+    assert_eq!(
+        reason("nixer-app #434"),
+        "proof failed: VERDICT: FAIL — sign-in crashes"
+    );
+    assert_eq!(
+        reason("nixer-app #435"),
+        "not proven: its last message has no verdict"
+    );
+    let hub_row = failed_rows
+        .iter()
+        .find(|r| r["id"] == "hub/acme/nixer-app#438/android")
+        .unwrap_or_else(|| panic!("{failed_rows:?}"));
+    assert_eq!(
+        hub_row["reason"],
+        "not proven: VERDICT: NOT PROVEN — emulator never booted"
+    );
+
+    let done: Vec<&str> = rows(&v, "done")
+        .iter()
+        .map(|r| r["what"].as_str().unwrap())
+        .collect();
+    assert!(
+        done.iter().any(|w| w.starts_with("nixer-app #436")),
+        "{done:?}"
+    );
+    assert!(
+        done.iter().any(|w| w.starts_with("nixer-app #437")),
+        "{done:?}"
+    );
+    for n in 432..=435 {
+        assert!(
+            !done
+                .iter()
+                .any(|w| w.starts_with(&format!("nixer-app #{n}"))),
+            "{n}: {done:?}"
+        );
+    }
+}
+
+/// #363: a lane held on a machine that still has a run of it from before the
+/// hand-over says so, instead of promising a move that will not happen.
+#[test]
+fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
+    let mut f = Fix::new("")
+        .snap("mini", up(status(vec![]), 2))
+        .snap("m1", up(status(vec![]), 2));
+    f.lanes = vec![HubLane {
+        detail: "waiting: m1 already had nixer-app-502-ios before this assignment".into(),
+        ..lane(502, "ios", "m1", "assigned", "2026-12-03T10:55:00Z")
+    }];
+    let v = f.build();
+    let w = rows(&v, "waiting");
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(
+        w[0]["reason"],
+        "handed to m1, which is still busy with a run of it from before; only a new run counts"
+    );
+}
+
+/// #362: a proof lane that did not pass stays in Failed as long as any
+/// other failure (30 days), not only 7: from day 8 it was in neither list.
+#[test]
+fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
+    let mut old = task("nixer-app-440-ios", 440, "waiting", "2026-11-20T10:00:00Z");
+    old["verdict"] = json!("NOT PROVEN");
+    old["verdict_line"] = json!("VERDICT: NOT PROVEN — no simulator");
+    let mut too_old = task("nixer-app-441-ios", 441, "waiting", "2026-10-20T10:00:00Z");
+    too_old["verdict"] = json!("FLAKY");
+    let v = Fix::new("")
+        .snap("mini", up(status(vec![old, too_old]), 2))
+        .snap("m1", up(status(vec![]), 2))
+        .build();
+    let has = |group: &str, n: i64| {
+        rows(&v, group).iter().any(|r| {
+            r["what"]
+                .as_str()
+                .is_some_and(|w| w.starts_with(&format!("nixer-app #{n}")))
+        })
+    };
+    assert!(has("failed_30d", 440), "{}", v["tasks"]);
+    assert!(!has("failed_7d", 440));
+    assert!(!has("done", 440));
+    // Past 30 days it ages out like any failure, and is still not "finished".
+    assert!(!has("failed_30d", 441));
+    assert!(!has("done", 441));
 }

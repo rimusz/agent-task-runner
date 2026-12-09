@@ -986,9 +986,22 @@ impl Shared {
             if pr.starts_with("http://") || pr.starts_with("https://") {
                 val["pr_url"] = json!(pr);
             }
+            // #363: when the task's latest run started, null when it never
+            // ran. Unlike `updated` (a label poll rewrites it) this never
+            // moves, so the hub can tell a run of its own cycle from one that
+            // began before the lane was handed over.
+            val["run_started_at"] = json!(latest_by_key.get(&t.key).map(|r| r.started.as_str()));
             if matches!(t.status.as_str(), "waiting" | "done") {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
+                }
+                // #362: a proof lane says whether it proved anything on its
+                // last `VERDICT:` line. Null when it wrote none; the hub
+                // passes a proof lane only on `PASS`.
+                if crate::slots::is_proof_lane(&cfg, t) {
+                    let found = crate::lane_verdict::parse(&t.result_text);
+                    val["verdict"] = json!(found.as_ref().map(|(v, _)| v.as_str()));
+                    val["verdict_line"] = json!(found.map(|(_, line)| line));
                 }
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
@@ -1026,6 +1039,19 @@ impl Shared {
                     crate::scheduler::strict_wait_reason(&cfg, &self.db, &inflight, t, &clock)
                 {
                     why = reason;
+                }
+            }
+            // A queued task whose providers are cooling (a quota with a stated
+            // reset, #361) says which and until when, also behind a class list.
+            if why.is_empty() || why.starts_with("waiting on ") {
+                if let Some(reason) =
+                    crate::scheduler::cooldown_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
+                    why = if why.is_empty() {
+                        reason
+                    } else {
+                        format!("{why}; {reason}")
+                    };
                 }
             }
             if why.is_empty() {
@@ -4038,6 +4064,22 @@ status_url = "http://127.0.0.1:1/status"
             assert!(t.get("cost_usd").is_none(), "{t}");
             assert!(t.get("elapsed_s").is_none(), "{t}");
         }
+        // #363: `tasks[].run_started_at` is the start of the latest run (not
+        // an earlier one), null for a task that never ran.
+        let row = |key: &str| {
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["key"] == key)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("done-full")["run_started_at"], "2026-12-03T09:00:00Z");
+        assert!(row("done-norun")["run_started_at"].is_null());
+        // Queued again after a run: that run's start, which the hub reads as
+        // older than any lane handed over since.
+        assert!(row("queued-1")["run_started_at"].is_string());
         std::mem::forget(dir);
     }
 }

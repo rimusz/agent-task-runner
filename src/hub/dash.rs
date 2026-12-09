@@ -30,8 +30,9 @@ pub const REFRESH: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// Failed tasks and hub events older than this leave the main view.
 const RECENT_HOURS: i64 = 24;
-/// The Failed tab reaches back this many days (7, or 30 with the page toggle).
-const FAILED_DAYS: [i64; 2] = [7, 30];
+/// The Failed tab reaches back this many days: the page picks the window by
+/// its range (#366: Last 24 hours 1, Last 7 days 7, anything longer 30).
+const FAILED_DAYS: [i64; 3] = [1, 7, 30];
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
 /// Rows the Done tab sends at most (#345): enough for the filters to work
@@ -588,6 +589,9 @@ pub fn event_text(kind: &str, detail: &str) -> String {
             with("the machine did not start it in time, so the hub moved it")
         }
         "ack_timeout_released" => with("no machine started it in time; the hub gave it back"),
+        "ack_prior_outcome" => with(
+            "the machine ran it before this hand-over and has not run it since, so the hub ended it",
+        ),
         "lane_moved" => with("it failed and the hub moved it to another machine"),
         "lane_reassigned" => with("moved to another machine on request"),
         "cycle_expired" => with("open too long; the hub closed it"),
@@ -959,8 +963,9 @@ pub fn build(i: &Input<'_>) -> Value {
             "running": cap(groups.running),
             "waiting": cap(groups.waiting),
             "held": cap(groups.held),
-            "failed_7d": failed_window(&groups.failed, FAILED_DAYS[0]),
-            "failed_30d": failed_window(&groups.failed, FAILED_DAYS[1]),
+            "failed_1d": failed_window(&groups.failed, FAILED_DAYS[0]),
+            "failed_7d": failed_window(&groups.failed, FAILED_DAYS[1]),
+            "failed_30d": failed_window(&groups.failed, FAILED_DAYS[2]),
             "done": done_window(groups.done, i.range),
         },
         "usage": usage(i, &when),
@@ -1740,6 +1745,34 @@ fn worker_rows(
             ))
         })
         .collect();
+    // #362: a proof lane that ended green without `VERDICT: PASS` did not
+    // pass. Only a row with a `verdict` field (a proof lane on a worker that
+    // reads verdicts) is judged.
+    let proof_miss: HashMap<&str, String> = st
+        .get("tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let verdict = t.get("verdict")?;
+            let key = t.get("key")?.as_str()?;
+            use crate::lane_verdict::Verdict;
+            let word = verdict.as_str().unwrap_or("").trim();
+            let parsed = Verdict::from_word(word);
+            if parsed == Some(Verdict::Pass) {
+                return None;
+            }
+            let line = clip(s(t, "verdict_line"), 160);
+            let reason = match (parsed, line.is_empty()) {
+                _ if word.is_empty() => "not proven: its last message has no verdict".to_string(),
+                (Some(Verdict::Fail), true) => "proof failed".to_string(),
+                (Some(Verdict::Fail), false) => format!("proof failed: {line}"),
+                (_, true) => format!("not proven: {}", word.to_lowercase()),
+                (_, false) => format!("not proven: {line}"),
+            };
+            Some((key, reason))
+        })
+        .collect();
     let name_of = |key: &str| {
         issue_names
             .get(key)
@@ -1775,7 +1808,22 @@ fn worker_rows(
             let status = s(t, "status");
             let why = clip(s(t, "why"), 160);
             let mut recent_failure = false;
+            let missed = (bucket == Bucket::Done)
+                .then(|| proof_miss.get(key))
+                .flatten();
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {
+                // A proof lane that did not pass is listed with the failures.
+                Bucket::Done if missed.is_some() => {
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[2] * 86_400) {
+                        continue;
+                    }
+                    recent_failure = at.is_none_or(|a| when.recent(a));
+                    (
+                        &mut out.failed,
+                        missed.cloned().unwrap_or_default(),
+                        at.map(|a| when.ago(a)).unwrap_or_default(),
+                    )
+                }
                 Bucket::Running => {
                     let since = t
                         .get("elapsed_s")
@@ -1808,7 +1856,7 @@ fn worker_rows(
                     if status == "cancelled" {
                         continue;
                     }
-                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[1] * 86_400) {
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[2] * 86_400) {
                         continue;
                     }
                     recent_failure = at.is_none_or(|a| when.recent(a));
@@ -1975,6 +2023,7 @@ fn last_event(i: &Input<'_>, when: &When<'_>, repo: &str, issue: i64) -> Option<
                 e.kind.as_str(),
                 "ack_timeout_reassigned"
                     | "ack_timeout_released"
+                    | "ack_prior_outcome"
                     | "lane_moved"
                     | "lane_reassigned"
             )
@@ -2094,7 +2143,13 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
             "assigned" => {
                 let limit = i.cfg.hub.ack_timeout;
                 let mut reason = format!("handed to {}, not started yet", l.worker);
-                if !limit.is_zero() && !l.intake.is_empty() {
+                // #363: the machine still has a run from before the hand-over.
+                if l.detail.starts_with("waiting: ") {
+                    reason = format!(
+                        "handed to {}, which is still busy with a run of it from before; only a new run counts",
+                        l.worker
+                    );
+                } else if !limit.is_zero() && !l.intake.is_empty() {
                     reason.push_str(&format!(
                         "; the hub moves it if it has not started within {}",
                         span_text(limit.as_secs() as i64)
@@ -2102,9 +2157,16 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 }
                 out.waiting.push(row(reason, since));
             }
-            "failed" | "expired" if created.is_some_and(|c| when.recent(c)) => {
+            "failed" | "expired" | "not_proven" if created.is_some_and(|c| when.recent(c)) => {
                 let d = l.detail.trim();
-                let (reason, kind) = if d.contains("no ack") {
+                let (reason, kind) = if l.state == super::policy::NOT_PROVEN {
+                    let r = if d.is_empty() {
+                        "not proven".to_string()
+                    } else {
+                        format!("not proven: {}", clip(d, 160))
+                    };
+                    (r, STUCK_FAILED)
+                } else if d.contains("no ack") {
                     (
                         "no machine started it in time; the hub gave it back".to_string(),
                         STUCK_FAILED,

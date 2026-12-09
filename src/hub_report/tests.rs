@@ -936,3 +936,60 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
     );
     assert!(back[1].ends_with("sent 0 kept event(s)"), "{logs}");
 }
+
+/// #362: the `finish` of a proof lane carries its verdict to the hub's log;
+/// any other task and any other kind carries none, and an empty verdict is
+/// not sent at all (an older hub reads the same JSON as before).
+#[test]
+fn a_proof_lane_finish_carries_its_verdict() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    for k in ["nixer-app-7-ios", "nixer-app-7-android", "nixer-app-8"] {
+        s.db.upsert_task(k, "nixer-app", Some(7)).unwrap();
+    }
+    assert!(rep.step(&s, &cfg, &tgt).expect("boot").boot);
+    rep.settle(&s, 0, &Ok(Value::Null));
+
+    let text = [
+        (
+            "nixer-app-7-ios",
+            "Ran the suite.\n**VERDICT: NOT PROVEN** fixtures",
+        ),
+        ("nixer-app-7-android", "Ran the suite; all green."),
+        ("nixer-app-8", "VERDICT: PASS"),
+    ];
+    for (k, t) in text {
+        s.db.set_task_result(k, t, "", None).unwrap();
+        s.db.set_status(k, "waiting").unwrap();
+    }
+    let r = rep.step(&s, &cfg, &tgt).expect("finish events are due");
+    let got: Vec<(&str, &str, &str)> = r
+        .events
+        .iter()
+        .map(|e| (e.kind.as_str(), e.task.as_str(), e.verdict.as_str()))
+        .collect();
+    let want = |k: &str| got.iter().find(|g| g.1 == k).copied().unwrap();
+    assert_eq!(
+        want("nixer-app-7-ios"),
+        ("finish", "nixer-app-7-ios", "NOT PROVEN")
+    );
+    assert_eq!(
+        want("nixer-app-7-android"),
+        ("finish", "nixer-app-7-android", "none")
+    );
+    assert_eq!(want("nixer-app-8"), ("finish", "nixer-app-8", ""));
+    let json = serde_json::to_value(&r.events).unwrap();
+    let plain = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["task"] == "nixer-app-8")
+        .unwrap();
+    assert!(plain.get("verdict").is_none(), "{plain}");
+
+    // The hub takes it.
+    assert_eq!(receive(&s, r).code, 200);
+}

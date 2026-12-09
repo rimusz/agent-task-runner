@@ -170,6 +170,13 @@ fn leftover(worker: &Shared, key: &str, status: &str, outcome: Option<&str>) {
     if let Some(outcome) = outcome {
         let run = worker.db.start_run(key, "claude", "m").unwrap();
         worker.db.finish_run(run, outcome, Some(0)).unwrap();
+        // A proof lane passes only on its own verdict (#362).
+        if outcome == "success" {
+            worker
+                .db
+                .set_task_result(key, "VERDICT: PASS", "", None)
+                .unwrap();
+        }
     }
     worker.db.set_status(key, status).unwrap();
 }

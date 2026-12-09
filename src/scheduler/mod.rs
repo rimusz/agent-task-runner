@@ -40,8 +40,8 @@ pub use dispatch::{
 };
 pub(crate) use pick::pick_driver_fallback;
 pub use pick::{
-    apply_task_model, assistant_provider_now, listed_provider_now, pick_provider, provider_has,
-    provider_skip_reason, slot_wait_reason, strict_wait_reason,
+    apply_task_model, assistant_provider_now, cooldown_wait_reason, listed_provider_now,
+    pick_provider, provider_has, provider_skip_reason, slot_wait_reason, strict_wait_reason,
 };
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
@@ -433,6 +433,11 @@ pub(super) fn finish_waiting(
         // see a resting coding task with nothing said about its tree.
         if !more {
             crate::output::note_undelivered(shared, key);
+            // The turn's final message too (#362): a proof lane's verdict is
+            // read from it the moment the task shows `waiting`, and
+            // `finalize` below stores it only after a `git diff`. The diff
+            // stays the previous one until `finalize` replaces it.
+            store_final_text(shared, key)?;
         }
         shared
             .db
@@ -454,6 +459,18 @@ pub(super) fn finish_waiting(
     );
     maybe_finish_parent(shared, key)?;
     Ok(())
+}
+
+/// Store the task's last agent message as its result, keeping its diff and
+/// pull request as they are (#362).
+fn store_final_text(shared: &Shared, key: &str) -> Result<()> {
+    let Some(task) = shared.db.get_task(key)? else {
+        return Ok(());
+    };
+    let text = crate::output::last_text(shared, key);
+    shared
+        .db
+        .set_task_result(key, &text, &task.result_diff, None)
 }
 
 pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()> {

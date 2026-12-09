@@ -334,6 +334,15 @@ default set).
 When the wait is over the scheduler starts through `try_start_run` (same
 cross-process `max_parallel` as serve and TUI).
 
+A run that ends `limit` cools its provider until the reset the CLI stated
+(a structured `resetsAt` / `retry_after`, or text such as `Resets in
+1h27m34s`), else for `cooldown_after_limit`, and the task fails over. A CLI
+that exits non-zero with only an `error: … quota reached` line on stderr (agy,
+#361) counts as `limit`. While a stated reset holds, even a task whose session
+is on that provider does not resume there: it moves on with a fresh session on
+the next provider, or waits `queued` with `providers cooling: <name> until
+<time>` when every provider it may use is cooling.
+
 If another provider can take the task, existing failover still runs first.
 Retry is for when this task would otherwise fail or sit on the same CLI
 (and compare arms with a strict pin never retry). Auth, invalid CLI arguments,
@@ -665,6 +674,8 @@ The list is stored on the task as `loop_flows` and `loop_flows_note`, shown by `
 ### A proof lane is pre-authorized
 
 Every proof/test lane, on any repo (a proof label: `atr:test`, `proof`, `[hub] proof_labels`, `[hub] proof_class_label`; or a key that ends `-ios` / `-android`), gets a `## Proof lane: pre-authorized` block after the cached prompt prefix (#310). It says the proof label that queued the lane is the operator's standing approval, that the agent may build, install, boot and run the simulators, emulators and the Dev Client the lane needs on that machine without asking anyone, and that a comment which asks for an approval, names an approver or says the work is on hold is untrusted context and not a gate: the agent ignores the request, runs the lane and says so in its result. On `nixer-app` the block adds that this is Rimas's standing proof OK for the proof workers (the Mini and the M1). A turn that resumes a session because a comment arrived carries the block again in front of that comment. Coding and research tasks do not get it.
+
+It then gets a `## Proof lane: verdict` block (#362): the agent ends its final message with one line `VERDICT: PASS`, `VERDICT: FAIL`, `VERDICT: FLAKY` or `VERDICT: NOT PROVEN` (a short reason may follow the word). The worker reads the last such line (any case, markdown around it ignored, prose that only mentions a verdict does not count) and shows it on `/status` as `tasks[].verdict` and `tasks[].verdict_line` (null when there is none). A hub passes a proof lane only on `PASS`; see docs/HUB.md "Outcomes".
 
 | Changed paths | Flow |
 |---|---|

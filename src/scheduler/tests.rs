@@ -300,15 +300,25 @@ fn reported_limit_skips_new_until_reset() {
         .unwrap()
         .unwrap();
     assert_eq!(picked.name, "grok");
+    // A stated reset holds the task whose session is on claude too: resuming
+    // it there would only hit the same limit (#361). A soft quota window
+    // still keeps it (`quota_skips_new_task_but_keeps_existing`).
     let old = db.get_task("old-2").unwrap().unwrap();
     assert_eq!(
         pick_provider(&cfg, &db, &inflight, &old, &clock)
             .unwrap()
             .unwrap()
             .name,
-        "claude"
+        "grok"
     );
     let after = crate::clock::Clock::frozen(reset + SignedDuration::from_mins(1));
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &old, &after)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
     assert_eq!(
         pick_provider(&cfg, &db, &inflight, &new_task, &after)
             .unwrap()
@@ -3426,4 +3436,132 @@ fn resume_branch_is_for_a_task_that_ran_before_and_starts_at_the_base() {
         None,
         "a proof lane starts at the pull request head"
     );
+}
+
+/// #362: a resting task's final message is stored before its status says
+/// `waiting`. A proof lane's verdict is read from it the moment the hub sees
+/// `waiting`; storing it only in `finalize`, after a `git diff`, let the
+/// hub lock the lane `not_proven` on an empty result (or a previous turn's
+/// verdict). A trigger records what a reader would see at that moment.
+#[test]
+fn finish_waiting_stores_the_final_message_before_the_task_shows_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seen_at_waiting (result_text TEXT);
+             CREATE TRIGGER record_waiting AFTER UPDATE OF status ON tasks
+             WHEN NEW.status = 'waiting'
+             BEGIN INSERT INTO seen_at_waiting VALUES (NEW.result_text); END;",
+        )
+        .unwrap();
+    }
+    let key = "demo-7-ios";
+    shared.db.upsert_task(key, "/nonexistent", Some(7)).unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    // A previous turn's verdict is still the stored result.
+    shared
+        .db
+        .set_task_result(key, "VERDICT: PASS", "", None)
+        .unwrap();
+    let run = shared.db.start_run(key, "claude", "m").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "result",
+            &serde_json::json!({"type": "result", "subtype": "success",
+                "result": "Fixtures were not reset.\nVERDICT: NOT PROVEN"})
+            .to_string(),
+        )
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let cfg = shared.config.read().unwrap().clone();
+    finish_waiting(&shared, &cfg, key, "claude", false).unwrap();
+
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    let seen: Vec<String> = conn
+        .prepare("SELECT result_text FROM seen_at_waiting")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].ends_with("VERDICT: NOT PROVEN"), "{seen:?}");
+    let status = shared.status_json();
+    let row = status["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (row["status"].as_str(), row["verdict"].as_str()),
+        (Some("waiting"), Some("NOT PROVEN"))
+    );
+}
+
+#[test]
+fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() {
+    // #361: a task resumed with `--conversation` on agy went straight back to
+    // agy after its quota error. A plain cooldown still lets the session's
+    // own provider resume (transient retries rely on that); a reset the CLI
+    // stated does not.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let inflight = HashMap::new();
+    let clock = crate::clock::Clock::system();
+    let claude = cfg.provider("claude").unwrap();
+
+    let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
+    db.set_cooldown("claude", &until).unwrap();
+    assert_eq!(
+        unavailable(&cfg, claude, &db, &inflight, true, &clock).unwrap(),
+        None
+    );
+    assert_eq!(
+        unavailable(&cfg, claude, &db, &inflight, false, &clock).unwrap(),
+        Some("limit")
+    );
+
+    let reset = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(5254));
+    db.record_limit("claude", Some(&reset), "quota", "{}", &clock.rfc3339())
+        .unwrap();
+    assert_eq!(
+        unavailable(&cfg, claude, &db, &inflight, true, &clock).unwrap(),
+        Some("limit")
+    );
+
+    // The task bound to claude picks grok, with nothing tried yet.
+    db.upsert_task("acme-361", "/repo", None).unwrap();
+    db.set_provider_session("acme-361", Some("claude"), Some("sid-1"))
+        .unwrap();
+    db.set_status("acme-361", "queued").unwrap();
+    let task = db.get_task("acme-361").unwrap().unwrap();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "grok"
+    );
+    assert_eq!(
+        crate::scheduler::cooldown_wait_reason(&cfg, &db, &inflight, &task, &clock),
+        None,
+        "grok can take it now"
+    );
+
+    // With grok cooling too the task waits and says why.
+    db.set_cooldown("grok", &until).unwrap();
+    assert!(pick_provider(&cfg, &db, &inflight, &task, &clock)
+        .unwrap()
+        .is_none());
+    let why = crate::scheduler::cooldown_wait_reason(&cfg, &db, &inflight, &task, &clock)
+        .expect("a reason");
+    assert!(why.starts_with("providers cooling: claude until "), "{why}");
+    assert!(why.contains(", grok until "), "{why}");
 }
