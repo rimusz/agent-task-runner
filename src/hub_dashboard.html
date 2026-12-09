@@ -104,6 +104,8 @@ h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .hero ul { margin: 10px 0 0; padding: 0; list-style: none; }
 .hero li { display: flex; gap: 8px; align-items: baseline; margin: 4px 0; }
 .hero li .mark { font-size: .7rem; width: 1.3em; height: 1.3em; margin: 0; position: relative; top: 1px; }
+.hero button.goto { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
+.hero button.goto:hover { text-decoration-color: var(--ink); }
 
 .machines { display: grid; grid-template-columns: 1fr; gap: 12px; }
 .machine {
@@ -191,6 +193,8 @@ summary:hover { color: var(--ink); }
 .work th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; white-space: nowrap; }
 .work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: anywhere; }
 .work td.nowrap { white-space: nowrap; }
+.work tr.stuck td { background: color-mix(in srgb, var(--critical) 7%, var(--surface)); }
+.work .tag.stuck { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: .78rem; font-weight: 650; color: #fff; background: var(--critical); }
 
 /* Meter list: a name, a bar and a figure per row. The fill carries the level,
    the track is a lighter step of the same colour. */
@@ -336,7 +340,7 @@ function hero(o, lost) {
   return mark(lv) + "<div>" +
     '<p class="headline">' + esc(lost ? "Down" : o.headline) + "</p>" +
     '<p class="summary">' + esc(lost || o.summary) + "</p>" +
-    (probs.length ? "<ul>" + probs.map(p => "<li>" + mark(p.level) + "<span>" + esc(p.text) + "</span></li>").join("") + "</ul>" : "") +
+    (probs.length ? "<ul>" + probs.map(p => "<li>" + mark(p.level) + problemText(p) + "</li>").join("") + "</ul>" : "") +
     "</div>";
 }
 
@@ -505,6 +509,13 @@ function machine(w) {
   return '<section class="card machine ' + lvl + '">' + ident + cap + work + "</section>";
 }
 
+// A problem line that has rows behind it (#365) is a button that opens the
+// Work tab holding them (`tab`); the rows there carry a "stuck" badge.
+function problemText(p) {
+  if (!p.tab || !TABS.some(x => x[0] === p.tab)) return "<span>" + esc(p.text) + "</span>";
+  return '<button type="button" class="goto" data-goto="' + esc(p.tab) + '" title="Show these tasks">' + esc(p.text) + "</button>";
+}
+
 // Work tabs. The tab, the 7/30 day range and the filters are kept between
 // refreshes. The helpers below take the data and a state and return rows, so
 // they hold no page state of their own.
@@ -516,7 +527,7 @@ const TABS = [
   ["failed", "Failed", "Nothing failed in this period."],
   ["done", "Done", "Nothing finished in this range."],
 ];
-const work = {tab: "running", days: 7, machine: "", provider: "", repo: ""};
+const work = {tab: "running", picked: false, days: 7, machine: "", provider: "", repo: ""};
 function tabGroup(t, tab, days) {
   return t[tab === "failed" ? "failed_" + (days === 30 ? 30 : 7) + "d" : tab] || {rows: [], total: 0};
 }
@@ -541,6 +552,17 @@ function matches(r, f) {
 function workRows(t, st) {
   return (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
 }
+// The page opens on Running, or, when nothing runs, on the tab that holds the
+// rows of the first headline problem that has any (#365).
+function startTab(t, problems, days) {
+  if ((tabGroup(t, "running", days).total || 0) > 0) return "running";
+  const p = (problems || []).find(q => q.tab && TABS.some(x => x[0] === q.tab) && (tabGroup(t, q.tab, days).total || 0) > 0);
+  return p ? p.tab : "running";
+}
+// A headline problem opens its tab with no filter, so none of its rows is hidden.
+function goTo(st, tab) {
+  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: ""});
+}
 // END work helpers
 function filterValues(t, field) {
   const seen = new Set();
@@ -557,13 +579,14 @@ function select(field, label, values, cur) {
 }
 function workRow(r) {
   const links = (r.links || []).map(link).join(" · ");
-  return "<tr><td>" + esc(r.machine || "–") + "</td>" +
+  const stuck = r.stuck ? '<span class="tag stuck" title="' + esc(r.stuck) + '">stuck</span>' : "";
+  return "<tr" + (r.stuck ? ' class="stuck"' : "") + "><td>" + esc(r.machine || "–") + "</td>" +
     '<td class="nowrap">' + (r.what ? esc(r.what) : "") + (links ? '<div class="small">' + links + "</div>" : "") + "</td>" +
     "<td>" + esc(r.title) + "</td>" +
     "<td>" + esc(r.provider || "–") + "</td>" +
     "<td>" + esc(r.class || "–") + "</td>" +
     '<td class="nowrap">' + esc(r.since || "") + "</td>" +
-    "<td>" + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
+    "<td>" + stuck + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
 }
 function tasks(t) {
   const tabs = TABS.map(([key, title]) => {
@@ -779,7 +802,15 @@ function behind(d) {
 }
 
 let lastGood = null, lastTasks = {}, lastData = null;
-function paintWork() { $("tasks").innerHTML = tasks(lastTasks); }
+// The page picks the opening tab once, on the first data it gets, so a later
+// refresh never moves the view (#365).
+function paintWork() {
+  if (!work.picked && lastData) {
+    work.tab = startTab(lastTasks, lastData.overall && lastData.overall.problems, work.days);
+    work.picked = true;
+  }
+  $("tasks").innerHTML = tasks(lastTasks);
+}
 // The usage range picker (#338) drives the KPIs and the usage section. The
 // hub sends history for the range asked (`hub.json?period=`), so a change
 // asks again and redraws; the choice is kept on this device.
@@ -835,7 +866,7 @@ $("usage").addEventListener("click", e => {
 $("tasks").addEventListener("click", e => {
   const b = e.target.closest("button");
   if (!b) return;
-  if (b.dataset.tab) work.tab = b.dataset.tab;
+  if (b.dataset.tab) Object.assign(work, {tab: b.dataset.tab, picked: true});
   else if (b.dataset.days) work.days = Number(b.dataset.days) === 30 ? 30 : 7;
   paintWork();
 });
@@ -844,6 +875,13 @@ $("tasks").addEventListener("change", e => {
   if (!f) return;
   work[f] = e.target.value;
   paintWork();
+});
+$("hero").addEventListener("click", e => {
+  const b = e.target.closest("button[data-goto]");
+  if (!b) return;
+  Object.assign(work, goTo(work, b.dataset.goto));
+  paintWork();
+  $("tasks").scrollIntoView({behavior: "smooth", block: "start"});
 });
 function paint(d) {
   const open = new Set([...document.querySelectorAll("details[open]")].map(x => x.dataset.id));

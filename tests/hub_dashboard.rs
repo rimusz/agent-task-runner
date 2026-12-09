@@ -325,8 +325,22 @@ status_url = "http://127.0.0.1:{dead}/status"
         .into_string()
         .unwrap();
     assert!(page.contains("<title>atr hub</title>"), "{page}");
+    // #365: the served page turns a headline line with rows behind it into a
+    // button that opens their tab, and badges the stuck rows there.
+    for want in ["data-goto=", "function startTab(", "class=\"tag stuck\""] {
+        assert!(page.contains(want), "missing {want:?} in the hub page");
+    }
 
     let v = hub_json();
+    // Nothing failed yet: no problem line points at a tab.
+    assert!(
+        v["overall"]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("tab").is_none()),
+        "{v}"
+    );
     assert_eq!(card(&v, "w1")["word"], "Up", "{v}");
     assert!(card(&v, "w1")["heartbeat"]["at"]
         .as_str()
