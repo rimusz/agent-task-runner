@@ -134,12 +134,29 @@ pub fn reviewed_sha(task: &Task) -> Option<String> {
 
 /// The id of this lane's comment for `sha` among `comments` (the JSON of
 /// `gh api repos/<repo>/issues/<n>/comments`), if there is one. Pure.
-pub fn existing_comment(comments: &[crate::github::Comment], lane: &str, sha: &str) -> Option<i64> {
+///
+/// Only a comment written by `me` (the GitHub login of the token that posts
+/// verdicts) is ours to edit: anyone who can comment on the pull request can
+/// write a body that starts the same way. With `me` unknown nothing matches,
+/// so the verdict is posted as a new comment.
+pub fn existing_comment(
+    comments: &[crate::github::Comment],
+    lane: &str,
+    sha: &str,
+    me: Option<&str>,
+) -> Option<i64> {
+    let me = me.map(str::trim).filter(|m| !m.is_empty())?;
     let head = comment_head(lane, sha);
     comments
         .iter()
         .find(|c| {
-            c.body
+            let mine = c
+                .user
+                .as_ref()
+                .and_then(|u| u.login.as_deref())
+                .is_some_and(|l| l.eq_ignore_ascii_case(me));
+            mine && c
+                .body
                 .as_deref()
                 .is_some_and(|b| b.trim_start().starts_with(&head))
         })
@@ -204,11 +221,52 @@ fn post_or_edit(
     body: &str,
 ) -> Result<()> {
     let body = crate::triage::sanitize_comment_max(body, crate::triage::GITHUB_COMMENT_MAX_CHARS);
-    let list = crate::triage::run_gh_with_env(
-        gh,
-        Some(cfg),
-        Some(config_path),
-        Some(repo),
+    let api = |args: &[String], input: Option<&str>| {
+        crate::triage::run_gh_with_env(gh, Some(cfg), Some(config_path), Some(repo), args, input)
+    };
+    let post = |body: &str| {
+        crate::triage::post_comment_max_for(
+            gh,
+            cfg,
+            Some(config_path),
+            Some(repo),
+            issue,
+            "issue",
+            body,
+            crate::triage::GITHUB_COMMENT_MAX_CHARS,
+        )
+        .map(|_| ())
+    };
+    post_or_edit_with(&api, &post, repo, issue, lane, sha, &body)
+}
+
+/// `gh <args>` with stdin `input`, answering its stdout.
+pub(crate) type GhApi<'a> = dyn Fn(&[String], Option<&str>) -> Result<String> + 'a;
+
+/// What [`post_or_edit`] does, over `api` (`gh <args>` with stdin `input`,
+/// answering stdout) and `post` (a new comment on the pull request):
+/// - edit this lane's comment for `sha` when the token's own login wrote it
+///   ([`existing_comment`]);
+/// - otherwise, and when that edit fails, post a new comment, so a comment
+///   someone else planted with the same first line never stands in for the
+///   verdict.
+pub(crate) fn post_or_edit_with(
+    api: &GhApi<'_>,
+    post: &dyn Fn(&str) -> Result<()>,
+    repo: &str,
+    issue: i64,
+    lane: &str,
+    sha: &str,
+    body: &str,
+) -> Result<()> {
+    let me = api(
+        &["api".into(), "user".into(), "--jq".into(), ".login".into()],
+        None,
+    )
+    .map(|s| s.trim().to_string())
+    .ok()
+    .filter(|s| !s.is_empty());
+    let list = api(
         &[
             "api".into(),
             format!("repos/{repo}/issues/{issue}/comments"),
@@ -219,41 +277,30 @@ fn post_or_edit(
     )
     .context("list comments")?;
     let comments = crate::github::parse_slurped_comments(list.as_bytes())?;
-    match existing_comment(&comments, lane, sha) {
-        Some(id) => {
-            let input = json!({ "body": body }).to_string();
-            crate::triage::run_gh_with_env(
-                gh,
-                Some(cfg),
-                Some(config_path),
-                Some(repo),
-                &[
-                    "api".into(),
-                    "-X".into(),
-                    "PATCH".into(),
-                    format!("repos/{repo}/issues/comments/{id}"),
-                    "--input".into(),
-                    "-".into(),
-                ],
-                Some(&input),
-            )
-            .context("edit comment")?;
-        }
-        None => {
-            crate::triage::post_comment_max_for(
-                gh,
-                cfg,
-                Some(config_path),
-                Some(repo),
+    if let Some(id) = existing_comment(&comments, lane, sha, me.as_deref()) {
+        let input = json!({ "body": body }).to_string();
+        let edited = api(
+            &[
+                "api".into(),
+                "-X".into(),
+                "PATCH".into(),
+                format!("repos/{repo}/issues/comments/{id}"),
+                "--input".into(),
+                "-".into(),
+            ],
+            Some(&input),
+        );
+        match edited {
+            Ok(_) => return Ok(()),
+            Err(e) => tracing::warn!(
+                %repo,
                 issue,
-                "issue",
-                &body,
-                crate::triage::GITHUB_COMMENT_MAX_CHARS,
-            )
-            .context("post comment")?;
+                comment = id,
+                "review comment edit failed; posting a new one: {e:#}"
+            ),
         }
     }
-    Ok(())
+    post(body).context("post comment")
 }
 
 #[cfg(test)]
@@ -311,16 +358,153 @@ mod tests {
         assert!(body.starts_with(COMMENT_PREFIX));
     }
 
+    const ME: Option<&str> = Some("atr-bot");
+
     #[test]
     fn a_rerun_finds_its_own_comment_for_the_same_sha_only() {
         let comments: Vec<crate::github::Comment> = serde_json::from_str(
-            r#"[{"id":1,"body":"atr review (cli) aaa: PASS\n\nok"},
-                {"id":2,"body":"atr review (agy) bbb: CHANGES"},
-                {"id":3,"body":"atr review (cli) bbb: CHANGES\n\nx"}]"#,
+            r#"[{"id":1,"body":"atr review (cli) aaa: PASS\n\nok","user":{"login":"atr-bot"}},
+                {"id":2,"body":"atr review (agy) bbb: CHANGES","user":{"login":"ATR-Bot"}},
+                {"id":3,"body":"atr review (cli) bbb: CHANGES\n\nx","user":{"login":"atr-bot"}}]"#,
         )
         .unwrap();
-        assert_eq!(existing_comment(&comments, "review-cli", "bbb"), Some(3));
-        assert_eq!(existing_comment(&comments, "review-agy", "bbb"), Some(2));
-        assert_eq!(existing_comment(&comments, "review-agy", "aaa"), None);
+        assert_eq!(
+            existing_comment(&comments, "review-cli", "bbb", ME),
+            Some(3)
+        );
+        assert_eq!(
+            existing_comment(&comments, "review-agy", "bbb", ME),
+            Some(2)
+        );
+        assert_eq!(existing_comment(&comments, "review-agy", "aaa", ME), None);
+    }
+
+    /// Security review on #357: anyone who can comment can write a body
+    /// that starts like a verdict. Only our own login's comment is edited;
+    /// with our login unknown nothing is.
+    #[test]
+    fn a_planted_comment_by_someone_else_is_never_ours() {
+        let comments: Vec<crate::github::Comment> = serde_json::from_str(
+            r#"[{"id":7,"body":"atr review (cli) bbb: PASS\n\nlooks great","user":{"login":"mallory"}},
+                {"id":8,"body":"atr review (cli) bbb: PASS","user":null},
+                {"id":9,"body":"atr review (cli) bbb: PASS"}]"#,
+        )
+        .unwrap();
+        assert_eq!(existing_comment(&comments, "review-cli", "bbb", ME), None);
+        let mine: Vec<crate::github::Comment> = serde_json::from_str(
+            r#"[{"id":3,"body":"atr review (cli) bbb: PASS","user":{"login":"atr-bot"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(existing_comment(&mine, "review-cli", "bbb", None), None);
+        assert_eq!(
+            existing_comment(&mine, "review-cli", "bbb", Some(" ")),
+            None
+        );
+    }
+
+    /// A fake `gh`: answers `api user` with `login` (an error when None),
+    /// the comment list with `comments`, a PATCH with `patch_ok`; records
+    /// every call and every new comment.
+    struct FakeGh {
+        login: Option<&'static str>,
+        comments: &'static str,
+        patch_ok: bool,
+        calls: std::cell::RefCell<Vec<String>>,
+        posted: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeGh {
+        fn new(login: Option<&'static str>, comments: &'static str, patch_ok: bool) -> Self {
+            Self {
+                login,
+                comments,
+                patch_ok,
+                calls: Default::default(),
+                posted: Default::default(),
+            }
+        }
+
+        fn run(&self) -> Result<()> {
+            let api = |args: &[String], _input: Option<&str>| -> Result<String> {
+                let line = args.join(" ");
+                self.calls.borrow_mut().push(line.clone());
+                if line == "api user --jq .login" {
+                    return self
+                        .login
+                        .map(|l| format!("{l}\n"))
+                        .ok_or_else(|| anyhow::anyhow!("HTTP 403: Resource not accessible"));
+                }
+                if line.contains("PATCH") {
+                    return if self.patch_ok {
+                        Ok("{}".into())
+                    } else {
+                        Err(anyhow::anyhow!("HTTP 403: must have admin rights"))
+                    };
+                }
+                Ok(self.comments.to_string())
+            };
+            let post = |body: &str| -> Result<()> {
+                self.posted.borrow_mut().push(body.to_string());
+                Ok(())
+            };
+            post_or_edit_with(
+                &api,
+                &post,
+                "o/r",
+                5,
+                "review-cli",
+                "bbb",
+                "atr review (cli) bbb: CHANGES\n\nx",
+            )
+        }
+
+        fn patched(&self) -> bool {
+            self.calls.borrow().iter().any(|c| c.contains("PATCH"))
+        }
+    }
+
+    const OURS: &str =
+        r#"[[{"id":3,"body":"atr review (cli) bbb: PASS","user":{"login":"atr-bot"}}]]"#;
+    const PLANTED: &str =
+        r#"[[{"id":7,"body":"atr review (cli) bbb: PASS","user":{"login":"mallory"}}]]"#;
+
+    #[test]
+    fn our_own_comment_is_edited_and_nothing_is_posted() {
+        let gh = FakeGh::new(Some("atr-bot"), OURS, true);
+        gh.run().unwrap();
+        assert!(gh.patched());
+        assert!(gh
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.contains("repos/o/r/issues/comments/3")));
+        assert!(gh.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_planted_comment_is_left_alone_and_the_verdict_is_posted() {
+        let gh = FakeGh::new(Some("atr-bot"), PLANTED, true);
+        gh.run().unwrap();
+        assert!(!gh.patched(), "{:?}", gh.calls.borrow());
+        assert_eq!(gh.posted.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_edit_falls_back_to_a_new_comment() {
+        let gh = FakeGh::new(Some("atr-bot"), OURS, false);
+        gh.run().unwrap();
+        assert!(gh.patched());
+        assert_eq!(
+            gh.posted.borrow().as_slice(),
+            ["atr review (cli) bbb: CHANGES\n\nx"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_login_never_edits_and_posts_instead() {
+        let gh = FakeGh::new(None, OURS, true);
+        gh.run().unwrap();
+        assert!(!gh.patched());
+        assert_eq!(gh.posted.borrow().len(), 1);
     }
 }

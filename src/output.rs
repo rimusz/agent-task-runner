@@ -2174,9 +2174,10 @@ cli = "/bin/true"
         std::fs::write(
             d.join("gh"),
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\ncase \"$*\" in *--body-file*|*--input*) cat >> '{log}';; esac\necho '---' >> '{log}'\ncase \"$*\" in *comments\\ --paginate*) cat '{c}';; esac\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\ncase \"$*\" in *--body-file*|*--input*) cat >> '{log}';; esac\necho '---' >> '{log}'\ncase \"$*\" in *comments\\ --paginate*) cat '{c}';; 'api user --jq .login') echo atr-bot;; *PATCH*) [ -e '{pf}' ] && {{ echo 'HTTP 403' >&2; exit 1; }};; esac\nexit 0\n",
                 log = e.gh_log.display(),
-                c = d.join("comments.json").display()
+                c = d.join("comments.json").display(),
+                pf = d.join("patch-fails").display()
             ),
         )
         .unwrap();
@@ -2228,7 +2229,7 @@ cli = "/bin/true"
     fn a_review_lane_rerun_on_the_same_head_edits_its_comment() {
         let (e, _) = review_env(|sha| {
             format!(
-                r#"[[{{"id":40,"body":"atr review (cli) 0000000: PASS"}},{{"id":41,"body":"atr review (cli) {sha}: PASS\n\nNo findings."}}]]"#
+                r#"[[{{"id":39,"body":"atr review (cli) {sha}: PASS\n\nplanted","user":{{"login":"mallory"}}}},{{"id":40,"body":"atr review (cli) 0000000: PASS","user":{{"login":"atr-bot"}}}},{{"id":41,"body":"atr review (cli) {sha}: PASS\n\nNo findings.","user":{{"login":"atr-bot"}}}}]]"#
             )
         });
         finalize(&e.shared, "acme-5-review-cli").unwrap();
@@ -2238,10 +2239,37 @@ cli = "/bin/true"
             "{calls}"
         );
         assert!(
+            !calls.contains("comments/39"),
+            "not someone else's: {calls}"
+        );
+        assert!(
             !calls.contains("issue\ncomment"),
             "no second comment: {calls}"
         );
         assert!(calls.contains(": CHANGES"), "{calls}");
+    }
+
+    /// #357 security review: an edit GitHub refuses is not a delivered
+    /// verdict; the verdict is posted as a new comment instead.
+    #[test]
+    fn a_review_lane_whose_edit_fails_posts_a_new_comment() {
+        let (e, sha) = review_env(|sha| {
+            format!(
+                r#"[[{{"id":41,"body":"atr review (cli) {sha}: PASS","user":{{"login":"atr-bot"}}}}]]"#
+            )
+        });
+        std::fs::write(e.dir.path().join("patch-fails"), "").unwrap();
+        finalize(&e.shared, "acme-5-review-cli").unwrap();
+        let calls = gh_calls(&e);
+        assert!(
+            calls.contains("PATCH\nrepos/o/r/issues/comments/41"),
+            "{calls}"
+        );
+        assert!(calls.contains("issue\ncomment\n5\n--repo\no/r"), "{calls}");
+        assert!(
+            calls.contains(&format!("atr review (cli) {sha}: CHANGES")),
+            "{calls}"
+        );
     }
 
     #[test]
