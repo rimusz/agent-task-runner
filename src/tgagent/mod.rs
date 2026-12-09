@@ -128,7 +128,9 @@ Do not push the memory git repo.\n",
         );
     }
     text.push_str("Do not edit files here. Do not use the shell.\n");
-    std::fs::write(dir.join("README.md"), text)?;
+    let readme = dir.join("README.md");
+    crate::util::refuse_symlinks_near(&readme, 0)?;
+    std::fs::write(readme, text)?;
     Ok(())
 }
 
