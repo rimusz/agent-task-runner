@@ -181,7 +181,15 @@ Off until the hub sets it (#356). Rules: [HUB.md](HUB.md#review-lanes).
    strict = true
    ```
 
-4. Label a pull request `atr:review`. `atr hub cycles` on the hub shows the two lanes; each worker shows `<repo>-<n>-review-cli` / `-review-agy`; the pull request gets one `atr review (cli) <sha>: …` and one `atr review (agy) <sha>: …` comment.
+4. Optional, on the hub: send the end-wake to the agent of whoever opened the pull request:
+
+   ```toml
+   [hub.author_agents]
+   "my-bot" = "codex-win"
+   ```
+
+   Run `atr doctor` on the hub: `hub commit statuses <owner/repo>` must be `ok` (the hub's token needs Commit statuses: Read and write).
+5. Label a pull request `atr:review`. `atr hub cycles` on the hub shows the two lanes; each worker shows `<repo>-<n>-review-cli` / `-review-agy`; the pull request gets one `atr review (cli) <sha>: …` and one `atr review (agy) <sha>: …` comment.
 
 ## Keep a repo on named workers
 

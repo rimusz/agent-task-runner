@@ -75,6 +75,11 @@ pub struct RawHub {
     /// Added on a review claim. Empty = do not add one.
     #[serde(default)]
     pub review_class_label: String,
+    /// GitHub login of a pull request author -> the Tincan agent that gets
+    /// the end-wake of a review cycle on that author's pull request (#356).
+    /// An author not listed gets `notify_agent`.
+    #[serde(default)]
+    pub author_agents: BTreeMap<String, String>,
     /// `[[repo]]` names the hub watches for intake. Empty = every enabled
     /// `[[repo]]` that has a GitHub slug.
     #[serde(default)]
@@ -317,6 +322,7 @@ impl Default for RawHub {
             research_class_label: String::new(),
             review_labels: Vec::new(),
             review_class_label: String::new(),
+            author_agents: BTreeMap::new(),
             repos: Vec::new(),
             poll_interval: default_poll(),
             status_poll_interval: default_status_poll(),
@@ -395,6 +401,8 @@ pub struct HubConfig {
     pub review_labels: Vec<String>,
     /// Class label added when claiming a review. Empty = off.
     pub review_class_label: String,
+    /// Lowercase GitHub login -> Tincan agent for a review's end-wake.
+    pub author_agents: BTreeMap<String, String>,
     pub repos: Vec<String>,
     pub poll_interval: Duration,
     pub status_poll_interval: Duration,
@@ -432,6 +440,7 @@ impl Default for HubConfig {
             research_class_label: String::new(),
             review_labels: Vec::new(),
             review_class_label: String::new(),
+            author_agents: BTreeMap::new(),
             repos: Vec::new(),
             poll_interval: Duration::from_secs(60),
             status_poll_interval: Duration::from_secs(120),
@@ -862,6 +871,15 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     let coding_class = raw.coding_class_label.trim().to_string();
     let research_class = raw.research_class_label.trim().to_string();
     let review_class = raw.review_class_label.trim().to_string();
+    let mut author_agents = BTreeMap::new();
+    for (login, agent) in &raw.author_agents {
+        let login = login.trim().to_ascii_lowercase();
+        if login.is_empty() {
+            bail!("[hub] author_agents has an empty GitHub login");
+        }
+        let agent = crate::tincan::validate_agent(&format!("hub.author_agents.{login}"), agent)?;
+        author_agents.insert(login, agent);
+    }
     let poll = parse_duration(if raw.poll_interval.trim().is_empty() {
         "60s"
     } else {
@@ -935,6 +953,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         research_class_label: research_class,
         review_labels: review,
         review_class_label: review_class,
+        author_agents,
         repos: raw
             .repos
             .iter()

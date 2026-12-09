@@ -556,6 +556,7 @@ struct MockGh {
     issues: Mutex<Vec<(String, HubIssue)>>,
     edits: Mutex<Vec<Edit>>,
     comments: Mutex<Vec<String>>,
+    statuses: Mutex<Vec<Status>>,
     fail_edit: Mutex<bool>,
     /// Issues GitHub has merged or closed. Anything else is open.
     not_open: Mutex<HashMap<i64, GhState>>,
@@ -577,6 +578,7 @@ impl MockGh {
                 title: format!("issue {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
                 head_sha: String::new(),
+                author: String::new(),
             },
         ));
     }
@@ -589,6 +591,7 @@ impl MockGh {
                 title: format!("pr {n}"),
                 labels: labels.iter().map(|s| s.to_string()).collect(),
                 head_sha: head_sha.into(),
+                author: "codex-bot".into(),
             },
         ));
     }
@@ -724,6 +727,48 @@ impl GhApi for MockGh {
             Some(l) => Ok(l.clone()),
             None => anyhow::bail!("gh label list failed"),
         }
+    }
+
+    fn set_status(
+        &self,
+        _: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()> {
+        if *self.fail_edit.lock().unwrap() {
+            anyhow::bail!("boom");
+        }
+        self.statuses.lock().unwrap().push(Status {
+            sha: sha.into(),
+            context: context.into(),
+            state: state.into(),
+            description: description.into(),
+        });
+        Ok(())
+    }
+}
+
+/// One commit status the hub set (#356).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Status {
+    sha: String,
+    context: String,
+    state: String,
+    description: String,
+}
+
+impl MockGh {
+    /// The last state of each context on `sha`, like GitHub's combined view.
+    fn status_of(&self, sha: &str, context: &str) -> Option<(String, String)> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.sha == sha && s.context == context)
+            .map(|s| (s.state.clone(), s.description.clone()))
     }
 }
 
@@ -1492,6 +1537,7 @@ fn labelled_list_unions_issues_and_pull_requests() {
             title: "pr".into(),
             labels: vec!["atr:test".into(), "owner:nixer".into()],
             head_sha: "abc1234def5678".into(),
+            ..HubIssue::default()
         },
         HubIssue {
             number: 10,

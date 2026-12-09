@@ -300,6 +300,11 @@ bind = "127.0.0.1"
 # "owner/my-repo" = ["mini", "m1"]
 # coding = ["mini"]               # coding, proof, research or review
 #
+# Who gets the end-wake of a review (review_labels): the GitHub login that
+# opened the pull request -> its Tincan agent. Anyone else: notify_agent.
+# [hub.author_agents]
+# "my-bot" = "codex-win"
+#
 # What one task is expected to use, for the load check. Defaults shown.
 # [hub.cost.coding]
 # cores = 4.0

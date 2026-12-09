@@ -11,7 +11,9 @@ mod io;
 pub mod placement;
 mod policy;
 pub mod quota_trend;
+mod review_wake;
 pub mod router;
+pub mod statuses;
 
 #[cfg(test)]
 mod tests;
@@ -89,6 +91,9 @@ pub struct HubIssue {
     pub labels: Vec<String>,
     /// Head commit SHA for pull requests; empty for plain issues.
     pub head_sha: String,
+    /// GitHub login of a pull request's author; empty for plain issues
+    /// (#356: the review end-wake goes to that author's agent).
+    pub author: String,
 }
 
 impl HubIssue {
@@ -116,6 +121,16 @@ pub trait GhApi {
     fn labels(&self, _repo: &str) -> Result<Vec<String>> {
         anyhow::bail!("label list not available")
     }
+    /// One commit status on `sha` (#356): `state` is `pending`, `success`,
+    /// `failure` or `error`. Information only; never a required check.
+    fn set_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()>;
 }
 
 /// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
@@ -1139,6 +1154,7 @@ impl Hub<'_> {
             labels = %chosen_labels.join(","),
             "hub: adopted explicit worker labels"
         );
+        self.on_claimed(repo, issue, &lanes);
         Ok(true)
     }
 
@@ -1221,6 +1237,9 @@ impl Hub<'_> {
                     );
                 }
                 self.note_stale_review_runs(repo, issue.number, &old_lanes, statuses);
+                if reason.starts_with("new head sha") {
+                    self.status_superseded(&old_lanes, &issue.head_sha);
+                }
                 let old_wake = self.db.hub_wake_record(repo, issue.number)?;
                 self.db.hub_reset_issue(repo, issue.number)?;
                 superseded_from = Some((old_lanes, old_wake));
@@ -1473,6 +1492,7 @@ impl Hub<'_> {
         let _ = self
             .db
             .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+        self.on_claimed(repo, issue, &lanes);
         if hub.audit_comment {
             let what = lanes
                 .iter()
@@ -1698,6 +1718,7 @@ impl Hub<'_> {
                 if let Err(e) = self.on_failure(lane.clone(), &why, fail_kind, &statuses) {
                     tracing::warn!(repo = %lane.repo, issue = lane.issue, "hub lane failure handling failed: {e:#}");
                 }
+                self.status_after_failure(&lane.repo, lane.issue, &lane.lane);
             }
         }
         for (repo, issue) in self.db.hub_unwoken_issues()? {
@@ -2000,7 +2021,10 @@ impl Hub<'_> {
                 lane.misses = 0;
                 // Observed lanes (`intake` empty) are adopted after the fact, so
                 // their DB `created` timestamp is newer than the task's `updated`.
-                let since = (!lane.intake.is_empty() && !lane.created.is_empty())
+                // A review lane is matched by the commit its answer is about,
+                // not by time (`review_wake::review_lane_outcome`).
+                let review = crate::hub_config::is_review_lane(&lane.lane);
+                let since = (!review && !lane.intake.is_empty() && !lane.created.is_empty())
                     .then_some(lane.created.as_str());
                 // The worker may know this GitHub repo under another
                 // `[[repo]] name` than the hub does; its `/status` says which.
@@ -2008,6 +2032,13 @@ impl Hub<'_> {
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
                 let (key, o) = lane_outcome_kind(st, &names, lane.issue, l, since, &lane.kind);
                 let o = self.skip_stale_review_run(&lane, st, &names, o);
+                let (key, o) = match (key, review) {
+                    (Some(k), true) => {
+                        let (o, acked) = review_wake::review_lane_outcome(st, &k, &lane, o);
+                        (acked.then_some(k), o)
+                    }
+                    (k, _) => (k, o),
+                };
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
@@ -2029,11 +2060,13 @@ impl Hub<'_> {
                 }
             }
         };
+        let mut passed = false;
         match outcome {
             LaneOutcome::Pending => {}
             LaneOutcome::Passed(d) => {
                 lane.state = "passed".into();
                 lane.detail = d;
+                passed = true;
             }
             // The lane's own verdict (#362): final, no retry and no move.
             LaneOutcome::NotProven(d) => self.end_on_verdict(&mut lane, policy::NOT_PROVEN, d),
@@ -2044,6 +2077,9 @@ impl Hub<'_> {
             }
         }
         self.db.hub_update_lane(&lane)?;
+        if let (true, Some(st)) = (passed, status) {
+            self.status_passed(&lane, st);
+        }
         Ok(None)
     }
 
@@ -2448,13 +2484,24 @@ impl Hub<'_> {
         if let Err(e) = self.release_kept_class(repo, issue) {
             tracing::warn!(%repo, issue, "hub class-label release failed: {e:#}");
         }
+        if let Err(e) = self.release_review_lanes(repo, issue, &lanes) {
+            tracing::warn!(%repo, issue, "hub review-label release failed: {e:#}");
+        }
         if settled {
             return Ok(());
         }
         let attempts = wake.map_or(0, |(_, n)| n);
-        let msg = wake_message(repo, issue, v, &lanes);
-        let agent = self.cfg.hub_notify_agent(repo);
-        match self.env.act.wake(&agent, &msg, v != "passed") {
+        let (msg, agent, urgent) = if is_review_cycle(&lanes) {
+            let (msg, pass) = self.review_wake_message(repo, issue, &lanes);
+            (msg, self.review_wake_agent(repo, issue), !pass)
+        } else {
+            (
+                wake_message(repo, issue, v, &lanes),
+                self.cfg.hub_notify_agent(repo),
+                v != "passed",
+            )
+        };
+        match self.env.act.wake(&agent, &msg, urgent) {
             Ok(()) => {
                 self.db.hub_set_wake(repo, issue, v, "sent", attempts + 1)?;
                 tracing::info!(%repo, issue, verdict = v, "hub: end-wake sent");

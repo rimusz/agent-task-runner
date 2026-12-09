@@ -35,6 +35,7 @@ pub mod inbox;
 pub mod init;
 pub mod intake;
 pub mod keepwarm;
+pub mod lane_result;
 pub mod lane_verdict;
 pub mod lessons;
 pub mod live_state;
