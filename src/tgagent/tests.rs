@@ -669,7 +669,6 @@ fn topic_notes_are_dated_and_injected() {
     assert!(!cfg.telegram.agent.memory.dir.join("soul.md").exists());
 }
 
-<<<<<<< HEAD
 fn git_in(dir: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -825,7 +824,8 @@ fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
     assert!(!block.contains("ghp_"), "{block}");
     let e = brain::note(&cfg, "notes.md", "x").unwrap_err();
     assert!(e.contains("local folder"), "{e}");
-=======
+}
+
 #[test]
 fn memory_writes_never_follow_a_symlink() {
     // #381 review: a link planted in the memory dir is refused, not followed.
@@ -846,7 +846,6 @@ fn memory_writes_never_follow_a_symlink() {
     // Nor read into the prompt.
     assert!(!memory::inject_block(&cfg).contains("keep"));
     assert!(!prefix_of(&cfg).contains("keep\n"));
->>>>>>> orcy/assistant-knowledge-diag
 }
 
 #[test]
