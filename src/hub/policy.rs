@@ -704,6 +704,16 @@ pub(crate) fn task_time(t: &Value) -> Option<jiff::Timestamp> {
         .find_map(|f| crate::rfc3339::parse(t.get(*f)?.as_str()?))
 }
 
+/// [`task_time`] of the `/status` task row with this key.
+pub(crate) fn task_time_of(status: &Value, key: &str) -> Option<jiff::Timestamp> {
+    status
+        .get("tasks")?
+        .as_array()?
+        .iter()
+        .find(|t| t.get("key").and_then(Value::as_str) == Some(key))
+        .and_then(task_time)
+}
+
 /// Like [`lane_outcome`], ignoring tasks that finished (or, if not finished,
 /// were last written: [`task_time`]) strictly before `since`. This keeps a
 /// stale prior-cycle run from closing a fresh cycle.

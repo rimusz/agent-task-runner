@@ -172,6 +172,24 @@ fn waited(d: Duration) -> String {
 /// whose restart had to wait; the next claim takes that side first (#356).
 const NOTE_RESTART_SIDE: &str = "restart_side";
 
+/// `hub_notes` kind: a review lane's run that was still going when its cycle
+/// was superseded. Review task keys carry no SHA, so that run would close the
+/// new cycle with a review of the old head (#356). Sig `label|worker` until the
+/// run ends, then `label|worker|<finished_at>`: only a later run counts.
+const NOTE_REVIEW_STALE: &str = "review_stale";
+
+fn stale_review_id(label: &str, worker: &str) -> String {
+    format!("{label}|{worker}")
+}
+
+/// Every name a worker's `/status` may use for this lane's repo: the hub's
+/// `[[repo]] name`, the GitHub slug, and the worker's own name for that slug.
+fn lane_repo_names(st: &serde_json::Value, lane: &HubLane, repo_name: String) -> Vec<String> {
+    let mut names: Vec<String> = vec![repo_name, lane.repo.clone()];
+    names.extend(status_repo_names(st, &lane.repo));
+    names
+}
+
 /// The lanes are a review cycle (#356).
 fn is_review_cycle(lanes: &[HubLane]) -> bool {
     lanes.iter().any(|l| l.kind == "review")
@@ -1139,6 +1157,7 @@ impl Hub<'_> {
                         fallback_intake,
                     );
                 }
+                self.note_stale_review_runs(repo, issue.number, &old_lanes, statuses);
                 let old_wake = self.db.hub_wake_record(repo, issue.number)?;
                 self.db.hub_reset_issue(repo, issue.number)?;
                 superseded_from = Some((old_lanes, old_wake));
@@ -1782,6 +1801,113 @@ impl Hub<'_> {
         Ok(())
     }
 
+    /// Remember the review lanes whose run is still going (queued, running,
+    /// retrying) as their cycle is superseded: [`NOTE_REVIEW_STALE`].
+    fn note_stale_review_runs(
+        &self,
+        repo: &str,
+        issue: i64,
+        old_lanes: &[HubLane],
+        statuses: &Statuses,
+    ) {
+        let _ = self.db.hub_notes_clear(repo, issue, NOTE_REVIEW_STALE);
+        for lane in old_lanes.iter().filter(|l| l.kind == "review") {
+            let Some(st) = statuses.get(&lane.worker).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let names = lane_repo_names(st, lane, self.repo_name_of(&lane.repo));
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
+            if let (Some(_), LaneOutcome::Pending) =
+                lane_outcome_kind(st, &names, issue, l, None, &lane.kind)
+            {
+                let _ = self.db.hub_note(
+                    repo,
+                    issue,
+                    NOTE_REVIEW_STALE,
+                    &stale_review_id(&lane.lane, &lane.worker),
+                );
+            }
+        }
+    }
+
+    /// Keep a review lane pending while its task's latest result is the run
+    /// that was still going when the cycle was superseded
+    /// ([`NOTE_REVIEW_STALE`]): that run reviewed the old head. The lane waits
+    /// for a later run (a follow-up, or the next head).
+    fn skip_stale_review_run(
+        &self,
+        lane: &HubLane,
+        st: &serde_json::Value,
+        names: &[&str],
+        o: LaneOutcome,
+    ) -> LaneOutcome {
+        if lane.kind != "review" {
+            return o;
+        }
+        let Ok(notes) = self
+            .db
+            .hub_notes_of(&lane.repo, lane.issue, NOTE_REVIEW_STALE)
+        else {
+            return o;
+        };
+        let id = stale_review_id(&lane.lane, &lane.worker);
+        let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
+        let (key, latest) = lane_outcome_kind(st, names, lane.issue, l, None, &lane.kind);
+        let at = match (&key, &latest) {
+            (Some(k), LaneOutcome::Passed(_) | LaneOutcome::Failed(_)) => {
+                policy::task_time_of(st, k)
+            }
+            _ => None,
+        };
+        for n in &notes {
+            if *n == id {
+                if !matches!(latest, LaneOutcome::Passed(_) | LaneOutcome::Failed(_)) {
+                    return o;
+                }
+                // A result with no time cannot be told from the old run.
+                let Some(at) = at else {
+                    return LaneOutcome::Pending;
+                };
+                let _ = self
+                    .db
+                    .hub_note_forget(&lane.repo, lane.issue, NOTE_REVIEW_STALE, n);
+                let created = crate::rfc3339::parse(&lane.created);
+                if created.is_some_and(|c| at < c) {
+                    // It ended before this lane was claimed (a restart that
+                    // waited): `since` already leaves it out.
+                    return o;
+                }
+                let _ = self.db.hub_note(
+                    &lane.repo,
+                    lane.issue,
+                    NOTE_REVIEW_STALE,
+                    &format!("{id}|{at}"),
+                );
+                return LaneOutcome::Pending;
+            }
+            let ended = n
+                .strip_prefix(&id)
+                .and_then(|r| r.strip_prefix('|'))
+                .and_then(crate::rfc3339::parse);
+            if let (Some(ended), Some(at)) = (ended, at) {
+                if at <= ended {
+                    return LaneOutcome::Pending;
+                }
+            }
+        }
+        o
+    }
+
+    fn repo_name_of(&self, github: &str) -> String {
+        self.cfg
+            .enabled_watch_repos()
+            .into_iter()
+            .find(|r| r.github == github)
+            .map(|r| r.name)
+            .unwrap_or_default()
+    }
+
     /// Record what the worker shows for one lane. A failure is returned (not
     /// handled) so every lane is updated before any is retried or moved.
     fn advance(
@@ -1790,13 +1916,7 @@ impl Hub<'_> {
         statuses: &Statuses,
         count_misses: bool,
     ) -> Result<Option<(HubLane, String, FailKind)>> {
-        let repo_name = self
-            .cfg
-            .enabled_watch_repos()
-            .into_iter()
-            .find(|r| r.github == lane.repo)
-            .map(|r| r.name)
-            .unwrap_or_default();
+        let repo_name = self.repo_name_of(&lane.repo);
         let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
         let status = statuses.get(&lane.worker).and_then(|s| s.as_ref());
         let (outcome, fail_kind) = match status {
@@ -1821,10 +1941,10 @@ impl Hub<'_> {
                     .then_some(lane.created.as_str());
                 // The worker may know this GitHub repo under another
                 // `[[repo]] name` than the hub does; its `/status` says which.
-                let mut names: Vec<String> = vec![repo_name, lane.repo.clone()];
-                names.extend(status_repo_names(st, &lane.repo));
+                let names = lane_repo_names(st, &lane, repo_name);
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
                 let (key, o) = lane_outcome_kind(st, &names, lane.issue, l, since, &lane.kind);
+                let o = self.skip_stale_review_run(&lane, st, &names, o);
                 if let Some(k) = key {
                     lane.task_key = k;
                 }

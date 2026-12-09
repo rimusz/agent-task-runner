@@ -292,6 +292,123 @@ fn a_new_head_sha_supersedes_an_open_review_cycle() {
         .all(|l| l.kind == "review" && l.head_sha.starts_with("fedcba")));
 }
 
+/// A review lane task row with a finish time.
+fn review_task(key: &str, n: i64, st: &str, finished_at: &str) -> Value {
+    let mut t = task(key, n, st, if st == "running" { "" } else { "success" });
+    t["updated"] = json!(finished_at);
+    if st != "running" {
+        t["finished_at"] = json!(finished_at);
+    }
+    t
+}
+
+#[test]
+fn a_review_still_running_at_a_new_head_does_not_pass_the_new_cycle() {
+    let r = review_rig("");
+    // One worker, so the restart lands where the old runs are.
+    r.st.set("m1", None);
+    r.gh.pr(REPO, 41, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let at =
+        |secs: i64| (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs)).to_string();
+    let both = |st: &str, when: &str| {
+        Some(status(
+            &[],
+            vec![
+                review_task("nixer-app-41-review-cli", 41, st, when),
+                review_task("nixer-app-41-review-agy", 41, st, when),
+            ],
+        ))
+    };
+    // Both lanes are reviewing the first head when a new commit lands.
+    r.st.set("mini", both("running", &at(0)));
+    r.hub().outcome_tick().unwrap();
+    r.gh.set_head_sha(41, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    let lanes = r.lanes(41);
+    assert!(
+        lanes.iter().all(|l| l.head_sha.starts_with("fedcba")),
+        "{lanes:?}"
+    );
+    // Those runs end after the new lanes were claimed: they reviewed the old
+    // head, so the new cycle stays open and nobody is woken.
+    r.st.set("mini", both("waiting", &at(5)));
+    r.hub().outcome_tick().unwrap();
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(verdict(&r.lanes(41)), None, "{:?}", r.lanes(41));
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    // A stale failure does not fail the new cycle either.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                review_task("nixer-app-41-review-cli", 41, "waiting", &at(5)),
+                {
+                    let mut t = review_task("nixer-app-41-review-agy", 41, "failed", &at(5));
+                    t["last_outcome"] = json!("error");
+                    t
+                },
+            ],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(verdict(&r.lanes(41)), None, "{:?}", r.lanes(41));
+    // A later run of each lane (a follow-up on the new head) closes it.
+    r.st.set("mini", both("waiting", &at(60)));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(verdict(&r.lanes(41)), Some("passed"), "{:?}", r.lanes(41));
+}
+
+#[test]
+fn a_review_that_ended_before_the_new_head_is_not_held_back() {
+    let r = review_rig("");
+    // One worker, so the restart lands where the old runs are.
+    r.st.set("m1", None);
+    r.gh.pr(REPO, 42, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    // Only the CLI lane is still running at the push; agy answered already.
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                review_task(
+                    "nixer-app-42-review-cli",
+                    42,
+                    "running",
+                    "2020-01-01T00:00:00Z",
+                ),
+                review_task(
+                    "nixer-app-42-review-agy",
+                    42,
+                    "waiting",
+                    "2020-01-01T00:00:00Z",
+                ),
+            ],
+        )),
+    );
+    r.gh.set_head_sha(42, "fedcba9876543210fedcba9876543210fedcba98");
+    r.hub().intake_tick().unwrap();
+    let later = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60)).to_string();
+    r.st.set(
+        "mini",
+        Some(status(
+            &[],
+            vec![
+                review_task("nixer-app-42-review-cli", 42, "waiting", &later),
+                review_task("nixer-app-42-review-agy", 42, "waiting", &later),
+            ],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    // The agy lane's next run counts; the CLI lane's first finish is the old run.
+    let lanes = r.lanes(42);
+    let state = |n: &str| lanes.iter().find(|l| l.lane == n).unwrap().state.clone();
+    assert_eq!(state("review-agy"), "passed", "{lanes:?}");
+    assert_ne!(state("review-cli"), "passed", "{lanes:?}");
+}
+
 /// Add `label` to issue `n`'s labels on the mock GitHub.
 fn add_label(r: &Rig, n: i64, label: &str) {
     let mut labels = r.gh.labels(n);

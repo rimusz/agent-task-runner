@@ -502,6 +502,16 @@ impl Db {
         Ok(())
     }
 
+    /// Forget one hub note.
+    pub fn hub_note_forget(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+        )?;
+        Ok(())
+    }
+
     /// Record a hub note, or move its time to now when it is already there.
     pub fn hub_note_touch(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
         let conn = self.lock();
