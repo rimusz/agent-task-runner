@@ -660,7 +660,19 @@ pub async fn run_with_listen(
     github_auth_checks(&mut checks, cfg, config_path);
     github_token_api_check(&mut checks, cfg, config_path).await;
     repo_path_check(&mut checks, cfg);
-    intake_labels_check(&mut checks, cfg);
+    {
+        // `gh label list` per repo: off the async threads.
+        let c2 = cfg.clone();
+        let p2 = config_path.to_path_buf();
+        let found = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            intake_labels_check(&mut out, &c2, &|repo| real_repo_labels(&c2, &p2, repo));
+            out
+        })
+        .await
+        .unwrap_or_default();
+        checks.extend(found);
+    }
     shadow_overlap_check(&mut checks, cfg);
     listen_check(&mut checks, cfg, listen);
     reported_usage_check(&mut checks, cfg);
@@ -757,11 +769,15 @@ pub async fn run_with_listen(
     );
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
+        let hub_path = config_path.to_path_buf();
         // Workers are read over HTTP; keep that wait off the runtime worker.
         match tokio::task::spawn_blocking(move || {
             let mut extra = Vec::new();
             hub_check(&mut extra, &hub_cfg, &|w| {
                 crate::hub::http_status(&w.status_url, std::time::Duration::from_secs(6))
+            });
+            hub_worker_labels_check(&mut extra, &hub_cfg, &|repo| {
+                real_repo_labels(&hub_cfg, &hub_path, repo)
             });
             extra
         })
@@ -1701,22 +1717,190 @@ fn push_env_mode(checks: &mut Vec<Check>, snap: &crate::github_auth::Snapshot) {
     }
 }
 
-/// The label set each watched repo takes issues from (any of them).
-fn intake_labels_check(checks: &mut Vec<Check>, cfg: &Config) {
+/// Reads the labels defined in a GitHub repo (`owner/name`). Injected so
+/// tests run without `gh`.
+type RepoLabels<'a> = &'a dyn Fn(&str) -> anyhow::Result<Vec<String>>;
+
+/// How long doctor waits for one `gh label list`.
+const LABEL_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `gh label list` through the same `gh` and token the hub and poller use.
+fn real_repo_labels(cfg: &Config, config_path: &Path, repo: &str) -> anyhow::Result<Vec<String>> {
+    let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| cfg.github.cli.clone());
+    crate::hub::RealGh {
+        cfg,
+        config_path,
+        gh,
+    }
+    .repo_labels(repo, LABEL_LIST_LIMIT)
+}
+
+/// The command that creates `label` in `repo`. atr never runs it itself.
+pub fn gh_label_create_cmd(repo: &str, label: &str) -> String {
+    let plain = label
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '/'));
+    let label = if plain {
+        label.to_string()
+    } else {
+        format!("'{}'", label.replace('\'', "'\\''"))
+    };
+    format!("gh label create {label} --repo {repo}")
+}
+
+/// `want` minus the labels `have` (GitHub label names ignore case).
+fn missing_labels(want: &[String], have: &[String]) -> Vec<String> {
+    want.iter()
+        .filter(|w| !have.iter().any(|h| h.trim().eq_ignore_ascii_case(w.trim())))
+        .cloned()
+        .collect()
+}
+
+/// The hint for labels missing in `repo`: one `gh label create` each.
+fn label_create_hint(repo: &str, missing: &[String]) -> String {
+    let cmds: Vec<String> = missing
+        .iter()
+        .map(|l| gh_label_create_cmd(repo, l))
+        .collect();
+    format!("create them (atr never does): {}", cmds.join(" && "))
+}
+
+/// The label set each watched repo takes issues from (any of them), looked
+/// up in the GitHub repo (#369): a label that does not exist there can never
+/// be put on an issue, so nothing reaches this host through it.
+fn intake_labels_check(checks: &mut Vec<Check>, cfg: &Config, list: RepoLabels) {
     if !cfg.intake_allows(crate::task::SourceKind::Github) {
         return;
     }
     for r in cfg.enabled_watch_repos() {
-        if !r.github.is_empty() && !r.label.is_empty() {
-            let detail = format!("{}: {}", r.github, r.labels().join(", "));
+        if r.github.is_empty() || r.label.is_empty() {
+            continue;
+        }
+        let want = r.labels();
+        let name = format!("labels {}", r.name);
+        match list(&r.github) {
+            Ok(have) => {
+                let missing = missing_labels(&want, &have);
+                if missing.is_empty() {
+                    push(
+                        checks,
+                        &name,
+                        Status::Ok,
+                        format!("{}: {}", r.github, want.join(", ")),
+                        None,
+                    );
+                } else {
+                    push(
+                        checks,
+                        &name,
+                        Status::Warn,
+                        format!(
+                            "{}: {} not in the GitHub repo (configured: {}); no issue can carry it, so nothing reaches this host through it",
+                            r.github,
+                            missing.join(", "),
+                            want.join(", ")
+                        ),
+                        Some(label_create_hint(&r.github, &missing)),
+                    );
+                }
+            }
+            Err(e) => push(
+                checks,
+                &name,
+                Status::Ok,
+                format!(
+                    "{}: {} (not looked up: {})",
+                    r.github,
+                    want.join(", "),
+                    format!("{e:#}").lines().next().unwrap_or("")
+                ),
+                None,
+            ),
+        }
+    }
+}
+
+/// Hub: every `[[worker]]` hand-over label of each hub repo must exist in
+/// the GitHub repo (#369). The hub skips a worker whose label is missing
+/// there, so such a worker never gets a lane of that repo.
+fn hub_worker_labels_check(checks: &mut Vec<Check>, cfg: &Config, list: RepoLabels) {
+    if !cfg.hub.enabled {
+        return;
+    }
+    for r in cfg.enabled_watch_repos() {
+        if !cfg.hub_watches(&r) {
+            continue;
+        }
+        let allowed = cfg.hub.allowed_for(&r.github, "");
+        let mut want: Vec<(String, String)> = Vec::new();
+        for w in cfg.workers.iter().filter(|w| w.enabled) {
+            if allowed.as_ref().is_some_and(|a| !a.contains(&w.name)) {
+                continue;
+            }
+            want.push((w.name.clone(), w.label.clone()));
+            for lane in crate::hub_config::LANES {
+                if w.can(lane) {
+                    want.push((w.name.clone(), w.lane_label(lane)));
+                }
+            }
+        }
+        if want.is_empty() {
+            continue;
+        }
+        let name = format!("hub labels {}", r.name);
+        let have = match list(&r.github) {
+            Ok(h) => h,
+            Err(e) => {
+                push(
+                    checks,
+                    &name,
+                    Status::Ok,
+                    format!(
+                        "{}: worker labels not looked up: {}",
+                        r.github,
+                        format!("{e:#}").lines().next().unwrap_or("")
+                    ),
+                    None,
+                );
+                continue;
+            }
+        };
+        let labels: Vec<String> = want.iter().map(|(_, l)| l.clone()).collect();
+        let missing = missing_labels(&labels, &have);
+        if missing.is_empty() {
             push(
                 checks,
-                &format!("labels {}", r.name),
+                &name,
                 Status::Ok,
-                detail,
+                format!("{}: {} worker label(s) exist", r.github, labels.len()),
                 None,
             );
+            continue;
         }
+        let mut by_worker: Vec<(String, Vec<String>)> = Vec::new();
+        for (w, l) in want.iter().filter(|(_, l)| missing.contains(l)) {
+            match by_worker.iter_mut().find(|(n, _)| n == w) {
+                Some((_, ls)) => ls.push(l.clone()),
+                None => by_worker.push((w.clone(), vec![l.clone()])),
+            }
+        }
+        let detail = by_worker
+            .iter()
+            .map(|(w, ls)| format!("worker {w}: {}", ls.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        push(
+            checks,
+            &name,
+            Status::Warn,
+            format!(
+                "{}: not in the GitHub repo: {detail}; the hub skips such a worker for this repo",
+                r.github
+            ),
+            Some(label_create_hint(&r.github, &missing)),
+        );
     }
 }
 
@@ -5642,11 +5826,121 @@ cli = "/bin/true"
         )
         .unwrap();
         let mut checks = Vec::new();
-        intake_labels_check(&mut checks, &cfg);
+        intake_labels_check(&mut checks, &cfg, &|_| {
+            Ok(vec!["For:Atr".into(), "for:agnt".into(), "bug".into()])
+        });
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].name, "labels a");
         assert_eq!(checks[0].detail, "o/a: for:atr, for:agnt");
         assert_eq!(checks[0].status, Status::Ok);
+
+        // #369: a configured label the GitHub repo does not have is a warning
+        // with the command that creates it.
+        let mut checks = Vec::new();
+        intake_labels_check(&mut checks, &cfg, &|_| Ok(vec!["for:atr".into()]));
+        assert_eq!(checks[0].status, Status::Warn, "{:?}", checks[0]);
+        assert!(
+            checks[0]
+                .detail
+                .starts_with("o/a: for:agnt not in the GitHub repo"),
+            "{}",
+            checks[0].detail
+        );
+        assert_eq!(
+            checks[0].hint.as_deref(),
+            Some("create them (atr never does): gh label create for:agnt --repo o/a")
+        );
+
+        // A lookup that fails is not a finding: the labels are listed as before.
+        let mut checks = Vec::new();
+        intake_labels_check(&mut checks, &cfg, &|_| anyhow::bail!("gh: offline"));
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(checks[0].detail.contains("not looked up: gh: offline"));
+    }
+
+    #[test]
+    fn hub_doctor_warns_about_worker_labels_missing_in_the_repo() {
+        let (dir, _, _) = mini_cfg("");
+        let cfg = crate::config::Config::from_raw(
+            toml::from_str(&format!(
+                r#"repo_path = "{}"
+[github]
+enabled = true
+[hub]
+enabled = true
+[[repo]]
+name = "nixer-app"
+path = "/tmp/a"
+github = "o/nixer-app"
+label = "atr:mini"
+[[worker]]
+name = "mini"
+local = true
+capabilities = ["ios", "android"]
+[[worker]]
+name = "rsmbp"
+status_url = "http://127.0.0.1:9/status"
+capabilities = ["ios"]
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+                dir.path().display()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let have = |_: &str| -> anyhow::Result<Vec<String>> {
+            Ok(
+                ["atr:mini", "atr:mini:ios", "atr:mini:android", "atr:rsmbp"]
+                    .map(String::from)
+                    .to_vec(),
+            )
+        };
+        let mut checks = Vec::new();
+        hub_worker_labels_check(&mut checks, &cfg, &have);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        let c = &checks[0];
+        assert_eq!(c.name, "hub labels nixer-app");
+        assert_eq!(c.status, Status::Warn);
+        assert!(
+            c.detail
+                .contains("not in the GitHub repo: worker rsmbp: atr:rsmbp:ios;"),
+            "{}",
+            c.detail
+        );
+        assert_eq!(
+            c.hint.as_deref(),
+            Some("create them (atr never does): gh label create atr:rsmbp:ios --repo o/nixer-app")
+        );
+
+        let all = |_: &str| -> anyhow::Result<Vec<String>> {
+            Ok([
+                "atr:mini",
+                "atr:mini:ios",
+                "atr:mini:android",
+                "atr:rsmbp",
+                "atr:rsmbp:ios",
+            ]
+            .map(String::from)
+            .to_vec())
+        };
+        let mut checks = Vec::new();
+        hub_worker_labels_check(&mut checks, &cfg, &all);
+        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert_eq!(checks[0].detail, "o/nixer-app: 5 worker label(s) exist");
+    }
+
+    #[test]
+    fn gh_label_create_cmd_quotes_only_when_needed() {
+        assert_eq!(
+            gh_label_create_cmd("o/r", "atr:rsmbp"),
+            "gh label create atr:rsmbp --repo o/r"
+        );
+        assert_eq!(
+            gh_label_create_cmd("o/r", "needs review"),
+            "gh label create 'needs review' --repo o/r"
+        );
     }
 
     /// #245: doctor names the poller state in the words `atr status` uses.

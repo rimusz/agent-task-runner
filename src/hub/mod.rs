@@ -111,15 +111,26 @@ pub trait GhApi {
     /// One edit: add and remove labels together.
     fn edit(&self, repo: &str, issue: i64, add: &[String], remove: &[String]) -> Result<()>;
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()>;
+    /// Every label defined in `repo` (`gh label list`). `Err` when it could
+    /// not be read: the hub then tries its edits as before (#369).
+    fn labels(&self, _repo: &str) -> Result<Vec<String>> {
+        anyhow::bail!("label list not available")
+    }
 }
 
 /// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
 /// one tick, so however many steps ask (adopt, the open-cycle sweep, retry
 /// or move, expiry, the end-wake), an issue costs one `gh` call per tick.
 /// `None` is "GitHub did not answer", kept too so a failing `gh` is not run
-/// again and again inside the tick.
+/// again and again inside the tick. A repo's label list is read at most once
+/// a tick too (`None`: it could not be read), and a missing worker label is
+/// logged once a tick.
 #[derive(Debug, Default)]
-pub struct GhSeen(std::cell::RefCell<HashMap<(String, i64), Option<GhState>>>);
+pub struct GhSeen {
+    states: std::cell::RefCell<HashMap<(String, i64), Option<GhState>>>,
+    labels: std::cell::RefCell<HashMap<String, Option<Vec<String>>>>,
+    missing_logged: std::cell::RefCell<std::collections::HashSet<(String, String)>>,
+}
 
 pub trait StatusApi {
     /// The worker's `/status` JSON (local worker: this process).
@@ -233,6 +244,11 @@ impl Hub<'_> {
     /// limits) is checked as well: one that could never take this repo says
     /// so, instead of naming a state that will pass (#253). Only a worker
     /// `[hub.allowed_workers]` already keeps off the repo is left alone.
+    ///
+    /// A worker whose hand-over label does not exist in the GitHub repo is out
+    /// the same way (#369): `gh issue edit --add-label` would fail, so the
+    /// hub could neither give it the lane nor move a lane to it. That is
+    /// checked even when the worker's `/status` is not known.
     fn block_unwatched(
         &self,
         ws: &[&WorkerEntry],
@@ -245,19 +261,18 @@ impl Hub<'_> {
             if placement::is_not_allowed(&v.avail) {
                 continue;
             }
-            let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) else {
-                continue;
+            let st = statuses.get(&w.name).and_then(|s| s.as_ref());
+            let gap = |label: &str| {
+                st.and_then(|st| watch_gap(st, repo, label))
+                    .or_else(|| self.missing_label_gap(repo, &w.name, label))
             };
             if !matches!(kind, IntakeKind::Proof) {
-                if let Some(why) = watch_gap(st, repo, &w.label) {
+                if let Some(why) = gap(&w.label) {
                     v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
                 }
                 continue;
             }
-            let gaps = [
-                watch_gap(st, repo, &w.lane_label("ios")),
-                watch_gap(st, repo, &w.lane_label("android")),
-            ];
+            let gaps = [gap(&w.lane_label("ios")), gap(&w.lane_label("android"))];
             if matches!(v.avail, Avail::Blocked(_)) {
                 // Already out: only "watches neither lane" is said as well
                 // (after `draining`) or instead (of a state that passes).
@@ -281,6 +296,54 @@ impl Hub<'_> {
                 }
             }
         }
+    }
+
+    /// Why `label` cannot be put on an issue of `repo`: GitHub has no such
+    /// label there (#369). `None` when it exists, or when the repo's label
+    /// list could not be read (the edit is then tried as before). Logged once
+    /// a tick per repo and label, with the command that creates it; the hub
+    /// never creates a label itself.
+    fn missing_label_gap(&self, repo: &str, worker: &str, label: &str) -> Option<String> {
+        let key = repo.trim().to_ascii_lowercase();
+        let cached = self.gh_seen.labels.borrow().get(&key).cloned();
+        let have = match cached {
+            Some(h) => h,
+            None => {
+                let h = match self.env.gh.labels(repo) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::debug!(%repo, "hub: repo labels unknown: {e:#}");
+                        None
+                    }
+                };
+                self.gh_seen
+                    .labels
+                    .borrow_mut()
+                    .insert(key.clone(), h.clone());
+                h
+            }
+        }?;
+        if have
+            .iter()
+            .any(|l| l.trim().eq_ignore_ascii_case(label.trim()))
+        {
+            return None;
+        }
+        if self
+            .gh_seen
+            .missing_logged
+            .borrow_mut()
+            .insert((key, label.to_ascii_lowercase()))
+        {
+            tracing::warn!(
+                %repo,
+                %worker,
+                %label,
+                create = %crate::doctor::gh_label_create_cmd(repo, label),
+                "hub: skipping worker: its label does not exist in the GitHub repo"
+            );
+        }
+        Some(format!("label {label} does not exist on {repo}"))
     }
 
     /// Every label the hub owns on an issue: intake and all worker labels.
@@ -1294,7 +1357,7 @@ impl Hub<'_> {
     /// answer; nothing is decided on that.
     fn gh_state(&self, repo: &str, issue: i64) -> Option<GhState> {
         let key = (repo.to_string(), issue);
-        if let Some(seen) = self.gh_seen.0.borrow().get(&key) {
+        if let Some(seen) = self.gh_seen.states.borrow().get(&key) {
             return *seen;
         }
         let state = match self.env.gh.state(repo, issue) {
@@ -1304,7 +1367,7 @@ impl Hub<'_> {
                 None
             }
         };
-        self.gh_seen.0.borrow_mut().insert(key, state);
+        self.gh_seen.states.borrow_mut().insert(key, state);
         state
     }
 

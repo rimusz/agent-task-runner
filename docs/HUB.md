@@ -206,6 +206,23 @@ worker's `/status` and skips one that would never start it:
 | that row is disabled | `its [[repo]] for owner/repo is disabled` |
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
+**The label must exist in the GitHub repo** (#369). GitHub refuses to put a
+label on an issue when the repo does not define it (`'atr:rsmbp' not
+found`), so the hub reads the repo's labels (`gh label list`, once a tick per
+repo) and skips a worker whose hand-over label is not there: `label
+atr:<name> does not exist on owner/repo` (per proof lane: `label
+atr:<name>:ios …`). This is checked even when the worker's `/status` is not
+known, and the hub's log says it once a tick with the `gh label create`
+command (`hub: skipping worker: its label does not exist in the GitHub
+repo`). The hub never creates a label. When the list cannot be read (`gh`
+fails), nothing is skipped for it and the edit is tried as before. An
+ack-timeout or failure move therefore goes to the next worker instead of
+failing on the missing label and leaving the lane to be released.
+`atr doctor` on the hub warns (`hub labels <repo>`) about every enabled
+`[[worker]]` label (its lane labels only for the platforms in its
+`capabilities`) the repo lacks, and on a worker (`labels <repo>`) about every
+`[[repo]] label` the repo lacks, with the commands that create them.
+
 A proof worker that watches only one lane label gets only that lane, and one
 that watches neither says both in one part (`does not watch atr:<name>:ios or
 atr:<name>:android on owner/repo`). A worker
@@ -227,7 +244,8 @@ after `ack_timeout`.
 instead of `no worker under limits (…)`: every worker is out for a reason that
 needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
 `GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
-…`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
+…`, `its [[repo]] for … is disabled`, `does not watch …`, `label … does not
+exist on …`). One worker that is
 only busy, over a limit, out of free slots, behind a runner lock, short of
 provider quota or outside its daytime window keeps the old start. A proof
 needs a worker for each platform, so its wait also starts `no worker can take
