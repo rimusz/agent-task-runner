@@ -655,7 +655,9 @@ struct Groups {
     running: Vec<Value>,
     waiting: Vec<Value>,
     held: Vec<Value>,
-    /// Failed in the last `RECENT_HOURS`: what the headline counts as stuck.
+    /// What the headline counts as stuck: failed in the last `RECENT_HOURS`,
+    /// or handed to a machine that is not answering. Each row is also in
+    /// `failed` and carries `stuck` (why, in words) for the page's badge.
     stuck: Vec<Value>,
     /// Every failed task of the last 30 days; each row has `age_s` (or null).
     failed: Vec<Value>,
@@ -663,17 +665,53 @@ struct Groups {
 }
 
 /// Failed rows no older than `days`, newest first, capped like the other groups.
+/// A stuck row is always kept and comes first, so the headline's "stuck"
+/// line always leads to its rows (#365).
 fn failed_window(rows: &[Value], days: i64) -> Value {
     let mut keep: Vec<&Value> = rows
         .iter()
-        .filter(|r| r["age_s"].as_i64().is_none_or(|a| a <= days * 86_400))
+        .filter(|r| is_stuck(r) || r["age_s"].as_i64().is_none_or(|a| a <= days * 86_400))
         .collect();
-    keep.sort_by_key(|r| r["age_s"].as_i64().unwrap_or(0));
+    keep.sort_by_key(|r| (!is_stuck(r), r["age_s"].as_i64().unwrap_or(0)));
     json!({
         "total": keep.len(),
         "rows": keep.into_iter().take(GROUP_CAP).cloned().collect::<Vec<_>>(),
     })
 }
+
+fn is_stuck(row: &Value) -> bool {
+    row.get("stuck").is_some_and(|v| v.is_string())
+}
+
+/// Why a row counts as stuck, as its badge says it (#365). Each kind has its
+/// own line under the headline, in this order: (row reason, one, many with
+/// `{n}`).
+const STUCK_FAILED: &str = "failed in the last 24 hours";
+const STUCK_NEEDS: &str = "asked for you in the last 24 hours";
+const STUCK_SILENT: &str = "its machine stopped answering";
+const STUCK_CLOSED: &str = "the hub closed it: open too long";
+const STUCK_LINES: [(&str, &str, &str); 4] = [
+    (
+        STUCK_FAILED,
+        "1 task failed in the last 24 hours",
+        "{n} tasks failed in the last 24 hours",
+    ),
+    (
+        STUCK_NEEDS,
+        "1 task asked for you in the last 24 hours",
+        "{n} tasks asked for you in the last 24 hours",
+    ),
+    (
+        STUCK_SILENT,
+        "1 task is stuck on a machine that stopped answering",
+        "{n} tasks are stuck on machines that stopped answering",
+    ),
+    (
+        STUCK_CLOSED,
+        "1 task was closed by the hub (open too long)",
+        "{n} tasks were closed by the hub (open too long)",
+    ),
+];
 
 /// What finished in the picked range (#345), newest first, capped at
 /// [`DONE_CAP`], with the range in words for the tab.
@@ -691,6 +729,9 @@ fn done_window(mut rows: Vec<Value>, range: &super::history::Range) -> Value {
 
 struct Problem {
     fail: bool,
+    /// The Work tab that holds the rows behind this line (#365): the page
+    /// turns the line into a button that opens that tab.
+    tab: Option<&'static str>,
     text: String,
 }
 
@@ -782,6 +823,7 @@ pub fn build(i: &Input<'_>) -> Value {
             names.push_str(&format!(" and {} more", n - UNTAKEN_NAMED));
         }
         problems.push(Problem {
+            tab: None,
             fail: false,
             text: if n == 1 {
                 format!("1 issue cannot be taken by any machine: {names}")
@@ -797,20 +839,26 @@ pub fn build(i: &Input<'_>) -> Value {
 
     if i.intake_paused {
         problems.push(Problem {
+            tab: None,
             fail: false,
             text: "New work is paused on the hub (resume with `atr resume` or /resume)".into(),
         });
     }
-    if !groups.stuck.is_empty() {
-        let n = groups.stuck.len();
-        problems.push(Problem {
-            fail: false,
-            text: if n == 1 {
-                "1 task is stuck".into()
-            } else {
-                format!("{n} tasks are stuck")
-            },
-        });
+    // The stuck count, split by why, each line leading to the Failed tab
+    // where those rows carry a "stuck" badge (#365).
+    for (kind, one, many) in STUCK_LINES {
+        let n = groups.stuck.iter().filter(|r| r["stuck"] == kind).count();
+        if n > 0 {
+            problems.push(Problem {
+                tab: Some("failed"),
+                fail: false,
+                text: if n == 1 {
+                    one.to_string()
+                } else {
+                    many.replace("{n}", &n.to_string())
+                },
+            });
+        }
     }
     let all_down = expected > 0 && up == 0;
     let none = i.cfg.workers.iter().filter(|w| w.enabled).count() == 0;
@@ -818,6 +866,7 @@ pub fn build(i: &Input<'_>) -> Value {
         problems.insert(
             0,
             Problem {
+                tab: None,
                 fail: true,
                 text: "No machine is set up to run tasks (add one with `atr worker add`)".into(),
             },
@@ -894,10 +943,16 @@ pub fn build(i: &Input<'_>) -> Value {
             "level": level,
             "headline": headline,
             "summary": sub,
-            "problems": problems.iter().map(|p| json!({
-                "level": if p.fail { "fail" } else { "warn" },
-                "text": p.text,
-            })).collect::<Vec<_>>(),
+            "problems": problems.iter().map(|p| {
+                let mut v = json!({
+                    "level": if p.fail { "fail" } else { "warn" },
+                    "text": p.text,
+                });
+                if let Some(tab) = p.tab {
+                    v["tab"] = json!(tab);
+                }
+                v
+            }).collect::<Vec<_>>(),
         },
         "workers": cards,
         "tasks": {
@@ -987,6 +1042,7 @@ fn worker_card(
             )
         };
         problems.push(Problem {
+            tab: None,
             fail: true,
             text: prob,
         });
@@ -1005,6 +1061,7 @@ fn worker_card(
             Avail::Blocked(r) => match r.as_str() {
                 "GitHub auth failing" => {
                     problems.push(Problem {
+                        tab: None,
                         fail: false,
                         text: format!("GitHub sign-in is failing on {}", w.name),
                     });
@@ -1037,6 +1094,7 @@ fn worker_card(
                 // that: not "All good" (#254).
                 "GitHub intake off" => {
                     problems.push(Problem {
+                        tab: None,
                         fail: false,
                         text: format!(
                             "GitHub intake is off on {}, so the hub cannot hand it work",
@@ -1053,6 +1111,7 @@ fn worker_card(
                 }
                 other => {
                     problems.push(Problem {
+                        tab: None,
                         fail: false,
                         text: format!("{} cannot take work: {other}", w.name),
                     });
@@ -1075,6 +1134,7 @@ fn worker_card(
         };
         if warn {
             problems.push(Problem {
+                tab: None,
                 fail: false,
                 text: match d.state {
                     DriftState::Drift => format!(
@@ -1879,6 +1939,11 @@ fn worker_rows(
                 row["cost_usd"] = json!(cost_usd);
             }
             if recent_failure {
+                row["stuck"] = json!(if status == "needs_attention" {
+                    STUCK_NEEDS
+                } else {
+                    STUCK_FAILED
+                });
                 out.stuck.push(row.clone());
             }
             group.push(row);
@@ -2013,7 +2078,7 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 since,
             )),
             "assigned" if st.is_none() => {
-                let r = row(
+                let mut r = row(
                     format!(
                         "{} is not answering ({} of {} checks missed); the hub moves or fails it after that",
                         l.worker,
@@ -2022,6 +2087,7 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                     ),
                     since,
                 );
+                r["stuck"] = json!(STUCK_SILENT);
                 out.stuck.push(r.clone());
                 out.failed.push(r);
             }
@@ -2038,18 +2104,25 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
             }
             "failed" | "expired" if created.is_some_and(|c| when.recent(c)) => {
                 let d = l.detail.trim();
-                let reason = if d.contains("no ack") {
-                    "no machine started it in time; the hub gave it back".to_string()
+                let (reason, kind) = if d.contains("no ack") {
+                    (
+                        "no machine started it in time; the hub gave it back".to_string(),
+                        STUCK_FAILED,
+                    )
                 } else if d.contains("unreachable") {
-                    format!("{} stopped answering while it had this task", l.worker)
+                    (
+                        format!("{} stopped answering while it had this task", l.worker),
+                        STUCK_SILENT,
+                    )
                 } else if l.state == "expired" {
-                    "open too long; the hub closed it".to_string()
+                    ("open too long; the hub closed it".to_string(), STUCK_CLOSED)
                 } else if d.is_empty() {
-                    "failed".to_string()
+                    ("failed".to_string(), STUCK_FAILED)
                 } else {
-                    format!("failed: {}", clip(d, 160))
+                    (format!("failed: {}", clip(d, 160)), STUCK_FAILED)
                 };
-                let r = row(reason, since);
+                let mut r = row(reason, since);
+                r["stuck"] = json!(kind);
                 out.stuck.push(r.clone());
                 out.failed.push(r);
             }
