@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.81 (2026-12-09)
+
 ### Added
 
 - Hub review lanes, part 1 of #356 (off by default). `[hub] review_labels` (e.g. `["atr:review"]`, also an intake label) and `review_class_label` add a **review** intake kind: a labelled pull request gets one read-only CLI review lane and one read-only agy review lane (`atr:<worker>:review-cli`, `atr:<worker>:review-agy`; light research slots, never a testing slot) on its head SHA. The worker runs each as `<repo>-<n>-review-cli|agy`: tree at the pull request head, no push, output `text`, provider from `[labels."atr:review-cli"]` / `[labels."atr:review-agy"]`, and atr posts the answer as one `atr review (cli|agy) <sha>: PASS|CHANGES` comment with the findings, edited instead of repeated on a rerun of the same SHA. A review and a proof or coding cycle on one pull request wait for each other instead of superseding. Commit statuses, the author wake and the doctor check follow in the next parts. See `docs/HUB.md#review-lanes`. A rerun edits only a verdict comment written by the worker's own GitHub login (`gh api user`); a comment someone else wrote with the same first line is left alone, and when the edit fails the verdict is posted as a new comment.
