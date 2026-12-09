@@ -343,30 +343,50 @@ impl Db {
         Ok(out)
     }
 
-    /// Operator release (#212): a parked task gives up the pool tree it
-    /// holds. Clears its stored worktree and its slot rows in one step, only
-    /// while it is still `waiting` / `needs_attention` with no live run.
-    /// Returns false when the task moved on (queued, running) meanwhile.
-    pub fn release_parked_slot(&self, task_key: &str) -> Result<bool> {
+    /// Operator and automatic release (#212, #364): a parked task gives up
+    /// the pool tree at `path`. Clears its stored worktree and its slot rows
+    /// in one transaction, only while it is still `waiting` /
+    /// `needs_attention` on that tree, with no live run and no follow-up
+    /// message waiting. Returns false when the task moved on meanwhile; the
+    /// caller cleans the tree only after this returned true.
+    pub fn release_parked_slot(&self, task_key: &str, path: &Path) -> Result<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if task_open_run_live(&tx, task_key)? {
+        let row = tx
+            .query_row(
+                "SELECT status, worktree,
+                        (SELECT COUNT(*) FROM messages m
+                          WHERE m.task_key = t.key AND m.consumed_by_run IS NULL)
+                 FROM tasks t WHERE key = ?1",
+                params![task_key],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let parked = row.is_some_and(|(status, wt, pending)| {
+            status_may_hold_work(&status)
+                && pending == 0
+                && wt.is_some_and(|w| crate::config::paths_eq(Path::new(&w), path))
+        });
+        if !parked || task_open_run_live(&tx, task_key)? {
             tx.commit()?;
             return Ok(false);
         }
-        let n = tx.execute(
-            "UPDATE tasks SET worktree = NULL
-             WHERE key = ?1 AND status IN ('waiting', 'needs_attention')",
+        tx.execute(
+            "UPDATE tasks SET worktree = NULL WHERE key = ?1",
             params![task_key],
         )?;
-        if n > 0 {
-            tx.execute(
-                "DELETE FROM pool_slots WHERE task_key = ?1",
-                params![task_key],
-            )?;
-        }
+        tx.execute(
+            "DELETE FROM pool_slots WHERE task_key = ?1",
+            params![task_key],
+        )?;
         tx.commit()?;
-        Ok(n > 0)
+        Ok(true)
     }
 
     /// Pool slot rows (path, task_key) for cleanup.

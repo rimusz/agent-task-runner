@@ -380,7 +380,11 @@ pub(crate) fn held_slot_age_check_with_db(
         .iter()
         .filter(|h| match h.release {
             crate::poolslots::AutoRelease::Off => h.held_for(now).is_some_and(|d| d > limit),
-            crate::poolslots::AutoRelease::Due => true,
+            // atr serve releases a due slot within a minute: only one left
+            // well past its time is news.
+            crate::poolslots::AutoRelease::Due => h
+                .held_for(now)
+                .is_some_and(|d| d > limit + std::time::Duration::from_secs(600)),
             _ => false,
         })
         .map(|h| {

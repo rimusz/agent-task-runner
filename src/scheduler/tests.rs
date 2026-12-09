@@ -3375,7 +3375,7 @@ fn slots_release_refuses_a_live_holder() {
         shared.db.get_task("gh-1").unwrap().unwrap().worktree,
         Some(wt.display().to_string())
     );
-    assert!(!shared.db.release_parked_slot("gh-1").unwrap());
+    assert!(!shared.db.release_parked_slot("gh-1", &wt).unwrap());
 }
 
 /// #282: a task whose tree gc removed continues on its own branch. A first
@@ -3629,4 +3629,68 @@ fn auto_release_decision_by_age_and_state() {
         decide(true, "waiting", "cli-default", ago(99), day, now),
         AutoRelease::Never
     );
+}
+
+/// #364 review: a holder that moves on between the listing and the release
+/// (a follow-up waiting, claimed into flight, or queued) keeps its slot and
+/// its files: the state db gives the slot up first, and the tree is cleaned
+/// only after that succeeded.
+#[test]
+fn a_holder_that_moved_on_keeps_its_dirty_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"1h\"\n";
+    let (shared, _repo, wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let dirty = || std::fs::read_to_string(wt.join("README.md")).unwrap();
+    let kept = |shared: &Shared| {
+        assert_eq!(
+            shared.db.get_task("gh-1").unwrap().unwrap().worktree,
+            Some(wt.display().to_string())
+        );
+    };
+
+    // A follow-up is waiting: the listing still says parked.
+    let msg = shared
+        .db
+        .enqueue_message("gh-1", "one more thing", "test")
+        .unwrap();
+    assert!(crate::poolslots::list(&shared.db).unwrap()[0].holder.parked);
+    let err = crate::poolslots::release(&shared, "gh-1").unwrap_err();
+    assert!(err.to_string().contains("keeps the slot"), "{err}");
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(48)).is_empty());
+    assert_eq!(dirty(), "undelivered edit\n", "files kept");
+    kept(&shared);
+    shared.db.mark_consumed(&[msg], 0).unwrap();
+
+    // Claimed into flight by the scheduler.
+    crate::util::lock_or_recover(&shared.inflight).insert(
+        "gh-1".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 1,
+            run_id: 1,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(48)).is_empty());
+    assert_eq!(dirty(), "undelivered edit\n");
+    kept(&shared);
+    crate::util::lock_or_recover(&shared.inflight).clear();
+
+    // Queued (or running) by the time the db is asked: no release.
+    shared.db.set_status("gh-1", "queued").unwrap();
+    assert!(!shared.db.release_parked_slot("gh-1", &wt).unwrap());
+    // On another tree: no release either.
+    shared.db.set_status("gh-1", "needs_attention").unwrap();
+    assert!(!shared
+        .db
+        .release_parked_slot("gh-1", &dir.path().join("elsewhere"))
+        .unwrap());
+    assert_eq!(dirty(), "undelivered edit\n");
+    kept(&shared);
+
+    // Once nothing holds it back, the release goes through.
+    let done = crate::poolslots::auto_release(&shared, hours_from_now(48));
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(dirty(), "test repo\n");
 }
