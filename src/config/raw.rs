@@ -650,6 +650,23 @@ pub struct RawTelegramAgent {
     pub memory: RawTelegramAgentMemory,
     #[serde(default)]
     pub shared_brain: RawSharedBrain,
+    /// `[[telegram.agent.owner]]`: one person across Telegram and Slack.
+    #[serde(default, rename = "owner")]
+    pub owners: Vec<RawOwner>,
+}
+
+/// `[[telegram.agent.owner]]` (#381): who the assistant talks to, by
+/// Telegram chat id and Slack user id.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawOwner {
+    #[serde(default)]
+    pub name: String,
+    /// Telegram private chat id (= user id). 0 = none.
+    #[serde(default)]
+    pub telegram: i64,
+    /// Slack user id (`U…`). Empty = none.
+    #[serde(default)]
+    pub slack: String,
 }
 
 /// `[telegram.agent.shared_brain]` (#381): a git repo (or local path) of
@@ -684,6 +701,7 @@ impl Default for RawTelegramAgent {
             status_inject_chars: default_status_inject_chars(),
             memory: RawTelegramAgentMemory::default(),
             shared_brain: RawSharedBrain::default(),
+            owners: Vec::new(),
         }
     }
 }
@@ -748,6 +766,16 @@ pub(super) fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) 
             },
             dir: worktree_root.join("_src").join("assistant-brain"),
         },
+        owners: raw
+            .owners
+            .into_iter()
+            .filter(|o| !o.name.trim().is_empty())
+            .map(|o| Owner {
+                name: o.name.trim().to_string(),
+                telegram: o.telegram,
+                slack: o.slack.trim().to_string(),
+            })
+            .collect(),
     }
 }
 

@@ -7,7 +7,7 @@ use anyhow::bail;
 /// `sl_<channel>`.
 pub fn assistant_task_key(chat: i64) -> String {
     if let Some(channel) = current_slack_channel() {
-        return crate::slack::assistant_task_key(&channel);
+        return crate::slack::assistant_task_key(&channel, current_slack_thread().as_deref());
     }
     match current_thread() {
         Some(t) => format!("{ASSISTANT_PREFIX}{chat}_t{t}"),
@@ -449,6 +449,13 @@ pub(super) fn handle_assistant(
         },
     ) {
         Ok(outcome) => {
+            // #381: who wrote, for `## Who you are talking to`.
+            let speaker = match current_slack_user() {
+                Some(u) => format!("slack:{u}"),
+                None if is_slack_transport() => String::new(),
+                None => format!("telegram:{chat}"),
+            };
+            crate::tgagent::record_speaker(shared, &key, &speaker);
             if !pin.is_empty() {
                 let _ = shared
                     .db
@@ -568,6 +575,8 @@ pub(crate) fn assistant_reply_for_slack(
     with_transport(
         Transport::Slack {
             channel: channel.to_string(),
+            thread: crate::slack::thread_from_assistant_key(key),
+            user: String::new(),
         },
         || assistant_reply_inner(shared, key, run_id, outcome),
     )

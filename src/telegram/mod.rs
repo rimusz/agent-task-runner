@@ -89,6 +89,7 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
+pub(crate) use task_card::report_back;
 
 pub(super) const MAX_TEXT: usize = 3500;
 pub(super) const COMMANDS: &str = "\
@@ -124,6 +125,10 @@ pub(crate) enum Transport {
     Telegram,
     Slack {
         channel: String,
+        /// Channel @mention thread (#381); `None` in a DM.
+        thread: Option<String>,
+        /// Slack user who wrote (for the owner mapping); empty when unknown.
+        user: String,
     },
 }
 
@@ -148,7 +153,21 @@ pub(crate) fn is_slack_transport() -> bool {
 
 pub(crate) fn current_slack_channel() -> Option<String> {
     match current_transport() {
-        Transport::Slack { channel } => Some(channel),
+        Transport::Slack { channel, .. } => Some(channel),
+        Transport::Telegram => None,
+    }
+}
+
+pub(crate) fn current_slack_thread() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { thread, .. } => thread,
+        Transport::Telegram => None,
+    }
+}
+
+pub(crate) fn current_slack_user() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { user, .. } => Some(user).filter(|u| !u.is_empty()),
         Transport::Telegram => None,
     }
 }

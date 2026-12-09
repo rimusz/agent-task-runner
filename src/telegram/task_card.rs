@@ -614,3 +614,49 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     send_outgoing(shared, &cfg, o);
     true
 }
+
+/// #381: a task started from a chat (Telegram, or a Slack DM or thread)
+/// reports a failure or a needs-attention stop back where it was started.
+/// Slack alerts go to the alerts channel, so the starting DM/thread always
+/// gets this line; a Telegram chat gets it only when the `[telegram] events`
+/// / `alerts` filters kept the normal alert from it (no duplicate).
+pub(crate) fn report_back(
+    _shared: &Shared,
+    cfg: &Config,
+    event: crate::notify::Event,
+    card: &AlertCard,
+    task: &Task,
+) {
+    use crate::notify::Event;
+    if task.shadow || is_assistant_key(&task.key) || crate::tui::is_tui_key(&task.key) {
+        return;
+    }
+    if !matches!(event, Event::Failed | Event::NeedsAttention) {
+        return;
+    }
+    match task.source_kind.as_str() {
+        "slack" => {
+            let spec = task.output_spec.trim();
+            if !spec.is_empty() {
+                let text = crate::slack::format::telegram_html_to_slack_mrkdwn(&card.text);
+                crate::slack::deliver_task_reply(cfg, spec, &text);
+            }
+        }
+        "telegram" => {
+            let alerted = cfg.telegram.enabled
+                && crate::notify::allows_event(&cfg.telegram, event)
+                && crate::notify::alerts_allow(
+                    cfg.telegram.alerts,
+                    event,
+                    card.is_terminal_failure,
+                );
+            if alerted {
+                return;
+            }
+            if let Some(chat) = reply_chat(&cfg.telegram, task) {
+                send_one(&cfg.telegram, chat, &card.text, None);
+            }
+        }
+        _ => {}
+    }
+}

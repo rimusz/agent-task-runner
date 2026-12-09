@@ -731,7 +731,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
     if assistant && cfg.telegram.agent.enabled {
-        let tail = crate::tgagent::variable_tail(&shared);
+        let tail = crate::tgagent::variable_tail(&shared, &key);
         if !tail.is_empty() {
             if resume_delta {
                 if !rendered.ends_with('\n') {

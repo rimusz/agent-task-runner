@@ -146,6 +146,7 @@ pub fn outgoing_to_slack(
         } else {
             None
         },
+        thread_ts: None,
     }
 }
 

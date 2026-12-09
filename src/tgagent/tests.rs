@@ -148,7 +148,7 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     assert_eq!(prompt::hash_prefix(&prefix_of(&cfg)), hash);
 
     let rendered = format!("{prefix}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
-    let tail = variable_tail(&shared);
+    let tail = variable_tail(&shared, "tg42");
     assert!(tail.contains("## Memory (atr)"), "{tail}");
     assert!(tail.contains("## atr status (live)"), "{tail}");
     let injected = crate::task::insert_before_messages(&rendered, &tail);
@@ -731,7 +731,7 @@ fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
     assert!(block.contains("## Shared brain"), "{block}");
     assert!(block.contains("Merge only on green CI."), "{block}");
     assert!(!block.contains("outside the subdir"), "{block}");
-    assert!(variable_tail(&shared).contains("Merge only on green CI."));
+    assert!(variable_tail(&shared, "tg42").contains("Merge only on green CI."));
     assert!(prefix_of(&cfg).contains("Propose a lasting ruling"));
 
     // Upstream moves on: the next pull follows it.

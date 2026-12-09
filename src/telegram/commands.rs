@@ -25,6 +25,8 @@ pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
 pub(crate) fn handle_slack_message(
     shared: &Shared,
     channel: &str,
+    thread: Option<&str>,
+    user: &str,
     text: &str,
 ) -> Result<Vec<Outgoing>> {
     let chat = crate::slack::slack_chat_id(channel);
@@ -35,6 +37,8 @@ pub(crate) fn handle_slack_message(
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
+            thread: thread.map(str::to_string),
+            user: user.to_string(),
         },
         || dispatch_message(shared, chat, text, None),
     ))
@@ -44,6 +48,8 @@ pub(crate) fn handle_slack_message(
 pub(crate) fn handle_slack_callback(
     shared: &Shared,
     channel: &str,
+    thread: Option<&str>,
+    user: &str,
     data: &str,
     has_message: bool,
 ) -> Result<Vec<Outgoing>> {
@@ -51,6 +57,8 @@ pub(crate) fn handle_slack_callback(
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
+            thread: thread.map(str::to_string),
+            user: user.to_string(),
         },
         || dispatch_callback(shared, chat, data, has_message.then_some(1)),
     ))
@@ -831,6 +839,22 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
+/// #381: with `[[telegram.agent.owner]]` set (and the agent on), only a
+/// listed owner may start a task from chat; everyone else on the allow-list
+/// can still ask questions.
+fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
+    let owners = &cfg.telegram.agent.owners;
+    if !cfg.telegram.agent.enabled || owners.is_empty() {
+        return None;
+    }
+    let ok = match current_slack_user() {
+        Some(u) => owners.iter().any(|o| o.slack == u),
+        None if is_slack_transport() => false,
+        None => owners.iter().any(|o| o.telegram != 0 && o.telegram == chat),
+    };
+    (!ok).then(|| "only an owner ([[telegram.agent.owner]]) can start tasks from chat".into())
+}
+
 pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let slack_channel = current_slack_channel();
@@ -843,6 +867,17 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         return Outgoing {
             chat_id: chat,
             text: format!("{} intake is disabled", source_kind.as_str()),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        };
+    }
+    if let Some(why) = owner_refusal(&cfg, chat) {
+        return Outgoing {
+            chat_id: chat,
+            text: why,
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -942,7 +977,11 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let provider_hint = spec.provider.clone();
     let agent = spec.agent.clone();
     drop(cfg);
-    let output_spec = slack_channel.unwrap_or_else(|| chat.to_string());
+    // A task started from a Slack thread reports back into that thread (#381).
+    let output_spec = match slack_channel {
+        Some(ch) => crate::slack::output_spec(&ch, current_slack_thread().as_deref()),
+        None => chat.to_string(),
+    };
     let source_name = source_kind.as_str();
     match shared.submit_with_model(
         &key,
@@ -974,7 +1013,9 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!("queued {key} ({kind_label})"),
+                text: format!(
+                    "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
+                ),
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,

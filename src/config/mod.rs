@@ -231,6 +231,17 @@ pub struct TelegramAgent {
     pub status_inject_chars: usize,
     pub memory: TelegramAgentMemory,
     pub shared_brain: SharedBrain,
+    /// `[[telegram.agent.owner]]`: the same person on Telegram and Slack (#381).
+    pub owners: Vec<Owner>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub name: String,
+    /// Telegram chat id; 0 = none.
+    pub telegram: i64,
+    /// Slack user id; empty = none.
+    pub slack: String,
 }
 
 /// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#381).
@@ -264,6 +275,7 @@ impl Default for TelegramAgent {
             status_inject_chars: default_status_inject_chars(),
             memory: TelegramAgentMemory::default(),
             shared_brain: SharedBrain::default(),
+            owners: Vec::new(),
         }
     }
 }

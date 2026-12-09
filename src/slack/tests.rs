@@ -264,6 +264,7 @@ fn allow_list_and_dm_only_enforced() {
             channel: "D12345".into(),
             user: "U_OWNER".into(),
             text: "/status".into(),
+            thread: None,
         })
     );
 
@@ -655,7 +656,7 @@ context_files = ["{root}/brain.md"]
     );
     assert_eq!(outs.len(), 1);
     assert!(outs[0].text.contains("AtrBot"), "{}", outs[0].text);
-    let key = assistant_task_key("D_CHAT");
+    let key = assistant_task_key("D_CHAT", None);
     assert_eq!(key, "sl_D_CHAT");
     assert!(crate::telegram::is_assistant_key(&key));
     let task = shared
@@ -671,7 +672,7 @@ context_files = ["{root}/brain.md"]
     crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
     assert!(prefix.contains("Name: AtrBot"), "{prefix}");
     assert!(prefix.contains("concise hub operator"), "{prefix}");
-    let tail = crate::tgagent::variable_tail(&shared);
+    let tail = crate::tgagent::variable_tail(&shared, "tg42");
     assert!(tail.contains("shared brain context line"), "{tail}");
 
     // Assistant reply parses ATR: commands into Confirm buttons on Slack.
@@ -1476,5 +1477,275 @@ channel = "C_ALERTS"
     assert!(
         err.contains("no bot token: put ATR_TEST_CMDN_SLACK_BOT"),
         "{err}"
+    );
+}
+
+fn mention_envelope(
+    user: &str,
+    channel: &str,
+    ts: &str,
+    thread_ts: Option<&str>,
+    text: &str,
+) -> Value {
+    let mut ev = json!({
+        "type": "app_mention",
+        "channel": channel,
+        "user": user,
+        "text": text,
+        "ts": ts,
+    });
+    if let Some(t) = thread_ts {
+        ev["thread_ts"] = json!(t);
+    }
+    json!({"envelope_id": "env-m", "type": "events_api", "payload": {"event": ev}})
+}
+
+fn thread_action_envelope(user: &str, channel: &str, thread_ts: &str, value: &str) -> Value {
+    json!({
+        "envelope_id": "env-ta",
+        "type": "interactive",
+        "payload": {
+            "type": "block_actions",
+            "user": {"id": user},
+            "channel": {"id": channel, "is_im": false},
+            "message": {"ts": "1700000000.000900", "thread_ts": thread_ts},
+            "actions": [{"action_id": "atr_0_0", "value": value}]
+        }
+    })
+}
+
+#[test]
+fn mentions_in_channels_get_one_session_per_thread() {
+    // #381: an allow-listed user @mentions the bot in a channel or thread.
+    let cfg = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec!["U_OWNER".into()],
+        ..SlackConfig::default()
+    };
+    let top = mention_envelope(
+        "U_OWNER",
+        "C42",
+        "1700000000.000100",
+        None,
+        "<@UBOT> why is nixer-app-410 stuck?",
+    );
+    assert_eq!(
+        parse_inbound(&cfg, &top),
+        Some(Inbound::Message {
+            channel: "C42".into(),
+            user: "U_OWNER".into(),
+            text: "why is nixer-app-410 stuck?".into(),
+            thread: Some("1700000000.000100".into()),
+        })
+    );
+    // A mention inside an existing thread keeps that thread's session.
+    let reply = mention_envelope(
+        "U_OWNER",
+        "C42",
+        "1700000099.000200",
+        Some("1700000000.000100"),
+        "<@UBOT> and now?",
+    );
+    let Some(Inbound::Message { thread, .. }) = parse_inbound(&cfg, &reply) else {
+        panic!("mention in a thread")
+    };
+    assert_eq!(thread.as_deref(), Some("1700000000.000100"));
+    // Strangers, bots and empty mentions are ignored.
+    assert!(parse_inbound(
+        &cfg,
+        &mention_envelope("U_X", "C42", "1.2", None, "<@UBOT> hi")
+    )
+    .is_none());
+    assert!(parse_inbound(
+        &cfg,
+        &mention_envelope("U_OWNER", "C42", "1.2", None, "<@UBOT>")
+    )
+    .is_none());
+
+    let key = assistant_task_key("C42", Some("1700000000.000100"));
+    assert_eq!(key, "sl_C42_t1700000000-000100");
+    assert_eq!(channel_from_assistant_key(&key).as_deref(), Some("C42"));
+    assert_eq!(
+        thread_from_assistant_key(&key).as_deref(),
+        Some("1700000000.000100")
+    );
+    assert!(crate::telegram::is_assistant_key(&key));
+    assert_eq!(channel_from_assistant_key("sl_D1").as_deref(), Some("D1"));
+    assert_eq!(thread_from_assistant_key("sl_D1"), None);
+    assert_eq!(output_spec("C42", Some("1.2")), "C42/1.2");
+    assert_eq!(output_spec("D1", None), "D1");
+
+    // A Confirm card in a mention thread can be pressed; a top-level channel
+    // message still cannot.
+    let Some(Inbound::Action { thread, .. }) = parse_inbound(
+        &cfg,
+        &thread_action_envelope("U_OWNER", "C42", "1700000000.000100", "y:1"),
+    ) else {
+        panic!("thread action")
+    };
+    assert_eq!(thread.as_deref(), Some("1700000000.000100"));
+    assert!(parse_inbound(&cfg, &thread_action_envelope("U_X", "C42", "1.2", "y:1")).is_none());
+    assert!(parse_inbound(
+        &cfg,
+        &slack_action_envelope("U_OWNER", "C42", Some(false), "y:1")
+    )
+    .is_none());
+}
+
+#[test]
+fn thread_replies_tasks_and_failures_go_back_into_the_thread() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var(
+        "ATR_TEST_SLACK_THREAD_BOT",
+        fake_bot_token("threadtoken0123456"),
+    );
+    let (base, received, handle) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"ts":"1700000002.000100"}"#.to_string(),
+        3,
+    );
+    let (shared, _dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_THREAD_BOT"
+allowed_user_ids = ["U_OWNER", "U_GUEST"]
+api_base = "{base}"
+[telegram.assistant]
+enabled = true
+[telegram.agent]
+enabled = true
+name = "Atr"
+[[telegram.agent.owner]]
+name = "Rimas"
+telegram = 42
+slack = "U_OWNER"
+"#
+    ));
+    let thread = "1700000000.000100";
+    // 1. A /command in a mention thread answers in that thread.
+    let outs = handle_envelope(
+        &shared,
+        &mention_envelope(
+            "U_OWNER",
+            "C42",
+            "1700000005.000100",
+            Some(thread),
+            "<@UBOT> /add host check disk",
+        ),
+    );
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].thread_ts.as_deref(), Some(thread));
+    let cfg = shared.config.read().unwrap().clone();
+    let token = bot_token(&cfg.slack).unwrap();
+    client::send_outgoing(&cfg.slack, &token, &outs[0]);
+    let y = find_button_value(&outs[0], "y:").expect("confirm button");
+
+    // A guest (allow-listed, not an owner) may not start work.
+    let guest = handle_envelope(
+        &shared,
+        &thread_action_envelope("U_GUEST", "C42", thread, &y),
+    );
+    assert!(guest[0].text.contains("only an owner"), "{}", guest[0].text);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+
+    // 2. The owner confirms in the thread: the task reports back there.
+    let again = handle_envelope(
+        &shared,
+        &mention_envelope(
+            "U_OWNER",
+            "C42",
+            "1700000006.000100",
+            Some(thread),
+            "<@UBOT> /add host check disk",
+        ),
+    );
+    let y = find_button_value(&again[0], "y:").expect("confirm button");
+    let done = handle_envelope(
+        &shared,
+        &thread_action_envelope("U_OWNER", "C42", thread, &y),
+    );
+    assert!(
+        done[0].text.contains("report back here"),
+        "{}",
+        done[0].text
+    );
+    assert_eq!(done[0].thread_ts.as_deref(), Some(thread));
+    let tasks = shared.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].output_spec, format!("C42/{thread}"));
+    assert_eq!(tasks[0].source_kind, "slack");
+
+    // 3. When it fails, the failure goes into the same thread.
+    let mut task = tasks[0].clone();
+    task.status = "failed".into();
+    let card = crate::telegram::AlertCard {
+        task_key: task.key.clone(),
+        state_key: "failed".into(),
+        chain_key: task.key.clone(),
+        text: format!("failed {}: disk check died", task.key),
+        is_terminal_failure: true,
+    };
+    crate::telegram::report_back(&shared, &cfg, Event::Failed, &card, &task);
+    // Not for a plain start event.
+    crate::telegram::report_back(&shared, &cfg, Event::Start, &card, &task);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.lock().unwrap().len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let msgs = received.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    for (_, body) in &msgs {
+        assert!(
+            body.contains(&format!("\"thread_ts\":\"{thread}\"")),
+            "{body}"
+        );
+        assert!(body.contains("\"channel\":\"C42\""), "{body}");
+    }
+    assert!(msgs[1].1.contains("disk check died"), "{}", msgs[1].1);
+    drop(handle);
+    std::env::remove_var("ATR_TEST_SLACK_THREAD_BOT");
+}
+
+#[test]
+fn one_person_across_telegram_and_slack() {
+    let (shared, _dir) = shared_with(
+        r#"
+[telegram.agent]
+enabled = true
+name = "Atr"
+[[telegram.agent.owner]]
+name = "Rimas"
+telegram = 873752741
+slack = "U_OWNER"
+"#,
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    assert_eq!(cfg.telegram.agent.owners.len(), 1);
+    let tg = crate::tgagent::speaker_block(&cfg, "telegram:873752741", "tg873752741");
+    assert!(tg.contains("Rimas (owner), on Telegram."), "{tg}");
+    let sl = crate::tgagent::speaker_block(&cfg, "slack:U_OWNER", "sl_C42_t1700000000-000100");
+    assert!(
+        sl.contains("Rimas (owner), on a Slack thread in channel C42."),
+        "{sl}"
+    );
+    let dm = crate::tgagent::speaker_block(&cfg, "slack:U_OWNER", "sl_D9");
+    assert!(dm.contains("on a Slack DM"), "{dm}");
+    let other = crate::tgagent::speaker_block(&cfg, "slack:U_X", "sl_D9");
+    assert!(other.contains("not listed as an owner"), "{other}");
+    // The block reaches the turn's variable tail for that chat.
+    crate::tgagent::record_speaker(&shared, "sl_D9", "slack:U_OWNER");
+    let tail = crate::tgagent::variable_tail(&shared, "sl_D9");
+    assert!(
+        tail.contains("## Who you are talking to\nRimas (owner)"),
+        "{tail}"
+    );
+    // Same persona text for both: one assistant.
+    let mut prefix = String::new();
+    crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
+    assert!(
+        prefix.contains("one assistant in Telegram and Slack"),
+        "{prefix}"
     );
 }

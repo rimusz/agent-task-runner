@@ -105,7 +105,8 @@ pub fn stable_instructions(cfg: &Config) -> String {
         "\n## {name}\n\
 Name: {name}\n\
 {persona}\n\n\
-You serve the allowed Telegram user. Answer status questions only from the live status block or `ATR: /diag` output. \
+You are one assistant in Telegram and Slack: the same persona, memory and shared brain everywhere; each chat or Slack thread has its own session, \
+and `## Who you are talking to` says who wrote. Answer status questions only from the live status block or `ATR: /diag` output. \
 Say plainly when you are unsure. Never invent queue counts, worker health, or task results.\n\
 How you work: answer quick questions yourself; look up live state with `ATR: /diag`; propose every action as one `ATR:` line \
 for the owner to confirm; hand real work (a code change, an investigation on a repo, a long check) to atr as a task instead of doing it here.\n\
@@ -140,13 +141,59 @@ Do not push the memory git repo.\n",
     Ok(())
 }
 
-/// Memory block then live status. Both belong after `VARIABLE_MARKER`.
-pub fn variable_tail(shared: &Shared) -> String {
+/// Meta key that records who wrote the latest message of an assistant chat.
+pub fn speaker_key(task_key: &str) -> String {
+    format!("assistant.speaker.{task_key}")
+}
+
+/// `telegram:<chat>` or `slack:<user>` for [`speaker_key`].
+pub fn record_speaker(shared: &Shared, task_key: &str, speaker: &str) {
+    if !speaker.is_empty() {
+        let _ = shared.db.meta_set(&speaker_key(task_key), speaker);
+    }
+}
+
+/// `## Who you are talking to` (#381): the owner's name from
+/// `[[telegram.agent.owner]]` and where they wrote from.
+pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
+    let (via, id) = speaker.split_once(':').unwrap_or(("", ""));
+    let owner = cfg.telegram.agent.owners.iter().find(|o| match via {
+        "telegram" => id.parse::<i64>().is_ok_and(|c| c != 0 && c == o.telegram),
+        "slack" => !o.slack.is_empty() && o.slack == id,
+        _ => false,
+    });
+    let place = match via {
+        "telegram" => "Telegram".to_string(),
+        "slack" => match crate::slack::thread_from_assistant_key(task_key) {
+            Some(_) => format!(
+                "a Slack thread in channel {}",
+                crate::slack::channel_from_assistant_key(task_key).unwrap_or_default()
+            ),
+            None => "a Slack DM".to_string(),
+        },
+        _ => return String::new(),
+    };
+    let who = match owner {
+        Some(o) => format!("{} (owner)", o.name),
+        None => format!(
+            "an allowed {} user ({id}) not listed as an owner",
+            if via == "slack" { "Slack" } else { "Telegram" }
+        ),
+    };
+    format!("## Who you are talking to\n{who}, on {place}.\n")
+}
+
+/// Who wrote, memory, shared brain, then live status. All belong after
+/// `VARIABLE_MARKER`.
+pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     let cfg = shared.config.read().unwrap().clone();
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
     let mut out = String::new();
+    if let Ok(Some(speaker)) = shared.db.meta_get(&speaker_key(task_key)) {
+        out.push_str(&speaker_block(&cfg, &speaker, task_key));
+    }
     let mem = memory::inject_block(&cfg);
     if !mem.is_empty() {
         out.push_str(&mem);

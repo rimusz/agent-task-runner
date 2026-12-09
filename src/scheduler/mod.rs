@@ -95,6 +95,7 @@ pub(super) fn notify_run(
     snap.shadow = task.shadow;
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
     notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
+    crate::telegram::report_back(shared, cfg, event, &card, &snap);
 }
 
 pub(super) fn notify_run_key(

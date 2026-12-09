@@ -154,14 +154,21 @@ pub fn send_outgoing(cfg: &SlackConfig, bot_token: &str, out: &SlackOutgoing) {
             &out.channel,
             &out.text,
             out.blocks.as_ref(),
-            None,
+            out.thread_ts.as_deref(),
         ) {
             tracing::warn!("slack chat.postMessage failed: {e}");
         }
         return;
     }
     for chunk in super::format::split_slack_text(&out.text, super::MAX_TEXT) {
-        if let Err(e) = post_message(cfg, bot_token, &out.channel, &chunk, None, None) {
+        if let Err(e) = post_message(
+            cfg,
+            bot_token,
+            &out.channel,
+            &chunk,
+            None,
+            out.thread_ts.as_deref(),
+        ) {
             tracing::warn!("slack chat.postMessage failed: {e}");
         }
     }

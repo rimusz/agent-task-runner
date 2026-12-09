@@ -452,6 +452,17 @@ Assistant turn rules (#381, `src/telegram/turn.rs`):
   (one at a time, at most once a minute for session starts); the turn reads
   whatever copy is there as `## Shared brain`. `/brain note` is the only
   write: after Confirm, one commit pushed to `branch`.
+- **Slack threads and one identity** (#381). `app_mention` events from
+  allow-listed users become `sl_<channel>_t<ts>` sessions; the thread rides
+  along in the Slack transport, so replies, Confirm cards, the `/add`
+  `output_spec` (`<channel>/<ts>`) and the end-of-task reply all go into the
+  thread. Each chat message records who wrote (`telegram:<chat>` or
+  `slack:<user>`, state db meta `assistant.speaker.<key>`); the turn's
+  variable tail names that person from `[[telegram.agent.owner]]`. When a
+  chat-started task ends `failed` or `needs_attention`, `report_back` sends
+  the alert card to the starting Slack DM or thread (Slack alerts go to the
+  alerts channel) and to the starting Telegram chat when the `[telegram]
+  events` / `alerts` filters kept the normal alert away from it.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"
