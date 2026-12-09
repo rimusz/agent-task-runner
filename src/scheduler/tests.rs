@@ -3336,7 +3336,7 @@ fn untracked_tool_dir_does_not_hold_a_pool_slot() {
 }
 
 /// `atr slots` lists the holder; `atr slots release` saves its work under
-/// `refs/atr/leftover/...`, cleans the tree and frees the slot.
+/// `refs/atr/leftover/...` and frees the slot, leaving the files in place.
 #[test]
 fn slots_release_saves_the_work_and_frees_the_slot() {
     let dir = tempfile::tempdir().unwrap();
@@ -3846,9 +3846,10 @@ fn a_released_detached_tree_on_a_higher_slot_comes_back_as_it_is() {
     assert_eq!(worktree::current_branch(&wt1), None, "still detached");
 }
 
-/// #364 review (4th round): another task took the released slot first. The
-/// work is in the leftover ref, the new holder's tree is never touched by
-/// the released task, and its follow-up waits for a slot.
+/// #364 review (4th and 5th round): another task took the released slot
+/// first. The released task forgets that tree, the work is in the leftover
+/// ref, the new holder's tree is never touched, and once the slot is free
+/// again the released task's next turn is reset onto its own branch.
 #[test]
 fn a_released_slot_another_task_took_is_left_to_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -3880,20 +3881,12 @@ fn a_released_slot_another_task_took_is_left_to_it() {
         .unwrap();
     std::fs::write(wt1.join("GH2.md"), "gh-2 work\n").unwrap();
 
-    // gh-1's follow-up: its stored tree is gh-2's now, so it waits.
+    // gh-2 took the tree: gh-1 no longer prefers it.
+    assert_eq!(shared.db.get_task("gh-1").unwrap().unwrap().worktree, None);
+    // gh-1's follow-up while gh-2 runs there: it waits.
     shared.db.set_status("gh-1", "running").unwrap();
     assert_eq!(
-        prepare_pool_slot(
-            &shared.db,
-            root,
-            &repo,
-            "claude",
-            "gh-1",
-            Some(&wt1),
-            2,
-            &[]
-        )
-        .unwrap(),
+        prepare_pool_slot(&shared.db, root, &repo, "claude", "gh-1", None, 2, &[]).unwrap(),
         None
     );
     assert_eq!(
@@ -3907,6 +3900,26 @@ fn a_released_slot_another_task_took_is_left_to_it() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "undelivered edit\n");
+
+    // gh-2 finishes and the slot is free again: gh-1's next turn gets it on
+    // its own branch, reset, without gh-2's branch or files.
+    shared.db.set_status("gh-2", "done").unwrap();
+    let (slot, dest) = prepare_pool_slot(&shared.db, root, &repo, "claude", "gh-1", None, 2, &[])
+        .unwrap()
+        .expect("slot 1 is free again");
+    assert_eq!(slot, 1);
+    let branch = worktree::branch_name("atr", "gh-1");
+    let keep = worktree::keep_pool_worktree_on(&dest, &branch, None);
+    assert!(!keep, "gh-2's tree is not gh-1's");
+    worktree::acquire_pool_worktree_on(
+        &repo, root, "claude", slot, "gh-1", &branch, "main", !keep, false,
+    )
+    .unwrap();
+    assert_eq!(
+        worktree::current_branch(&wt1).as_deref(),
+        Some(branch.as_str())
+    );
+    assert!(!wt1.join("GH2.md").exists(), "no gh-2 files");
 }
 
 /// #362: a resting task's final message is stored before its status says

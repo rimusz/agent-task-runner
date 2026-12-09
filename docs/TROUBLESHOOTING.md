@@ -291,7 +291,8 @@ To free a held slot:
   slot. The files stay in the tree: the task's next turn prefers that
   directory and takes it back as it is (also with a detached HEAD) when no
   other task took the slot meanwhile; if one did, that task saves leftovers
-  before its reset and the work is in the ref (#364). The command prints the ref and how to inspect or restore
+  before its reset, the released task forgets the directory, and the work is
+  in the ref (#364). The command prints the ref and how to inspect or restore
   it. A slot a live task is using is refused.
 - Wait: past `[worktree] held_slot_release_after` (default `24h` after the
   task came to rest) atr releases it by itself the same way, work saved first

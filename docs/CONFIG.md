@@ -228,7 +228,8 @@ its status and history (#364). The tree's files are never touched by the
 release, and the task keeps its stored tree as the directory its next turn
 prefers: a follow-up takes that slot back as it is when it is still free.
 Another task may take the slot meanwhile; it saves leftovers before its usual
-reset, and the work stays in the leftover ref. The check runs once a minute in
+reset, the released task then forgets that directory (its next turn is
+allocated and reset the normal way), and the work stays in the leftover ref. The check runs once a minute in
 `atr serve` (worker role). A running task, a queued one, a task with a live
 run (an open session turn), and TUI and Telegram assistant sessions are never
 released. Default `24h`; `off` (or `0s`) never releases a slot, and then

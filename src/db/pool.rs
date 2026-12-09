@@ -362,11 +362,18 @@ impl Db {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
             .optional()?;
-        let parked = row.is_some_and(|(status, wt)| {
-            status_may_hold_work(&status)
-                && wt.is_some_and(|w| crate::config::paths_eq(Path::new(&w), path))
+        // The stored text itself goes into the marker: the hold rules match
+        // it against `tasks.worktree` with `=`.
+        let stored = row.and_then(|(status, wt)| {
+            wt.filter(|w| {
+                status_may_hold_work(&status) && crate::config::paths_eq(Path::new(w), path)
+            })
         });
-        if !parked || task_open_run_live(&tx, task_key)? {
+        let Some(stored) = stored else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if task_open_run_live(&tx, task_key)? {
             tx.commit()?;
             return Ok(false);
         }
@@ -376,10 +383,7 @@ impl Db {
         tx.execute(
             r#"INSERT INTO meta (key, value) VALUES (?1, ?2)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
-            params![
-                slot_released_key(task_key),
-                path.to_string_lossy().to_string()
-            ],
+            params![slot_released_key(task_key), stored],
         )?;
         tx.execute(
             "DELETE FROM pool_slots WHERE task_key = ?1",
@@ -698,6 +702,31 @@ fn claim_pool_slot(conn: &Connection, task_key: &str, slot: u32, path: &Path) ->
         "DELETE FROM meta WHERE key = ?1",
         params![slot_released_key(task_key)],
     )?;
+    // Another task released this tree earlier and kept it as its preferred
+    // directory (#364). Once a different task takes it, that tree is no
+    // longer the one the release left: the earlier task forgets it, so its
+    // next turn is allocated and reset the normal way (its work is in the
+    // leftover ref).
+    let mut stmt = conn.prepare(
+        "SELECT substr(key, length('slot_released:') + 1), value FROM meta
+         WHERE key LIKE 'slot_released:%'",
+    )?;
+    let released = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (key, wt) in released {
+        if key != task_key && crate::config::paths_eq(Path::new(&wt), path) {
+            conn.execute(
+                "UPDATE tasks SET worktree = NULL WHERE key = ?1 AND worktree = ?2",
+                params![key, wt],
+            )?;
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![slot_released_key(&key)],
+            )?;
+        }
+    }
     let rows = load_pool_slots(conn)?;
     conn.execute(
         "DELETE FROM pool_slots WHERE task_key = ?1",
