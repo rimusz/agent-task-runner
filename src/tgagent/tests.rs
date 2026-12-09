@@ -668,3 +668,25 @@ fn topic_notes_are_dated_and_injected() {
     }
     assert!(!cfg.telegram.agent.memory.dir.join("soul.md").exists());
 }
+
+#[test]
+fn memory_writes_never_follow_a_symlink() {
+    // #381 review: a link planted in the memory dir is refused, not followed.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    memory::ensure(&cfg).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    fs::write(&victim, "keep\n").unwrap();
+    let dir = &cfg.telegram.agent.memory.dir;
+    std::os::unix::fs::symlink(&victim, dir.join("hub.md")).unwrap();
+    let e = memory::note(&cfg, "hub", "x").unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
+    std::os::unix::fs::symlink(&victim, dir.join("SOUL.md")).unwrap();
+    assert!(memory::edit_soul(&cfg, "be terse", false).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    // Nor read into the prompt.
+    assert!(!memory::inject_block(&cfg).contains("keep"));
+    assert!(!prefix_of(&cfg).contains("keep\n"));
+}

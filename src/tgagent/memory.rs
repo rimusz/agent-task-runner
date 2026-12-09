@@ -83,6 +83,8 @@ fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    // #381 review: never through a planted link (the file, `log/`, the dir).
+    crate::util::refuse_symlinks_near(path, 2)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         if parent.ends_with("log") || parent.file_name().and_then(|n| n.to_str()) == Some("memory")
@@ -151,7 +153,11 @@ pub fn read_soul(cfg: &Config) -> Option<String> {
     if !cfg.telegram.agent.memory.enabled {
         return None;
     }
-    let raw = fs::read_to_string(soul_path(cfg)).ok()?;
+    let path = soul_path(cfg);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
     let body = raw.trim();
     (!body.is_empty() && redact_secrets(body) == body && !looks_like_secret(body))
         .then(|| body.to_string())
@@ -243,7 +249,9 @@ fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let topic = name.strip_suffix(".md")?.to_string();
-            topic_ok(&topic).then_some((topic, e.path()))
+            // A link is never read into the prompt (#381 review).
+            let link = e.file_type().is_ok_and(|t| t.is_symlink());
+            (topic_ok(&topic) && !link).then_some((topic, e.path()))
         })
         .map(|(t, p)| (t, bullets(&fs::read_to_string(p).unwrap_or_default())))
         .filter(|(_, b)| !b.is_empty())
