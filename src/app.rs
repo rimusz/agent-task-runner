@@ -1028,6 +1028,19 @@ impl Shared {
                     why = reason;
                 }
             }
+            // A queued task whose providers are cooling (a quota with a stated
+            // reset, #361) says which and until when, also behind a class list.
+            if why.is_empty() || why.starts_with("waiting on ") {
+                if let Some(reason) =
+                    crate::scheduler::cooldown_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
+                    why = if why.is_empty() {
+                        reason
+                    } else {
+                        format!("{why}; {reason}")
+                    };
+                }
+            }
             if why.is_empty() {
                 if let Some(reason) =
                     crate::scheduler::slot_wait_reason(&cfg, &self.db, &inflight, t, &clock)

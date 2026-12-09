@@ -52,6 +52,15 @@ pub fn has_fallback(provider: &Provider) -> bool {
     !provider.fallback_models.is_empty()
 }
 
+/// True when the quota text names the account's plan, not one model family:
+/// agy's `Individual quota reached. Please upgrade your subscription …`
+/// (#361). Another model of the same CLI draws on the same plan, so the
+/// provider cools and the task fails over instead of walking the chain.
+pub fn is_account_quota(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("individual quota") || t.contains("upgrade your subscription")
+}
+
 /// True when this finished run should walk the model chain instead of
 /// cooling the whole provider. Gemini quota text counts even if the CLI
 /// default model id was empty. A limit on a later family counts too.
@@ -144,6 +153,17 @@ pub fn cooldown_until(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_quota_is_not_a_model_family_quota() {
+        // #361: another agy model draws on the same Individual plan.
+        assert!(is_account_quota(
+            "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s."
+        ));
+        assert!(!is_account_quota(
+            "RESOURCE_EXHAUSTED: gemini quota exceeded"
+        ));
+    }
     use crate::config::Provider;
 
     fn agy(fallbacks: &[&str]) -> Provider {
