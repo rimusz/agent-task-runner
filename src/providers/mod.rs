@@ -21,7 +21,7 @@ pub use cmd::{
     apply_dir_confinement, build_command, build_command_opts, opencode_config_content,
     opencode_major, parse_opencode_major, CommandSpec, CODEX_INSTRUCTIONS_KEY, OPENCODE_V2_DENY,
 };
-pub use errors::{classify_error_value, looks_like_keychain_lock};
+pub use errors::{classify_error_value, looks_like_keychain_lock, stderr_quota_line};
 pub use parse::{parse_blob, parse_line, parse_value, session_id, supports_resume};
 use parse::{type_is, value_to_string};
 pub use usage::{

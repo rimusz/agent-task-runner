@@ -302,8 +302,12 @@ pub fn reset_from_message(msg: &str, now: Timestamp) -> Option<Timestamp> {
 
 fn parse_human_duration(s: &str) -> Option<SignedDuration> {
     let t = s.trim();
-    if let Ok(d) = crate::duration::parse_duration(t.split_whitespace().next().unwrap_or(t)) {
+    let first = t.split_whitespace().next().unwrap_or(t);
+    if let Ok(d) = crate::duration::parse_duration(first) {
         return SignedDuration::try_from(d).ok();
+    }
+    if let Some(d) = parse_compound_duration(first.trim_end_matches(['.', ',', ';', ')'])) {
+        return Some(d);
     }
     let mut parts = t.split_whitespace();
     let n: i64 = parts
@@ -322,6 +326,55 @@ fn parse_human_duration(s: &str) -> Option<SignedDuration> {
         Some(SignedDuration::from_hours(24 * n))
     } else {
         None
+    }
+}
+
+/// `1h27m34s`, `2d3h`, `45m10s`, `34s`: whole numbers each followed by one
+/// of `d`, `h`, `m`, `s` (agy prints `Resets in 1h27m34s.`, #361).
+fn parse_compound_duration(s: &str) -> Option<SignedDuration> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut secs: i64 = 0;
+    let mut num = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let n: i64 = num.parse().ok()?;
+        num.clear();
+        let mult = match c.to_ascii_lowercase() {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+        secs = secs.checked_add(n.checked_mul(mult)?)?;
+    }
+    if !num.is_empty() {
+        return None;
+    }
+    Some(SignedDuration::from_secs(secs))
+}
+
+/// When the provider of `result` may take new work again: the reset the CLI
+/// stated (in the future), else `fallback` from now. A stated reset is the
+/// truth for a quota error (#361: agy `Resets in 1h27m34s`), so the cooldown
+/// and the `atr status` reset column name the same time.
+pub fn limit_cooldown_until(
+    result: &RunResult,
+    fallback: std::time::Duration,
+    clock: &Clock,
+) -> String {
+    let now = clock.now();
+    match reset_from_run(result, now).filter(|t| *t > now) {
+        Some(t) => crate::rfc3339::millis(t),
+        None => crate::rfc3339::millis(
+            now.checked_add(SignedDuration::try_from(fallback).unwrap_or_default())
+                .unwrap_or(now),
+        ),
     }
 }
 
@@ -408,6 +461,66 @@ mod tests {
     fn extract_try_again_in_message() {
         let got = reset_from_message("rate limit: try again in 5 hours", t0()).unwrap();
         assert_eq!(got, t0() + SignedDuration::from_hours(5));
+    }
+
+    const AGY_QUOTA: &str = "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s.";
+
+    #[test]
+    fn agy_quota_line_resets_after_the_stated_duration() {
+        let want = t0() + SignedDuration::from_secs(3600 + 27 * 60 + 34);
+        assert_eq!(reset_from_message(AGY_QUOTA, t0()), Some(want));
+        let other = "error: Individual quota reached. Resets in 1h11m32s";
+        assert_eq!(
+            reset_from_message(other, t0()),
+            Some(t0() + SignedDuration::from_secs(3600 + 11 * 60 + 32))
+        );
+    }
+
+    #[test]
+    fn compound_durations() {
+        let d = |s| parse_compound_duration(s).map(|d| d.as_secs());
+        assert_eq!(d("1h27m34s"), Some(5254));
+        assert_eq!(d("2d3h"), Some(2 * 86_400 + 3 * 3600));
+        assert_eq!(d("45m10s"), Some(2710));
+        assert_eq!(d("34s"), Some(34));
+        assert_eq!(d("1H2M"), Some(3720));
+        assert_eq!(d(""), None);
+        assert_eq!(d("1h27"), None, "a number needs a unit");
+        assert_eq!(d("h"), None);
+        assert_eq!(d("1x"), None);
+        assert_eq!(
+            parse_human_duration("1h27m34s."),
+            Some(SignedDuration::from_secs(5254))
+        );
+    }
+
+    fn quota_run(stderr: &str) -> RunResult {
+        crate::runner::RunResult {
+            outcome: "limit".into(),
+            exit_code: Some(3),
+            session_id: None,
+            usage: crate::providers::UsageNumbers::default(),
+            usage_raw: Vec::new(),
+            snippet: String::new(),
+            classified: Some(crate::providers::ErrorClass::Limit),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn limit_cooldown_is_the_stated_reset_else_the_fallback() {
+        let clock = Clock::frozen(t0());
+        let fallback = Duration::from_secs(600);
+        let stated = limit_cooldown_until(&quota_run(AGY_QUOTA), fallback, &clock);
+        assert_eq!(
+            crate::rfc3339::parse(&stated),
+            Some(t0() + SignedDuration::from_secs(5254))
+        );
+        let plain = limit_cooldown_until(&quota_run("error: quota reached"), fallback, &clock);
+        assert_eq!(
+            crate::rfc3339::parse(&plain),
+            Some(t0() + SignedDuration::from_secs(600))
+        );
     }
 
     #[test]
