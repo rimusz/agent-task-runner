@@ -1683,7 +1683,23 @@ pub(super) async fn run_claimed_with_proof_timings(
                 shared.db.unconsume_run(run_id)?;
                 tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer on a fresh session; failing over");
                 handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            } else if assistant_other_provider_later(&shared, &cfg, &task_now, &provider) {
+                // #381 review: the next provider is only busy, cooling or
+                // limited. Keep the question, skip this provider, and wait
+                // (no `settle_no_provider`: it would clear `tried`).
+                shared.db.unconsume_run(run_id)?;
+                let mut tried = task_now.tried.clone().unwrap_or_default();
+                if !tried.split(',').any(|t| t.trim() == provider.name) {
+                    if !tried.is_empty() {
+                        tried.push(',');
+                    }
+                    tried.push_str(&provider.name);
+                }
+                shared.db.set_tried(&key, Some(&tried))?;
+                shared.db.set_status(&key, "queued")?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer; waiting for the next provider");
             } else {
+                shared.db.set_tried(&key, None)?;
                 shared.db.set_status(&key, "failed")?;
             }
         }
@@ -1762,6 +1778,15 @@ pub(super) async fn run_claimed_with_proof_timings(
         let _ = crate::output::capture(&shared, &key);
     }
     if assistant {
+        // #381 review: a chat turn that ended for good starts the next
+        // question from the top of the provider order again.
+        if shared
+            .db
+            .get_task(&key)?
+            .is_some_and(|t| t.status == "failed")
+        {
+            shared.db.set_tried(&key, None)?;
+        }
         shared
             .inflight
             .lock()
@@ -1944,6 +1969,43 @@ pub(super) fn grok_fork_from(
 /// same name is reset, as before), when the branch has no commit the base
 /// lacks, and when the start commit is pinned (a proof lane starts at the
 /// pull request head, not where the task left off).
+/// A chat turn could still run on another provider later: one that is not
+/// `current`, not tried, enabled and has its CLI (it may be busy, cooling or
+/// limited right now).
+fn assistant_other_provider_later(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    current: &Provider,
+) -> bool {
+    let tried: Vec<&str> = task
+        .tried
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let order = cfg.assistant_order();
+    let names: Vec<&str> = if order.is_empty() {
+        cfg.providers.iter().map(|p| p.name.as_str()).collect()
+    } else {
+        order.iter().map(String::as_str).collect()
+    };
+    names.into_iter().any(|n| {
+        n != current.name
+            && !tried.contains(&n)
+            && cfg.provider(n).is_some_and(|p| {
+                p.cli.exists()
+                    && shared
+                        .db
+                        .enabled_override(&p.name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(p.enabled)
+            })
+    })
+}
+
 pub(super) fn resume_branch(
     db: &Db,
     repo: &std::path::Path,

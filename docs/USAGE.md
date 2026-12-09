@@ -234,7 +234,7 @@ If you type a normal sentence (not a `/command`), the assistant answers. Prefix 
 
 Telegram-originated CLI runs (and the host workspace) get best-effort deny rules (`rm -rf`, force-push, `sudo`, …) mapped onto grok `--deny`, claude `--disallowedTools`, and codex workspace-write. cursor-agent and spark have no matching flag. Optional `[telegram.deny] wrapper = true` PATH-prepends git/rm/launchctl/sudo shims. This is not a hard guarantee — GitHub branch protection is the backstop.
 
-The assistant uses `[telegram.assistant] provider`, or the first available provider, unless this chat set `/assistant` or the message started with `@provider`. To give it a fallback order, set `providers`: each turn takes the first listed provider that is enabled and not busy, cooling down, rate-limited or at quota, and moves down the list if a run fails. While a turn runs, Telegram shows "⏳ <name> is thinking…" (`[telegram.agent] name`, or "Atr") with no provider or model. `atr status` and the dashboard still name the provider actually used.
+The assistant uses `[telegram.assistant] provider`, or (with nothing set) Grok Build first and then the other providers in file order, unless this chat set `/assistant` or the message started with `@provider`. To give it a fallback order, set `providers`: each turn takes the first listed provider that is enabled and not busy, cooling down, rate-limited or at quota, and moves down the list if a run fails. While a turn runs, Telegram shows "⏳ <name> is thinking…" (`[telegram.agent] name`, or "Atr") with no provider or model. `atr status` and the dashboard still name the provider actually used.
 
 ```bash
 atr config set telegram.assistant.providers '["grok", "codex", "claude"]'
