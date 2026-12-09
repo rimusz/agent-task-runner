@@ -480,12 +480,59 @@ impl Db {
         Ok(())
     }
 
+    /// Every note of one kind for an issue, newest first.
+    pub fn hub_notes_of(&self, repo: &str, issue: i64, kind: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT sig FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 ORDER BY rowid DESC",
+        )?;
+        let rows = st
+            .query_map(params![repo, issue, kind], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forget every hub note of one kind for an issue.
+    pub fn hub_notes_clear(&self, repo: &str, issue: i64, kind: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, issue, kind],
+        )?;
+        Ok(())
+    }
+
+    /// Forget one hub note.
+    pub fn hub_note_forget(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+        )?;
+        Ok(())
+    }
+
     /// Record a hub note, or move its time to now when it is already there.
     pub fn hub_note_touch(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(repo, issue, kind, sig) DO UPDATE SET at = excluded.at",
+            params![repo, issue, kind, sig, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Record a hub note as the newest of its kind: a repeat of an older
+    /// signature moves it to the front of [`Self::hub_notes_of`].
+    pub fn hub_note_latest(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+        )?;
+        conn.execute(
+            "INSERT INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![repo, issue, kind, sig, now_rfc3339()],
         )?;
         Ok(())

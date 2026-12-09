@@ -49,10 +49,14 @@ impl Target {
     }
 }
 
-/// The GitHub repo and number to ask about, when `task` is a proof lane that
-/// has both. Other tasks are never checked.
+/// The GitHub repo and number to ask about, when `task` is a proof lane (or
+/// a review lane) that has both. Other tasks are never checked.
 pub fn item_for(cfg: &Config, task: &Task) -> Option<(String, i64)> {
-    if task.shadow || !crate::slots::is_proof_lane(cfg, task) {
+    // A review lane (#356) reviews the pull request head, so it is checked
+    // and started there exactly like a proof lane.
+    if task.shadow
+        || !(crate::slots::is_proof_lane(cfg, task) || crate::slots::is_review_lane(task))
+    {
         return None;
     }
     let number = task.issue.filter(|n| *n > 0).or_else(|| {

@@ -459,7 +459,7 @@ pub fn run_gh_for(
     run_gh_with_env(gh, Some(cfg), config_path, repo, args, stdin)
 }
 
-fn run_gh_with_env(
+pub(crate) fn run_gh_with_env(
     gh: &Path,
     cfg: Option<&Config>,
     config_path: Option<&Path>,

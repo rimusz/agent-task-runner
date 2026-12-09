@@ -11,7 +11,9 @@ mod io;
 pub mod placement;
 mod policy;
 pub mod quota_trend;
+mod review_wake;
 pub mod router;
+pub mod statuses;
 
 #[cfg(test)]
 mod tests;
@@ -89,6 +91,9 @@ pub struct HubIssue {
     pub labels: Vec<String>,
     /// Head commit SHA for pull requests; empty for plain issues.
     pub head_sha: String,
+    /// GitHub login of a pull request's author; empty for plain issues
+    /// (#356: the review end-wake goes to that author's agent).
+    pub author: String,
 }
 
 impl HubIssue {
@@ -116,6 +121,16 @@ pub trait GhApi {
     fn labels(&self, _repo: &str) -> Result<Vec<String>> {
         anyhow::bail!("label list not available")
     }
+    /// One commit status on `sha` (#356): `state` is `pending`, `success`,
+    /// `failure` or `error`. Information only; never a required check.
+    fn set_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()>;
 }
 
 /// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
@@ -177,6 +192,33 @@ const CYCLE_OPEN: &str = "cycle still open";
 /// How long a wait has held, in whole minutes, for a reminder line.
 fn waited(d: Duration) -> String {
     crate::duration::format_duration(Duration::from_secs(d.as_secs() / 60 * 60))
+}
+
+/// `hub_notes` kind: the side (`review` or `other`) of a superseded cycle
+/// whose restart had to wait; the next claim takes that side first (#356).
+const NOTE_RESTART_SIDE: &str = "restart_side";
+
+/// `hub_notes` kind: a review lane's run that was still going when its cycle
+/// was superseded. Review task keys carry no SHA, so that run would close the
+/// new cycle with a review of the old head (#356). Sig `label|worker` until the
+/// run ends, then `label|worker|<finished_at>`: only a later run counts.
+const NOTE_REVIEW_STALE: &str = "review_stale";
+
+fn stale_review_id(label: &str, worker: &str) -> String {
+    format!("{label}|{worker}")
+}
+
+/// Every name a worker's `/status` may use for this lane's repo: the hub's
+/// `[[repo]] name`, the GitHub slug, and the worker's own name for that slug.
+fn lane_repo_names(st: &serde_json::Value, lane: &HubLane, repo_name: String) -> Vec<String> {
+    let mut names: Vec<String> = vec![repo_name, lane.repo.clone()];
+    names.extend(status_repo_names(st, &lane.repo));
+    names
+}
+
+/// The lanes are a review cycle (#356).
+fn is_review_cycle(lanes: &[HubLane]) -> bool {
+    lanes.iter().any(|l| l.kind == "review")
 }
 
 fn short_sha(sha: &str) -> &str {
@@ -266,6 +308,17 @@ impl Hub<'_> {
                 st.and_then(|st| watch_gap(st, repo, label))
                     .or_else(|| self.missing_label_gap(repo, &w.name, label))
             };
+            if matches!(kind, IntakeKind::Review) {
+                // Both review lanes may land on this worker: it must watch
+                // both lane labels (#356).
+                let why = crate::hub_config::REVIEW_LANES
+                    .iter()
+                    .find_map(|l| gap(&w.lane_label(l)));
+                if let Some(why) = why {
+                    v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
+                }
+                continue;
+            }
             if !matches!(kind, IntakeKind::Proof) {
                 if let Some(why) = gap(&w.label) {
                     v.avail = Avail::Blocked(placement::with_gap(&v.avail, why));
@@ -347,12 +400,78 @@ impl Hub<'_> {
     }
 
     /// Every label the hub owns on an issue: intake and all worker labels.
+    /// With `[hub] review_labels` set, also each worker's review lane labels.
     fn managed_labels(&self) -> Vec<String> {
         let mut v = self.cfg.hub.intake_labels.clone();
         for w in &self.cfg.workers {
             v.extend(w.all_labels());
+            if self.review_on() {
+                v.extend(
+                    crate::hub_config::REVIEW_LANES
+                        .iter()
+                        .map(|l| w.lane_label(l)),
+                );
+            }
         }
         v
+    }
+
+    /// The labels a claim of this side may remove: a review claim touches
+    /// only review labels, any other claim leaves them alone (#356).
+    fn managed_labels_of_side(&self, review: bool) -> Vec<String> {
+        self.managed_labels()
+            .into_iter()
+            .filter(|l| self.is_review_side(l) == review)
+            .collect()
+    }
+
+    /// The side of a superseded cycle whose restart had to wait
+    /// (`Some(true)` = review), while an intake label of that side is still
+    /// on the issue. Someone took that label off: the note is dropped.
+    fn restart_side(&self, repo: &str, issue: &HubIssue) -> Option<bool> {
+        let noted = self
+            .db
+            .hub_notes_of(repo, issue.number, NOTE_RESTART_SIDE)
+            .ok()?
+            .into_iter()
+            .next()?;
+        let review = noted == "review";
+        let present = self
+            .cfg
+            .hub
+            .intake_labels
+            .iter()
+            .any(|l| issue.has(l) && self.is_review_side(l) == review);
+        if !present {
+            let _ = self
+                .db
+                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+            return None;
+        }
+        Some(review)
+    }
+
+    /// `[hub] review_labels` is set (#356).
+    fn review_on(&self) -> bool {
+        !self.cfg.hub.review_labels.is_empty()
+    }
+
+    /// A label of a review cycle (#356): a review intake label, the review
+    /// class label, or a worker's `atr:<name>:review-cli|review-agy`. A review
+    /// and a proof or coding cycle look at separate labels: a review label
+    /// neither supersedes nor counts as a class of the other side, and the
+    /// other way round. Always false with `review_labels` empty, so nothing
+    /// changes for a hub without reviews.
+    fn is_review_side(&self, label: &str) -> bool {
+        if !self.review_on() {
+            return false;
+        }
+        let hub = &self.cfg.hub;
+        let l = label.trim();
+        hub.review_labels.iter().any(|r| r.eq_ignore_ascii_case(l))
+            || (!hub.review_class_label.is_empty()
+                && hub.review_class_label.eq_ignore_ascii_case(l))
+            || crate::hub_config::lane_of_label(l).is_some_and(crate::hub_config::is_review_lane)
     }
 
     /// One intake pass over every hub repo. Returns how many issues it claimed.
@@ -493,7 +612,7 @@ impl Hub<'_> {
         let mut names: Vec<String> = issue
             .labels
             .iter()
-            .filter(|l| self.is_hub_class_label(l))
+            .filter(|l| self.is_hub_class_label(l) && !self.is_review_side(l))
             .cloned()
             .collect();
         let mut seen: Vec<String> = Vec::new();
@@ -520,6 +639,8 @@ impl Hub<'_> {
                 && hub.coding_class_label.eq_ignore_ascii_case(label))
             || (!hub.research_class_label.is_empty()
                 && hub.research_class_label.eq_ignore_ascii_case(label))
+            || (!hub.review_class_label.is_empty()
+                && hub.review_class_label.eq_ignore_ascii_case(label))
             || self.cfg.is_class_list_label(label)
     }
 
@@ -527,11 +648,30 @@ impl Hub<'_> {
         match kind {
             "coding" => self.cfg.hub.coding_class_label.as_str(),
             "research" => self.cfg.hub.research_class_label.as_str(),
+            "review" => self.cfg.hub.review_class_label.as_str(),
             _ => self.cfg.hub.proof_class_label.as_str(),
         }
     }
 
     fn class_list_for(&self, labels: &[String], kind: &IntakeKind) -> Vec<String> {
+        // A review lane's agent comes from its own label on the worker
+        // (`[labels."atr:review-cli"]`), never from the pull request's class
+        // or `provider:` labels, which the worker leaves off the task (#356).
+        if matches!(kind, IntakeKind::Review) {
+            let mut list: Vec<String> = Vec::new();
+            for lane in crate::hub_config::REVIEW_LANES {
+                let own = crate::hub_config::review_lane_task_label(lane);
+                for p in self.cfg.label_policy(&own).providers.unwrap_or_default() {
+                    if !list.contains(&p) {
+                        list.push(p);
+                    }
+                }
+            }
+            if !list.is_empty() {
+                return list;
+            }
+            return self.cfg.providers.iter().map(|p| p.name.clone()).collect();
+        }
         let mut combined: Vec<&str> = labels.iter().map(String::as_str).collect();
         let kind_s = placement::kind_str(kind);
         let cls = self.class_for_kind(kind_s);
@@ -549,7 +689,10 @@ impl Hub<'_> {
         self.cfg.providers.iter().map(|p| p.name.clone()).collect()
     }
 
-    fn strict_pin_for(labels: &[String]) -> Option<router::StrictPin> {
+    fn strict_pin_for(labels: &[String], kind: &IntakeKind) -> Option<router::StrictPin> {
+        if matches!(kind, IntakeKind::Review) {
+            return None;
+        }
         let (p, m) = crate::task::overrides_from_labels(labels);
         p.map(|provider| router::StrictPin { provider, model: m })
     }
@@ -688,10 +831,12 @@ impl Hub<'_> {
         label.trim().to_ascii_lowercase().starts_with("atr:") || self.is_hub_class_label(label)
     }
 
-    fn hub_label_sig(&self, labels: &[String]) -> String {
+    /// The labels of one side (`review` or not, #356) that make a cycle's
+    /// signature: a change among them supersedes an open cycle of that side.
+    fn hub_label_sig(&self, labels: &[String], review: bool) -> String {
         let mut out: Vec<String> = labels
             .iter()
-            .filter(|l| self.is_sig_label(l))
+            .filter(|l| self.is_sig_label(l) && self.is_review_side(l) == review)
             .map(|l| l.trim().to_ascii_lowercase())
             .filter(|l| !l.is_empty())
             .collect();
@@ -721,7 +866,7 @@ impl Hub<'_> {
                 labels.push(class.to_string());
             }
         }
-        self.hub_label_sig(&labels)
+        self.hub_label_sig(&labels, is_review_cycle(lanes))
     }
 
     fn post_edit_labels(current: &[String], add: &[String], remove: &[String]) -> Vec<String> {
@@ -766,7 +911,7 @@ impl Hub<'_> {
         } else if !labels.iter().any(|s| s.eq_ignore_ascii_case(new_label)) {
             labels.push(new_label.to_string());
         }
-        let sig = self.hub_label_sig(&labels);
+        let sig = self.hub_label_sig(&labels, is_review_cycle(&lanes));
         self.db.hub_set_labels_sig(repo, issue, &sig)
     }
 
@@ -786,7 +931,7 @@ impl Hub<'_> {
             ));
         }
         let expected = self.expected_labels_sig(lanes);
-        let current = self.hub_label_sig(&issue.labels);
+        let current = self.hub_label_sig(&issue.labels, is_review_cycle(lanes));
         if !expected.is_empty() && current != expected {
             return Some(format!("label change ({expected} -> {current})"));
         }
@@ -926,11 +1071,7 @@ impl Hub<'_> {
         let hub = &self.cfg.hub;
         let issue_intake = hub.intake_labels.iter().find(|l| issue.has(l)).cloned();
         let (intake, kind_s) = if let Some(ref lbl) = issue_intake {
-            let k = match hub.kind_of(lbl) {
-                IntakeKind::Coding => "coding",
-                IntakeKind::Research => "research",
-                IntakeKind::Proof => "proof",
-            };
+            let k = placement::kind_str(&hub.kind_of(lbl));
             (lbl.clone(), k.to_string())
         } else if let Some((i, k)) = fallback_intake {
             (i.to_string(), k.to_string())
@@ -974,7 +1115,7 @@ impl Hub<'_> {
         }
         let chosen_labels: Vec<String> = chosen.iter().map(|(_, _, l)| l.clone()).collect();
         let remove: Vec<String> = self
-            .managed_labels()
+            .managed_labels_of_side(false)
             .into_iter()
             .filter(|l| {
                 issue.has(l)
@@ -982,7 +1123,8 @@ impl Hub<'_> {
                     && (class.is_empty() || !l.eq_ignore_ascii_case(class))
             })
             .collect();
-        let labels_sig = self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove));
+        let labels_sig =
+            self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove), false);
         let lanes: Vec<HubLane> = chosen
             .iter()
             .map(|(worker, lane, lbl)| HubLane {
@@ -1012,6 +1154,7 @@ impl Hub<'_> {
             labels = %chosen_labels.join(","),
             "hub: adopted explicit worker labels"
         );
+        self.on_claimed(repo, issue, &lanes);
         Ok(true)
     }
 
@@ -1093,6 +1236,10 @@ impl Hub<'_> {
                         fallback_intake,
                     );
                 }
+                self.note_stale_review_runs(repo, issue.number, &old_lanes, statuses);
+                if reason.starts_with("new head sha") {
+                    self.status_superseded(&old_lanes, &issue.head_sha);
+                }
                 let old_wake = self.db.hub_wake_record(repo, issue.number)?;
                 self.db.hub_reset_issue(repo, issue.number)?;
                 superseded_from = Some((old_lanes, old_wake));
@@ -1116,18 +1263,65 @@ impl Hub<'_> {
             return Ok(false);
         }
         let hub = &self.cfg.hub;
-        let (intake, kind) = if let Some(found) = hub.intake_labels.iter().find(|l| issue.has(l)) {
+        // A superseded cycle (new head SHA, label change) starts again on its
+        // own side (#356). An intake label of the other side waiting on the
+        // issue is left for the claim after this cycle ends. With no intake
+        // label of that side left, the old cycle's intake is claimed again.
+        // A restart that had to wait is remembered (`NOTE_RESTART_SIDE`), so
+        // the next claim takes that side first, not the waiting one.
+        let restart = superseded_from
+            .as_ref()
+            .and_then(|(old, _)| old.iter().find(|l| !l.intake.is_empty()))
+            .map(|l| {
+                (
+                    l.intake.clone(),
+                    l.kind.clone(),
+                    is_review_cycle(std::slice::from_ref(l)),
+                )
+            });
+        let side: Option<bool> = match &restart {
+            Some((_, _, review)) => Some(*review),
+            None => self.restart_side(repo, issue),
+        };
+        // A review is of a pull request's head: on a plain issue a review
+        // intake label is skipped, and any other intake label is claimed.
+        let is_pr = !issue.head_sha.trim().is_empty();
+        let found = hub.intake_labels.iter().find(|l| {
+            issue.has(l)
+                && side.is_none_or(|review| self.is_review_side(l) == review)
+                && (is_pr || !matches!(hub.kind_of(l), IntakeKind::Review))
+        });
+        let (intake, kind) = if let Some(found) = found {
             (found.clone(), hub.kind_of(found))
+        } else if let Some((i, k, _)) = &restart {
+            let kind = match k.as_str() {
+                "coding" | "research" | "review" => placement::kind_from_lane(k),
+                _ => IntakeKind::Proof,
+            };
+            (i.clone(), kind)
         } else if let Some((i, k)) = fallback_intake {
             let kind = match k {
-                "coding" => IntakeKind::Coding,
-                "research" => IntakeKind::Research,
+                "coding" | "research" | "review" => placement::kind_from_lane(k),
                 _ => IntakeKind::Proof,
             };
             (i.to_string(), kind)
         } else {
             return Ok(false);
         };
+        if matches!(kind, IntakeKind::Review) && !is_pr {
+            if self
+                .db
+                .hub_note(repo, issue.number, "review_not_pr", &intake)
+                .is_ok()
+            {
+                tracing::debug!(
+                    repo,
+                    issue = issue.number,
+                    "hub: review label on an issue, not a pull request; skipped"
+                );
+            }
+            return Ok(false);
+        }
         let (ws, mut views) = self.views(statuses)?;
         let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
         placement::constrain(&mut views, &names, repo, &kind, hub);
@@ -1135,7 +1329,7 @@ impl Hub<'_> {
         let mut worker_decisions: Vec<Option<router::RouteDecision>> = vec![None; ws.len()];
         let tier = if hub.router_active() {
             let class_list = self.class_list_for(&issue.labels, &kind);
-            let pin = Self::strict_pin_for(&issue.labels);
+            let pin = Self::strict_pin_for(&issue.labels, &kind);
             let tier = router::classify_tier(&issue.labels, Some(&kind), &hub.router, 0);
             for (i, w) in ws.iter().enumerate() {
                 if matches!(views[i].avail, Avail::Blocked(_)) {
@@ -1165,25 +1359,43 @@ impl Hub<'_> {
                         &format!("wait: {}; {why}", t.label()),
                     );
                 }
+                // A superseded cycle that cannot be placed again goes back to
+                // where it was before its claim: lane labels off, its intake
+                // label back on (unless one of its side is still there), and
+                // its side noted so the next claim restarts it first.
                 if let Some((old_lanes, _)) = &superseded_from {
                     let remove: Vec<String> = old_lanes
                         .iter()
                         .map(|l| l.label.clone())
                         .filter(|l| !l.is_empty() && issue.has(l))
                         .collect();
+                    let review = matches!(kind, IntakeKind::Review);
                     let mut add: Vec<String> = Vec::new();
-                    if let Some((fb_intake, _)) = fallback_intake {
-                        if !fb_intake.is_empty() && !hub.intake_labels.iter().any(|l| issue.has(l))
-                        {
-                            add.push(fb_intake.to_string());
-                        }
+                    if !intake.is_empty()
+                        && !hub
+                            .intake_labels
+                            .iter()
+                            .any(|l| issue.has(l) && self.is_review_side(l) == review)
+                    {
+                        add.push(intake.clone());
                     }
-                    if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
-                        tracing::warn!(
+                    match self.edit_labels_if_any(repo, issue.number, &add, &remove) {
+                        Ok(()) => {
+                            let _ = self
+                                .db
+                                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+                            let _ = self.db.hub_note(
+                                repo,
+                                issue.number,
+                                NOTE_RESTART_SIDE,
+                                if review { "review" } else { "other" },
+                            );
+                        }
+                        Err(e) => tracing::warn!(
                             repo,
                             issue = issue.number,
                             "hub supersede wait edit failed: {e:#}"
-                        );
+                        ),
                     }
                 }
                 self.log_wait(repo, issue.number, &why);
@@ -1194,11 +1406,7 @@ impl Hub<'_> {
                 p
             }
         };
-        let kind_s = match kind {
-            IntakeKind::Coding => "coding",
-            IntakeKind::Research => "research",
-            IntakeKind::Proof => "proof",
-        };
+        let kind_s = placement::kind_str(&kind);
         let mut add: Vec<String> = Vec::new();
         let mut lanes: Vec<HubLane> = Vec::new();
         for p in &picks {
@@ -1236,6 +1444,7 @@ impl Hub<'_> {
             IntakeKind::Proof => hub.proof_class_label.as_str(),
             IntakeKind::Coding => hub.coding_class_label.as_str(),
             IntakeKind::Research => hub.research_class_label.as_str(),
+            IntakeKind::Review => hub.review_class_label.as_str(),
         };
         if !class.is_empty()
             && !issue.has(class)
@@ -1247,8 +1456,9 @@ impl Hub<'_> {
         // earlier (half-applied or finished) cycle that is not in the new set.
         // The class label stays even when it is the triggering intake label
         // (or was already on the issue): the end of the cycle removes it.
+        let review = matches!(kind, IntakeKind::Review);
         let remove: Vec<String> = self
-            .managed_labels()
+            .managed_labels_of_side(review)
             .into_iter()
             .filter(|l| {
                 issue.has(l)
@@ -1256,7 +1466,10 @@ impl Hub<'_> {
                     && (class.is_empty() || !l.eq_ignore_ascii_case(class))
             })
             .collect();
-        let labels_sig = self.hub_label_sig(&Self::post_edit_labels(&issue.labels, &add, &remove));
+        let labels_sig = self.hub_label_sig(
+            &Self::post_edit_labels(&issue.labels, &add, &remove),
+            review,
+        );
         for l in &mut lanes {
             l.labels_sig = labels_sig.clone();
         }
@@ -1276,6 +1489,10 @@ impl Hub<'_> {
             return Err(e.context("gh issue edit"));
         }
         tracing::info!(repo, issue = issue.number, labels = %add.join(","), "hub: assigned");
+        let _ = self
+            .db
+            .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+        self.on_claimed(repo, issue, &lanes);
         if hub.audit_comment {
             let what = lanes
                 .iter()
@@ -1501,6 +1718,7 @@ impl Hub<'_> {
                 if let Err(e) = self.on_failure(lane.clone(), &why, fail_kind, &statuses) {
                     tracing::warn!(repo = %lane.repo, issue = lane.issue, "hub lane failure handling failed: {e:#}");
                 }
+                self.status_after_failure(&lane.repo, lane.issue, &lane.lane);
             }
         }
         for (repo, issue) in self.db.hub_unwoken_issues()? {
@@ -1667,6 +1885,113 @@ impl Hub<'_> {
         Ok(())
     }
 
+    /// Remember the review lanes whose run is still going (queued, running,
+    /// retrying) as their cycle is superseded: [`NOTE_REVIEW_STALE`].
+    fn note_stale_review_runs(
+        &self,
+        repo: &str,
+        issue: i64,
+        old_lanes: &[HubLane],
+        statuses: &Statuses,
+    ) {
+        let _ = self.db.hub_notes_clear(repo, issue, NOTE_REVIEW_STALE);
+        for lane in old_lanes.iter().filter(|l| l.kind == "review") {
+            let Some(st) = statuses.get(&lane.worker).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let names = lane_repo_names(st, lane, self.repo_name_of(&lane.repo));
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
+            if let (Some(_), LaneOutcome::Pending) =
+                lane_outcome_kind(st, &names, issue, l, None, &lane.kind)
+            {
+                let _ = self.db.hub_note(
+                    repo,
+                    issue,
+                    NOTE_REVIEW_STALE,
+                    &stale_review_id(&lane.lane, &lane.worker),
+                );
+            }
+        }
+    }
+
+    /// Keep a review lane pending while its task's latest result is the run
+    /// that was still going when the cycle was superseded
+    /// ([`NOTE_REVIEW_STALE`]): that run reviewed the old head. The lane waits
+    /// for a later run (a follow-up, or the next head).
+    fn skip_stale_review_run(
+        &self,
+        lane: &HubLane,
+        st: &serde_json::Value,
+        names: &[&str],
+        o: LaneOutcome,
+    ) -> LaneOutcome {
+        if lane.kind != "review" {
+            return o;
+        }
+        let Ok(notes) = self
+            .db
+            .hub_notes_of(&lane.repo, lane.issue, NOTE_REVIEW_STALE)
+        else {
+            return o;
+        };
+        let id = stale_review_id(&lane.lane, &lane.worker);
+        let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
+        let (key, latest) = lane_outcome_kind(st, names, lane.issue, l, None, &lane.kind);
+        let at = match (&key, &latest) {
+            (Some(k), LaneOutcome::Passed(_) | LaneOutcome::Failed(_)) => {
+                policy::task_time_of(st, k)
+            }
+            _ => None,
+        };
+        for n in &notes {
+            if *n == id {
+                if !matches!(latest, LaneOutcome::Passed(_) | LaneOutcome::Failed(_)) {
+                    return o;
+                }
+                // A result with no time cannot be told from the old run.
+                let Some(at) = at else {
+                    return LaneOutcome::Pending;
+                };
+                let _ = self
+                    .db
+                    .hub_note_forget(&lane.repo, lane.issue, NOTE_REVIEW_STALE, n);
+                let created = crate::rfc3339::parse(&lane.created);
+                if created.is_some_and(|c| at < c) {
+                    // It ended before this lane was claimed (a restart that
+                    // waited): `since` already leaves it out.
+                    return o;
+                }
+                let _ = self.db.hub_note(
+                    &lane.repo,
+                    lane.issue,
+                    NOTE_REVIEW_STALE,
+                    &format!("{id}|{at}"),
+                );
+                return LaneOutcome::Pending;
+            }
+            let ended = n
+                .strip_prefix(&id)
+                .and_then(|r| r.strip_prefix('|'))
+                .and_then(crate::rfc3339::parse);
+            if let (Some(ended), Some(at)) = (ended, at) {
+                if at <= ended {
+                    return LaneOutcome::Pending;
+                }
+            }
+        }
+        o
+    }
+
+    fn repo_name_of(&self, github: &str) -> String {
+        self.cfg
+            .enabled_watch_repos()
+            .into_iter()
+            .find(|r| r.github == github)
+            .map(|r| r.name)
+            .unwrap_or_default()
+    }
+
     /// Record what the worker shows for one lane. A failure is returned (not
     /// handled) so every lane is updated before any is retried or moved.
     fn advance(
@@ -1675,13 +2000,7 @@ impl Hub<'_> {
         statuses: &Statuses,
         count_misses: bool,
     ) -> Result<Option<(HubLane, String, FailKind)>> {
-        let repo_name = self
-            .cfg
-            .enabled_watch_repos()
-            .into_iter()
-            .find(|r| r.github == lane.repo)
-            .map(|r| r.name)
-            .unwrap_or_default();
+        let repo_name = self.repo_name_of(&lane.repo);
         let l = (!lane.lane.is_empty()).then_some(lane.lane.as_str());
         let status = statuses.get(&lane.worker).and_then(|s| s.as_ref());
         let (outcome, fail_kind) = match status {
@@ -1702,14 +2021,24 @@ impl Hub<'_> {
                 lane.misses = 0;
                 // Observed lanes (`intake` empty) are adopted after the fact, so
                 // their DB `created` timestamp is newer than the task's `updated`.
-                let since = (!lane.intake.is_empty() && !lane.created.is_empty())
+                // A review lane is matched by the commit its answer is about,
+                // not by time (`review_wake::review_lane_outcome`).
+                let review = crate::hub_config::is_review_lane(&lane.lane);
+                let since = (!review && !lane.intake.is_empty() && !lane.created.is_empty())
                     .then_some(lane.created.as_str());
                 // The worker may know this GitHub repo under another
                 // `[[repo]] name` than the hub does; its `/status` says which.
-                let mut names: Vec<String> = vec![repo_name, lane.repo.clone()];
-                names.extend(status_repo_names(st, &lane.repo));
+                let names = lane_repo_names(st, &lane, repo_name);
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
                 let (key, o) = lane_outcome_kind(st, &names, lane.issue, l, since, &lane.kind);
+                let o = self.skip_stale_review_run(&lane, st, &names, o);
+                let (key, o) = match (key, review) {
+                    (Some(k), true) => {
+                        let (o, acked) = review_wake::review_lane_outcome(st, &k, &lane, o);
+                        (acked.then_some(k), o)
+                    }
+                    (k, _) => (k, o),
+                };
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
@@ -1731,11 +2060,13 @@ impl Hub<'_> {
                 }
             }
         };
+        let mut passed = false;
         match outcome {
             LaneOutcome::Pending => {}
             LaneOutcome::Passed(d) => {
                 lane.state = "passed".into();
                 lane.detail = d;
+                passed = true;
             }
             // The lane's own verdict (#362): final, no retry and no move.
             LaneOutcome::NotProven(d) => self.end_on_verdict(&mut lane, policy::NOT_PROVEN, d),
@@ -1746,6 +2077,9 @@ impl Hub<'_> {
             }
         }
         self.db.hub_update_lane(&lane)?;
+        if let (true, Some(st)) = (passed, status) {
+            self.status_passed(&lane, st);
+        }
         Ok(None)
     }
 
@@ -2082,7 +2416,7 @@ impl Hub<'_> {
                 .filter(|s| !s.is_empty())
                 .collect();
             let class_list = self.class_list_for(&sig_labels, &kind);
-            let pin = Self::strict_pin_for(&sig_labels);
+            let pin = Self::strict_pin_for(&sig_labels, &kind);
             let retries = (lane.tries.max(0) + 1) as u32;
             let tier =
                 router::classify_tier(&sig_labels, Some(&kind), &self.cfg.hub.router, retries);
@@ -2102,6 +2436,7 @@ impl Hub<'_> {
         let l = (!lane.lane.is_empty()).then(|| {
             crate::hub_config::LANES
                 .iter()
+                .chain(crate::hub_config::REVIEW_LANES.iter())
                 .copied()
                 .find(|x| *x == lane.lane)
         });
@@ -2112,7 +2447,7 @@ impl Hub<'_> {
             .unwrap_or(usize::MAX);
         let need = match lane.kind.as_str() {
             "proof" => SlotNeed::Testing,
-            "research" => SlotNeed::Research,
+            "research" | "review" => SlotNeed::Research,
             _ => SlotNeed::Coding,
         };
         Ok(pick_other(&views, l, exclude, need).map(|i| {
@@ -2149,13 +2484,24 @@ impl Hub<'_> {
         if let Err(e) = self.release_kept_class(repo, issue) {
             tracing::warn!(%repo, issue, "hub class-label release failed: {e:#}");
         }
+        if let Err(e) = self.release_review_lanes(repo, issue, &lanes) {
+            tracing::warn!(%repo, issue, "hub review-label release failed: {e:#}");
+        }
         if settled {
             return Ok(());
         }
         let attempts = wake.map_or(0, |(_, n)| n);
-        let msg = wake_message(repo, issue, v, &lanes);
-        let agent = self.cfg.hub_notify_agent(repo);
-        match self.env.act.wake(&agent, &msg, v != "passed") {
+        let (msg, agent, urgent) = if is_review_cycle(&lanes) {
+            let (msg, pass) = self.review_wake_message(repo, issue, &lanes);
+            (msg, self.review_wake_agent(repo, issue), !pass)
+        } else {
+            (
+                wake_message(repo, issue, v, &lanes),
+                self.cfg.hub_notify_agent(repo),
+                v != "passed",
+            )
+        };
+        match self.env.act.wake(&agent, &msg, urgent) {
             Ok(()) => {
                 self.db.hub_set_wake(repo, issue, v, "sent", attempts + 1)?;
                 tracing::info!(%repo, issue, verdict = v, "hub: end-wake sent");

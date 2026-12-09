@@ -75,9 +75,23 @@ fn proof_start_ref(key: &str) -> String {
     format!("refs/atr/proof-start/{safe}")
 }
 
+/// The pull request head [`record_proof_start`] wrote for `key`, if any.
+/// `repo` may be the repo or any of its worktrees (they share refs).
+pub fn proof_start(repo: &Path, key: &str) -> Option<String> {
+    resolve_commit(repo, &proof_start_ref(key))
+}
+
 /// Remember the pull request head a proof lane's tree was reset to (#235).
 pub fn record_proof_start(repo: &Path, key: &str, sha: &str) -> Result<()> {
     git_ok(repo, &["update-ref", &proof_start_ref(key), sha])
+}
+
+/// Move a kept read-only tree (a review lane, #356) to `head`: drop what an
+/// earlier run left in it and check out that commit. Ignored files (build
+/// caches) stay. Never used on a tree that may hold work to deliver.
+pub fn reset_read_only_tree(wt: &Path, head: &str) -> Result<()> {
+    git_ok(wt, &["reset", "-q", "--hard", head])?;
+    git_ok(wt, &["clean", "-fdq"])
 }
 
 /// Forget [`record_proof_start`]: the tree was reset to something else.
@@ -1293,6 +1307,10 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     run(&["checkout", "-B", branch, main])?;
     run(&["reset", "--hard", main])?;
     run(&["clean", "-fd"])?;
+    // A read-only review lane (#356) blocks push in this slot's own
+    // `config.worktree` and `.atr/hooks`, which a reset keeps: the next task
+    // on the slot must be able to push. A hardened task sets it again.
+    let _ = clear_worktree_no_push(dest);
     // `.atr/` is git-excluded, so `clean -fd` keeps it: drop the previous
     // task's checklist so it never leaks into the next task's prompt.
     let _ = std::fs::remove_file(dest.join(crate::checklist::REL_PATH));
@@ -2213,6 +2231,44 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_slot_drops_a_review_lane_s_push_block_for_the_next_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let a = acquire_pool_worktree(
+            &repo,
+            &root,
+            "claude",
+            0,
+            "acme-5-review-cli",
+            "atr",
+            "main",
+            true,
+            false,
+        )
+        .unwrap();
+        ensure_worktree_no_push(&a).unwrap();
+        let get = |wt: &Path, key: &str| {
+            capture_git()
+                .current_dir(wt)
+                .args(["config", "--get", key])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(get(&a, "core.hooksPath"), ".atr/hooks");
+        let b = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(get(&b, "core.hooksPath"), "");
+        assert_eq!(get(&b, "remote.origin.pushurl"), "");
+        assert!(!b.join(".atr/hooks/pre-push").exists());
+    }
+
+    #[test]
     fn pool_reuses_path_and_resets_between_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -2769,6 +2825,32 @@ mod tests {
             "index and worktree must match the proof commit, not develop: {}",
             String::from_utf8_lossy(&dirty.stdout)
         );
+    }
+
+    #[test]
+    fn a_read_only_tree_moves_to_a_new_head_and_drops_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let first = head_sha(&repo);
+        std::fs::write(repo.join("README.md"), "second\n").unwrap();
+        git_in(&repo, &["commit", "-am", "second"]);
+        let second = head_sha(&repo);
+        let wt = ensure_worktree(
+            &repo,
+            &dir.path().join("work"),
+            "acme-7-review-cli",
+            "atr",
+            &first,
+        )
+        .unwrap();
+        assert_eq!(head_sha(&wt), first);
+        std::fs::write(wt.join("README.md"), "edited\n").unwrap();
+        std::fs::write(wt.join("notes.txt"), "scratch\n").unwrap();
+        reset_read_only_tree(&wt, &second).unwrap();
+        assert_eq!(head_sha(&wt), second);
+        assert!(!is_dirty(&wt));
+        assert!(!wt.join("notes.txt").exists());
     }
 
     #[test]

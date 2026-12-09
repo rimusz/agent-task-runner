@@ -1585,10 +1585,12 @@ enabled = false
 intake_labels = ["atr:go"]    # Nixer labels an issue with one of these
 coding_labels = []            # intake labels that go whole to one worker (coding slot)
 research_labels = []          # intake labels that need a free research slot; empty = none
+review_labels = []            # intake labels for a read-only CLI + agy review of a pull request (#356); empty = off
 proof_labels = []             # optional, same as the default for intake labels not listed above
 proof_class_label = ""        # added on a proof claim (empty = off); may also be an intake label
 coding_class_label = ""       # added on a coding claim (empty = off); may also be an intake label
 research_class_label = ""     # added on a research claim (empty = off); may also be an intake label
+review_class_label = ""       # added on a review claim (empty = off); may also be an intake label
 repos = []                    # [[repo]] names the hub watches; empty = all enabled [[repo]] with a GitHub slug
 poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
@@ -1640,7 +1642,10 @@ placement_max_load = 0.85     # per-core limit when a worker does not report its
 
 [hub.allowed_workers]         # absent key = every worker; repo and class lists combine (both must allow)
 "acme/app" = ["mini", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
-coding = ["mini", "m1"]       # class: coding | proof | research
+coding = ["mini", "m1"]       # class: coding | proof | research | review
+
+[hub.author_agents]           # review end-wake (#356): pull request author's GitHub login -> Tincan agent; others get notify_agent
+"my-bot" = "codex-win"
 
 [hub.cost.coding]             # estimated cost of one task; defaults shown
 cores = 4.0
@@ -1663,6 +1668,12 @@ class, a repo that is not in `[hub] repos`, a name that is not a `[[worker]]`,
 or a list with no enabled worker still loads; `atr doctor` (`hub
 allowed_workers`) and `atr worker list` (`allowed: warning: …`) say what is
 wrong. Recipe: [hub-and-workers.md](hub-and-workers.md#keep-a-repo-on-named-workers).
+
+`[hub.author_agents]` (#356) sends the end-wake of a review cycle
+(`review_labels`) to the agent of the pull request's author: key = GitHub
+login (any case), value = Tincan agent name (checked like `notify_agent`).
+An author not listed, and every other cycle, wakes `notify_agent` as before.
+Empty (the default) changes nothing.
 
 Smart router inside the hub (all optional; see [hub-and-workers.md](hub-and-workers.md#smart-router)):
 
@@ -1689,8 +1700,8 @@ labels start with `atr:` and do not already carry `:ios`/`:android`; a worker
 label is never an intake label; `proof_class_label`, `coding_class_label`, and
 `research_class_label` may equal an intake label (the claim keeps that label;
 the end of the cycle removes it). A task carries at most one class label;
-`coding_labels`, `research_labels`, and `proof_labels` are a subset of
-`intake_labels` and disjoint; capabilities are `ios`/`android`; with the hub
+`coding_labels`, `research_labels`, `review_labels`, and `proof_labels` are a
+subset of `intake_labels` and disjoint; capabilities are `ios`/`android`; with the hub
 enabled there is at least one enabled `[[worker]]`, at most one of them has
 `local = true` (a hub-only service has none), and every remote worker has a
 `status_url`. An intake label in none of those lists is a proof
@@ -1701,7 +1712,9 @@ The hub reads each worker's `host.slots` from `/status` (see [Host resource
 gate](#host-resource-gate)). A proof lane needs a free testing slot and a free
 total slot. A coding issue needs a free coding slot and a free total slot. A
 `research_labels` issue needs a free research slot and does not use total, so
-it can still go to a host that is busy with testing or coding. Two proof lanes
+it can still go to a host that is busy with testing or coding. A
+`review_labels` pull request needs two free research slots, on one worker or
+one on each of two (see [HUB.md](HUB.md#review-lanes)). Two proof lanes
 on one worker need two free testing slots. A lane the hub has assigned but the
 worker has not started yet counts as used. A missing `host.slots` object, or a
 max of `0`, is not a cap, so unset keys keep today's assignment. `atr worker

@@ -344,6 +344,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                 .map_err(|e| e.context("record the start commit of the named branch"))?;
         }
     }
+    // A review lane (#356) got its kept tree back for a follow-up after a
+    // new push: it reviews the new pull request head, not the old one.
+    if let Some(head) = pr_head.as_deref() {
+        if !fresh_tree
+            && crate::slots::is_review_lane(&task)
+            && worktree::resolve_commit(&wt, "HEAD").as_deref() != Some(head)
+        {
+            worktree::reset_read_only_tree(&wt, head)
+                .map_err(|e| e.context("reset the review tree to the pull request head"))?;
+            fresh_tree = true;
+            tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
+        }
+    }
     drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
         if fresh_tree {
@@ -387,8 +400,13 @@ pub(super) async fn run_claimed_with_proof_timings(
         None
     };
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
-    // in their own worktree config: they share the user's repo.
-    let hardened = task.shadow || task.role == crate::compare::ARM_ROLE;
+    // in their own worktree config: they share the user's repo. A hub review
+    // lane (#356) is read-only: no push from its tree either.
+    let hardened =
+        task.shadow || task.role == crate::compare::ARM_ROLE || crate::slots::is_review_lane(&task);
+    // Shadow runs and compare arms are compared afterwards; a review lane is
+    // not, so it leaves no `shadow_results` row.
+    let records_shadow = task.shadow || task.role == crate::compare::ARM_ROLE;
     if task.shadow {
         worktree::ensure_shadow_no_push(&wt)?;
     } else if hardened {
@@ -899,7 +917,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &format!("fallback {key} {} (spawn)", provider.name),
                 &task,
             );
-            if hardened {
+            if records_shadow {
                 let _ = crate::shadow::record_after_run(
                     &cfg,
                     &shared.db,
@@ -1228,7 +1246,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         );
     }
 
-    if hardened {
+    if records_shadow {
         let _ = crate::shadow::record_after_run(
             &cfg,
             &shared.db,

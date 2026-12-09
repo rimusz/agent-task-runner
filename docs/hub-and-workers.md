@@ -163,6 +163,34 @@ m1         atr:m1       remote ios+android [up, running 1, auth ok] · heartbeat
 
 `heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
 
+## Review a pull request with `atr:review`
+
+Off until the hub sets it (#356). Rules: [HUB.md](HUB.md#review-lanes).
+
+1. GitHub repo: create `atr:review` and, per worker that may review, `atr:<name>:review-cli` and `atr:<name>:review-agy`.
+2. Hub (`hub.toml`): add `atr:review` to `[hub] intake_labels` and set `review_labels = ["atr:review"]`. Optional: `review_class_label`, and `[hub.allowed_workers] review = ["mini"]`.
+3. Each reviewing worker (`config.toml`): add `atr:<name>:review-cli,atr:<name>:review-agy` to the repo's `[[repo]] label`, and pick each lane's agent:
+
+   ```
+   [labels."atr:review-cli"]
+   providers = ["grok"]
+   strict = true
+
+   [labels."atr:review-agy"]
+   providers = ["agy"]
+   strict = true
+   ```
+
+4. Optional, on the hub: send the end-wake to the agent of whoever opened the pull request:
+
+   ```toml
+   [hub.author_agents]
+   "my-bot" = "codex-win"
+   ```
+
+   Run `atr doctor` on the hub: `hub commit statuses <owner/repo>` must be `ok` (the hub's token needs Commit statuses: Read and write).
+5. Label a pull request `atr:review`. `atr hub cycles` on the hub shows the two lanes; each worker shows `<repo>-<n>-review-cli` / `-review-agy`; the pull request gets one `atr review (cli) <sha>: …` and one `atr review (agy) <sha>: …` comment.
+
 ## Keep a repo on named workers
 
 Example: all code work on the atr repo runs on the MacBook (`rsmbp`), and the
