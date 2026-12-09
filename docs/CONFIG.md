@@ -258,7 +258,7 @@ cools only that model and retries the same task on the next
 `claude-opus-5-5-medium`). A signed-in `agy models` listing has no OpenAI
 id, so OpenAI is not in the default chain. The provider cools and fails over only after every model
 in that list is cooling. A cooldown is per model, so a Gemini window does
-not block Claude-on-agy. `fallback_models = []` turns the chain off. Omit
+not block Claude-on-agy. A plan quota (`error: Individual quota reached. Please upgrade your subscription … Resets in 1h27m34s.` on stderr, exit 3) is not per model: the provider cools until the stated reset and the task fails over without walking the chain (#361). `fallback_models = []` turns the chain off. Omit
 the key to keep the default. The active model shows in `atr status` (name
 column), `atr providers`, and the dashboard model cell.
 ```toml
