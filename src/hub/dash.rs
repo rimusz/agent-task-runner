@@ -30,8 +30,9 @@ pub const REFRESH: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// Failed tasks and hub events older than this leave the main view.
 const RECENT_HOURS: i64 = 24;
-/// The Failed tab reaches back this many days (7, or 30 with the page toggle).
-const FAILED_DAYS: [i64; 2] = [7, 30];
+/// The Failed tab reaches back this many days: the page picks the window by
+/// its range (#366: Last 24 hours 1, Last 7 days 7, anything longer 30).
+const FAILED_DAYS: [i64; 3] = [1, 7, 30];
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
 /// Rows the Done tab sends at most (#345): enough for the filters to work
@@ -953,8 +954,9 @@ pub fn build(i: &Input<'_>) -> Value {
             "running": cap(groups.running),
             "waiting": cap(groups.waiting),
             "held": cap(groups.held),
-            "failed_7d": failed_window(&groups.failed, FAILED_DAYS[0]),
-            "failed_30d": failed_window(&groups.failed, FAILED_DAYS[1]),
+            "failed_1d": failed_window(&groups.failed, FAILED_DAYS[0]),
+            "failed_7d": failed_window(&groups.failed, FAILED_DAYS[1]),
+            "failed_30d": failed_window(&groups.failed, FAILED_DAYS[2]),
             "done": done_window(groups.done, i.range),
         },
         "usage": usage(i, &when),
@@ -1802,7 +1804,7 @@ fn worker_rows(
                     if status == "cancelled" {
                         continue;
                     }
-                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[1] * 86_400) {
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[2] * 86_400) {
                         continue;
                     }
                     recent_failure = at.is_none_or(|a| when.recent(a));

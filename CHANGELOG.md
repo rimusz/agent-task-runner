@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Hub dashboard: the **Failed** tab follows the range picker, and a 1 day window is there (#366). The tab had its own `Failed: 7 days` / `30 days` button and no shorter window; the button is gone, and the one range picker (beside **Usage by provider**) now drives the totals, the usage section, Done and Failed: Last 24 hours shows what failed in the last 24 hours (the same window as the `stuck` count, so the #365 drill-down lands on exactly those rows), Last 7 days the last 7 days, and Last 30 days, This month and Custom the last 30 days. The tab says its window (`Failed · 24 h`). `/hub.json` adds `tasks.failed_1d` beside `failed_7d` and `failed_30d`.
+
 ### Fixed
 
 - A worker label that does not exist in the GitHub repo is found and skipped (#369). The hub reads each repo's labels (`gh label list`, at most once a tick) and takes a worker out for that repo when its hand-over label is missing there (`label atr:rsmbp does not exist on owner/repo` in the wait reason, and once a tick in the log with the `gh label create` command), so a first assignment, an ack-timeout move and a failure move go to the next worker instead of failing on GitHub's `'atr:rsmbp' not found` and leaving the lane stuck. When the list cannot be read nothing is skipped. `atr doctor` looks the labels up too: on a worker `labels <repo>` warns about each `[[repo]] label` the repo lacks, on the hub `hub labels <repo>` about each enabled `[[worker]]` label (lane labels for its `capabilities`); both print the `gh label create` commands, and atr never creates a label itself. The test fixture `fake-gh-hub.sh` answers `label list` (helper `labels <owner/repo> <labels>`) and then refuses to add a label the repo does not have.
