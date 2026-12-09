@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Hub dashboard: the **Failed** tab follows the range picker, and a 1 day window is there (#366). The tab had its own `Failed: 7 days` / `30 days` button and no shorter window; the button is gone, and the one range picker (beside **Usage by provider**) now drives the totals, the usage section, Done and Failed: Last 24 hours shows what failed in the last 24 hours (the same window as the `stuck` count, so the #365 drill-down lands on exactly those rows), Last 7 days the last 7 days, and Last 30 days, This month and Custom the last 30 days. The tab says its window (`Failed · 24 h`). `/hub.json` adds `tasks.failed_1d` beside `failed_7d` and `failed_30d`.
 - `atr submit KEY "message"` works (#371): the message can be the second argument (`-` reads stdin), as well as `--body` or `--body-file`. Two message sources (the argument with a flag, or `--body` with `--body-file`) are refused with an error that names both; before, `--body` silently won over `--body-file`. `atr submit --help` now says what `--body` and `--body-file` send and shows examples.
 
 ## v0.1.80 (2026-12-08)
