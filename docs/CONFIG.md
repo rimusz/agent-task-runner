@@ -738,7 +738,8 @@ With memory on, the memory dir also holds (#381):
   assistant may propose them as `ATR:` lines; the owner still confirms).
   It is in the stable prompt, so the next turn starts a fresh session.
 - `<topic>.md`: details on one topic, one UTC-dated bullet per line, from
-  `/note <topic> <text>` or `ATR: /note …` (no Confirm, like `/remember`;
+  `/note <topic> <text>` or `ATR: /note …` (like `/remember`: no Confirm in
+  Telegram, a Confirm card in Slack;
   topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
   memory block under `### Topics` (at most 1500 characters).
 

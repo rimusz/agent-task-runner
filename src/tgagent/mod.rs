@@ -35,6 +35,11 @@ pub enum AgentAction {
         issue: i64,
         label: String,
     },
+    /// A dated line in `<memory dir>/<topic>.md` (Slack asks first, #381).
+    Note {
+        topic: String,
+        text: String,
+    },
     /// Replace `SOUL.md` (`replace`) or add one line to it (#381).
     Soul {
         text: String,
@@ -322,7 +327,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     match cmd {
-        "/whoami" => Some(one(chat, whoami(&cfg))),
+        "/whoami" => Some(pages(chat, &whoami(&cfg))),
         "/memory" => {
             let mut out = pages(chat, &memory::show(&cfg));
             if let Some(first) = out.first_mut() {
@@ -376,10 +381,34 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
         "/label" => Some(label_proposal(shared, chat, &cfg, &text)),
         "/note" => {
             let topic = parts.next().unwrap_or("");
-            let rest: Vec<&str> = parts.collect();
+            let rest = parts.collect::<Vec<&str>>().join(" ");
+            if crate::telegram::is_slack_transport() {
+                // Same rule as `/remember` on Slack: nothing is written
+                // until the owner confirms (#381 review).
+                if !cfg.telegram.agent.memory.enabled {
+                    return Some(one(chat, "memory is off".into()));
+                }
+                if !memory::topic_ok(topic) {
+                    return Some(one(
+                        chat,
+                        "usage: /note <topic> <text> (topic: a-z, 0-9, -)".into(),
+                    ));
+                }
+                return Some(match memory::accept_text(&rest) {
+                    Ok(clean) => vec![crate::telegram::confirm_agent(
+                        chat,
+                        AgentAction::Note {
+                            topic: topic.to_string(),
+                            text: clean.clone(),
+                        },
+                        &format!("Save this note in {topic}.md?\n{clean}"),
+                    )],
+                    Err(e) => one(chat, e.to_string()),
+                });
+            }
             Some(one(
                 chat,
-                memory::note(&cfg, topic, &rest.join(" ")).unwrap_or_else(|e| e),
+                memory::note(&cfg, topic, &rest).unwrap_or_else(|e| e),
             ))
         }
         "/soul" => Some(soul_command(chat, &cfg, parts.collect())),
@@ -550,6 +579,9 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         AgentAction::Forget { n } => memory::forget(&cfg, n).unwrap_or_else(|e| e),
         AgentAction::Label { repo, issue, label } => {
             label::apply(&cfg, &shared.config_path, &repo, issue, &label).unwrap_or_else(|e| e)
+        }
+        AgentAction::Note { topic, text } => {
+            memory::note(&cfg, &topic, &text).unwrap_or_else(|e| e)
         }
         AgentAction::Soul { text, replace } => {
             memory::edit_soul(&cfg, &text, replace).unwrap_or_else(|e| e)

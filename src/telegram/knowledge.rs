@@ -46,16 +46,35 @@ pub fn sync(workspace: &Path) -> Result<usize> {
     let mut written = 0;
     for (rel, text) in FILES {
         let path = root.join(rel);
+        // Never follow a link the agent may have planted: every component
+        // under the workspace must be a real dir or file (#381 review).
+        refuse_links(workspace, &path)?;
         if std::fs::read(&path).ok().as_deref() == Some(text.as_bytes()) {
             continue;
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        refuse_links(workspace, &path)?;
         std::fs::write(&path, text)?;
         written += 1;
     }
     Ok(written)
+}
+
+/// Error when `path` or any directory between `base` and it is a symlink.
+fn refuse_links(base: &Path, path: &Path) -> Result<()> {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to write through a symlink: {}", cur.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stable-prefix lines that point the assistant at the pack.
@@ -89,6 +108,22 @@ mod tests {
             .join("knowledge/skills/atr-hub-ops/SKILL.md")
             .exists());
         assert!(dir.path().join("knowledge/docs/CONFIG.md").exists());
+    }
+
+    #[test]
+    fn sync_never_writes_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(DIR)).unwrap();
+        assert!(sync(dir.path()).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("knowledge")).unwrap();
+        let target = outside.path().join("victim");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("knowledge/KNOWLEDGE.md")).unwrap();
+        assert!(sync(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }
 
     #[test]
