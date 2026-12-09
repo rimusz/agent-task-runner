@@ -985,18 +985,22 @@ pub(super) async fn run_claimed_with_proof_timings(
             };
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
             if assistant {
-                shared
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
-                shared.kick.notify_waiters();
-                let sh = Arc::clone(&shared);
-                let k = key.clone();
                 let requeued = shared
                     .db
                     .get_task(&key)?
                     .is_some_and(|t| t.status == "queued");
+                // See the end of this function: a requeued turn keeps its
+                // in-flight entry until its slot drops.
+                if !requeued {
+                    shared
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                }
+                shared.kick.notify_waiters();
+                let sh = Arc::clone(&shared);
+                let k = key.clone();
                 let pname = provider.name.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if requeued {
@@ -1787,15 +1791,6 @@ pub(super) async fn run_claimed_with_proof_timings(
         {
             shared.db.set_tried(&key, None)?;
         }
-        shared
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        shared.kick.notify_waiters();
-        let sh = Arc::clone(&shared);
-        let k = key.clone();
-        let out = final_outcome.clone();
         // A turn that failed over or retries is queued again: say so and
         // keep the "thinking" message; the next run delivers the answer.
         let requeued = final_outcome != "success"
@@ -1803,6 +1798,21 @@ pub(super) async fn run_claimed_with_proof_timings(
                 .db
                 .get_task(&key)?
                 .is_some_and(|t| t.status == "queued");
+        // Free the chat for its next message at once, except when this
+        // turn was queued again: then the next run may be claimed before
+        // this one's in-flight slot drops, and that drop would remove the
+        // new run's entry (the reconciler then failed it as orphaned).
+        if !requeued {
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+        shared.kick.notify_waiters();
+        let sh = Arc::clone(&shared);
+        let k = key.clone();
+        let out = final_outcome.clone();
         let pname = provider.name.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if requeued {

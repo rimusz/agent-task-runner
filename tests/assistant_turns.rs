@@ -345,15 +345,20 @@ async fn after_a_failed_turn_the_next_question_starts_with_grok_again() {
             .collect::<Vec<_>>(),
         vec!["grok", "claude"]
     );
-    assert!(h
-        .shared
-        .db
-        .get_task(KEY)
-        .unwrap()
-        .unwrap()
-        .tried
-        .unwrap_or_default()
-        .is_empty());
+    let t = h.shared.db.get_task(KEY).unwrap().unwrap();
+    assert!(
+        t.tried.clone().unwrap_or_default().is_empty(),
+        "tried={:?} runs={:?} result={:?}",
+        t.tried,
+        run_summary(&h),
+        t.result_text
+    );
+    assert_eq!(
+        run_summary(&h)[1],
+        ("claude".to_string(), "empty_reply".to_string()),
+        "the failover run must not be failed as orphaned: {:?}",
+        t.result_text
+    );
     behave(&h, "grok", "success");
     ask(&h, "second");
     settle(&h, &["waiting"]).await;
