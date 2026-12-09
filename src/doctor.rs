@@ -1896,7 +1896,7 @@ fn hub_worker_labels_check(checks: &mut Vec<Check>, cfg: &Config, list: RepoLabe
             &name,
             Status::Warn,
             format!(
-                "{}: not in the GitHub repo: {detail}; the hub skips such a worker for this repo",
+                "{}: not in the GitHub repo: {detail}; the hub gives no work that needs a missing label to that worker",
                 r.github
             ),
             Some(label_create_hint(&r.github, &missing)),

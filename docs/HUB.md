@@ -211,7 +211,9 @@ label on an issue when the repo does not define it (`'atr:rsmbp' not
 found`), so the hub reads the repo's labels (`gh label list`, once a tick per
 repo) and skips a worker whose hand-over label is not there: `label
 atr:<name> does not exist on owner/repo` (per proof lane: `label
-atr:<name>:ios …`). This is checked even when the worker's `/status` is not
+atr:<name>:ios …`; both lanes: `labels atr:<name>:ios and
+atr:<name>:android do not exist on owner/repo`). Only a person can end it,
+so a wait that it alone causes starts `no worker can take it`. This is checked even when the worker's `/status` is not
 known, and the hub's log says it once a tick with the `gh label create`
 command (`hub: skipping worker: its label does not exist in the GitHub
 repo`). The hub never creates a label. When the list cannot be read (`gh`

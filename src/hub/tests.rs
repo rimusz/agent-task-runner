@@ -673,7 +673,10 @@ impl GhApi for MockGh {
             anyhow::bail!("boom");
         }
         if let Some(have) = self.repo_labels.lock().unwrap().as_ref() {
-            if let Some(a) = add.iter().find(|a| !have.contains(a)) {
+            if let Some(a) = add
+                .iter()
+                .find(|a| !have.iter().any(|h| h.eq_ignore_ascii_case(a)))
+            {
                 anyhow::bail!("failed to update issue {n}: '{a}' not found");
             }
         }
@@ -4291,4 +4294,81 @@ cli = "/bin/true"
         .unwrap();
     let issue = api.inspect(REPO, 410).unwrap().unwrap();
     assert_eq!(issue.labels, vec!["atr:mini"]);
+}
+
+/// #369 review: a worker kept out only by a label the repo lacks needs a
+/// person (`gh label create`), so the wait starts `no worker can take it`,
+/// for coding and for a worker that is also unreachable.
+#[test]
+fn a_wait_on_missing_repo_labels_says_no_worker_can_take_it() {
+    let r = rig("");
+    // The repo has the intake labels only.
+    *r.gh.repo_labels.lock().unwrap() = Some(vec!["atr:go".into(), "atr:code".into()]);
+    r.st.set("m1", None);
+    r.gh.issue(REPO, 3691, &["atr:code"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
+    let reason = st["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#3691"))
+        .unwrap_or_else(|| panic!("no wait in {st}"))["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        reason,
+        format!(
+            "no worker can take it (mini: label atr:mini does not exist on {REPO}; \
+             m1: label atr:m1 does not exist on {REPO})"
+        )
+    );
+
+    // A proof: both lane labels of both workers are missing.
+    r.gh.issue(REPO, 3692, &["atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let st = r.memo.status_json();
+    let reason = st["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["issue"] == format!("{REPO}#3692"))
+        .unwrap_or_else(|| panic!("no wait in {st}"))["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.starts_with("no worker can take it ("), "{reason}");
+    assert!(
+        reason.contains(&format!(
+            "labels atr:mini:ios and atr:mini:android do not exist on {REPO}"
+        )),
+        "{reason}"
+    );
+}
+
+#[test]
+fn both_gaps_joins_two_missing_lane_labels() {
+    assert_eq!(
+        placement::both_gaps(
+            "label atr:m1:ios does not exist on o/r",
+            "label atr:m1:android does not exist on o/r"
+        ),
+        "labels atr:m1:ios and atr:m1:android do not exist on o/r"
+    );
+    assert_eq!(
+        placement::both_gaps(
+            "does not watch atr:m1:ios on o/r",
+            "does not watch atr:m1:android on o/r"
+        ),
+        "does not watch atr:m1:ios or atr:m1:android on o/r"
+    );
+    // Different kinds of gap: the first is said.
+    assert_eq!(
+        placement::both_gaps(
+            "does not watch atr:m1:ios on o/r",
+            "label atr:m1:android does not exist on o/r"
+        ),
+        "does not watch atr:m1:ios on o/r"
+    );
 }
