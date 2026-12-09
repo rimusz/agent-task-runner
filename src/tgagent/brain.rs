@@ -149,36 +149,68 @@ pub fn sync(b: &SharedBrain) -> Result<String> {
     git(Some(dir), &["rev-parse", "--short", "HEAD"])
 }
 
-fn record(result: &Result<String>) {
+/// An error line without the source's credentials (`user:token@`).
+fn clean_error(source: &str, text: &str) -> String {
+    let shown = display_source(source);
+    let text = if source != shown && !source.is_empty() {
+        text.replace(source, &shown)
+    } else {
+        text.to_string()
+    };
+    redact_secrets(&text)
+}
+
+fn record(source: &str, result: &Result<String>) {
     let mut s = state();
     match result {
         Ok(_) => {
             s.last_ok = Some(crate::db::now_rfc3339());
             s.last_error = None;
         }
-        Err(e) => s.last_error = Some(redact_secrets(&format!("{e:#}"))),
+        Err(e) => s.last_error = Some(clean_error(source, &format!("{e:#}"))),
     }
 }
 
 /// Pull on a background thread when `interval` has passed (or `session_start`
 /// and the last try is older than a minute). Never blocks; one at a time.
 pub fn maybe_sync(cfg: &Config, session_start: bool) {
+    start_sync(
+        cfg,
+        if session_start {
+            Due::SessionStart
+        } else {
+            Due::Interval
+        },
+    );
+}
+
+/// `/brain pull`: start a pull now whatever the last one was. `false` when a
+/// pull is already running (or the brain is off).
+pub fn pull_now(cfg: &Config) -> bool {
+    start_sync(cfg, Due::Now)
+}
+
+enum Due {
+    Interval,
+    SessionStart,
+    Now,
+}
+
+fn start_sync(cfg: &Config, due: Due) -> bool {
     let b = cfg.telegram.agent.shared_brain.clone();
     if !cfg.telegram.agent.enabled || !b.enabled() {
-        return;
+        return false;
     }
     let due = {
         let s = state();
-        match s.last_attempt {
-            None => true,
-            Some(t) => {
-                let gap = if session_start { MIN_GAP } else { b.interval };
-                t.elapsed() >= gap
-            }
+        match (s.last_attempt, due) {
+            (_, Due::Now) | (None, _) => true,
+            (Some(t), Due::SessionStart) => t.elapsed() >= MIN_GAP,
+            (Some(t), Due::Interval) => t.elapsed() >= b.interval,
         }
     };
     if !due || RUNNING.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     state().last_attempt = Some(Instant::now());
     let spawned = std::thread::Builder::new()
@@ -187,20 +219,38 @@ pub fn maybe_sync(cfg: &Config, session_start: bool) {
             let r = sync(&b);
             match &r {
                 Ok(sha) => tracing::info!(source = %display_source(&b.source), sha = %sha, "shared brain pulled"),
-                Err(e) => tracing::warn!(source = %display_source(&b.source), "shared brain pull failed (the chat keeps its last copy): {e:#}"),
+                Err(e) => tracing::warn!(source = %display_source(&b.source), "shared brain pull failed (the chat keeps its last copy): {}", clean_error(&b.source, &format!("{e:#}"))),
             }
-            record(&r);
+            record(&b.source, &r);
             RUNNING.store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
         RUNNING.store(false, Ordering::SeqCst);
+        return false;
     }
+    true
+}
+
+/// `*.md` under the brain root. Nothing when the root (or any part of
+/// `subdir`) is a link out of the clone (#381 review); linked dirs and files
+/// inside are skipped.
+fn brain_files(b: &SharedBrain) -> Vec<PathBuf> {
+    let base = plain_dir(b).unwrap_or_else(|| b.dir.clone());
+    let root = root(b);
+    if crate::util::refuse_symlinks_below(&base, &root).is_err() {
+        tracing::warn!("shared brain subdir is a symlink; not read");
+        return Vec::new();
+    }
+    md_files(&root)
 }
 
 fn md_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if std::fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
         };
@@ -232,7 +282,7 @@ pub fn context_block(cfg: &Config) -> String {
     }
     let root = root(b);
     let mut body = String::new();
-    for p in md_files(&root) {
+    for p in brain_files(b) {
         let Ok(text) = std::fs::read_to_string(&p) else {
             continue;
         };
@@ -266,7 +316,7 @@ pub fn status_text(cfg: &Config) -> String {
         git(Some(&b.dir), &["rev-parse", "--short", "HEAD"])
             .unwrap_or_else(|_| "not cloned yet".into())
     };
-    let files = md_files(&root(b)).len();
+    let files = brain_files(b).len();
     let mut out = format!(
         "shared brain: {} ({} {}), {files} note file(s)\nsubdir: {}\nlast pull: {}",
         display_source(&b.source),
@@ -385,6 +435,17 @@ mod tests {
             display_source("git@github.com:o/brain.git"),
             "git@github.com:o/brain.git"
         );
+    }
+
+    #[test]
+    fn errors_never_show_the_source_credentials() {
+        let src = "https://x-access-token:ghp_secretvalue@github.com/o/brain.git";
+        let e = clean_error(
+            src,
+            &format!("git clone failed: fatal: could not read {src}"),
+        );
+        assert!(!e.contains("secretvalue"), "{e}");
+        assert!(e.contains("https://github.com/o/brain.git"), "{e}");
     }
 
     #[test]

@@ -142,7 +142,9 @@ Do not push the memory git repo.\n",
         );
     }
     text.push_str("Do not edit files here. Do not use the shell.\n");
-    std::fs::write(dir.join("README.md"), text)?;
+    let readme = dir.join("README.md");
+    crate::util::refuse_symlinks_near(&readme, 0)?;
+    std::fs::write(readme, text)?;
     Ok(())
 }
 
@@ -511,11 +513,12 @@ fn brain_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
             if !cfg.telegram.agent.shared_brain.enabled() {
                 return one(chat, brain::status_text(cfg));
             }
-            brain::maybe_sync(cfg, true);
-            one(
-                chat,
-                "pulling the shared brain in the background; /brain shows the result".into(),
-            )
+            let text = if brain::pull_now(cfg) {
+                "pulling the shared brain in the background; /brain shows the result"
+            } else {
+                "a shared brain pull is already running; /brain shows the result"
+            };
+            one(chat, text.into())
         }
         ["note", file, rest @ ..] => {
             if !cfg.telegram.agent.shared_brain.enabled() {

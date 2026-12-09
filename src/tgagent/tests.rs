@@ -875,3 +875,58 @@ fn shared_brain_never_follows_a_symlink() {
     assert!(e.contains("symlink"), "{e}");
     assert_eq!(fs::read_to_string(&victim).unwrap(), "SECRET-ISH CONTENT\n");
 }
+
+#[test]
+fn topic_notes_survive_a_full_memory_block() {
+    // #381 review: facts and logs that fill `max_inject_chars` must not
+    // push `### Topics` out, also when the facts budget is 0.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    for extra in ["", "facts_inject_chars = 0\n"] {
+        let shared = shared_with(
+            &agent_toml(extra).replace("max_inject_chars = 12000", "max_inject_chars = 3000"),
+        );
+        let cfg = shared.config.read().unwrap().clone();
+        for i in 0..60 {
+            memory::remember(&cfg, &format!("fact {i} {}", "f".repeat(80))).unwrap();
+            memory::append_log(&cfg, &format!("- turn {i} {}", "l".repeat(200))).unwrap();
+        }
+        memory::note(&cfg, "hub", "TOPIC-LINE-KEPT drain first").unwrap();
+        let block = memory::inject_block(&cfg);
+        assert!(block.chars().count() <= 3000, "{}", block.len());
+        assert!(block.contains("TOPIC-LINE-KEPT"), "{extra}: {block}");
+    }
+}
+
+#[test]
+fn shared_brain_subdir_that_is_a_link_is_not_read() {
+    // #381 review: `subdir` (or a part of it) pointing out of the clone.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("private.md"), "PRIVATE NOTES\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), work.join("linked")).unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "dir link"]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"linked\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(handle_update(&shared, &msg("/brain")).unwrap()[0]
+        .text
+        .contains("0 note file(s)"));
+    // At the repo root the link is skipped and the real notes are read.
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("Merge only on green CI."), "{block}");
+    assert!(!block.contains("PRIVATE NOTES"), "{block}");
+}
