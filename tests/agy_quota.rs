@@ -177,3 +177,45 @@ async fn when_every_provider_is_cooling_the_task_waits_with_a_reason() {
     assert!(why.contains("agy until "), "{why}");
     assert!(why.contains("grok until "), "{why}");
 }
+
+/// #361 review: a limit of one model family that states a reset
+/// (`Resets in 1h`) walks agy's `fallback_models` as before. The reset is the
+/// model's, so it must not hold the whole provider: the task stays on agy
+/// and the next run uses the next model of the default chain.
+#[tokio::test]
+async fn a_model_quota_with_a_reset_still_walks_the_agy_model_chain() {
+    let h = harness("model_quota_once", "success").await;
+    h.submit("demo-366", "please fix");
+    h.wait_status("demo-366", &["waiting"], 20_000).await;
+
+    let task = h.shared.db.get_task("demo-366").unwrap().unwrap();
+    assert_eq!(task.provider.as_deref(), Some("agy"), "{task:?}");
+    assert_eq!(
+        agy_runs(&h, "demo-366"),
+        vec![Some("limit".to_string()), Some("success".to_string())]
+    );
+    let calls = h.invocations();
+    assert!(
+        !calls.iter().any(|i| i["kind"] == "grok"),
+        "no failover to grok: {calls:?}"
+    );
+    let agy: Vec<_> = calls.iter().filter(|i| i["kind"] == "agy").collect();
+    assert_eq!(agy.len(), 2, "{calls:?}");
+    let model = |i: &serde_json::Value| {
+        let args = i["args"].as_array().unwrap();
+        args.windows(2)
+            .find(|w| w[0] == "--model")
+            .map(|w| w[1].as_str().unwrap().to_string())
+    };
+    assert_eq!(model(agy[0]).as_deref(), Some("test-model"));
+    assert_eq!(
+        model(agy[1]).as_deref(),
+        Some("claude-sonnet-5-5-medium"),
+        "the next model of the default chain"
+    );
+    // The model cools until the stated reset; the provider does not.
+    assert_eq!(h.shared.db.quota_reset_at("agy").unwrap(), None);
+    assert!(!h.shared.db.provider_blocked("agy").unwrap().0);
+    let cooled = h.shared.db.cooled_models("agy").unwrap();
+    assert_eq!(cooled, vec!["test-model".to_string()]);
+}

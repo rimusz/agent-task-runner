@@ -1426,5 +1426,10 @@ fn stderr_quota_line_finds_agy_quota_errors_only() {
     assert_eq!(stderr_quota_line("reading quota.rs: quota reached?"), None);
     assert_eq!(stderr_quota_line("error: connection reset"), None);
     assert_eq!(stderr_quota_line("error: quota check failed"), None);
+    assert_eq!(
+        stderr_quota_line("error: quota endpoint exhausted retries"),
+        None
+    );
+    assert!(stderr_quota_line("Error: You have exceeded your quota").is_some());
     assert_eq!(stderr_quota_line(""), None);
 }

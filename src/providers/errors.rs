@@ -123,14 +123,20 @@ pub(super) fn classify_structured_fields(
 /// `error: Individual quota reached. Please upgrade your subscription to
 /// increase your limits. Resets in 1h27m34s.` and exits 3, with nothing on
 /// stdout. Only a line that starts with `error` and says the quota was
-/// reached, exceeded or exhausted counts; the caller reads it only for a CLI
-/// that exited non-zero without a structured error event.
+/// reached, exceeded or exhausted (those words next to each other) counts;
+/// the caller reads it only for a CLI that exited non-zero without a
+/// structured error event.
 pub fn stderr_quota_line(stderr: &str) -> Option<&str> {
+    const PHRASES: &[&str] = &[
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "exceeded your quota",
+        "exceeded quota",
+    ];
     stderr.lines().map(str::trim).find(|line| {
         let l = line.to_ascii_lowercase();
-        l.starts_with("error")
-            && l.contains("quota")
-            && (l.contains("reached") || l.contains("exceeded") || l.contains("exhausted"))
+        l.starts_with("error") && PHRASES.iter().any(|p| l.contains(p))
     })
 }
 

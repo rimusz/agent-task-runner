@@ -1341,7 +1341,7 @@ pub(crate) async fn run_cli_with_options(
         if let Some(line) = crate::providers::stderr_quota_line(&stderr_text) {
             classified = Some(ErrorClass::Limit);
             if snippet.trim().is_empty() {
-                snippet = line.to_string();
+                snippet = line.chars().take(400).collect();
             }
         }
     }

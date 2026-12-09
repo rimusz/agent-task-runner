@@ -1460,7 +1460,14 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &quota_text,
                 );
             if switched {
-                let until = cooldown_rfc3339(provider.cooldown_after_limit);
+                // The model cools until the reset the CLI stated, else for
+                // `cooldown_after_limit` (and so does the provider when the
+                // chain is exhausted).
+                let until = crate::quota::limit_cooldown_until(
+                    &result,
+                    provider.cooldown_after_limit,
+                    &Clock::system(),
+                );
                 let next = crate::model_fallback::note_limit(
                     &shared.db,
                     &provider,
@@ -1468,6 +1475,10 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &until,
                 )?;
                 if let Some(next) = next {
+                    // The limit was this model's: the provider-level reset
+                    // `record_limit_for_run` stored would hold the task back
+                    // from its next model (`unavailable`), so drop it.
+                    shared.db.clear_quota_reset(&provider.name)?;
                     shared.db.unconsume_run(run_id)?;
                     shared
                         .db
