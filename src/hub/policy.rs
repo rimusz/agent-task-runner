@@ -642,8 +642,22 @@ pub(crate) fn task_time(t: &Value) -> Option<jiff::Timestamp> {
         .find_map(|f| crate::rfc3339::parse(t.get(*f)?.as_str()?))
 }
 
-/// Like [`lane_outcome`], ignoring tasks that finished (or, if not finished,
-/// were last written: [`task_time`]) strictly before `since`. This keeps a
+/// The time a lane's cutoff (`since`) is compared with (#363): when the
+/// task's latest run started (`run_started_at`), else [`task_time`]. A run
+/// counts for a cycle only when it started after the lane was handed over:
+/// a run that began earlier worked on whatever it had then, and its finish
+/// (or a label poll that rewrites `updated` while it runs) must not read as
+/// this cycle's result. A task that never ran, and a worker older than
+/// #363, fall back to [`task_time`].
+pub(crate) fn cycle_time(t: &Value) -> Option<jiff::Timestamp> {
+    t.get("run_started_at")
+        .and_then(Value::as_str)
+        .and_then(crate::rfc3339::parse)
+        .or_else(|| task_time(t))
+}
+
+/// Like [`lane_outcome`], ignoring tasks whose latest run started (or, with no run start,
+/// finished or were last written: [`cycle_time`]) strictly before `since`. This keeps a
 /// stale prior-cycle run from closing a fresh cycle.
 pub fn lane_outcome_since(
     status: &Value,
@@ -728,7 +742,7 @@ pub fn lane_outcome_kind(
             return false;
         }
         if let Some(cutoff) = since_ts {
-            if let Some(at) = task_time(t) {
+            if let Some(at) = cycle_time(t) {
                 if at < cutoff {
                     return false;
                 }
