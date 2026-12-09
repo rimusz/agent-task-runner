@@ -207,7 +207,8 @@ fn md_files(dir: &Path) -> Vec<PathBuf> {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
+            // A link in the brain is never followed (#381 review).
+            if name.starts_with('.') || e.file_type().is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
             if p.is_dir() {
@@ -317,9 +318,11 @@ pub fn note(cfg: &Config, file: &str, text: &str) -> Result<String, String> {
     };
     let path = b.dir.join(&rel);
     let write = || -> Result<()> {
+        crate::util::refuse_symlinks_below(&b.dir, &path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        crate::util::refuse_symlinks_below(&b.dir, &path)?;
         let mut body = std::fs::read_to_string(&path).unwrap_or_default();
         if !body.is_empty() && !body.ends_with('\n') {
             body.push('\n');

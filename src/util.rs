@@ -739,6 +739,30 @@ pub(crate) fn write_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLoc
     })
 }
 
+/// Error when any existing component of `path` below `base` is a symlink
+/// (#381: atr never writes through a link an agent could have planted).
+pub fn refuse_symlinks_below(base: &std::path::Path, path: &std::path::Path) -> anyhow::Result<()> {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            anyhow::bail!("refusing to write through a symlink: {}", cur.display());
+        }
+    }
+    Ok(())
+}
+
+/// Error when `path` or one of its `parents` nearest directories is a symlink.
+pub fn refuse_symlinks_near(path: &std::path::Path, parents: usize) -> anyhow::Result<()> {
+    for p in path.ancestors().take(parents + 1) {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            anyhow::bail!("refusing to write through a symlink: {}", p.display());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

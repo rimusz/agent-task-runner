@@ -825,3 +825,53 @@ fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
     let e = brain::note(&cfg, "notes.md", "x").unwrap_err();
     assert!(e.contains("local folder"), "{e}");
 }
+
+#[test]
+fn memory_writes_never_follow_a_symlink() {
+    // #381 review: a link planted in the memory dir is refused, not followed.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    memory::ensure(&cfg).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    fs::write(&victim, "keep\n").unwrap();
+    let dir = &cfg.telegram.agent.memory.dir;
+    std::os::unix::fs::symlink(&victim, dir.join("hub.md")).unwrap();
+    let e = memory::note(&cfg, "hub", "x").unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
+    std::os::unix::fs::symlink(&victim, dir.join("SOUL.md")).unwrap();
+    assert!(memory::edit_soul(&cfg, "be terse", false).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    // Nor read into the prompt.
+    assert!(!memory::inject_block(&cfg).contains("keep"));
+    assert!(!prefix_of(&cfg).contains("keep\n"));
+}
+
+#[test]
+fn shared_brain_never_follows_a_symlink() {
+    // #381 review: a brain repo that ships a link cannot make atr read or
+    // overwrite the link's target.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    fs::write(&victim, "SECRET-ISH CONTENT\n").unwrap();
+    std::os::unix::fs::symlink(&victim, work.join("rulings/link.md")).unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "link"]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("Merge only on green CI."), "{block}");
+    assert!(!block.contains("SECRET-ISH"), "{block}");
+    let e = brain::note(&cfg, "link.md", "overwrite?").unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "SECRET-ISH CONTENT\n");
+}

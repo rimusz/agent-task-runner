@@ -48,33 +48,18 @@ pub fn sync(workspace: &Path) -> Result<usize> {
         let path = root.join(rel);
         // Never follow a link the agent may have planted: every component
         // under the workspace must be a real dir or file (#381 review).
-        refuse_links(workspace, &path)?;
+        crate::util::refuse_symlinks_below(workspace, &path)?;
         if std::fs::read(&path).ok().as_deref() == Some(text.as_bytes()) {
             continue;
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        refuse_links(workspace, &path)?;
+        crate::util::refuse_symlinks_below(workspace, &path)?;
         std::fs::write(&path, text)?;
         written += 1;
     }
     Ok(written)
-}
-
-/// Error when `path` or any directory between `base` and it is a symlink.
-fn refuse_links(base: &Path, path: &Path) -> Result<()> {
-    let rel = path.strip_prefix(base).unwrap_or(path);
-    let mut cur = base.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing to write through a symlink: {}", cur.display());
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Stable-prefix lines that point the assistant at the pack.
