@@ -212,7 +212,7 @@ host_dir = "~/atr-ops"
 # Free-text (not a /command) from an allowed chat. /help lists commands.
 [telegram.assistant]
 enabled = false
-# Empty (and no `providers` list) = Grok Build first, then [[provider]] order.
+# Empty (and no `providers` list) = Grok Build first, then the other providers in file order.
 provider = ""
 timeout = "10m"
 # A chat session idle longer than this starts fresh with a short summary. "0" = never by age.
