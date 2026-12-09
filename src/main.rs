@@ -65,10 +65,18 @@ enum Cmd {
     /// MCP server on stdio (local agents). HTTP is POST /mcp on `atr serve`.
     Mcp,
     /// Enqueue a message for a task key (queued if the task is already running).
+    /// The message is the second argument, `--body`, `--body-file`, or stdin.
+    #[command(after_help = SUBMIT_EXAMPLES)]
     Submit {
         key: String,
-        #[arg(long)]
+        /// The message text (`-` reads stdin). Same as `--body`.
+        #[arg(conflicts_with_all = ["body", "body_file"])]
+        message: Option<String>,
+        /// The message text. Give exactly one of MESSAGE, `--body` or
+        /// `--body-file`; with none, atr reads piped stdin.
+        #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
+        /// Read the message text from this file (UTF-8).
         #[arg(long)]
         body_file: Option<PathBuf>,
         /// Who submitted this message (cli, github, telegram, …).
@@ -1137,6 +1145,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Submit {
             key,
+            message,
             body,
             body_file,
             source,
@@ -1153,7 +1162,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             liveness_paths,
         } => {
             let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
-            let text = read_body(body, body_file)?;
+            let text = match message.as_deref() {
+                Some("-") => read_stdin_body()?,
+                Some(m) => m.to_string(),
+                None => read_body(body, body_file)?,
+            };
             let cfg = load_config(&path)?;
             let auth = atr::mcp::auth_header(&cfg.mcp);
             if let Ok(status) = http_submit(HttpSubmitReq {
@@ -2313,6 +2326,23 @@ fn read_body(body: Option<String>, file: Option<PathBuf>) -> Result<String> {
     bail!("provide --body, --body-file, or pipe stdin")
 }
 
+/// `atr submit KEY -`: the message is all of stdin, which must not be empty.
+fn read_stdin_body() -> Result<String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    if s.trim().is_empty() {
+        bail!("`atr submit KEY -` read an empty message from stdin");
+    }
+    Ok(s)
+}
+
+const SUBMIT_EXAMPLES: &str = "\
+Examples:
+  atr submit my-task \"also fix the footer\"
+  atr submit my-task --body \"also fix the footer\"
+  atr submit my-task --body-file note.md
+  echo \"also fix the footer\" | atr submit my-task -";
+
 async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCode> {
     use atr::triage;
     match cmd {
@@ -2464,7 +2494,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn bare_session_flags_parse_as_tui() {
@@ -2532,6 +2562,57 @@ mod tests {
         let err = Cli::try_parse_from(["atr", "status", "--watch", "--json"]).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("--watch") && msg.contains("--json"), "{msg}");
+    }
+
+    #[test]
+    fn submit_takes_the_message_as_second_argument() {
+        let cli = Cli::try_parse_from(["atr", "submit", "k-1", "fix the footer"]).expect("submit");
+        match cli.cmd {
+            Some(Cmd::Submit {
+                key,
+                message,
+                body,
+                body_file,
+                ..
+            }) => {
+                assert_eq!(key, "k-1");
+                assert_eq!(message.as_deref(), Some("fix the footer"));
+                assert!(body.is_none() && body_file.is_none());
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submit_refuses_two_message_sources() {
+        for args in [
+            &["atr", "submit", "k-1", "msg", "--body", "b"][..],
+            &["atr", "submit", "k-1", "msg", "--body-file", "f.md"][..],
+            &["atr", "submit", "k-1", "--body", "b", "--body-file", "f.md"][..],
+        ] {
+            let msg = Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(msg.contains("cannot be used with"), "{args:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn submit_help_says_where_the_message_goes() {
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("submit")
+            .expect("submit")
+            .render_long_help()
+            .to_string();
+        for want in [
+            "[MESSAGE]",
+            "--body <BODY>",
+            "Give exactly one of MESSAGE",
+            "--body-file <BODY_FILE>",
+            "Read the message text from this file",
+            "atr submit my-task \"also fix the footer\"",
+        ] {
+            assert!(help.contains(want), "missing {want:?} in:\n{help}");
+        }
     }
 
     #[test]
