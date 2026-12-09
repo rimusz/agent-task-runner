@@ -517,7 +517,8 @@ function problemText(p) {
 }
 
 // Work tabs. The tab and the filters are kept between refreshes; Done and
-// Failed follow the range picker (#345, #366). The helpers below take the data and a state and return rows, so
+// Failed follow the range picker (#345, #366). The helpers below take the
+// data and a state and return rows, so
 // they hold no page state of their own.
 // BEGIN work helpers (pure; tested under node by src/hub/dash/tests.rs)
 const TABS = [
@@ -815,7 +816,8 @@ function paintWork() {
   $("tasks").innerHTML = tasks(lastTasks);
 }
 // The range picker (#338) drives the KPIs, the usage section and the Done
-// and Failed tabs (#345, #366); it is the page's one range control. The hub sends history for the range asked (`hub.json?period=`), so a change
+// and Failed tabs (#345, #366); it is the page's one range control. The hub
+// sends history for the range asked (`hub.json?period=`), so a change
 // asks again and redraws; the choice is kept on this device.
 const PERIODS = ["24h", "7d", "30d", "month", "custom"];
 const range = {period: "7d", from: "", to: ""};
