@@ -742,6 +742,34 @@ With memory on, the memory dir also holds (#381):
   topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
   memory block under `### Topics` (at most 1500 characters).
 
+Optional shared brain (#381): team rulings and notes from a git repo that
+every chat turn reads, with the agent on. Off by default.
+
+```toml
+[telegram.agent.shared_brain]
+source = ""                  # git URL (ssh or https) or a local path; empty = off
+branch = "main"              # empty = main
+subdir = ""                  # only *.md under this folder; empty = the repo root
+interval = "30m"             # pull this often, and when a chat session starts
+inject_chars = 6000          # characters of the brain in a turn's context
+```
+
+atr clones `source` into `<worktree_root>/_src/assistant-brain` and pulls it
+(fetch + hard reset to `branch`) every `interval` and when a chat turn starts
+a fresh session, always on a background thread. Every `*.md` under `subdir`
+goes into the turn after the variable marker as `## Shared brain`, redacted;
+a file that looks like a secret is left out. A pull that fails (offline, no
+access) logs `shared brain pull failed (the chat keeps its last copy)` and
+never delays a reply. A local folder that is not a git repo is read in place.
+Credentials are never stored by atr: use an SSH key or a credential helper
+the host already has (`BatchMode`, no prompt). Nothing is written back
+unless the owner confirms `/brain note <file.md> <text>` (typed, or proposed
+by the assistant as an `ATR:` line): atr pulls, appends `- <date> <text>` to
+that file under `subdir`, commits as `atr assistant` and pushes to `branch`;
+on any failure the clone is reset and nothing is left behind. `/brain` shows
+the source (without credentials), commit, last pull and last error;
+`/brain pull` pulls now.
+
 `/hosts` (aliases `/hub`, `/swarm`) prints workers, queue and host load with no LLM turn, with the agent on or off. `/whoami` prints
 the name, the chat provider list, and whether memory is on. `/label <repo>
 <issue> <label>` (Confirm) is refused unless this host is a hub, the repo

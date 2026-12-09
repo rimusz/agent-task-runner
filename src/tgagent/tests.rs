@@ -668,3 +668,160 @@ fn topic_notes_are_dated_and_injected() {
     }
     assert!(!cfg.telegram.agent.memory.dir.join("soul.md").exists());
 }
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A bare "brain" repo with `rulings/team.md`, plus a working clone to push from.
+fn brain_upstream(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let bare = root.join("brain.git");
+    let work = root.join("brain-work");
+    fs::create_dir_all(&work).unwrap();
+    git_in(
+        root,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git_in(&work, &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(work.join("rulings")).unwrap();
+    fs::write(work.join("rulings/team.md"), "- Merge only on green CI.\n").unwrap();
+    fs::write(work.join("README.md"), "outside the subdir\n").unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "init"]);
+    git_in(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    (bare, work)
+}
+
+#[test]
+fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    brain::reset_state_for_test();
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    let b = &cfg.telegram.agent.shared_brain;
+    assert_eq!(b.branch, "main");
+    // Nothing cloned yet: no block, no error, the turn is not blocked.
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(brain::sync(b).is_ok());
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("## Shared brain"), "{block}");
+    assert!(block.contains("Merge only on green CI."), "{block}");
+    assert!(!block.contains("outside the subdir"), "{block}");
+    assert!(variable_tail(&shared).contains("Merge only on green CI."));
+    assert!(prefix_of(&cfg).contains("ATR: /brain note"));
+
+    // Upstream moves on: the next pull follows it.
+    fs::write(
+        work.join("rulings/hub.md"),
+        "- Drain a worker before its upgrade.\n",
+    )
+    .unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "hub"]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    brain::sync(b).unwrap();
+    assert!(brain::context_block(&cfg).contains("Drain a worker"));
+
+    // Write-back needs Confirm, then one commit lands upstream.
+    let ask = handle_update(
+        &shared,
+        &msg("/brain note team.md Review lanes are information only."),
+    )
+    .unwrap();
+    assert!(ask[0].markup.is_some(), "write-back needs Confirm");
+    let done = press(&shared, &ask[0]);
+    assert!(done[0].text.contains("pushed"), "{}", done[0].text);
+    git_in(&work, &["pull", "-q", "origin", "main"]);
+    let team = fs::read_to_string(work.join("rulings/team.md")).unwrap();
+    assert!(
+        team.contains("Review lanes are information only."),
+        "{team}"
+    );
+
+    // No secrets, no paths outside the brain.
+    let r = handle_update(
+        &shared,
+        &msg("/brain note team.md ghp_abcdefghijklmnopqrstuvwxyz"),
+    )
+    .unwrap();
+    assert!(r[0].text.contains("looks like a secret"), "{}", r[0].text);
+    let r = handle_update(&shared, &msg("/brain note ../x.md hi")).unwrap();
+    assert!(r[0].text.starts_with("usage"), "{}", r[0].text);
+    assert!(handle_update(&shared, &msg("/brain")).unwrap()[0]
+        .text
+        .contains("2 note file(s)"));
+}
+
+#[test]
+fn shared_brain_failure_keeps_the_last_copy_and_is_reported() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    brain::reset_state_for_test();
+    let up = tempfile::tempdir().unwrap();
+    let (bare, _work) = brain_upstream(up.path());
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    // The remote goes away (offline): the pull fails, the copy stays.
+    fs::rename(&bare, up.path().join("gone.git")).unwrap();
+    let r = brain::sync(&cfg.telegram.agent.shared_brain);
+    assert!(r.is_err());
+    assert!(brain::context_block(&cfg).contains("Merge only on green CI."));
+    // A write-back cannot pull first, so nothing is written.
+    let e = brain::note(&cfg, "team.md", "x").unwrap_err();
+    assert!(e.contains("pull before writing failed"), "{e}");
+}
+
+#[test]
+fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let off = shared_with(&agent_toml(""));
+    let cfg = off.config.read().unwrap().clone();
+    assert!(!cfg.telegram.agent.shared_brain.enabled());
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(!prefix_of(&cfg).contains("/brain note"));
+
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("notes.md"), "- Times in UTC.\n").unwrap();
+    fs::write(
+        folder.path().join("leak.md"),
+        "token ghp_abcdefghijklmnopqrstuvwxyz\n",
+    )
+    .unwrap();
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\n",
+        folder.path().display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("Times in UTC."), "{block}");
+    assert!(!block.contains("ghp_"), "{block}");
+    let e = brain::note(&cfg, "notes.md", "x").unwrap_err();
+    assert!(e.contains("local folder"), "{e}");
+}

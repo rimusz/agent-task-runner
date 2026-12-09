@@ -648,6 +648,29 @@ pub struct RawTelegramAgent {
     pub status_inject_chars: usize,
     #[serde(default)]
     pub memory: RawTelegramAgentMemory,
+    #[serde(default)]
+    pub shared_brain: RawSharedBrain,
+}
+
+/// `[telegram.agent.shared_brain]` (#381): a git repo (or local path) of
+/// rulings and notes, pulled read-only into the assistant's context.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSharedBrain {
+    /// Git URL or local path. Empty = off.
+    #[serde(default)]
+    pub source: String,
+    /// Empty = `main`.
+    #[serde(default)]
+    pub branch: String,
+    /// Only `*.md` under this folder of the repo. Empty = the repo root.
+    #[serde(default)]
+    pub subdir: String,
+    /// Pull this often (and when a chat session starts). Empty = `30m`.
+    #[serde(default)]
+    pub interval: String,
+    /// Characters of the brain in a turn's context. 0 = `6000`.
+    #[serde(default)]
+    pub inject_chars: usize,
 }
 
 impl Default for RawTelegramAgent {
@@ -660,6 +683,7 @@ impl Default for RawTelegramAgent {
             allow_issue_labels: false,
             status_inject_chars: default_status_inject_chars(),
             memory: RawTelegramAgentMemory::default(),
+            shared_brain: RawSharedBrain::default(),
         }
     }
 }
@@ -708,6 +732,21 @@ pub(super) fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) 
                 .map(|p| expand_path(p.trim()))
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
+        },
+        shared_brain: SharedBrain {
+            source: raw.shared_brain.source.trim().to_string(),
+            branch: match raw.shared_brain.branch.trim() {
+                "" => "main".to_string(),
+                b => b.to_string(),
+            },
+            subdir: raw.shared_brain.subdir.trim().trim_matches('/').to_string(),
+            interval: parse_duration(raw.shared_brain.interval.trim())
+                .unwrap_or(std::time::Duration::from_secs(1800)),
+            inject_chars: match raw.shared_brain.inject_chars {
+                0 => 6000,
+                n => n,
+            },
+            dir: worktree_root.join("_src").join("assistant-brain"),
         },
     }
 }

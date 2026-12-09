@@ -230,6 +230,27 @@ pub struct TelegramAgent {
     pub allow_issue_labels: bool,
     pub status_inject_chars: usize,
     pub memory: TelegramAgentMemory,
+    pub shared_brain: SharedBrain,
+}
+
+/// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#381).
+#[derive(Debug, Clone, Default)]
+pub struct SharedBrain {
+    /// Git URL or local path; empty = off.
+    pub source: String,
+    pub branch: String,
+    /// Folder of the repo whose `*.md` files are read; empty = root.
+    pub subdir: String,
+    pub interval: Duration,
+    pub inject_chars: usize,
+    /// Local clone: `<worktree_root>/_src/assistant-brain`.
+    pub dir: PathBuf,
+}
+
+impl SharedBrain {
+    pub fn enabled(&self) -> bool {
+        !self.source.is_empty()
+    }
 }
 
 impl Default for TelegramAgent {
@@ -242,6 +263,7 @@ impl Default for TelegramAgent {
             allow_issue_labels: false,
             status_inject_chars: default_status_inject_chars(),
             memory: TelegramAgentMemory::default(),
+            shared_brain: SharedBrain::default(),
         }
     }
 }

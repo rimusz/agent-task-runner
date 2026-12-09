@@ -446,7 +446,12 @@ Assistant turn rules (#381, `src/telegram/turn.rs`):
   consumed only `diag` messages is a diagnosis round; after 2 in a row atr
   runs no more and tells the chat. With the agent on, `SOUL.md` in the
   memory dir is the persona (stable prefix) and `<topic>.md` notes join the
-  memory block.
+  memory block. With `[telegram.agent.shared_brain] source` set
+  (`src/tgagent/brain.rs`), the notify tick pulls the brain every
+  `interval` and a fresh chat session pulls it too, on a background thread
+  (one at a time, at most once a minute for session starts); the turn reads
+  whatever copy is there as `## Shared brain`. `/brain note` is the only
+  write: after Confirm, one commit pushed to `branch`.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"

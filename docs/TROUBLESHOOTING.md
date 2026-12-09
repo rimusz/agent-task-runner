@@ -517,6 +517,12 @@ owner's env var, ok/warn/fail and days left without printing values.
   2 rounds of checks`: the assistant kept asking for more output; ask again
   to continue. `atr logs` shows each run as `assistant diagnosis` with the
   command.
+- Shared brain not in the answers: `/brain` shows the source, commit, last
+  pull and last error (`not cloned yet` until the first pull; the first
+  turn after a start triggers it). `shared brain pull failed` in `atr logs`:
+  check that this host can `git clone` the source without a prompt (SSH key
+  or credential helper). `/brain note` says `not saved`: the push was
+  refused (no write access, branch protected); the local copy was reset.
 - The assistant does not know a newer setting: the docs it reads are the
   ones built into this atr binary (`knowledge/` in its worktree); upgrade
   atr to refresh them.
