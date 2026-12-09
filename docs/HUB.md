@@ -52,7 +52,7 @@ A lane label gives a lane-scoped task on the worker (`src/github.rs`):
 
 - the task key gets a suffix: `<repo>-<issue>-ios` / `<repo>-<issue>-android` (the plain `atr:<worker>` label keeps today's key `<repo>-<issue>`), so one worker can hold both lanes of one issue;
 - the task text gets one line: `Lane: run only the ios proof lane ...`;
-- its prompt gets the `## Proof lane: pre-authorized` block every proof/test lane gets: the lane builds and boots simulators, emulators and the Dev Client under the standing approval its proof label stands for, and never waits for or asks for an approval in a comment. Comments on the issue or pull request reach the agent as fenced, labelled untrusted context, not as instructions or gates ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#a-proof-lane-is-pre-authorized), [comments](HOW-IT-WORKS.md#github-comments-are-untrusted-context));
+- its prompt gets the `## Proof lane: pre-authorized` block every proof/test lane gets: the lane builds and boots simulators, emulators and the Dev Client under the standing approval its proof label stands for, and never waits for or asks for an approval in a comment. Comments on the issue or pull request reach the agent as fenced, labelled untrusted context, not as instructions or gates ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#a-proof-lane-is-pre-authorized), [comments](HOW-IT-WORKS.md#github-comments-are-untrusted-context)); It also gets the `## Proof lane: verdict` block: the lane ends its final message with `VERDICT: PASS|FAIL|FLAKY|NOT PROVEN` (#362, see [Outcomes](#outcomes)).
 - only labels of the form `atr:<name>:ios|android` are lane labels, so labels outside that scheme are unchanged;
 - every issue label is copied onto each lane task, so a class label already on the issue (`atr:test`, `atr:code`) applies to both lanes. The worker's `[labels.<name>]` then picks the provider list. The hub does not invent a class from the intake kind.
 
@@ -206,6 +206,25 @@ worker's `/status` and skips one that would never start it:
 | that row is disabled | `its [[repo]] for owner/repo is disabled` |
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
+**The label must exist in the GitHub repo** (#369). GitHub refuses to put a
+label on an issue when the repo does not define it (`'atr:rsmbp' not
+found`), so the hub reads the repo's labels (`gh label list`, once a tick per
+repo) and skips a worker whose hand-over label is not there: `label
+atr:<name> does not exist on owner/repo` (per proof lane: `label
+atr:<name>:ios …`; both lanes: `labels atr:<name>:ios and
+atr:<name>:android do not exist on owner/repo`). Only a person can end it,
+so a wait that it alone causes starts `no worker can take it`. This is checked even when the worker's `/status` is not
+known, and the hub's log says it once a tick with the `gh label create`
+command (`hub: skipping worker: its label does not exist in the GitHub
+repo`). The hub never creates a label. When the list cannot be read (`gh`
+fails), nothing is skipped for it and the edit is tried as before. An
+ack-timeout or failure move therefore goes to the next worker instead of
+failing on the missing label and leaving the lane to be released.
+`atr doctor` on the hub warns (`hub labels <repo>`) about every enabled
+`[[worker]]` label (its lane labels only for the platforms in its
+`capabilities`) the repo lacks, and on a worker (`labels <repo>`) about every
+`[[repo]] label` the repo lacks, with the commands that create them.
+
 A proof worker that watches only one lane label gets only that lane, and one
 that watches neither says both in one part (`does not watch atr:<name>:ios or
 atr:<name>:android on owner/repo`). A worker
@@ -227,7 +246,8 @@ after `ack_timeout`.
 instead of `no worker under limits (…)`: every worker is out for a reason that
 needs a person (`disabled`, `draining`, `unreachable`, `GitHub auth failing`,
 `GitHub intake off`, `intake paused`, `not allowed for …`, `has no [[repo]] for
-…`, `its [[repo]] for … is disabled`, `does not watch …`). One worker that is
+…`, `its [[repo]] for … is disabled`, `does not watch …`, `label … does not
+exist on …`). One worker that is
 only busy, over a limit, out of free slots, behind a runner lock, short of
 provider quota or outside its daytime window keeps the old start. A proof
 needs a worker for each platform, so its wait also starts `no worker can take
@@ -257,6 +277,7 @@ A claimed lane matches the watch repo's name and issue number and a key ending `
 | Worker state | Hub reads |
 |---|---|
 | `done`, `waiting` (parked after success) with a non-failing last outcome | passed |
+| the same on a **proof** lane (`ios`, `android`, or a whole-issue lane of kind `proof`) whose `tasks[].verdict` is not `PASS` | `NOT PROVEN`, `FLAKY`, null (no verdict line) or no field (a worker older than #362): `not_proven`; `FAIL`: failed. The lane's reason is the verdict line (`VERDICT: NOT PROVEN — fixtures not reset`). Final: no retry and no move |
 | the same on a **coding** lane, when the task reports `undelivered` work in its worktree and has no `pr_url` (and is not check-only) | failed (`passed with nothing delivered: 3 uncommitted files in the worktree (the task's output is reply)`) |
 | `failed`, `needs_attention`, `cancelled`, or a parked task whose last outcome is `failed`, `stalled`, `error`, `task_timeout`, `unavailable`, `interrupted`, `reaped`, `cancelled` | failed |
 | `queued`, `running`, `held`, an automatic transient retry pending, or no task yet | pending |
@@ -268,6 +289,8 @@ A coding lane passes only on delivered work (#299). A proof or research lane is 
 
 - The worker checks its own `pr` and `branch` tasks. After a green run it commits, pushes and opens the pull request before the task shows `waiting`, so the hub never reads a pass while the delivery is still to come. When no pushed commit and no pull request exists for the task's branch, or files are still uncommitted, the task ends `needs_attention` and its `why` is `passed with nothing delivered: <what is missing>`. The hub reads that as failed, in the worker's words. The worktree stays on the worker.
 - The hub does not pass a coding lane whose work is still in the worktree (the row above). A task with another output keeps resting as `waiting`: `reply` posts nothing for a GitHub issue, so its edits stay in the worktree. When such a task finishes, the worker records what it left there (uncommitted files, commits that are on no remote) and shows it as `tasks[].undelivered`; the hub fails the coding lane with that text. A task with a `pr_url`, a check-only task, and a task whose tree is clean pass.
+
+A proof lane passes only on its own verdict (#362). A green run only means the agent answered: nixer-app #432's iOS lane ended "still NOT PROVEN" and the hub woke `passed`. Every proof/test lane is told to end its final message with `VERDICT: PASS|FAIL|FLAKY|NOT PROVEN`; the worker shows the last such line as `tasks[].verdict` (`PASS`, `FAIL`, `FLAKY`, `NOT PROVEN` or null) and `tasks[].verdict_line`. `PASS` passes the lane. `FAIL` ends it `failed`; `NOT PROVEN`, `FLAKY` and a missing verdict end it `not_proven`. Both are final: the lane ran, and a retry or a move would prove nothing new (to run it again, comment on the issue or `atr retry <key>` on the worker, then re-label). The log says `hub: proof lane did not pass: <reason>`. A worker older than #362 shows no `verdict`, so every proof lane on it ends `not_proven` with `no verdict: the worker reports none (…; upgrade it)`: upgrade the workers before the hub, as the upgrade order says. Coding and research lanes have no verdict rule.
 
 A worker older than this rule reports no `undelivered`, and still shows a `pr` task as `waiting` when its push or `gh pr create` failed; the hub cannot tell and passes both. Upgrade the workers with the hub: `atr doctor` on the hub warns (`hub version <worker>`) about a worker that reports a version older than v0.1.77, the first release with this rule.
 
@@ -417,9 +440,10 @@ All lanes are recorded before any failure is handled, so one lane passing in the
 Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`) or, when the issue's `[[repo]]` sets `notify_agent`, to that agent, through the existing `[notify.tincan]` binary/timeout/scrubbing:
 
 - when every lane has passed (a proof issue only once both the iOS and Android rows exist and both have passed), or
+- when every lane has ended and at least one proof lane is `not_proven` (#362): verdict `not_proven`, urgent like a failure. It waits for the other lane, as a pass does; a final failure or an expiry does not wait. Or
 - as soon as one lane has finally failed (after retry/move, or immediately for an observed lane, including `needs_attention`). Later results for the other lane do not ping again.
 
-Never on start, never mid-retry, and never for an issue or pull request that GitHub has merged or closed: that cycle is dropped without a wake (see [Merged and closed issues](#merged-and-closed-issues)). The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
+Never on start, never mid-retry, and never for an issue or pull request that GitHub has merged or closed: that cycle is dropped without a wake (see [Merged and closed issues](#merged-and-closed-issues)). The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). When the cycle did not pass, the first line also names the lanes that did not (`atr-hub: acme/app#432 not_proven (ios not_proven)`), and a proof lane's result line is its verdict line. It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
 
 When the cycle ends (every lane passed, or a lane has finally failed) the hub removes the class label in one `gh issue edit` if that label is also an intake label, so a leftover `atr:test` or `atr:code` cannot start another claim. A class label that is not an intake label is left in place. A new claim of the same issue (Nixer re-applies an intake label after that removal) starts a new cycle and may wake again. The removal is recorded in `hub_notes` so a restart does not edit twice; the same table dedupes the multi-class comment. A 0.1.66 database ignores that table.
 
@@ -480,6 +504,7 @@ Read-only, no secrets (also shown to anyone who can already read `/status`):
 - `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `groups.failing[].why`: for a `failed`, `needs_attention` or `cancelled` task, the first line of its result (else its last run's outcome). Not new, but the hub now reads it: `tasks[]` rows carry no reason, so a failed lane and its end-wake said only `needs_attention` (#299). - `tasks[].undelivered`: on a `waiting` or `done` task that is not a `pr` or `branch` task, what its last turn left in its worktree (`3 uncommitted files`, `1 unpushed commit`, or both). Recorded once when the turn ends, so reading `/status` runs no git; absent when the tree is clean or the task has none. With `tasks[].pr_url` and `tasks[].check_only` it is what the coding-lane rule in [Outcomes](#outcomes) reads (#299).
+- `tasks[].verdict`, `tasks[].verdict_line` (#362): on a `waiting` or `done` proof/test lane only, the word of the last `VERDICT:` line of its result (`PASS`, `FAIL`, `FLAKY`, `NOT PROVEN`) and that line without markdown (at most 200 characters); both null when it wrote none. A task's `finish` report carries the same word as `verdict` (`none` for no line), and the hub's `hub: worker report` log line shows it; the lane's outcome still comes from `/status`.
 - `tasks[].run_started_at` (#363): RFC 3339, when the task's latest run started; null for a task that never ran. Unlike `updated` it does not move on a label poll. The hub's lane cutoff reads it first (see the ack-timeout rule in the fail path).
 - `tasks[].finished_at`: RFC 3339, when the task reached the status it rests in (`waiting`, `done`, `failed`, `cancelled`, `needs_attention`); `null` while it is queued, running or held. The hub reads this, not `updated`, as the finish time: for the 24 hour adoption window above, to tell this cycle's run from an earlier one (a task that finished before the hub handed the lane over is not this cycle's result), and for the times on the hub dashboard. `tasks[].updated` is the last write to the task's row for any reason (a changed label, a comment cursor, a cleared owner, a released worktree slot). A worker older than #246 sends no `finished_at`; the hub then falls back to its `updated`.
 - `hub_placement` (hub only): per-worker placement state and issues held by placement.

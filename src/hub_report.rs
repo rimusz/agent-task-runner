@@ -246,6 +246,23 @@ pub struct TaskEvent {
     /// Worker clock, RFC 3339.
     #[serde(default)]
     pub at: String,
+    /// On the `finish` of a proof lane (#362): its `VERDICT:` word (`PASS`,
+    /// `FAIL`, `FLAKY`, `NOT PROVEN`), or `none` when it wrote no verdict
+    /// line. Empty for everything else. For the hub's log only: the lane's
+    /// outcome still comes from `/status`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verdict: String,
+}
+
+/// The verdict a `finish` report carries for `key` (#362), see
+/// [`TaskEvent::verdict`].
+pub fn finish_verdict(cfg: &Config, task: &crate::db::Task) -> String {
+    if !crate::slots::is_proof_lane(cfg, task) {
+        return String::new();
+    }
+    crate::lane_verdict::parse(&task.result_text)
+        .map(|(v, _)| v.as_str().to_string())
+        .unwrap_or_else(|| "none".into())
 }
 
 // ------------------------------------------------- worker: what changed
@@ -331,6 +348,7 @@ pub fn diff(
                     repo: clip(&row.repo),
                     issue: row.issue,
                     at: now.to_string(),
+                    verdict: String::new(),
                 });
             }
         }
@@ -410,6 +428,12 @@ impl Reporter {
             &now,
         );
         self.prev = Some(next);
+        let mut events = events;
+        for e in events.iter_mut().filter(|e| e.kind == "finish") {
+            if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+                e.verdict = finish_verdict(cfg, &t);
+            }
+        }
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
@@ -786,12 +810,23 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
         return refuse(500, "the hub could not store the report");
     }
     for e in &events {
-        tracing::info!(
-            worker = %worker.name,
-            kind = %e.kind,
-            task = %clean(&e.task),
-            "hub: worker report"
-        );
+        let verdict = crate::util::truncate_utf8(&clean(&e.verdict), 20).to_string();
+        if verdict.is_empty() {
+            tracing::info!(
+                worker = %worker.name,
+                kind = %e.kind,
+                task = %clean(&e.task),
+                "hub: worker report"
+            );
+        } else {
+            tracing::info!(
+                worker = %worker.name,
+                kind = %e.kind,
+                task = %clean(&e.task),
+                verdict = %verdict,
+                "hub: worker report"
+            );
+        }
     }
     let poll = !events.is_empty() || report.boot;
     if poll {

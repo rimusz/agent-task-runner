@@ -3705,6 +3705,72 @@ fn a_holder_that_moved_on_keeps_its_dirty_tree() {
     assert_eq!(dirty(), "test repo\n");
 }
 
+/// #362: a resting task's final message is stored before its status says
+/// `waiting`. A proof lane's verdict is read from it the moment the hub sees
+/// `waiting`; storing it only in `finalize`, after a `git diff`, let the
+/// hub lock the lane `not_proven` on an empty result (or a previous turn's
+/// verdict). A trigger records what a reader would see at that moment.
+#[test]
+fn finish_waiting_stores_the_final_message_before_the_task_shows_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seen_at_waiting (result_text TEXT);
+             CREATE TRIGGER record_waiting AFTER UPDATE OF status ON tasks
+             WHEN NEW.status = 'waiting'
+             BEGIN INSERT INTO seen_at_waiting VALUES (NEW.result_text); END;",
+        )
+        .unwrap();
+    }
+    let key = "demo-7-ios";
+    shared.db.upsert_task(key, "/nonexistent", Some(7)).unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    // A previous turn's verdict is still the stored result.
+    shared
+        .db
+        .set_task_result(key, "VERDICT: PASS", "", None)
+        .unwrap();
+    let run = shared.db.start_run(key, "claude", "m").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "result",
+            &serde_json::json!({"type": "result", "subtype": "success",
+                "result": "Fixtures were not reset.\nVERDICT: NOT PROVEN"})
+            .to_string(),
+        )
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let cfg = shared.config.read().unwrap().clone();
+    finish_waiting(&shared, &cfg, key, "claude", false).unwrap();
+
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    let seen: Vec<String> = conn
+        .prepare("SELECT result_text FROM seen_at_waiting")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].ends_with("VERDICT: NOT PROVEN"), "{seen:?}");
+    let status = shared.status_json();
+    let row = status["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (row["status"].as_str(), row["verdict"].as_str()),
+        (Some("waiting"), Some("NOT PROVEN"))
+    );
+}
+
 #[test]
 fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() {
     // #361: a task resumed with `--conversation` on agy went straight back to

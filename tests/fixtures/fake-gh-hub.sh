@@ -7,6 +7,7 @@
 #   <state>/<owner>__<repo>/<N>.labels   one label per line
 #   <state>/<owner>__<repo>/<N>.title    optional
 #   <state>/<owner>__<repo>/<N>.state    optional: CLOSED or MERGED (absent = OPEN)
+#   <state>/<owner>__<repo>/LABELS       optional: the labels the repo defines
 #   <state>/gh.log                       every invocation
 #   <state>/comments.log                 `issue comment` bodies
 #
@@ -16,6 +17,7 @@
 #   fake-gh-hub.sh close <owner/repo> <N> [merged]   close it, or merge it;
 #                                                    like GitHub, labels stay
 #   fake-gh-hub.sh reopen <owner/repo> <N>
+#   fake-gh-hub.sh labels <owner/repo> <label[,label...]>   the repo's labels
 #   fake-gh-hub.sh show
 #
 # Like gh, `issue list` returns open issues only, and `issue view` reports
@@ -27,6 +29,11 @@
 # `api repos/<owner>/<repo>/pulls/<N>` answers for a merged one only; anything
 # else here is an issue, not a pull request, so that is a 404 as on GitHub.
 # Every other `api` path (comments, files) answers `[]`.
+#
+# `label list` answers the repo's LABELS file like `gh label list --json name`
+# and fails when there is none (the hub then does not check labels, #369).
+# With a LABELS file, `issue edit --add-label` of a label not in it fails like
+# GitHub: `'<label>' not found`.
 set -euo pipefail
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -115,6 +122,24 @@ if [[ "$cmd" == "close" || "$cmd" == "reopen" ]]; then
   exit 0
 fi
 
+if [[ "$cmd" == "labels" ]]; then
+  dir=$(repo_dir "$2")
+  mkdir -p "$dir"
+  printf '%s\n' "$3" | tr ',' '\n' > "$dir/LABELS"
+  exit 0
+fi
+
+if [[ "$cmd" == "label" && "$sub" == "list" ]]; then
+  dir=$(repo_dir "$(flag --repo "$@")")
+  if [[ ! -f "$dir/LABELS" ]]; then
+    echo "fake-gh-hub: no labels seeded for $(flag --repo "$@")" >&2
+    exit 1
+  fi
+  labels_json "$dir/LABELS"
+  echo
+  exit 0
+fi
+
 if [[ "$cmd" == "show" ]]; then
   for f in "$STATE"/*/*.labels; do
     [[ -e "$f" ]] || continue
@@ -162,6 +187,15 @@ if [[ "$cmd" == "issue" && "$sub" == "edit" ]]; then
   fi
   add=$(flag --add-label "$@")
   remove=$(flag --remove-label "$@")
+  if [[ -f "$dir/LABELS" && -n "$add" ]]; then
+    IFS=',' read -r -a wanted <<< "$add"
+    for a in "${wanted[@]}"; do
+      if [[ -n "$a" ]] && ! has_label "$dir/LABELS" "$a"; then
+        echo "failed to update https://github.com/$(flag --repo "$@")/issues/$3: '$a' not found" >&2
+        exit 1
+      fi
+    done
+  fi
   tmp="$file.tmp.$$"
   : > "$tmp"
   while IFS= read -r l || [[ -n "$l" ]]; do
