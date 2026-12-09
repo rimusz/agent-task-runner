@@ -436,6 +436,17 @@ Assistant turn rules (#381, `src/telegram/turn.rs`):
   session gets `## Earlier in this chat`: the last few answered turns, one
   line each. A provider switch gets the same summary instead of a worktree
   brief.
+- **Knowledge and diagnosis** (`src/telegram/knowledge.rs`,
+  `src/telegram/diag.rs`). Before each turn the docs and skills built into
+  the binary are written under `knowledge/` in the chat's worktree (only
+  files that differ). After a successful turn, its `ATR: /diag …` lines are
+  parsed against an allow-list, run as `atr --config <config> …` with a 60 s
+  limit (stdin closed, output bounded and redacted) and queued to the same
+  chat as one message with source `diag`, fenced as data. A run that
+  consumed only `diag` messages is a diagnosis round; after 2 in a row atr
+  runs no more and tells the chat. With the agent on, `SOUL.md` in the
+  memory dir is the persona (stable prefix) and `<topic>.md` notes join the
+  memory block.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"

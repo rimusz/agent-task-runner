@@ -419,6 +419,12 @@ pub(super) async fn run_claimed_with_proof_timings(
             .set_provider_session(&key, Some(&provider.name), None);
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
+    if assistant {
+        // #381: atr docs and skills the chat reads with its file tools.
+        if let Err(e) = crate::telegram::knowledge::sync(&wt) {
+            tracing::warn!(task = %key, "assistant knowledge pack: {e:#}");
+        }
+    }
 
     if task.role == "plan" {
         crate::plan::apply_plan_args(&mut provider, cfg.planner.max_turns);

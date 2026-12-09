@@ -54,9 +54,12 @@ pub fn assistant_stable_suffix() -> String {
 You are answering in Telegram about atr.\n\
 Never use the shell, edit files, or run git/gh. Do not write config.toml or shadow.env.\n\
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
+Actions (retry, cancel, pause/resume, enable/disable, config) are only ever proposed that way; the owner confirms each one.\n\
+{}\
 For coding requests on a repo propose `ATR: /code <repo> <prompt>`, for test/proof requests `ATR: /test <repo> <prompt>` or `ATR: /test <repo> #<n>`; `ATR: /add` still works.\n\
 atr will show Confirm before applying anything (config as old → new; /add as workspace / provider / model / agent / prompt).\n\n\
 ## atr skill\n\n{}\n",
+        super::knowledge::prompt_lines(),
         crate::skill::SKILL_MD
     )
 }
@@ -526,6 +529,7 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/enable"
             | "/disable"
             | "/help"
+            | "/diag"
     )
 }
 
@@ -602,9 +606,21 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             }
         }
     }
+    // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
+    let diags = super::diag::requested(&cmds);
+    cmds.retain(|c| !diags.contains(c));
     let mut visible = strip_atr_lines(&raw);
     if visible.is_empty() {
-        visible = if cmds.is_empty() {
+        visible = if !diags.is_empty() && cmds.is_empty() {
+            let what: Vec<String> = diags
+                .iter()
+                .map(|d| match super::diag::parse(d) {
+                    Ok(c) => c.display(),
+                    Err(_) => d.clone(),
+                })
+                .collect();
+            format!("Checking: {}…", what.join(", "))
+        } else if cmds.is_empty() {
             "(no assistant text)".into()
         } else {
             "Proposed command — Confirm to apply.".into()
@@ -678,6 +694,61 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     }
     // telegram agent: turn log + terminal task lines (no-op when the agent is off).
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    if let Some(chat) = chat_from_assistant_key(key) {
+        let (line, queued) = run_diag_followup(shared, key, run_id, outcome);
+        if let Some(line) = line {
+            send_one(&cfg, chat, &sanitize(&line, &[]), None);
+        }
+        if queued {
+            // Same "thinking" bubble as a typed message; the follow-up turn
+            // removes it when it answers.
+            send_outgoing(
+                shared,
+                &cfg,
+                Outgoing {
+                    chat_id: chat,
+                    text: interim_working_text(Some(&configured_agent_name(shared))),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                    thread_id: thread_from_assistant_key(key),
+                },
+            );
+        }
+    }
+}
+
+/// After an answered turn: run its `ATR: /diag …` requests (#381). Returns a
+/// line for the chat (refused, or the round limit) and whether a follow-up
+/// turn with the output was queued.
+pub fn run_diag_followup(
+    shared: &Shared,
+    key: &str,
+    run_id: i64,
+    outcome: &str,
+) -> (Option<String>, bool) {
+    if outcome != "success" {
+        return (None, false);
+    }
+    let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    let Some(answer) = crate::handoff::last_assistant_text(&events) else {
+        return (None, false);
+    };
+    match super::diag::after_turn(shared, key, run_id, &answer) {
+        super::diag::Followup::None => (None, false),
+        super::diag::Followup::Queued(_) => (None, true),
+        super::diag::Followup::Limit => (
+            Some(format!(
+                "Stopped after {} rounds of checks for this question. Ask again to look further.",
+                super::diag::MAX_DIAG_ROUNDS
+            )),
+            false,
+        ),
+        super::diag::Followup::Refused(why) => {
+            (Some(format!("Not run: {}", why.join("; "))), false)
+        }
+    }
 }
 
 /// The turn was queued again (next provider, fresh session, or a wait for a

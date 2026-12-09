@@ -386,6 +386,24 @@ pub fn deliver_assistant_result(
         }
     }
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    // `ATR: /diag …` (#381): run the read-only commands, queue their output.
+    let (line, _queued) = crate::telegram::run_diag_followup(shared, key, run_id, outcome);
+    if let (Some(line), Some(token)) = (line, bot_token(&cfg)) {
+        let o = crate::telegram::Outgoing {
+            chat_id: slack_chat_id(channel),
+            text: line,
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        };
+        client::send_outgoing(
+            &cfg,
+            &token,
+            &format::outgoing_to_slack(&o, channel, None, &refs),
+        );
+    }
 }
 
 fn backoff_delay(err_streak: u32) -> Duration {

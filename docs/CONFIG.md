@@ -694,8 +694,8 @@ no `telegram_agent` field. The assistant chat list is unchanged.
 [telegram.agent]
 enabled = false
 name = "atr"                 # empty = atr
-personality = ""             # empty = built-in persona (concise operator for Rimas)
-persona_file = ""            # wins over personality; a file that looks like a secret is ignored
+personality = ""             # empty = built-in persona (concise operator for Rimas); seeds SOUL.md
+persona_file = ""            # wins over SOUL.md and personality; a file that looks like a secret is ignored
 allow_issue_labels = false   # /label and ATR: /label
 status_inject_chars = 4000   # cap on the live status block
 
@@ -728,6 +728,19 @@ ahead of noisy logs. `/remember` and `ATR: /remember`
 save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
+
+With memory on, the memory dir also holds (#381):
+
+- `SOUL.md`: the persona (name, role, tone, how it works). It is created
+  from `personality` (or the built-in persona) the first time and is the
+  persona from then on, unless `persona_file` is set. `/soul` shows it;
+  `/soul add <line>` and `/soul set <text>` change it after Confirm (the
+  assistant may propose them as `ATR:` lines; the owner still confirms).
+  It is in the stable prompt, so the next turn starts a fresh session.
+- `<topic>.md`: details on one topic, one UTC-dated bullet per line, from
+  `/note <topic> <text>` or `ATR: /note …` (no Confirm, like `/remember`;
+  topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
+  memory block under `### Topics` (at most 1500 characters).
 
 `/hosts` (aliases `/hub`, `/swarm`) prints workers, queue and host load with no LLM turn, with the agent on or off. `/whoami` prints
 the name, the chat provider list, and whether memory is on. `/label <repo>
@@ -771,6 +784,28 @@ priority = 10
 enabled = true
 intake_labels = ["atr:go", "atr:test", "atr:code"]
 ```
+
+Every chat turn also gets, with the agent on or off (#381):
+
+- **Knowledge pack**: the atr docs (`README.md`, `CONFIG.md`,
+  `HOW-IT-WORKS.md`, `TROUBLESHOOTING.md`, `USAGE.md`, `HUB.md`,
+  `hub-and-workers.md`), the operator skill (`skills/atr`, the same file as
+  the `atr-operator` plugin skill) and the hub skill (`skills/atr-hub-ops`),
+  built into the binary and written under `knowledge/` in the chat's
+  worktree before each turn, with `knowledge/KNOWLEDGE.md`
+  (`docs/assistant/KNOWLEDGE.md`) as the map. The prompt points to it.
+- **Read-only diagnosis**: an answer line `ATR: /diag <command>` makes atr
+  run `atr --config <this config> <command>` (for `hub cycles` and
+  `worker list`, the `hub.toml` beside it when there is one) and queue the
+  output as the chat's next turn, so the assistant explains it. Allowed:
+  `status`, `doctor`, `tasks [<key>] [--verbose] [--repo <repo>]`, `usage`,
+  `logs [--task <key>]` (last 80 lines), `slots`, `providers`, `repos`,
+  `hub cycles [--all]`, `worker list`; anything else (`tasks rm`,
+  `providers move`, `hub reset`, other flags) is refused before it runs.
+  At most 4 commands an answer, 6000 characters each, redacted, and 2
+  diagnosis rounds in a row for one question. Actions (`/retry`, `/cancel`,
+  `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
+  cards.
 
 Session and answer rules for the chat (#381):
 

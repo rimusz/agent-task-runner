@@ -511,6 +511,15 @@ owner's env var, ok/warn/fail and days left without printing values.
   without an answer` and, for an old session, `assistant session is stale`.
   Send `/new` to drop the chat session by hand; lower
   `[telegram.assistant] session_max_idle` to start fresh sooner.
+- `Not run: not a read-only diagnosis command: …`: the assistant asked for
+  something `ATR: /diag` does not run (a change, or an unknown flag). Ask
+  it for the action instead; actions come as Confirm cards. `Stopped after
+  2 rounds of checks`: the assistant kept asking for more output; ask again
+  to continue. `atr logs` shows each run as `assistant diagnosis` with the
+  command.
+- The assistant does not know a newer setting: the docs it reads are the
+  ones built into this atr binary (`knowledge/` in its worktree); upgrade
+  atr to refresh them.
 - `grok hit a usage limit; trying again…` and no answer yet: every provider
   the chat may use is cooling or busy, so the turn waits for the first to
   come back. `atr status` shows the cooldowns.

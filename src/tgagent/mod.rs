@@ -34,6 +34,11 @@ pub enum AgentAction {
         issue: i64,
         label: String,
     },
+    /// Replace `SOUL.md` (`replace`) or add one line to it (#381).
+    Soul {
+        text: String,
+        replace: bool,
+    },
 }
 
 pub fn default_personality(name: &str) -> String {
@@ -44,6 +49,8 @@ Say plainly when you are unsure. Never invent status."
     )
 }
 
+/// Persona: `persona_file`, else `SOUL.md` in the memory dir (#381), else
+/// the inline `personality`, else the default.
 fn personality_text(cfg: &Config) -> String {
     let file = &cfg.telegram.agent.persona_file;
     if !file.as_os_str().is_empty() {
@@ -57,6 +64,13 @@ fn personality_text(cfg: &Config) -> String {
             }
         }
     }
+    if let Some(soul) = memory::read_soul(cfg) {
+        return soul;
+    }
+    seed_personality(cfg)
+}
+
+fn seed_personality(cfg: &Config) -> String {
     let inline = cfg.telegram.agent.personality.trim();
     if !inline.is_empty() {
         return inline.to_string();
@@ -79,11 +93,14 @@ pub fn stable_instructions(cfg: &Config) -> String {
         "\n## {name}\n\
 Name: {name}\n\
 {persona}\n\n\
-You serve the allowed Telegram user. Answer status questions only from the live status block. \
+You serve the allowed Telegram user. Answer status questions only from the live status block or `ATR: /diag` output. \
 Say plainly when you are unsure. Never invent queue counts, worker health, or task results.\n\
+How you work: answer quick questions yourself; look up live state with `ATR: /diag`; propose every action as one `ATR:` line \
+for the owner to confirm; hand real work (a code change, an investigation on a repo, a long check) to atr as a task instead of doing it here.\n\
 For work, emit exactly one `ATR: /add <repo|host> --labels <one class: atr:test|atr:code|atr:go> [--provider P] <prompt>`.\n\
 {labels}\
-Save a durable fact with `ATR: /remember <text>` (no secrets).\n\
+Save a durable one-line fact with `ATR: /remember <text>`, details on a topic with `ATR: /note <topic> <text>`, \
+and propose a change to how you work with `ATR: /soul add <line>` (owner confirms). No secrets in any of them.\n\
 Never ask for or store tokens, keys, passwords, or env values.\n"
     )
 }
@@ -92,6 +109,10 @@ Never ask for or store tokens, keys, passwords, or env values.\n"
 pub fn sync_workspace_readme(dir: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
     if !cfg.telegram.agent.enabled {
         return Ok(());
+    }
+    // SOUL.md starts as today's persona; the owner edits it from then on.
+    if let Err(e) = memory::ensure_soul(cfg, &seed_personality(cfg)) {
+        tracing::warn!("telegram agent SOUL.md: {e:#}");
     }
     let mut text = stable_instructions(cfg);
     if cfg.telegram.agent.memory.enabled {
@@ -204,7 +225,15 @@ pub fn extra_commands(text: &str) -> Vec<String> {
         let name = cmd.split_whitespace().next().unwrap_or("");
         if matches!(
             name,
-            "/remember" | "/forget" | "/memory" | "/label" | "/hub" | "/swarm" | "/whoami"
+            "/remember"
+                | "/forget"
+                | "/memory"
+                | "/label"
+                | "/hub"
+                | "/swarm"
+                | "/whoami"
+                | "/note"
+                | "/soul"
         ) && !out.iter().any(|c| c == cmd)
         {
             out.push(cmd.to_string());
@@ -316,17 +345,63 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
             }
         }
         "/label" => Some(label_proposal(shared, chat, &cfg, &text)),
+        "/note" => {
+            let topic = parts.next().unwrap_or("");
+            let rest: Vec<&str> = parts.collect();
+            Some(one(
+                chat,
+                memory::note(&cfg, topic, &rest.join(" ")).unwrap_or_else(|e| e),
+            ))
+        }
+        "/soul" => Some(soul_command(chat, &cfg, parts.collect())),
         _ => None,
     }
 }
 
+/// `/soul` shows the persona; `/soul add <line>` and `/soul set <text>`
+/// change `SOUL.md` after Confirm (typed or proposed by the assistant).
+fn soul_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
+    let (sub, rest) = match args.split_first() {
+        None => return pages(chat, &personality_text(cfg)),
+        Some((s, r)) => (*s, r.join(" ")),
+    };
+    let replace = match sub {
+        "add" => false,
+        "set" => true,
+        _ => return one(chat, "usage: /soul [add <line> | set <text>]".into()),
+    };
+    if !cfg.telegram.agent.memory.enabled {
+        return one(
+            chat,
+            "memory is off: SOUL.md lives in the memory dir".into(),
+        );
+    }
+    match memory::accept_text(&rest) {
+        Ok(clean) => {
+            let question = if replace {
+                format!("Replace SOUL.md with this?\n{clean}")
+            } else {
+                format!("Add this line to SOUL.md?\n{clean}")
+            };
+            vec![crate::telegram::confirm_agent(
+                chat,
+                AgentAction::Soul {
+                    text: clean,
+                    replace,
+                },
+                &question,
+            )]
+        }
+        Err(e) => one(chat, e.to_string()),
+    }
+}
+
 fn whoami(cfg: &Config) -> String {
-    let providers = if !cfg.telegram.assistant.providers.is_empty() {
-        cfg.telegram.assistant.providers.join(", ")
-    } else if !cfg.telegram.assistant.provider.trim().is_empty() {
-        cfg.telegram.assistant.provider.clone()
+    let order = cfg.assistant_order();
+    let providers = if !order.is_empty() {
+        order.join(", ")
     } else {
-        "(first available)".into()
+        cfg.telegram.assistant.provider.trim().to_string()
     };
     let memory = if cfg.telegram.agent.memory.enabled {
         format!(
@@ -405,6 +480,9 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         AgentAction::Label { repo, issue, label } => {
             label::apply(&cfg, &shared.config_path, &repo, issue, &label).unwrap_or_else(|e| e)
         }
+        AgentAction::Soul { text, replace } => {
+            memory::edit_soul(&cfg, &text, replace).unwrap_or_else(|e| e)
+        }
     };
     Outgoing {
         chat_id: chat,
@@ -426,6 +504,8 @@ pub fn help_extra() -> &'static str {
     "\n\nAgent\n\
 • /whoami — name, chat providers, memory\n\
 • /memory · /remember <text> · /forget <n> (Confirm)\n\
+• /note <topic> <text> — details in memory/<topic>.md\n\
+• /soul — persona; /soul add <line> · /soul set <text> (Confirm)\n\
 • /hosts (/hub, /swarm) — workers and queue, no LLM turn\n\
 • /label <repo> <issue> <label> — hub intake label (Confirm)"
 }
