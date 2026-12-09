@@ -155,12 +155,16 @@ pub fn parse(cmd: &str) -> Result<DiagCmd, String> {
 
 /// `/diag …` lines of an answer, in order, deduplicated, at most a few.
 pub fn requested(commands: &[String]) -> Vec<String> {
-    commands
-        .iter()
-        .filter(|c| c.split_whitespace().next() == Some("/diag"))
-        .take(MAX_COMMANDS)
-        .cloned()
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    for c in commands {
+        if c.split_whitespace().next() == Some("/diag") && !out.contains(c) {
+            out.push(c.clone());
+        }
+        if out.len() == MAX_COMMANDS {
+            break;
+        }
+    }
+    out
 }
 
 fn config_for(config_path: &Path, hub: bool) -> PathBuf {

@@ -1749,3 +1749,58 @@ slack = "U_OWNER"
         "{prefix}"
     );
 }
+
+#[test]
+fn slack_note_waits_for_confirm_like_remember() {
+    // #381 review: on Slack a topic note (typed or `ATR: /note`) is written
+    // only after the owner presses Confirm.
+    let (shared, dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+[telegram.agent]
+enabled = true
+name = "Atr"
+[telegram.agent.memory]
+enabled = true
+dir = "{root}/mem"
+"#,
+    );
+    let file = dir.path().join("mem/hub.md");
+    let outs = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D_MAIN", "/note hub drain before upgrade"),
+    );
+    assert_eq!(outs.len(), 1);
+    assert!(
+        outs[0].text.contains("Save this note in hub.md?"),
+        "{}",
+        outs[0].text
+    );
+    assert!(!file.exists(), "nothing written before Confirm");
+    let y = find_button_value(&outs[0], "y:").expect("confirm button");
+    let done = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y),
+    );
+    assert!(done[0].text.contains("noted in hub.md"), "{}", done[0].text);
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("drain before upgrade"));
+
+    // The assistant's `ATR: /note` line takes the same path.
+    let proposed = crate::telegram::handle_slack_message(
+        &shared,
+        "D_MAIN",
+        None,
+        "U_OWNER",
+        "/note ops keep logs 7 days",
+    )
+    .unwrap();
+    assert!(
+        proposed[0].markup.is_some(),
+        "ATR: /note on Slack needs Confirm"
+    );
+    assert!(!dir.path().join("mem/ops.md").exists());
+}
