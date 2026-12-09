@@ -385,6 +385,17 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         "/diff" => super::task_card::handle_diff(shared, chat, parts.next().unwrap_or("")),
         "/new" => handle_new(shared, chat),
         "/steer" => {
+            if let Some(why) = owner_refusal(&shared.config.read().unwrap().clone(), chat) {
+                return Outgoing {
+                    chat_id: chat,
+                    text: why.replace("start tasks", "steer tasks"),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                    thread_id: None,
+                };
+            }
             let key = parts.next().unwrap_or("").to_string();
             let msg = parts.collect::<Vec<_>>().join(" ");
             if key.is_empty() || msg.trim().is_empty() {
@@ -842,7 +853,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
 /// #381: with `[[telegram.agent.owner]]` set (and the agent on), only a
 /// listed owner may start a task from chat; everyone else on the allow-list
 /// can still ask questions.
-fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
+pub(super) fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
     let owners = &cfg.telegram.agent.owners;
     if !cfg.telegram.agent.enabled || owners.is_empty() {
         return None;

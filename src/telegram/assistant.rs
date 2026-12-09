@@ -766,6 +766,12 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
     let text = super::turn::retrying_text(provider, outcome);
     if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
         tracing::info!(task = %key, %channel, "{text}");
+        let cfg = shared.config.read().unwrap().clone();
+        let spec = crate::slack::output_spec(
+            &channel,
+            crate::slack::thread_from_assistant_key(key).as_deref(),
+        );
+        crate::slack::deliver_task_reply(&cfg, &spec, &text);
         return;
     }
     let Some(chat) = chat_from_assistant_key(key) else {

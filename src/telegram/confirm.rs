@@ -406,6 +406,9 @@ fn interrupt_task_button(
     }
 }
 
+/// Toast of a refused guest press; Slack sends that reply only to the clicker.
+pub const OWNER_ONLY_TOAST: &str = "Owner only";
+
 pub(super) fn handle_callback(
     shared: &Shared,
     chat: i64,
@@ -422,6 +425,23 @@ pub(super) fn handle_callback(
             task_key: None,
             thread_id: None,
         };
+    }
+    // #381 review: with owners listed, only an owner may press Confirm or
+    // Cancel. A guest's press leaves the pending entry and the card alone
+    // and is answered only to the clicker.
+    if data.starts_with("y:") || data.starts_with("n:") {
+        let cfg = shared.config.read().unwrap().clone();
+        if let Some(why) = super::commands::owner_refusal(&cfg, chat) {
+            return Outgoing {
+                chat_id: chat,
+                text: why,
+                markup: None,
+                edit_message_id: None,
+                callback_toast: Some(OWNER_ONLY_TOAST.into()),
+                task_key: None,
+                thread_id: None,
+            };
+        }
     }
     if data.starts_with("as:") {
         return super::assistant::handle_assistant_callback(shared, chat, data, message_id);

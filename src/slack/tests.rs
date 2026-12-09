@@ -1647,20 +1647,20 @@ slack = "U_OWNER"
         &thread_action_envelope("U_GUEST", "C42", thread, &y),
     );
     assert!(guest[0].text.contains("only an owner"), "{}", guest[0].text);
+    // Only the clicker sees it; the card is not edited.
+    assert_eq!(guest[0].ephemeral_user.as_deref(), Some("U_GUEST"));
+    assert!(guest[0].update_ts.is_none());
     assert!(shared.db.list_tasks().unwrap().is_empty());
-
-    // 2. The owner confirms in the thread: the task reports back there.
-    let again = handle_envelope(
+    // A guest's Cancel does not burn the card either.
+    let n = find_button_value(&outs[0], "n:").expect("cancel button");
+    let guest_n = handle_envelope(
         &shared,
-        &mention_envelope(
-            "U_OWNER",
-            "C42",
-            "1700000006.000100",
-            Some(thread),
-            "<@UBOT> /add host check disk",
-        ),
+        &thread_action_envelope("U_GUEST", "C42", thread, &n),
     );
-    let y = find_button_value(&again[0], "y:").expect("confirm button");
+    assert_eq!(guest_n[0].ephemeral_user.as_deref(), Some("U_GUEST"));
+
+    // 2. The owner presses the same, still valid button: the task reports
+    // back into the thread.
     let done = handle_envelope(
         &shared,
         &thread_action_envelope("U_OWNER", "C42", thread, &y),
@@ -1803,4 +1803,125 @@ dir = "{root}/mem"
         "ATR: /note on Slack needs Confirm"
     );
     assert!(!dir.path().join("mem/ops.md").exists());
+}
+
+#[test]
+fn mentions_in_dms_and_group_dms_are_ignored() {
+    // #381 review: a group DM has members who are not on the allow-list.
+    let cfg = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec!["U_OWNER".into()],
+        ..SlackConfig::default()
+    };
+    for ct in ["mpim", "im"] {
+        let mut env = mention_envelope("U_OWNER", "G42", "1.2", None, "<@UBOT> hi");
+        env["payload"]["event"]["channel_type"] = json!(ct);
+        assert!(parse_inbound(&cfg, &env).is_none(), "{ct}");
+    }
+    let mut env = mention_envelope("U_OWNER", "C42", "1.2", None, "<@UBOT> hi");
+    env["payload"]["event"]["channel_type"] = json!("channel");
+    assert!(parse_inbound(&cfg, &env).is_some());
+    // A card's thread must look like a Slack ts.
+    let bad = thread_action_envelope("U_OWNER", "C42", "1.2/../x", "y:1");
+    assert!(parse_inbound(&cfg, &bad).is_none());
+}
+
+#[test]
+fn telegram_non_owner_cannot_start_or_steer_tasks() {
+    let (shared, _dir) = shared_with(
+        r#"
+[telegram]
+enabled = true
+allowed_chat_ids = [42, 43]
+[telegram.agent]
+enabled = true
+name = "Atr"
+[[telegram.agent.owner]]
+name = "Rimas"
+telegram = 42
+"#,
+    );
+    let msg = |chat: i64, text: &str| json!({"message":{"chat":{"id":chat,"type":"private"},"from":{"id":chat},"text":text}});
+    let press = |chat: i64, data: &str| json!({"callback_query":{"from":{"id":chat},"data":data,"message":{"chat":{"id":chat,"type":"private"}}}});
+    let card = crate::telegram::handle_update(&shared, &msg(43, "/add host check disk")).unwrap();
+    let data = card[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = crate::telegram::handle_update(&shared, &press(43, &data)).unwrap();
+    assert!(r[0].text.contains("only an owner"), "{}", r[0].text);
+    assert!(shared.db.list_tasks().unwrap().is_empty());
+    let r = crate::telegram::handle_update(&shared, &msg(43, "/steer t-1 go")).unwrap();
+    assert!(r[0].text.contains("only an owner"), "{}", r[0].text);
+    // The owner can.
+    let card = crate::telegram::handle_update(&shared, &msg(42, "/add host check disk")).unwrap();
+    let data = card[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = crate::telegram::handle_update(&shared, &press(42, &data)).unwrap();
+    assert!(r[0].text.contains("queued"), "{}", r[0].text);
+    assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn check_only_task_from_a_thread_reports_its_result_there() {
+    // #381 review: `/test <repo> <prompt>` is check-only; a PASS must still
+    // reach the Slack thread that asked for it.
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var(
+        "ATR_TEST_SLACK_CHECK_BOT",
+        fake_bot_token("checktoken01234567"),
+    );
+    let (base, received, handle) = start_mock_slack_http(
+        200,
+        r#"{"ok":true,"ts":"1700000003.000100"}"#.to_string(),
+        1,
+    );
+    let (shared, dir) = shared_with(&format!(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_CHECK_BOT"
+allowed_user_ids = ["U_OWNER"]
+api_base = "{base}"
+"#
+    ));
+    let thread = "1700000000.000100";
+    shared
+        .submit_with(
+            "chk-1",
+            "prove it",
+            "slack",
+            Some(&dir.path().display().to_string()),
+            None,
+            false,
+            false,
+            crate::app::SubmitOpts {
+                workspace_kind: Some("none".into()),
+                output_kind: Some("reply".into()),
+                output_spec: Some(format!("C42/{thread}")),
+                source_kind: Some("slack".into()),
+                allow_empty_repo: true,
+                check_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(shared.db.get_task("chk-1").unwrap().unwrap().check_only);
+    crate::output::finalize_with_text(&shared, "chk-1", Some("VERDICT: PASS — all green")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let msgs = received.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(
+        msgs[0].1.contains(&format!("\"thread_ts\":\"{thread}\"")),
+        "{}",
+        msgs[0].1
+    );
+    assert!(msgs[0].1.contains("VERDICT: PASS"), "{}", msgs[0].1);
+    drop(handle);
+    std::env::remove_var("ATR_TEST_SLACK_CHECK_BOT");
 }

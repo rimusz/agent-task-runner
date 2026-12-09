@@ -68,6 +68,7 @@ use commands::{parse_add_command, AddWorkspace};
 pub(crate) use confirm::confirm_agent;
 #[cfg(test)]
 pub(crate) use confirm::expire_pending_for_test;
+pub use confirm::OWNER_ONLY_TOAST;
 use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 #[cfg(test)]
 use confirm::{insert_pending, next_id, pending, take_pending};

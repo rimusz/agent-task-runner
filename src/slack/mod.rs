@@ -40,6 +40,8 @@ pub struct SlackOutgoing {
     pub update_ts: Option<String>,
     /// Post as a reply in this thread (a channel @mention session, #381).
     pub thread_ts: Option<String>,
+    /// Show only to this user (`chat.postEphemeral`): a refused guest press.
+    pub ephemeral_user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +292,9 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                         .pointer("/message/thread_ts")
                         .or_else(|| payload.pointer("/container/thread_ts"))
                         .and_then(|v| v.as_str())
-                        .filter(|t| !t.is_empty())
+                        .filter(|t| {
+                            !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+                        })
                         .map(str::to_string)
                 })
                 .flatten();
@@ -388,6 +392,16 @@ fn parse_mention(cfg: &SlackConfig, event: &Value) -> Option<Inbound> {
     {
         return None;
     }
+    // Channels only: a group DM (`mpim`) has members who are not on the
+    // allow-list, and a DM is already its own session (#381 review).
+    let channel_type = event
+        .get("channel_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if matches!(channel_type, "im" | "mpim") {
+        tracing::debug!(channel_type, "slack: drop mention outside a channel");
+        return None;
+    }
     let user = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
     if !user_allowed(cfg, user) {
         tracing::debug!(user, "slack: drop mention from non-allowed user");
@@ -474,10 +488,14 @@ pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> 
             .unwrap_or_default();
             outs.iter()
                 .map(|o| {
-                    in_thread(
+                    let mut so = in_thread(
                         format::outgoing_to_slack(o, &channel, message_ts.clone(), &refs),
                         &thread,
-                    )
+                    );
+                    if o.callback_toast.as_deref() == Some(crate::telegram::OWNER_ONLY_TOAST) {
+                        so.ephemeral_user = Some(user.clone());
+                    }
+                    so
                 })
                 .collect()
         }

@@ -133,7 +133,37 @@ pub fn update_message(
     Ok(())
 }
 
+pub fn post_ephemeral(
+    cfg: &SlackConfig,
+    bot_token: &str,
+    channel: &str,
+    user: &str,
+    text: &str,
+    thread_ts: Option<&str>,
+) -> std::result::Result<(), String> {
+    let url = format!("{}/chat.postEphemeral", api_base(cfg));
+    let mut payload = json!({"channel": channel, "user": user, "text": text});
+    if let Some(ts) = thread_ts.filter(|s| !s.is_empty()) {
+        payload["thread_ts"] = json!(ts);
+    }
+    let _ = call_slack_json(&url, bot_token, Some(&payload), HTTP_TIMEOUT)?;
+    Ok(())
+}
+
 pub fn send_outgoing(cfg: &SlackConfig, bot_token: &str, out: &SlackOutgoing) {
+    if let Some(user) = out.ephemeral_user.as_deref().filter(|u| !u.is_empty()) {
+        if let Err(e) = post_ephemeral(
+            cfg,
+            bot_token,
+            &out.channel,
+            user,
+            &out.text,
+            out.thread_ts.as_deref(),
+        ) {
+            tracing::warn!("slack chat.postEphemeral failed: {e}");
+        }
+        return;
+    }
     if let Some(ts) = out.update_ts.as_deref().filter(|s| !s.is_empty()) {
         if let Err(e) = update_message(
             cfg,
