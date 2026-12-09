@@ -732,7 +732,7 @@ fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
     assert!(block.contains("Merge only on green CI."), "{block}");
     assert!(!block.contains("outside the subdir"), "{block}");
     assert!(variable_tail(&shared).contains("Merge only on green CI."));
-    assert!(prefix_of(&cfg).contains("ATR: /brain note"));
+    assert!(prefix_of(&cfg).contains("Propose a lasting ruling"));
 
     // Upstream moves on: the next pull follows it.
     fs::write(
@@ -805,7 +805,7 @@ fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
     let cfg = off.config.read().unwrap().clone();
     assert!(!cfg.telegram.agent.shared_brain.enabled());
     assert!(brain::context_block(&cfg).is_empty());
-    assert!(!prefix_of(&cfg).contains("/brain note"));
+    assert!(!prefix_of(&cfg).contains("Propose a lasting ruling"));
 
     let folder = tempfile::tempdir().unwrap();
     fs::write(folder.path().join("notes.md"), "- Times in UTC.\n").unwrap();
