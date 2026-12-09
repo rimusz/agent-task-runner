@@ -580,6 +580,23 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Messages a run consumed (its prompt), oldest first.
+    pub fn messages_for_run(&self, run_id: i64) -> Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT id, body, source FROM messages
+               WHERE consumed_by_run = ?1 ORDER BY id ASC"#,
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(Message {
+                id: r.get(0)?,
+                body: r.get(1)?,
+                source: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn finish_run(&self, run_id: i64, outcome: &str, exit_code: Option<i32>) -> Result<()> {
         let conn = self.lock();
         conn.execute(

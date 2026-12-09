@@ -493,6 +493,17 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
+- The chat answered only `success` (#381, before this fix): the CLI exited 0
+  with no answer text, typically grok `--resume` of a session idle for days
+  whose prompt prefix had changed. Now such a run is `empty_reply`: atr
+  retries on a fresh session, then the next provider, and only then says
+  `assistant gave an empty answer`. `atr logs` shows `assistant run ended
+  without an answer` and, for an old session, `assistant session is stale`.
+  Send `/new` to drop the chat session by hand; lower
+  `[telegram.assistant] session_max_idle` to start fresh sooner.
+- `grok hit a usage limit; trying again…` and no answer yet: every provider
+  the chat may use is cooling or busy, so the turn waits for the first to
+  come back. `atr status` shows the cooldowns.
 - `@nope …` or `/assistant nope` / `/add --provider nope`: the name must be
   a configured `[[provider]]`. Unknown `--model`, `--agent`, or other flags
   fail fast with a usage reply and do not queue.

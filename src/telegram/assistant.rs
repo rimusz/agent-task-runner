@@ -576,11 +576,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         return Vec::new();
     };
     if outcome != "success" {
-        let text = if outcome == "stalled" || outcome == "run_timeout" {
-            "assistant timed out. Try again or /status.".into()
-        } else {
-            format!("assistant run {outcome}. Try again or /status.")
-        };
+        let text = super::turn::not_answered_text(outcome);
         return vec![Outgoing {
             chat_id: chat,
             text: sanitize(&text, &[]),
@@ -592,16 +588,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         }];
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    // Never the run's outcome word: that once put a bare "success" in the
+    // chat (#381). The scheduler already turns a run with no answer text
+    // into `empty_reply`, so this is only a guard.
     let raw = crate::handoff::last_assistant_text(&events)
-        .or_else(|| {
-            shared
-                .db
-                .list_runs(Some(key))
-                .ok()
-                .and_then(|runs| runs.into_iter().rev().find(|r| r.id == run_id))
-                .and_then(|r| r.outcome.clone())
-        })
-        .unwrap_or_else(|| "(no assistant text)".into());
+        .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
     let mut cmds = parse_atr_commands(&raw);
     // telegram agent: /remember and /label are driveable only while the agent is on.
     if shared.config.read().unwrap().telegram.agent.enabled {
@@ -653,7 +644,17 @@ pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome
 fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let footer = if let Some(chat) = chat_from_assistant_key(key) {
-        let provider = inflight_provider(shared, key);
+        // The scheduler drops the in-flight entry before delivering, so the
+        // run row names the provider (the footer said "assistant", #381).
+        let provider = inflight_provider(shared, key).or_else(|| {
+            shared
+                .db
+                .run_by_id(run_id)
+                .ok()
+                .flatten()
+                .map(|r| r.provider)
+                .filter(|p| !p.is_empty())
+        });
         finish_interim(
             shared,
             &cfg,
@@ -677,6 +678,23 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     }
     // telegram agent: turn log + terminal task lines (no-op when the agent is off).
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+}
+
+/// The turn was queued again (next provider, fresh session, or a wait for a
+/// provider): one short line, and the "thinking" message stays up (#381).
+pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &str) {
+    let text = super::turn::retrying_text(provider, outcome);
+    if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
+        tracing::info!(task = %key, %channel, "{text}");
+        return;
+    }
+    let Some(chat) = chat_from_assistant_key(key) else {
+        return;
+    };
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    with_thread(thread_from_assistant_key(key), || {
+        send_one(&cfg, chat, &sanitize(&text, &[]), None);
+    });
 }
 
 pub async fn assistant_snapshot(shared: &Shared) -> String {

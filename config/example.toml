@@ -206,9 +206,11 @@ host_dir = "~/atr-ops"
 # Free-text (not a /command) from an allowed chat. /help lists commands.
 [telegram.assistant]
 enabled = false
-# Empty = first available provider/model in order.
+# Empty (and no `providers` list) = Grok Build first, then [[provider]] order.
 provider = ""
 timeout = "10m"
+# A chat session idle longer than this starts fresh with a short summary. "0" = never by age.
+# session_max_idle = "1h"
 
 # Read-only web UI on the existing HTTP server (port from `listen`, default 7420).
 # Open http://<bind>:7420/ — no buttons, auto-refresh ~5s. Secrets are redacted.

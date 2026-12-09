@@ -243,24 +243,20 @@ pub(super) fn pick_detail_excluding(
         });
     }
 
-    // Telegram assistant with `[telegram.assistant] providers`: the first
-    // listed provider that is usable right now; wait while a listed one is
-    // only busy/cooling; fall through when none of them can ever run.
-    // A per-chat `/assistant` pin or `@provider` hint wins over the list.
-    // This list is unchanged by class labels.
-    if crate::telegram::is_assistant_key(&task.key)
-        && task.provider_hint.is_empty()
-        && !cfg.telegram.assistant.providers.is_empty()
-    {
-        match list_pick(
-            cfg,
-            db,
-            inflight,
-            &tried,
-            clock,
-            &cfg.telegram.assistant.providers,
-            |_| true,
-        )? {
+    // Telegram assistant with `[telegram.assistant] providers` (or, with
+    // neither `providers` nor `provider` set, every provider with Grok Build
+    // first, #381): the first listed provider that is usable right now; wait
+    // while a listed one is only busy/cooling; fall through when none of
+    // them can ever run. A per-chat `/assistant` pin or `@provider` hint
+    // wins over the list. This list is unchanged by class labels.
+    let assistant_order =
+        if crate::telegram::is_assistant_key(&task.key) && task.provider_hint.is_empty() {
+            cfg.assistant_order()
+        } else {
+            Vec::new()
+        };
+    if !assistant_order.is_empty() {
+        match list_pick(cfg, db, inflight, &tried, clock, &assistant_order, |_| true)? {
             ListPick::Use(p) => return Ok(Pick::use_provider(*p)),
             ListPick::Wait => return Ok(Pick::none()),
             ListPick::NoneUsable => {}
@@ -635,12 +631,13 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
 
 /// The provider a new Telegram assistant turn would use right now (for the
 /// "working…" message): `providers` list, else the single `provider` pin,
-/// else `None` (first available, decided at dispatch).
+/// else the default order (Grok Build first, #381).
 pub fn assistant_provider_now(shared: &Shared) -> Option<String> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let ast = &cfg.telegram.assistant;
-    if !ast.providers.is_empty() {
-        return listed_provider_now(shared, &ast.providers);
+    let order = cfg.assistant_order();
+    if !order.is_empty() {
+        return listed_provider_now(shared, &order);
     }
     let pin = ast.provider.trim();
     (!pin.is_empty()).then(|| pin.to_string())

@@ -9,6 +9,7 @@ mod markdown;
 mod notify_batch;
 mod shared_cmds;
 mod task_card;
+pub mod turn;
 
 #[cfg(test)]
 mod tests;
@@ -34,10 +35,10 @@ pub(crate) use assistant::assistant_reply_for_slack;
 #[cfg(test)]
 use assistant::is_driveable_command;
 pub use assistant::{
-    apply_assistant_timeout, assistant_reply, assistant_snapshot, assistant_stable_suffix,
-    assistant_task_key, chat_from_assistant_key, deliver_assistant_result, ensure_assistant_repo,
-    ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
-    thread_from_assistant_key,
+    apply_assistant_timeout, assistant_reply, assistant_retrying, assistant_snapshot,
+    assistant_stable_suffix, assistant_task_key, chat_from_assistant_key, deliver_assistant_result,
+    ensure_assistant_repo, ensure_host_dir, extend_assistant_prefix, is_assistant_key,
+    parse_atr_commands, thread_from_assistant_key,
 };
 use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,

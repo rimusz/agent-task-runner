@@ -1872,11 +1872,11 @@ kind = "claude"
         cfg.telegram.assistant.enabled = true;
         let v = telegram_assistant(&cfg, &shared.db);
         assert_eq!(v["enabled"], true);
-        assert_eq!(v["provider_display"], "first available");
+        assert_eq!(v["provider_display"], "first available (grok first)");
         assert!(v["workspace"].as_str().unwrap().ends_with("assistant"));
         let line = telegram_assistant_line(&v).unwrap();
         assert!(
-            line.starts_with("telegram assistant: provider first available"),
+            line.starts_with("telegram assistant: provider first available (grok first)"),
             "{line}"
         );
         assert!(line.contains("0 chats / 0 runs today"), "{line}");

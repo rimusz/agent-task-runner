@@ -742,6 +742,24 @@ enabled = true
 intake_labels = ["atr:go", "atr:test", "atr:code"]
 ```
 
+Session and answer rules for the chat (#381):
+
+```toml
+[telegram.assistant]
+# A stored CLI session idle longer than this is not resumed: the turn starts
+# a fresh session with a short summary of the chat. "0" = never by age.
+# A session whose stable prompt prefix changed always starts fresh.
+session_max_idle = "1h"
+```
+
+With neither `providers` nor `provider` set, the chat uses Grok Build first
+(every `kind = "grok"` provider), then the other providers in file order, and
+moves down that order when a provider is busy, cooling or limited. A run that
+exits cleanly without an answer is `empty_reply`, never success: it is retried
+on a fresh session (when it had resumed one), then on the next provider, and
+only then reported as `assistant gave an empty answer`. See
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#telegram).
+
 A Telegram assistant task (`tg<chat>`) that hits its timeout or stall fails
 only that run. The chat is told it timed out. The provider is not marked
 degraded and other tasks are not retried or failed over. Normal tasks keep
@@ -2006,7 +2024,7 @@ Runnable tasks are ordered by label `priority` first (lower first; a task with n
 | **Driver** (planning + review) | top-level `driver = "<provider name>"` | `grok` if that provider is enabled, else the first enabled `[[provider]]` |
 | **Class list** (tasks that carry the label) | `[labels.<name>] providers`, `strict`, `priority` | global `[[provider]]` order; `strict` false; priority 0 |
 | **Workers** (no class list) | `[[provider]]` order + `enabled` | first available provider in order |
-| **Telegram assistant** (free-text chat) | `[telegram.assistant] providers` (ordered list), else `provider` | first available provider in order (it does **not** use `driver` or a class list) |
+| **Telegram assistant** (free-text chat) | `[telegram.assistant] providers` (ordered list), else `provider` | every `[[provider]]`, Grok Build (`kind = "grok"`) first, then file order; the first that is not busy, cooling or limited (it does **not** use `driver` or a class list) |
 | **TUI / ask** (bare `atr` / `atr tui` / `atr ask`) | session pin, then `--provider`, then `[tui] providers`, after any class list | first available provider in order (it does **not** use `driver`) |
 
 The model is always per provider: `[[provider]] model` (empty = the CLI's own
@@ -2027,7 +2045,7 @@ kind = "grok"
 
 [telegram.assistant]
 enabled = true
-provider = "grok"            # optional; empty = first available in order
+provider = "grok"            # optional; empty (and no providers) = grok-kind first, then file order
 # providers = ["grok", "codex", "claude"]  # optional ordered list; wins over provider
 
 # Optional TUI / ask order (bare `atr` / `atr tui` / `atr ask`). Empty = global [[provider]]

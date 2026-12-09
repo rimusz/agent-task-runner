@@ -109,6 +109,9 @@ pub(super) fn resolve_host_dir(host_dir: &str, mini_dir: &str) -> String {
 pub(super) fn default_assistant_timeout() -> String {
     "10m".into()
 }
+pub(super) fn default_assistant_session_max_idle() -> String {
+    "1h".into()
+}
 pub(super) fn default_true() -> bool {
     true
 }

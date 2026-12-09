@@ -412,7 +412,35 @@ A leading em/en dash on a flag token is normalized to `--`.
 `/assistant <provider>` writes `telegram.assistant.{chat}` in the state
 db; `/assistant` shows it. When the hint is set, `pick_provider` skips
 `telegram.assistant.providers` so the mention or chat pin wins. Config
-`telegram.assistant.provider` stays empty by default (first available).
+`telegram.assistant.provider` and `providers` stay empty by default: then
+the chat uses every `[[provider]]` with Grok Build (`kind = "grok"`) first and
+the rest in file order, skipping a provider that is busy, cooling or limited
+(`Config::assistant_order`, #381).
+
+Assistant turn rules (#381, `src/telegram/turn.rs`):
+
+- **No empty success.** A chat run whose CLI exits 0 without answer text
+  (no grok `text` delta after its last tool step, no `result` text) ends
+  `empty_reply`, never `success`. The session that answered nothing is
+  dropped. A resumed session is retried once on a fresh session of the same
+  provider; a fresh one fails over to the next provider; with none left the
+  task is `failed` and the chat gets `assistant gave an empty answer. Try
+  again, or /new for a fresh chat.` The reply text is never the run's outcome
+  word (it once was a bare `success`).
+- **Stale sessions start fresh.** Before a chat turn resumes its stored CLI
+  session, atr checks the time since that session's last run (or warm ping)
+  against `[telegram.assistant] session_max_idle` (default `1h`) and the
+  session's last stable prefix hash against the current one. Either one
+  stale: the session is dropped (log `assistant session is stale; starting a
+  fresh one with a short chat summary`, with the reason) and the fresh
+  session gets `## Earlier in this chat`: the last few answered turns, one
+  line each. A provider switch gets the same summary instead of a worktree
+  brief.
+- **Requeued turns.** A turn that fails over, retries, or waits for a
+  provider (limit, empty answer, unavailable) is queued again: the chat gets
+  one line such as `grok hit a usage limit; trying again…`, the "thinking"
+  message stays, and the next run delivers the answer. The reply footer names
+  the provider that answered.
 
 Telegram-originated runs (and the host dir) get `[telegram.deny]` when
 the CLI command is built: grok `--deny`, claude

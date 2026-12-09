@@ -983,6 +983,11 @@ kind = "claude"
     assert!(!cfg.telegram.assistant.enabled);
     assert!(cfg.telegram.assistant.provider.is_empty());
     assert_eq!(cfg.telegram.assistant.timeout, Duration::from_secs(600));
+    assert_eq!(
+        cfg.telegram.assistant.session_max_idle,
+        Duration::from_secs(3600)
+    );
+    assert_eq!(cfg.assistant_order(), vec!["claude".to_string()]);
     assert_eq!(cfg.telegram.host_dir, "~/atr-ops");
     assert!(!cfg.telegram.deny.wrapper);
     assert!(cfg.telegram.deny.rules.is_empty());
@@ -997,12 +1002,16 @@ allowed_chat_ids = [42]
 enabled = true
 provider = "claude"
 timeout = "2m"
+session_max_idle = "0"
 [[provider]]
 name = "claude"
 kind = "claude"
 "#,
     )
     .unwrap();
+    assert_eq!(cfg.telegram.assistant.session_max_idle, Duration::ZERO);
+    // A single `provider` pin keeps its own path: no default order.
+    assert!(cfg.assistant_order().is_empty());
     assert!(cfg.telegram.assistant.enabled);
     assert_eq!(cfg.telegram.assistant.provider, "claude");
     assert_eq!(cfg.telegram.assistant.timeout, Duration::from_secs(120));
@@ -1300,7 +1309,10 @@ kind = "codex"
         assert_eq!(ast.display(), "grok > codex > claude");
         let cfg = parse_config_toml(PROVIDERS).unwrap();
         assert!(cfg.telegram.assistant.providers.is_empty());
-        assert_eq!(cfg.telegram.assistant.display(), "first available");
+        assert_eq!(
+            cfg.telegram.assistant.display(),
+            "first available (grok first)"
+        );
     }
 
     #[test]
