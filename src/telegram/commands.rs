@@ -21,6 +21,24 @@ pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
         .filter(|t| *t > 0)
 }
 
+/// With `[slack] word_commands`, a DM that starts with `drain`, `undrain`
+/// or `workers` is the same command as the slash form.
+fn slack_word_command(shared: &Shared, text: &str) -> String {
+    if text.starts_with('/') || !shared.config.read().unwrap().slack.word_commands {
+        return text.to_string();
+    }
+    let cmd = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(cmd.as_str(), "drain" | "undrain" | "workers") {
+        format!("/{text}")
+    } else {
+        text.to_string()
+    }
+}
+
 /// Handle one Slack DM message through the shared Telegram/agent core.
 pub(crate) fn handle_slack_message(
     shared: &Shared,
@@ -28,7 +46,7 @@ pub(crate) fn handle_slack_message(
     text: &str,
 ) -> Result<Vec<Outgoing>> {
     let chat = crate::slack::slack_chat_id(channel);
-    let text = text.trim();
+    let text = slack_word_command(shared, text.trim());
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -36,7 +54,7 @@ pub(crate) fn handle_slack_message(
         Transport::Slack {
             channel: channel.to_string(),
         },
-        || dispatch_message(shared, chat, text, None),
+        || dispatch_message(shared, chat, &text, None),
     ))
 }
 
@@ -512,6 +530,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             )
         }
         "/workers" => super::hub_cmds::workers(shared, chat),
+        "/drain" => super::hub_cmds::drain_word(shared, chat, true, &mut parts),
+        "/undrain" => super::hub_cmds::drain_word(shared, chat, false, &mut parts),
         "/worker" => super::hub_cmds::handle_worker(shared, chat, &mut parts),
         "/hub" if parts.clone().next().is_some() => {
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
@@ -1022,7 +1042,7 @@ const HELP_CARD: &str = "\
 📊 <b>Ops</b>
 • /status — today's overview · /tasks — task list
 • /usage — quotas &amp; spend · /hosts — hub &amp; workers
-• /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
+• /workers · /drain &lt;worker&gt; [--cancel] · /undrain &lt;worker&gt; · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
 • /doctor — health checks";
 

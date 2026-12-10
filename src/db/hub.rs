@@ -162,6 +162,17 @@ impl Db {
         Ok(rows)
     }
 
+    /// Ask the hub to move this worker's lanes that have not started yet.
+    /// A lane that already has a task is left for cancel-and-fail to move.
+    pub fn hub_mark_reassign_worker(&self, worker: &str) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE hub_lanes SET detail = ?2, tries = 0, updated = ?3
+             WHERE worker = ?1 AND state = 'assigned' AND intake != '' AND task_key = ''",
+            params![worker, HUB_REASSIGN_MARK, now_rfc3339()],
+        )?)
+    }
+
     /// Ask the hub to move every still-assigned lane of an issue to another
     /// worker on its next outcome poll (`/hub reassign`). Returns the rows marked.
     pub fn hub_request_reassign(&self, repo: &str, issue: i64) -> Result<usize> {

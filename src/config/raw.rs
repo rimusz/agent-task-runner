@@ -517,6 +517,9 @@ pub struct RawSlack {
     /// Override Slack Web API base URL (tests). Empty = `https://slack.com/api`.
     #[serde(default)]
     pub api_base: String,
+    /// `drain macbook` in a DM is `/drain macbook`. Off by default.
+    #[serde(default)]
+    pub word_commands: bool,
     #[serde(default)]
     pub alerts: RawSlackAlerts,
 }
@@ -533,6 +536,7 @@ impl Default for RawSlack {
             daily_summary: String::new(),
             api_base: String::new(),
             alerts: RawSlackAlerts::default(),
+            word_commands: false,
         }
     }
 }

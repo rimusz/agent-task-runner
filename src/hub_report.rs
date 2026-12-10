@@ -24,11 +24,69 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
+
+/// Task keys a chat `/drain --cancel` asked this worker to stop.
+struct CancelItem {
+    worker: String,
+    key: String,
+    /// Included in a reply at least once. Dropped once it is no longer running.
+    sent: bool,
+}
+
+static CANCEL_QUEUE: Mutex<Vec<CancelItem>> = Mutex::new(Vec::new());
+
+/// Remember task keys to cancel on `worker`. The next report reply lists them
+/// until a later heartbeat no longer has them in `running`.
+pub(crate) fn queue_worker_cancels(worker: &str, keys: &[String]) {
+    let mut q = CANCEL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    for key in keys {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if q.iter().any(|i| i.worker == worker && i.key == key) {
+            continue;
+        }
+        q.push(CancelItem {
+            worker: worker.to_string(),
+            key: key.to_string(),
+            sent: false,
+        });
+    }
+}
+
+/// Keys to put on this worker's report reply. A key already sent leaves the
+/// queue when `running` no longer names it.
+fn cancels_for_reply(worker: &str, running: &[String]) -> Vec<String> {
+    let mut q = CANCEL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.retain(|i| !(i.worker == worker && i.sent && !running.iter().any(|r| r == &i.key)));
+    let mut out = Vec::new();
+    for i in q.iter_mut().filter(|i| i.worker == worker) {
+        out.push(i.key.clone());
+        i.sent = true;
+    }
+    out
+}
+
+fn apply_hub_cancel(shared: &Shared, reply: &Value) {
+    let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
+        return;
+    };
+    for key in keys {
+        let Some(key) = key.as_str().map(str::trim).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        match shared.cancel(key, true) {
+            Ok(()) => tracing::info!(task = key, "hub asked this worker to cancel the task"),
+            Err(e) => tracing::warn!(task = key, "hub cancel: {e:#}"),
+        }
+    }
+}
 
 /// The hub route workers POST to.
 pub const ROUTE: &str = "/hub/report";
@@ -444,6 +502,7 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
+                apply_hub_cancel(shared, reply);
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -780,7 +839,9 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "poll": poll,
             "open_lanes": open_lanes,
             // So the worker's own page can say it is draining (#242).
-            "drain": worker.drain,
+            // `hold` is the operator hold; a window does not clear it.
+            "drain": worker.held(),
+            "cancel": cancels_for_reply(&worker.name, &beat.running),
         }),
     }
 }

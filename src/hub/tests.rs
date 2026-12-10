@@ -2241,6 +2241,39 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
 }
 
 #[test]
+fn hold_blocks_inside_the_window_and_the_weekend_uses_utc() {
+    let held = worker(
+        "laptop",
+        "hold = true\ndaytime_only = true\nwindow = \"11:00-19:00\"\ntimezone = \"Europe/Vilnius\"\nweekends = false",
+    );
+    let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let sat: jiff::Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
+    let hm = held.zone_hm(sat, &tz);
+    assert!(
+        matches!(view_for_at(&held, Some(&status(&[], vec![])), &[], hm, Some(sat)).avail, Avail::Blocked(ref s) if s == "draining"),
+        "a hold stays even inside the window"
+    );
+    let mut open = held.clone();
+    open.hold = false;
+    open.drain = false;
+    assert!(
+        matches!(view_for_at(&open, Some(&status(&[], vec![])), &[], hm, Some(sat)).avail, Avail::Blocked(ref s) if s == "weekend off")
+    );
+    let early: jiff::Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+    let hm = open.zone_hm(early, &tz);
+    assert_eq!(hm, (10, 0), "10:00 in Europe/Vilnius (UTC+2 in December)");
+    assert!(
+        matches!(view_for_at(&open, Some(&status(&[], vec![])), &[], hm, Some(early)).avail, Avail::Blocked(ref s) if s == "outside its daytime window")
+    );
+    let noon: jiff::Timestamp = "2026-12-10T10:00:00Z".parse().unwrap();
+    let hm = open.zone_hm(noon, &tz);
+    assert_eq!(
+        view_for_at(&open, Some(&status(&[], vec![])), &[], hm, Some(noon)).avail,
+        Avail::Free
+    );
+}
+
+#[test]
 fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
     let w = worker(
         "m1",

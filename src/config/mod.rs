@@ -288,6 +288,8 @@ pub struct SlackConfig {
     pub daily_summary: String,
     pub api_base: String,
     pub alerts: SlackAlertsConfig,
+    /// Treat a DM that starts with `drain`, `undrain` or `workers` as that command.
+    pub word_commands: bool,
 }
 
 impl Default for SlackConfig {
@@ -302,6 +304,7 @@ impl Default for SlackConfig {
             daily_summary: String::new(),
             api_base: String::new(),
             alerts: SlackAlertsConfig::default(),
+            word_commands: false,
         }
     }
 }
@@ -1517,6 +1520,7 @@ impl Config {
                         channel: s.alerts.channel.trim().to_string(),
                         mode: TelegramAlerts::parse_in(&s.alerts.mode, "slack.alerts.mode")?,
                     },
+                    word_commands: s.word_commands,
                 }
             },
             handoff: HandoffConfig {

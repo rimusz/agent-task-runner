@@ -457,6 +457,18 @@ pub fn view_for(
     hub_lanes: &[HubLane],
     hm: (u32, u32),
 ) -> WorkerView {
+    view_for_at(w, status, hub_lanes, hm, None)
+}
+
+/// [`view_for`] plus the clock. `now` applies `weekends = false`
+/// (Saturday and Sunday, UTC). `hm` is already in the worker's zone.
+pub fn view_for_at(
+    w: &WorkerEntry,
+    status: Option<&Value>,
+    hub_lanes: &[HubLane],
+    hm: (u32, u32),
+    now: Option<jiff::Timestamp>,
+) -> WorkerView {
     let blocked = |why: &str| WorkerView {
         avail: Avail::Blocked(why.into()),
         ios: false,
@@ -466,8 +478,11 @@ pub fn view_for(
     if !w.enabled {
         return blocked("disabled");
     }
-    if w.drain {
+    if w.held() {
         return blocked("draining");
+    }
+    if now.is_some_and(|t| w.weekend_off(t)) {
+        return blocked("weekend off");
     }
     if !w.in_window(hm) {
         return blocked("outside its daytime window");

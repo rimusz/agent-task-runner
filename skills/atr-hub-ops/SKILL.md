@@ -33,6 +33,8 @@ For an agent maintaining an installed atr hub and its workers. Full guide: `docs
 atr worker list [--json]
 atr worker add --name <n> --status-url <https url>     # checks /status first
 atr worker drain --name <n> | undrain --name <n>
+# <n> may be a [[worker]] alias. This sets hold; a daytime window does not clear it.
+# Hub chat (owner allow-list only): /drain <n> [--cancel] and /undrain <n>
 atr worker remove --name <n>
 atr hub cycles [--all] [--json]
 atr hub reset <repo>#<n>

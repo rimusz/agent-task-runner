@@ -151,7 +151,7 @@ atr worker add --name m1 --status-url https://m1.example.ts.net/status
 atr worker add --name rsmbp --status-url https://rs.example.ts.net/status --daytime-only --window 09:00-18:00
 atr worker add --name mini --local
 atr worker remove --name m1
-atr worker drain --name m1      # no new lanes; in-flight finish
+atr worker drain --name m1      # no new lanes; in-flight finish. Name or alias. Sets hold until undrain
 atr worker undrain --name m1
 atr hub cycles [--all] [--json]
 atr hub reset <repo>#<n>

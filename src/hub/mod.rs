@@ -20,8 +20,8 @@ pub(crate) use policy::is_proof_key;
 pub use policy::{
     cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_kind,
     lane_outcome_since, parse_proof_lane_key, pick_other, proof_lane_sha_token, verdict, view_for,
-    wake_message, watch_gap, Avail, Decision, LaneGap, LaneOutcome, Pick, ProofLaneKey, WorkerView,
-    NOTHING_DELIVERED,
+    view_for_at, wake_message, watch_gap, Avail, Decision, LaneGap, LaneOutcome, Pick,
+    ProofLaneKey, WorkerView, NOTHING_DELIVERED,
 };
 use policy::{
     issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, status_repo_names,
@@ -198,16 +198,18 @@ impl Hub<'_> {
 
     fn views(&self, statuses: &Statuses) -> Result<(Vec<&WorkerEntry>, Vec<WorkerView>)> {
         let active = self.db.hub_active_lanes()?;
-        let hm = self.env.act.now_hm();
+        let now = jiff::Timestamp::now();
+        let tz = &self.cfg.display_timezone;
         let ws = self.workers();
         let views = ws
             .iter()
             .map(|w| {
-                view_for(
+                view_for_at(
                     w,
                     statuses.get(&w.name).and_then(|s| s.as_ref()),
                     &active,
-                    hm,
+                    w.zone_hm(now, tz),
+                    Some(now),
                 )
             })
             .collect();
@@ -1823,14 +1825,13 @@ impl Hub<'_> {
             return Ok(());
         }
 
-        let local = self
-            .cfg
-            .workers
-            .iter()
-            .find(|w| w.name == lane.worker)
-            .is_some_and(|w| w.local);
+        let worker = self.cfg.workers.iter().find(|w| w.name == lane.worker);
+        let local = worker.is_some_and(|w| w.local);
+        // A drained or held worker must not be asked to run the lane again.
+        // Move it when another worker may take the repo.
+        let held_out = worker.is_some_and(|w| w.held());
         if !observed && self.cfg.hub.retry_once && lane.tries == 0 {
-            if local && !lane.task_key.is_empty() {
+            if local && !held_out && !lane.task_key.is_empty() {
                 match self.env.act.retry_local(&lane.task_key) {
                     Ok(()) => {
                         lane.tries = 1;
@@ -1840,7 +1841,7 @@ impl Hub<'_> {
                     }
                     Err(e) => tracing::warn!(task = %lane.task_key, "hub retry failed: {e:#}"),
                 }
-            } else if !local {
+            } else if !local || held_out {
                 if let Some((to, to_label, route_reason)) = self.move_target(&lane, statuses)? {
                     let prev_worker = lane.worker.clone();
                     let prev_label = lane.label.clone();

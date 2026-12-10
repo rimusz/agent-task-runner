@@ -131,7 +131,10 @@ The last row is how long launchd lets a stopping service take before it kills it
 | `[hub.router] spark_provider` | `"spark"` | Free Spark DeepSeek provider promoted first for `easy` / monitoring tasks. |
 | `[hub.router] quota_threshold` | `0.90` | Fallback per-window quota skip threshold (`0..=1`) when a provider does not set `skip_at`. |
 | `[hub.router.tiers]` | `easy = ["spark"]` | Optional `easy` / `normal` / `hard` preferred provider lists (reorders only within the class list). |
-| `[[worker]] drain` | `false` | No new lanes; in-flight lanes still finish. |
+| `[[worker]] drain` / `hold` | `false` | No new lanes; in-flight lanes still finish. `hold` is the operator hold from `atr worker drain` or `/drain`. A `daytime_only` window and `weekends = false` do not clear it. |
+| `[[worker]] aliases` | empty | Extra names for drain and undrain (`macbook`). |
+| `[[worker]] timezone` | empty | IANA zone for `window`. Empty uses `display_timezone`. |
+| `[[worker]] weekends` | `true` | `false`: no new lanes on Saturday and Sunday (UTC). |
 | `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
 | `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
 | `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
@@ -320,9 +323,11 @@ A worker's task that stays `queued` with `waiting for a worktree slot: held by <
 
 | Command | Does | Confirm |
 |---|---|---|
-| `/workers` | `atr worker list` view | no |
+| `/workers` | `atr worker list` view, including a drained or held worker | no |
+| `/drain <worker> [--cancel]` | hold that worker (name or `aliases`). In-flight lanes finish. `--cancel` stops them and the hub moves a lane when another worker may take the repo | no |
+| `/undrain <worker>` | clear the hold | no |
 | `/worker add <name> <status_url>` | check `/status`, then add | yes |
-| `/worker drain <name>` / `undrain <name>` | drain or resume | yes |
+| `/worker drain <name>` / `undrain <name>` | same hold, after Confirm | yes |
 | `/worker remove <name>` | delete the entry | yes |
 | `/hub` (or `/hosts`) | hub and worker overview | no |
 | `/status` | today's local tasks plus **Other hosts** (remote workers' running/waiting/held/needs-you tasks with links, or `unreachable`) | no |
@@ -334,6 +339,8 @@ A worker's task that stays `queued` with `waiting for a worktree slot: held by <
 | `/config class set <label> <providers> [strict\|loose]` / `class remove <label>` | edit a shared class list on the hub | yes |
 | `/config repo add <owner/repo> <path> [name]` / `repo remove <name>` / `repo notify <name> <agent\|none>` | edit the shared repo list on the hub | yes |
 | `/config pull` | on a worker: pull the hub's lists now | no |
+
+Only the hub answers `/drain`, `/undrain` and `/workers`. A worker process says those run on the hub. Slack uses the same commands (a slash command, or a direct message that starts with `drain`, `undrain` or `workers` when `[slack] word_commands` is true). The sender must be on the owner allow-list. The hub reloads its config as part of the reply. `--cancel` puts the task keys on the hub's next report reply; that worker cancels them. Lanes that have not started are marked for a move on the next hub pass.
 
 ### Upgrade order
 

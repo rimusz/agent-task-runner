@@ -3643,6 +3643,107 @@ fn worker_drain_needs_confirm_then_edits_config_and_undrain_reverts() {
 }
 
 #[test]
+fn slash_drain_holds_the_worker_and_names_in_flight_lanes() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let extra = r#"
+[hub]
+enabled = true
+[[worker]]
+name = "m1"
+aliases = ["macbook"]
+status_url = "https://m1.example.ts.net/status"
+[[worker]]
+name = "mini"
+local = true
+"#;
+    let shared = harness_shared_with(extra);
+    shared
+        .db
+        .hub_replace_issue(
+            "acme/app",
+            12,
+            &[crate::db::HubLane {
+                repo: "acme/app".into(),
+                issue: 12,
+                lane: String::new(),
+                intake: "atr:code".into(),
+                kind: "coding".into(),
+                worker: "m1".into(),
+                label: "atr:m1".into(),
+                state: "assigned".into(),
+                task_key: "atr-12".into(),
+                ..crate::db::HubLane::default()
+            }],
+        )
+        .unwrap();
+    let o = handle_update(&shared, &tg_msg("/drain macbook"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("draining m1"), "{}", o.text);
+    assert!(o.text.contains("acme/app#12"), "{}", o.text);
+    assert!(o.text.contains("atr-12"), "{}", o.text);
+    assert!(o.markup.is_none(), "no confirm card");
+    let w = shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .find(|w| w.name == "m1")
+        .unwrap()
+        .clone();
+    assert!(w.hold && w.drain);
+    let o = handle_update(&shared, &tg_msg("/undrain macbook"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("takes new lanes"), "{}", o.text);
+    assert!(!shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .any(|w| w.hold || w.drain));
+    shared.role.set(crate::app::Role::Worker).unwrap();
+    let o = handle_update(&shared, &tg_msg("/drain m1"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("run on the hub"), "{}", o.text);
+}
+
+#[test]
+fn slack_word_drain_is_the_slash_command_when_enabled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let extra = r#"
+[slack]
+word_commands = true
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+aliases = ["mini-box"]
+"#;
+    let shared = harness_shared_with(extra);
+    let outs = handle_slack_message(&shared, "D123", "drain mini-box").unwrap();
+    assert!(outs[0].text.contains("draining mini"), "{}", outs[0].text);
+    let ignored = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+"#,
+    );
+    let outs = handle_slack_message(&ignored, "D123", "drain mini").unwrap();
+    assert!(
+        outs.is_empty() || !outs[0].text.contains("draining"),
+        "word commands stay off unless [slack] word_commands is set: {outs:?}"
+    );
+}
+
+#[test]
 fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(HUB_EXTRA);

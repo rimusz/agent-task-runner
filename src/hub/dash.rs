@@ -7,7 +7,8 @@
 //! heartbeat" on a card is the last time that worker's `/status` answered.
 
 use super::placement::compute_from_status;
-use super::policy::{view_for, Avail};
+use super::policy::Avail;
+use super::view_for_at;
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::{HubEvent, HubLane};
@@ -679,14 +680,14 @@ fn worker_card(
     lists_version: Option<&str>,
     problems: &mut Vec<Problem>,
 ) -> Value {
-    let hm = when.tz.hm(when.now);
+    let hm = w.zone_hm(when.now, when.tz);
     let st = snap.status.as_ref();
-    let view = view_for(w, st, active, hm);
+    let view = view_for_at(w, st, active, hm, Some(when.now));
     let last = snap.ok_at.map(|t| when.ago(t));
     // (state, word, level, note)
     let (state, word, level, note): (&str, &str, &str, String) = if !w.enabled {
         ("off", "Off", "muted", "turned off in the hub's list".into())
-    } else if !w.in_window(hm) {
+    } else if st.is_none() && (w.weekend_off(when.now) || !w.in_window(hm)) {
         (
             "resting",
             "Resting",
@@ -713,12 +714,33 @@ fn worker_card(
             },
         });
         ("down", "Down", "fail", note)
-    } else if w.drain {
+    } else if w.held() {
         (
             "draining",
             "Draining",
             "info",
             "finishing its work; gets nothing new".into(),
+        )
+    } else if w.weekend_off(when.now) {
+        (
+            "resting",
+            "Resting",
+            "muted",
+            "weekend off (Saturday and Sunday, UTC)".into(),
+        )
+    } else if !w.in_window(hm) {
+        (
+            "resting",
+            "Resting",
+            "muted",
+            format!(
+                "outside its working hours ({})",
+                if w.window_raw.is_empty() {
+                    "08:00-20:00"
+                } else {
+                    w.window_raw.as_str()
+                }
+            ),
         )
     } else {
         match &view.avail {
