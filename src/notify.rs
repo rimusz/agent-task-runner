@@ -326,25 +326,66 @@ pub fn configured(cfg: &TelegramConfig) -> bool {
     }
 }
 
-/// Kind of a `needs_attention` outcome, read from its notify body (#424).
-/// Same split as the Telegram card. `[notify] human_classes` names these.
+/// Kind of a `needs_attention` outcome (#424). `[notify] human_classes`
+/// names these. Read from the reason line only (the first non-empty line of
+/// the notify body or stored result), by the markers atr itself writes there:
+/// a report quotes model text on later lines, and a word in that text must
+/// never change the class.
 pub fn needs_attention_class(body: &str) -> &'static str {
-    if body.contains("tests_modified") {
-        "tests_modified"
-    } else if body.contains("run wall-clock cap exceeded") {
-        "cap_exhausted"
-    } else if body.contains("verify failed") {
-        "verify_failed"
-    } else if body.contains("(review)") {
-        "review"
-    } else if body.trim_start().starts_with("NO-OP") {
-        "no_op"
-    } else if body.contains("check-only") {
-        "check_only_modified"
-    } else if body.contains("nothing delivered") {
-        "nothing_delivered"
-    } else {
-        "other"
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.starts_with("NO-OP ") {
+        return "no_op";
+    }
+    if line.starts_with("check-only task modified files") {
+        return "check_only_modified";
+    }
+    if line.starts_with(crate::hub::NOTHING_DELIVERED) {
+        return "nothing_delivered";
+    }
+    // The stored result of a cap park, and the `CapReached` body that parks.
+    if line.starts_with("run wall-clock cap exceeded") || is_cap_park(line) {
+        return "cap_exhausted";
+    }
+    // `needs_attention <key> (<reason>)`, written by the scheduler.
+    if let Some(rest) = line.strip_prefix("needs_attention ") {
+        if let Some((_, reason)) = rest.split_once(" (") {
+            let reason = reason.strip_suffix(')').unwrap_or(reason);
+            if reason == "tests_modified" {
+                return "tests_modified";
+            }
+            if reason == "verify failed" {
+                return "verify_failed";
+            }
+            if reason == "review" {
+                return "review";
+            }
+            if reason.starts_with(crate::hub::NOTHING_DELIVERED) {
+                return "nothing_delivered";
+            }
+        }
+    }
+    "other"
+}
+
+/// `cap reached <key>, … marking needs_attention`: the `CapReached` event of
+/// a wall-clock cap that parks the task (not the overflow to the next
+/// provider, not a same-session resume).
+fn is_cap_park(line: &str) -> bool {
+    line.starts_with("cap reached ") && line.ends_with("marking needs_attention")
+}
+
+/// True for an event that leaves a task in `needs_attention`: the event
+/// itself, or a wall-clock cap that parks the task (`CapReached`). Both take
+/// the same owner / human decision (#424).
+pub fn is_attention(event: Event, body: &str) -> bool {
+    match event {
+        Event::NeedsAttention => true,
+        Event::CapReached => body.lines().next().is_some_and(|l| is_cap_park(l.trim())),
+        _ => false,
     }
 }
 
@@ -514,16 +555,21 @@ pub fn left_to_hub(cfg: &Config, event: Event, body: &str, task: Option<&Task>) 
 /// Owner agent a `needs_attention` task is sent back to (#424): the repo's
 /// `[[repo]] owner`, unless the class is in `[notify] human_classes`. `None`
 /// keeps today's routing.
+///
+/// `repo` is what the task row stores (its checkout path; a GitHub slug or
+/// `[[repo]] name` works too), `key` the task key (a `<repo name>-…` key
+/// finds the repo when the row has none).
 pub fn needs_attention_owner(
     cfg: &Config,
     event: Event,
     body: &str,
     repo: Option<&str>,
+    key: &str,
 ) -> Option<String> {
-    if event != Event::NeedsAttention || is_human_class(cfg, body) {
+    if !is_attention(event, body) || is_human_class(cfg, body) {
         return None;
     }
-    cfg.repo_owner(repo?)
+    cfg.repo_owner_for(repo, key)
 }
 
 #[cfg(test)]

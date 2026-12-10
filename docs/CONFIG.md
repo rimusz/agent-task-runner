@@ -1978,15 +1978,22 @@ Owner for one event: a task-level owner if the task carries one, else the
 first `[labels.<name>] notify_agent` in the task's label list, else
 `default_agent`. A `needs_attention` event of a repo with `[[repo]] owner`
 goes to that owner instead (once, on this same sink), and its message adds
-`owner=<agent>` and `class=<class>`. Classes: `tests_modified`,
-`cap_exhausted`, `verify_failed`, `review`, `no_op`, `check_only_modified`,
-`nothing_delivered`, `other`. A class listed in `[notify] human_classes`
-keeps the usual route above. Both keys are empty by default, so nothing
-changes until you set them:
+`owner=<agent>` and `class=<class>`. The repo is found from the task's
+checkout path (what the task row stores), its GitHub slug or `[[repo]] name`,
+else the `<name>-` prefix of the task key. A wall-clock cap that parks the
+task (the `cap_reached` event that ends with `marking needs_attention`) takes
+the same decision as class `cap_exhausted`; the overflow to the next provider
+does not. Classes: `tests_modified`, `cap_exhausted`, `verify_failed`,
+`review`, `no_op`, `check_only_modified`, `nothing_delivered`, `other`. The
+class is read from the reason line atr writes (the first line), never from
+model text quoted after it. A class listed in `[notify] human_classes`
+keeps the usual route above; a name that is not one of these classes matches
+nothing. Both keys are empty by default, so nothing changes until you set
+them:
 
 ```toml
 [notify]
-human_classes = []             # e.g. ["tests_modified"]; any class name
+human_classes = []             # e.g. ["tests_modified"]; one of the classes above
 
 [[repo]]
 name = "app"
