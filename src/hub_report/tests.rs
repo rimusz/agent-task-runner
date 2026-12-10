@@ -746,6 +746,131 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     assert_eq!(link().drain, None);
 }
 
+/// #418: the worker keeps the hub's version from the answer and shows it in
+/// `/status`, `atr status` and `atr doctor`; a mismatch is flagged.
+#[test]
+fn the_worker_keeps_the_hub_version_and_flags_a_mismatch() {
+    let d = tempfile::tempdir().unwrap();
+    let w = shared_with(
+        d.path(),
+        "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+    );
+    let cfg = w.config.read().unwrap().clone();
+    let link = || delivery(&cfg, &w.db).unwrap();
+    let doctor = || {
+        doctor_findings(&cfg, &w.db, Timestamp::now())
+            .into_iter()
+            .find(|f| f.0 == "hub version")
+    };
+    let own = crate::VERSION.split_whitespace().next().unwrap();
+    let (major, rest) = own.split_once('.').unwrap();
+    let newer = format!("{}.{rest} (abc1234)", major.parse::<u64>().unwrap() + 1);
+    let older = "0.0.1 (abc1234)";
+    let mut rep = Reporter::default();
+    let tgt = target(&cfg).unwrap();
+    rep.step(&w, &cfg, &tgt).unwrap();
+
+    // A hub from before the field: nothing known, no doctor line.
+    rep.settle(&w, 0, &Ok(json!({"ok": true})));
+    assert_eq!(link().hub_version, "");
+    assert!(doctor().is_none());
+    assert!(w.status_json()["hub_report"]["version_skew"].is_null());
+
+    // The hub runs the same release (another build): ok, no skew.
+    let same = format!("{own} (fff0000)");
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": same})));
+    assert_eq!(link().hub_version, same);
+    let f = doctor().unwrap();
+    assert!(f.1, "{f:?}");
+    assert_eq!(f.2, format!("this atr {own}, hub atr {own}"));
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["hub_version"], same.as_str());
+    assert!(st["hub_report"]["version_skew"].is_null());
+    assert!(
+        status_lines(&st)[0].ends_with(&format!("; hub atr {own}")),
+        "{:?}",
+        status_lines(&st)
+    );
+
+    // The hub is newer: this worker is behind.
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": newer})));
+    let f = doctor().unwrap();
+    assert!(!f.1, "{f:?}");
+    assert!(f.2.contains("is behind the hub"), "{f:?}");
+    let short = newer.split_whitespace().next().unwrap();
+    assert!(
+        f.3.as_deref()
+            .unwrap()
+            .contains(&format!("atr upgrade {short}")),
+        "{f:?}"
+    );
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["version_skew"], "behind");
+    assert!(
+        status_lines(&st)[0].ends_with(&format!("; hub atr {short} (this atr is behind)")),
+        "{:?}",
+        status_lines(&st)
+    );
+
+    // The hub is older: this worker is ahead, never told to go down.
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": older})));
+    let f = doctor().unwrap();
+    assert!(!f.1 && f.2.contains("is ahead of the hub"), "{f:?}");
+    assert!(
+        !f.3.as_deref().unwrap().contains("atr upgrade 0.0.1"),
+        "{f:?}"
+    );
+    assert_eq!(w.status_json()["hub_report"]["version_skew"], "ahead");
+
+    // Control characters from the hub do not reach a status line.
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "hub_version": "0.1.1\nforged"})),
+    );
+    assert_eq!(link().hub_version, "0.1.1?forged");
+
+    // A record written before the field still loads.
+    let old: Link = serde_json::from_str(r#"{"target": "t", "worker": "m1"}"#).unwrap();
+    assert_eq!(old.hub_version, "");
+}
+
+/// #418: on the hub, `atr status` names each worker's atr release and says
+/// when it is not the hub's.
+#[test]
+fn hub_status_names_each_worker_version_and_its_skew() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            version: "0.0.1 (abc1234)".into(),
+            interval_secs: 30,
+            ..Report::default()
+        },
+    );
+    let st = hub.status_json();
+    let lines = status_lines(&st).join("\n");
+    assert!(
+        lines.contains("m1 heartbeat ") && lines.contains("s ago, atr 0.0.1 (behind the hub)"),
+        "{lines}"
+    );
+    receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            version: crate::VERSION.into(),
+            interval_secs: 30,
+            ..Report::default()
+        },
+    );
+    let lines = status_lines(&hub.status_json()).join("\n");
+    let own = crate::VERSION.split_whitespace().next().unwrap();
+    assert!(lines.contains(&format!("s ago, atr {own}")), "{lines}");
+    assert!(!lines.contains("the hub)"), "{lines}");
+}
+
 /// Everything `f` logs on this thread, one line per event, `DEBUG` and up.
 fn capture_logs(f: impl FnOnce()) -> String {
     use std::io::Write;
