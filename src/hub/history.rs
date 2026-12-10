@@ -67,9 +67,10 @@ impl HistoryCache {
     }
 }
 
-/// What the usage section covers (#338): `?period=` on `/hub.json`, the same
-/// words as the machine dashboard's period (`24h`, `7d`, `30d`, `month`,
-/// `custom` with `from` and `to`).
+/// What the usage section covers (#338): `?period=` on `/hub.json`: `24h`,
+/// `7d`, `30d`, or `custom` with `from` and `to`. `month` was a choice until
+/// the picker lost it and is read as `30d`, so an old page or a bookmark still
+/// gets an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Range {
     /// The last N hours, one bucket per UTC hour, read live from the workers.
@@ -91,7 +92,8 @@ pub const HOURLY_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Range {
     /// `?period=` (and `from`/`to` for `custom`) of a `/hub.json` request.
-    /// No period is the last 30 days; a bad one is an error the page shows.
+    /// No period is the last 24 hours (#390: the page opens on it); a bad one
+    /// is an error the page shows.
     pub fn from_query(query: Option<&str>, now: Timestamp) -> Result<Range> {
         let (mut period, mut from, mut to) = (None, None, None);
         for part in query.unwrap_or("").split('&') {
@@ -105,19 +107,20 @@ impl Range {
                 _ => {}
             }
         }
-        let period = period.unwrap_or_else(|| "30d".to_string());
+        let period = period.unwrap_or_else(|| "24h".to_string());
         if period == "24h" {
             return Ok(Range::Hours(HOURS));
         }
         let utc = crate::tz::DisplayTz::parse("UTC")?;
         let today = crate::usage::parse_ymd(&utc.day(now))?;
         let (p, word) = match period.as_str() {
-            "7d" | "30d" | "month" => (crate::usage::parse_period(&period)?, period.clone()),
+            "7d" | "30d" => (crate::usage::parse_period(&period)?, period.clone()),
+            "month" => (crate::usage::parse_period("30d")?, "30d".to_string()),
             "custom" => {
                 let p = crate::usage::resolve(None, 0, from.as_deref(), to.as_deref())?;
                 (p, "custom".to_string())
             }
-            other => anyhow::bail!("unknown period {other:?} (24h, 7d, 30d, month or custom)"),
+            other => anyhow::bail!("unknown period {other:?} (24h, 7d, 30d or custom)"),
         };
         let (from, to) = p.range(&utc, now)?;
         let to = to.min(today);
@@ -165,11 +168,10 @@ impl Range {
         t >= from && to.is_none_or(|end| t < end)
     }
 
-    /// The short form a tab or a total says: "24 h", "7 d", "this month".
+    /// The short form a tab or a total says: "24 h", "7 d", "16 d".
     pub fn short(&self) -> String {
         match self {
             Range::Hours(h) => format!("{h} h"),
-            Range::Days { period, .. } if period == "month" => "this month".into(),
             Range::Days { from, to, .. } => {
                 let days = to.since(*from).map(|s| s.get_days()).unwrap_or(0) + 1;
                 format!("{days} d")
@@ -184,7 +186,6 @@ impl Range {
             Range::Days { period, from, to } => match period.as_str() {
                 "7d" => "last 7 days".into(),
                 "30d" => "last 30 days".into(),
-                "month" => "this month".into(),
                 _ if from == to => format!("{from}"),
                 _ => format!("{from} to {to}"),
             },
@@ -458,7 +459,7 @@ impl Cell {
 
 /// The `history` object for `/hub.json` over the last [`DAYS`] days.
 pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Value {
-    let range = Range::from_query(None, now).expect("the default range is valid");
+    let range = Range::from_query(Some("period=30d"), now).expect("30d is a valid range");
     build_range(db, cfg, cache, now, &range)
 }
 
@@ -868,19 +869,17 @@ status_url = "http://127.0.0.1:2/status"
             days("period=30d"),
             ("30d".into(), d("2026-11-08"), d("2026-12-07"))
         );
+        // `month` left the picker: it is read as the last 30 days.
         assert_eq!(
             days("period=month"),
-            ("month".into(), d("2026-12-01"), d("2026-12-07"))
+            ("30d".into(), d("2026-11-08"), d("2026-12-07"))
         );
         assert_eq!(
             days("period=custom&from=2026-11-01&to=2026-11-14"),
             ("custom".into(), d("2026-11-01"), d("2026-11-14"))
         );
-        // No period is the last 30 days, as before #338.
-        assert_eq!(
-            Range::from_query(None, now()).unwrap(),
-            Range::from_query(Some("period=30d"), now()).unwrap()
-        );
+        // No period is the last 24 hours (#390; it was 30 days before).
+        assert_eq!(Range::from_query(None, now()).unwrap(), Range::Hours(24));
         // A custom end in the future stops today; a long one is cut to 92 days.
         assert_eq!(
             days("period=custom&from=2026-12-05&to=2027-01-01").2,
@@ -903,7 +902,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(label("period=24h"), "last 24 hours");
         assert_eq!(label("period=7d"), "last 7 days");
         assert_eq!(label("period=30d"), "last 30 days");
-        assert_eq!(label("period=month"), "this month");
+        assert_eq!(label("period=month"), "last 30 days");
         assert_eq!(
             label("period=custom&from=2026-11-01&to=2026-11-14"),
             "2026-11-01 to 2026-11-14"
@@ -934,7 +933,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(hours.short(), "24 h");
         assert_eq!(r("period=7d").short(), "7 d");
         assert_eq!(r("period=30d").short(), "30 d");
-        assert_eq!(r("period=month").short(), "this month");
+        assert_eq!(r("period=month").short(), "30 d");
     }
 
     #[test]

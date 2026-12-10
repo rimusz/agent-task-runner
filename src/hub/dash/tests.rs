@@ -130,7 +130,7 @@ impl Fix {
             hub_version: crate::VERSION.to_string(),
             paused: false,
             worker_samples: HashMap::new(),
-            range: super::super::history::Range::from_query(None, now()).unwrap(),
+            range: super::super::history::Range::from_query(Some("period=30d"), now()).unwrap(),
         }
     }
     /// The range the page asked for (`?period=…`).
@@ -1728,9 +1728,10 @@ fn done_follows_the_chosen_range() {
     );
     assert_eq!(d["short"], "7 d");
 
+    // `month` is no longer a choice; an old page asking for it gets 30 days.
     let (d, whats) = done(base().period("period=month"));
-    assert_eq!(whats, ["nixer-app #500", "nixer-app #501"]);
-    assert_eq!(d["short"], "this month");
+    assert_eq!(whats, done(base().period("period=30d")).1);
+    assert_eq!(d["short"], "30 d");
 
     // Whole UTC days, both ends included.
     let (d, whats) = done(base().period("period=custom&from=2026-11-13&to=2026-11-28"));
@@ -1812,7 +1813,7 @@ assert.strictEqual(tabLabel(t, "done", "Done", 7), "Done · 7 d");
 assert.strictEqual(tabLabel({{}}, "done", "Done", 7), "Done");
 assert.strictEqual(tabLabel(t, "failed", "Failed", 30), "Failed · 30 d");
 // #366: Failed follows the range picker: 24 h, 7 d, else 30 d.
-assert.deepStrictEqual(["24h", "7d", "30d", "month", "custom"].map(failedDays), [1, 7, 30, 30, 30]);
+assert.deepStrictEqual(["24h", "7d", "30d", "custom"].map(failedDays), [1, 7, 30, 30]);
 const f1 = {{failed_1d: {{total: 1, rows: [row("m1", "codex", "app")]}}, failed_7d: {{total: 2, rows: []}}}};
 assert.strictEqual(tabGroup(f1, "failed", 1).total, 1);
 assert.strictEqual(tabGroup(f1, "failed", 7).total, 2);
@@ -1989,7 +1990,6 @@ const hours = {{unit: "hour", period: "24h", days: ["2026-12-07T09:00:00Z"], pro
 assert.strictEqual(isHourly(hours), true);
 assert.strictEqual(bucketLabel(hours, "2026-12-07T09:00:00Z"), "2026-12-07 09:00 UTC");
 assert.strictEqual(rangeShort(hours), "24 h");
-assert.strictEqual(rangeShort({{period: "month", days: ["a", "b"]}}), "this month");
 assert.strictEqual(rangeShort({{period: "custom", days: ["a", "b"]}}), "2 d");
 assert.strictEqual(rangeShort(h), "3 d");
 "#
@@ -2284,8 +2284,13 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     assert!(PAGE.contains("function spark"));
     assert!(PAGE.contains("lastTasks = d.tasks"));
     assert!(PAGE.contains("paintRange"));
-    assert!(PAGE.contains("id=\"range\""));
-    assert!(PAGE.find("id=\"range\"").unwrap() > i_machines);
+    // The range picker drives the totals, the Done and Failed tabs and
+    // usage, so it sits in the sticky top bar, above the headline, not under
+    // the machines.
+    let i_range = PAGE.find("id=\"range\"").unwrap();
+    assert!(i_range < i_hero);
+    assert!(PAGE[..i_range].contains("<div class=\"top\">"));
+    assert!(PAGE.contains("position: sticky"));
     assert!(PAGE.contains("id=\"kpis\""));
     assert!(PAGE.contains("Usage by provider"));
     assert!(PAGE.contains("machines-count"));
@@ -2298,11 +2303,10 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
 #[test]
 fn usage_range_picker_has_every_period_and_asks_again() {
     for (value, words) in [
-        ("24h", "Last 24 hours"),
-        ("7d", "Last 7 days"),
-        ("30d", "Last 30 days"),
-        ("month", "This month"),
-        ("custom", "Custom"),
+        ("24h", ">24 hours<"),
+        ("7d", ">7 days<"),
+        ("30d", ">30 days<"),
+        ("custom", ">Custom<"),
     ] {
         let option = format!("<option value=\"{value}\"");
         let at = PAGE.find(&option).unwrap_or_else(|| panic!("{value}"));
@@ -2314,6 +2318,13 @@ fn usage_range_picker_has_every_period_and_asks_again() {
         )
         .unwrap_or_else(|e| panic!("{value}: {e}"));
     }
+    // Exactly those four: "This month" is gone, and a saved "month" reads
+    // as 30 days.
+    let picker = &PAGE[PAGE.find("<select id=\"period\"").unwrap()..];
+    let picker = &picker[..picker.find("</select>").unwrap()];
+    assert_eq!(picker.matches("<option").count(), 4, "{picker}");
+    assert!(!PAGE.contains("This month"));
+    assert!(PAGE.contains("saved.period === \"month\") range.period = \"30d\""));
     assert!(PAGE.contains("id=\"from\"") && PAGE.contains("id=\"to\""));
     assert!(PAGE.contains("addEventListener(\"change\", setRange)"));
     assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));

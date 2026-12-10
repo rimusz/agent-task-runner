@@ -46,7 +46,7 @@
   --accent: #3987e5;
 }
 *, *::before, *::after { box-sizing: border-box; }
-html, body { overflow-x: hidden; }
+html, body { overflow-x: clip; }
 body {
   margin: 0;
   background: var(--page);
@@ -57,7 +57,15 @@ body {
 a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
 a:hover { text-decoration-color: var(--ink); }
 .page { max-width: 1320px; margin: 0 auto; padding: 16px 20px 48px; }
-.top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 12px; }
+/* The top bar holds the range picker (it drives the totals, the Done and
+   Failed tabs and usage), so it stays in view while the page scrolls. */
+.top {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 -20px 12px;
+  padding: 8px 20px; position: sticky; top: 0; z-index: 5;
+  background: color-mix(in srgb, var(--page) 92%, transparent);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border-bottom: 1px solid var(--hairline);
+}
 .top h1 { font-size: 1.05rem; font-weight: 650; margin: 0; }
 .top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 auto; }
 button.theme {
@@ -219,6 +227,8 @@ summary:hover { color: var(--ink); }
   .wtask .m { grid-column: 2; }
   .hero .headline { font-size: 1.35rem; }
   .page { padding: 12px 12px 40px; }
+  .top { margin: 0 -12px 12px; padding: 6px 12px; }
+  .top .when { flex-basis: calc(100% - 7rem); }
 }
 pre {
   white-space: pre-wrap; overflow-wrap: anywhere;
@@ -239,8 +249,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .kpi .k { color: var(--muted); font-size: .85rem; }
 .kpi .v { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .kpi .s { color: var(--ink-2); font-size: .82rem; }
-.usehead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
-.rangepick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; font-size: .88rem; color: var(--ink-2); }
+.rangepick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .88rem; color: var(--ink-2); }
 .rangepick select, .rangepick input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 8px; min-height: 32px; }
 .usage .chartbox { padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
 .chart { display: flex; align-items: flex-end; gap: 2px; height: 150px; border-bottom: 1px solid var(--hairline); }
@@ -270,6 +279,17 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <div class="top">
     <h1>atr hub</h1>
     <span class="when" id="when">loading…</span>
+    <span class="rangepick" id="range">
+      <select id="period" aria-label="Range" title="Range for the totals, the Done and Failed tabs, and usage">
+        <option value="24h" selected>24 hours</option>
+        <option value="7d">7 days</option>
+        <option value="30d">30 days</option>
+        <option value="custom">Custom</option>
+      </select>
+      <span id="custom" hidden>
+        <input type="date" id="from" aria-label="From"> to <input type="date" id="to" aria-label="To">
+      </span>
+    </span>
     <button class="theme" id="theme" type="button" title="Switch between light and dark">Theme: auto</button>
   </div>
   <section class="card hero" id="hero" aria-live="polite">
@@ -285,21 +305,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <h2>Machines<span class="count" id="machines-count"></span></h2>
   <div class="machines" id="machines"></div>
 
-  <div class="usehead">
-    <h2>Usage by provider <span class="count muted" id="usage-range"></span></h2>
-    <span class="rangepick" id="range">
-      <select id="period" aria-label="Range" title="Range for the totals, usage, and the Done and Failed tabs">
-        <option value="24h">Last 24 hours</option>
-        <option value="7d" selected>Last 7 days</option>
-        <option value="30d">Last 30 days</option>
-        <option value="month">This month</option>
-        <option value="custom">Custom</option>
-      </select>
-      <span id="custom" hidden>
-        <input type="date" id="from" aria-label="From"> to <input type="date" id="to" aria-label="To">
-      </span>
-    </span>
-  </div>
+  <h2>Usage by provider <span class="count muted" id="usage-range"></span></h2>
   <section class="card group meters usage" id="usage"></section>
 
   <h2>Behind the scenes</h2>
@@ -669,11 +675,10 @@ function isHourly(h) { return !!(h && h.unit === "hour"); }
 function bucketLabel(h, key) {
   return isHourly(h) ? String(key).slice(0, 10) + " " + String(key).slice(11, 16) + " UTC" : String(key);
 }
-// What a KPI says about the range: "24 h", "7 d", "this month", "14 d".
+// What a KPI says about the range: "24 h", "7 d", "14 d".
 function rangeShort(h) {
   const p = h && h.period;
   if (p === "24h") return "24 h";
-  if (p === "month") return "this month";
   return bucketCount(h) + " d";
 }
 // END usage helpers
@@ -764,7 +769,7 @@ function usage(u, h, n) {
   } else {
     out += '<div class="empty">' + (isHourly(h) ? "No tokens used in the last 24 hours, or no machine reports hourly data yet." : "No token history in this range.") + "</div>";
   }
-  if (h && h.error) out += '<div class="more">' + esc("Range not understood (" + h.error + "); showing " + (h.label || "the last 30 days")) + ".</div>";
+  if (h && h.error) out += '<div class="more">' + esc("Range not understood (" + h.error + "); showing " + (h.label || "the last 24 hours")) + ".</div>";
   const seen = new Set();
   const why = u.no_numbers_why || {};
   const row = (name, p) => {
@@ -819,8 +824,9 @@ function paintWork() {
 // and Failed tabs (#345, #366); it is the page's one range control. The hub
 // sends history for the range asked (`hub.json?period=`), so a change
 // asks again and redraws; the choice is kept on this device.
-const PERIODS = ["24h", "7d", "30d", "month", "custom"];
-const range = {period: "7d", from: "", to: ""};
+const PERIODS = ["24h", "7d", "30d", "custom"];
+// A device with no saved choice opens on the last 24 hours (#390).
+const range = {period: "24h", from: "", to: ""};
 function rangeQuery(r) {
   let q = "period=" + encodeURIComponent(r.period);
   if (r.period === "custom") q += "&from=" + encodeURIComponent(r.from) + "&to=" + encodeURIComponent(r.to);
@@ -843,13 +849,15 @@ function showRange() {
 function utcDay(offsetDays) { return new Date(Date.now() - offsetDays * 86400000).toISOString().slice(0, 10); }
 try {
   const saved = JSON.parse(localStorage.getItem("atr-hub-period") || "null");
-  if (saved && PERIODS.includes(saved.period)) Object.assign(range, {period: saved.period, from: String(saved.from || ""), to: String(saved.to || "")});
+  // The picker lost its month choice: a saved "month" reads as 30 days.
+  if (saved && saved.period === "month") range.period = "30d";
+  else if (saved && PERIODS.includes(saved.period)) Object.assign(range, {period: saved.period, from: String(saved.from || ""), to: String(saved.to || "")});
   else if (Number(localStorage.getItem("atr-hub-range")) === 30) range.period = "30d";
 } catch (e) {}
-if (range.period === "custom" && !(range.from && range.to)) range.period = "7d";
+if (range.period === "custom" && !(range.from && range.to)) range.period = "24h";
 showRange();
 function setRange() {
-  range.period = PERIODS.includes($("period").value) ? $("period").value : "7d";
+  range.period = PERIODS.includes($("period").value) ? $("period").value : "24h";
   if (range.period === "custom") {
     if (!$("from").value) $("from").value = utcDay(6);
     if (!$("to").value) $("to").value = utcDay(0);
