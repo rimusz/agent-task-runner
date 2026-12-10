@@ -14,9 +14,9 @@ use std::sync::OnceLock;
 pub const HOST: &str = "<host>";
 /// What a Tailscale address (`100.64.0.0/10`) becomes.
 pub const TAILNET_IP: &str = "<tailnet-ip>";
-/// What an internal rule id (`E-ABC-DEF-1234`) becomes.
+/// What an internal rule id (`E-<WORDS>-<digits>`) becomes.
 pub const RULE_ID: &str = "<rule-id>";
-/// What a task key's chat id (`tg123456789`) becomes.
+/// What a task key's chat id (`tg` and six or more digits) becomes.
 pub const CHAT_KEY: &str = "tg<chat-id>";
 /// What `/Users/<name>` or `/home/<name>` becomes.
 pub const HOME: &str = "~";
