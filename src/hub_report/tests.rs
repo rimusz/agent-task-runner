@@ -1262,3 +1262,82 @@ owner = "owner-a"
         assert!(!ev.note.contains("class=other"), "{}: {}", key, ev.note);
     }
 }
+
+#[test]
+fn a_failed_owner_ping_is_not_acked_and_a_retry_sends_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let tincan_bin = dir.path().join("tincan");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-tincan.sh"),
+        &tincan_bin,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&tincan_bin).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&tincan_bin, p).unwrap();
+    }
+    std::fs::write(dir.path().join("tincan.fail"), "1").unwrap();
+
+    let repo_dir = dir.path().join("app");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let hub = shared_with(
+        dir.path(),
+        &format!(
+            r#"
+[hub]
+enabled = true
+[[worker]]
+name = "worker-a"
+status_url = "http://127.0.0.1:1/status"
+[notify.tincan]
+enabled = true
+bin = "{bin}"
+default_agent = "fallback"
+[[repo]]
+name = "app"
+path = "{repo}"
+github = "acme/app"
+owner = "owner-hub"
+"#,
+            bin = tincan_bin.display(),
+            repo = repo_dir.display(),
+        ),
+    );
+    let report = Report {
+        worker: "worker-a".into(),
+        events: vec![TaskEvent {
+            kind: "fail".into(),
+            task: "app-7".into(),
+            status: "needs_attention".into(),
+            repo: "acme/app".into(),
+            owner: "owner-a".into(),
+            note: "atr needs_attention app-7 owner=owner-a class=verify_failed".into(),
+            at: "t-fail".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    let failed = receive(&hub, report.clone());
+    assert_eq!(failed.code, 503, "{:?}", failed.body);
+    let log_path = dir.path().join("tincan.log");
+    let failed_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(
+        failed_log.matches("ask\nowner-hub\n").count(),
+        1,
+        "{failed_log}"
+    );
+
+    std::fs::remove_file(dir.path().join("tincan.fail")).unwrap();
+    let ok = receive(&hub, report.clone());
+    assert_eq!(ok.code, 200, "{:?}", ok.body);
+    let sent = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(sent.matches("ask\nowner-hub\n").count(), 2, "{sent}");
+
+    let dup = receive(&hub, report);
+    assert_eq!(dup.code, 200, "{:?}", dup.body);
+    let after = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(after, sent, "{after}");
+}

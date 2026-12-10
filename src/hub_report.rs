@@ -608,9 +608,9 @@ fn notify_hub_owners(
     cfg: &Config,
     worker: &crate::hub_config::WorkerEntry,
     events: &[&TaskEvent],
-) {
+) -> Result<()> {
     if worker.local {
-        return;
+        return Ok(());
     }
     for e in events.iter().filter(|e| e.status == "needs_attention") {
         // A non-empty owner is the worker's signal that this needs_attention
@@ -631,9 +631,6 @@ fn notify_hub_owners(
         {
             continue;
         }
-        if !at.is_empty() {
-            let _ = shared.db.meta_set(&meta_key, &at);
-        }
         let note = clean_note(&e.note);
         let msg = if note.is_empty() {
             format!(
@@ -643,8 +640,15 @@ fn notify_hub_owners(
         } else {
             note_for_hub_owner(&note, &owner)
         };
-        crate::tincan::notify_text(cfg, &owner, &msg, true);
+        // Wait for Tincan. The worker drops the event on HTTP 200, and a
+        // needs_attention that stays in that status is not reported again.
+        crate::tincan::send_message(cfg, &owner, &msg, true)
+            .with_context(|| format!("hub owner ping {task_key} from {}", worker.name))?;
+        if !at.is_empty() {
+            let _ = shared.db.meta_set(&meta_key, &at);
+        }
     }
+    Ok(())
 }
 
 fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
@@ -898,7 +902,13 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "hub: worker report"
         );
     }
-    notify_hub_owners(shared, &cfg, worker, &events);
+    if let Err(e) = notify_hub_owners(shared, &cfg, worker, &events) {
+        tracing::warn!(worker = %worker.name, "hub: owner ping failed: {e:#}");
+        return refuse(
+            503,
+            "the hub could not send the needs_attention note; the worker should retry",
+        );
+    }
     let poll = !events.is_empty() || report.boot;
     if poll {
         shared.hub_link.push();
