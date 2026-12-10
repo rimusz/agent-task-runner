@@ -365,6 +365,11 @@ pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Optio
 /// `needs_attention` alert for the repo owner instead of the worker posting to
 /// Telegram, Slack, or Tincan itself.
 pub fn left_to_hub(cfg: &Config, event: Event, body: &str, task: Option<&Task>) -> bool {
+    // Shadow stays silent on Telegram, Slack, and Tincan. Returning here
+    // would skip those checks inside `emit_alert` and hand the ping to the hub.
+    if task.is_some_and(|t| t.shadow) {
+        return false;
+    }
     if cfg.hub_report.hub_url.trim().is_empty() || event != Event::NeedsAttention {
         return false;
     }

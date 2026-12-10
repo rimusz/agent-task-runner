@@ -529,11 +529,37 @@ fn clean_note(s: &str) -> String {
     crate::util::truncate_utf8(flat.trim(), MAX_NOTE_BYTES).to_string()
 }
 
+/// The note names the worker's owner. The hub asks its own agent, so the
+/// line the owner reads names that agent.
+fn note_for_hub_owner(note: &str, owner: &str) -> String {
+    let Some(start) = note.find("owner=") else {
+        return note.to_string();
+    };
+    let value_at = start + "owner=".len();
+    let end = note[value_at..]
+        .find(char::is_whitespace)
+        .map(|i| value_at + i)
+        .unwrap_or(note.len());
+    if note[value_at..end] == *owner {
+        return note.to_string();
+    }
+    let mut out = String::with_capacity(note.len() + owner.len());
+    out.push_str(&note[..value_at]);
+    out.push_str(owner);
+    out.push_str(&note[end..]);
+    out
+}
+
 fn enrich_owner_events(shared: &Shared, cfg: &Config, worker: &str, events: &mut [TaskEvent]) {
     for ev in events.iter_mut().filter(|e| e.status == "needs_attention") {
         let Ok(Some(t)) = shared.db.get_task(&ev.task) else {
             continue;
         };
+        // Shadow tasks are not pinged. Leave `owner` empty so the hub
+        // does not forward a note (the report row has no shadow flag).
+        if t.shadow {
+            continue;
+        }
         let stored = shared
             .db
             .meta_get(&format!("{}{}", crate::notify::ATTENTION_CLASS_META, t.key))
@@ -587,20 +613,17 @@ fn notify_hub_owners(
         return;
     }
     for e in events.iter().filter(|e| e.status == "needs_attention") {
-        let raw_owner = clean(&e.owner);
-        if raw_owner.is_empty() {
+        // A non-empty owner is the worker's signal that this needs_attention
+        // was sent back. The agent is this hub's `[[repo]] owner`, never the
+        // name the worker put on the event.
+        if clean(&e.owner).is_empty() {
             continue;
         }
         let repo = clean(&e.repo);
-        let owner = cfg.repo_owner(&repo).or_else(|| {
-            crate::tincan::validate_agent("hub_report.owner", &raw_owner)
-                .ok()
-                .filter(|a| !a.is_empty())
-        });
-        let Some(owner) = owner else {
+        let task_key = clean(&e.task);
+        let Some(owner) = cfg.repo_owner_for(&repo, &task_key) else {
             continue;
         };
-        let task_key = clean(&e.task);
         let at = clean(&e.at);
         let meta_key = format!("hub_owner_notified:{}:{task_key}", worker.name);
         if !at.is_empty()
@@ -618,7 +641,7 @@ fn notify_hub_owners(
                 worker.name
             )
         } else {
-            note
+            note_for_hub_owner(&note, &owner)
         };
         crate::tincan::notify_text(cfg, &owner, &msg, true);
     }

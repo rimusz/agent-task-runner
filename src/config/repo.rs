@@ -451,6 +451,25 @@ impl Config {
             .filter(|a| !a.is_empty())
     }
 
+    /// Owner on this host for a reported task. `repo` is a GitHub slug, a
+    /// `[[repo]]` name, or a checkout path on this host. A worker checkout
+    /// path does not match, so the task key is the fallback: exact `name`,
+    /// or a `<name>-` prefix (the same rule as `repo_for_task`).
+    pub fn repo_owner_for(&self, repo: &str, task_key: &str) -> Option<String> {
+        if let Some(owner) = self.repo_owner(repo) {
+            return Some(owner);
+        }
+        let key = task_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.effective_repos()
+            .into_iter()
+            .find(|entry| key == entry.name || key.starts_with(&format!("{}-", entry.name)))
+            .map(|entry| entry.owner)
+            .filter(|a| !a.is_empty())
+    }
+
     /// Owner agent for a task, matching its checkout path / prefix / repo field.
     pub fn task_owner(&self, task: &crate::db::Task) -> Option<String> {
         self.repo_for_task(task)

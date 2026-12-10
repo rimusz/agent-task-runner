@@ -998,9 +998,10 @@ owner = "owner-a"
         .upsert_task("app-7", &repo_dir.display().to_string(), Some(7))
         .unwrap();
     worker.db.set_status("app-7", "needs_attention").unwrap();
+    // Model text does not name the class. The stored class is what the note uses.
     worker
         .db
-        .set_task_result("app-7", "verify failed: cargo test", "", None)
+        .set_task_result("app-7", "the model rewrote the login screen", "", None)
         .unwrap();
     crate::notify::note_attention_class(&worker.db, "app-7", "verify_failed");
     let task_owned = worker.db.get_task("app-7").unwrap().unwrap();
@@ -1018,6 +1019,7 @@ owner = "owner-a"
     ));
 
     let r = rep.step(&worker, &worker_cfg, &tgt).unwrap();
+    rep.settle(&worker, r.events.len(), &Ok(Value::Null));
     assert_eq!(r.events.len(), 1);
     let ev = &r.events[0];
     assert_eq!(ev.owner, "owner-a");
@@ -1072,14 +1074,87 @@ owner = "owner-hub"
     }
     let first_log = std::fs::read_to_string(&log_path).unwrap();
     assert!(first_log.contains("ask\nowner-hub\n"), "{first_log}");
+    assert!(first_log.contains("class=verify_failed"), "{first_log}");
+    assert!(first_log.contains("owner=owner-hub"), "{first_log}");
+    assert!(!first_log.contains("owner=owner-a"), "{first_log}");
+    assert!(!first_log.contains("not-the-hub"), "{first_log}");
     assert_eq!(first_log.matches("app-7").count(), 1, "{first_log}");
+
+    // The worker's checkout is not the hub's. The task key still names the hub's repo.
+    let mut aimed = r.clone();
+    aimed.events[0].at = "t-aimed".into();
+    aimed.events[0].task = "app-aimed".into();
+    aimed.events[0].repo = "/worker/other/checkout".into();
+    aimed.events[0].owner = "not-the-hub".into();
+    let aimed_reply = receive(&hub, aimed);
+    assert_eq!(aimed_reply.code, 200);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.matches("ask\nowner-hub\n").count() >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "hub owner was not asked: {log}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let aimed_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(aimed_log.contains("owner=owner-hub"), "{aimed_log}");
+    assert!(!aimed_log.contains("owner=owner-a"), "{aimed_log}");
+    assert!(!aimed_log.contains("not-the-hub"), "{aimed_log}");
+
+    // No hub repo for this key: do not ask the agent the worker supplied.
+    let mut stranger = r.clone();
+    stranger.events[0].at = "t-stranger".into();
+    stranger.events[0].task = "stranger-1".into();
+    stranger.events[0].repo = "/worker/other/checkout".into();
+    stranger.events[0].owner = "evil-agent".into();
+    stranger.events[0].note = "ping evil-agent".into();
+    assert_eq!(receive(&hub, stranger).code, 200);
+    std::thread::sleep(Duration::from_millis(150));
+    let after_stranger = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(after_stranger, aimed_log);
+    assert!(!after_stranger.contains("evil-agent"), "{after_stranger}");
+
+    // A shadow needs_attention stays silent: the worker does not leave it to
+    // the hub, and the report carries no owner, so the hub does not ping.
+    worker
+        .db
+        .upsert_task("app-8", &repo_dir.display().to_string(), Some(8))
+        .unwrap();
+    worker.db.mark_shadow("app-8").unwrap();
+    worker.db.set_status("app-8", "needs_attention").unwrap();
+    worker
+        .db
+        .set_task_result("app-8", "the model rewrote the login screen", "", None)
+        .unwrap();
+    crate::notify::note_attention_class(&worker.db, "app-8", "verify_failed");
+    let shadow_task = worker.db.get_task("app-8").unwrap().unwrap();
+    assert!(shadow_task.shadow);
+    assert!(!crate::notify::left_to_hub(
+        &worker_cfg,
+        crate::notify::Event::NeedsAttention,
+        "needs_attention app-8 (verify failed)",
+        Some(&shadow_task),
+    ));
+    let shadow_report = rep.step(&worker, &worker_cfg, &tgt).unwrap();
+    let shadow_ev = shadow_report
+        .events
+        .iter()
+        .find(|e| e.task == "app-8")
+        .expect("shadow task is still reported");
+    assert!(shadow_ev.owner.is_empty(), "{}", shadow_ev.owner);
+    assert!(shadow_ev.note.is_empty(), "{}", shadow_ev.note);
+    assert_eq!(receive(&hub, shadow_report).code, 200);
+    std::thread::sleep(Duration::from_millis(150));
+    let after_shadow = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(after_shadow, aimed_log);
 
     // Duplicate event with same (worker, task, at) is deduped.
     let dup = receive(&hub, r);
     assert_eq!(dup.code, 200);
     std::thread::sleep(Duration::from_millis(100));
     let after_dup = std::fs::read_to_string(&log_path).unwrap();
-    assert_eq!(after_dup, first_log);
+    assert_eq!(after_dup, after_shadow);
 
     // Local worker report skips hub forwarding (local worker notifies directly).
     let local_hub_cfg = hub.config.read().unwrap().clone();
@@ -1102,5 +1177,88 @@ owner = "owner-hub"
     assert_eq!(receive(&hub, fake_local_ev).code, 200);
     std::thread::sleep(Duration::from_millis(100));
     let after_local = std::fs::read_to_string(&log_path).unwrap();
-    assert_eq!(after_local, first_log);
+    assert_eq!(after_local, after_shadow);
+}
+
+#[test]
+fn report_note_uses_the_stored_class_not_the_model_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("app");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let worker_dir = dir.path().join("worker");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let worker_cfg = crate::config::parse_config_toml(&format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+[host]
+enabled = false
+[hub_report]
+hub_url = "http://127.0.0.1:9999"
+worker = "worker-a"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app"
+path = "{repo}"
+github = "acme/app"
+owner = "owner-a"
+"#,
+        d = worker_dir.display(),
+        repo = repo_dir.display(),
+    ))
+    .unwrap();
+    let worker = Shared::from_config(worker_dir.join("config.toml"), worker_cfg.clone()).unwrap();
+    let tgt = target(&worker_cfg).unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &worker_cfg, &tgt).unwrap();
+    rep.settle(&worker, boot.events.len(), &Ok(Value::Null));
+
+    // The scheduler's notify body is `needs_attention <key> (tests_modified)`
+    // (and the same shape for verify and review). That line is not written
+    // into result_text; the class is stored beside the task.
+    let model = "the model rewrote the login screen";
+    for (key, class) in [
+        ("app-tm", "tests_modified"),
+        ("app-vf", "verify_failed"),
+        ("app-rv", "review"),
+    ] {
+        worker
+            .db
+            .upsert_task(key, &repo_dir.display().to_string(), Some(1))
+            .unwrap();
+        worker.db.set_status(key, "needs_attention").unwrap();
+        worker.db.set_task_result(key, model, "", None).unwrap();
+        crate::notify::note_attention_class(&worker.db, key, class);
+        let task = worker.db.get_task(key).unwrap().unwrap();
+        assert_eq!(
+            crate::notify::needs_attention_class(&task.result_text),
+            "other",
+            "{key}"
+        );
+    }
+    let report = rep.step(&worker, &worker_cfg, &tgt).unwrap();
+    assert_eq!(report.events.len(), 3, "{:?}", report.events);
+    for (key, class) in [
+        ("app-tm", "tests_modified"),
+        ("app-vf", "verify_failed"),
+        ("app-rv", "review"),
+    ] {
+        let ev = report
+            .events
+            .iter()
+            .find(|e| e.task == key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert_eq!(ev.owner, "owner-a");
+        assert!(
+            ev.note.contains(&format!("class={class}")),
+            "{}: {}",
+            key,
+            ev.note
+        );
+        assert!(!ev.note.contains("class=other"), "{}: {}", key, ev.note);
+    }
 }
