@@ -143,20 +143,41 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     assert!(prefix.contains("Name: Termo"), "{prefix}");
     assert!(prefix.contains("short and direct"), "{prefix}");
     assert!(!prefix.contains(VARIABLE_MARKER));
+    // #381 prompt caching: the same memory gives the same bytes every turn.
     let hash = prompt::hash_prefix(&prefix);
-    memory::remember(&cfg, "likes tea").unwrap();
     assert_eq!(prompt::hash_prefix(&prefix_of(&cfg)), hash);
+    // A MEMORY.md change moves the prefix once, then it is stable again.
+    memory::remember(&cfg, "likes tea").unwrap();
+    let after = prefix_of(&cfg);
+    assert_ne!(prompt::hash_prefix(&after), hash);
+    assert!(
+        after.contains("## Memory (atr)") && after.contains("likes tea"),
+        "{after}"
+    );
+    assert_eq!(
+        prompt::hash_prefix(&prefix_of(&cfg)),
+        prompt::hash_prefix(&after)
+    );
+    // The turn log changes every turn: never in the prefix.
+    memory::log_turn(&cfg, "grok", "hello", "hi there", "", "").unwrap();
+    assert_eq!(
+        prompt::hash_prefix(&prefix_of(&cfg)),
+        prompt::hash_prefix(&after)
+    );
 
-    let rendered = format!("{prefix}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
+    let rendered = format!("{after}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
     let tail = variable_tail(&shared, "tg42");
-    assert!(tail.contains("## Memory (atr)"), "{tail}");
+    assert!(tail.contains("## Recent turns (atr log)"), "{tail}");
     assert!(tail.contains("## atr status (live)"), "{tail}");
+    assert!(
+        !tail.contains("likes tea"),
+        "facts are not repeated per turn: {tail}"
+    );
     let injected = crate::task::insert_before_messages(&rendered, &tail);
     let (head, rest) = prompt::split_variable(&injected).unwrap();
-    assert_eq!(prompt::hash_prefix(head), hash);
-    assert!(rest.contains("## Memory (atr)"), "{rest}");
-    assert!(rest.contains("likes tea"), "{rest}");
-    assert!(!head.contains("## Memory (atr)"));
+    assert_eq!(prompt::hash_prefix(head), prompt::hash_prefix(&after));
+    assert!(rest.contains("hi there"), "{rest}");
+    assert!(!head.contains("## Recent turns"));
     assert!(!head.contains("## atr status (live)"));
 
     let bare = shared_with("");
@@ -731,7 +752,8 @@ fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
     assert!(block.contains("## Shared brain"), "{block}");
     assert!(block.contains("Merge only on green CI."), "{block}");
     assert!(!block.contains("outside the subdir"), "{block}");
-    assert!(variable_tail(&shared, "tg42").contains("Merge only on green CI."));
+    assert!(prefix_of(&cfg).contains("Merge only on green CI."));
+    assert!(!variable_tail(&shared, "tg42").contains("Merge only on green CI."));
     assert!(prefix_of(&cfg).contains("Propose a lasting ruling"));
 
     // Upstream moves on: the next pull follows it.

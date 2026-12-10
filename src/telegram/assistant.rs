@@ -44,6 +44,9 @@ pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String)
     prefix.push_str(&assistant_stable_suffix());
     if cfg.telegram.agent.enabled {
         prefix.push_str(&crate::tgagent::stable_instructions(cfg));
+        // #381 prompt caching: memory facts and the shared brain are stable
+        // context, cached with the session (only the turn log is per turn).
+        prefix.push_str(&crate::tgagent::stable_context(cfg));
     }
 }
 

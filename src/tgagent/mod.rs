@@ -144,8 +144,32 @@ Do not push the memory git repo.\n",
     text.push_str("Do not edit files here. Do not use the shell.\n");
     let readme = dir.join("README.md");
     crate::util::refuse_symlinks_near(&readme, 0)?;
-    std::fs::write(readme, text)?;
+    // Write only on a real change (#381 prompt caching: no churn per turn).
+    if std::fs::read_to_string(&readme).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(readme, text)?;
+    }
     Ok(())
+}
+
+/// The part of the agent's context that changes only on a real edit:
+/// memory facts, topic notes, context files and the shared brain, in a
+/// fixed order with no clock (#381 prompt caching). It goes in the stable
+/// prefix, so the provider caches it with the session; a change moves the
+/// prefix hash once and the next turn starts a fresh session.
+pub fn stable_context(cfg: &Config) -> String {
+    if !cfg.telegram.agent.enabled {
+        return String::new();
+    }
+    let mut out = String::new();
+    for block in [memory::stable_block(cfg), brain::context_block(cfg)] {
+        if block.trim().is_empty() {
+            continue;
+        }
+        out.push('\n');
+        out.push_str(block.trim_end());
+        out.push('\n');
+    }
+    redact_secrets(&out)
 }
 
 /// Meta key that records who wrote the latest message of an assistant chat.
@@ -201,20 +225,14 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     if let Ok(Some(speaker)) = shared.db.meta_get(&speaker_key(task_key)) {
         out.push_str(&speaker_block(&cfg, &speaker, task_key));
     }
-    let mem = memory::inject_block(&cfg);
-    if !mem.is_empty() {
-        out.push_str(&mem);
+    // Facts, topics, context and the shared brain are in the stable prefix
+    // ([`stable_context`]); only what changes every turn goes here.
+    let log = memory::log_block(&cfg);
+    if !log.is_empty() {
+        out.push_str(&log);
         if !out.ends_with('\n') {
             out.push('\n');
         }
-    }
-    let brain = brain::context_block(&cfg);
-    if !brain.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&brain);
-        out.push('\n');
     }
     let live = status::live_block(shared);
     if !live.is_empty() {

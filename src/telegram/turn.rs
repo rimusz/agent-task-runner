@@ -23,6 +23,19 @@ pub fn run_has_answer(events: &[EventRow]) -> bool {
     crate::handoff::last_assistant_text(events).is_some_and(|t| !t.trim().is_empty())
 }
 
+/// How long a chat session may sit idle and still be resumed: the smaller of
+/// `[telegram.assistant] session_max_idle` and the provider's prompt-cache
+/// lifetime (`cache_window`, or the keep-warm ttl). Resuming past the cache
+/// window re-reads the whole session cold; a fresh session with a short
+/// summary is cheaper (#381 prompt caching). Zero `session_max_idle` turns
+/// the age rule off.
+pub fn resume_window(session_max_idle: Duration, cache_lifetime: Duration) -> Duration {
+    if session_max_idle.is_zero() || cache_lifetime.is_zero() {
+        return session_max_idle;
+    }
+    session_max_idle.min(cache_lifetime)
+}
+
 /// Why a stored session must not be resumed, or `None` to resume it.
 /// `idle` is the time since the session's last run (or warm ping) ended;
 /// `prev_prefix` is the prefix hash that session last ran with.
@@ -203,6 +216,20 @@ mod tests {
             None
         );
         assert_eq!(stale_reason(None, hour, Some(""), "a"), None);
+    }
+
+    #[test]
+    fn resume_window_is_the_shorter_of_idle_and_cache() {
+        let m = |s| Duration::from_secs(s);
+        assert_eq!(resume_window(m(3600), m(300)), m(300), "claude 5m cache");
+        assert_eq!(resume_window(m(3600), m(3600)), m(3600));
+        assert_eq!(resume_window(m(600), m(3600)), m(600));
+        assert_eq!(
+            resume_window(Duration::ZERO, m(300)),
+            Duration::ZERO,
+            "age rule off"
+        );
+        assert_eq!(resume_window(m(3600), Duration::ZERO), m(3600));
     }
 
     #[test]
