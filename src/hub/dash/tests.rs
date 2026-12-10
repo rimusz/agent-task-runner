@@ -2691,7 +2691,7 @@ fn the_machine_helpers_make_one_compact_row() {
     node_check(
         "machine helpers",
         r#"
-const up = {name: "mini", state: "up", level: "ok", word: "Up", note: "idle",
+const up = {name: "host-a", state: "up", level: "ok", word: "Up", note: "idle",
   compute: {load_pct: 16, mem_avail_mb: 21504, load_level: "ok", mem_level: "ok"},
   slots: {text: "1 of 2 slots free", rows: [{name: "coding", used: 1, max: 2}, {name: "total", used: 1, max: 2}]},
   running: [{what: "app #401", title: "Fix it"}], running_total: 3};
@@ -2725,7 +2725,7 @@ fn the_provider_helpers_say_what_is_left() {
         "usage helpers",
         r#"
 assert.strictEqual(windowShort("5 hours"), "5h");
-assert.strictEqual(windowShort("7 days · m1"), "7d (m1)");
+assert.strictEqual(windowShort("7 days · host-b"), "7d (host-b)");
 assert.strictEqual(windowShort("Gemini, 5 hours"), "Gemini, 5 hours");
 const bars = [{label: "5 hours", pct: 1, resets: "resets 13:40 UTC"}, {label: "7 days", pct: 11, resets: "resets Dec 8"}];
 const ready = leftSummary({state: "ready"}, bars);
@@ -2781,10 +2781,16 @@ kind = "agy"
 cli = "/bin/true"
 [labels."atr:code"]
 providers = ["claude", "agy"]
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+[[worker]]
+name = "host-b"
+status_url = "http://127.0.0.1:4/status"
 "#,
     )
-    .snap("mini", up(a, 2))
-    .snap("m1", up(b, 2))
+    .snap("host-a", up(a, 2))
+    .snap("host-b", up(b, 2))
     .build();
     let p = v["usage"]["providers"].as_array().unwrap();
     let names: Vec<&str> = p.iter().map(|x| x["name"].as_str().unwrap()).collect();
@@ -2792,16 +2798,12 @@ providers = ["claude", "agy"]
     let agy = &p[0];
     assert_eq!(agy["state"], "limited");
     assert_eq!(agy["word"], "Limited");
-    assert_eq!(agy["where"], json!(["mini"]));
+    assert_eq!(agy["where"], json!(["host-a"]));
     assert_eq!(agy["models"], json!(["gemini-pro"]));
     assert_eq!(agy["classes"], json!(["atr:code 2nd"]));
-    assert!(
-        agy["resets"]
-            .as_str()
-            .unwrap()
-            .starts_with("resets 12:09 UTC (16:09 Dubai) (in 1 h 4 min"),
-        "{agy}"
-    );
+    let resets = agy["resets"].as_str().unwrap();
+    assert!(resets.starts_with("resets 12:09 UTC ("), "{agy}");
+    assert!(resets.ends_with("(in 1 h 4 min)"), "{agy}");
     let claude = &p[1];
     assert_eq!(claude["state"], "ready");
     assert!(claude["where"].is_null() && claude["resets"].is_null());
