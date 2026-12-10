@@ -1517,7 +1517,7 @@ fn thread_action_envelope(user: &str, channel: &str, thread_ts: &str, value: &st
 
 #[test]
 fn mentions_in_channels_get_one_session_per_thread() {
-    // #381: an allow-listed user @mentions the bot in a channel or thread.
+    // #400: an allow-listed user @mentions the bot in a channel or thread.
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
@@ -1753,7 +1753,7 @@ slack = "U_OWNER"
 
 #[test]
 fn slack_note_waits_for_confirm_like_remember() {
-    // #381 review: on Slack a topic note (typed or `ATR: /note`) is written
+    // #400 review: on Slack a topic note (typed or `ATR: /note`) is written
     // only after the owner presses Confirm.
     let (shared, dir) = shared_with(
         r#"
@@ -1808,7 +1808,7 @@ dir = "{root}/mem"
 
 #[test]
 fn mentions_in_dms_and_group_dms_are_ignored() {
-    // #381 review: a group DM has members who are not on the allow-list.
+    // #400 review: a group DM has members who are not on the allow-list.
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
@@ -1867,7 +1867,7 @@ telegram = 42
 
 #[test]
 fn check_only_task_from_a_thread_reports_its_result_there() {
-    // #381 review: `/test <repo> <prompt>` is check-only; a PASS must still
+    // #400 review: `/test <repo> <prompt>` is check-only; a PASS must still
     // reach the Slack thread that asked for it.
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(
@@ -1929,7 +1929,7 @@ api_base = "{base}"
 
 #[test]
 fn guests_in_a_thread_cannot_reset_repin_or_interrupt() {
-    // #381 review: with owners listed, `/new`, the `as:` picker, `ix:` and
+    // #400 review: with owners listed, `/new`, the `as:` picker, `ix:` and
     // `cx:` are owner-only, and a thread's provider pin is that thread's.
     let (shared, _dir) = shared_with(
         r#"
@@ -2029,7 +2029,7 @@ slack = "U_OWNER"
 
 #[test]
 fn mention_channel_kind_fails_closed() {
-    // #381 review: a DM id is never a thread session, and a mention whose
+    // #400 review: a DM id is never a thread session, and a mention whose
     // conversation kind is unknown is ignored.
     let cfg = SlackConfig {
         enabled: true,
@@ -2101,4 +2101,82 @@ fn conversation_kind_reads_conversations_info() {
     };
     assert!(client::conversation_kind(&cfg, "xoxb-test", "C1").is_err());
     let _ = handle.join();
+}
+
+#[test]
+fn dashboard_answers_in_slack_by_word_slash_and_mention() {
+    // One command table (#400): "dashboard", "/dashboard", "/ui", "/atr
+    // dashboard" and an @mention all answer with the public URL + button.
+    let (shared, _dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+word_commands = true
+[dashboard]
+public_url = "https://dash.example.com/"
+"#,
+    );
+    let check = |outs: &Vec<SlackOutgoing>, what: &str| {
+        assert_eq!(outs.len(), 1, "{what}");
+        assert!(
+            outs[0].text.contains("https://dash.example.com/"),
+            "{what}: {}",
+            outs[0].text
+        );
+        let blocks = outs[0].blocks.as_ref().expect("button block").to_string();
+        assert!(
+            blocks.contains("\"url\":\"https://dash.example.com/\""),
+            "{what}: {blocks}"
+        );
+    };
+    for text in ["dashboard", "Dashboard", "/dashboard", "/ui", "ui"] {
+        check(
+            &handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", text)),
+            text,
+        );
+    }
+    let slash = json!({
+        "envelope_id": "e-s",
+        "type": "slash_commands",
+        "payload": {"command": "/atr", "text": "dashboard", "user_id": "U_OWNER", "channel_id": "D1"}
+    });
+    check(&handle_envelope(&shared, &slash), "/atr dashboard");
+    let mention = handle_envelope(
+        &shared,
+        &mention_envelope(
+            "U_OWNER",
+            "C42",
+            "1700000000.000100",
+            None,
+            "<@UBOT> dashboard",
+        ),
+    );
+    check(&mention, "mention");
+    assert_eq!(mention[0].thread_ts.as_deref(), Some("1700000000.000100"));
+    // A sentence is still chat, not a command.
+    let chat = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D1", "dashboard is slow today"),
+    );
+    assert!(chat
+        .iter()
+        .all(|o| !o.text.contains("https://dash.example.com/")));
+}
+
+#[test]
+fn plain_command_words_are_off_by_default() {
+    let (shared, _dir) = shared_with(
+        "[slack]\nenabled = true\nallowed_user_ids = [\"U_OWNER\"]\n[dashboard]\npublic_url = \"https://dash.example.com/\"\n",
+    );
+    assert!(!shared.config.read().unwrap().slack.word_commands);
+    let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", "dashboard"));
+    assert!(
+        outs.iter()
+            .all(|o| !o.text.contains("https://dash.example.com/")),
+        "a word is chat as before"
+    );
+    // The slash forms still work.
+    let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", "/dashboard"));
+    assert!(outs[0].text.contains("https://dash.example.com/"));
 }

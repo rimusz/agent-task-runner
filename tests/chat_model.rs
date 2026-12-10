@@ -1,0 +1,227 @@
+//! `/model` and `/task_model` (#400): the chat's own provider/model and the
+//! default for tasks it starts, chosen from the chat, both soft.
+#[allow(dead_code)]
+mod common;
+
+use common::Harness;
+use std::time::Duration;
+
+const KEY: &str = "tg42";
+
+async fn harness() -> Harness {
+    let h = Harness::with_providers(
+        &[
+            ("grok", true, "success"),
+            ("claude", true, "assistant"),
+            ("cursor", false, "success"),
+        ],
+        "127.0.0.1:0",
+    )
+    .await;
+    {
+        let mut cfg = h.shared.config.write().unwrap();
+        cfg.telegram.enabled = true;
+        cfg.telegram.allowed_chat_ids = vec![42];
+        cfg.telegram.assistant.enabled = true;
+        cfg.telegram.assistant.timeout = Duration::from_secs(120);
+        cfg.telegram.model_commands = true;
+        for p in &mut cfg.providers {
+            p.run_timeout = Duration::from_secs(120);
+            p.heartbeat_timeout = Duration::from_secs(60);
+            p.health.startup_timeout = Duration::from_secs(60);
+            p.health.heartbeat_timeout = Duration::from_secs(60);
+        }
+    }
+    h
+}
+
+fn say(h: &Harness, text: &str) -> Vec<atr::telegram::Outgoing> {
+    let upd = serde_json::json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":text}});
+    atr::telegram::handle_update(&h.shared, &upd).unwrap()
+}
+
+fn press_first(h: &Harness, out: &atr::telegram::Outgoing) -> Vec<atr::telegram::Outgoing> {
+    let data = out.markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cb = serde_json::json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":5,"chat":{"id":42,"type":"private"}}}});
+    atr::telegram::handle_update(&h.shared, &cb).unwrap()
+}
+
+fn runs(h: &Harness) -> Vec<atr::db::RunRow> {
+    h.shared.db.list_runs(Some(KEY)).unwrap()
+}
+
+async fn turn(h: &Harness, text: &str, n: usize) {
+    say(h, text);
+    h.wait_until(KEY, 60_000, |h| {
+        let r = runs(h);
+        r.len() >= n
+            && r.iter().all(|r| r.outcome.is_some())
+            && h.shared
+                .db
+                .get_task(KEY)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == "waiting")
+    })
+    .await;
+}
+
+fn claude_args(h: &Harness) -> Vec<Vec<String>> {
+    h.invocations()
+        .into_iter()
+        .filter(|v| v["kind"] == "claude")
+        .map(|v| {
+            v["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .collect()
+}
+
+fn has_model(args: &[String], model: &str) -> bool {
+    args.windows(2).any(|w| w[0] == "--model" && w[1] == model)
+}
+
+#[tokio::test]
+async fn model_shows_validates_switches_and_resets_the_chat() {
+    let h = harness().await;
+    let shown = say(&h, "/model")[0].text.clone();
+    assert!(shown.contains("chat: default"), "{shown}");
+    assert!(
+        shown.contains("• grok") && shown.contains("• claude"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("cursor") && shown.contains("disabled"),
+        "{shown}"
+    );
+
+    let alias = say(&h, "/model claude opus")[0].text.clone();
+    assert!(alias.contains("Claude alias"), "{alias}");
+    let bad = say(&h, "/model nope")[0].text.clone();
+    assert!(
+        bad.contains("unknown provider nope") && bad.contains("choices:"),
+        "{bad}"
+    );
+    let off = say(&h, "/model cursor")[0].text.clone();
+    assert!(off.contains("cursor is disabled"), "{off}");
+
+    // Default order: grok first.
+    turn(&h, "hello", 1).await;
+    assert_eq!(runs(&h)[0].provider, "grok");
+
+    let set = say(&h, "/model claude claude-opus-5-5")[0].text.clone();
+    assert!(
+        set.contains("chat now uses claude / claude-opus-5-5"),
+        "{set}"
+    );
+    turn(&h, "and now?", 2).await;
+    let r = runs(&h);
+    assert_eq!(r[1].provider, "claude");
+    let args = claude_args(&h);
+    assert!(has_model(&args[0], "claude-opus-5-5"), "{:?}", args[0]);
+    assert!(say(&h, "/model")[0]
+        .text
+        .contains("chat: claude / claude-opus-5-5"));
+
+    // Same provider, another model: a fresh session, not a resume.
+    say(&h, "/model claude claude-sonnet-5-5");
+    turn(&h, "third", 3).await;
+    let args = claude_args(&h);
+    assert!(has_model(&args[1], "claude-sonnet-5-5"), "{:?}", args[1]);
+    assert!(
+        !args[1].iter().any(|a| a == "--resume" || a == "-r"),
+        "model change starts fresh: {:?}",
+        args[1]
+    );
+
+    let reset = say(&h, "/model reset")[0].text.clone();
+    assert!(reset.contains("chat: default"), "{reset}");
+    turn(&h, "fourth", 4).await;
+    assert_eq!(runs(&h)[3].provider, "grok");
+}
+
+#[tokio::test]
+async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
+    let h = harness().await;
+    let set = say(&h, "/task_model claude claude-opus-5-5")[0]
+        .text
+        .clone();
+    assert!(set.contains("tasks: claude / claude-opus-5-5"), "{set}");
+    assert!(
+        set.contains("chat: default"),
+        "the chat itself is unchanged: {set}"
+    );
+
+    let card = say(&h, "/add host check the disk");
+    let done = press_first(&h, &card[0]);
+    assert!(
+        done[0].text.contains("on claude/claude-opus-5-5"),
+        "{}",
+        done[0].text
+    );
+    let task = h
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.key.starts_with("host-"))
+        .unwrap();
+    assert_eq!(task.provider_hint, "claude");
+    assert_eq!(task.model_override, "claude-opus-5-5");
+    assert!(
+        !task.pin_strict,
+        "soft: class order, limits and fallback still apply"
+    );
+
+    // A line that names its own provider wins over the default.
+    let card = say(&h, "/add host --provider grok --prefer grok-4.6 tidy logs");
+    let done = press_first(&h, &card[0]);
+    assert!(
+        done[0].text.contains("on grok/grok-4.6"),
+        "{}",
+        done[0].text
+    );
+    let t = h
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title.contains("tidy logs"))
+        .unwrap();
+    assert_eq!(
+        (
+            t.provider_hint.as_str(),
+            t.model_override.as_str(),
+            t.pin_strict
+        ),
+        ("grok", "grok-4.6", false)
+    );
+
+    let bad = say(&h, "/add host --prefer opus tidy")[0].text.clone();
+    assert!(bad.contains("--prefer requires --provider"), "{bad}");
+    let reset = say(&h, "/task_model reset")[0].text.clone();
+    assert!(reset.contains("tasks: default"), "{reset}");
+}
+
+#[tokio::test]
+async fn model_commands_are_off_by_default() {
+    let h = harness().await;
+    h.shared.config.write().unwrap().telegram.model_commands = false;
+    for cmd in [
+        "/model",
+        "/model claude claude-opus-5-5",
+        "/task_model grok",
+    ] {
+        let t = say(&h, cmd)[0].text.clone();
+        assert!(t.contains("model_commands = true"), "{cmd}: {t}");
+    }
+}

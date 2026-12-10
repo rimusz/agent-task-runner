@@ -34,6 +34,17 @@ pub(crate) fn handle_slack_message(
     if text.is_empty() {
         return Ok(Vec::new());
     }
+    // A plain command word in a DM or mention ("dashboard", "status") runs
+    // that command, like `/dashboard` (one command table).
+    let word_cmd;
+    let words_on = shared.config.read().unwrap().slack.word_commands;
+    let text = match super::command_table::lookup(text) {
+        Some(_) if words_on && !text.starts_with('/') && !text.contains(char::is_whitespace) => {
+            word_cmd = format!("/{}", text.to_ascii_lowercase());
+            word_cmd.as_str()
+        }
+        _ => text,
+    };
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
@@ -288,7 +299,50 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
-        "/ui" => {
+        "/model" | "/task_model"
+            if !shared.config.read().unwrap().telegram.model_commands =>
+        {
+            Outgoing {
+                chat_id: chat,
+                text: "model choice from the chat is off; set [telegram] model_commands = true".into(),
+                markup: None,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            }
+        }
+        "/model" => super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>()),
+        "/task_model" => {
+            super::model_cmd::handle_task_model(shared, chat, &parts.collect::<Vec<_>>())
+        }
+        "/diag" => {
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            let text = match super::diag::parse(&rest) {
+                Ok(cmd) => {
+                    let cfg = shared.config.read().unwrap().clone();
+                    let secrets = super::assistant::snapshot_secrets(&cfg);
+                    let out = super::diag::run(&cmd, &shared.config_path, &secrets);
+                    let out: String = out.chars().take(3300).collect();
+                    format!(
+                        "{HTML_MARK}<b>$ {}</b>\n<pre>{}</pre>",
+                        html_escape(&cmd.display()),
+                        html_escape(&out)
+                    )
+                }
+                Err(why) => why,
+            };
+            Outgoing {
+                chat_id: chat,
+                text,
+                markup: None,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            }
+        }
+        "/dashboard" | "/ui" => {
             let src = dashboard_link_source(shared);
             let (url, local) = src.shareable();
             Outgoing {
@@ -623,6 +677,8 @@ pub(super) struct AddSpec {
     pub(super) workspace: AddWorkspace,
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
+    /// `--prefer <model>`: a soft model for the named provider (#400).
+    pub(super) prefer: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) check_only: bool,
     /// `--pr`: open a pull request when the task finishes (repo workspace only).
@@ -644,6 +700,7 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
     let mut workspace = AddWorkspace::None;
     let mut provider = None;
     let mut model = None;
+    let mut prefer: Option<String> = None;
     let mut agent = None;
     let mut check_only = false;
     let mut pr = false;
@@ -674,6 +731,13 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
                         return Err("usage: --model <id>".into());
                     };
                     model = Some(v.to_string());
+                    i += 2;
+                }
+                "prefer" => {
+                    let Some(v) = value else {
+                        return Err("usage: --prefer <model>".into());
+                    };
+                    prefer = Some(v.to_string());
                     i += 2;
                 }
                 "agent" => {
@@ -764,10 +828,22 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
     if pr && check_only {
         return Err("--pr and --check-only cannot be combined".into());
     }
+    if let Some(m) = prefer.as_deref() {
+        let Some(pname) = provider.as_deref() else {
+            return Err("--prefer requires --provider".into());
+        };
+        if model.is_some() {
+            return Err("use --prefer (soft) or --model (only this provider), not both".into());
+        }
+        if let Err(e) = crate::task::validate_overrides(cfg, Some(pname), Some(m), &[] as &[&str]) {
+            return Err(format!("{e:#}"));
+        }
+    }
     Ok(AddSpec {
         workspace,
         provider,
         model,
+        prefer,
         agent,
         check_only,
         pr,
@@ -859,7 +935,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
-/// #381: with `[[telegram.agent.owner]]` set (and the agent on), only a
+/// #400: with `[[telegram.agent.owner]]` set (and the agent on), only a
 /// listed owner may start a task from chat; everyone else on the allow-list
 /// can still ask questions.
 pub(super) fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
@@ -994,10 +1070,24 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         AddWorkspace::None => ("none", None, true, "answer-only".into()),
     };
     let model = spec.model.clone();
-    let provider_hint = spec.provider.clone();
+    let mut provider_hint = spec.provider.clone();
+    // #400: `--prefer` is a soft model; with no provider or model on the
+    // line, this chat's `/task_model` default applies (also soft).
+    let mut soft_model = spec.prefer.clone();
+    if provider_hint.is_none() && model.is_none() && cfg.telegram.model_commands {
+        if let Some((p, m)) = super::model_cmd::task_default(shared, chat) {
+            provider_hint = Some(p);
+            soft_model = m;
+        }
+    }
+    let on = match (&provider_hint, model.as_ref().or(soft_model.as_ref())) {
+        (Some(p), Some(m)) => format!(" on {p}/{m}"),
+        (Some(p), None) => format!(" on {p}"),
+        _ => String::new(),
+    };
     let agent = spec.agent.clone();
     drop(cfg);
-    // A task started from a Slack thread reports back into that thread (#381).
+    // A task started from a Slack thread reports back into that thread (#400).
     let output_spec = match slack_channel {
         Some(ch) => crate::slack::output_spec(&ch, current_slack_thread().as_deref()),
         None => chat.to_string(),
@@ -1029,12 +1119,15 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         model.as_deref(),
     ) {
         Ok(SubmitOutcome::Accepted) => {
+            if let Some(m) = &soft_model {
+                let _ = shared.db.set_model_override(&key, m);
+            }
             // telegram agent: remember the key (no-op unless memory is on).
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
                 text: format!(
-                    "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
+                    "queued {key} ({kind_label}){on}; I will report back here when it finishes, fails or needs attention"
                 ),
                 markup: None,
                 edit_message_id: None,
@@ -1044,10 +1137,13 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             }
         }
         Ok(SubmitOutcome::Queued) => {
+            if let Some(m) = &soft_model {
+                let _ = shared.db.set_model_override(&key, m);
+            }
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!("queued follow-up on {key} ({kind_label})"),
+                text: format!("queued follow-up on {key} ({kind_label}){on}"),
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
@@ -1081,11 +1177,11 @@ const HELP_CARD: &str = "\
 • Reply to any task card to steer or follow up
 
 📊 <b>Ops</b>
-• /status — today's overview · /tasks — task list
+• /status — today's overview · /tasks — task list · /dashboard — dashboard link
 • /usage — quotas &amp; spend · /hosts — hub &amp; workers
 • /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
-• /doctor — health checks";
+• /doctor — health checks · /diag &lt;command&gt; — read-only atr output";
 
 fn help_keyboard(public_url: &str, admin: bool) -> Value {
     let first = if admin {
@@ -1105,12 +1201,13 @@ fn help_keyboard(public_url: &str, admin: bool) -> Value {
 pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i64>) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let mut body = if admin {
-        html_escape(COMMANDS)
+        // Generated from the command table (agent commands included when on).
+        html_escape(&commands_text(cfg.telegram.agent.enabled))
     } else {
         HELP_CARD.to_string()
     };
-    // telegram agent: extra help lines only while the agent is on.
-    if cfg.telegram.agent.enabled {
+    // telegram agent: extra help lines on the short card while the agent is on.
+    if cfg.telegram.agent.enabled && !admin {
         body.push_str(&html_escape(crate::tgagent::help_extra()));
     }
     Outgoing {

@@ -240,7 +240,7 @@ emit_success() {
 EOF
       ;;
     grok)
-      # Real grok streaming-json sends the answer as text deltas (#381).
+      # Real grok streaming-json sends the answer as text deltas (#400).
       echo '{"type":"text","data":"done"}'
       # Real grok repeats running totals; atr must store one row (last wins).
       echo '{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":12,"reasoning_tokens":3,"total_tokens":120}}'
@@ -555,7 +555,7 @@ PY
     exit 0
     ;;
   empty_answer)
-    # Exit 0 with no answer text (#381: grok resumed a stale session and
+    # Exit 0 with no answer text (#400: grok resumed a stale session and
     # printed only usage and end).
     case "$KIND" in
       grok)

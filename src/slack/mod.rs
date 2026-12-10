@@ -38,7 +38,7 @@ pub struct SlackOutgoing {
     pub blocks: Option<Value>,
     /// When set, `chat.update` edits this message in place instead of posting a new one.
     pub update_ts: Option<String>,
-    /// Post as a reply in this thread (a channel @mention session, #381).
+    /// Post as a reply in this thread (a channel @mention session, #400).
     pub thread_ts: Option<String>,
     /// Show only to this user (`chat.postEphemeral`): a refused guest press.
     pub ephemeral_user: Option<String>,
@@ -64,7 +64,7 @@ pub enum Inbound {
 }
 
 /// Assistant session task key: `sl_<channel>` for a DM, and for a channel
-/// thread `sl_<channel>_t<thread ts, '.' as '-'>` (one session per thread, #381).
+/// thread `sl_<channel>_t<thread ts, '.' as '-'>` (one session per thread, #400).
 pub fn assistant_task_key(channel: &str, thread: Option<&str>) -> String {
     match thread.filter(|t| !t.is_empty()) {
         Some(t) => format!("{ASSISTANT_PREFIX}{channel}_t{}", t.replace('.', "-")),
@@ -285,7 +285,7 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                 Some(b) => b,
                 None => channel.starts_with('D'),
             };
-            // A card atr posted in a channel @mention thread (#381).
+            // A card atr posted in a channel @mention thread (#400).
             let thread = (!dm_ok)
                 .then(|| {
                     payload
@@ -380,7 +380,7 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
     }
 }
 
-/// `app_mention` (#381): an allow-listed user @mentions the bot in a channel
+/// `app_mention` (#400): an allow-listed user @mentions the bot in a channel
 /// or thread. The session is the thread (its root `ts`, or this message's
 /// `ts` when it starts one) and replies go into that thread.
 fn parse_mention(cfg: &SlackConfig, event: &Value) -> Option<Inbound> {
@@ -393,7 +393,7 @@ fn parse_mention(cfg: &SlackConfig, event: &Value) -> Option<Inbound> {
         return None;
     }
     // Channels only, fail closed: a group DM (`mpim`) has members who are
-    // not on the allow-list, and a DM is already its own session (#381
+    // not on the allow-list, and a DM is already its own session (#400
     // review). Slack may leave `channel_type` out of `app_mention`.
     let channel_type = event
         .get("channel_type")
@@ -585,7 +585,7 @@ pub fn deliver_assistant_result(
         }
     }
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
-    // `ATR: /diag …` (#381): run the read-only commands, queue their output.
+    // `ATR: /diag …` (#400): run the read-only commands, queue their output.
     let (line, _queued) = crate::telegram::run_diag_followup(shared, key, run_id, outcome);
     if let (Some(line), Some(token)) = (line, bot_token(&cfg)) {
         let o = crate::telegram::Outgoing {

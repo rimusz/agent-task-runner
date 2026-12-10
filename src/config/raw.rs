@@ -480,6 +480,9 @@ pub struct RawTelegram {
     /// (Bot API 9.3+, private chats). Default off.
     #[serde(default)]
     pub stream_drafts: bool,
+    /// `/model` and `/task_model` from the chat (#400). Default off.
+    #[serde(default)]
+    pub model_commands: bool,
     #[serde(default)]
     pub assistant: RawTelegramAssistant,
     /// Plain-dir ops workspace for `/add host` (created if missing).
@@ -518,6 +521,10 @@ pub struct RawSlack {
     /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
+    /// A single command word in a DM or mention ("dashboard") runs that
+    /// command (#400). Default off: such a word goes to the chat as before.
+    #[serde(default)]
+    pub word_commands: bool,
     /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
     #[serde(default)]
     pub events: Vec<String>,
@@ -541,6 +548,7 @@ impl Default for RawSlack {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),
@@ -564,7 +572,7 @@ pub struct RawTelegramAssistant {
     #[serde(default = "default_assistant_timeout")]
     pub timeout: String,
     /// A stored chat session idle longer than this starts fresh with a short
-    /// summary of the chat instead of resuming (#381). "0" = never by age.
+    /// summary of the chat instead of resuming (#400). "0" = never by age.
     #[serde(default = "default_assistant_session_max_idle")]
     pub session_max_idle: String,
 }
@@ -655,7 +663,7 @@ pub struct RawTelegramAgent {
     pub owners: Vec<RawOwner>,
 }
 
-/// `[[telegram.agent.owner]]` (#381): who the assistant talks to, by
+/// `[[telegram.agent.owner]]` (#400): who the assistant talks to, by
 /// Telegram chat id and Slack user id.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct RawOwner {
@@ -669,7 +677,7 @@ pub struct RawOwner {
     pub slack: String,
 }
 
-/// `[telegram.agent.shared_brain]` (#381): a git repo (or local path) of
+/// `[telegram.agent.shared_brain]` (#400): a git repo (or local path) of
 /// rulings and notes, pulled read-only into the assistant's context.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct RawSharedBrain {
