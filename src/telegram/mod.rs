@@ -979,10 +979,10 @@ pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str, toast
 /// Commands registered with BotFather via setMyCommands (shown in the `/` menu).
 /// Daily commands only; everything else stays typeable and is listed in /help.
 pub const BOT_COMMANDS: &[(&str, &str)] = &[
-    ("status", "Today's summary & live tasks"),
+    ("status", "Last 24 hours & live tasks"),
     ("code", "Code on a repo (diff & PR)"),
     ("test", "Run or trigger a proof"),
-    ("tasks", "Today's & recent tasks"),
+    ("tasks", "Tasks: 24 hours, 7 days, 30 days"),
     ("task", "Inspect a task: /task <id>"),
     ("diff", "View diff for a task"),
     ("new", "Start a fresh chat session"),
