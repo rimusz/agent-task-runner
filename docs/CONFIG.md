@@ -715,9 +715,16 @@ context_files = []           # read-only extras (files, dirs, or *.md globs), ne
 context_digest_files = []    # read-only extras compacted into a digest (e.g. rulings/*.md)
 ```
 
-When it is on, the assistant has a name and persona in the stable prompt
-(so the prefix hash stays put) and, after the variable marker, a `## Memory
-(atr)` block plus a `## atr status (live)` block. Memory is `MEMORY.md`
+When it is on, the assistant has a name and persona in the stable prompt,
+followed there by the stable context: a `## Memory (atr)` block (facts,
+topic notes, `context_files`, digest) and the `## Shared brain` block. They
+are built the same way every turn (fixed order, no clock), so the prefix
+hash stays put and the provider caches them with the session; an edit
+(`/remember`, a brain pull with changes) moves the hash once and the next
+turn starts a fresh session with a short chat summary (#400 prompt
+caching). After the variable marker come only what changes every turn:
+`## Who you are talking to`, `## Recent turns (atr log)` and
+`## atr status (live)`. Memory is `MEMORY.md`
 (one UTC-dated bullet per fact) and `log/YYYY-MM-DD.md` on the host. The
 directory is mode 0700, files 0600, and a local git repo with no remote
 (committed after each write, never pushed). Facts, logs, `context_files`, and
@@ -731,7 +738,7 @@ save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
 
-With memory on, the memory dir also holds (#381):
+With memory on, the memory dir also holds (#400):
 
 - `SOUL.md`: the persona (name, role, tone, how it works). It is created
   from `personality` (or the built-in persona) the first time and is the
@@ -745,7 +752,7 @@ With memory on, the memory dir also holds (#381):
   topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
   memory block under `### Topics` (at most 1500 characters).
 
-Optional shared brain (#381): team rulings and notes from a git repo that
+Optional shared brain (#400): team rulings and notes from a git repo that
 every chat turn reads, with the agent on. Off by default.
 
 ```toml
@@ -760,7 +767,7 @@ inject_chars = 6000          # characters of the brain in a turn's context
 atr clones `source` into `<worktree_root>/_src/assistant-brain` and pulls it
 (fetch + hard reset to `branch`) every `interval` and when a chat turn starts
 a fresh session, always on a background thread. Every `*.md` under `subdir`
-goes into the turn after the variable marker as `## Shared brain`, redacted;
+goes into the stable prompt prefix as `## Shared brain`, redacted;
 a file that looks like a secret is left out. A pull that fails (offline, no
 access) logs `shared brain pull failed (the chat keeps its last copy)` and
 never delays a reply. A local folder that is not a git repo is read in place.
@@ -817,7 +824,7 @@ enabled = true
 intake_labels = ["atr:go", "atr:test", "atr:code"]
 ```
 
-Every chat turn also gets, with the agent on or off (#381):
+Every chat turn also gets, with the agent on or off (#400):
 
 - **Knowledge pack**: the atr docs (`README.md`, `CONFIG.md`,
   `HOW-IT-WORKS.md`, `TROUBLESHOOTING.md`, `USAGE.md`, `HUB.md`,
@@ -839,12 +846,14 @@ Every chat turn also gets, with the agent on or off (#381):
   `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
   cards.
 
-Session and answer rules for the chat (#381):
+Session and answer rules for the chat (#400):
 
 ```toml
 [telegram.assistant]
-# A stored CLI session idle longer than this is not resumed: the turn starts
-# a fresh session with a short summary of the chat. "0" = never by age.
+# A stored CLI session idle longer than this, or longer than the provider's
+# prompt-cache window (`cache_window`, claude 5m, others 1h; or the keep-warm
+# ttl), is not resumed: the turn starts a fresh session with a short summary
+# of the chat instead of re-reading a cold session. "0" = never by age.
 # A session whose stable prompt prefix changed always starts fresh.
 session_max_idle = "1h"
 ```
@@ -902,7 +911,7 @@ Setup:
    ATR_SLACK_APP_TOKEN=xapp-...
    ```
    Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
-9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#381); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
+9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#400); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
 10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, alerts channel, and what the running service sees (`socket ok`, or `service ok` in alerts-only mode), without printing either token.
 
 Go live on a running host (one host only, normally the hub):
@@ -937,8 +946,8 @@ After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, 
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
-- **Channel @mentions and threads (#381):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
-- **One person across Telegram and Slack (#381):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
+- **Channel @mentions and threads (#400):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
+- **One person across Telegram and Slack (#400):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
   ```toml
   [[telegram.agent.owner]]
   name = "the owner"

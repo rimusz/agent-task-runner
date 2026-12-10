@@ -158,11 +158,15 @@ async fn with_the_pool_on_a_named_branch_task_uses_its_own_tree() {
         h.shared.db.list_pool_slots().unwrap().is_empty(),
         "no pool slot was taken"
     );
-    assert_eq!(
-        PathBuf::from(t.worktree.clone().unwrap()),
-        h.dir.path().join("work").join("repo").join("repo-402"),
-        "its own tree"
-    );
+    // Its own tree. Once the run's in-flight slot drops, `gc::on_task_end`
+    // may already have removed that clean tree and cleared `worktree` (seen
+    // on linux CI): then the path is gone, which gc does only for a task's
+    // own tree, never a pool slot.
+    let own = h.dir.path().join("work").join("repo").join("repo-402");
+    match t.worktree.clone() {
+        Some(w) => assert_eq!(PathBuf::from(w), own, "its own tree"),
+        None => assert!(!own.exists(), "gc removed its own tree"),
+    }
 
     assert_eq!(
         git(&remote, &["rev-parse", &format!("{BRANCH}~1")]),

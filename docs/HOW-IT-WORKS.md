@@ -415,9 +415,9 @@ db; `/assistant` shows it. When the hint is set, `pick_provider` skips
 `telegram.assistant.provider` and `providers` stay empty by default: then
 the chat uses every `[[provider]]` with Grok Build (`kind = "grok"`) first and
 the rest in file order, skipping a provider that is busy, cooling or limited
-(`Config::assistant_order`, #381).
+(`Config::assistant_order`, #400).
 
-Assistant turn rules (#381, `src/telegram/turn.rs`):
+Assistant turn rules (#400, `src/telegram/turn.rs`):
 
 - **No empty success.** A chat run whose CLI exits 0 without answer text
   (no grok `text` delta after its last tool step, no `result` text) ends
@@ -450,9 +450,9 @@ Assistant turn rules (#381, `src/telegram/turn.rs`):
   (`src/tgagent/brain.rs`), the notify tick pulls the brain every
   `interval` and a fresh chat session pulls it too, on a background thread
   (one at a time, at most once a minute for session starts); the turn reads
-  whatever copy is there as `## Shared brain`. `/brain note` is the only
+  whatever copy is there as `## Shared brain` (in the stable prefix). `/brain note` is the only
   write: after Confirm, one commit pushed to `branch`.
-- **Slack threads and one identity** (#381). `app_mention` events from
+- **Slack threads and one identity** (#400). `app_mention` events from
   allow-listed users become `sl_<channel>_t<ts>` sessions; the thread rides
   along in the Slack transport, so replies, Confirm cards, the `/add`
   `output_spec` (`<channel>/<ts>`) and the end-of-task reply all go into the
@@ -479,8 +479,11 @@ These are best-effort. GitHub branch protection is the hard backstop.
 
 `[telegram.agent]` (default off) is a separate module. With the table
 absent, the paths above are unchanged. When `enabled = true`, the
-assistant's stable instructions carry the name and persona. Memory and the
-live hub/swarm block are appended after the variable marker on each turn
+assistant's stable instructions carry the name and persona, then the stable
+context (memory facts, topic notes, context files, shared brain), so the
+provider caches them with the session (#400 prompt caching). Who wrote, the
+recent turn log and the live hub/swarm block are appended after the variable
+marker on each turn
 (no extra HTTP: worker rows come from the hub's last `/status` poll, and a
 cache older than 5 minutes is labelled stale). Typed `/memory`, `/remember`,
 `/forget`, `/hub`, `/swarm`, `/whoami`, and `/label` exist only then.

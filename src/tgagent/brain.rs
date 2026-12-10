@@ -1,4 +1,4 @@
-//! Shared brain (#381): rulings and notes from a git repo (or a local
+//! Shared brain (#400): rulings and notes from a git repo (or a local
 //! folder) that every chat turn reads as context.
 //!
 //! `[telegram.agent.shared_brain] source` is cloned read-only into
@@ -102,7 +102,7 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
 /// The clone dir and every directory from `_src` down to it are real
 /// directories (no symlink anywhere from the worktree root), and an
 /// existing `.git` is a real directory inside it, not a link or a
-/// `gitdir:` file pointing at another repo (#381 review).
+/// `gitdir:` file pointing at another repo (#400 review).
 fn clone_path_ok(dir: &Path) -> Result<()> {
     // `<worktree_root>/_src/assistant-brain`: check from the worktree root.
     let root = dir
@@ -130,7 +130,7 @@ pub fn sync(b: &SharedBrain) -> Result<String> {
     let _g = GIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = &b.dir;
     // Never run git in (or reset, clean) a checkout the clone dir was
-    // swapped for (#381 review).
+    // swapped for (#400 review).
     clone_path_ok(dir)?;
     let source = crate::config::expand_path(&b.source)
         .to_string_lossy()
@@ -257,7 +257,7 @@ fn start_sync(cfg: &Config, due: Due) -> bool {
 }
 
 /// `*.md` under the brain root. Nothing when the root (or any part of
-/// `subdir`) is a link out of the clone (#381 review); linked dirs and files
+/// `subdir`) is a link out of the clone (#400 review); linked dirs and files
 /// inside are skipped.
 fn brain_files(b: &SharedBrain) -> Vec<PathBuf> {
     let base = plain_dir(b).unwrap_or_else(|| b.dir.clone());
@@ -284,7 +284,7 @@ fn md_files(dir: &Path) -> Vec<PathBuf> {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            // A link in the brain is never followed (#381 review).
+            // A link in the brain is never followed (#400 review).
             if name.starts_with('.') || e.file_type().is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
