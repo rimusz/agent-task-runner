@@ -124,6 +124,16 @@ fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
         "1 of 4 in use (coding 0 of 2, testing 1 of 1)"
     );
     assert_eq!(fact(&v, "Its hub"), "http://127.0.0.1:7421");
+    // #418: the hub's version, once the hub has answered with one.
+    for (hub, said) in [
+        ("0.1.76 (abc1234)", "0.1.76"),
+        ("0.1.80 (abc1234)", "0.1.80 (this one is behind)"),
+        ("0.1.70", "0.1.70 (this one is ahead)"),
+    ] {
+        let mut c = Case::new();
+        c.link.as_mut().unwrap().hub_version = hub.into();
+        assert_eq!(fact(&c.view(), "Hub's atr version"), said, "{hub}");
+    }
     assert_eq!(
         v.heartbeat,
         Line {

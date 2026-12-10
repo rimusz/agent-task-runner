@@ -526,6 +526,7 @@ function machineWarnings(w) {
   const c = w.compute || {};
   const bad = l => l === "warn" || l === "fail";
   if (w.version_behind) out.push({level: "warn", text: "atr behind the hub"});
+  if (w.version_ahead) out.push({level: "warn", text: "atr newer than the hub"});
   if (w.push_heartbeat && w.push_heartbeat.stale && ANSWERS.includes(w.state)) out.push({level: "warn", text: "heartbeat late"});
   if (w.lists && w.lists.level === "warn") out.push({level: "warn", text: "lists differ from the hub"});
   if (bad(c.load_level)) out.push({level: c.load_level, text: "heavy load"});
