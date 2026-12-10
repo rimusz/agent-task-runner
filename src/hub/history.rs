@@ -436,7 +436,55 @@ struct Cell {
     cost: Option<f64>,
 }
 
+/// The share served from cache in percent, by the same rule as `atr usage`
+/// and `/usage` (`hit_ratio_from_sums`); `None` when nothing was read.
+fn kind_hit(kind: &str, c: &Cell) -> Option<i64> {
+    crate::providers::hit_ratio_from_sums(kind, c.input, c.cached, c.cache_write)
+        .map(|h| (h * 100.0).round() as i64)
+}
+
 impl Cell {
+    fn sum(cells: &[Cell]) -> Cell {
+        let mut t = Cell::default();
+        for c in cells {
+            t.merge(c);
+        }
+        t
+    }
+
+    fn merge(&mut self, c: &Cell) {
+        self.runs += c.runs;
+        self.successes += c.successes;
+        self.input += c.input;
+        self.cached += c.cached;
+        self.cache_write += c.cache_write;
+        self.output += c.output;
+        if let Some(v) = c.cost {
+            self.cost = Some(self.cost.unwrap_or(0.0) + v);
+        }
+    }
+
+    /// One provider's range totals (#403): tokens read and written, the share
+    /// served from cache (`hit_pct`, cached over everything read, as the page
+    /// shows it) and the money caching saved (`saved_usd`, the same estimate
+    /// as `atr usage` and `/usage`; `null` without a reported cost).
+    fn totals(&self, kind: &str) -> Value {
+        json!({
+            "runs": self.runs,
+            "successes": self.successes,
+            "input": self.input,
+            "cached": self.cached,
+            "cache_write": self.cache_write,
+            "output": self.output,
+            "read": self.input + self.cached + self.cache_write,
+            "cost_usd": self.cost,
+            "hit_pct": kind_hit(kind, self),
+            "saved_usd": self.cost.and_then(|c| {
+                crate::usage::estimated_usd_saved(kind, self.input, self.cached, self.cache_write, c)
+            }),
+        })
+    }
+
     fn add(&mut self, r: &HubUsageDay) {
         self.runs += r.runs;
         self.successes += r.successes;
@@ -541,6 +589,9 @@ pub fn build_range(
             .or_insert_with(|| vec![Cell::default(); days.len()])[i]
             .add(r);
     }
+    let mut all = Cell::default();
+    let mut saved_all: Option<f64> = None;
+    let mut hit_den = 0i64;
     let providers: Vec<Value> = provs
         .into_iter()
         .map(|(name, (kind, by_day, by_worker))| {
@@ -548,14 +599,29 @@ pub fn build_range(
                 .into_iter()
                 .map(|(w, cells)| (w, Value::Array(cells.iter().map(Cell::json).collect())))
                 .collect();
+            let sum = Cell::sum(&by_day);
+            let totals = sum.totals(&kind);
+            all.merge(&sum);
+            hit_den += crate::usage::hit_denom(&kind, sum.input, sum.cached, sum.cache_write);
+            if let Some(v) = totals["saved_usd"].as_f64() {
+                saved_all = Some(saved_all.unwrap_or(0.0) + v);
+            }
             json!({
                 "name": name,
                 "kind": kind,
                 "by_day": by_day.iter().map(Cell::json).collect::<Vec<_>>(),
                 "by_worker": by_worker,
+                "totals": totals,
             })
         })
         .collect();
+    // The section's totals (#403): every provider in the range, with the
+    // money caching saved where a provider reports cost.
+    let mut totals = all.totals("");
+    // Cached over each provider's own denominator, as the `/usage` total.
+    totals["hit_pct"] =
+        json!((hit_den > 0).then(|| ((all.cached as f64 / hit_den as f64) * 100.0).round() as i64));
+    totals["saved_usd"] = json!(saved_all);
 
     let workers: Vec<Value> = cfg
         .workers
@@ -597,6 +663,7 @@ pub fn build_range(
         "label": range.label(),
         "days": days,
         "providers": providers,
+        "totals": totals,
         "workers": workers,
         "missing": missing,
     })
@@ -964,6 +1031,19 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(by_day.len(), 7);
         assert_eq!(by_day[6]["input"], 200, "two workers");
         assert_eq!(by_day[1]["input"], 80);
+        // #403: the range totals per provider and for the section, with the
+        // money caching saved by the same estimate as `atr usage`.
+        let t = &h["providers"][0]["totals"];
+        assert_eq!(t["input"], 280);
+        assert_eq!(t["cached"], 40);
+        assert_eq!(t["read"], 340);
+        assert_eq!(t["runs"], 8);
+        assert_eq!(t["hit_pct"], 12);
+        assert_eq!(t["cost_usd"], 2.0);
+        let saved = crate::usage::estimated_usd_saved("claude", 280, 40, 20, 2.0).unwrap();
+        assert_eq!(t["saved_usd"].as_f64(), Some(saved));
+        assert_eq!(h["totals"]["read"], 340);
+        assert_eq!(h["totals"]["saved_usd"].as_f64(), Some(saved));
         // A custom range that ends before today leaves later days out.
         let range =
             Range::from_query(Some("period=custom&from=2026-11-19&to=2026-11-21"), now()).unwrap();

@@ -1290,7 +1290,10 @@ fn page_is_read_only() {
     // else), and also picks the Failed window (#366: no toggle of its own).
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
-    assert_eq!(PAGE.matches("<button").count(), 5);
+    // #403: a machine card and a provider row open and close in place.
+    assert_eq!(PAGE.matches("<button").count(), 7);
+    assert_eq!(PAGE.matches("data-machine=").count(), 1);
+    assert_eq!(PAGE.matches("data-provider=").count(), 1);
     assert_eq!(PAGE.matches("data-goto=").count(), 1);
     assert_eq!(PAGE.matches("data-tab=").count(), 1);
     assert!(!PAGE.contains("data-days="));
@@ -1921,17 +1924,19 @@ fn a_passed_reset_is_never_a_current_meter() {
     assert!(!bars[0]["resets"].as_str().unwrap().starts_with("resets "));
 }
 
-/// The page puts Work above the machines, and Usage by provider under the
-/// machines (#338).
+/// The page puts Work above the machines, and the Providers section under
+/// the machines (#338); its totals open that section (#403: they were a row
+/// at the top, the same numbers twice).
 #[test]
-fn the_page_order_is_kpis_work_machines_usage() {
+fn the_page_order_is_work_machines_then_provider_totals_and_rows() {
     let page = PAGE;
     let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("{needle}"));
     let order = [
         at(r#"id="hero""#),
-        at(r#"id="kpis""#),
         at(r#"id="tasks""#),
         at(r#"id="machines""#),
+        at("<h2>Providers"),
+        at(r#"id="kpis""#),
         at(r#"id="usage""#),
     ];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
@@ -2277,11 +2282,11 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     let i_machines = PAGE.find("id=\"machines\"").unwrap();
     let i_behind = PAGE.find("id=\"behind\"").unwrap();
     assert!(i_hero < i_tasks);
-    // Usage by provider sits under Machines (#338).
+    // The Providers section sits under Machines (#338, #403).
     assert!(i_tasks < i_machines);
     assert!(i_machines < i_usage);
     assert!(i_usage < i_behind);
-    let i_heading = PAGE.find("Usage by provider").unwrap();
+    let i_heading = PAGE.find("<h2>Providers").unwrap();
     assert!(i_machines < i_heading && i_heading < i_usage);
     assert!(PAGE.contains("function spark"));
     assert!(PAGE.contains("lastTasks = d.tasks"));
@@ -2294,7 +2299,7 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     assert!(PAGE[..i_range].contains("<div class=\"top\">"));
     assert!(PAGE.contains("position: sticky"));
     assert!(PAGE.contains("id=\"kpis\""));
-    assert!(PAGE.contains("Usage by provider"));
+    assert!(!PAGE.contains("Usage by provider"));
     assert!(PAGE.contains("machines-count"));
     assert!(!PAGE.contains("lastTasks = d  paintWork"));
     assert!(!PAGE.contains(".stale </style>"));
@@ -2649,4 +2654,164 @@ setTimeout(() => {
         json!([]),
         "with Custom open these stick out at 360 px: {r}"
     );
+}
+
+/// Runs `body` under node after the page's helpers between `// BEGIN {name}`
+/// and `// END {name}`; skipped where node is not installed.
+fn node_check(name: &str, body: &str) {
+    let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        eprintln!("node is not installed: skipping");
+        return;
+    };
+    assert!(node.status.success());
+    let begin = PAGE.find(&format!("// BEGIN {name}")).unwrap();
+    let end = PAGE.find(&format!("// END {name}")).unwrap();
+    let script = format!(
+        "{}\nconst assert = require(\"assert\");\n{body}",
+        &PAGE[begin..end]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("check.js");
+    std::fs::write(&file, script).unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #403: a machine card is one compact row: what it does, one capacity line,
+/// a badge only when something is off; down and troubled machines first.
+#[test]
+fn the_machine_helpers_make_one_compact_row() {
+    node_check(
+        "machine helpers",
+        r#"
+const up = {name: "host-a", state: "up", level: "ok", word: "Up", note: "idle",
+  compute: {load_pct: 16, mem_avail_mb: 21504, load_level: "ok", mem_level: "ok"},
+  slots: {text: "1 of 2 slots free", rows: [{name: "coding", used: 1, max: 2}, {name: "total", used: 1, max: 2}]},
+  running: [{what: "app #401", title: "Fix it"}], running_total: 3};
+assert.strictEqual(machineDoing(up), "working on app #401: Fix it and 2 more");
+assert.strictEqual(machineDoing(Object.assign({}, up, {running: []})), "idle");
+assert.strictEqual(machineDoing({state: "down", word: "Down", note: "not answering; last answered 1 h ago"}), "not answering; last answered 1 h ago");
+assert.strictEqual(machineCapacity(up), "load 16% · 21.0 GB free · slots 1/2");
+// A down machine has no live numbers; last known slots are not "now".
+assert.strictEqual(machineCapacity({slots: {last_known: true, rows: [{name: "total", used: 0, max: 3}]}}), "");
+assert.deepStrictEqual(machineWarnings(up), []);
+const hot = Object.assign({}, up, {version_behind: true, compute: {load_pct: 92, load_level: "fail", mem_level: "warn"}});
+assert.deepStrictEqual(machineWarnings(hot).map(w => w.text), ["atr behind the hub", "heavy load", "low memory"]);
+assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state: "up"}).map(w => w.text), ["heartbeat late"]);
+// A down machine says it once (its state), not again as a late heartbeat.
+assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state: "down"}), []);
+const down = {name: "mac", level: "fail"};
+assert.deepStrictEqual(orderMachines([up, hot, down]).map(w => w === up ? "up" : w === hot ? "hot" : "down"), ["down", "hot", "up"]);
+assert.deepStrictEqual(toggled(["b"], "a"), ["a", "b"]);
+assert.deepStrictEqual(toggled(["a", "b"], "a"), ["b"]);
+assert.deepStrictEqual(toggled(null, "a"), ["a"]);
+"#,
+    );
+}
+
+/// #403: a provider row says how much quota is LEFT (the tightest window
+/// fills the bar), "not reported" once when there is no figure, and the
+/// reset time only while it is limited; limited and cooling sort first.
+#[test]
+fn the_provider_helpers_say_what_is_left() {
+    node_check(
+        "usage helpers",
+        r#"
+assert.strictEqual(windowShort("5 hours"), "5h");
+assert.strictEqual(windowShort("7 days · host-b"), "7d (host-b)");
+assert.strictEqual(windowShort("Gemini, 5 hours"), "Gemini, 5 hours");
+const bars = [{label: "5 hours", pct: 1, resets: "resets 13:40 UTC"}, {label: "7 days", pct: 11, resets: "resets Dec 8"}];
+const ready = leftSummary({state: "ready"}, bars);
+assert.deepStrictEqual(ready, {pct: 89, level: "ok", text: "5h: 99% left · 7d: 89% left · resets Dec 8"});
+assert.strictEqual(leftSummary({state: "ready"}, [{label: "7 days", pct: 75}]).level, "warn");
+assert.strictEqual(leftSummary({state: "ready"}, [{label: "7 days", pct: 95}]).level, "fail");
+assert.deepStrictEqual(leftSummary({state: "ready"}, []), {pct: null, level: "muted", text: "usage left: not reported"});
+assert.strictEqual(leftSummary({state: "ready"}, [{label: "7 days", pct: 40, stale: true}]).text, "usage left: not reported (last read is old)");
+const lim = leftSummary({state: "limited", resets: "resets 12:09 UTC (in 1 h 4 min)"}, bars);
+assert.deepStrictEqual(lim, {pct: 0, level: "fail", text: "quota reached · resets 12:09 UTC (in 1 h 4 min)"});
+assert.strictEqual(leftSummary({state: "cooling"}, []).text, "cooling down");
+const ps = [{name: "claude", state: "ready"}, {name: "spark", state: "off"}, {name: "agy", state: "limited"}, {name: "grok", state: "cooling"}];
+assert.deepStrictEqual(orderProviders(ps).map(p => p.name), ["grok", "agy", "claude", "spark"]);
+assert.strictEqual(fmtUsd(null), "–");
+assert.strictEqual(fmtUsd(22.319), "$22.32");
+assert.strictEqual(fmtUsd(1991.4), "$1,991");
+// Stuck rows come first in a Work tab.
+"#,
+    );
+    node_check(
+        "work helpers",
+        r#"
+const t = {waiting: {total: 3, rows: [{machine: "a"}, {machine: "b", stuck: "x"}, {machine: "c"}]}};
+assert.deepStrictEqual(workRows(t, {tab: "waiting", days: 7, machine: "", provider: "", repo: ""}).map(r => r.machine), ["b", "a", "c"]);
+"#,
+    );
+}
+
+/// #403: one row per provider across the machines: the worst state that is
+/// not off (and where, when only some machines have it), running n/max, the
+/// models, its place in each class list, the reset time only while limited;
+/// limited and cooling first.
+#[test]
+fn the_provider_summary_puts_limited_first_with_its_reset() {
+    let provs = |cooling: bool, skip: bool| {
+        json!([
+            {"name": "claude", "kind": "claude", "enabled": true, "inflight": 1, "max_parallel": 2, "model": "opus"},
+            {"name": "agy", "kind": "agy", "enabled": true, "inflight": 0, "max_parallel": 1, "model": "gemini-pro",
+             "cooling": cooling, "skip_new": skip},
+            {"name": "spark", "kind": "opencode", "enabled": false, "inflight": 0, "max_parallel": 1, "model": ""},
+        ])
+    };
+    let mut a = status(vec![]);
+    a["providers"] = provs(false, true);
+    a["plan_usage"] = json!([plan("agy", "gemini_5h", 100.0, "2026-12-03T12:09:00Z")]);
+    let mut b = status(vec![]);
+    b["providers"] = provs(false, false);
+    let v = Fix::new(
+        r#"
+[[provider]]
+name = "agy"
+kind = "agy"
+cli = "/bin/true"
+[labels."atr:code"]
+providers = ["claude", "agy"]
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+[[worker]]
+name = "host-b"
+status_url = "http://127.0.0.1:4/status"
+"#,
+    )
+    .snap("host-a", up(a, 2))
+    .snap("host-b", up(b, 2))
+    .build();
+    let p = v["usage"]["providers"].as_array().unwrap();
+    let names: Vec<&str> = p.iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["agy", "claude", "spark"], "{p:?}");
+    let agy = &p[0];
+    assert_eq!(agy["state"], "limited");
+    assert_eq!(agy["word"], "Limited");
+    assert_eq!(agy["where"], json!(["host-a"]));
+    assert_eq!(agy["models"], json!(["gemini-pro"]));
+    assert_eq!(agy["classes"], json!(["atr:code 2nd"]));
+    let resets = agy["resets"].as_str().unwrap();
+    assert!(resets.starts_with("resets 12:09 UTC ("), "{agy}");
+    assert!(resets.ends_with("(in 1 h 4 min)"), "{agy}");
+    let claude = &p[1];
+    assert_eq!(claude["state"], "ready");
+    assert!(claude["where"].is_null() && claude["resets"].is_null());
+    assert_eq!(
+        (claude["inflight"].as_u64(), claude["max"].as_u64()),
+        (Some(2), Some(4))
+    );
+    assert_eq!(claude["classes"], json!(["atr:code 1st"]));
+    assert_eq!(p[2]["state"], "off");
+    assert_eq!(p[2]["level"], "muted");
 }

@@ -375,7 +375,8 @@ pub fn prompt_tokens(kind: &str, input: i64, cache_read: i64, cache_write: i64) 
     }
 }
 
-fn hit_denom(kind: &str, input: i64, cache_read: i64, cache_write: i64) -> i64 {
+/// What a cache hit is out of, by kind (codex leaves the cache write out).
+pub fn hit_denom(kind: &str, input: i64, cache_read: i64, cache_write: i64) -> i64 {
     let mut d = input.saturating_add(cache_read);
     if !openai_inclusive_input(kind) {
         d = d.saturating_add(cache_write);
