@@ -4815,7 +4815,7 @@ window = "00:00-00:01"
             "github",
         );
         assert!(run(&db).is_empty());
-        // The #400 state: an atr:code issue whose task replies.
+        // The #381 state: an atr:code issue whose task replies.
         task("stage-381", "atr:code", "reply", "waiting", "github");
         task(
             "stage-382",
