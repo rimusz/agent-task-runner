@@ -239,7 +239,7 @@ fn start_sync(cfg: &Config, due: Due) -> bool {
     }
     state().last_attempt = Some(Instant::now());
     let spawned = std::thread::Builder::new()
-        .name("atr-shared-brain".into())
+        .name("atr-shared-notes".into())
         .spawn(move || {
             let r = sync(&b);
             match &r {

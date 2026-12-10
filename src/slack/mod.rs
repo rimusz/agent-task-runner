@@ -1,4 +1,4 @@
-//! Slack Socket Mode transport and alert sink for Atr Bot.
+//! Slack Socket Mode transport and alert sink for atr assistant.
 //!
 //! Uses the same agent, commands, host-local memory, and Confirm gates as
 //! Telegram (`src/telegram/`, `src/tgagent/`). Default off (`[slack] enabled = false`).

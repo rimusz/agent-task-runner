@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn env_var_names() {
-        assert_eq!(default_env_var("TaskrApps"), "ATR_GH_TOKEN_TASKRAPPS");
+        assert_eq!(default_env_var("OtherOrg"), "ATR_GH_TOKEN_OTHERORG");
         assert_eq!(default_env_var("my-org.x"), "ATR_GH_TOKEN_MY_ORG_X");
         assert!(valid_env_name("ATR_GH_TOKEN_X"));
         assert!(!valid_env_name("1BAD"));
@@ -417,29 +417,28 @@ mod tests {
     #[test]
     fn tokens_table_edit_preserves_comments() {
         let text = "# top comment\n[github]\nenabled = false # keep me\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
-        let (t, prev) =
-            edit_tokens_table(text, "TaskrApps", Some("ATR_GH_TOKEN_TASKRAPPS")).unwrap();
+        let (t, prev) = edit_tokens_table(text, "OtherOrg", Some("ATR_GH_TOKEN_OTHERORG")).unwrap();
         assert!(prev.is_none());
         assert!(
             t.contains("# top comment") && t.contains("# keep me"),
             "{t}"
         );
         assert!(
-            t.contains("[github.tokens]") && t.contains("TaskrApps = \"ATR_GH_TOKEN_TASKRAPPS\""),
+            t.contains("[github.tokens]") && t.contains("OtherOrg = \"ATR_GH_TOKEN_OTHERORG\""),
             "{t}"
         );
         let cfg = crate::config::parse_config_toml(&t).unwrap();
         assert_eq!(cfg.github.tokens.len(), 1);
         // case-insensitive replace
-        let (t2, prev) = edit_tokens_table(&t, "taskrapps", Some("OTHER")).unwrap();
-        assert_eq!(prev.as_deref(), Some("ATR_GH_TOKEN_TASKRAPPS"));
+        let (t2, prev) = edit_tokens_table(&t, "otherorg", Some("OTHER")).unwrap();
+        assert_eq!(prev.as_deref(), Some("ATR_GH_TOKEN_OTHERORG"));
         let cfg = crate::config::parse_config_toml(&t2).unwrap();
         assert_eq!(cfg.github.tokens.len(), 1);
         assert_eq!(
-            cfg.github.tokens.get("taskrapps").map(String::as_str),
+            cfg.github.tokens.get("otherorg").map(String::as_str),
             Some("OTHER")
         );
-        let (t3, prev) = edit_tokens_table(&t2, "TASKRAPPS", None).unwrap();
+        let (t3, prev) = edit_tokens_table(&t2, "OTHERORG", None).unwrap();
         assert_eq!(prev.as_deref(), Some("OTHER"));
         assert!(crate::config::parse_config_toml(&t3)
             .unwrap()
@@ -482,22 +481,22 @@ mod tests {
         std::fs::write(&cp, "# mine\n[github]\nenabled = false\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n").unwrap();
         // Unreachable API: validation is a soft warning, values still stored.
         std::env::set_var("ATR_GITHUB_API", "http://127.0.0.1:9");
-        let out = set(&cp, "TaskrApps", None, "tok-secret-value").unwrap();
+        let out = set(&cp, "OtherOrg", None, "tok-secret-value").unwrap();
         assert!(!out.contains("tok-secret-value"), "{out}");
-        assert!(out.contains("ATR_GH_TOKEN_TASKRAPPS"));
+        assert!(out.contains("ATR_GH_TOKEN_OTHERORG"));
         let env = std::fs::read_to_string(dir.path().join("shadow.env")).unwrap();
-        assert!(env.contains("ATR_GH_TOKEN_TASKRAPPS=tok-secret-value"));
+        assert!(env.contains("ATR_GH_TOKEN_OTHERORG=tok-secret-value"));
         let lst = list(&cp).unwrap();
         assert!(
-            lst.contains("TaskrApps") && !lst.contains("tok-secret-value"),
+            lst.contains("OtherOrg") && !lst.contains("tok-secret-value"),
             "{lst}"
         );
-        let out = remove(&cp, "taskrapps").unwrap();
+        let out = remove(&cp, "otherorg").unwrap();
         assert!(out.contains("removed"));
         let env = std::fs::read_to_string(dir.path().join("shadow.env")).unwrap();
-        assert!(!env.contains("ATR_GH_TOKEN_TASKRAPPS"));
+        assert!(!env.contains("ATR_GH_TOKEN_OTHERORG"));
         assert!(std::fs::read_to_string(&cp).unwrap().contains("# mine"));
-        assert!(remove(&cp, "taskrapps").is_err());
+        assert!(remove(&cp, "otherorg").is_err());
         std::env::remove_var("ATR_GITHUB_API");
     }
 }

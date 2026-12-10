@@ -1294,7 +1294,7 @@ bot_token_env = "ATR_TEST_TG_TOKEN"
 allowed_chat_ids = [42]
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 [telegram.agent.memory]
 enabled = true
 dir = "{r}/mem"
@@ -1438,7 +1438,7 @@ cli = "/bin/true"
         )
         .unwrap();
 
-        // Mini-hub default shape: 24k total, 0 facts, small logs, 21k rulings.md.
+        // hub-host default shape: 24k total, 0 facts, small logs, 21k rulings.md.
         let cfg = test_cfg(
             dir.path(),
             &format!(
@@ -1476,7 +1476,7 @@ cli = "/bin/true"
         let rulings_dir = dir.path().join("rulings");
         fs::create_dir_all(&rulings_dir).unwrap();
 
-        // Create 20 ruling files totaling ~60k chars (like rulings/*.md on Mini hub).
+        // Create 20 ruling files totaling ~60k chars (like rulings/*.md on hub host).
         let fake_secret = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz");
         for i in 1..=20 {
             let content = format!(

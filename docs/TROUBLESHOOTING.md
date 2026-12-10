@@ -540,7 +540,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   Plain Q&A and `@provider` questions do not need Confirm.
 - `/add host` folder missing: atr creates `telegram.host_dir` (default
   `~/atr-ops`; `mini_dir` still works as an alias). It is a plain
-  directory, not a git worktree. `/add mini …` is a repo named `mini` if
+  directory, not a git worktree. `/add mhost …` is a repo named `mhost` if
   you have one, otherwise prompt text.
 - `/add —provider …` from iPhone: Smart Punctuation em/en dashes are
   treated as `--`. If the prompt still contains a dash, the flags were

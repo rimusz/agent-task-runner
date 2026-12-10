@@ -371,8 +371,8 @@ mod tests {
             merged: true,
         };
         assert_eq!(
-            merged.refusal("NixerTechnologies/nixer-app", 363).unwrap(),
-            "Not started: pull request NixerTechnologies/nixer-app#363 is already merged."
+            merged.refusal("ExampleOrg/nixer-app", 363).unwrap(),
+            "Not started: pull request ExampleOrg/nixer-app#363 is already merged."
         );
         let closed = Target::Gone {
             pr: false,
