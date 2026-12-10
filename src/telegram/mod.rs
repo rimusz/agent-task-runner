@@ -10,6 +10,7 @@ mod format;
 mod hub_cmds;
 pub mod knowledge;
 mod markdown;
+mod model_cmd;
 mod notify_batch;
 mod shared_cmds;
 mod task_card;

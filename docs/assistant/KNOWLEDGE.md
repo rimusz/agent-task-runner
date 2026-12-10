@@ -87,6 +87,7 @@ or custom dates. Say "in the last 24 hours", never "today"; there is no
 | Which slots are taken? | `slots` | held by finished tasks with undelivered work; auto-release after `[worktree] held_slot_release_after` |
 | Hub lane stuck or moved? | `hub cycles`, `worker list` | lane state per worker, `no ack`, `not_proven`, a worker label missing on GitHub |
 | Which hosts are behind the hub? | `worker list`, `doctor` | `atr <version> (behind the hub)` per worker, `hub version <worker>` warnings |
+| Why did a worker not follow the hub's version? | `status`, `doctor` on that worker | `follow hub:` line (busy, waiting for the slot, `upgrade_hold`, held by release notes, failed and backing off 6 h) |
 | Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
 
 ## Chat commands
@@ -95,6 +96,11 @@ The person can type any command from the one command table (`/help` lists
 them all): `/dashboard` (alias `/ui`) for the dashboard link, `/status`,
 `/tasks`, `/usage`, `/diag <command>`, `/pause`, `/resume`, `/retry <id>`,
 `/cancel <id>`, `/new`. Point them at the right one instead of guessing.
+With `[telegram] model_commands` on, `/model <provider> [model]` changes
+which provider/model this chat itself uses, `/task_model <provider> [model]` the default for tasks started from the
+chat (`reset` clears either). When they ask for a provider/model for one
+task, propose `ATR: /add … --provider <p> --prefer <model>`, or
+`--model <model>` only when they want that one and no fallback.
 
 ## Actions (owner confirms)
 

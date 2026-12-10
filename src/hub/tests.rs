@@ -183,7 +183,7 @@ fn status(running: &[&str], tasks: Vec<Value>) -> Value {
 /// A worker task row. A resting one says `VERDICT: PASS`, as a proof lane on
 /// a current worker does (#362); tests of the verdict rule set their own.
 fn task(key: &str, issue: i64, st: &str, outcome: &str) -> Value {
-    let mut t = json!({"key": key, "issue": issue, "repo": "nixer-app", "role": "worker",
+    let mut t = json!({"key": key, "issue": issue, "repo": "app-repo", "role": "worker",
            "parent": null, "status": st, "last_outcome": outcome, "why": ""});
     pass_verdict(&mut t);
     t
@@ -235,11 +235,11 @@ fn view_reads_status_lock_window_and_running_proofs() {
     assert_eq!(view_for(&w, Some(&stale), &[], noon).avail, Avail::Free);
     // Running proof lane vs coding task.
     assert_eq!(
-        view_for(&w, Some(&status(&["nixer-app-9-ios"], vec![])), &[], noon).avail,
+        view_for(&w, Some(&status(&["app-repo-9-ios"], vec![])), &[], noon).avail,
         Avail::ProofBusy
     );
     assert_eq!(
-        view_for(&w, Some(&status(&["nixer-app-9"], vec![])), &[], noon).avail,
+        view_for(&w, Some(&status(&["app-repo-9"], vec![])), &[], noon).avail,
         Avail::CodingBusy
     );
     // A chat assistant turn alone does not make the worker busy (#400).
@@ -328,28 +328,28 @@ fn lane_outcome_reads_the_lane_task() {
     let st = status(
         &[],
         vec![
-            task("nixer-app-9-ios", 9, "waiting", "success"),
-            task("nixer-app-9-android", 9, "failed", "failed"),
-            task("nixer-app-9", 9, "running", ""),
+            task("app-repo-9-ios", 9, "waiting", "success"),
+            task("app-repo-9-android", 9, "failed", "failed"),
+            task("app-repo-9", 9, "running", ""),
             json!({"key": "other-9", "issue": 9, "repo": "other", "role": "worker",
                    "parent": null, "status": "done", "last_outcome": "success"}),
         ],
     );
-    let (k, o) = lane_outcome(&st, "nixer-app", 9, Some("ios"));
-    assert_eq!(k.as_deref(), Some("nixer-app-9-ios"));
+    let (k, o) = lane_outcome(&st, "app-repo", 9, Some("ios"));
+    assert_eq!(k.as_deref(), Some("app-repo-9-ios"));
     assert!(matches!(o, LaneOutcome::Passed(_)));
     assert!(matches!(
-        lane_outcome(&st, "nixer-app", 9, Some("android")).1,
+        lane_outcome(&st, "app-repo", 9, Some("android")).1,
         LaneOutcome::Failed(_)
     ));
     // The whole-issue lane ignores lane-suffixed tasks.
     assert_eq!(
-        lane_outcome(&st, "nixer-app", 9, None),
-        (Some("nixer-app-9".into()), LaneOutcome::Pending)
+        lane_outcome(&st, "app-repo", 9, None),
+        (Some("app-repo-9".into()), LaneOutcome::Pending)
     );
     // Other issue or repo: nothing found yet.
     assert_eq!(
-        lane_outcome(&st, "nixer-app", 10, Some("ios")),
+        lane_outcome(&st, "app-repo", 10, Some("ios")),
         (None, LaneOutcome::Pending)
     );
     assert_eq!(lane_outcome(&st, "nope", 9, Some("ios")).0, None);
@@ -358,23 +358,23 @@ fn lane_outcome_reads_the_lane_task() {
     let st = status(
         &[],
         vec![
-            task("nixer-app-1-ios", 1, "waiting", "stalled"),
-            task("nixer-app-2-ios", 2, "queued", ""),
-            task("nixer-app-3-ios", 3, "held", ""),
-            json!({"key": "nixer-app-4-ios", "issue": 4, "repo": "nixer-app", "role": "worker",
+            task("app-repo-1-ios", 1, "waiting", "stalled"),
+            task("app-repo-2-ios", 2, "queued", ""),
+            task("app-repo-3-ios", 3, "held", ""),
+            json!({"key": "app-repo-4-ios", "issue": 4, "repo": "app-repo", "role": "worker",
                    "parent": null, "status": "failed", "last_outcome": "failed",
                    "retry_next_at": "2026-11-29T10:00:00Z"}),
-            json!({"key": "nixer-app-5-ios", "issue": 5, "repo": "nixer-app", "role": "plan",
+            json!({"key": "app-repo-5-ios", "issue": 5, "repo": "app-repo", "role": "plan",
                    "parent": null, "status": "failed"}),
         ],
     );
     assert!(matches!(
-        lane_outcome(&st, "nixer-app", 1, Some("ios")).1,
+        lane_outcome(&st, "app-repo", 1, Some("ios")).1,
         LaneOutcome::Failed(_)
     ));
     for n in [2, 3, 4, 5] {
         assert_eq!(
-            lane_outcome(&st, "nixer-app", n, Some("ios")).1,
+            lane_outcome(&st, "app-repo", n, Some("ios")).1,
             LaneOutcome::Pending,
             "{n}"
         );
@@ -400,7 +400,7 @@ fn parse_proof_lane_key_skips_a_numeric_sha_and_reads_round_suffixes() {
         })
     );
     assert_eq!(
-        parse_proof_lane_key("nixer-app-11-ios"),
+        parse_proof_lane_key("app-repo-11-ios"),
         Some(ProofLaneKey {
             issue: 11,
             lane: "ios",
@@ -432,10 +432,10 @@ fn parse_proof_lane_key_skips_a_numeric_sha_and_reads_round_suffixes() {
         proof_lane_sha_token("mhost-347-3ea14be3-ios-r3"),
         Some("3ea14be3")
     );
-    assert_eq!(proof_lane_sha_token("nixer-app-11-ios"), None);
+    assert_eq!(proof_lane_sha_token("app-repo-11-ios"), None);
     assert_eq!(parse_proof_lane_key("mhost-13a3e6e5-ios"), None);
-    assert_eq!(parse_proof_lane_key("nixer-app-9"), None);
-    assert_eq!(parse_proof_lane_key("mhost-343-ios-postjob-fix"), None);
+    assert_eq!(parse_proof_lane_key("app-repo-9"), None);
+    assert_eq!(parse_proof_lane_key("mhost-343-ios-request-fix"), None);
     let w = worker("m1", "");
     assert_eq!(
         view_for(
@@ -451,7 +451,7 @@ fn parse_proof_lane_key_skips_a_numeric_sha_and_reads_round_suffixes() {
 
 #[test]
 fn lane_outcome_reads_round_keys_null_issue_and_path_repos() {
-    let path = "/Users/me/atr-repos/nixer-app-atr";
+    let path = "/Users/me/atr-repos/app-repo-atr";
     let st = status(
         &[],
         vec![
@@ -459,34 +459,34 @@ fn lane_outcome_reads_round_keys_null_issue_and_path_repos() {
             cli_task("mhost-347-3ea14be3-ios", path, "failed", "failed"),
             cli_task(
                 "m1-347-3ea14be3-android-r2",
-                "nixer-app",
+                "app-repo",
                 "needs_attention",
                 "",
             ),
-            cli_task("m1-347-3ea14be3-android", "nixer-app", "failed", "failed"),
+            cli_task("m1-347-3ea14be3-android", "app-repo", "failed", "failed"),
             // Newer head is round 1 and is listed first. An older sha's
             // higher round later in the list must not hide it.
             cli_task(
                 "m1-343-da465396-android",
-                "ExampleOrg/nixer-app",
+                "ExampleOrg/app-repo",
                 "needs_attention",
                 "",
             ),
             cli_task(
                 "m1-343-41e16a89-android-r5",
-                "nixer-app",
+                "app-repo",
                 "waiting",
                 "success",
             ),
         ],
     );
-    let (k, o) = lane_outcome(&st, "nixer-app", 347, Some("ios"));
+    let (k, o) = lane_outcome(&st, "app-repo", 347, Some("ios"));
     assert_eq!(k.as_deref(), Some("mhost-347-3ea14be3-ios-r3"));
     assert!(matches!(o, LaneOutcome::Passed(_)));
-    let (k, o) = lane_outcome(&st, "nixer-app", 347, Some("android"));
+    let (k, o) = lane_outcome(&st, "app-repo", 347, Some("android"));
     assert_eq!(k.as_deref(), Some("m1-347-3ea14be3-android-r2"));
     assert!(matches!(o, LaneOutcome::Failed(_)));
-    let (k, o) = lane_outcome(&st, "nixer-app", 343, Some("android"));
+    let (k, o) = lane_outcome(&st, "app-repo", 343, Some("android"));
     assert_eq!(k.as_deref(), Some("m1-343-da465396-android"));
     assert!(matches!(o, LaneOutcome::Failed(_)), "{o:?}");
     // Empty repo is accepted when the key parses to this lane.
@@ -499,7 +499,7 @@ fn lane_outcome_reads_round_keys_null_issue_and_path_repos() {
         ],
     );
     assert_eq!(
-        lane_outcome(&bare, "nixer-app", 347, Some("ios"))
+        lane_outcome(&bare, "app-repo", 347, Some("ios"))
             .0
             .as_deref(),
         Some("mhost-347-3ea14be3-ios-r3")
@@ -514,7 +514,7 @@ fn lane_outcome_reads_round_keys_null_issue_and_path_repos() {
             "success",
         )],
     );
-    assert_eq!(lane_outcome(&other, "nixer-app", 347, Some("ios")).0, None);
+    assert_eq!(lane_outcome(&other, "app-repo", 347, Some("ios")).0, None);
 }
 
 #[test]
@@ -834,7 +834,7 @@ struct Rig {
     router_memo: router::Memo,
 }
 
-const REPO: &str = "acme/nixer-app";
+const REPO: &str = "acme/app-repo";
 
 /// A hub that has run before: both workers are already known, so what they
 /// show is adopted. [`new_rig`] is the first start on an empty state db.
@@ -852,6 +852,12 @@ fn new_rig(hub_extra: &str) -> Rig {
 
 /// [`new_rig`] with the whole `[hub]` body (after `enabled = true`) given.
 fn rig_with_hub(hub_body: &str) -> Rig {
+    // The hub's end-wake agent (no built-in default).
+    let hub_body = if hub_body.contains("notify_agent =") {
+        hub_body.to_string()
+    } else {
+        format!("notify_agent = \"app-team\"\n{hub_body}")
+    };
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::parse_config_toml(&format!(
         r#"
@@ -860,7 +866,7 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{p}"
 github = "{REPO}"
 label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
@@ -1002,7 +1008,7 @@ fn claim_adds_the_class_label_in_the_same_edit_and_stays_idempotent() {
 
     // Coding intake adds the coding class label, not the proof one.
     r.gh.issue(REPO, 3, &["atr:code"]);
-    r.st.set("m1", Some(status(&["nixer-app-1-android"], vec![])));
+    r.st.set("m1", Some(status(&["app-repo-1-android"], vec![])));
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     let labels = r.gh.labels(3);
     assert!(labels.contains(&"atr:code-class".to_string()), "{labels:?}");
@@ -1015,7 +1021,7 @@ fn coding_label_goes_whole_to_one_worker_with_a_plain_label() {
     let r = rig("");
     r.gh.issue(REPO, 3, &["atr:code"]);
     // m1 is running a proof: coding must go to mhost.
-    r.st.set("m1", Some(status(&["nixer-app-1-android"], vec![])));
+    r.st.set("m1", Some(status(&["app-repo-1-android"], vec![])));
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     assert_eq!(r.gh.labels(3), vec!["atr:mhost"]);
     let lanes = r.lanes(3);
@@ -1083,18 +1089,18 @@ fn local_failure_is_retried_once_then_finally_failed_with_one_wake() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-11-ios", 11, "failed", "failed")],
+            vec![task("app-repo-11-ios", 11, "failed", "failed")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-11-android"],
-            vec![task("nixer-app-11-android", 11, "running", "")],
+            &["app-repo-11-android"],
+            vec![task("app-repo-11-android", 11, "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
-    assert_eq!(*r.act.retries.lock().unwrap(), vec!["nixer-app-11-ios"]);
+    assert_eq!(*r.act.retries.lock().unwrap(), vec!["app-repo-11-ios"]);
     let ios = &r.lanes(11)[1];
     assert_eq!((ios.state.as_str(), ios.tries), ("assigned", 1));
     assert!(r.act.wakes.lock().unwrap().is_empty(), "no wake mid-retry");
@@ -1104,23 +1110,23 @@ fn local_failure_is_retried_once_then_finally_failed_with_one_wake() {
     assert_eq!(r.lanes(11)[1].state, "failed");
     let wakes = r.act.wakes.lock().unwrap().clone();
     assert_eq!(wakes.len(), 1);
-    assert_eq!(wakes[0].0, "nixer");
+    assert_eq!(wakes[0].0, "app-team");
     assert!(wakes[0].2, "failure wake is urgent");
     assert!(
-        wakes[0].1.contains("acme/nixer-app#11 failed"),
+        wakes[0].1.contains("acme/app-repo#11 failed"),
         "{}",
         wakes[0].1
     );
     assert!(wakes[0]
         .1
-        .contains("https://github.com/acme/nixer-app/issues/11"));
+        .contains("https://github.com/acme/app-repo/issues/11"));
     assert!(wakes[0].1.contains("ios: mhost failed"), "{}", wakes[0].1);
     // The other lane finishing later does not ping again.
     r.st.set(
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-11-android", 11, "waiting", "success")],
+            vec![task("app-repo-11-android", 11, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1137,19 +1143,14 @@ fn remote_failure_moves_the_lane_once_then_finally_fails() {
         "m1",
         Some(status(
             &[],
-            vec![task(
-                "nixer-app-12-android",
-                12,
-                "needs_attention",
-                "failed",
-            )],
+            vec![task("app-repo-12-android", 12, "needs_attention", "failed")],
         )),
     );
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-12-ios"],
-            vec![task("nixer-app-12-ios", 12, "running", "")],
+            &["app-repo-12-ios"],
+            vec![task("app-repo-12-ios", 12, "running", "")],
         )),
     );
     // mhost is running its own lane (proof busy), so no healthy worker to move
@@ -1168,14 +1169,14 @@ fn remote_failure_moves_the_lane_once_then_finally_fails() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-13-android", 13, "failed", "failed")],
+            vec![task("app-repo-13-android", 13, "failed", "failed")],
         )),
     );
     r.st.set(
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-13-ios", 13, "waiting", "success")],
+            vec![task("app-repo-13-ios", 13, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1205,8 +1206,8 @@ fn remote_failure_moves_the_lane_once_then_finally_fails() {
         Some(status(
             &[],
             vec![
-                task("nixer-app-13-ios", 13, "waiting", "success"),
-                task("nixer-app-13-android", 13, "failed", "failed"),
+                task("app-repo-13-ios", 13, "waiting", "success"),
+                task("app-repo-13-android", 13, "failed", "failed"),
             ],
         )),
     );
@@ -1233,7 +1234,7 @@ fn all_lanes_passed_wakes_once_and_a_restart_never_repeats_it() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-14-ios", 14, "waiting", "success")],
+            vec![task("app-repo-14-ios", 14, "waiting", "success")],
         )),
     );
     // android still pending: no wake yet.
@@ -1243,7 +1244,7 @@ fn all_lanes_passed_wakes_once_and_a_restart_never_repeats_it() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-14-android", 14, "done", "success")],
+            vec![task("app-repo-14-android", 14, "done", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1270,13 +1271,13 @@ fn observed_needs_attention_wakes_once_without_retry_or_github_edit() {
             vec![
                 cli_task(
                     "mhost-347-3ea14be3-ios-r3",
-                    "/tmp/nixer-app-atr",
+                    "/tmp/app-repo-atr",
                     "waiting",
                     "success",
                 ),
                 cli_task(
                     "mhost-347-3ea14be3-ios",
-                    "/tmp/nixer-app-atr",
+                    "/tmp/app-repo-atr",
                     "failed",
                     "failed",
                 ),
@@ -1290,11 +1291,11 @@ fn observed_needs_attention_wakes_once_without_retry_or_github_edit() {
             vec![
                 cli_task(
                     "m1-347-3ea14be3-android-r2",
-                    "nixer-app",
+                    "app-repo",
                     "needs_attention",
                     "",
                 ),
-                cli_task("m1-347-3ea14be3-android", "nixer-app", "failed", "failed"),
+                cli_task("m1-347-3ea14be3-android", "app-repo", "failed", "failed"),
             ],
         )),
     );
@@ -1309,10 +1310,10 @@ fn observed_needs_attention_wakes_once_without_retry_or_github_edit() {
     );
     let wakes = r.act.wakes.lock().unwrap().clone();
     assert_eq!(wakes.len(), 1);
-    assert_eq!(wakes[0].0, "nixer");
+    assert_eq!(wakes[0].0, "app-team");
     assert!(wakes[0].2, "needs_attention wake is urgent");
     assert!(
-        wakes[0].1.contains("acme/nixer-app#347 failed"),
+        wakes[0].1.contains("acme/app-repo#347 failed"),
         "{}",
         wakes[0].1
     );
@@ -1363,7 +1364,7 @@ fn observed_round_one_needs_attention_does_not_retry_locally() {
             &[],
             vec![cli_task(
                 "mhost-345-47835836-ios",
-                "nixer-app",
+                "app-repo",
                 "needs_attention",
                 "",
             )],
@@ -1387,7 +1388,7 @@ fn a_single_observed_success_does_not_wake_until_both_lanes_pass() {
         "mhost",
         Some(status(
             &[],
-            vec![cli_task("mhost-20-aabbccd-ios", "nixer-app", "running", "")],
+            vec![cli_task("mhost-20-aabbccd-ios", "app-repo", "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1399,7 +1400,7 @@ fn a_single_observed_success_does_not_wake_until_both_lanes_pass() {
             &[],
             vec![cli_task(
                 "mhost-20-aabbccd-ios",
-                "nixer-app",
+                "app-repo",
                 "waiting",
                 "success",
             )],
@@ -1416,12 +1417,7 @@ fn a_single_observed_success_does_not_wake_until_both_lanes_pass() {
         "m1",
         Some(status(
             &[],
-            vec![cli_task(
-                "m1-20-aabbccd-android",
-                "nixer-app",
-                "running",
-                "",
-            )],
+            vec![cli_task("m1-20-aabbccd-android", "app-repo", "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1433,7 +1429,7 @@ fn a_single_observed_success_does_not_wake_until_both_lanes_pass() {
             &[],
             vec![cli_task(
                 "m1-20-aabbccd-android",
-                "nixer-app",
+                "app-repo",
                 "done",
                 "success",
             )],
@@ -1451,11 +1447,11 @@ fn a_single_observed_success_does_not_wake_until_both_lanes_pass() {
 #[test]
 fn old_parked_tasks_are_not_adopted_but_a_fresh_fail_is() {
     let r = rig("");
-    let mut old = cli_task("mhost-333-2f906b8e-ios", "nixer-app", "waiting", "success");
+    let mut old = cli_task("mhost-333-2f906b8e-ios", "app-repo", "waiting", "success");
     old["updated"] = json!("2020-01-01T00:00:00Z");
     let mut old_and = cli_task(
         "m1-333-2f906b8e-android-r2",
-        "nixer-app",
+        "app-repo",
         "waiting",
         "success",
     );
@@ -1466,9 +1462,9 @@ fn old_parked_tasks_are_not_adopted_but_a_fresh_fail_is() {
     assert!(r.lanes(333).is_empty(), "history must not wake");
     assert!(r.act.wakes.lock().unwrap().is_empty());
 
-    let mut fresh = cli_task("mhost-21-aabbccd-ios", "nixer-app", "failed", "failed");
+    let mut fresh = cli_task("mhost-21-aabbccd-ios", "app-repo", "failed", "failed");
     fresh["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
-    let mut fresh_and = cli_task("m1-21-aabbccd-android", "nixer-app", "running", "");
+    let mut fresh_and = cli_task("m1-21-aabbccd-android", "app-repo", "running", "");
     fresh_and["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
     r.st.set("mhost", Some(status(&[], vec![fresh])));
     r.st.set("m1", Some(status(&[], vec![fresh_and])));
@@ -1492,7 +1488,7 @@ fn a_fresh_single_parked_lane_does_not_block_claim_but_a_fail_wakes() {
     r.gh.issue(REPO, 347, &["atr:go"]);
     let mut parked = cli_task(
         "mhost-347-3ea14be3-ios-r3",
-        "nixer-app",
+        "app-repo",
         "waiting",
         "success",
     );
@@ -1510,7 +1506,7 @@ fn a_fresh_single_parked_lane_does_not_block_claim_but_a_fail_wakes() {
     assert!(r.gh.edits.lock().unwrap().iter().any(|(n, _, _)| *n == 347));
 
     let r = rig("");
-    let mut failed = cli_task("mhost-22-aabbccd-ios", "nixer-app", "waiting", "failed");
+    let mut failed = cli_task("mhost-22-aabbccd-ios", "app-repo", "waiting", "failed");
     failed["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
     r.st.set("mhost", Some(status(&[], vec![failed])));
     r.st.set("m1", None);
@@ -1532,7 +1528,7 @@ fn labelled_list_unions_issues_and_pull_requests() {
         HubIssue {
             number: 347,
             title: "pr".into(),
-            labels: vec!["atr:test".into(), "owner:nixer".into()],
+            labels: vec!["atr:test".into(), "owner:app-team".into()],
             head_sha: "abc1234def5678".into(),
             ..HubIssue::default()
         },
@@ -1600,7 +1596,7 @@ cli = "/bin/true"
         config_path: &dir.path().join("config.toml"),
         gh: gh.display().to_string(),
     };
-    let found = api.list("ExampleOrg/nixer-app", "atr:test").unwrap();
+    let found = api.list("ExampleOrg/app-repo", "atr:test").unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].number, 347);
     assert!(found[0].has("atr:test"));
@@ -1619,14 +1615,14 @@ fn per_repo_notify_agent_overrides_the_hub_agent() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-16-ios", 16, "waiting", "success")],
+            vec![task("app-repo-16-ios", 16, "waiting", "success")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-16-android", 16, "done", "success")],
+            vec![task("app-repo-16-android", 16, "done", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1638,8 +1634,8 @@ fn per_repo_notify_agent_overrides_the_hub_agent() {
 #[test]
 fn repo_without_notify_agent_falls_back_to_the_hub_agent() {
     let r = rig("");
-    assert_eq!(r.cfg.hub_notify_agent(REPO), "nixer");
-    assert_eq!(r.cfg.hub_notify_agent("other/unknown"), "nixer");
+    assert_eq!(r.cfg.hub_notify_agent(REPO), "app-team");
+    assert_eq!(r.cfg.hub_notify_agent("other/unknown"), "app-team");
 }
 
 #[test]
@@ -1656,6 +1652,36 @@ fn repo_notify_agent_is_parsed_and_validated() {
 }
 
 #[test]
+fn no_notify_agent_sends_no_wake_and_never_records_it_as_sent() {
+    let r = rig("notify_agent = \"\"");
+    assert_eq!(r.cfg.hub_notify_agent(REPO), "");
+    r.gh.issue(REPO, 16, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("app-repo-16", 16, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    let first = r.db.hub_wake(REPO, 16).unwrap();
+    assert!(
+        matches!(&first, Some((s, _)) if s == "pending"),
+        "{first:?}"
+    );
+    for _ in 0..5 {
+        r.hub().outcome_tick().unwrap();
+    }
+    assert_eq!(
+        r.db.hub_wake(REPO, 16).unwrap(),
+        Some(("gave_up".to_string(), WAKE_ATTEMPTS))
+    );
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_failed_wake_is_retried_a_bounded_number_of_times() {
     let r = rig("");
     r.gh.issue(REPO, 15, &["atr:code"]);
@@ -1664,7 +1690,7 @@ fn a_failed_wake_is_retried_a_bounded_number_of_times() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-15", 15, "waiting", "success")],
+            vec![task("app-repo-15", 15, "waiting", "success")],
         )),
     );
     *r.act.fail_wake.lock().unwrap() = true;
@@ -1690,7 +1716,7 @@ fn unreachable_worker_fails_a_lane_after_the_miss_limit() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-16-ios", 16, "running", "")],
+            vec![task("app-repo-16-ios", 16, "running", "")],
         )),
     );
     for _ in 0..(MISS_LIMIT - 1) {
@@ -1721,7 +1747,7 @@ fn a_pushed_pass_records_outcomes_but_never_counts_a_miss() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-18-ios", 18, "done", "success")],
+            vec![task("app-repo-18-ios", 18, "done", "success")],
         )),
     );
     let lane = |r: &Rig, name: &str| r.lanes(18).into_iter().find(|l| l.lane == name).unwrap();
@@ -1738,7 +1764,7 @@ fn a_pushed_pass_records_outcomes_but_never_counts_a_miss() {
         ("assigned", 0)
     );
     assert_eq!(lane(&r, "ios").state, "passed");
-    assert_eq!(lane(&r, "ios").task_key, "nixer-app-18-ios");
+    assert_eq!(lane(&r, "ios").task_key, "app-repo-18-ios");
     assert!(r.act.wakes.lock().unwrap().is_empty());
     // The scheduled poll still counts.
     r.hub().outcome_tick().unwrap();
@@ -1772,8 +1798,8 @@ fn hub_restart_resumes_in_flight_lanes_and_wakes_exactly_once() {
     let dir = r._dir.path().to_path_buf();
     two_lane_issue(&r, 30);
     let running = |key: &str| Some(status(&[], vec![task(key, 30, "running", "")]));
-    r.st.set("mhost", running("nixer-app-30-ios"));
-    r.st.set("m1", running("nixer-app-30-android"));
+    r.st.set("mhost", running("app-repo-30-ios"));
+    r.st.set("m1", running("app-repo-30-android"));
     r.hub().outcome_tick().unwrap();
     assert!(r
         .lanes(30)
@@ -1784,8 +1810,8 @@ fn hub_restart_resumes_in_flight_lanes_and_wakes_exactly_once() {
     // Restart while both lanes run. The first pass after the start picks
     // them up from the db: still assigned, same workers, same task keys.
     let r2 = restarted(&dir, &r);
-    r2.st.set("mhost", running("nixer-app-30-ios"));
-    r2.st.set("m1", running("nixer-app-30-android"));
+    r2.st.set("mhost", running("app-repo-30-ios"));
+    r2.st.set("m1", running("app-repo-30-android"));
     r2.hub().outcome_tick().unwrap();
     assert_eq!(r2.lanes(30).len(), 2);
     assert_eq!(r2.lanes(30), r.lanes(30));
@@ -1799,8 +1825,8 @@ fn hub_restart_resumes_in_flight_lanes_and_wakes_exactly_once() {
     // outcomes are read from /status and the one end-wake goes out.
     let r3 = restarted(&dir, &r2);
     let done = |key: &str| Some(status(&[], vec![task(key, 30, "done", "success")]));
-    r3.st.set("mhost", done("nixer-app-30-ios"));
-    r3.st.set("m1", done("nixer-app-30-android"));
+    r3.st.set("mhost", done("app-repo-30-ios"));
+    r3.st.set("m1", done("app-repo-30-android"));
     r3.hub().outcome_tick().unwrap();
     assert_eq!(r3.lanes(30).len(), 2);
     assert!(r3.lanes(30).iter().all(|l| l.state == "passed"));
@@ -1810,8 +1836,8 @@ fn hub_restart_resumes_in_flight_lanes_and_wakes_exactly_once() {
 
     // Another restart never repeats the wake or reopens the cycle.
     let r4 = restarted(&dir, &r3);
-    r4.st.set("mhost", done("nixer-app-30-ios"));
-    r4.st.set("m1", done("nixer-app-30-android"));
+    r4.st.set("mhost", done("app-repo-30-ios"));
+    r4.st.set("m1", done("app-repo-30-android"));
     r4.hub().outcome_tick().unwrap();
     r4.hub().outcome_tick_pushed().unwrap();
     assert_eq!(r4.hub().intake_tick().unwrap(), 0);
@@ -1853,7 +1879,7 @@ fn retry_once_false_fails_immediately() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-17-ios", 17, "failed", "failed")],
+            vec![task("app-repo-17-ios", 17, "failed", "failed")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -1871,12 +1897,12 @@ fn a_new_claim_after_a_finished_cycle_starts_clean() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-18", 18, "done", "success")],
+            vec![task("app-repo-18", 18, "done", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(r.act.wakes.lock().unwrap().len(), 1);
-    // Nixer labels it again: new cycle, new wake allowed.
+    // The app team labels it again: new cycle, new wake allowed.
     r.gh.issues
         .lock()
         .unwrap()
@@ -1900,19 +1926,14 @@ fn pass_proof(r: &Rig, n: i64) {
         "mhost",
         Some(status(
             &[],
-            vec![task(&format!("nixer-app-{n}-ios"), n, "waiting", "success")],
+            vec![task(&format!("app-repo-{n}-ios"), n, "waiting", "success")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
             &[],
-            vec![task(
-                &format!("nixer-app-{n}-android"),
-                n,
-                "done",
-                "success",
-            )],
+            vec![task(&format!("app-repo-{n}-android"), n, "done", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -2007,7 +2028,7 @@ fn class_label_survives_claim_and_is_removed_when_the_cycle_ends() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-23", 23, "done", "success")],
+            vec![task("app-repo-23", 23, "done", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -2074,8 +2095,8 @@ fn hub_off_or_no_workers_does_nothing() {
 fn lane_outcome_since_ignores_stale_prior_cycle_task() {
     let st = serde_json::json!({
         "tasks": [{
-            "key": "nixer-app-19-ios",
-            "repo": "nixer-app",
+            "key": "app-repo-19-ios",
+            "repo": "app-repo",
             "issue": 19,
             "role": "worker",
             "status": "done",
@@ -2086,7 +2107,7 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
     });
     let (_, old_res) = lane_outcome_since(
         &st,
-        "nixer-app",
+        "app-repo",
         19,
         Some("ios"),
         Some("2026-11-30T12:00:00Z"),
@@ -2094,7 +2115,7 @@ fn lane_outcome_since_ignores_stale_prior_cycle_task() {
     assert_eq!(old_res, LaneOutcome::Pending);
     let (_, new_res) = lane_outcome_since(
         &st,
-        "nixer-app",
+        "app-repo",
         19,
         Some("ios"),
         Some("2026-11-30T09:00:00Z"),
@@ -2110,8 +2131,8 @@ fn lane_outcome_since_reads_the_finish_time_not_the_last_write() {
     let task = |finished_at: Value, updated: &str| {
         serde_json::json!({
             "tasks": [{
-                "key": "nixer-app-19-ios",
-                "repo": "nixer-app",
+                "key": "app-repo-19-ios",
+                "repo": "app-repo",
                 "issue": 19,
                 "role": "worker",
                 "status": "done",
@@ -2123,7 +2144,7 @@ fn lane_outcome_since_reads_the_finish_time_not_the_last_write() {
         })
     };
     let since = Some("2026-11-30T12:00:00Z");
-    let outcome = |st: &Value| lane_outcome_since(st, "nixer-app", 19, Some("ios"), since).1;
+    let outcome = |st: &Value| lane_outcome_since(st, "app-repo", 19, Some("ios"), since).1;
     // Finished before the cycle began, row written after it.
     let stale = task(json!("2026-11-30T10:00:00Z"), "2026-11-30T12:30:00Z");
     assert_eq!(outcome(&stale), LaneOutcome::Pending);
@@ -2146,7 +2167,7 @@ fn a_task_that_finished_long_ago_is_not_adopted_because_its_row_was_written_toda
     let r = rig("");
     let now = crate::rfc3339::millis(jiff::Timestamp::now());
     // Failed in 2020; the worker's label poll rewrote `updated` just now.
-    let mut old = cli_task("mhost-333-2f906b8e-ios", "nixer-app", "failed", "failed");
+    let mut old = cli_task("mhost-333-2f906b8e-ios", "app-repo", "failed", "failed");
     old["updated"] = json!(now);
     old["finished_at"] = json!("2020-01-01T00:00:00Z");
     r.st.set("mhost", Some(status(&[], vec![old])));
@@ -2156,7 +2177,7 @@ fn a_task_that_finished_long_ago_is_not_adopted_because_its_row_was_written_toda
     assert!(r.act.wakes.lock().unwrap().is_empty());
 
     // The same failure, finished now, is caught.
-    let mut fresh = cli_task("mhost-334-2f906b8e-ios", "nixer-app", "failed", "failed");
+    let mut fresh = cli_task("mhost-334-2f906b8e-ios", "app-repo", "failed", "failed");
     fresh["updated"] = json!(now);
     fresh["finished_at"] = json!(now);
     r.st.set("mhost", Some(status(&[], vec![fresh])));
@@ -2186,7 +2207,7 @@ fn unacked_remote_lane_is_reassigned_after_the_ack_timeout() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-21-ios", 21, "waiting", "success")],
+            vec![task("app-repo-21-ios", 21, "waiting", "success")],
         )),
     );
     // Inside the window: still pending, no edit beyond the claim.
@@ -2257,7 +2278,7 @@ status_url = "https://rhost.example.ts.net/status"
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-369-ios", 369, "waiting", "success")],
+            vec![task("app-repo-369-ios", 369, "waiting", "success")],
         )),
     );
     backdate(&r, 369, "android", 400);
@@ -2312,8 +2333,8 @@ fn a_task_on_the_worker_is_the_ack_and_ack_timeout_zero_disables_it() {
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-22-android"],
-            vec![task("nixer-app-22-android", 22, "running", "")],
+            &["app-repo-22-android"],
+            vec![task("app-repo-22-android", 22, "running", "")],
         )),
     );
     backdate(&r, 22, "android", 400);
@@ -2344,8 +2365,8 @@ fn unacked_lane_with_nowhere_to_go_fails_finally() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-24-ios"],
-            vec![task("nixer-app-24-ios", 24, "running", "")],
+            &["app-repo-24-ios"],
+            vec![task("app-repo-24-ios", 24, "running", "")],
         )),
     );
     backdate(&r, 24, "android", 400);
@@ -2366,8 +2387,8 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-25-android"],
-            vec![task("nixer-app-25-android", 25, "running", "")],
+            &["app-repo-25-android"],
+            vec![task("app-repo-25-android", 25, "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -2380,14 +2401,14 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-25-android", 25, "waiting", "success")],
+            vec![task("app-repo-25-android", 25, "waiting", "success")],
         )),
     );
     r.st.set(
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-25-ios", 25, "waiting", "success")],
+            vec![task("app-repo-25-ios", 25, "waiting", "success")],
         )),
     );
     let hub = Hub {
@@ -2439,7 +2460,7 @@ fn drained_worker_gets_no_new_lane_but_in_flight_lanes_are_still_followed() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-26-android", 26, "waiting", "success")],
+            vec![task("app-repo-26-android", 26, "waiting", "success")],
         )),
     );
     let hub = Hub {
@@ -2471,14 +2492,14 @@ fn owner_reassign_moves_a_running_remote_lane_and_reset_forgets_the_cycle() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-27-ios", 27, "waiting", "success")],
+            vec![task("app-repo-27-ios", 27, "waiting", "success")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-27-android"],
-            vec![task("nixer-app-27-android", 27, "running", "")],
+            &["app-repo-27-android"],
+            vec![task("app-repo-27-android", 27, "running", "")],
         )),
     );
     assert_eq!(r.db.hub_request_reassign(REPO, 27).unwrap(), 2);
@@ -2498,28 +2519,28 @@ fn owner_reassign_moves_a_running_remote_lane_and_reset_forgets_the_cycle() {
 #[test]
 fn lane_outcome_treats_proof_hard_fail_as_failed() {
     let mut t1 = task(
-        "nixer-app-356-android",
+        "app-repo-356-android",
         356,
         "failed",
         crate::config::PROOF_HARD_FAIL_OUTCOME,
     );
     t1["why"] = json!("proof hard flow failure: android stopped on customer.smoke smoke FAIL rc=1");
     let st1 = status(&[], vec![t1]);
-    let (k1, o1) = lane_outcome(&st1, "nixer-app", 356, Some("android"));
-    assert_eq!(k1.as_deref(), Some("nixer-app-356-android"));
+    let (k1, o1) = lane_outcome(&st1, "app-repo", 356, Some("android"));
+    assert_eq!(k1.as_deref(), Some("app-repo-356-android"));
     assert!(
         matches!(o1, LaneOutcome::Failed(ref msg) if msg.contains("stopped on customer.smoke")),
         "{o1:?}"
     );
 
     let t2 = task(
-        "nixer-app-356-android",
+        "app-repo-356-android",
         356,
         "waiting",
         crate::config::PROOF_HARD_FAIL_OUTCOME,
     );
     let st2 = status(&[], vec![t2]);
-    let (_, o2) = lane_outcome(&st2, "nixer-app", 356, Some("android"));
+    let (_, o2) = lane_outcome(&st2, "app-repo", 356, Some("android"));
     assert_eq!(
         o2,
         LaneOutcome::Failed(crate::config::PROOF_HARD_FAIL_OUTCOME.into())
@@ -2536,7 +2557,7 @@ fn ack_timeout_reassign_records_event_notifies_repo_agent_and_keeps_sig_stable()
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-350-ios", 350, "waiting", "success")],
+            vec![task("app-repo-350-ios", 350, "waiting", "success")],
         )),
     );
     backdate(&r, 350, "android", 400);
@@ -2592,8 +2613,8 @@ fn ack_timeout_reassign_records_event_notifies_repo_agent_and_keeps_sig_stable()
         Some(status(
             &[],
             vec![
-                task("nixer-app-350-ios", 350, "waiting", "success"),
-                task("nixer-app-350-android", 350, "done", "success"),
+                task("app-repo-350-ios", 350, "waiting", "success"),
+                task("app-repo-350-android", 350, "done", "success"),
             ],
         )),
     );
@@ -2612,8 +2633,8 @@ fn ack_timeout_releases_unclaimed_lane_when_nowhere_to_move_and_notifies_agent()
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-351-ios"],
-            vec![task("nixer-app-351-ios", 351, "running", "")],
+            &["app-repo-351-ios"],
+            vec![task("app-repo-351-ios", 351, "running", "")],
         )),
     );
     backdate(&r, 351, "android", 400);
@@ -2650,7 +2671,7 @@ fn local_unacked_lane_also_times_out_and_moves_to_remote() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-352-android", 352, "waiting", "success")],
+            vec![task("app-repo-352-android", 352, "waiting", "success")],
         )),
     );
     backdate(&r, 352, "ios", 400);
@@ -2674,15 +2695,15 @@ fn open_cycle_past_max_age_expires_releases_labels_and_wakes() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-353-ios"],
-            vec![task("nixer-app-353-ios", 353, "running", "")],
+            &["app-repo-353-ios"],
+            vec![task("app-repo-353-ios", 353, "running", "")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-353-android"],
-            vec![task("nixer-app-353-android", 353, "running", "")],
+            &["app-repo-353-android"],
+            vec![task("app-repo-353-android", 353, "running", "")],
         )),
     );
     backdate(&r, 353, "ios", 3700);
@@ -2712,15 +2733,15 @@ fn open_cycle_past_max_age_expires_releases_labels_and_wakes() {
     r2.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-354-ios"],
-            vec![task("nixer-app-354-ios", 354, "running", "")],
+            &["app-repo-354-ios"],
+            vec![task("app-repo-354-ios", 354, "running", "")],
         )),
     );
     r2.st.set(
         "m1",
         Some(status(
-            &["nixer-app-354-android"],
-            vec![task("nixer-app-354-android", 354, "running", "")],
+            &["app-repo-354-android"],
+            vec![task("app-repo-354-android", 354, "running", "")],
         )),
     );
     backdate(&r2, 354, "ios", 99_999);
@@ -2895,12 +2916,12 @@ esac
         config_path: &dir.path().join("config.toml"),
         gh: gh.display().to_string(),
     };
-    let listed = api.list("ExampleOrg/nixer-app", "atr:test").unwrap();
+    let listed = api.list("ExampleOrg/app-repo", "atr:test").unwrap();
     assert_eq!(listed[0].head_sha, "deadbeef1234");
-    let pr = api.inspect("ExampleOrg/nixer-app", 350).unwrap().unwrap();
+    let pr = api.inspect("ExampleOrg/app-repo", 350).unwrap().unwrap();
     assert_eq!(pr.head_sha, "cafe00001111");
-    assert!(api.inspect("ExampleOrg/nixer-app", 351).unwrap().is_none());
-    let issue = api.inspect("ExampleOrg/nixer-app", 12).unwrap().unwrap();
+    assert!(api.inspect("ExampleOrg/app-repo", 351).unwrap().is_none());
+    let issue = api.inspect("ExampleOrg/app-repo", 12).unwrap().unwrap();
     assert_eq!(issue.number, 12);
     assert_eq!(issue.head_sha, "");
 }
@@ -3078,7 +3099,7 @@ fn unstarted_review_lanes_count_as_research_not_coding() {
 #[test]
 fn placement_respects_allowed_workers_and_time_windows() {
     let hub = hub_cfg(
-        "[hub.allowed_workers]\n\"acme/nixer-app\" = [\"mhost\", \"laptop\"]\ncoding = [\"laptop\", \"m1\"]\n",
+        "[hub.allowed_workers]\n\"acme/app-repo\" = [\"mhost\", \"laptop\"]\ncoding = [\"laptop\", \"m1\"]\n",
     );
     assert_eq!(
         hub.allowed_for(REPO, "coding"),
@@ -3112,7 +3133,7 @@ fn placement_respects_allowed_workers_and_time_windows() {
     assert_eq!(
         placement::wait_reason(&v, &names, &IntakeKind::Coding),
         "no worker under limits (laptop: outside its daytime window; \
-         not allowed for acme/nixer-app coding: mhost, m1)"
+         not allowed for acme/app-repo coding: mhost, m1)"
     );
 }
 
@@ -3262,7 +3283,7 @@ fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
 
 // ------------------------------------------- repo -> worker routing (#216)
 
-/// The fleet of #216: the hub host (`mhost`) and `m1` work on nixer-app,
+/// The fleet of #216: the hub host (`mhost`) and `m1` work on app-repo,
 /// `rhost` works on the atr repo, which it calls `agent-task-runner` while the
 /// hub calls it `atr`. The hub host's own `[[repo]] atr` still lists the
 /// intake label, as a live host did.
@@ -3277,7 +3298,7 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{p}"
 github = "{REPO}"
 label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
@@ -3327,11 +3348,11 @@ fn fleet_status(worker: &str, tasks: Vec<Value>) -> Value {
     let lanes = |w: &str| format!("atr:{w},atr:{w}:ios,atr:{w}:android");
     st["repos"] = match worker {
         "mhost" => json!([
-            {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": lanes("mhost")},
+            {"name": "app-repo", "enabled": true, "mode": "direct", "github": REPO, "label": lanes("mhost")},
             {"name": "atr", "enabled": true, "mode": "direct", "github": ATR_REPO, "label": "atr:code"},
         ]),
         "m1" => json!([
-            {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": lanes("m1")},
+            {"name": "app-repo", "enabled": true, "mode": "direct", "github": REPO, "label": lanes("m1")},
         ]),
         _ => json!([
             {"name": "agent-task-runner", "enabled": true, "mode": "direct", "github": ATR_REPO, "label": "atr:rhost"},
@@ -3355,7 +3376,7 @@ fn backdate_in(r: &Rig, repo: &str, n: i64, lane: &str, secs: i64) {
 }
 
 const FLEET_ALLOWED: &str =
-    "[hub.allowed_workers]\natr = [\"rhost\"]\nnixer-app = [\"mhost\", \"m1\"]\n";
+    "[hub.allowed_workers]\natr = [\"rhost\"]\napp-repo = [\"mhost\", \"m1\"]\n";
 
 #[test]
 fn view_blocks_a_worker_whose_github_intake_is_off() {
@@ -3502,7 +3523,7 @@ fn intake_records_a_wait_nobody_can_end_apart_from_a_busy_one() {
     );
     // The atr repo may only run on rhost, whose GitHub intake is off.
     r.gh.issue(ATR_REPO, 61, &["atr:code"]);
-    // nixer-app waits for mhost and m1, which are busy.
+    // app-repo waits for mhost and m1, which are busy.
     r.gh.issue(REPO, 62, &["atr:code"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     let st = r.memo.status_json();
@@ -3522,7 +3543,7 @@ fn intake_records_a_wait_nobody_can_end_apart_from_a_busy_one() {
         stuck.starts_with("no worker can take it (") && stuck.contains("rhost: GitHub intake off"),
         "{stuck}"
     );
-    let busy = reason("acme/nixer-app#62");
+    let busy = reason("acme/app-repo#62");
     assert!(
         busy.starts_with("no worker under limits (") && busy.contains("mhost: busy (coding)"),
         "{busy}"
@@ -3546,7 +3567,7 @@ fn watch_gap_reads_the_workers_own_repo_rows() {
     assert_eq!(watch_gap(&st, "ACME/Agent-Task-Runner", "ATR:RHOST"), None);
     assert_eq!(
         watch_gap(&st, REPO, "atr:rhost:android").as_deref(),
-        Some("has no [[repo]] for acme/nixer-app")
+        Some("has no [[repo]] for acme/app-repo")
     );
     assert_eq!(
         watch_gap(&st, ATR_REPO, "atr:rhost:ios").as_deref(),
@@ -3604,7 +3625,7 @@ fn atr_code_lands_on_rsmbp_and_its_task_is_found_under_the_workers_repo_name() {
 }
 
 #[test]
-fn nixer_proof_lanes_never_land_on_rsmbp() {
+fn app_proof_lanes_never_land_on_rhost() {
     let r = fleet_rig(FLEET_ALLOWED);
     r.gh.issue(REPO, 21, &["atr:go"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
@@ -3621,8 +3642,8 @@ fn nixer_proof_lanes_never_land_on_rsmbp() {
     assert_eq!(r.gh.labels(22), vec!["atr:go"]);
     let memo = r.memo.status_json();
     assert_eq!(
-        wait_parts(&memo, "acme/nixer-app#22"),
-        "mhost: unreachable; m1: unreachable; not allowed for acme/nixer-app proof: rhost"
+        wait_parts(&memo, "acme/app-repo#22"),
+        "mhost: unreachable; m1: unreachable; not allowed for acme/app-repo proof: rhost"
     );
 
     // An unacked lane is not moved there either: it is released.
@@ -3651,7 +3672,7 @@ fn a_worker_that_does_not_watch_the_repo_is_skipped_without_any_allow_list() {
     let r = fleet_rig("");
     r.gh.issue(REPO, 31, &["atr:code"]);
     r.gh.issue(ATR_REPO, 32, &["atr:code"]);
-    // The first coding issue takes mhost or m1; rhost has no nixer-app repo.
+    // The first coding issue takes mhost or m1; rhost has no app-repo repo.
     // The atr one can only go to rhost: mhost watches `atr:code` there, not
     // `atr:mhost`, and m1 has no atr repo.
     assert_eq!(r.hub().intake_tick().unwrap(), 2);
@@ -3710,8 +3731,8 @@ fn wait_parts(memo: &Value, issue: &str) -> String {
 fn a_draining_or_intake_off_worker_is_not_the_reason_for_a_repo_it_never_takes() {
     let r = fleet_rig(FLEET_ALLOWED);
     let reason = |r: &Rig, issue: &str| wait_parts(&r.memo.status_json(), issue);
-    // mhost is draining and m1 is busy: nixer-app waits for those two. rhost
-    // has GitHub intake off, which is not why: it never takes nixer-app.
+    // mhost is draining and m1 is busy: app-repo waits for those two. rhost
+    // has GitHub intake off, which is not why: it never takes app-repo.
     let mut cfg = r.cfg.clone();
     cfg.workers[0].drain = true;
     let r = Rig { cfg, ..r };
@@ -3729,8 +3750,8 @@ fn a_draining_or_intake_off_worker_is_not_the_reason_for_a_repo_it_never_takes()
     r.gh.issue(ATR_REPO, 52, &["atr:code"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert_eq!(
-        reason(&r, "acme/nixer-app#51"),
-        "mhost: draining; m1: busy (coding); not allowed for acme/nixer-app coding: rhost"
+        reason(&r, "acme/app-repo#51"),
+        "mhost: draining; m1: busy (coding); not allowed for acme/app-repo coding: rhost"
     );
     // The atr repo waits for rhost alone. mhost draining is not its reason.
     assert_eq!(
@@ -3772,8 +3793,8 @@ fn a_draining_or_intake_off_worker_is_not_the_reason_for_a_repo_it_never_takes()
     );
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert_eq!(
-        reason(&r, "acme/nixer-app#54"),
-        "mhost: busy (coding); m1: draining; rhost: has no [[repo]] for acme/nixer-app"
+        reason(&r, "acme/app-repo#54"),
+        "mhost: busy (coding); m1: draining; rhost: has no [[repo]] for acme/app-repo"
     );
 }
 
@@ -3883,7 +3904,7 @@ providers = ["claude", "grok", "agy", "spark"]
 strict = true
 
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{p}"
 github = "{REPO}"
 label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
@@ -4034,7 +4055,7 @@ fn smart_router_easy_picks_spark_quota_skips_windows_and_retry_escalates() {
     );
     // Now m1 fails the task and mhost is free -> move escalates tier to normal (off spark -> claude).
     let mut m1_fail = status_compute(1.0, 10, 20_000);
-    m1_fail["tasks"] = json!([task("nixer-app-112", 112, "failed", "error")]);
+    m1_fail["tasks"] = json!([task("app-repo-112", 112, "failed", "error")]);
     r2.st.set("m1", Some(m1_fail));
     r2.st.set("mhost", Some(status_compute(1.0, 14, 20_000)));
     r2.hub().outcome_tick().unwrap();
@@ -4095,7 +4116,7 @@ fn smart_router_strict_provider_model_pin_bypasses_router() {
 // ------------------------------------------------- first start (#234)
 
 fn fresh_task(key: &str, st: &str, outcome: &str) -> Value {
-    let mut t = cli_task(key, "nixer-app", st, outcome);
+    let mut t = cli_task(key, "app-repo", st, outcome);
     t["updated"] = json!(crate::rfc3339::millis(jiff::Timestamp::now()));
     t
 }
@@ -4487,4 +4508,17 @@ fn foreign_lock_alert_once_per_state_across_failed_polls() {
     // A new state after a clear alerts again; another worker is separate.
     assert!(foreign_lock_update(&db, "host-a", Some(&on)).is_some());
     assert!(foreign_lock_update(&db, "host-b", Some(&on)).is_some());
+}
+
+#[test]
+fn a_status_description_is_scrubbed_before_its_140_character_cut() {
+    // #408: the cut lands inside a tailnet name; the name is scrubbed first.
+    let tail = ["tail", "9q8w"].concat();
+    let name = format!("host-q.{tail}.ts.net");
+    let kept = "host-q.".len() + tail.len();
+    let description = format!("{}{name} more", "x".repeat(140 - kept));
+    let args = super::io::gh_status_args("o/r", "abc", "atr/ios", "pending", &description);
+    let d = args.iter().find(|a| a.starts_with("description=")).unwrap();
+    assert!(!d.contains(&tail), "{d}");
+    assert!(d.chars().count() <= "description=".len() + 140, "{d}");
 }

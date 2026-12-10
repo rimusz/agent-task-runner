@@ -36,7 +36,7 @@ fn row(key: &str, status: &str, last_run: i64) -> TaskReportRow {
     TaskReportRow {
         key: key.into(),
         status: status.into(),
-        repo: "nixer-app".into(),
+        repo: "app-repo".into(),
         issue: Some(7),
         role: "worker".into(),
         parent: String::new(),
@@ -164,7 +164,7 @@ fn diff_reports_queue_start_finish_and_fail_once_each() {
         vec![pair("finish", "a"), pair("queue", "c"), pair("queue", "d")]
     );
     assert_eq!(ev[0].status, "done");
-    assert_eq!((ev[0].repo.as_str(), ev[0].issue), ("nixer-app", Some(7)));
+    assert_eq!((ev[0].repo.as_str(), ev[0].issue), ("app-repo", Some(7)));
     assert_eq!(ev[0].at, "t1");
 
     // Nothing changed: nothing reported.
@@ -288,7 +288,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
         version: "0.1.75".into(),
         interval_secs: 30,
         heartbeat: Beat {
-            running: vec!["nixer-app-7-ios".into()],
+            running: vec!["app-repo-7-ios".into()],
             queued: 2,
             ..Beat::default()
         },
@@ -324,7 +324,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
         },
         TaskEvent {
             kind: "finish".into(),
-            task: "nixer-app-7-ios".into(),
+            task: "app-repo-7-ios".into(),
             ..TaskEvent::default()
         },
     ];
@@ -336,13 +336,13 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
     assert!(hub.hub_link.take_pushed());
     assert!(!hub.hub_link.take_pushed(), "one poll per push");
     let rows = hub.db.hub_heartbeats().unwrap();
-    assert_eq!(rows[0].last_event, "finish nixer-app-7-ios");
+    assert_eq!(rows[0].last_event, "finish app-repo-7-ios");
     assert_eq!(rows[0].reports, 2);
 
     // The next plain heartbeat keeps the last task report.
     receive(&hub, beat.clone());
     let rows = hub.db.hub_heartbeats().unwrap();
-    assert_eq!(rows[0].last_event, "finish nixer-app-7-ios");
+    assert_eq!(rows[0].last_event, "finish app-repo-7-ios");
     assert_eq!(rows[0].reports, 3);
 
     // A worker's first report after its start asks for a poll too.
@@ -429,7 +429,7 @@ fn heartbeat_view_shows_age_late_and_the_last_report() {
         &hb(
             "2026-12-03T11:51:00Z",
             30,
-            "finish nixer-app-7-ios",
+            "finish app-repo-7-ios",
             "2026-12-03T11:50:00Z",
         ),
         now,
@@ -437,7 +437,7 @@ fn heartbeat_view_shows_age_late_and_the_last_report() {
     assert_eq!(late["stale"], true);
     assert_eq!(
         heartbeat_text(Some(&late)),
-        "heartbeat LATE 9m ago, last report finish nixer-app-7-ios 10m ago"
+        "heartbeat LATE 9m ago, last report finish app-repo-7-ios 10m ago"
     );
     assert_eq!(heartbeat_text(None), "no heartbeat yet");
     assert_eq!(heartbeat_text(Some(&Value::Null)), "no heartbeat yet");
@@ -469,7 +469,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
             interval_secs: 30,
             events: vec![TaskEvent {
                 kind: "start".into(),
-                task: "nixer-app-7".into(),
+                task: "app-repo-7".into(),
                 ..TaskEvent::default()
             }],
             ..Report::default()
@@ -479,14 +479,14 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     let beats = st["hub_heartbeats"].as_array().unwrap();
     assert_eq!(beats.len(), 1, "{beats:?}");
     assert_eq!(beats[0]["worker"], "m1");
-    assert_eq!(beats[0]["last_event"], "start nixer-app-7");
+    assert_eq!(beats[0]["last_event"], "start app-repo-7");
     // This hub is also the local worker `mhost`: it reports in process.
     assert_eq!(st["hub_report"]["target"], "this process");
     let lines = status_lines(&st).join("\n");
     assert!(
         lines.starts_with("hub report: as mhost to this process")
             && lines.contains("hub heartbeats: m1 heartbeat ")
-            && lines.contains("s ago, last report start nixer-app-7"),
+            && lines.contains("s ago, last report start app-repo-7"),
         "{lines}"
     );
 
@@ -506,7 +506,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     };
     assert!(
         line("m1").contains("] · heartbeat ")
-            && line("m1").contains("s ago, last report start nixer-app-7 "),
+            && line("m1").contains("s ago, last report start app-repo-7 "),
         "{text}"
     );
     assert!(line("mhost").ends_with("· no heartbeat yet"), "{text}");
@@ -526,8 +526,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
 
-    s.db.upsert_task("nixer-app-7", "nixer-app", Some(7))
-        .unwrap();
+    s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
     // First step: a boot report with the heartbeat and no events (baseline).
     let first = rep.step(&s, &cfg, &tgt).expect("first report is due");
     assert!(first.boot);
@@ -545,12 +544,12 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     assert!(rep.step(&s, &cfg, &tgt).is_none());
 
     // A task starts: reported at once.
-    s.db.set_status("nixer-app-7", "running").unwrap();
+    s.db.set_status("app-repo-7", "running").unwrap();
     let r = rep
         .step(&s, &cfg, &tgt)
         .expect("a task event is due at once");
     assert!(!r.boot);
-    assert_eq!(kinds(&r.events), vec![pair("start", "nixer-app-7")]);
+    assert_eq!(kinds(&r.events), vec![pair("start", "app-repo-7")]);
 
     // The hub is down: the event stays queued and is not re-sent every tick.
     rep.settle(
@@ -562,7 +561,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     assert!(link().last_error.contains("connection refused"));
     // The time of the last good report survives a failure.
     assert!(!link().last_ok.is_empty());
-    s.db.set_status("nixer-app-7", "done").unwrap();
+    s.db.set_status("app-repo-7", "done").unwrap();
     assert!(rep.step(&s, &cfg, &tgt).is_none(), "waits before the retry");
 
     // At the retry both events go out together, oldest first.
@@ -570,7 +569,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
     assert_eq!(
         kinds(&r.events),
-        vec![pair("start", "nixer-app-7"), pair("finish", "nixer-app-7")]
+        vec![pair("start", "app-repo-7"), pair("finish", "app-repo-7")]
     );
     rep.settle(&s, r.events.len(), &Ok(Value::Null));
     assert_eq!((link().failures, link().pending_events), (0, 0));
@@ -697,14 +696,14 @@ fn receive_strips_control_characters_from_what_it_stores_and_logs() {
             },
             events: vec![TaskEvent {
                 kind: "finish".into(),
-                task: "nixer-app-7\nhub: end-wake sent".into(),
+                task: "app-repo-7\nhub: end-wake sent".into(),
                 ..TaskEvent::default()
             }],
             ..Report::default()
         },
     );
     let h = &hub.db.hub_heartbeats().unwrap()[0];
-    assert_eq!(h.last_event, "finish nixer-app-7?hub: end-wake sent");
+    assert_eq!(h.last_event, "finish app-repo-7?hub: end-wake sent");
     assert_eq!(h.version, "0.1.75?INFO forged");
     assert!(h.detail.contains("a?[31mb"), "{}", h.detail);
 }
@@ -926,9 +925,8 @@ fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went
         rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
     };
 
-    s.db.upsert_task("nixer-app-7", "nixer-app", Some(7))
-        .unwrap();
-    s.db.set_status("nixer-app-7", "running").unwrap();
+    s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
+    s.db.set_status("app-repo-7", "running").unwrap();
     let boot = rep.step(&s, &cfg, &tgt).expect("boot report");
     rep.settle(&s, boot.events.len(), &Ok(Value::Null));
 
@@ -940,11 +938,9 @@ fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went
         rep.settle(&s, 0, &down());
 
         // While it is down a task finishes and two are created.
-        s.db.set_status("nixer-app-7", "done").unwrap();
-        s.db.upsert_task("nixer-app-8", "nixer-app", Some(8))
-            .unwrap();
-        s.db.upsert_task("nixer-app-9", "nixer-app", Some(9))
-            .unwrap();
+        s.db.set_status("app-repo-7", "done").unwrap();
+        s.db.upsert_task("app-repo-8", "app-repo", Some(8)).unwrap();
+        s.db.upsert_task("app-repo-9", "app-repo", Some(9)).unwrap();
         retry_now(&mut rep);
         let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
         assert_eq!(r.events.len(), 3);
@@ -957,9 +953,9 @@ fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went
         assert_eq!(
             kinds(&r.events),
             vec![
-                pair("finish", "nixer-app-7"),
-                pair("queue", "nixer-app-8"),
-                pair("queue", "nixer-app-9")
+                pair("finish", "app-repo-7"),
+                pair("queue", "app-repo-8"),
+                pair("queue", "app-repo-9")
             ]
         );
         rep.settle(&s, r.events.len(), &Ok(Value::Null));
@@ -1021,17 +1017,17 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
 
         // More tasks than the worker keeps, created over two looks.
         for n in 0..MAX_QUEUED_EVENTS + 2 {
-            s.db.upsert_task(&format!("nixer-app-{n:03}"), "nixer-app", Some(n as i64))
+            s.db.upsert_task(&format!("app-repo-{n:03}"), "app-repo", Some(n as i64))
                 .unwrap();
         }
         assert!(rep.step(&s, &cfg, &tgt).is_none(), "waits before the retry");
-        s.db.upsert_task("nixer-app-200", "nixer-app", Some(200))
+        s.db.upsert_task("app-repo-200", "app-repo", Some(200))
             .unwrap();
         rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
         let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
         assert_eq!(r.events.len(), MAX_QUEUED_EVENTS);
         // The oldest went first: the newest task is still in the report.
-        assert_eq!(r.events.last().unwrap().task, "nixer-app-200");
+        assert_eq!(r.events.last().unwrap().task, "app-repo-200");
         rep.settle(&s, r.events.len(), &Ok(Value::Null));
 
         // The count starts again with the next outage.
@@ -1072,19 +1068,19 @@ fn a_proof_lane_finish_carries_its_verdict() {
     let cfg = s.config.read().unwrap().clone();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
-    for k in ["nixer-app-7-ios", "nixer-app-7-android", "nixer-app-8"] {
-        s.db.upsert_task(k, "nixer-app", Some(7)).unwrap();
+    for k in ["app-repo-7-ios", "app-repo-7-android", "app-repo-8"] {
+        s.db.upsert_task(k, "app-repo", Some(7)).unwrap();
     }
     assert!(rep.step(&s, &cfg, &tgt).expect("boot").boot);
     rep.settle(&s, 0, &Ok(Value::Null));
 
     let text = [
         (
-            "nixer-app-7-ios",
+            "app-repo-7-ios",
             "Ran the suite.\n**VERDICT: NOT PROVEN** fixtures",
         ),
-        ("nixer-app-7-android", "Ran the suite; all green."),
-        ("nixer-app-8", "VERDICT: PASS"),
+        ("app-repo-7-android", "Ran the suite; all green."),
+        ("app-repo-8", "VERDICT: PASS"),
     ];
     for (k, t) in text {
         s.db.set_task_result(k, t, "", None).unwrap();
@@ -1098,23 +1094,189 @@ fn a_proof_lane_finish_carries_its_verdict() {
         .collect();
     let want = |k: &str| got.iter().find(|g| g.1 == k).copied().unwrap();
     assert_eq!(
-        want("nixer-app-7-ios"),
-        ("finish", "nixer-app-7-ios", "NOT PROVEN")
+        want("app-repo-7-ios"),
+        ("finish", "app-repo-7-ios", "NOT PROVEN")
     );
     assert_eq!(
-        want("nixer-app-7-android"),
-        ("finish", "nixer-app-7-android", "none")
+        want("app-repo-7-android"),
+        ("finish", "app-repo-7-android", "none")
     );
-    assert_eq!(want("nixer-app-8"), ("finish", "nixer-app-8", ""));
+    assert_eq!(want("app-repo-8"), ("finish", "app-repo-8", ""));
     let json = serde_json::to_value(&r.events).unwrap();
     let plain = json
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["task"] == "nixer-app-8")
+        .find(|e| e["task"] == "app-repo-8")
         .unwrap();
     assert!(plain.get("verdict").is_none(), "{plain}");
 
     // The hub takes it.
     assert_eq!(receive(&s, r).code, 200);
+}
+
+/// #418: one worker at a time holds the upgrade slot; it is given back when
+/// the worker stops asking or reports the version it asked for, and ends by
+/// itself when the worker goes quiet.
+#[test]
+fn the_upgrade_slot_is_one_worker_at_a_time() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let db = &hub.db;
+    let t0: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+    assert!(upgrade_slot(db, "a", "0.1.90", "0.1.80", t0));
+    assert!(!upgrade_slot(db, "b", "0.1.90", "0.1.80", t0), "a holds it");
+    // Asking again renews a's lease.
+    assert!(upgrade_slot(db, "a", "0.1.90", "0.1.80", t0));
+    // b reporting without an ask changes nothing for a.
+    assert!(!upgrade_slot(db, "b", "", "0.1.80", t0));
+    assert_eq!(upgrade_holder(db, t0).unwrap().0, "a");
+    // a comes back on 0.1.90 and asks no more: the slot is free for b.
+    assert!(!upgrade_slot(db, "a", "", "0.1.90 (abc1234)", t0));
+    assert!(upgrade_holder(db, t0).is_none());
+    assert!(upgrade_slot(db, "b", "0.1.90", "0.1.80", t0));
+    // b goes quiet: after the lease, c gets it.
+    assert!(!upgrade_slot(db, "c", "0.1.90", "0.1.80", t0));
+    let later = t0 + jiff::SignedDuration::from_secs(UPGRADE_LEASE.as_secs() as i64 + 1);
+    assert!(upgrade_slot(db, "c", "0.1.90", "0.1.80", later));
+    // A worker that reports the version it asked for gives the slot back
+    // even while it still asks (an old record).
+    assert!(!upgrade_slot(db, "c", "0.1.90", "0.1.90", later));
+    assert!(upgrade_holder(db, later).is_none());
+}
+
+/// Review of #423: the lease lives in the hub's state db, so a hub that
+/// restarts while a worker is in the middle of its upgrade does not give
+/// the slot to a second worker.
+#[test]
+fn a_hub_restart_keeps_the_upgrade_slot_with_the_worker_that_holds_it() {
+    let d = tempfile::tempdir().unwrap();
+    let t0: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+    {
+        let hub = shared_with(d.path(), HUB);
+        assert!(upgrade_slot(&hub.db, "m1", "0.1.90", "0.1.80", t0));
+    }
+    // A new hub process on the same state db, five minutes later.
+    let hub = shared_with(d.path(), HUB);
+    let t1 = t0 + jiff::SignedDuration::from_secs(300);
+    assert_eq!(
+        upgrade_holder(&hub.db, t1),
+        Some(("m1".to_string(), "0.1.90".to_string()))
+    );
+    assert!(!upgrade_slot(&hub.db, "mhost", "0.1.90", "0.1.80", t1));
+    // The holder keeps it while it asks (its restarted worker still does).
+    assert!(upgrade_slot(&hub.db, "m1", "0.1.90", "0.1.80", t1));
+    // Through receive as well (it reads the real clock): m1 holds it now,
+    // the hub restarts, and the second worker hears no.
+    assert!(upgrade_slot(
+        &hub.db,
+        "m1",
+        "0.1.90",
+        "0.1.80",
+        Timestamp::now()
+    ));
+    drop(hub);
+    let hub = shared_with(d.path(), HUB);
+    let r = receive(
+        &hub,
+        Report {
+            worker: "mhost".into(),
+            version: "0.1.80".into(),
+            interval_secs: 30,
+            upgrade_to: "0.1.90".into(),
+            ..Report::default()
+        },
+    );
+    assert_eq!(r.body["upgrade_slot"], false);
+}
+
+/// #418 over the hub's own receive: the answer carries `upgrade_slot` and
+/// `upgrade_hold`, `[hub] upgrade_hold` gives no slot, and a report without
+/// `upgrade_to` (every worker before #418) is answered as before.
+#[test]
+fn the_hub_answers_upgrade_asks_and_holds() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let ask = |worker: &str, to: &str| Report {
+        worker: worker.into(),
+        version: "0.1.80".into(),
+        interval_secs: 30,
+        upgrade_to: to.into(),
+        ..Report::default()
+    };
+    let plain = receive(&hub, ask("m1", ""));
+    assert_eq!(plain.body["upgrade_slot"], false);
+    assert_eq!(plain.body["upgrade_hold"], false);
+    assert_eq!(
+        receive(&hub, ask("m1", "0.1.90")).body["upgrade_slot"],
+        true
+    );
+    assert_eq!(
+        receive(&hub, ask("mhost", "0.1.90")).body["upgrade_slot"],
+        false
+    );
+    // An old worker's report has no field at all.
+    let old: Report = serde_json::from_str(r#"{"worker": "m1", "version": "0.1.80"}"#).unwrap();
+    assert_eq!(old.upgrade_to, "");
+    assert!(!serde_json::to_string(&old).unwrap().contains("upgrade_to"));
+
+    let held = HUB.replace(
+        "[hub]\nenabled = true",
+        "[hub]\nenabled = true\nupgrade_hold = true",
+    );
+    let hd = tempfile::tempdir().unwrap();
+    let hub = shared_with(hd.path(), &held);
+    let r = receive(&hub, ask("m1", "0.1.90"));
+    assert_eq!(r.body["upgrade_slot"], false);
+    assert_eq!(r.body["upgrade_hold"], true);
+}
+
+/// #418 on the worker: the report asks for the version `follow_hub` wants,
+/// and the slot the hub gives is kept for that version only.
+#[test]
+fn the_reporter_carries_the_ask_and_keeps_the_slot_for_it() {
+    let d = tempfile::tempdir().unwrap();
+    let w = shared_with(
+        d.path(),
+        "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+    );
+    let cfg = w.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let link = || delivery(&cfg, &w.db).unwrap();
+    let mut rep = Reporter::default();
+    let r = rep.step(&w, &cfg, &tgt).unwrap();
+    assert_eq!(r.upgrade_to, "");
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "upgrade_slot": true, "upgrade_hold": false})),
+    );
+    assert_eq!(
+        link().upgrade_slot,
+        "",
+        "a slot nobody asked for is no slot"
+    );
+    assert_eq!(link().upgrade_hold, Some(false));
+
+    crate::follow_hub::record(&w.db, "", "", "deferred", "", Timestamp::now());
+    let mut st = crate::follow_hub::load(&w.db);
+    st.ask = "0.1.90".into();
+    w.db.meta_set("follow_hub_state", &serde_json::to_string(&st).unwrap())
+        .unwrap();
+    // A new ask goes out at once, not at the next heartbeat.
+    let r = rep.step(&w, &cfg, &tgt).unwrap();
+    assert_eq!(r.upgrade_to, "0.1.90");
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "upgrade_slot": true, "upgrade_hold": false})),
+    );
+    assert_eq!(link().upgrade_slot, "0.1.90");
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["upgrade_slot"], "0.1.90");
+    assert_eq!(st["hub_report"]["upgrade_hold"], false);
+    // An older hub says nothing: no slot, and no hold word.
+    rep.settle(&w, 0, &Ok(json!({"ok": true})));
+    assert_eq!(link().upgrade_slot, "");
+    assert_eq!(link().upgrade_hold, None);
 }

@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(owner_key(&m, "RIMUSZ"), Some("TOK_R"));
         assert_eq!(owner_key(&m, "other"), None);
         assert_eq!(owner_key(&m, ""), None);
-        assert_eq!(repo_owner("OtherOrg/nixer-app"), "OtherOrg");
+        assert_eq!(repo_owner("OtherOrg/app-repo"), "OtherOrg");
         // mapped key first, then the default chain
         let mut keys = vec!["TOK_T".to_string()];
         keys.extend(keys_for("ATR_SHADOW_GH_TOKEN"));
@@ -1144,7 +1144,7 @@ mod tokens_in_use_tests {
     #[test]
     fn groups_repos_by_owner_token() {
         let cfg = crate::config::parse_config_toml(
-            "[github]\nenabled = false\n[github.tokens]\notherorg = \"ATR_TEST_TOK_TASKR_UNSET\"\n[shadow]\nenabled = true\nrepo = \"OtherOrg/nixer-app\"\nlabels = [\"x\"]\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            "[github]\nenabled = false\n[github.tokens]\notherorg = \"ATR_TEST_TOK_TASKR_UNSET\"\n[shadow]\nenabled = true\nrepo = \"OtherOrg/app-repo\"\nlabels = [\"x\"]\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
         )
         .unwrap();
         let t = super::tokens_in_use(&cfg, None);
@@ -1153,7 +1153,7 @@ mod tokens_in_use_tests {
         // the owner mapping is reported when its key is the one chosen.
         if let Some(m) = mapped {
             assert_eq!(m.key, "ATR_TEST_TOK_TASKR_UNSET");
-            assert_eq!(m.repos, vec!["OtherOrg/nixer-app".to_string()]);
+            assert_eq!(m.repos, vec!["OtherOrg/app-repo".to_string()]);
         } else {
             assert_eq!(t.len(), 1);
             assert!(t[0].value.is_some());

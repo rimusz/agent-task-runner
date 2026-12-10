@@ -447,6 +447,7 @@ fn repo_inflight_counts_matching_path() {
         max_parallel: 1,
         lessons: None,
         notify_agent: String::new(),
+        owner: String::new(),
         shorthand: false,
     };
     assert_eq!(repo_inflight_count(&db, &inflight, &entry), 1);
@@ -2647,9 +2648,9 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
 async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("nixer-app");
+    let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
-    let qa = dir.path().join("nixer-qa");
+    let qa = dir.path().join("app-qa");
     let run_dir = qa.join("E-356-M1-0bb1067b-android");
     std::fs::create_dir_all(&run_dir).unwrap();
     let lanes = run_dir.join("lanes.txt");
@@ -2718,7 +2719,7 @@ run_timeout = "60s"
     .unwrap();
     let cfg = crate::config::load_config(&cfg_path).unwrap();
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
-    let key = "nixer-app-356-android";
+    let key = "app-repo-356-android";
     shared
         .db
         .upsert_task(key, &repo.display().to_string(), Some(356))
@@ -2771,7 +2772,7 @@ run_timeout = "60s"
 async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("nixer-app");
+    let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join("tests/check.sh"), "MAIN\n").unwrap();
@@ -2825,9 +2826,9 @@ enabled = true
 protect_tests = true
 commands = ["grep -q '^MAIN$' tests/check.sh"]
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{repo}"
-github = "ExampleOrg/nixer-app"
+github = "ExampleOrg/app-repo"
 base = "develop"
 [[provider]]
 name = "claude"
@@ -2847,7 +2848,7 @@ cli = "{cli}"
     .unwrap();
     let cfg = crate::config::load_config(&cfg_path).unwrap();
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
-    let key = "nixer-app-356-android";
+    let key = "app-repo-356-android";
     let wt = crate::worktree::ensure_worktree(
         &repo,
         &cfg.worktree_root,
@@ -4175,4 +4176,37 @@ fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
         .as_deref()
         .unwrap()
         .contains("held slot auto-release skipped"));
+}
+
+#[test]
+fn a_soft_model_applies_on_its_provider_only_and_never_while_cooling() {
+    // #402: `/model`, `/task_model`, `/add --prefer` store a soft model; a
+    // cooled one is not passed again, so the provider's own chain decides.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("t-1", "/r", None).unwrap();
+    db.set_provider_hint("t-1", "claude").unwrap();
+    db.meta_set(&super::soft_model_key("t-1"), "claude-opus-5-5")
+        .unwrap();
+    let task = db.get_task("t-1").unwrap().unwrap();
+    assert!(!strictly_pinned(&task), "soft: never a pin");
+    let mut p = stub_provider("claude", "");
+    assert!(super::apply_soft_model(&mut p, &task, &db));
+    assert_eq!(p.model, "claude-opus-5-5");
+    let mut other = stub_provider("grok", "");
+    let before = other.model.clone();
+    assert!(!super::apply_soft_model(&mut other, &task, &db));
+    assert_eq!(other.model, before, "another provider keeps its own model");
+    let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
+    db.set_model_cooldown("claude", "claude-opus-5-5", &until)
+        .unwrap();
+    let mut p = stub_provider("claude", "");
+    let before = p.model.clone();
+    assert!(!super::apply_soft_model(&mut p, &task, &db));
+    assert_eq!(p.model, before, "a cooling soft model is not passed again");
+    // Once the cooldown has passed, the soft model applies again.
+    db.set_model_cooldown("claude", "claude-opus-5-5", "2000-01-01T00:00:00Z")
+        .unwrap();
+    let mut p = stub_provider("claude", "");
+    assert!(super::apply_soft_model(&mut p, &task, &db));
 }

@@ -341,6 +341,63 @@ pub(crate) fn upgrade_with(
     Ok(Outcome::Upgraded(msg))
 }
 
+/// The swap of `atr upgrade <version> --follow-hub` (#418): download, check
+/// and install `version` with the backup `atr rollback` reads, while the
+/// worker is idle. Restarts nothing: `follow_hub::run_upgrade` restarts and
+/// checks health itself.
+pub(crate) fn swap_for_follow(version: &str, config_path: &Path) -> Result<String> {
+    let mut env = Env::real()?;
+    let path = config_path.to_path_buf();
+    env.gate = Some(Box::new(move || {
+        crate::service::restart_gate(
+            &path,
+            "upgrading",
+            "the follow-hub upgrade tries again later",
+        )
+    }));
+    // `skills install` of the new binary, with a time limit: the follow-hub
+    // watchdog measures each step, and this one must not hang it.
+    env.skills_install = Some(skills_install_bounded);
+    match upgrade_with_resync(Some(version), false, config_path, &env)? {
+        Outcome::Upgraded(msg) | Outcome::UpToDate(msg) => Ok(msg),
+    }
+}
+
+/// How long the follow-hub upgrade lets `<bin> skills install` run.
+const SKILLS_INSTALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn skills_install_bounded(bin: &Path) -> Result<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["skills", "install"]);
+    let out = crate::util::output_with_timeout(&mut cmd, SKILLS_INSTALL_LIMIT)
+        .with_context(|| format!("run {} skills install", bin.display()))?;
+    if !out.status.success() {
+        bail!(
+            "skills install failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Put the saved binary back and nothing else (#418): the swap of a
+/// follow-hub upgrade whose restart was refused (work arrived). The running
+/// service is still the old binary and its state dbs were never opened by
+/// the new one, so no db is restored and nothing restarts; only the file on
+/// disk goes back to the version that runs.
+pub(crate) fn restore_binary_only() -> Result<String> {
+    restore_binary_with(&current_bin(), &backup_dir())
+}
+
+pub(crate) fn restore_binary_with(bin: &Path, dir: &Path) -> Result<String> {
+    let bin_bak = dir.join("atr");
+    if !bin_bak.exists() {
+        bail!("no backup at {}", bin_bak.display());
+    }
+    replace_binary(&bin_bak, bin)?;
+    Ok(format!("restored the binary from {}", dir.display()))
+}
+
 pub fn rollback(config_path: &Path) -> Result<String> {
     crate::service::restart_gate(
         config_path,
@@ -355,6 +412,28 @@ pub fn rollback(config_path: &Path) -> Result<String> {
         crate::service::restart_after_rollback(config_path),
         "rollback",
     ))
+}
+
+/// The rollback of a failed follow-the-hub upgrade (#418): the binary,
+/// configs and state dbs from the backup the upgrade just made, then a
+/// forced restart. No idle check: a build that failed its health check must
+/// not stay installed because a task arrived meanwhile (that task is
+/// interrupted and queued again by the restart; a task created on the new
+/// binary's db is gone with that db, and an issue label brings it back).
+pub(crate) fn rollback_failed_follow(config_path: &Path) -> Result<String> {
+    rollback_forced_with(config_path, &current_bin(), &backup_dir(), &|| {
+        crate::service::restart_after_rollback(config_path)
+    })
+}
+
+pub(crate) fn rollback_forced_with(
+    config_path: &Path,
+    bin: &Path,
+    dir: &Path,
+    restart: &dyn Fn() -> Result<String>,
+) -> Result<String> {
+    let msg = rollback_and_resync(config_path, bin, dir, None)?;
+    Ok(restart_after(msg, restart(), "rollback"))
 }
 
 pub(crate) fn rollback_and_resync(
@@ -1206,6 +1285,50 @@ mod tests {
         assert_eq!(fs::read(&env.bin).unwrap(), b"OLD-BINARY");
     }
 
+    /// Review of #423: the rollback after a failed follow-the-hub upgrade
+    /// restores the backup without an idle check (a task that arrived
+    /// during the upgrade must not keep a build that failed its health
+    /// check installed), then restarts.
+    #[test]
+    fn a_failed_follow_upgrade_rolls_back_without_the_idle_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("atr"), b"old build").unwrap();
+        let bin = dir.path().join("atr");
+        fs::write(&bin, b"new build that failed /health").unwrap();
+        // No gate on this path: nothing asks whether the worker is idle.
+        let cfg = dir.path().join("config.toml");
+        let restarted = std::cell::Cell::new(false);
+        let msg = rollback_forced_with(&cfg, &bin, &backup, &|| {
+            restarted.set(true);
+            Ok("restarted".into())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), b"old build");
+        assert!(restarted.get());
+        assert!(msg.contains("restored backup"), "{msg}");
+    }
+
+    /// Review of #423: a follow-hub swap whose restart was refused puts back
+    /// the binary only: the state dbs and configs are left as they are.
+    #[test]
+    fn restoring_the_binary_only_leaves_the_dbs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("atr"), b"old build").unwrap();
+        fs::write(backup.join("state.db"), b"saved db").unwrap();
+        let bin = dir.path().join("atr");
+        fs::write(&bin, b"new build").unwrap();
+        let live_db = dir.path().join("state.db");
+        fs::write(&live_db, b"live db").unwrap();
+        restore_binary_with(&bin, &backup).unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), b"old build");
+        assert_eq!(fs::read(&live_db).unwrap(), b"live db");
+        assert!(restore_binary_with(&bin, &dir.path().join("none")).is_err());
+    }
+
     #[test]
     fn rollback_without_backup_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1343,11 +1466,11 @@ mod tests {
         let base = serve(routes);
         let mut env = env_in(dir.path(), base);
         env.gate = Some(Box::new(|| {
-            bail!("worker is not idle: 1 queued (nixer-app-12)")
+            bail!("worker is not idle: 1 queued (app-repo-12)")
         }));
         let err = upgrade_with(None, false, &write_cfg(dir.path()), &env).unwrap_err();
         assert!(
-            format!("{err:#}").contains("1 queued (nixer-app-12)"),
+            format!("{err:#}").contains("1 queued (app-repo-12)"),
             "{err:#}"
         );
         assert_eq!(fs::read(&env.bin).unwrap(), b"OLD-BINARY");

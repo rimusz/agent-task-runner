@@ -62,6 +62,8 @@ Never use the shell, edit files, or run git/gh. Do not write config.toml or shad
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
 Actions (retry, cancel, pause/resume, enable/disable, config) are only ever proposed that way; the owner confirms each one.\n\
 {}\
+When the person names a provider or model for a task (\"use claude for this\", \"run it with grok\"), add `--provider <name>` and `--prefer <model>`; \
+use `--model <model>` only when they say only that provider/model. With `[telegram] model_commands` on (see the features line), `/model` sets the chat's own provider/model and `/task_model` the default for tasks; when it is off, do not offer them.\n\
 For coding requests on a repo propose `ATR: /code <repo> <prompt>`, for test/proof requests `ATR: /test <repo> <prompt>` or `ATR: /test <repo> #<n>`; `ATR: /add` still works.\n\
 atr will show Confirm before applying anything (config as old → new; /add as workspace / provider / model / agent / prompt).\n\n\
 ## atr skill\n\n{}\n",
@@ -88,10 +90,16 @@ pub fn ensure_host_dir(cfg: &Config) -> Result<PathBuf> {
 /// Per-chat provider pin. A Slack channel thread pins only itself (its
 /// session key), not every thread of the channel (#400 review).
 pub(super) fn assistant_pref_key(chat: i64) -> String {
+    format!("telegram.assistant.{}", pref_scope(chat))
+}
+
+/// What a per-chat setting is keyed on: the chat id, or a Slack thread's
+/// session key (a thread's choice is that thread's only).
+pub(super) fn pref_scope(chat: i64) -> String {
     if current_slack_thread().is_some() {
-        return format!("telegram.assistant.{}", assistant_task_key(chat));
+        return assistant_task_key(chat);
     }
-    format!("telegram.assistant.{chat}")
+    chat.to_string()
 }
 
 pub(super) fn chat_assistant_provider(shared: &Shared, chat: i64) -> Option<String> {
@@ -292,6 +300,13 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
             thread_id: None,
         };
     }
+    // #402: a `/model` id belongs to the provider it was chosen for; a
+    // different `/assistant` pin drops it.
+    if chat_assistant_provider(shared, chat).as_deref() != Some(name) {
+        let _ = shared
+            .db
+            .meta_set(&super::model_cmd::chat_model_key(chat), "");
+    }
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
         return Outgoing {
             chat_id: chat,
@@ -310,6 +325,9 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
 }
 
 pub(super) fn clear_assistant_pin(shared: &Shared, chat: i64) -> Outgoing {
+    let _ = shared
+        .db
+        .meta_set(&super::model_cmd::chat_model_key(chat), "");
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), "") {
         return Outgoing {
             chat_id: chat,
@@ -446,6 +464,14 @@ pub(super) fn handle_assistant(
     } else {
         "telegram"
     };
+    // #402 `/model`: the chat's model applies while the turn runs on the
+    // chat's provider (soft; a one-off @provider clears it). Stored with
+    // the task before it is queued.
+    let soft_model = if provider_override.is_none() && cfg.telegram.model_commands {
+        super::model_cmd::chat_model(shared, chat)
+    } else {
+        None
+    };
     match shared.submit_with(
         &key,
         text,
@@ -455,7 +481,9 @@ pub(super) fn handle_assistant(
         false,
         true,
         crate::app::SubmitOpts {
+            clear_provider_hint: hint.is_none(),
             provider_hint: hint,
+            soft_model: Some(soft_model.unwrap_or_default()),
             ..Default::default()
         },
     ) {

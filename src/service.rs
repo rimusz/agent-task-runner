@@ -1189,12 +1189,32 @@ pub(crate) fn worker_gate(
         )
     })?;
     if !busy.is_idle() {
-        bail!(
+        return Err(NotIdle(format!(
             "worker is not idle: {}. Not {what}: a restart would interrupt it. Wait until `atr status` shows nothing running or queued, {escape}.",
             busy.text()
-        );
+        ))
+        .into());
     }
     Ok(())
+}
+
+/// The error of [`worker_gate`] when the worker has work in flight, so a
+/// caller can tell "busy, try later" from a real failure without reading
+/// the text (#418).
+#[derive(Debug)]
+pub struct NotIdle(pub String);
+
+impl std::fmt::Display for NotIdle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotIdle {}
+
+/// True when `e` (or an error it wraps) is [`NotIdle`].
+pub fn is_not_idle(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<NotIdle>().is_some())
 }
 
 /// The check `atr upgrade` and `atr rollback` run before they change the
@@ -2683,15 +2703,16 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let pair = pair_in(home.path(), "127.0.0.1:47422", "");
             touch_services(&pair, &[Kind::Hub, Kind::Worker]);
-            add_task(&pair, "nixer-app-12", status);
+            add_task(&pair, "app-repo-12", status);
             let ops = RecOps::default();
             ops.set_up("127.0.0.1:47422");
-            let err = restart_with_ops(&pair, RestartOpts::default(), &ops)
-                .unwrap_err()
-                .to_string();
+            let e = restart_with_ops(&pair, RestartOpts::default(), &ops).unwrap_err();
+            // #418: typed, so the follow-hub upgrade reads it without the text.
+            assert!(is_not_idle(&e), "{e:#}");
+            let err = e.to_string();
             assert!(err.contains("not idle"), "{err}");
             assert!(err.contains(status), "{err}");
-            assert!(err.contains("nixer-app-12"), "{err}");
+            assert!(err.contains("app-repo-12"), "{err}");
             assert!(ops.calls().is_empty(), "{status}: {:?}", ops.calls());
 
             // The hub alone is always safe to restart: it runs no tasks.
@@ -3613,7 +3634,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let pair = upgrade_host(home.path(), "127.0.0.1:47442", "127.0.0.1:47443", true);
             install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
-            add_task(&pair, "nixer-app-12", status);
+            add_task(&pair, "app-repo-12", status);
             let old_worker = fs::read_to_string(pair.file(Kind::Worker)).unwrap();
             let old_hub = fs::read_to_string(pair.file(Kind::Hub)).unwrap();
             let backup = home.path().join("service-upgrade-backup");
@@ -3624,10 +3645,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("not idle"), "{err}");
-            assert!(
-                err.contains(status) && err.contains("nixer-app-12"),
-                "{err}"
-            );
+            assert!(err.contains(status) && err.contains("app-repo-12"), "{err}");
             assert!(err.contains("--force"), "{err}");
             assert!(ops.calls().is_empty(), "{status}: {:?}", ops.calls());
             assert_eq!(

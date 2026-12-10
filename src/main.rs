@@ -192,12 +192,12 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
-        /// Touched Dev Client flows for a Nixer proof lane
+        /// Touched Dev Client flows for an app proof lane
         /// (`--loop-flows customer.smoke,provider.smoke`).
         /// Comma-separated ids; whitespace is trimmed, empty entries are
         /// dropped, order is kept, duplicates are dropped. Unknown or empty
         /// tokens are an error and the task is not started. On a task that
-        /// is not a Nixer proof lane the list is stored and ignored. A brief
+        /// is not an app proof lane the list is stored and ignored. A brief
         /// line `loop-flows:` is used only when this flag is absent.
         #[arg(long, value_name = "FLOWS")]
         loop_flows: Option<String>,
@@ -457,6 +457,10 @@ enum Cmd {
         /// services keep running the old version until `atr service restart`.
         #[arg(long)]
         no_restart: bool,
+        /// The worker's own follow-the-hub upgrade (#418): started by the
+        /// service with `[upgrade] follow_hub`, not by hand.
+        #[arg(long, hide = true, requires = "version", conflicts_with_all = ["force", "no_restart"])]
+        follow_hub: bool,
     },
     /// Restore the previous binary, config, and database; refresh the atr
     /// skill; restart the worker and then the hub. Refuses while the worker
@@ -1481,6 +1485,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     changed_files: None,
                     liveness_paths,
                     target_branch,
+                    soft_model: None,
+                    clear_provider_hint: false,
                 },
                 model.as_deref(),
             )?;
@@ -2190,7 +2196,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             version,
             force,
             no_restart,
+            follow_hub,
         } => {
+            if follow_hub {
+                let v = version.as_deref().unwrap_or_default();
+                println!("{}", atr::follow_hub::upgrade_cmd(&path, v)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             let msg = atr::upgrade::upgrade(version.as_deref(), force, no_restart, &path)?;
             println!("{msg}");
             Ok(ExitCode::SUCCESS)

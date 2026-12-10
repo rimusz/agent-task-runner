@@ -39,9 +39,14 @@ async fn harness_on(slug: &str, labels: &str, label: &str) -> Harness {
         cfg.github.enabled = true;
         cfg.github.repo = slug.into();
         cfg.github.label = labels.into();
+        cfg.proof.app_repos = vec!["app-repo".into()];
+        cfg.proof.standing_approval = STANDING.into();
     }
     h
 }
+
+/// `[proof] standing_approval` of the harness (for `app-repo` only).
+const STANDING: &str = "For app-repo this is the owner's standing proof OK.";
 
 fn comments(h: &Harness, list: &[(i64, &str)]) {
     let rows: Vec<serde_json::Value> = list
@@ -227,21 +232,21 @@ async fn a_lane_without_comments_gets_the_prompt_it_got_before() {
     let proof = proof.replace(&h.dir.path().display().to_string(), "<tmp>");
 
     // Apart from that one block the two prompts are the same text.
-    let block = atr::prompt::proof_preauth(false);
+    let block = atr::prompt::proof_preauth(None);
     assert_eq!(
         proof.replacen(&format!("{}\n", block.trim()), "", 1),
         coding
     );
 }
 
-/// On nixer-app the block also says whose standing approval it is.
+/// On app-repo the block also says whose standing approval it is.
 #[tokio::test]
-async fn a_nixer_app_proof_lane_names_the_standing_proof_ok() {
-    let h = harness_on("acme/nixer-app", "atr:m1:ios", "atr:m1:ios").await;
+async fn an_app_repo_proof_lane_gets_the_standing_approval() {
+    let h = harness_on("acme/app-repo", "atr:m1:ios", "atr:m1:ios").await;
     comments(&h, &[(1, GATE)]);
     poll(&h).await;
     let first = prompt(&h, "demo-5-ios", 1).await;
-    let block = atr::prompt::proof_preauth(true);
+    let block = atr::prompt::proof_preauth(Some(STANDING));
     assert!(block.contains("the owner's standing proof OK"), "{block}");
     assert!(first.contains(block.trim()), "{first}");
     assert!(first.contains("only the ios proof lane"), "{first}");

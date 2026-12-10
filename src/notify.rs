@@ -26,6 +26,10 @@ pub enum Event {
     CacheMiss,
     /// The agent is blocked on a human (permission prompt, question). Once per wait.
     WaitingForInput,
+    /// A worker following the hub (`[upgrade] follow_hub`) upgraded itself (#418).
+    UpgradeDone,
+    /// A worker's follow-the-hub upgrade failed and was rolled back (#418).
+    UpgradeFailed,
 }
 
 impl Event {
@@ -48,6 +52,8 @@ impl Event {
         Event::CapReached,
         Event::CacheMiss,
         Event::WaitingForInput,
+        Event::UpgradeDone,
+        Event::UpgradeFailed,
     ];
 
     /// True for opt-in events excluded from Telegram's default empty list.
@@ -75,6 +81,8 @@ impl Event {
             Event::CapReached => "cap_reached",
             Event::CacheMiss => "cache_miss",
             Event::WaitingForInput => "waiting_for_input",
+            Event::UpgradeDone => "upgrade_done",
+            Event::UpgradeFailed => "upgrade_failed",
         }
     }
 
@@ -102,6 +110,8 @@ impl Event {
             "cap_reached" => Ok(Event::CapReached),
             "cache_miss" => Ok(Event::CacheMiss),
             "waiting_for_input" => Ok(Event::WaitingForInput),
+            "upgrade_done" => Ok(Event::UpgradeDone),
+            "upgrade_failed" => Ok(Event::UpgradeFailed),
             other => bail!(
                 "unknown {field} value {other:?}; expected one of: {}",
                 Event::ALL
@@ -125,6 +135,8 @@ pub const TINCAN_DEFAULT_EVENTS: &[Event] = &[
     Event::Held,
     Event::Cancelled,
     Event::WaitingForInput,
+    Event::UpgradeDone,
+    Event::UpgradeFailed,
 ];
 
 pub fn default_tincan_event_names() -> Vec<String> {
@@ -181,7 +193,11 @@ pub fn alerts_allow(
         crate::config::TelegramAlerts::Failures => {
             matches!(
                 event,
-                Event::Failed | Event::NeedsAttention | Event::Held | Event::WaitingForInput
+                Event::Failed
+                    | Event::NeedsAttention
+                    | Event::Held
+                    | Event::WaitingForInput
+                    | Event::UpgradeFailed
             ) || (event == Event::CapReached && is_terminal_failure)
         }
     }
@@ -320,6 +336,116 @@ pub fn configured(cfg: &TelegramConfig) -> bool {
     }
 }
 
+/// Kind of a `needs_attention` outcome (#424). `[notify] human_classes`
+/// names these. Read from the reason line only (the first non-empty line of
+/// the notify body or stored result), by the markers atr itself writes there:
+/// a report quotes model text on later lines, and a word in that text must
+/// never change the class.
+pub fn needs_attention_class(body: &str) -> &'static str {
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.starts_with("NO-OP ") {
+        return "no_op";
+    }
+    if line.starts_with("check-only task modified files") {
+        return "check_only_modified";
+    }
+    if line.starts_with(crate::hub::NOTHING_DELIVERED) {
+        return "nothing_delivered";
+    }
+    // The stored result of a cap park, and the `CapReached` body that parks.
+    if line.starts_with("run wall-clock cap exceeded") || is_cap_park(line) {
+        return "cap_exhausted";
+    }
+    // `needs_attention <key> (<reason>)`, written by the scheduler.
+    if let Some(rest) = line.strip_prefix("needs_attention ") {
+        if let Some((_, reason)) = rest.split_once(" (") {
+            let reason = reason.strip_suffix(')').unwrap_or(reason);
+            if reason == "tests_modified" {
+                return "tests_modified";
+            }
+            if reason == "verify failed" {
+                return "verify_failed";
+            }
+            if reason == "review" {
+                return "review";
+            }
+            if reason.starts_with(crate::hub::NOTHING_DELIVERED) {
+                return "nothing_delivered";
+            }
+        }
+    }
+    "other"
+}
+
+/// `cap reached <key>, … marking needs_attention`: the `CapReached` event of
+/// a wall-clock cap that parks the task (not the overflow to the next
+/// provider, not a same-session resume).
+fn is_cap_park(line: &str) -> bool {
+    line.starts_with("cap reached ") && line.ends_with("marking needs_attention")
+}
+
+/// True for an event that leaves a task in `needs_attention`: the event
+/// itself, or a wall-clock cap that parks the task (`CapReached`). Both take
+/// the same owner / human decision (#424).
+pub fn is_attention(event: Event, body: &str) -> bool {
+    match event {
+        Event::NeedsAttention => true,
+        Event::CapReached => body.lines().next().is_some_and(|l| is_cap_park(l.trim())),
+        _ => false,
+    }
+}
+
+/// `[notify] human_classes`: lowercase class names, no duplicates.
+pub fn parse_human_classes(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for c in raw {
+        let c = c.trim().to_ascii_lowercase();
+        if c.is_empty() {
+            continue;
+        }
+        if !c
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            bail!("[notify] human_classes: {c:?} is not a class name (letters, digits, '_', '-')");
+        }
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// True when this `needs_attention` body is a class that stays with a human.
+pub fn is_human_class(cfg: &Config, body: &str) -> bool {
+    let class = needs_attention_class(body);
+    cfg.notify.human_classes.iter().any(|c| c == class)
+}
+
+/// Owner agent a `needs_attention` task is sent back to (#424): the repo's
+/// `[[repo]] owner`, unless the class is in `[notify] human_classes`. `None`
+/// keeps today's routing.
+///
+/// `repo` is what the task row stores (its checkout path; a GitHub slug or
+/// `[[repo]] name` works too), `key` the task key (a `<repo name>-…` key
+/// finds the repo when the row has none).
+pub fn needs_attention_owner(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    repo: Option<&str>,
+    key: &str,
+) -> Option<String> {
+    if !is_attention(event, body) || is_human_class(cfg, body) {
+        return None;
+    }
+    cfg.repo_owner_for(repo, key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,7 +476,12 @@ mod tests {
         );
         assert_eq!(Event::parse("verify_retry").unwrap(), Event::VerifyRetry);
         assert_eq!(Event::parse("cache_miss").unwrap(), Event::CacheMiss);
-        assert_eq!(Event::ALL.len(), 18);
+        assert_eq!(Event::ALL.len(), 20);
+        assert_eq!(Event::parse("upgrade_done").unwrap(), Event::UpgradeDone);
+        assert_eq!(
+            Event::parse("upgrade_failed").unwrap(),
+            Event::UpgradeFailed
+        );
         assert_eq!(
             Event::parse("waiting_for_input").unwrap(),
             Event::WaitingForInput

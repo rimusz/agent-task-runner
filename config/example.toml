@@ -188,6 +188,9 @@ daily_summary = ""
 host_dir = "~/atr-ops"
 # A task started from a chat reports failures and check-only results back there.
 # report_back = false
+# /model and /task_model: pick the chat's provider/model and a soft default for
+# tasks the chat starts (off by default).
+# model_commands = false
 # Best-effort deny for Telegram-originated runs and host. Empty rules =
 # built-in defaults. wrapper (off) PATH-prepends git/rm/launchctl/sudo shims.
 # Not a guarantee — GitHub branch protection is the hard backstop.
@@ -206,7 +209,7 @@ host_dir = "~/atr-ops"
 # [notify.tincan]
 # enabled = false
 # bin = "tincan"
-# default_agent = "nixer"
+# default_agent = "app-team"
 # events = []
 # timeout = "10s"
 # urgent = false
@@ -278,13 +281,15 @@ bind = "127.0.0.1"
 # poll_interval = "60s"           # how often the hub looks for new issues
 # status_poll_interval = "2m"     # how often it reads each worker's /status
 # retry_once = true               # a failed run is tried once more, on another worker when there is one
-# notify_agent = "nixer"          # the Agent Tincan name told when an issue is finished
+# notify_agent = "app-team"          # the Agent Tincan name told when an issue is finished; empty (default) = no end-wake
+# review_status_prefix = "atr"        # review lane commit statuses: <prefix>/review-cli, <prefix>/review-agy
 # listen_agent = ""               # reserved, not used
 # audit_comment = false           # true: a short "assigned to ..." comment on the issue
 # ack_timeout = "3m"              # a worker must show the task by then, else it moves on; 0 = off
 # cycle_max_age = "6h"            # an issue still open after this long is closed as expired; 0 = off
 # placement = true                # check a worker's load and memory before handing it work
 # placement_max_load = 0.85       # load limit per core for a worker that reports none
+# upgrade_hold = false            # true: hand no upgrade slot to workers that follow the hub ([upgrade] follow_hub)
 #
 # One block per machine that runs tasks.
 # [[worker]]
@@ -354,6 +359,11 @@ bind = "127.0.0.1"
 # worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
 #
+# Upgrade this worker to the hub's exact atr version by itself, when idle,
+# one worker at a time (needs [hub_report] hub_url). Off by default.
+# [upgrade]
+# follow_hub = false
+#
 # Take the provider lists and the repo list from the hub (see above).
 # [shared_config]
 # hub_url = "http://127.0.0.1:7421"
@@ -414,7 +424,7 @@ summary_names = ["summary.md"]
 # [labels.proof]
 # run_timeout = "3h"
 # stall_resumes = 4
-# notify_agent = "nixer"
+# notify_agent = "app-team"
 
 # Host CPU/memory gate before starting a new task. While over the limit,
 # work stays queued. Starts are one at a time with `settle` between them.
@@ -537,3 +547,10 @@ enabled = true
 # budget = 50
 # unit = "usd"
 # threshold = 0.85
+
+# App proof scope: the repo whose proof lanes get the Dev Client loop-flow
+# scope and a standing approval note. Empty = none.
+# [proof]
+# app_repos = ["my-app"]
+# standing_approval = ""
+# scope_file = ""                     # used when the repo has no file of its own; empty = the built-in example
