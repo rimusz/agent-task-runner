@@ -383,6 +383,15 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             }
         }
         "/diff" => super::task_card::handle_diff(shared, chat, parts.next().unwrap_or("")),
+        "/new" | "/assistant" if owner_refusal(&shared.config.read().unwrap().clone(), chat).is_some() => Outgoing {
+            chat_id: chat,
+            text: "only an owner ([[telegram.agent.owner]]) can reset this chat or change its provider".into(),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        },
         "/new" => handle_new(shared, chat),
         "/steer" => {
             if let Some(why) = owner_refusal(&shared.config.read().unwrap().clone(), chat) {

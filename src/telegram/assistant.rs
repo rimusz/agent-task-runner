@@ -79,7 +79,12 @@ pub fn ensure_host_dir(cfg: &Config) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Per-chat provider pin. A Slack channel thread pins only itself (its
+/// session key), not every thread of the channel (#381 review).
 pub(super) fn assistant_pref_key(chat: i64) -> String {
+    if current_slack_thread().is_some() {
+        return format!("telegram.assistant.{}", assistant_task_key(chat));
+    }
     format!("telegram.assistant.{chat}")
 }
 

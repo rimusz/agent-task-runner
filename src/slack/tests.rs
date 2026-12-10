@@ -1925,3 +1925,103 @@ api_base = "{base}"
     drop(handle);
     std::env::remove_var("ATR_TEST_SLACK_CHECK_BOT");
 }
+
+#[test]
+fn guests_in_a_thread_cannot_reset_repin_or_interrupt() {
+    // #381 review: with owners listed, `/new`, the `as:` picker, `ix:` and
+    // `cx:` are owner-only, and a thread's provider pin is that thread's.
+    let (shared, _dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER", "U_GUEST"]
+[telegram.assistant]
+enabled = true
+[telegram.agent]
+enabled = true
+name = "Atr"
+[[telegram.agent.owner]]
+name = "Rimas"
+slack = "U_OWNER"
+"#,
+    );
+    let thread = "1700000000.000100";
+    let key = assistant_task_key("C42", Some(thread));
+    shared
+        .submit_with(
+            &key,
+            "hi",
+            "slack",
+            None,
+            None,
+            false,
+            true,
+            Default::default(),
+        )
+        .unwrap();
+    let pref = format!("telegram.assistant.{key}");
+
+    let guest_new = handle_envelope(
+        &shared,
+        &mention_envelope(
+            "U_GUEST",
+            "C42",
+            "1700000001.000100",
+            Some(thread),
+            "<@UBOT> /new",
+        ),
+    );
+    assert!(
+        guest_new[0].text.contains("only an owner"),
+        "{}",
+        guest_new[0].text
+    );
+    assert!(shared.db.get_task(&key).unwrap().is_some(), "session kept");
+
+    for data in [
+        "as:claude",
+        "as:new",
+        &format!("ix:{key}"),
+        &format!("cx:{key}"),
+    ] {
+        let out = handle_envelope(
+            &shared,
+            &thread_action_envelope("U_GUEST", "C42", thread, data),
+        );
+        assert_eq!(out[0].ephemeral_user.as_deref(), Some("U_GUEST"), "{data}");
+        assert!(
+            out[0].text.contains("only an owner"),
+            "{data}: {}",
+            out[0].text
+        );
+    }
+    assert!(shared.db.get_task(&key).unwrap().is_some());
+    assert_eq!(shared.db.meta_get(&pref).unwrap(), None);
+
+    // The owner can pin a provider; it applies to this thread only.
+    let out = handle_envelope(
+        &shared,
+        &thread_action_envelope("U_OWNER", "C42", thread, "as:claude"),
+    );
+    assert!(out[0].ephemeral_user.is_none());
+    assert_eq!(
+        shared.db.meta_get(&pref).unwrap().as_deref(),
+        Some("claude")
+    );
+    let other = assistant_task_key("C42", Some("1700000099.000100"));
+    assert_eq!(
+        shared
+            .db
+            .meta_get(&format!("telegram.assistant.{other}"))
+            .unwrap(),
+        None
+    );
+    let chat = slack_chat_id("C42");
+    assert_eq!(
+        shared
+            .db
+            .meta_get(&format!("telegram.assistant.{chat}"))
+            .unwrap(),
+        None
+    );
+}

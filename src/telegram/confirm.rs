@@ -426,10 +426,14 @@ pub(super) fn handle_callback(
             thread_id: None,
         };
     }
-    // #381 review: with owners listed, only an owner may press Confirm or
-    // Cancel. A guest's press leaves the pending entry and the card alone
-    // and is answered only to the clicker.
-    if data.starts_with("y:") || data.starts_with("n:") {
+    // #381 review: with owners listed, only an owner may press a button that
+    // changes something: Confirm / Cancel, the provider picker and "New
+    // chat" (`as:`), interrupt (`ix:`) and cancel-run (`cx:`). A guest's
+    // press changes nothing and is answered only to the clicker.
+    if ["y:", "n:", "as:", "ix:", "cx:"]
+        .iter()
+        .any(|p| data.starts_with(p))
+    {
         let cfg = shared.config.read().unwrap().clone();
         if let Some(why) = super::commands::owner_refusal(&cfg, chat) {
             return Outgoing {
