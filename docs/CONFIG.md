@@ -560,6 +560,10 @@ events = ["failed", "needs_attention", "stalled"]
 # reports failed / needs_attention and a check-only result back to that chat
 # or Slack thread. Off: alerts work exactly as before.
 # report_back = true
+# Default false (#402). true: /model and /task_model pick this chat's
+# provider/model and a soft default for tasks it starts (a soft model is used
+# only while the run is on that provider; a limited provider still falls back).
+# model_commands = true
 # Plain-dir ops workspace for `/add host` (created if missing). Not a git
 # worktree; separate from repo worktrees and the assistant throwaway repo.
 # `mini_dir` is still accepted as a deprecated alias; host_dir wins if both set.

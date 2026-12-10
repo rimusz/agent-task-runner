@@ -1481,6 +1481,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     changed_files: None,
                     liveness_paths,
                     target_branch,
+                    soft_model: None,
                 },
                 model.as_deref(),
             )?;

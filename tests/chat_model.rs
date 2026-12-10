@@ -84,6 +84,15 @@ fn claude_args(h: &Harness) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The task's soft model (`/task_model`, `--prefer`), stored before queueing.
+fn soft(h: &Harness, key: &str) -> String {
+    h.shared
+        .db
+        .meta_get(&atr::scheduler::soft_model_key(key))
+        .unwrap()
+        .unwrap_or_default()
+}
+
 fn has_model(args: &[String], model: &str) -> bool {
     args.windows(2).any(|w| w[0] == "--model" && w[1] == model)
 }
@@ -175,9 +184,9 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
         .find(|t| t.key.starts_with("host-"))
         .unwrap();
     assert_eq!(task.provider_hint, "claude");
-    assert_eq!(task.model_override, "claude-opus-5-5");
+    assert_eq!(soft(&h, &task.key), "claude-opus-5-5");
     assert!(
-        !task.pin_strict,
+        task.model_override.is_empty() && !atr::scheduler::strictly_pinned(&task),
         "soft: class order, limits and fallback still apply"
     );
 
@@ -200,8 +209,8 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
     assert_eq!(
         (
             t.provider_hint.as_str(),
-            t.model_override.as_str(),
-            t.pin_strict
+            soft(&h, &t.key).as_str(),
+            atr::scheduler::strictly_pinned(&t)
         ),
         ("grok", "grok-4.6", false)
     );
@@ -223,5 +232,50 @@ async fn model_commands_are_off_by_default() {
     ] {
         let t = say(&h, cmd)[0].text.clone();
         assert!(t.contains("model_commands = true"), "{cmd}: {t}");
+    }
+}
+
+#[tokio::test]
+async fn a_soft_model_never_pins_a_task_to_a_cooling_provider() {
+    // `/task_model claude <model>` while claude cools down: the task runs on
+    // the next provider, with that provider's own model, instead of waiting.
+    let h = harness().await;
+    say(&h, "/task_model claude claude-opus-5-5");
+    let until = atr::db::cooldown_rfc3339(Duration::from_secs(3600));
+    h.shared.db.set_cooldown("claude", &until).unwrap();
+    let card = say(&h, "/add host check the disk");
+    press_first(&h, &card[0]);
+    let key = h
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.key.starts_with("host-"))
+        .unwrap()
+        .key;
+    h.wait_until(&key, 60_000, |h| {
+        h.shared
+            .db
+            .list_runs(Some(&key))
+            .unwrap()
+            .iter()
+            .any(|r| r.outcome.is_some())
+    })
+    .await;
+    let runs = h.shared.db.list_runs(Some(&key)).unwrap();
+    assert!(
+        runs.iter().all(|r| r.provider != "claude"),
+        "{:?}",
+        runs.iter().map(|r| &r.provider).collect::<Vec<_>>()
+    );
+    for inv in h.invocations() {
+        let args: Vec<String> = inv["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(!has_model(&args, "claude-opus-5-5"), "{args:?}");
     }
 }

@@ -1147,14 +1147,12 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             agent,
             check_only: spec.check_only,
             labels: spec.labels.clone(),
+            soft_model: Some(soft_model.clone().unwrap_or_default()),
             ..Default::default()
         },
         model.as_deref(),
     ) {
         Ok(SubmitOutcome::Accepted) => {
-            if let Some(m) = &soft_model {
-                let _ = shared.db.set_model_override(&key, m);
-            }
             // telegram agent: remember the key (no-op unless memory is on).
             crate::tgagent::note_queued(shared, &key);
             Outgoing {

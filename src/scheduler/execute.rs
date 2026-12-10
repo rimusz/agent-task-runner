@@ -45,7 +45,8 @@ pub(super) async fn run_claimed_with_proof_timings(
         return Ok(());
     }
     apply_task_model(&mut provider, &task);
-    if task.model_override.is_empty() && crate::model_fallback::has_fallback(&provider) {
+    let soft = apply_soft_model(&mut provider, &task, &shared.db);
+    if task.model_override.is_empty() && !soft && crate::model_fallback::has_fallback(&provider) {
         match crate::model_fallback::select_model(&shared.db, &provider)? {
             Some(m) => {
                 let previous = shared

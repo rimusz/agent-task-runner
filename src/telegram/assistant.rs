@@ -454,6 +454,14 @@ pub(super) fn handle_assistant(
     } else {
         "telegram"
     };
+    // #402 `/model`: the chat's model applies while the turn runs on the
+    // chat's provider (soft; a one-off @provider clears it). Stored with
+    // the task before it is queued.
+    let soft_model = if provider_override.is_none() && cfg.telegram.model_commands {
+        super::model_cmd::chat_model(shared, chat)
+    } else {
+        None
+    };
     match shared.submit_with(
         &key,
         text,
@@ -464,6 +472,7 @@ pub(super) fn handle_assistant(
         true,
         crate::app::SubmitOpts {
             provider_hint: hint,
+            soft_model: Some(soft_model.unwrap_or_default()),
             ..Default::default()
         },
     ) {
@@ -475,16 +484,6 @@ pub(super) fn handle_assistant(
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(shared, &key, &speaker);
-            // #402 `/model`: the chat's model applies while the turn runs on
-            // the chat's provider (soft; a one-off @provider clears it).
-            let model = if provider_override.is_none() && cfg.telegram.model_commands {
-                super::model_cmd::chat_model(shared, chat)
-            } else {
-                None
-            };
-            let _ = shared
-                .db
-                .set_model_override(&key, model.as_deref().unwrap_or(""));
             if !pin.is_empty() {
                 let _ = shared
                     .db

@@ -532,6 +532,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             changed_files: None,
             liveness_paths: spec.liveness_paths.clone(),
             target_branch,
+            soft_model: None,
         },
         spec.model.as_deref(),
     ) {
