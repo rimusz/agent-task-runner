@@ -434,27 +434,43 @@ impl Config {
             .unwrap_or_else(|| self.hub.notify_agent.clone())
     }
 
-    /// `[[repo]] owner` for `repo` (GitHub slug, name or checkout path: a
-    /// task row stores the path); `None` when unset.
+    /// `[[repo]] owner` for `repo`: a GitHub slug, a `[[repo]] name` or a
+    /// checkout path (what a task row stores). `None` when unset.
     pub fn repo_owner(&self, repo: &str) -> Option<String> {
-        let repo = repo.trim();
-        if repo.is_empty() {
-            return None;
-        }
+        self.repo_owner_for(Some(repo), "")
+    }
+
+    /// `[[repo]] owner` of a task: its stored repo (path, slug or name), else
+    /// the `[[repo]] name` its key starts with (`<name>-…`, as
+    /// [`Self::repo_for_task`]). `None` when the repo has no owner.
+    pub fn repo_owner_for(&self, repo: Option<&str>, key: &str) -> Option<String> {
         let repos = self.effective_repos();
-        repos
-            .iter()
-            .find(|r| r.github == repo || r.name == repo)
-            .or_else(|| repos.iter().find(|r| paths_eq(&r.path, Path::new(repo))))
+        let repo = repo.map(str::trim).filter(|r| !r.is_empty());
+        let by_repo = repo.and_then(|repo| {
+            repos
+                .iter()
+                .find(|r| r.github == repo || r.name == repo)
+                .or_else(|| repos.iter().find(|r| paths_eq(&r.path, Path::new(repo))))
+        });
+        let by_key = || {
+            let key = key.trim();
+            (!key.is_empty())
+                .then(|| {
+                    repos
+                        .iter()
+                        .find(|r| key == r.name || key.starts_with(&format!("{}-", r.name)))
+                })
+                .flatten()
+        };
+        by_repo
+            .or_else(by_key)
             .map(|r| r.owner.clone())
             .filter(|a| !a.is_empty())
     }
 
     /// `[[repo]] owner` of the repo a task belongs to (by path, else key).
     pub fn task_owner(&self, task: &crate::db::Task) -> Option<String> {
-        self.repo_for_task(task)
-            .map(|r| r.owner)
-            .filter(|a| !a.is_empty())
+        self.repo_owner_for(task.repo.as_deref(), &task.key)
     }
 
     pub fn repo_by_name(&self, name: &str) -> Option<RepoEntry> {

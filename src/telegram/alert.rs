@@ -340,6 +340,11 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
             "stalled".to_string(),
             format!("⏱ {key}: Stalled (no output from agent)"),
         ),
+        // #424: a cap park its repo owner has (the owner is set only then).
+        Event::CapReached if ctx.owner.is_some() => (
+            "cap_reached:exhausted".to_string(),
+            sent_back_header(key, ctx.owner.as_deref().unwrap_or_default(), ctx),
+        ),
         Event::CapReached if cap_exhausted => (
             "cap_reached:exhausted".to_string(),
             format!("⏳ {key}: Hit the run time cap (no resumes left)"),
@@ -663,6 +668,31 @@ mod tests {
         // Without an owner the card is as before.
         ctx.owner = None;
         assert!(render_card(&ctx).text.contains("Needs your attention"));
+    }
+
+    /// #424: a wall-clock cap park its repo owner has reads the same way.
+    #[test]
+    fn a_cap_park_sent_back_to_the_repo_owner_has_no_hourglass_alarm() {
+        let mut ctx = base_ctx(Event::CapReached);
+        ctx.raw_body = crate::scheduler::cap_exhausted_text(
+            "ops-fix-170",
+            2,
+            2,
+            "not overflowing; marking needs_attention",
+        );
+        ctx.owner = Some("app-bot".into());
+        let card = render_card(&ctx);
+        assert_eq!(card.state_key, "cap_reached:exhausted");
+        assert!(
+            card.text
+                .contains("sent back to app-bot: hit the run time cap"),
+            "{}",
+            card.text
+        );
+        ctx.owner = None;
+        assert!(render_card(&ctx)
+            .text
+            .contains("Hit the run time cap (no resumes left)"));
     }
 
     #[test]
