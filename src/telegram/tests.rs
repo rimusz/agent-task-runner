@@ -337,10 +337,13 @@ fn parse_status_args_treats_group_names_not_as_repo() {
     let repo = parse_status_args(&["app-team"]);
     assert!(repo.full);
     assert_eq!(repo.repo.as_deref(), Some("app-team"));
-    assert!(matches!(
-        repo.scope,
-        crate::telegram::format::TgStatusScope::Recent
-    ));
+    assert!(repo.scope == crate::telegram::format::TgStatusScope::recent());
+    // #403: every fixed window is a window, not a repo name.
+    let week = parse_status_args(&["7d", "app"]);
+    assert!(
+        week.scope == crate::telegram::format::TgStatusScope::Window(crate::period::Choice::Days7)
+    );
+    assert_eq!(week.repo.as_deref(), Some("app"));
     let both = parse_status_args(&["failed", "app-team"]);
     assert!(both.full);
     assert!(both.filter.failing && !both.filter.done);
@@ -750,7 +753,12 @@ fn usage_month_includes_savings() {
     );
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("• claude"), "{}", out[0].text);
-    assert!(out[0].text.contains("800 cached"), "{}", out[0].text);
+    // #403: "in" is everything read (100 + 800 + 20), as on the hub dashboard.
+    assert!(
+        out[0].text.contains("920 in · 87% cached"),
+        "{}",
+        out[0].text
+    );
     assert!(!out[0].text.contains("cached="), "{}", out[0].text);
     assert!(!out[0].text.contains("saved=800"), "{}", out[0].text);
     assert!(out[0].text.contains("Total"), "{}", out[0].text);
@@ -3229,8 +3237,7 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
     assert!(t.starts_with(HTML_MARK), "{t}");
     assert!(t.contains("Usage · last 24 hours"), "{t}");
     assert!(t.contains("<b>Plan quotas</b>"), "{t}");
-    assert!(t.contains("134k in"), "{t}");
-    assert!(t.contains("85M cached"), "{t}");
+    assert!(t.contains("85.1M in · 100% cached"), "{t}");
     assert!(t.contains("2.2k out"), "{t}");
     assert!(!t.contains("85000000"), "{t}");
     assert!(!t.contains(".0873"), "{t}");
@@ -4295,4 +4302,70 @@ fn daily_summary_provider_lines_cover_the_last_24_hours() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(line.starts_with("claude $0.70 "), "{line}");
     assert!(line.contains(" ok=1 fail=0"), "{line}");
+}
+
+/// #403: a `/usage` line's "in" is everything read by the provider kind's
+/// rule: a codex input already holds its cache writes (40 / 160 / 10 is 200
+/// in, 80% cached), and the total is each provider's own "in", summed.
+#[test]
+fn usage_in_follows_the_kind_and_the_total_sums_each_provider() {
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[[provider]]
+name = "codex"
+kind = "codex"
+cli = "/bin/true"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+    )
+    .unwrap();
+    let day = |provider: &str, input: i64, cache_read: i64, cache_write: i64| crate::db::UsageDay {
+        provider: provider.into(),
+        day: "2026-12-07".into(),
+        input,
+        output: 5,
+        cache_read,
+        cache_write,
+        cost_usd: 0.0,
+        runs: 1,
+    };
+    let d = crate::usage::parse_ymd("2026-12-07").unwrap();
+    let report = crate::usage::report_from_days(
+        &cfg,
+        &crate::usage::Period::Days(1),
+        d,
+        d,
+        &[day("codex", 40, 160, 10), day("claude", 100, 800, 20)],
+    );
+    let body = super::format::format_usage_body(&report);
+    assert!(body.contains("codex — 200 in · 80% cached"), "{body}");
+    assert!(body.contains("claude — 920 in · 87% cached"), "{body}");
+    assert!(body.contains("<b>Total</b>: 1.1k in"), "{body}");
+    let total: i64 = report.by_provider.iter().map(super::format::row_read).sum();
+    assert_eq!(total, 1120);
+}
+
+/// #403: `/tasks 7` and `/tasks 30` keep their old meaning, the 7 and 30 day
+/// lists (not a repo named "7" or "30"), like `/tasks 7d` and `/tasks 30d`.
+#[test]
+fn tasks_7_and_30_are_the_day_windows() {
+    let shared = harness_shared();
+    for (arg, label) in [
+        ("7", "7 days"),
+        ("7d", "7 days"),
+        ("30", "30 days"),
+        ("30d", "30 days"),
+    ] {
+        let out = handle_update(&shared, &tg_msg(&format!("/tasks {arg}"))).unwrap();
+        assert!(
+            out[0].text.contains(&format!("Tasks · {label} (")),
+            "/tasks {arg}: {}",
+            out[0].text
+        );
+        let kb = out[0].markup.as_ref().unwrap().to_string();
+        assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
+    }
 }

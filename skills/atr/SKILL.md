@@ -60,7 +60,7 @@ Operators with a shell use the CLI; it shares the same code paths. `atr pause`/`
 
 | Telegram | CLI | HTTP (bearer token) |
 |---|---|---|
-| `/status` (the last 24 hours; `done\|failed\|running\|waiting\|idle\|all` are all-time) `[repo]` | `atr status [--done/--failed/--running/--waiting/--all] [--repo R]` | `GET /status` |
+| `/status` (the last 24 hours, or `7d` / `30d`; `done\|failed\|running\|waiting\|idle\|all` are all-time) `[repo]` | `atr status [--done/--failed/--running/--waiting/--all] [--repo R]` | `GET /status` |
 | `/tasks [24h\|7d\|30d\|failed\|all\|repo]` | `atr tasks [--repo R]` | `GET /dashboard.json` |
 | `/task <key>` | `atr tasks <key>` | `GET /tasks/<key>` |
 | `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] [--check-only] <prompt>` | `atr add [--repo R] [--provider P] [--model M] [--labels a,b] [--check-only] [--loop-flows customer.smoke,provider.smoke] [--pr N] [--branch B [--base main]] <prompt>` | `POST /tasks` |
