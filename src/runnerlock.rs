@@ -1044,7 +1044,7 @@ mod tests {
         fs::create_dir_all(&orphan).unwrap();
         fs::write(root.join("p.md"), "p\n").unwrap();
         let state_db = root.join("state.db");
-        let key = "mini-345-2de198ed-ios".to_string();
+        let key = "mhost-345-2de198ed-ios".to_string();
         let pidfile = root.join("orphan.pid");
         let errfile = root.join("agent-error.txt");
         let cfg_path = root.join("cfg.toml");

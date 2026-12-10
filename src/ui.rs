@@ -528,7 +528,7 @@ mod tests {
         h.write(
             &h.worker_cfg(),
             47420,
-            "[hub_report]\nhub_url = \"https://mini.example.ts.net/\"\nworker = \"here\"\n",
+            "[hub_report]\nhub_url = \"https://mhost.example.ts.net/\"\nworker = \"here\"\n",
         );
         h.install(Kind::Worker, "worker");
         let t = h.target();
@@ -538,7 +538,7 @@ mod tests {
         let said = t.explain();
         assert!(said.starts_with("this worker's own small page"), "{said}");
         assert!(
-            said.contains("on this worker's hub: https://mini.example.ts.net/"),
+            said.contains("on this worker's hub: https://mhost.example.ts.net/"),
             "{said}"
         );
         assert!(!said.contains("ts.net//"), "{said}");
@@ -661,10 +661,10 @@ mod tests {
 
     #[test]
     fn serve_url_from_status_json() {
-        let j = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"ai-stack.tail1.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7420"}}}}}"#;
+        let j = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"host-a.tail1.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7420"}}}}}"#;
         assert_eq!(
             super::serve_url_from_json(j, "7420").as_deref(),
-            Some("https://ai-stack.tail1.ts.net/")
+            Some("https://host-a.tail1.ts.net/")
         );
         assert_eq!(super::serve_url_from_json(j, "9999"), None);
         assert_eq!(super::serve_url_from_json("{}", "7420"), None);

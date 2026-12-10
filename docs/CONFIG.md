@@ -479,7 +479,7 @@ file the key is read from depends on the host: see the table below.
 
 ```toml
 [dashboard]
-public_url = "https://ai-stack.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
+public_url = "https://host-a.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
 ```
 
 Which file the key is read from depends on the host. The link is always to
@@ -544,7 +544,7 @@ allowed_chat_ids = [123456789]
 # Optional. Empty = check from.id against allowed_chat_ids.
 # allowed_user_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
-# Live Mini: only problems.
+# A live host: only problems.
 events = ["failed", "needs_attention", "stalled"]
 # "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted).
 # alerts = "failures"
@@ -627,8 +627,8 @@ There is no `/sh` (or any other Telegram path that execs a shell).
 task after **Confirm**. Omit the workspace for answer-only. `host` uses
 `telegram.host_dir` (default `~/atr-ops`): a plain directory, created if
 missing, stored as workspace kind `dir`. Host tasks get a `host-` key
-prefix. `mini` is not reserved: a repo named `mini` is selectable, and
-`/add mini …` with no such repo is prompt text. `<repo>` must be an enabled
+prefix. `mhost` is not reserved: a repo named `mhost` is selectable, and
+`/add mhost …` with no such repo is prompt text. `<repo>` must be an enabled
 `[[repo]]` name (same git worktree and verify path as `atr add --repo` /
 a GitHub-issue task; branch-only, no PR). A disabled repo is rejected.
 iOS Smart Punctuation em/en dashes at the start of a flag token
@@ -694,7 +694,7 @@ no `telegram_agent` field. The assistant chat list is unchanged.
 [telegram.agent]
 enabled = false
 name = "atr"                 # empty = atr
-personality = ""             # empty = built-in persona (concise operator for Rimas); seeds SOUL.md
+personality = ""             # empty = built-in persona (concise operator for the owner); seeds SOUL.md
 persona_file = ""            # wins over SOUL.md and personality; a file that looks like a secret is ignored
 allow_issue_labels = false   # /label and ATR: /label
 status_inject_chars = 4000   # cap on the live status block
@@ -785,7 +785,7 @@ warns when the memory directory exists and is not mode 0700. Dashboard JSON
 gains `telegram_agent` with `{name, memory, facts, log_days}` and never the
 memory text.
 
-Mini example (chat on grok then agy; work routed by class list; memory on
+Example (chat on grok then agy; work routed by class list; memory on
 the hub host). Existing installs leave this whole table out.
 
 ```toml
@@ -862,14 +862,14 @@ today's stall degrade / resume / failover behaviour.
 
 ### Slack (`[slack]`)
 
-Optional Slack transport for the same Atr Bot agent (`[telegram.agent]` / `[telegram.assistant]`) plus a Slack alert sink beside Telegram and `[notify.tincan]`. Off by default (`enabled = false`).
+Optional Slack transport for the same atr assistant agent (`[telegram.agent]` / `[telegram.assistant]`) plus a Slack alert sink beside Telegram and `[notify.tincan]`. Off by default (`enabled = false`).
 
 ```toml
 [slack]
 enabled = false
 bot_token_env = "ATR_SLACK_BOT_TOKEN"   # xoxb-... bot token (value in shadow.env, never in config.toml)
 app_token_env = "ATR_SLACK_APP_TOKEN"   # xapp-... app-level token for Socket Mode (in shadow.env)
-allowed_user_ids = []                   # Slack user IDs allowed to DM Atr Bot, e.g. ["U01234567"]
+allowed_user_ids = []                   # Slack user IDs allowed to DM atr assistant, e.g. ["U01234567"]
 events = []                             # empty = all standard task events except opt-in cache_miss; same names & filter as [telegram] events
 prefix = "atr:"                         # prefix on Slack alerts
 daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
@@ -893,7 +893,7 @@ Setup:
 4. **Event Subscriptions** (*Features → Event Subscriptions* → turn on): under *Subscribe to bot events*, add `message.im` (and `app_mention` for channel @mentions).
 5. **Interactivity & Shortcuts** (*Features → Interactivity & Shortcuts* → turn on) so Block Kit **Confirm / Cancel** buttons deliver `block_actions` over Socket Mode.
 6. **App Home** (*Features → App Home*): enable *Messages Tab* and *Allow users to send Slash commands and messages from the messages tab* so you can DM the bot.
-7. **Install the app** to your workspace, copy the **Bot User OAuth Token** (`xoxb-...`), and invite the bot to your alerts channel (`/invite @AtrBot`) if using `[slack.alerts] channel`.
+7. **Install the app** to your workspace, copy the **Bot User OAuth Token** (`xoxb-...`), and invite the bot to your alerts channel (`/invite @<bot name>`) if using `[slack.alerts] channel`.
 8. **Store tokens on the host only** in `~/.config/atr/shadow.env` (mode `0600`), never in `config.toml`, chat, git, or logs:
    ```sh
    ATR_SLACK_BOT_TOKEN=xoxb-...
@@ -939,7 +939,7 @@ Behaviour:
 - **One person across Telegram and Slack (#381):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
   ```toml
   [[telegram.agent.owner]]
-  name = "Rimas"
+  name = "the owner"
   telegram = 123456789        # Telegram chat id (private chat = user id); 0 = none
   slack = "U01234567"         # Slack member id; empty = none
   ```
@@ -1586,8 +1586,8 @@ free provider does not start the task.
 Research does **not** count against `max_total`. It is a light, API-bound
 turn (about the same steady RAM as one coding CLI, well under 1 GiB). Folding
 it into `max_total` would leave it queued behind a multi-hour proof even when
-the host still has room. `max_research` is its own cap. On the measured Mini
-(M4 Pro, 48 GiB) and M1 Pro (32 GiB), a safe set is `max_testing = 1`,
+the host still has room. `max_research` is its own cap. On a measured Mac mini
+(M4 Pro, 48 GiB) and an M1 Pro Mac (32 GiB), a safe set is `max_testing = 1`,
 `max_coding = 3`, `max_total = 3` (either 3 coding, or 1 testing + 2 coding),
 and `max_research = 3` beside that mix.
 
@@ -1726,8 +1726,8 @@ ack_timeout = "3m"            # unclaimed lane must show a task by then, else re
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
 
 [[worker]]
-name = "mini"                 # letters, digits, - or _; unique
-label = "atr:mini"            # default atr:<name>; starts with atr:, no lane suffix; unique
+name = "mhost"                 # letters, digits, - or _; unique
+label = "atr:mhost"            # default atr:<name>; starts with atr:, no lane suffix; unique
 local = true                  # this process; at most one local worker (a hub-only service has none)
 capabilities = ["ios", "android"]   # default both
 daytime_only = false
@@ -1747,7 +1747,7 @@ On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
 
 ```toml
 [hub_report]
-hub_url = ""                  # base URL of the hub's listener, e.g. "https://mini.example.ts.net"; empty = off
+hub_url = ""                  # base URL of the hub's listener, e.g. "https://mhost.example.ts.net"; empty = off
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
 ```
@@ -1765,8 +1765,8 @@ placement = true              # project load/memory before assigning; false = sl
 placement_max_load = 0.85     # per-core limit when a worker does not report its own [host] max_load
 
 [hub.allowed_workers]         # absent key = every worker; repo and class lists combine (both must allow)
-"acme/app" = ["mini", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
-coding = ["mini", "m1"]       # class: coding | proof | research | review
+"acme/app" = ["mhost", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
+coding = ["mhost", "m1"]       # class: coding | proof | research | review
 
 [hub.author_agents]           # review end-wake (#356): pull request author's GitHub login -> Tincan agent; others get notify_agent
 "my-bot" = "codex-win"

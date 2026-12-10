@@ -1426,11 +1426,11 @@ token_file = "{token}"
             format!("http://{}/status", l.local_addr().unwrap())
         };
         let extra = format!(
-            "[hub]\nenabled = true\n[[worker]]\nname = \"rsmbp\"\nstatus_url = \"{gone}\"\nwindow = \"05:00-17:00\"\ndrain = true\n"
+            "[hub]\nenabled = true\n[[worker]]\nname = \"rhost\"\nstatus_url = \"{gone}\"\nwindow = \"05:00-17:00\"\ndrain = true\n"
         );
         let s = shared(dir.path(), &extra);
         s.db.hub_record_heartbeat(&crate::db::HubHeartbeat {
-            worker: "rsmbp".into(),
+            worker: "rhost".into(),
             at: "2026-12-05T16:50:00Z".into(),
             version: "0.1.77".into(),
             interval_secs: 30,
@@ -1459,21 +1459,21 @@ token_file = "{token}"
         })
         .await
         .unwrap();
-        let rsmbp = hub["workers"]
+        let rhost = hub["workers"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|w| w["name"] == "rsmbp")
+            .find(|w| w["name"] == "rhost")
             .unwrap();
-        assert_eq!(rsmbp["word"], "Down");
-        assert_eq!(rsmbp["heartbeat"]["source"], "push");
-        assert!(rsmbp["push_heartbeat"]["text"].is_string());
-        assert!(rsmbp["status_read"].is_null());
-        assert_eq!(rsmbp["version"], "0.1.77");
-        assert_eq!(rsmbp["drain"], true);
-        assert_eq!(rsmbp["window"], "05:00-17:00");
-        assert_eq!(rsmbp["slots"]["last_known"], true);
-        assert_eq!(rsmbp["slots"]["rows"][0]["name"], "coding");
+        assert_eq!(rhost["word"], "Down");
+        assert_eq!(rhost["heartbeat"]["source"], "push");
+        assert!(rhost["push_heartbeat"]["text"].is_string());
+        assert!(rhost["status_read"].is_null());
+        assert_eq!(rhost["version"], "0.1.77");
+        assert_eq!(rhost["drain"], true);
+        assert_eq!(rhost["window"], "05:00-17:00");
+        assert_eq!(rhost["slots"]["last_known"], true);
+        assert_eq!(rhost["slots"]["rows"][0]["name"], "coding");
     }
 
     /// #242: a worker serves its own small page to this machine, 404s the
@@ -2456,20 +2456,20 @@ token_file = "{token}"
         let dir = tempfile::tempdir().unwrap();
         let s = shared(
             dir.path(),
-            "allowed_hosts = [\"rs-mbp-m1.tailef96d.ts.net\", \"*.ts.net\"]\n",
+            "allowed_hosts = [\"host-c.tail0000.ts.net\", \"*.ts.net\"]\n",
         );
         assert_eq!(
             s.config.read().unwrap().allowed_hosts,
-            vec!["rs-mbp-m1.tailef96d.ts.net".to_string()]
+            vec!["host-c.tail0000.ts.net".to_string()]
         );
         let base = listen(s.clone()).await;
         let ok = ureq::get(&format!("{base}/status"))
-            .set("Host", "rs-mbp-m1.tailef96d.ts.net")
+            .set("Host", "host-c.tail0000.ts.net")
             .call()
             .unwrap();
         assert_eq!(ok.status(), 200);
         let err = ureq::get(&format!("{base}/status"))
-            .set("Host", "other.tailef96d.ts.net")
+            .set("Host", "other.tail0000.ts.net")
             .call()
             .unwrap_err();
         assert_eq!(status_body(err).0, 403);
@@ -2500,21 +2500,21 @@ token_file = "{token}"
         assert!(host_header_allowed("worker.example.ts.net", &allow, None));
         assert!(!host_header_allowed("evil.ts.net", &allow, None));
         assert!(!host_header_allowed(
-            "not-this.tailef96d.ts.net",
+            "not-this.tail0000.ts.net",
             &[],
-            Some("rs-mbp-m1.tailef96d.ts.net")
+            Some("host-c.tail0000.ts.net")
         ));
         assert!(host_header_allowed(
-            "rs-mbp-m1.tailef96d.ts.net:443",
+            "host-c.tail0000.ts.net:443",
             &[],
-            Some("rs-mbp-m1.tailef96d.ts.net.")
+            Some("host-c.tail0000.ts.net.")
         ));
         // A wildcard entry never matches.
         assert!(!host_header_allowed("a.ts.net", &["*.ts.net".into()], None));
-        let ok = r#"{"Self":{"DNSName":"rs-mbp-m1.tailef96d.ts.net."}}"#;
+        let ok = r#"{"Self":{"DNSName":"host-c.tail0000.ts.net."}}"#;
         assert_eq!(
             magic_dns_from_status(ok).as_deref(),
-            Some("rs-mbp-m1.tailef96d.ts.net")
+            Some("host-c.tail0000.ts.net")
         );
         assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"evil.example."}}"#).is_none());
         assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"*.ts.net."}}"#).is_none());
@@ -2941,16 +2941,16 @@ token_file = "{token}"
         let dir2 = tempfile::tempdir().unwrap();
         let s2 = shared(
             dir2.path(),
-            "allowed_hosts = [\"rs-mbp-m1.tailef96d.ts.net\", \"*.ts.net\"]\n",
+            "allowed_hosts = [\"host-c.tail0000.ts.net\", \"*.ts.net\"]\n",
         );
         let base2 = listen(s2).await;
         let ok = ureq::get(&format!("{base2}/usage/daily?days=7"))
-            .set("Host", "rs-mbp-m1.tailef96d.ts.net")
+            .set("Host", "host-c.tail0000.ts.net")
             .call()
             .unwrap();
         assert_eq!(ok.status(), 200);
         let denied = ureq::get(&format!("{base2}/usage/daily?days=7"))
-            .set("Host", "other.tailef96d.ts.net")
+            .set("Host", "other.tail0000.ts.net")
             .call()
             .unwrap_err();
         assert_eq!(status_body(denied).0, 403);

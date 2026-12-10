@@ -2803,7 +2803,7 @@ mod tests {
             .args(["branch", "-M", "develop"])
             .current_dir(&repo)
             .status();
-        let key = format!("m1pro-347-{}-android-r3", &proof[..8]);
+        let key = format!("m1-347-{}-android-r3", &proof[..8]);
         let rev = start_rev(&repo, &key, "develop");
         assert_eq!(rev, proof);
         let root = dir.path().join("work");

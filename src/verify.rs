@@ -1667,7 +1667,7 @@ cli = "/bin/true"
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
         let short = &proof[..8];
-        let key = format!("m1pro-347-{short}-android-r3");
+        let key = format!("m1-347-{short}-android-r3");
         git(&repo, &["checkout", "--detach", &proof]);
         std::fs::write(repo.join("tests/check.sh"), "DEVELOP\n").unwrap();
         git(&repo, &["add", "tests/check.sh"]);

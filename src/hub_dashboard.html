@@ -726,7 +726,7 @@ let usageView = "chart";
 function miniBars(h, p) {
   const days = (p.by_day || []).slice(-92);
   const max = Math.max(1, ...days.map(cellTokens));
-  return '<span class="mini" style="--c:' + colorOf(h, p.name) + '" title="' + esc("Tokens per " + (isHourly(h) ? "hour" : "day") + ", " + (h.label || "")) + '">' +
+  return '<span class="mhost" style="--c:' + colorOf(h, p.name) + '" title="' + esc("Tokens per " + (isHourly(h) ? "hour" : "day") + ", " + (h.label || "")) + '">' +
     days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c) / max).toFixed(1) + '%"></i>').join("") + "</span>";
 }
 function trend(t) {

@@ -1,6 +1,6 @@
 //! `[[repo]]` watch targets: list / add / enable / disable / rm / migrate.
 //!
-//! Existing Mini configs stay on `repo_path` + `[github].repo` until the user
+//! Existing single-repo configs stay on `repo_path` + `[github].repo` until the user
 //! runs `atr config migrate` or `atr repos add` (which migrates first).
 //! `atr init` and `atr serve` never rewrite that shorthand.
 
@@ -195,7 +195,7 @@ pub enum MigrateOutcome {
 }
 
 /// Convert `repo_path` + `[github].repo` into a `[[repo]]` block.
-/// Never deletes the shorthand keys (Mini keeps its values).
+/// Never deletes the shorthand keys (an existing host keeps its values).
 pub fn migrate(config_path: &Path) -> Result<MigrateOutcome> {
     if has_explicit_repos(config_path)? {
         return Ok(MigrateOutcome::Already);
