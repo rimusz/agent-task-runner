@@ -564,7 +564,8 @@ allowed_chat_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
 # A live host: only problems.
 events = ["failed", "needs_attention", "stalled"]
-# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted).
+# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted,
+# waiting_for_input, upgrade_failed).
 # alerts = "failures"
 # Daily morning digest time ("HH:MM" in display_timezone, or "HH:MM <TZ>"). Empty = off.
 # daily_summary = "04:00 UTC"
@@ -602,9 +603,9 @@ host_dir = "~/atr-ops"
 `events` filters task-lifecycle Telegram notifies (`start`, `finished`,
 `verify_retry`, `failed`, `needs_attention`, `stalled`, `cap_reached`,
 `fallback`, `cancelled`, `retry`, `held`, `planned`, `review`, `quota_skip`,
-`compare`, `hook`, plus opt-in `cache_miss`). Empty sends every standard event
+`compare`, `hook`, `upgrade_done`, `upgrade_failed`, plus opt-in `cache_miss`). Empty sends every standard event
 (excluding opt-in `cache_miss`, which only fires when listed explicitly).
-`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, and
+`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, `waiting_for_input`, `upgrade_failed`, and
 run-time cap alerts with no resumes left (`all` is the default). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
 never stall / CLI hang / heartbeat). `daily_summary = "04:00 UTC"` sends a daily
@@ -1835,6 +1836,36 @@ memory_mb = 512
 `[hub.cost]` keys other than `coding`, `proof`, and `research`, a negative
 `cores`, or a negative `placement_max_load` are config errors.
 
+### Follow the hub's version (`[upgrade] follow_hub`)
+
+Opt-in, off by default (#418). With it off a worker behaves as before: it
+never asks the hub for an upgrade slot and never upgrades by itself. On a
+worker that reports to a hub over HTTP (`[hub_report] hub_url`):
+
+```toml
+[upgrade]
+follow_hub = false            # true: upgrade to the hub's exact version when idle, one worker at a time
+```
+
+The worker goes to the hub's exact `major.minor.patch` (never "latest",
+never a downgrade, never past the hub), only while it is idle (no running,
+queued or open-session work; busy, it looks again after 1, 2, 4 … up to 30
+minutes) and only while it holds the hub's one upgrade slot. After the swap
+it restarts its services and waits up to 3 minutes for the new worker to
+answer `/health` with the new version; if it does not, it puts the backup
+back (as `atr rollback` does, but without its idle check) and waits 6 hours
+before the next try. A release whose notes have a line that starts with
+`LOCKSTEP` or `WORKERS-FIRST` is not followed (roll it out by hand). The worker sends `upgrade_done` or `upgrade_failed` to the usual
+channels (`[telegram] events`, `[notify.tincan] events`). Rules and order:
+[hub-and-workers.md](hub-and-workers.md#follow-the-hubs-version).
+
+On the hub:
+
+```toml
+[hub]
+upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
+```
+
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
 of that repo is only ever assigned or moved to a worker in its list, and it
 waits when none of them can take it. A key that matches no `[[repo]]` and no
@@ -1966,7 +1997,9 @@ with `ATR_ALERT_KIND`, `ATR_ALERT_MESSAGE`, `ATR_ALERT_SOURCE`,
 `ATR_ALERT_DAYS_LEFT`, `ATR_ALERT_TOKEN_ENV`, `ATR_ALERT_OWNER`
 (`telegram_unreachable` / `telegram_recovered` for Telegram health;
 `selfheal_failed` / `selfheal_recovered` and `ATR_ALERT_SOURCE=selfheal`
-for `[selfheal] check`). Telegram still fires too for GitHub alerts. See
+for `[selfheal] check`; `upgrade_done` / `upgrade_failed` with
+`ATR_UPGRADE_VERSION`, `ATR_UPGRADE_FROM` and `ATR_WORKER` for a worker that
+follows the hub, `[upgrade] follow_hub`). Telegram still fires too for GitHub alerts. See
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#7-notify-hook).
 
 ### Tincan task pings (`[notify.tincan]`)
@@ -1998,7 +2031,8 @@ enabled = true                 # default is false; true turns the sink on
 bin = "tincan"                 # PATH name or absolute path
 default_agent = "app-team"        # one lowercase name (no spaces or commas)
 # Empty = finished, failed, needs_attention, stalled, cap_reached,
-# review, held, cancelled (opt-in `cache_miss` is excluded by default).
+# review, held, cancelled, waiting_for_input, upgrade_done, upgrade_failed
+# (opt-in `cache_miss` is excluded by default).
 # Unknown names fail at load.
 # events = ["failed", "needs_attention", "cap_reached"]
 timeout = "10s"                # at least 100ms; kills the process group

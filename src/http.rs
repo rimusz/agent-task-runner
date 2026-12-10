@@ -326,6 +326,8 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
         "ok": true,
         "running": running,
         "service": "atr",
+        // #418: the follow-hub upgrade checks the restarted worker by it.
+        "version": crate::VERSION,
     }))
 }
 
