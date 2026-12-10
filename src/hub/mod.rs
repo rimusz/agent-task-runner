@@ -2625,6 +2625,8 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 }
                 // Usage history: 5 min cache per worker, so a call is cheap.
                 history::refresh(&s.db, &s.hub_view.history, &c);
+                // #424: needs_attention a worker left to the hub.
+                crate::hub_report::flush_sent_back(&c, &s.db);
                 anyhow::Ok(())
             })
             .await;

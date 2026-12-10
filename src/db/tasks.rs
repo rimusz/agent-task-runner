@@ -954,6 +954,12 @@ impl Db {
         Ok(out)
     }
 
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

@@ -1219,14 +1219,16 @@ github = "example/other-repo"
     let ev = |k: &str| r.events.iter().find(|e| e.task == k).unwrap().clone();
     let e1 = ev("app-1");
     assert_eq!((e1.kind.as_str(), e1.owner.as_str()), ("fail", "app-bot"));
+    // Where the work is first, the model's words last; the hub names the
+    // task and the owner it chose.
     assert!(
-        e1.note
-            .starts_with("app-1 sent back to app-bot: NO-OP app-1"),
+        e1.note.starts_with("class=no_op repo=app issue=1"),
         "{}",
         e1.note
     );
     assert!(
-        e1.note.contains("class=no_op repo=app issue=1"),
+        e1.note
+            .ends_with("· NO-OP app-1: no file changes in the worktree"),
         "{}",
         e1.note
     );
@@ -1235,12 +1237,11 @@ github = "example/other-repo"
     let e3 = ev("app-3");
     assert_eq!(e3.owner, "app-bot");
     assert!(
-        e3.note
-            .starts_with("app-3 sent back to app-bot: Summary of the change."),
+        e3.note.starts_with("class=review repo=app issue=3"),
         "{}",
         e3.note
     );
-    assert!(e3.note.contains("class=review "), "{}", e3.note);
+    assert!(e3.note.ends_with("· Summary of the change."), "{}", e3.note);
     let e4 = ev("app-4");
     assert!(e4.owner.is_empty() && e4.note.is_empty(), "{e4:?}");
 
@@ -1273,13 +1274,9 @@ github = "example/other-repo"
     let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
     let sent = || std::fs::read_to_string(&log).unwrap_or_default();
     let asks = || sent().matches("ask\nhub-app-bot\n").count();
-    let wait_for = |n: usize| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while asks() < n && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    let hcfg = hub.config.read().unwrap().clone();
+    let flush = || flush_sent_back(&hcfg, &hub.db);
+    let outbox = || hub.db.meta_with_prefix(OUTBOX).unwrap();
     let forged = TaskEvent {
         kind: "fail".into(),
         task: "misc-9".into(),
@@ -1295,14 +1292,19 @@ github = "example/other-repo"
         events: vec![e1.clone(), e2.clone(), e4.clone(), forged],
         ..Report::default()
     };
+    // Stored before the answer; nothing is sent until the hub loop flushes.
     assert_eq!(receive(&hub, report.clone()).code, 200);
-    wait_for(1);
+    assert_eq!(outbox().len(), 1, "{:?}", outbox());
+    assert_eq!(asks(), 0);
+    flush();
+    assert!(outbox().is_empty(), "{:?}", outbox());
     let got = sent();
     assert_eq!(asks(), 1, "{got}");
     assert!(!got.contains("ask\napp-bot\n"), "{got}");
-    assert!(got.contains("atr needs_attention app-1"), "{got}");
-    assert!(got.contains("worker=m1 owner=hub-app-bot"), "{got}");
-    assert!(got.contains("app-1 sent back to app-bot: NO-OP"), "{got}");
+    assert!(
+        got.contains("atr needs_attention app-1 sent back to hub-app-bot\nworker=m1\nclass=no_op"),
+        "{got}"
+    );
     assert!(!got.contains("app-2") && !got.contains("app-4"), "{got}");
     assert!(!got.contains("someone-else"), "{got}");
 
@@ -1312,7 +1314,8 @@ github = "example/other-repo"
     let mut local = report;
     local.worker = "mhost".into();
     assert_eq!(receive(&hub, local).code, 200);
-    std::thread::sleep(Duration::from_millis(300));
+    assert!(outbox().is_empty(), "{:?}", outbox());
+    flush();
     assert_eq!(asks(), 1, "{}", sent());
 
     // `review` reaches the owner with its class, not the model's words.
@@ -1321,8 +1324,35 @@ github = "example/other-repo"
         events: vec![e3],
         ..Report::default()
     };
+    // A send that fails stays in the outbox and goes on a later pass.
+    std::fs::write(format!("{}.fail", bin.display()), "").unwrap();
     assert_eq!(receive(&hub, review).code, 200);
-    wait_for(2);
-    assert_eq!(asks(), 2, "{}", sent());
-    assert!(sent().contains("class=review"), "{}", sent());
+    flush();
+    let kept = outbox();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let mut out: Outgoing = serde_json::from_str(&kept[0].1).unwrap();
+    assert_eq!(out.tries, 1);
+    flush(); // not before `next`
+    assert_eq!(
+        serde_json::from_str::<Outgoing>(&outbox()[0].1)
+            .unwrap()
+            .tries,
+        1
+    );
+    std::fs::remove_file(format!("{}.fail", bin.display())).unwrap();
+    out.next = String::new();
+    hub.db
+        .meta_set(
+            &format!("{OUTBOX}{}", kept[0].0),
+            &serde_json::to_string(&out).unwrap(),
+        )
+        .unwrap();
+    flush();
+    assert!(outbox().is_empty(), "{:?}", outbox());
+    assert_eq!(asks(), 3, "{}", sent());
+    assert!(
+        sent().contains("class=review repo=app issue=3"),
+        "{}",
+        sent()
+    );
 }

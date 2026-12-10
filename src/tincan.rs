@@ -307,12 +307,13 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
 
 /// One line for the hub to send on to the repo owner (#424): a worker that
 /// reports to a hub leaves a needs_attention of an owned repo to the hub and
-/// puts this in its report. Key, owner, what happened, the class and where
-/// the work is (issue, pull request, branch and head of the worktree).
+/// puts this in its report: the class, where the work is (repo, issue, pull
+/// request, branch and head of the worktree), then what happened. The hub
+/// adds the task key and the owner it chose.
 ///
 /// `class` is the stored class ([`crate::notify::task_class`]): the result
 /// text alone does not name `tests_modified`, `verify_failed` or `review`.
-pub fn sent_back_note(cfg: &Config, task: &Task, owner: &str, class: &str) -> String {
+pub fn sent_back_note(cfg: &Config, task: &Task, class: &str) -> String {
     let why: String = first_line(&task.result_text).chars().take(120).collect();
     let mut fields = vec![
         format!("class={class}"),
@@ -339,12 +340,13 @@ pub fn sent_back_note(cfg: &Config, task: &Task, owner: &str, class: &str) -> St
             fields.push(format!("sha={s}"));
         }
     }
-    let head = if why.is_empty() {
-        format!("{} sent back to {owner}", task.key)
+    // The hub names the owner it chose; fields first, so a cut drops the
+    // model's words, not where the work is.
+    if why.is_empty() {
+        redact_secrets(&fields.join(" "))
     } else {
-        format!("{} sent back to {owner}: {why}", task.key)
-    };
-    redact_secrets(&format!("{head} · {}", fields.join(" ")))
+        redact_secrets(&format!("{} · {why}", fields.join(" ")))
+    }
 }
 
 fn first_line(body: &str) -> String {
@@ -1026,6 +1028,33 @@ github = "example/other-repo"
             Some("app-bot")
         );
         assert_eq!(cfg.repo_owner_for(None, "apple-9"), None);
+        // The longest `[[repo]] name` prefix wins.
+        let two = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "app-bot"
+[[repo]]
+name = "app-web"
+path = "/tmp/app-web"
+github = "example/app-web"
+owner = "web-bot"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            two.repo_owner_for(None, "app-web-3").as_deref(),
+            Some("web-bot")
+        );
+        assert_eq!(
+            two.repo_owner_for(None, "app-3").as_deref(),
+            Some("app-bot")
+        );
         let body = "needs_attention app-7 (passed with nothing delivered: 1 unpushed commit and no pull request)";
         let path = Some("/tmp/app");
         assert_eq!(
