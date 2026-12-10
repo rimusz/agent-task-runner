@@ -2786,10 +2786,13 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
                 .with_ansi(false)
                 .compact()
                 .finish();
-            LogCapture {
-                buf,
-                _guard: tracing::subscriber::set_default(subscriber),
-            }
+            let guard = tracing::subscriber::set_default(subscriber);
+            // Another test thread with no subscriber may have cached a
+            // callsite's interest as "never" (the cache-hit line, seen
+            // missing on loaded macOS CI); re-ask every callsite now that
+            // this thread has one.
+            tracing::callsite::rebuild_interest_cache();
+            LogCapture { buf, _guard: guard }
         }
 
         fn text(&self) -> String {
