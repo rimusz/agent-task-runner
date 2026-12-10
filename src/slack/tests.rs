@@ -1546,14 +1546,14 @@ fn mentions_in_channels_get_one_session_per_thread() {
         "C42",
         "1700000000.000100",
         None,
-        "<@UBOT> why is nixer-app-410 stuck?",
+        "<@UBOT> why is app-repo-410 stuck?",
     );
     assert_eq!(
         parse_inbound(&cfg, &top),
         Some(Inbound::Message {
             channel: "C42".into(),
             user: "U_OWNER".into(),
-            text: "why is nixer-app-410 stuck?".into(),
+            text: "why is app-repo-410 stuck?".into(),
             thread: Some("1700000000.000100".into()),
         })
     );

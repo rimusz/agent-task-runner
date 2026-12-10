@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const NIXER: &str = "acme/nixer-app";
+const APP_REPO: &str = "acme/app-repo";
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -82,13 +82,13 @@ impl Gh {
 fn fake_gh_hub_answers_gh_api_issue_with_an_issue_object_in_its_state() {
     let dir = tempfile::tempdir().unwrap();
     let gh = Gh::at(dir.path());
-    gh.run(&["seed", NIXER, "33", "atr:m1:ios,bug", "an open one"]);
-    gh.run(&["seed", NIXER, "32", "atr:go"]);
-    gh.run(&["close", NIXER, "32"]);
-    gh.run(&["seed", NIXER, "31", "atr:m1:android", "", "merged"]);
+    gh.run(&["seed", APP_REPO, "33", "atr:m1:ios,bug", "an open one"]);
+    gh.run(&["seed", APP_REPO, "32", "atr:go"]);
+    gh.run(&["close", APP_REPO, "32"]);
+    gh.run(&["seed", APP_REPO, "31", "atr:m1:android", "", "merged"]);
 
     // Open: the REST shape, lower-case state, the labels of the fixture.
-    let open = gh.api(&format!("repos/{NIXER}/issues/33"));
+    let open = gh.api(&format!("repos/{APP_REPO}/issues/33"));
     assert_eq!(open["number"], 33);
     assert_eq!(open["state"], "open");
     assert_eq!(open["title"], "an open one");
@@ -101,11 +101,11 @@ fn fake_gh_hub_answers_gh_api_issue_with_an_issue_object_in_its_state() {
         .collect();
     assert_eq!(labels, ["atr:m1:ios", "bug"]);
     // Closed: an issue that is closed, never merged.
-    let closed = gh.api(&format!("repos/{NIXER}/issues/32"));
+    let closed = gh.api(&format!("repos/{APP_REPO}/issues/32"));
     assert_eq!(closed["state"], "closed");
     assert!(closed.get("pull_request").is_none(), "{closed}");
     // Merged: GitHub says `closed` and names the merge on `pull_request`.
-    let merged = gh.api(&format!("repos/{NIXER}/issues/31"));
+    let merged = gh.api(&format!("repos/{APP_REPO}/issues/31"));
     assert_eq!(merged["state"], "closed");
     assert!(
         merged["pull_request"]["merged_at"]
@@ -113,24 +113,24 @@ fn fake_gh_hub_answers_gh_api_issue_with_an_issue_object_in_its_state() {
             .is_some_and(|t| !t.is_empty()),
         "{merged}"
     );
-    let pull = gh.api(&format!("repos/{NIXER}/pulls/31"));
+    let pull = gh.api(&format!("repos/{APP_REPO}/pulls/31"));
     assert_eq!(pull["merged"], true);
     assert_eq!(pull["state"], "closed");
 
     // The state follows `close` and `reopen`, and the slug's case is free.
-    gh.run(&["close", NIXER, "33", "merged"]);
-    assert_eq!(gh.api("repos/Acme/Nixer-App/issues/33")["state"], "closed");
-    gh.run(&["reopen", NIXER, "33"]);
+    gh.run(&["close", APP_REPO, "33", "merged"]);
+    assert_eq!(gh.api("repos/Acme/App-Repo/issues/33")["state"], "closed");
+    gh.run(&["reopen", APP_REPO, "33"]);
     assert_eq!(
-        gh.api(&format!("/repos/{NIXER}/issues/33"))["state"],
+        gh.api(&format!("/repos/{APP_REPO}/issues/33"))["state"],
         "open"
     );
 
     // No such number, and an issue asked for as a pull request: 404, as on
     // GitHub, not an empty answer.
     for path in [
-        format!("repos/{NIXER}/issues/999"),
-        format!("repos/{NIXER}/pulls/33"),
+        format!("repos/{APP_REPO}/issues/999"),
+        format!("repos/{APP_REPO}/pulls/33"),
         "repos/acme/other/issues/33".to_string(),
     ] {
         let out = run(&mut gh.cmd(&["api", &path]));
@@ -145,17 +145,17 @@ fn fake_gh_hub_answers_gh_api_issue_with_an_issue_object_in_its_state() {
     for args in [
         vec![
             "api",
-            "repos/acme/nixer-app/issues/33/comments",
+            "repos/acme/app-repo/issues/33/comments",
             "--paginate",
             "--slurp",
         ],
-        vec!["api", "repos/acme/nixer-app/pulls/31/files", "--paginate"],
-        vec!["pr", "list", "--repo", NIXER],
+        vec!["api", "repos/acme/app-repo/pulls/31/files", "--paginate"],
+        vec!["pr", "list", "--repo", APP_REPO],
     ] {
         assert_eq!(gh.run(&args).trim(), "[]", "{args:?}");
     }
     // `issue view` still reports gh's own upper-case state.
-    let view = gh.run(&["issue", "view", "31", "--repo", NIXER, "--json", "state"]);
+    let view = gh.run(&["issue", "view", "31", "--repo", APP_REPO, "--json", "state"]);
     assert!(view.contains("\"state\":\"MERGED\""), "{view}");
 }
 
@@ -165,9 +165,9 @@ fn fake_gh_hub_answers_gh_api_issue_with_an_issue_object_in_its_state() {
 fn atr_reads_the_issue_state_from_fake_gh_hub() {
     let dir = tempfile::tempdir().unwrap();
     let gh = Gh::at(dir.path());
-    gh.run(&["seed", NIXER, "33", "atr:m1:ios"]);
-    gh.run(&["seed", NIXER, "32", "atr:go", "", "closed"]);
-    gh.run(&["seed", NIXER, "31", "atr:m1:android", "", "merged"]);
+    gh.run(&["seed", APP_REPO, "33", "atr:m1:ios"]);
+    gh.run(&["seed", APP_REPO, "32", "atr:go", "", "closed"]);
+    gh.run(&["seed", APP_REPO, "31", "atr:m1:android", "", "merged"]);
     let cfg_path = dir.path().join("config.toml");
     std::fs::write(
         &cfg_path,
@@ -179,7 +179,7 @@ fn atr_reads_the_issue_state_from_fake_gh_hub() {
     )
     .unwrap();
     let cfg = atr::load_config(&cfg_path).unwrap();
-    let ask = |n: i64| proof_target::lookup(&cfg, &cfg_path, NIXER, n);
+    let ask = |n: i64| proof_target::lookup(&cfg, &cfg_path, APP_REPO, n);
 
     assert_eq!(ask(33), Ok(Target::OpenIssue));
     let closed = ask(32).unwrap();
@@ -191,8 +191,8 @@ fn atr_reads_the_issue_state_from_fake_gh_hub() {
         }
     );
     assert_eq!(
-        closed.refusal(NIXER, 32).unwrap(),
-        "Not started: issue acme/nixer-app#32 is already closed."
+        closed.refusal(APP_REPO, 32).unwrap(),
+        "Not started: issue acme/app-repo#32 is already closed."
     );
     let merged = ask(31).unwrap();
     assert_eq!(
@@ -203,8 +203,8 @@ fn atr_reads_the_issue_state_from_fake_gh_hub() {
         }
     );
     assert_eq!(
-        merged.refusal(NIXER, 31).unwrap(),
-        "Not started: pull request acme/nixer-app#31 is already merged."
+        merged.refusal(APP_REPO, 31).unwrap(),
+        "Not started: pull request acme/app-repo#31 is already merged."
     );
     // A number the fixture does not have is an error with GitHub's words,
     // never "unknown issue state".
@@ -219,13 +219,13 @@ fn atr_reads_the_issue_state_from_fake_gh_hub() {
 async fn a_worker_does_not_start_a_proof_lane_fake_gh_hub_reports_merged_or_closed() {
     let h = Harness::with_providers(&[("claude", true, "success")], "127.0.0.1:0").await;
     let gh = Gh::at(&h.dir.path().join("hub-gh"));
-    gh.run(&["seed", NIXER, "31", "atr:m1:android", "", "merged"]);
-    gh.run(&["seed", NIXER, "32", "atr:m1:android", "", "closed"]);
-    gh.run(&["seed", NIXER, "33", "atr:m1:android"]);
+    gh.run(&["seed", APP_REPO, "31", "atr:m1:android", "", "merged"]);
+    gh.run(&["seed", APP_REPO, "32", "atr:m1:android", "", "closed"]);
+    gh.run(&["seed", APP_REPO, "33", "atr:m1:android"]);
     {
         let mut cfg = h.shared.config.write().unwrap();
         cfg.github.cli = gh.0.display().to_string();
-        cfg.github.repo = NIXER.into();
+        cfg.github.repo = APP_REPO.into();
     }
     let submit = |n: i64| {
         let key = format!("demo-{n}-android");
@@ -246,12 +246,9 @@ async fn a_worker_does_not_start_a_proof_lane_fake_gh_hub_reports_merged_or_clos
     for (n, why) in [
         (
             31,
-            "Not started: pull request acme/nixer-app#31 is already merged.",
+            "Not started: pull request acme/app-repo#31 is already merged.",
         ),
-        (
-            32,
-            "Not started: issue acme/nixer-app#32 is already closed.",
-        ),
+        (32, "Not started: issue acme/app-repo#32 is already closed."),
     ] {
         let key = submit(n);
         h.wait_status(&key, &["cancelled"], 15_000).await;
@@ -272,7 +269,7 @@ async fn a_worker_does_not_start_a_proof_lane_fake_gh_hub_reports_merged_or_clos
     for n in [31, 32, 33] {
         assert!(
             log.lines()
-                .any(|l| l == format!("api repos/{NIXER}/issues/{n}")),
+                .any(|l| l == format!("api repos/{APP_REPO}/issues/{n}")),
             "#{n}: {log}"
         );
     }
@@ -432,10 +429,10 @@ fn fake_tincan_writes_the_separator_line_under_bin_sh() {
     let log = dir.path().join("tincan.log");
     // Through its `#!/bin/sh` line, and with `/bin/sh` named: on macOS that
     // shell took `printf '---\n'` for an option and wrote no line.
-    let direct = run(Command::new(&tincan).args(["ping", "nixer", "--", "-x"]));
+    let direct = run(Command::new(&tincan).args(["ping", "app-team", "--", "-x"]));
     let named = run(Command::new("/bin/sh")
         .arg(&tincan)
-        .args(["ask", "nixer", "hello there"]));
+        .args(["ask", "app-team", "hello there"]));
     for out in [&direct, &named] {
         assert!(out.status.success());
         assert!(
@@ -452,7 +449,7 @@ fn fake_tincan_writes_the_separator_line_under_bin_sh() {
         [
             me.as_str(),
             "ping",
-            "nixer",
+            "app-team",
             "--",
             "-x",
             "---",
@@ -460,7 +457,7 @@ fn fake_tincan_writes_the_separator_line_under_bin_sh() {
             "NO_TINC_MARKER",
             me.as_str(),
             "ask",
-            "nixer",
+            "app-team",
             "hello there",
             "---",
             "NO_ATR_TINCAN_SECRET",

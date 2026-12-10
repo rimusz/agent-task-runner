@@ -1,8 +1,9 @@
 //! Commit statuses of hub lanes on a pull request's head (#356).
 //!
 //! With `[hub] review_labels` set, the hub writes one status per lane on the
-//! commit the lane runs on, with its own token: `nixer/review-cli`,
-//! `nixer/review-agy` for the review lanes and `atr/ios`, `atr/android` for
+//! commit the lane runs on, with its own token: `<prefix>/review-cli`,
+//! `<prefix>/review-agy` for the review lanes (`[hub] review_status_prefix`,
+//! default `atr`) and `atr/ios`, `atr/android` for
 //! the proof lanes. `pending` when the lane is handed out, then `success` or
 //! `failure` from what the worker's task found (`tasks[].lane_result` on its
 //! `/status`), and `error` when the lane failed for a reason that is not a
@@ -12,22 +13,30 @@
 
 use super::*;
 
-pub const REVIEW_CLI_CONTEXT: &str = "nixer/review-cli";
-pub const REVIEW_AGY_CONTEXT: &str = "nixer/review-agy";
 pub const IOS_CONTEXT: &str = "atr/ios";
 pub const ANDROID_CONTEXT: &str = "atr/android";
 /// `hub_notes` kind of a status the hub has written.
 pub(super) const NOTE_STATUS: &str = "commit_status";
 
-/// The status context of a lane, `None` for a whole-issue lane.
-pub fn context_of(lane: &str) -> Option<&'static str> {
+/// The status context of a lane, `None` for a whole-issue lane. `prefix` is
+/// `[hub] review_status_prefix`.
+pub fn context_of(prefix: &str, lane: &str) -> Option<String> {
     match lane {
-        "review-cli" => Some(REVIEW_CLI_CONTEXT),
-        "review-agy" => Some(REVIEW_AGY_CONTEXT),
-        "ios" => Some(IOS_CONTEXT),
-        "android" => Some(ANDROID_CONTEXT),
+        "review-cli" | "review-agy" => Some(format!("{prefix}/{lane}")),
+        "ios" => Some(IOS_CONTEXT.into()),
+        "android" => Some(ANDROID_CONTEXT.into()),
         _ => None,
     }
+}
+
+/// Every status context, in the order a review wake lists them.
+pub fn all_contexts(prefix: &str) -> [String; 4] {
+    [
+        format!("{prefix}/review-cli"),
+        format!("{prefix}/review-agy"),
+        IOS_CONTEXT.into(),
+        ANDROID_CONTEXT.into(),
+    ]
 }
 
 fn count(v: &Value) -> String {
@@ -153,7 +162,7 @@ impl Hub<'_> {
     /// before. A failure is logged and not recorded, so a later call (the
     /// next claim, a rerun) may write it.
     pub(super) fn put_status(&self, lane: &HubLane, sha: &str, state: &str, description: &str) {
-        let Some(context) = context_of(&lane.lane) else {
+        let Some(context) = context_of(&self.cfg.hub.review_status_prefix, &lane.lane) else {
             return;
         };
         let sha = sha.trim();
@@ -171,14 +180,14 @@ impl Hub<'_> {
         let sig = format!("{sha} {context} {state} {description}");
         // Only a repeat of the last status of this context on this commit is
         // skipped: `pending` after an `error` (a new claim) is written again.
-        let last = self.last_status(&lane.repo, lane.issue, sha, context);
+        let last = self.last_status(&lane.repo, lane.issue, sha, &context);
         if last.is_some_and(|(s, d)| s == state && d == description) {
             return;
         }
         match self
             .env
             .gh
-            .set_status(&lane.repo, sha, context, state, &description)
+            .set_status(&lane.repo, sha, &context, state, &description)
         {
             Ok(()) => {
                 let _ = self
@@ -221,7 +230,7 @@ impl Hub<'_> {
             return;
         }
         for l in old {
-            let Some(context) = context_of(&l.lane) else {
+            let Some(context) = context_of(&self.cfg.hub.review_status_prefix, &l.lane) else {
                 continue;
             };
             let sha = l.head_sha.trim();
@@ -229,7 +238,7 @@ impl Hub<'_> {
                 continue;
             }
             if self
-                .last_status(&l.repo, l.issue, sha, context)
+                .last_status(&l.repo, l.issue, sha, &context)
                 .is_some_and(|(s, _)| s == "pending")
             {
                 self.put_status(l, sha, "error", "superseded");
@@ -254,7 +263,9 @@ impl Hub<'_> {
     /// the worker's `/status`. It goes on the commit the task ran on; when
     /// that is not the lane's head, the head's `pending` becomes `error`.
     pub(super) fn status_passed(&self, lane: &HubLane, st: &Value) {
-        if !self.statuses_on() || context_of(&lane.lane).is_none() {
+        if !self.statuses_on()
+            || context_of(&self.cfg.hub.review_status_prefix, &lane.lane).is_none()
+        {
             return;
         }
         let verdict = task_row(st, &lane.task_key).and_then(|t| t.get("lane_result"));
@@ -282,7 +293,7 @@ impl Hub<'_> {
     /// `error` (or a proof's `failure`). A lane that was retried or moved is
     /// `pending` again (written anew only after an `error`).
     pub(super) fn status_after_failure(&self, repo: &str, issue: i64, lane: &str) {
-        if !self.statuses_on() || context_of(lane).is_none() {
+        if !self.statuses_on() || context_of(&self.cfg.hub.review_status_prefix, lane).is_none() {
             return;
         }
         let Ok(rows) = self.db.hub_lanes_for(repo, issue) else {
@@ -371,8 +382,18 @@ mod tests {
             "error"
         );
         assert_eq!(failed_status("android", "proof_hard_fail").0, "failure");
-        assert_eq!(context_of("review-cli"), Some("nixer/review-cli"));
-        assert_eq!(context_of("android"), Some("atr/android"));
-        assert_eq!(context_of(""), None);
+        assert_eq!(
+            context_of("atr", "review-cli").as_deref(),
+            Some("atr/review-cli")
+        );
+        assert_eq!(
+            context_of("team", "review-agy").as_deref(),
+            Some("team/review-agy")
+        );
+        assert_eq!(
+            context_of("team", "android").as_deref(),
+            Some("atr/android")
+        );
+        assert_eq!(context_of("atr", ""), None);
     }
 }

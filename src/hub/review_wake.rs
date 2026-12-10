@@ -6,23 +6,13 @@
 //! Nothing is sent when a lane is handed out or retried, and nothing on a
 //! merged or closed pull request (`maybe_wake` drops those first).
 
-use super::statuses::{
-    context_of, ANDROID_CONTEXT, IOS_CONTEXT, REVIEW_AGY_CONTEXT, REVIEW_CLI_CONTEXT,
-};
+use super::statuses::{all_contexts, context_of};
 use super::*;
 
 /// `hub_notes` kind of the GitHub login that opened a reviewed pull request.
 pub(super) const NOTE_AUTHOR: &str = "pr_author";
 /// `hub_notes` kind: the review lane labels of this cycle were removed.
 const NOTE_REVIEW_RELEASE: &str = "review_release";
-
-/// Every status context, in the order a review wake lists them.
-const CONTEXTS: [&str; 4] = [
-    REVIEW_CLI_CONTEXT,
-    REVIEW_AGY_CONTEXT,
-    IOS_CONTEXT,
-    ANDROID_CONTEXT,
-];
 
 /// The outcome of a review lane (#356), from the plain outcome of its task.
 ///
@@ -153,15 +143,17 @@ impl Hub<'_> {
             .map(|l| l.head_sha.trim())
             .find(|s| !s.is_empty())
             .unwrap_or("");
-        let states: Vec<(&str, Option<(String, String)>)> = CONTEXTS
+        let prefix = &self.cfg.hub.review_status_prefix;
+        let contexts = all_contexts(prefix);
+        let states: Vec<(&str, Option<(String, String)>)> = contexts
             .iter()
-            .map(|c| (*c, self.last_status(repo, issue, sha, c)))
+            .map(|c| (c.as_str(), self.last_status(repo, issue, sha, c)))
             .collect();
         let pass = lanes
             .iter()
             .filter(|l| crate::hub_config::is_review_lane(&l.lane))
             .all(|l| {
-                let c = context_of(&l.lane).unwrap_or("");
+                let c = context_of(prefix, &l.lane).unwrap_or_default();
                 states
                     .iter()
                     .any(|(ctx, st)| *ctx == c && st.as_ref().is_some_and(|(s, _)| s == "success"))
