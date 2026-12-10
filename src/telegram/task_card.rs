@@ -615,7 +615,7 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     true
 }
 
-/// #381: a task started from a chat (Telegram, or a Slack DM or thread)
+/// #400: a task started from a chat (Telegram, or a Slack DM or thread)
 /// reports a failure or a needs-attention stop back where it was started.
 /// Slack alerts go to the alerts channel, so the starting DM/thread always
 /// gets this line; a Telegram chat gets it only when the `[telegram] events`
@@ -628,6 +628,10 @@ pub(crate) fn report_back(
     task: &Task,
 ) {
     use crate::notify::Event;
+    // Opt-in (#400): off, atr alerts exactly as before.
+    if !cfg.telegram.report_back {
+        return;
+    }
     if task.shadow || is_assistant_key(&task.key) || crate::tui::is_tui_key(&task.key) {
         return;
     }

@@ -752,6 +752,8 @@ pub async fn run_with_listen(
     }
     skip_at_check(&mut checks, cfg);
     telegram_check(&mut checks, cfg, config_path);
+    // #400: the optional chat features, on or off (off = atr as before).
+    checks.push(crate::telegram::features::doctor_check(cfg));
     // telegram agent: one check only while the agent is on.
     if let Some(c) = crate::tgagent::doctor_check(cfg) {
         checks.push(c);
@@ -4813,7 +4815,7 @@ window = "00:00-00:01"
             "github",
         );
         assert!(run(&db).is_empty());
-        // The #381 state: an atr:code issue whose task replies.
+        // The #400 state: an atr:code issue whose task replies.
         task("stage-381", "atr:code", "reply", "waiting", "github");
         task(
             "stage-382",

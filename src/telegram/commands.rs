@@ -859,7 +859,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
-/// #381: with `[[telegram.agent.owner]]` set (and the agent on), only a
+/// #400: with `[[telegram.agent.owner]]` set (and the agent on), only a
 /// listed owner may start a task from chat; everyone else on the allow-list
 /// can still ask questions.
 pub(super) fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
@@ -996,8 +996,9 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let model = spec.model.clone();
     let provider_hint = spec.provider.clone();
     let agent = spec.agent.clone();
+    let report_back = cfg.telegram.report_back;
     drop(cfg);
-    // A task started from a Slack thread reports back into that thread (#381).
+    // A task started from a Slack thread reports back into that thread (#400).
     let output_spec = match slack_channel {
         Some(ch) => crate::slack::output_spec(&ch, current_slack_thread().as_deref()),
         None => chat.to_string(),
@@ -1033,9 +1034,13 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!(
-                    "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
-                ),
+                text: if report_back {
+                    format!(
+                        "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
+                    )
+                } else {
+                    format!("queued {key} ({kind_label})")
+                },
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
