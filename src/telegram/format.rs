@@ -1173,11 +1173,13 @@ pub(super) fn usage_callback(data: &str) -> Option<String> {
     {
         return Some(c.token().to_string());
     }
-    matches!(
-        crate::usage::parse_period(tok),
-        Ok(crate::usage::Period::Custom { .. })
-    )
-    .then(|| tok.to_string())
+    // Dates (`2026-12-01..2026-12-09`) or another number of days (`14d`),
+    // so the Refresh button of such a card works too.
+    let plain = tok.len() <= 40
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    (plain && crate::usage::parse_period(tok).is_ok()).then(|| tok.to_string())
 }
 
 /// `/usage [period] [repo]` card: plan quotas first, then tokens and cache.

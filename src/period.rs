@@ -97,7 +97,11 @@ impl Choice {
     /// as 24 hours, `week` as 7 days, `month` / `this month` as 30 days.
     /// Case and spaces do not matter.
     pub fn parse(raw: &str) -> Option<Choice> {
-        let s = raw.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+        // `this_month` and `this-month` are one old word; a leading `-` is not.
+        let s = raw.trim().to_ascii_lowercase().replace('_', " ");
+        let s = s
+            .strip_prefix("this-")
+            .map_or(s.clone(), |r| format!("this {r}"));
         let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
         if let Some(c) = CHOICES
             .into_iter()
@@ -109,6 +113,7 @@ impl Choice {
             "today" | "day" | "1d" | "24 h" | "24hours" => Some(Choice::Hours24),
             "week" | "7 d" | "7" => Some(Choice::Days7),
             "month" | "this month" | "30 d" | "30" => Some(Choice::Days30),
+            // A bare 7 or 30 was `/tasks 7`; it stays a window, not a repo name.
             _ => None,
         }
     }

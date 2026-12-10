@@ -64,6 +64,8 @@ fn the_choices_are_24_hours_7_days_30_days_and_custom() {
         assert_eq!(Choice::parse(old), Some(c), "{old}");
     }
     assert_eq!(Choice::parse("1y"), None);
+    assert_eq!(Choice::parse("-1d"), None);
+    assert_eq!(Choice::parse("this-month"), Some(Choice::Days30));
     assert_eq!(Choice::parse(""), None);
     let now = crate::clock::utc(2026, 12, 10, 12, 0, 0);
     assert_eq!(

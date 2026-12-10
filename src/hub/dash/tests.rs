@@ -2514,11 +2514,16 @@ fn chrome() -> Option<std::path::PathBuf> {
 /// scrolls left and right (a wide table scrolls inside its own box). Runs the
 /// real page in headless Chrome over a busy `/hub.json` on the default range
 /// (24 hourly buckets), then again with Custom open (two date inputs in the
-/// top bar). Skipped only where no Chrome is installed; a Chrome that does not
-/// run the probe fails. To see it fail, give `.top .tools` a `min-width: 400px`.
+/// top bar). Skipped only where no Chrome is installed outside CI; a Chrome
+/// that does not run the probe fails. To see it fail, give `.top .tools` a `min-width: 400px`.
 #[test]
 fn the_page_has_no_horizontal_overflow_at_360_px() {
     let Some(chrome) = chrome() else {
+        // CI runners have one: there a missing Chrome is a failure, not a skip.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI has no Chrome or Chromium (set CHROME to its path)"
+        );
         eprintln!("no Chrome or Chromium: skipping");
         return;
     };
@@ -2534,10 +2539,19 @@ fn the_page_has_no_horizontal_overflow_at_360_px() {
     }
     tasks[2]["why"] =
         json!("tests failed: 3 of 212 in a_test_with_a_very_long_name_without_spaces_at_all");
-    let mut v = Fix::new("")
-        .snap("mini", up(status(tasks), 4))
-        .snap("m1", silent(Some(3600)))
-        .build();
+    let mut v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+[[worker]]
+name = "host-b"
+status_url = "http://127.0.0.1:4/status"
+"#,
+    )
+    .snap("host-a", up(status(tasks), 4))
+    .snap("host-b", silent(Some(3600)))
+    .build();
     let cell = |n: i64| json!({"runs": n, "successes": n, "input": n * 1_000_000, "cached": n * 4_000_000, "cache_write": 0, "output": n * 100_000, "cost_usd": null});
     let hours: Vec<String> = (0..24)
         .map(|h| {
