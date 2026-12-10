@@ -51,7 +51,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "usage_summary",
-        "Token usage and cache savings. period: today, 7d, 30d, month, or YYYY-MM-DD..YYYY-MM-DD.",
+        "Token usage and cache savings. period: 24h (the default), 7d, 30d, or YYYY-MM-DD..YYYY-MM-DD for custom dates.",
     ),
     (
         "plan_usage",
@@ -505,7 +505,7 @@ fn tool_schema(name: &str) -> Value {
         "usage_summary" => json!({
             "type": "object",
             "properties": {
-                "period": {"type": "string", "description": "today, 7d, 30d, month, or YYYY-MM-DD..YYYY-MM-DD"},
+                "period": {"type": "string", "description": crate::period::cli_help()},
                 "repo": {"type": "string"}
             }
         }),
@@ -1021,8 +1021,10 @@ async fn plan_usage(shared: &Shared) -> Result<Value, String> {
 }
 
 fn usage_summary(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let spec = arg_str(args, &["period"]).unwrap_or_else(|| "7d".into());
-    let period = crate::usage::parse_period(&spec).map_err(|e| e.to_string())?;
+    let period = match arg_str(args, &["period"]) {
+        Some(spec) => crate::usage::parse_period(&spec).map_err(|e| e.to_string())?,
+        None => crate::usage::default_period(),
+    };
     let repo = arg_str(args, &["repo"]);
     let report = crate::usage::report_filtered(shared, &period, repo.as_deref())
         .map_err(|e| e.to_string())?;

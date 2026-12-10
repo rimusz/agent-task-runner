@@ -327,11 +327,10 @@ enum Cmd {
     },
     /// Per-provider and per-day usage, including cache-hit ratio and token savings.
     Usage {
-        /// Rolling-style day count when `--period` is omitted (calendar days, default 7).
-        #[arg(long, default_value_t = 7)]
-        days: u32,
-        /// `today`, `7d`, `30d`, `month`, or `YYYY-MM-DD..YYYY-MM-DD`.
-        #[arg(long)]
+        /// Another number of days, ending today (`--period` is the usual way).
+        #[arg(long, hide = true)]
+        days: Option<u32>,
+        #[arg(long, help = atr::period::cli_help())]
         period: Option<String>,
         /// Inclusive start date (`YYYY-MM-DD`); requires `--to`.
         #[arg(long)]
@@ -345,7 +344,7 @@ enum Cmd {
         /// Limit usage to this watch repo (name, owner/name, or path).
         #[arg(long)]
         repo: Option<String>,
-        /// Vendor plan meters (read-only). Ignores --days/--by/--period.
+        /// Vendor plan meters (read-only). Ignores --by/--period.
         #[arg(long)]
         plan: bool,
         /// With --plan, print JSON.

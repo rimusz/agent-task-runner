@@ -46,6 +46,7 @@ pub mod notify;
 pub mod opencode_cfg;
 pub mod output;
 pub mod owner;
+pub mod period;
 pub mod plan;
 pub mod plan_usage;
 pub mod plugin;

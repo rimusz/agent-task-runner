@@ -127,7 +127,7 @@ Repos, Running, Queued and Finished tables scroll inside the card after about
 five rows; column headers stay visible. Repos lists watched repos (`direct`) and the shadow
 repo (`shadow`), with the token env var NAME used. The Telegram assistant is
 not a repo: it has its own line (`Telegram assistant: provider …, workspace …,
-N chats / M runs today, last activity …`), also in `atr status` and
+N chats / M runs in the last 24 hours, last activity …`), also in `atr status` and
 `dashboard.json` / `status --json` under `telegram_assistant`; the top-level default repo is hidden while GitHub
 intake is off. Finished rows link to `tasks/<key>/result`, show the finish
 time as `HH:MM` (full date on hover) and `provider / model`. Telegram assistant
