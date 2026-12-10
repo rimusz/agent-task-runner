@@ -21,6 +21,7 @@ the environment or `shadow.env`: they are never stored in the database, and
 | Report back | `[telegram] report_back` (false) | A task started from a chat reports failed / needs attention and a check-only result back to that chat or Slack thread |
 | Slack | `[slack] enabled` (false) | Slack DMs and the alerts channel |
 | Slack channel mentions | `[slack] mention_channels` (empty) | @mention thread sessions, only in the channels listed (team channels are opt-in, one by one) |
+| Model commands | `[telegram] model_commands` (false) | `/model` and `/task_model`: pick the chat's provider/model and a soft default for tasks the chat starts |
 | Slack word commands | `[slack] word_commands` (false) | A single command word in a DM or mention ("dashboard") runs that command instead of going to the chat; `drain <worker>` and `undrain <worker>` take their argument |
 
 Isolation: chat work never takes a worktree pool slot (chat sessions are

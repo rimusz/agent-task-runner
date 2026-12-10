@@ -165,10 +165,14 @@ if [[ "$KIND" == "grok" && "${1:-}" == "usage" ]]; then
 fi
 
 SESSION=""
+MODEL=""
 args=("$@")
 i=0
 while [[ $i -lt ${#args[@]} ]]; do
   a="${args[$i]}"
+  if [[ "$a" == "--model" ]]; then
+    MODEL="${args[$((i + 1))]:-}"
+  fi
   if [[ "$a" == "--resume" || "$a" == "-r" || "$a" == "--session-id" || "$a" == "--session" || "$a" == "-s" || "$a" == "--conversation" ]]; then
     i=$((i + 1))
     SESSION="${args[$i]:-}"
@@ -182,7 +186,10 @@ while [[ $i -lt ${#args[@]} ]]; do
 done
 
 BEH="success"
-if [[ -f "$DIR/${KIND}.behavior" ]]; then
+# Opt-in: a behaviour for one model only (`<kind>.behavior.<model>`).
+if [[ -n "$MODEL" && -f "$DIR/${KIND}.behavior.${MODEL}" ]]; then
+  BEH=$(cat "$DIR/${KIND}.behavior.${MODEL}")
+elif [[ -f "$DIR/${KIND}.behavior" ]]; then
   BEH=$(cat "$DIR/${KIND}.behavior")
 elif [[ -f "$DIR/behavior" ]]; then
   BEH=$(cat "$DIR/behavior")

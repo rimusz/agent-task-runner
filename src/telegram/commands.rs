@@ -346,6 +346,23 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
+        "/model" | "/task_model"
+            if !shared.config.read().unwrap().telegram.model_commands =>
+        {
+            Outgoing {
+                chat_id: chat,
+                text: "model choice from the chat is off; set [telegram] model_commands = true".into(),
+                markup: None,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            }
+        }
+        "/model" => super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>()),
+        "/task_model" => {
+            super::model_cmd::handle_task_model(shared, chat, &parts.collect::<Vec<_>>())
+        }
         "/diag" => {
             let rest = parts.collect::<Vec<_>>().join(" ");
             let text = match super::diag::parse(&rest) {
@@ -708,6 +725,8 @@ pub(super) struct AddSpec {
     pub(super) workspace: AddWorkspace,
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
+    /// `--prefer <model>`: a soft model for the named provider (#402).
+    pub(super) prefer: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) check_only: bool,
     /// `--pr`: open a pull request when the task finishes (repo workspace only).
@@ -729,6 +748,7 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
     let mut workspace = AddWorkspace::None;
     let mut provider = None;
     let mut model = None;
+    let mut prefer: Option<String> = None;
     let mut agent = None;
     let mut check_only = false;
     let mut pr = false;
@@ -759,6 +779,13 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
                         return Err("usage: --model <id>".into());
                     };
                     model = Some(v.to_string());
+                    i += 2;
+                }
+                "prefer" => {
+                    let Some(v) = value else {
+                        return Err("usage: --prefer <model>".into());
+                    };
+                    prefer = Some(v.to_string());
                     i += 2;
                 }
                 "agent" => {
@@ -849,10 +876,22 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
     if pr && check_only {
         return Err("--pr and --check-only cannot be combined".into());
     }
+    if let Some(m) = prefer.as_deref() {
+        let Some(pname) = provider.as_deref() else {
+            return Err("--prefer requires --provider".into());
+        };
+        if model.is_some() {
+            return Err("use --prefer (soft) or --model (only this provider), not both".into());
+        }
+        if let Err(e) = crate::task::validate_overrides(cfg, Some(pname), Some(m), &[] as &[&str]) {
+            return Err(format!("{e:#}"));
+        }
+    }
     Ok(AddSpec {
         workspace,
         provider,
         model,
+        prefer,
         agent,
         check_only,
         pr,
@@ -861,7 +900,45 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
     })
 }
 
-pub(super) fn add_summary(cfg: &Config, spec: &AddSpec) -> String {
+/// Provider and soft model a `/add` line is queued with (#402): its own
+/// `--provider` / `--prefer`, else (no provider or model on the line) this
+/// chat's `/task_model` default. A `--model` stays the strict pin.
+pub(super) fn add_choice(
+    shared: &Shared,
+    cfg: &Config,
+    chat: i64,
+    spec: &AddSpec,
+) -> (Option<String>, Option<String>) {
+    if spec.provider.is_none() && spec.model.is_none() && cfg.telegram.model_commands {
+        if let Some((p, m)) = super::model_cmd::task_default(shared, chat) {
+            return (Some(p), m);
+        }
+    }
+    (spec.provider.clone(), spec.prefer.clone())
+}
+
+/// Confirm-card `(provider, model)` lines for a `/add`, `/code` or `/test`
+/// spec: what the task is queued with, a soft model marked as preferred.
+pub(super) fn choice_lines(
+    shared: &Shared,
+    cfg: &Config,
+    chat: i64,
+    spec: &AddSpec,
+) -> (Option<String>, Option<String>) {
+    let (provider, soft) = add_choice(shared, cfg, chat, spec);
+    let model = match (spec.model.as_deref(), soft) {
+        (Some(m), _) => Some(m.to_string()),
+        (None, Some(m)) => Some(format!("{m} (preferred; falls back)")),
+        (None, None) => None,
+    };
+    (provider, model)
+}
+
+pub(super) fn add_summary(
+    cfg: &Config,
+    spec: &AddSpec,
+    choice: (Option<String>, Option<String>),
+) -> String {
     let workspace = match &spec.workspace {
         AddWorkspace::None => "answer-only".to_string(),
         AddWorkspace::Host => {
@@ -872,10 +949,10 @@ pub(super) fn add_summary(cfg: &Config, spec: &AddSpec) -> String {
     let preview: String = spec.prompt.chars().take(200).collect();
     let mut text = format!("Queue this task?\n\nworkspace: {workspace}");
     // Only non-default overrides are listed.
-    if let Some(p) = spec.provider.as_deref() {
+    if let Some(p) = choice.0.as_deref() {
         text.push_str(&format!("\nprovider: {p}"));
     }
-    if let Some(m) = spec.model.as_deref() {
+    if let Some(m) = choice.1.as_deref() {
         text.push_str(&format!("\nmodel: {m}"));
     }
     if let Some(a) = spec.agent.as_deref() {
@@ -929,7 +1006,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 Action::Add {
                     raw: raw.to_string(),
                 },
-                &add_summary(&cfg, &spec),
+                &add_summary(&cfg, &spec, choice_lines(shared, &cfg, chat, &spec)),
             )
         }
         Err(e) => Outgoing {
@@ -1079,7 +1156,12 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         AddWorkspace::None => ("none", None, true, "answer-only".into()),
     };
     let model = spec.model.clone();
-    let provider_hint = spec.provider.clone();
+    let (provider_hint, soft_model) = add_choice(shared, &cfg, chat, &spec);
+    let on = match (&provider_hint, model.as_ref().or(soft_model.as_ref())) {
+        (Some(p), Some(m)) => format!(" on {p}/{m}"),
+        (Some(p), None) => format!(" on {p}"),
+        _ => String::new(),
+    };
     let agent = spec.agent.clone();
     let report_back = cfg.telegram.report_back;
     drop(cfg);
@@ -1110,6 +1192,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             agent,
             check_only: spec.check_only,
             labels: spec.labels.clone(),
+            soft_model: Some(soft_model.clone().unwrap_or_default()),
             ..Default::default()
         },
         model.as_deref(),
@@ -1121,10 +1204,10 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 chat_id: chat,
                 text: if report_back {
                     format!(
-                        "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
+                        "queued {key} ({kind_label}){on}; I will report back here when it finishes, fails or needs attention"
                     )
                 } else {
-                    format!("queued {key} ({kind_label})")
+                    format!("queued {key} ({kind_label}){on}")
                 },
                 markup: None,
                 edit_message_id: None,
@@ -1137,7 +1220,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!("queued follow-up on {key} ({kind_label})"),
+                text: format!("queued follow-up on {key} ({kind_label}){on}"),
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
@@ -1377,10 +1460,11 @@ pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             .unwrap_or_else(|| "global order".into());
         text.push_str(&format!("\nClass: {}", html_escape(&list)));
     }
-    if let Some(p) = spec.provider.as_deref() {
+    let (provider, model) = choice_lines(shared, &cfg, chat, &spec);
+    if let Some(p) = provider.as_deref() {
         text.push_str(&format!("\nProvider: {}", html_escape(p)));
     }
-    if let Some(m) = spec.model.as_deref() {
+    if let Some(m) = model.as_deref() {
         text.push_str(&format!("\nModel: {}", html_escape(m)));
     }
     text.push_str(if spec.pr {
@@ -1760,10 +1844,11 @@ pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             .unwrap_or_else(|| "global order".into());
         text.push_str(&format!("\nClass: {}", html_escape(&list)));
     }
-    if let Some(p) = spec.provider.as_deref() {
+    let (provider, model) = choice_lines(shared, &cfg, chat, &spec);
+    if let Some(p) = provider.as_deref() {
         text.push_str(&format!("\nProvider: {}", html_escape(p)));
     }
-    if let Some(m) = spec.model.as_deref() {
+    if let Some(m) = model.as_deref() {
         text.push_str(&format!("\nModel: {}", html_escape(m)));
     }
     text.push_str("\nDelivery: PASS/FAIL card here (no files kept)");
