@@ -96,7 +96,12 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         tracing::debug!(event = event.as_str(), "tincan event filtered");
         return;
     }
-    let Some(agent) = route_agent(cfg, task) else {
+    // #424: a needs_attention task goes back to its repo's owner, once, on
+    // the same path; human-only classes keep the usual route.
+    let owner = task.and_then(|t| {
+        crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
+    });
+    let Some(agent) = owner.or_else(|| route_agent(cfg, task)) else {
         tracing::debug!("tincan: no agent; skip");
         return;
     };
@@ -257,6 +262,15 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
         let pr = t.result_pr_url.trim();
         if !pr.is_empty() {
             fields.push(format!("pr={pr}"));
+        }
+        if let Some(owner) =
+            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
+        {
+            fields.push(format!("owner={owner}"));
+            fields.push(format!(
+                "class={}",
+                crate::notify::needs_attention_class(body)
+            ));
         }
         if let Some(wt) = t
             .worktree
@@ -878,7 +892,7 @@ cli = "/bin/true"
 [notify.tincan]
 enabled = true
 bin = "{bin}"
-default_agent = "nixer"
+default_agent = "app-team"
 {extra}
 "#,
             bin = fixture_bin().display()
@@ -926,20 +940,264 @@ default_agent = "nixer"
         assert!(!notify::tincan_allows(&cfg.notify.tincan, Event::Finished));
     }
 
+    fn owner_cfg(human: &str) -> Config {
+        crate::config::parse_config_toml(&format!(
+            r#"
+[notify]
+human_classes = [{human}]
+[notify.tincan]
+enabled = true
+default_agent = "fallback"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "App-Bot"
+[[repo]]
+name = "other"
+path = "/tmp/other"
+github = "example/other-repo"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn needs_attention_goes_back_to_the_repo_owner() {
+        let cfg = owner_cfg("");
+        assert!(cfg.notify.human_classes.is_empty(), "empty by default");
+        assert_eq!(
+            cfg.repo_owner("example/app-repo").as_deref(),
+            Some("app-bot")
+        );
+        assert_eq!(cfg.repo_owner("app").as_deref(), Some("app-bot"));
+        // A task row stores the checkout path: that is the key in production.
+        assert_eq!(cfg.repo_owner("/tmp/app").as_deref(), Some("app-bot"));
+        assert_eq!(cfg.repo_owner("example/other-repo"), None);
+        assert_eq!(cfg.repo_owner("/tmp/other"), None);
+        // No repo on the row: the key's `<name>-` prefix.
+        assert_eq!(
+            cfg.repo_owner_for(None, "app-9").as_deref(),
+            Some("app-bot")
+        );
+        assert_eq!(cfg.repo_owner_for(None, "apple-9"), None);
+        let body = "needs_attention app-7 (passed with nothing delivered: 1 unpushed commit and no pull request)";
+        let path = Some("/tmp/app");
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, path, "app-7")
+                .as_deref(),
+            Some("app-bot")
+        );
+        // Other events and repos without an owner keep today's route.
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::Failed, body, path, "app-7"),
+            None
+        );
+        assert_eq!(
+            notify::needs_attention_owner(
+                &cfg,
+                Event::NeedsAttention,
+                body,
+                Some("/tmp/other"),
+                "other-7"
+            ),
+            None
+        );
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, None, "misc-7"),
+            None
+        );
+        // The ping itself: a task whose row holds the checkout path goes to
+        // the owner, not to `default_agent`, and says so.
+        let task = TincanTask {
+            key: "app-7".into(),
+            repo: Some("/tmp/app".into()),
+            issue: Some(7),
+            ..Default::default()
+        };
+        let owner = notify::needs_attention_owner(
+            &cfg,
+            Event::NeedsAttention,
+            body,
+            task.repo.as_deref(),
+            &task.key,
+        );
+        assert_eq!(
+            owner.or_else(|| route_agent(&cfg, Some(&task))).as_deref(),
+            Some("app-bot")
+        );
+        let msg = format_message(&cfg, Event::NeedsAttention, body, Some(&task));
+        assert!(msg.contains("owner=app-bot"), "{msg}");
+        assert!(msg.contains("class=nothing_delivered"), "{msg}");
+        assert!(msg.contains("repo=/tmp/app"), "{msg}");
+        assert!(msg.contains("nothing delivered"), "{msg}");
+    }
+
+    #[test]
+    fn human_classes_stay_on_the_usual_route() {
+        let cfg = owner_cfg(r#""Tests_Modified", "cap_exhausted""#);
+        assert_eq!(
+            cfg.notify.human_classes,
+            vec!["tests_modified", "cap_exhausted"]
+        );
+        let path = Some("/tmp/app");
+        assert_eq!(
+            notify::needs_attention_owner(
+                &cfg,
+                Event::NeedsAttention,
+                "needs_attention app-7 (tests_modified)",
+                path,
+                "app-7"
+            ),
+            None
+        );
+        // A human class word in the model text of a no-op report does not
+        // change its class: it still goes to the owner.
+        let t = crate::db::Task {
+            key: "app-7".into(),
+            ..Default::default()
+        };
+        let noop = crate::output::noop_report(
+            &t,
+            "no file changes in the worktree",
+            "tests_modified? verify failed (review) run wall-clock cap exceeded",
+        );
+        assert_eq!(notify::needs_attention_class(&noop), "no_op");
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, &noop, path, "app-7")
+                .as_deref(),
+            Some("app-bot")
+        );
+        let task = TincanTask {
+            key: "app-7".into(),
+            repo: Some("/tmp/app".into()),
+            ..Default::default()
+        };
+        let msg = format_message(
+            &cfg,
+            Event::NeedsAttention,
+            "needs_attention app-7 (tests_modified)",
+            Some(&task),
+        );
+        assert!(!msg.contains("owner="), "{msg}");
+    }
+
+    /// A wall-clock cap that parks the task sends `CapReached`, not
+    /// `NeedsAttention`; it takes the same owner / human decision. The
+    /// overflow to the next provider is not a park.
+    #[test]
+    fn a_cap_park_takes_the_same_owner_decision() {
+        let park = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            &crate::scheduler::cap_exhausted_next_action(false, false, "claude"),
+        );
+        let overflow = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            &crate::scheduler::cap_exhausted_next_action(true, false, "claude"),
+        );
+        let pinned = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            &crate::scheduler::cap_exhausted_next_action(false, true, "claude"),
+        );
+        assert!(notify::is_attention(Event::CapReached, &park));
+        assert!(notify::is_attention(Event::CapReached, &pinned));
+        assert!(!notify::is_attention(Event::CapReached, &overflow));
+        assert_eq!(notify::needs_attention_class(&park), "cap_exhausted");
+        assert_eq!(
+            notify::needs_attention_class(
+                "run wall-clock cap exceeded after 30m (retries 2/2); not overflowing"
+            ),
+            "cap_exhausted"
+        );
+        let path = Some("/tmp/app");
+        let cfg = owner_cfg("");
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::CapReached, &park, path, "app-7").as_deref(),
+            Some("app-bot")
+        );
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::CapReached, &overflow, path, "app-7"),
+            None
+        );
+        let human = owner_cfg(r#""cap_exhausted""#);
+        assert_eq!(
+            notify::needs_attention_owner(&human, Event::CapReached, &park, path, "app-7"),
+            None
+        );
+    }
+
+    #[test]
+    fn needs_attention_classes_and_bad_config() {
+        let class = notify::needs_attention_class;
+        assert_eq!(
+            class("NO-OP k: no file changes. Nothing was delivered."),
+            "no_op"
+        );
+        assert_eq!(
+            class("check-only task modified files: src/a.rs\nLast model text: NO-OP"),
+            "check_only_modified"
+        );
+        assert_eq!(class("needs_attention k (verify failed)"), "verify_failed");
+        assert_eq!(class("needs_attention k (review)"), "review");
+        assert_eq!(
+            class("needs_attention k (tests_modified)"),
+            "tests_modified"
+        );
+        assert_eq!(
+            class("passed with nothing delivered: 1 unpushed commit\nThe run ended green"),
+            "nothing_delivered"
+        );
+        // Markers only count on the reason line, never in later model text.
+        assert_eq!(
+            class(
+                "needs_attention k (compare: no arm passed verify)\n  tests_modified verify failed"
+            ),
+            "other"
+        );
+        assert_eq!(
+            class("the agent said verify failed and tests_modified"),
+            "other"
+        );
+        assert_eq!(class("something else"), "other");
+        assert!(notify::parse_human_classes(&["a b".into()]).is_err());
+        let bad = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "a,b"
+"#,
+        );
+        assert!(bad.is_err());
+    }
+
     #[test]
     fn route_prefers_task_then_label_then_default() {
         let cfg = parse(
             r#"
 [notify.tincan]
 enabled = true
-default_agent = "nixer"
+default_agent = "app-team"
 [labels.proof]
 notify_agent = "proofy"
 [labels.other]
 notify_agent = "other"
 "#,
         );
-        assert_eq!(route_agent(&cfg, None).as_deref(), Some("nixer"));
+        assert_eq!(route_agent(&cfg, None).as_deref(), Some("app-team"));
         let labeled = TincanTask {
             labels: "for:atr,PROOF".into(),
             ..Default::default()
@@ -967,7 +1225,7 @@ notify_agent = "other"
         };
         assert_eq!(
             route_agent(&cfg, Some(&unlabeled)).as_deref(),
-            Some("nixer")
+            Some("app-team")
         );
     }
 
@@ -1042,13 +1300,16 @@ notify_agent = "other"
 
     #[test]
     fn ask_argv_notify_json_about_urgent() {
-        let args = ask_args("nixer", "hello", Some("req-1"), true);
+        let args = ask_args("app-team", "hello", Some("req-1"), true);
         assert_eq!(
             args,
-            vec!["ask", "nixer", "hello", "--notify", "--json", "--about", "req-1", "--urgent",]
+            vec!["ask", "app-team", "hello", "--notify", "--json", "--about", "req-1", "--urgent",]
         );
-        let quiet = ask_args("nixer", "hello", None, false);
-        assert_eq!(quiet, vec!["ask", "nixer", "hello", "--notify", "--json"]);
+        let quiet = ask_args("app-team", "hello", None, false);
+        assert_eq!(
+            quiet,
+            vec!["ask", "app-team", "hello", "--notify", "--json"]
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1116,7 +1377,7 @@ notify_agent = "other"
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 urgent = true
 "#,
             bin.display()
@@ -1139,7 +1400,7 @@ urgent = true
         assert!(scrub_keys(&cfg).iter().any(|k| k == "ATR_TINCAN_SECRET"));
         deliver(&ping).unwrap();
         let recorded = std::fs::read_to_string(format!("{}.log", bin.display())).unwrap();
-        assert!(recorded.contains("ask\nnixer\n"), "{recorded}");
+        assert!(recorded.contains("ask\napp-team\n"), "{recorded}");
         assert!(recorded.contains("--notify"), "{recorded}");
         assert!(recorded.contains("--json"), "{recorded}");
         assert!(recorded.contains("--about\nreq-9"), "{recorded}");
@@ -1161,7 +1422,7 @@ urgent = true
         let t0 = Instant::now();
         let err = run_tincan(
             bin.to_str().unwrap(),
-            &ask_args("nixer", "x", None, false),
+            &ask_args("app-team", "x", None, false),
             Duration::from_millis(200),
             &[],
         )
@@ -1179,7 +1440,7 @@ urgent = true
         std::fs::write(format!("{}.fail", bin.display()), "").unwrap();
         let err = run_tincan(
             bin.to_str().unwrap(),
-            &ping_args("nixer"),
+            &ping_args("app-team"),
             Duration::from_secs(2),
             &[],
         )
@@ -1200,7 +1461,7 @@ urgent = true
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 timeout = "2s"
 "#,
             bin.display()
@@ -1218,7 +1479,7 @@ timeout = "2s"
             "ask",
             Duration::from_secs(2),
         );
-        assert!(log.contains("ask\nnixer\n"), "{log}");
+        assert!(log.contains("ask\napp-team\n"), "{log}");
     }
 
     fn skip_cfg(bin: &Path, extra: &str) -> Config {
@@ -1227,7 +1488,7 @@ timeout = "2s"
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 {extra}
 "#,
             bin.display()
@@ -1286,31 +1547,31 @@ default_agent = "nixer"
     #[test]
     fn ping_args_with_wait_formats_go_durations() {
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_secs(20)),
-            vec!["ping", "nixer", "--wait", "20s"]
+            ping_args_with_wait("app-team", Duration::from_secs(20)),
+            vec!["ping", "app-team", "--wait", "20s"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_secs(60)),
-            vec!["ping", "nixer", "--wait", "60s"]
+            ping_args_with_wait("app-team", Duration::from_secs(60)),
+            vec!["ping", "app-team", "--wait", "60s"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_millis(200)),
-            vec!["ping", "nixer", "--wait", "200ms"]
+            ping_args_with_wait("app-team", Duration::from_millis(200)),
+            vec!["ping", "app-team", "--wait", "200ms"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_millis(50)),
-            vec!["ping", "nixer", "--wait", "100ms"]
+            ping_args_with_wait("app-team", Duration::from_millis(50)),
+            vec!["ping", "app-team", "--wait", "100ms"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_secs(86400)),
-            vec!["ping", "nixer", "--wait", "86400s"]
+            ping_args_with_wait("app-team", Duration::from_secs(86400)),
+            vec!["ping", "app-team", "--wait", "86400s"]
         );
     }
 
     #[test]
     fn classify_ping_failure_splits_queued_slow_from_errors() {
         let queued = classify_ping_failure(
-            r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
+            r#"tincan: ping app-team (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
             false,
             "tincan exited exit status: 1".into(),
         );
@@ -1318,12 +1579,12 @@ default_agent = "nixer"
             queued,
             PingOutcome::Slow {
                 request_id: Some("900722e81e91cdc4b714".into()),
-                detail: r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
+                detail: r#"tincan: ping app-team (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
             }
         );
 
         let atr_timeout = classify_ping_failure(
-            "request queued for nixer\n",
+            "request queued for app-team\n",
             true,
             "tincan timed out after 200ms".into(),
         );
@@ -1360,7 +1621,7 @@ default_agent = "nixer"
         );
 
         let hard_after_accept = classify_ping_failure(
-            "tincan: ping nixer (request req_abc): relay HTTP 500 peer refused",
+            "tincan: ping app-team (request req_abc): relay HTTP 500 peer refused",
             false,
             "tincan exited exit status: 1".into(),
         );

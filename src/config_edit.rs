@@ -1,4 +1,4 @@
-use crate::util::sighup_daemon;
+use crate::util::sighup_daemon_for;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, Value};
@@ -329,7 +329,7 @@ fn set_nested(table: &mut Table, path: &[&str], val: &Value) -> Result<()> {
 
 pub(crate) fn sighup_ok(path: &Path) {
     if let Ok(cfg) = crate::config::load_config(path) {
-        match sighup_daemon(&cfg) {
+        match sighup_daemon_for(&cfg, path) {
             Ok(()) => eprintln!("sent SIGHUP to atr serve"),
             Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
         }

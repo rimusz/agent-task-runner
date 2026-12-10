@@ -8,7 +8,7 @@ use policy::NOT_PROVEN;
 /// A resting proof task with the verdict a worker shows for it: `Some(None)`
 /// is a null verdict (no line), `None` no field (a worker older than #362).
 fn proof(key: &str, issue: i64, st: &str, verdict: Option<Option<&str>>) -> Value {
-    let mut t = json!({"key": key, "issue": issue, "repo": "nixer-app", "role": "worker",
+    let mut t = json!({"key": key, "issue": issue, "repo": "app-repo", "role": "worker",
                        "parent": null, "status": st, "last_outcome": "success", "why": ""});
     match verdict {
         None => {}
@@ -25,22 +25,14 @@ fn proof(key: &str, issue: i64, st: &str, verdict: Option<Option<&str>>) -> Valu
 }
 
 fn outcome(t: Value, lane: Option<&str>, kind: &str) -> LaneOutcome {
-    lane_outcome_kind(
-        &json!({"tasks": [t]}),
-        &["nixer-app"],
-        432,
-        lane,
-        None,
-        kind,
-    )
-    .1
+    lane_outcome_kind(&json!({"tasks": [t]}), &["app-repo"], 432, lane, None, kind).1
 }
 
 #[test]
 fn a_proof_lane_passes_only_on_pass() {
     let ios = |v| {
         outcome(
-            proof("nixer-app-432-ios", 432, "waiting", v),
+            proof("app-repo-432-ios", 432, "waiting", v),
             Some("ios"),
             "proof",
         )
@@ -71,32 +63,32 @@ fn a_proof_lane_passes_only_on_pass() {
     }
     // A whole-issue proof lane (`atr:test` on one worker) is held to it too.
     let whole = outcome(
-        proof("nixer-app-432", 432, "done", Some(Some("NOT PROVEN"))),
+        proof("app-repo-432", 432, "done", Some(Some("NOT PROVEN"))),
         None,
         "proof",
     );
     assert!(matches!(whole, LaneOutcome::NotProven(_)), "{whole:?}");
     // A failed run is a failure whatever the text says.
-    let mut failed = proof("nixer-app-432-ios", 432, "done", Some(Some("PASS")));
+    let mut failed = proof("app-repo-432-ios", 432, "done", Some(Some("PASS")));
     failed["last_outcome"] = json!("failed");
     assert!(matches!(
         outcome(failed, Some("ios"), "proof"),
         LaneOutcome::Failed(_)
     ));
     // Still running: pending, whatever an earlier turn said.
-    let running = proof("nixer-app-432-ios", 432, "running", Some(Some("FAIL")));
+    let running = proof("app-repo-432-ios", 432, "running", Some(Some("FAIL")));
     assert_eq!(outcome(running, Some("ios"), "proof"), LaneOutcome::Pending);
 }
 
 #[test]
 fn coding_and_research_lanes_have_no_verdict_contract() {
     for kind in ["coding", "research"] {
-        let t = proof("nixer-app-432", 432, "waiting", Some(Some("NOT PROVEN")));
+        let t = proof("app-repo-432", 432, "waiting", Some(Some("NOT PROVEN")));
         assert!(
             matches!(outcome(t, None, kind), LaneOutcome::Passed(_)),
             "{kind}"
         );
-        let t = proof("nixer-app-432", 432, "waiting", None);
+        let t = proof("app-repo-432", 432, "waiting", None);
         assert!(
             matches!(outcome(t, None, kind), LaneOutcome::Passed(_)),
             "{kind}"
@@ -133,7 +125,7 @@ fn the_cycle_verdict_is_not_proven_once_every_lane_has_ended() {
 #[test]
 fn the_end_wake_names_the_verdict_and_the_lane() {
     let mut ios = lane_of(NOT_PROVEN, "ios");
-    ios.task_key = "nixer-app-432-ios".into();
+    ios.task_key = "app-repo-432-ios".into();
     ios.detail = "VERDICT: NOT PROVEN — fixtures not reset".into();
     let android = lane_of("passed", "android");
     let msg = wake_message(REPO, 432, NOT_PROVEN, &[ios, android.clone()]);
@@ -144,7 +136,7 @@ fn the_end_wake_names_the_verdict_and_the_lane() {
     );
     assert!(
         msg.contains(
-            "ios: mhost not_proven (nixer-app-432-ios): VERDICT: NOT PROVEN — fixtures not reset"
+            "ios: mhost not_proven (app-repo-432-ios): VERDICT: NOT PROVEN — fixtures not reset"
         ),
         "{msg}"
     );
@@ -166,7 +158,7 @@ fn cycle(n: i64, ios: Option<Option<&str>>) -> Rig {
         "mhost",
         Some(status(
             &[],
-            vec![proof(&format!("nixer-app-{n}-ios"), n, "waiting", ios)],
+            vec![proof(&format!("app-repo-{n}-ios"), n, "waiting", ios)],
         )),
     );
     r.st.set(
@@ -174,7 +166,7 @@ fn cycle(n: i64, ios: Option<Option<&str>>) -> Rig {
         Some(status(
             &[],
             vec![proof(
-                &format!("nixer-app-{n}-android"),
+                &format!("app-repo-{n}-android"),
                 n,
                 "done",
                 Some(Some("PASS")),
@@ -239,7 +231,7 @@ fn a_review_lane_is_not_held_to_the_proof_verdict() {
     assert!(!policy::needs_verdict("review", Some("review-cli")));
     assert!(!policy::needs_verdict("", Some("review-agy")));
     assert!(policy::needs_verdict("", Some("ios")));
-    let t = proof("nixer-app-432-review-cli", 432, "waiting", None);
+    let t = proof("app-repo-432-review-cli", 432, "waiting", None);
     let o = outcome(t, Some("review-cli"), "review");
     assert!(matches!(o, LaneOutcome::Passed(_)), "{o:?}");
 }

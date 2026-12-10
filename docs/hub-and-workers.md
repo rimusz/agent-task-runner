@@ -90,7 +90,7 @@ coding_labels = ["atr:code"]
 proof_class_label = "atr:test"
 coding_class_label = "atr:code"
 ack_timeout = "3m"
-notify_agent = "nixer"
+notify_agent = "app-team"
 
 [[worker]]
 name = "mhost"
@@ -158,7 +158,7 @@ So a **worker-only host still polls GitHub** for its own labels (`atr:<name>`, `
 `atr worker list` on the hub shows each worker's atr release (with `(behind the hub)` or `(ahead of the hub)` when it is not the hub's), heartbeat age and last report:
 
 ```
-m1         atr:m1       remote ios+android [up, running 1, auth ok, atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start example-app-12-ios 40s ago
+m1         atr:m1       remote ios+android [up, running 1, auth ok, atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start app-repo-12-ios 40s ago
 ```
 
 `heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
@@ -200,11 +200,11 @@ On the hub:
 
 ```toml
 [hub]
-repos = ["nixer-app", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
+repos = ["app-repo", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
 
 [hub.allowed_workers]
 atr = ["rhost"]                     # [[repo]] name or GitHub slug
-nixer-app = ["mhost", "m1"]
+app-repo = ["mhost", "m1"]
 ```
 
 On each worker, the `[[repo]] label` of a repo it should work on lists that
@@ -392,6 +392,19 @@ To see which machines are behind: `atr worker list` or `atr status` on the hub (
 
 An atr from before #283 (0.1.75 and older) does neither: its `atr upgrade` saves only the state db of the config it is run with, and it opens a newer db without a word. Upgrading from one is still covered by the copy the new atr makes. Going back to one needs that copy put back. `atr rollback` to 0.1.75 restores the worker's `state.db` from the backup 0.1.75 made, but the hub's `hub-state.db` is not in that backup: put `hub-state.db.schema-8.bak` back by hand, with the hub stopped. Otherwise a 0.1.75 that runs on a schema 10 db (`tasks.finished_at`, #246) neither sets nor clears `finished_at`, and finish times are wrong once a newer atr reads that db again. Mixed versions across machines are fine: a hub reads `finished_at` from a worker that has it and `updated` from one that does not.
 
+### Follow the hub's version
+
+Opt-in, off by default (#418): with `[upgrade] follow_hub = true` on a worker that reports to its hub over HTTP ([CONFIG.md](CONFIG.md#follow-the-hubs-version-upgrade-follow_hub)), a release only has to be put on the hub. Each such worker then does step 3 of the [upgrade order](#upgrade-order) by itself:
+
+1. It learns the hub's version from the answer to its report. Only a newer hub counts: the target is the hub's exact release, never "latest", never a downgrade.
+2. It waits until it is idle (no running, queued or open-session work). Busy, it looks again after 1, 2, 4 … up to 30 minutes.
+3. It asks the hub for the **upgrade slot** in its report (`upgrade_to`). The hub gives the slot to one worker at a time and takes it back when that worker reports the new version, stops asking, or has not asked for 15 minutes. With `[hub] upgrade_hold = true` the hub gives no slot to anyone. The worker goes only on a live grant: its last report got through (no failures since), the answer is younger than the 15 minute lease, and a later answer gives the slot again. A grant remembered across failed reports or a hub restart never counts, so two workers never swap at once.
+4. With the slot, the worker starts `atr upgrade <version> --follow-hub` outside its service (it restarts that service), writing to `follow-hub-upgrade.log` beside the state db. That process reads the release notes first: a line that starts with `LOCKSTEP` or `WORKERS-FIRST` (after list, quote or heading marks; a sentence that only mentions the word does not count) stops it (`held`; that version is not tried again, roll it out by hand). Then it swaps the binary with the usual backup, restarts the services and waits up to 3 minutes for the worker to answer `/health` with the new version.
+5. If the new worker does not answer with it, the backup (old binary, configs and state dbs) goes back and the services restart, without the idle check `atr rollback` makes by hand: a build that failed its health check never stays installed because a task arrived meanwhile (such a task is interrupted and queued again, and one created on the new db is gone with it). The worker then waits 6 hours before it tries again. A restart the worker refuses because work arrived during the download puts only the old binary file back (the service never restarted, so no db is restored and the work is not interrupted) and defers the next try by 30 minutes. If the upgrade process itself goes quiet (no step for 20 minutes; every step moves that start), the worker gives the upgrade and the hub slot up, and the process stops before its next swap or restart (putting the binary back if it had swapped it); the worker marks the upgrade failed and, when the installed binary is not the one it runs, says to run `atr rollback` before the service restarts.
+6. `upgrade_done` or `upgrade_failed` (host, target version, the failing line) goes once to Telegram, Slack, `[notify.tincan]` and the `[notify] command` hook, filtered by their `events` lists like any other event. An assistant that watches those channels can report it in the operator chat; it is never needed for the upgrade to happen.
+
+Where to see it: `atr status` on the worker (`follow hub: hub runs 0.1.90; busy (1 running (app-12)), next check in 2 min`, `…; last upgrade done 0.1.90 at …`), `/status` `follow_hub`, and `atr doctor` (`follow hub`: a warning while a failed upgrade backs off or a release is held). On the hub, the log says `hub: upgrade slot given`. A hub older than this answers no `upgrade_slot`, so a following worker waits and says so.
+
 ### Rehearse before a release
 
 To try a version that is not released yet with the whole chain (a hub, workers on several real machines, placement, a hub restart in the middle of a task, a drained worker, a hub that is down), run the [pre-release hub rehearsal](runbooks/PRE-RELEASE-HUB-REHEARSAL.md). It uses temporary atr processes under `/tmp` on reserved ports, a fake GitHub and fake agents, and never touches the installed atr or its services. It ends with a GO / NO-GO list.
@@ -410,6 +423,7 @@ To try a version that is not released yet with the whole chain (a hub, workers o
 | A coding lane is `failed` with `passed with nothing delivered: …` | The task's run ended green and no work reached GitHub ([HUB.md](HUB.md#outcomes)). `… uncommitted files in the worktree`, `… unpushed commit and no pull request` or `no commit past <base> …`: the worker could not commit, push or open the pull request; on that worker the task is `needs_attention` and its worktree is kept. Fix the cause there (`gh` login for that repo, the remote, a commit that is refused; the worker's log has it) and `atr retry <key>`, or push and open the pull request by hand from that worktree. `… in the worktree (the task's output is reply)`: the worker's task only replies; it is `waiting` there with its edits uncommitted. `atr repair output <key>` on the worker (its `atr doctor` names such tasks as `coding output`), and check that the issue's class label is in the worker's `[github] coding_labels` (default `atr:code`) with `coding_output = "pr"`. Then put the intake label back for a new cycle. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
+| `atr doctor` warns `follow hub` on a worker with `[upgrade] follow_hub` | `the upgrade to <v> failed at …: …`: the follow-the-hub upgrade failed and was rolled back; it tries again after 6 hours. The failing line says which step (`upgrade:`, `restart:`, `health check:`); the full output is in `follow-hub-upgrade.log` beside the state db. Fix the cause, then `atr upgrade <v>` on that host when it is idle (or wait). `<v> held: its release notes say LOCKSTEP`: roll that release out by hand. `atr status` says what the worker waits for (busy, the slot, `[hub] upgrade_hold`). |
 | `atr doctor` warns `hub version` (worker) or `hub version <worker>` (hub) | That worker runs another atr release than the hub. `behind`: run `atr upgrade <hub version>` on the worker host when it is idle (the doctor hint names the version). `ahead`: the hub is the older one; upgrade the hub host. Two builds of the same release (another git sha) are not a mismatch. |
 | `no heartbeat yet` or `heartbeat LATE` in `atr worker list` | That worker is not reporting. On the worker: `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `HTTP 404 unknown worker`: `[hub_report] worker` is not a `[[worker]]` name on the hub. `HTTP 404 … not a hub`: `hub_url` points at an atr without `[hub] enabled`, or at an older atr. `HTTP 403 host header denied`: the hub's name is not this machine's MagicDNS name and not in the hub's `allowed_hosts`. Connection refused: the hub is down or `hub_url` is wrong. Lanes are still followed by the `/status` poll meanwhile. |
 | Worker `/status` not reachable from the hub | `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |

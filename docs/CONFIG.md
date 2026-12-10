@@ -17,6 +17,24 @@ config (`[hub_report]`, `[shared_config] hub_url`, `[dashboard] worker_page`).
 `atr init` writes this file (or merges missing keys). Reload a running daemon
 with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
+### Upgrading: app-specific values are config keys
+
+Values that older releases had built in are config keys now, with neutral
+defaults. If you relied on the built-in proof scope repo, notify agent, review
+status prefix or protected branch, set these before you upgrade:
+
+| Key | Default now | What it does |
+|---|---|---|
+| `[proof] app_repos` | `[]` (none) | repos whose proof lanes get the Dev Client loop-flow scope and the standing approval note |
+| `[proof] standing_approval` | `""` | text added to the pre-authorized block of a proof lane on such a repo |
+| `[proof] scope_file` | `""` (built-in example) | proof scope map for a repo without its own `.atr/proof-scope.toml` / `qa/e2e/proof-scope.toml` |
+| `[hub] notify_agent` | `""` (no end-wake) | the agent that gets the hub's end-wake |
+| `[hub] review_status_prefix` | `"atr"` | review lane statuses `<prefix>/review-cli`, `<prefix>/review-agy` |
+| `[telegram.deny] protected_branches` | `[]` | branches besides `main` and `develop` that `git branch -D` refuses |
+
+`atr doctor` warns when proof lanes are set up without `[proof] app_repos`,
+when `[proof] scope_file` is missing, and when a hub has no notify agent.
+
 ### Service stderr file
 
 On macOS the LaunchAgent sends the service's stderr to
@@ -237,7 +255,7 @@ released. Default `24h`; `off` (or `0s`) never releases a slot, and then
 Each release logs `auto-released held worktree slot` with the task, the slot,
 the reason (`needs_attention for 1d 2h (held_slot_release_after 1d)`) and the
 leftover ref. `atr status` lists every held slot with its age and when it is
-released (`held slot claude-0 (app): nixer-app-359 needs_attention; held 26h
+released (`held slot claude-0 (app): app-repo-359 needs_attention; held 26h
 3m; auto-release due now`; `/status` `held_slots`). A slot whose work is all
 delivered is never held, so it needs no timeout. Set it with
 `atr config set worktree.held_slot_release_after 12h` (or `off`).
@@ -546,7 +564,8 @@ allowed_chat_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
 # A live host: only problems.
 events = ["failed", "needs_attention", "stalled"]
-# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted).
+# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted,
+# waiting_for_input, upgrade_failed).
 # alerts = "failures"
 # Daily morning digest time ("HH:MM" in display_timezone, or "HH:MM <TZ>"). Empty = off.
 # daily_summary = "04:00 UTC"
@@ -560,6 +579,10 @@ events = ["failed", "needs_attention", "stalled"]
 # reports failed / needs_attention and a check-only result back to that chat
 # or Slack thread. Off: alerts work exactly as before.
 # report_back = true
+# Default false (#402). true: /model and /task_model pick this chat's
+# provider/model and a soft default for tasks it starts (a soft model is used
+# only while the run is on that provider; a limited provider still falls back).
+# model_commands = true
 # Plain-dir ops workspace for `/add host` (created if missing). Not a git
 # worktree; separate from repo worktrees and the assistant throwaway repo.
 # `mini_dir` is still accepted as a deprecated alias; host_dir wins if both set.
@@ -567,20 +590,22 @@ host_dir = "~/atr-ops"
 
 # Best-effort deny rules for Telegram-originated runs and the host dir.
 # Empty `rules` uses the built-in defaults (rm -rf, launchctl bootout/unload,
-# git push --force/-f, git push --delete, git branch -D of main/develop/
-# rimas-develop, sudo). `wrapper` (off) PATH-prepends git/rm/launchctl/sudo
-# shims. Not a hard guarantee — GitHub branch protection is the backstop.
+# git push --force/-f, git push --delete, git branch -D of main/develop and
+# of each `protected_branches` entry, sudo). `wrapper` (off) PATH-prepends
+# git/rm/launchctl/sudo shims. Not a hard guarantee — GitHub branch
+# protection is the backstop.
 # [telegram.deny]
 # rules = []
 # wrapper = false
+# protected_branches = []   # more branches `git branch -D` refuses (letters, digits, . _ - /)
 ```
 
 `events` filters task-lifecycle Telegram notifies (`start`, `finished`,
 `verify_retry`, `failed`, `needs_attention`, `stalled`, `cap_reached`,
 `fallback`, `cancelled`, `retry`, `held`, `planned`, `review`, `quota_skip`,
-`compare`, `hook`, plus opt-in `cache_miss`). Empty sends every standard event
+`compare`, `hook`, `upgrade_done`, `upgrade_failed`, plus opt-in `cache_miss`). Empty sends every standard event
 (excluding opt-in `cache_miss`, which only fires when listed explicitly).
-`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, and
+`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, `waiting_for_input`, `upgrade_failed`, and
 run-time cap alerts with no resumes left (`all` is the default). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
 never stall / CLI hang / heartbeat). `daily_summary = "04:00 UTC"` sends a daily
@@ -1002,7 +1027,9 @@ A `[[repo]]` with no `label` inherits `[github] label`; if both are empty it use
 Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`,
 `lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
 `notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
-issues of this repo; empty = `[hub] notify_agent`).
+issues of this repo; empty = `[hub] notify_agent`), `owner` (the Tincan agent
+a `needs_attention` task of this repo is sent back to; empty = off, see
+[Tincan task pings](#tincan-task-pings-notifytincan)).
 
 ```bash
 atr repos list
@@ -1174,7 +1201,7 @@ clears the schedule and starts again.
 # Optional extra directories whose recent file writes count as heartbeat
 # liveness (e.g. detached proof/test evidence written outside the worktree).
 # Precedence: task > [labels.<name>] > global. Empty by default.
-# liveness_paths = ["~/nixer-qa"]
+# liveness_paths = ["~/app-qa"]
 
 [[provider]]
 name = "grok"
@@ -1243,9 +1270,9 @@ global / provider default**.
 [labels.proof]
 run_timeout = "3h"
 stall_resumes = 4
-# liveness_paths = ["~/nixer-qa"]
+# liveness_paths = ["~/app-qa"]
 # overflow_on_cap = false
-# notify_agent = "nixer"   # [notify.tincan] owner for this label
+# notify_agent = "app-team"   # [notify.tincan] owner for this label
 
 # Optional class list. Empty or missing = today's global [[provider]] order.
 # providers = ["claude", "grok"]   # ordered; names must be a [[provider]]
@@ -1273,14 +1300,22 @@ atr add --provider claude --labels proof --run-timeout 3h --stall-resumes 4 \
 `tasks.labels` (GitHub issue labels, `--labels`, HTTP/MCP `labels`)
 case-insensitively.
 
-`--labels proof` on a repo other than `nixer-app` is this timeout and class
-label. It does not start the Dev Client proof scope. That scope applies when
-the repo basename is `nixer-app` and the labels include `proof` and/or
-`atr:test` (or `[hub] proof_class_label`) and not `atr:code`. See
-[Proof scope](HOW-IT-WORKS.md#proof-scope). The touched-flow list is
+`--labels proof` on a repo that is not in `[proof] app_repos` is this timeout
+and class label. It does not start the Dev Client proof scope. That scope
+applies when the repo is in `[proof] app_repos` and the labels include
+`proof` and/or `atr:test` (or `[hub] proof_class_label`) and not `atr:code`.
+See [Proof scope](HOW-IT-WORKS.md#proof-scope). The touched-flow list is
 `atr add --loop-flows customer.smoke,provider.smoke` or a brief line
-`loop-flows: customer.smoke,provider.smoke`. The default map is
-`config/proof-scope.toml`.
+`loop-flows: customer.smoke,provider.smoke`. The map is the repo's own
+`.atr/proof-scope.toml` or `qa/e2e/proof-scope.toml`, else `[proof]
+scope_file`, else the built-in example `config/proof-scope.toml`.
+
+```toml
+[proof]
+app_repos = []          # repo names, any case: the checkout folder name, or the GitHub slug or name of the [[repo]] at that path; empty = none (doctor warns when proof lanes are set up)
+standing_approval = ""  # text added to the pre-authorized block of a proof lane on such a repo
+scope_file = ""         # proof scope map used when the repo has none of its own; empty = built-in example
+```
 
 ### Serve restart recovery
 
@@ -1720,7 +1755,7 @@ the file they go in (`hub.toml` or the worker's config).
 ```toml
 [hub]
 enabled = false
-intake_labels = ["atr:go"]    # Nixer labels an issue with one of these
+intake_labels = ["atr:go"]    # The app team labels an issue with one of these
 coding_labels = []            # intake labels that go whole to one worker (coding slot)
 research_labels = []          # intake labels that need a free research slot; empty = none
 review_labels = []            # intake labels for a read-only CLI + agy review of a pull request (#356); empty = off
@@ -1733,7 +1768,8 @@ repos = []                    # [[repo]] names the hub watches; empty = all enab
 poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
-notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
+notify_agent = "app-team"     # the one Tincan agent that gets the end-wake; default "" = no end-wake (doctor warns)
+review_status_prefix = "atr"  # review lane commit statuses: <prefix>/review-cli, <prefix>/review-agy
 listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
 ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off); a worker that already has the lane's task keeps it (#363)
@@ -1798,6 +1834,36 @@ memory_mb = 512
 
 `[hub.cost]` keys other than `coding`, `proof`, and `research`, a negative
 `cores`, or a negative `placement_max_load` are config errors.
+
+### Follow the hub's version (`[upgrade] follow_hub`)
+
+Opt-in, off by default (#418). With it off a worker behaves as before: it
+never asks the hub for an upgrade slot and never upgrades by itself. On a
+worker that reports to a hub over HTTP (`[hub_report] hub_url`):
+
+```toml
+[upgrade]
+follow_hub = false            # true: upgrade to the hub's exact version when idle, one worker at a time
+```
+
+The worker goes to the hub's exact `major.minor.patch` (never "latest",
+never a downgrade, never past the hub), only while it is idle (no running,
+queued or open-session work; busy, it looks again after 1, 2, 4 … up to 30
+minutes) and only while it holds the hub's one upgrade slot. After the swap
+it restarts its services and waits up to 3 minutes for the new worker to
+answer `/health` with the new version; if it does not, it puts the backup
+back (as `atr rollback` does, but without its idle check) and waits 6 hours
+before the next try. A release whose notes have a line that starts with
+`LOCKSTEP` or `WORKERS-FIRST` is not followed (roll it out by hand). The worker sends `upgrade_done` or `upgrade_failed` to the usual
+channels (`[telegram] events`, `[notify.tincan] events`). Rules and order:
+[hub-and-workers.md](hub-and-workers.md#follow-the-hubs-version).
+
+On the hub:
+
+```toml
+[hub]
+upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
+```
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
 of that repo is only ever assigned or moved to a worker in its list, and it
@@ -1930,7 +1996,9 @@ with `ATR_ALERT_KIND`, `ATR_ALERT_MESSAGE`, `ATR_ALERT_SOURCE`,
 `ATR_ALERT_DAYS_LEFT`, `ATR_ALERT_TOKEN_ENV`, `ATR_ALERT_OWNER`
 (`telegram_unreachable` / `telegram_recovered` for Telegram health;
 `selfheal_failed` / `selfheal_recovered` and `ATR_ALERT_SOURCE=selfheal`
-for `[selfheal] check`). Telegram still fires too for GitHub alerts. See
+for `[selfheal] check`; `upgrade_done` / `upgrade_failed` with
+`ATR_UPGRADE_VERSION`, `ATR_UPGRADE_FROM` and `ATR_WORKER` for a worker that
+follows the hub, `[upgrade] follow_hub`). Telegram still fires too for GitHub alerts. See
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#7-notify-hook).
 
 ### Tincan task pings (`[notify.tincan]`)
@@ -1960,21 +2028,47 @@ you rely on the sink. If the mesh identity lives in a named file such as
 [notify.tincan]
 enabled = true                 # default is false; true turns the sink on
 bin = "tincan"                 # PATH name or absolute path
-default_agent = "nixer"        # one lowercase name (no spaces or commas)
+default_agent = "app-team"        # one lowercase name (no spaces or commas)
 # Empty = finished, failed, needs_attention, stalled, cap_reached,
-# review, held, cancelled (opt-in `cache_miss` is excluded by default).
+# review, held, cancelled, waiting_for_input, upgrade_done, upgrade_failed
+# (opt-in `cache_miss` is excluded by default).
 # Unknown names fail at load.
 # events = ["failed", "needs_attention", "cap_reached"]
 timeout = "10s"                # at least 100ms; kills the process group
 urgent = false                 # --urgent on failed / needs_attention / cap_reached
 
 [labels.proof]
-notify_agent = "nixer"         # first matching task label wins (case-insensitive)
+notify_agent = "app-team"         # first matching task label wins (case-insensitive)
 ```
 
 Owner for one event: a task-level owner if the task carries one, else the
 first `[labels.<name>] notify_agent` in the task's label list, else
-`default_agent`. One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
+`default_agent`. A `needs_attention` event of a repo with `[[repo]] owner`
+goes to that owner instead (once, on this same sink), and its message adds
+`owner=<agent>` and `class=<class>`. The repo is found from the task's
+checkout path (what the task row stores), its GitHub slug or `[[repo]] name`,
+else the `<name>-` prefix of the task key. A wall-clock cap that parks the
+task (the `cap_reached` event that ends with `marking needs_attention`) takes
+the same decision as class `cap_exhausted`; the overflow to the next provider
+does not. Classes: `tests_modified`, `cap_exhausted`, `verify_failed`,
+`review`, `no_op`, `check_only_modified`, `nothing_delivered`, `other`. The
+class is read from the reason line atr writes (the first line), never from
+model text quoted after it. A class listed in `[notify] human_classes`
+keeps the usual route above; a name that is not one of these classes matches
+nothing. Both keys are empty by default, so nothing changes until you set
+them:
+
+```toml
+[notify]
+human_classes = []             # e.g. ["tests_modified"]; one of the classes above
+
+[[repo]]
+name = "app"
+github = "example/app-repo"
+owner = "app-bot"              # one Tincan agent name
+```
+
+One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
 `--about <request-id>` is added when the task came from a Tincan request
 (not stored on the task row yet, so omitted until intake sets one).
 The ping is fire-and-forget (about 10s timeout covering message build +

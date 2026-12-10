@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-const REPO: &str = "acme/nixer-app";
+const REPO: &str = "acme/app-repo";
 
 fn install(root: &Path, fixture: &str, name: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -71,7 +71,7 @@ fn labels(bin: &Path, n: i64) -> Vec<String> {
 /// Write one atr's config in its own directory and return its path.
 fn write_config(root: &Path, name: &str, gh: &Path, github: bool, body: &str) -> PathBuf {
     let dir = root.join(name);
-    atr::worktree::init_sample_repo(&dir.join("nixer-app")).unwrap();
+    atr::worktree::init_sample_repo(&dir.join("app-repo")).unwrap();
     std::fs::write(dir.join("prompt.md"), "system\n").unwrap();
     let d = dir.display().to_string();
     let path = dir.join("config.toml");
@@ -207,8 +207,8 @@ async fn worker_reports_drive_the_hub_and_a_restarted_hub_resumes_the_lane() {
         true,
         &format!(
             r#"[[repo]]
-name = "nixer-app"
-path = "{{dir}}/nixer-app"
+name = "app-repo"
+path = "{{dir}}/app-repo"
 github = "{REPO}"
 label = "atr:m1"
 [hub_report]
@@ -226,11 +226,12 @@ heartbeat_interval = "5s"
         true,
         &format!(
             r#"[[repo]]
-name = "nixer-app"
-path = "{{dir}}/nixer-app"
+name = "app-repo"
+path = "{{dir}}/app-repo"
 github = "{REPO}"
 [hub]
 enabled = true
+notify_agent = "app-team"
 intake_labels = ["atr:code"]
 coding_labels = ["atr:code"]
 poll_interval = "1h"
@@ -312,22 +313,18 @@ status_url = "http://{m1_addr}/status"
     // The worker's poller picks its label up. The new task is reported
     // (`queue`), and the hub records the ack without waiting for its timer.
     atr::github::poll_once(&m1.shared).await.unwrap();
-    assert!(m1.shared.db.get_task("nixer-app-5").unwrap().is_some());
+    assert!(m1.shared.db.get_task("app-repo-5").unwrap().is_some());
     wait_until("the pushed ack", || {
-        lane(&hub.shared).is_some_and(|l| l.task_key == "nixer-app-5")
+        lane(&hub.shared).is_some_and(|l| l.task_key == "app-repo-5")
     })
     .await;
     assert_eq!(lane(&hub.shared).unwrap().state, "assigned");
 
     // The task starts: the hub hears about it.
-    let run = m1
-        .shared
-        .db
-        .start_run("nixer-app-5", "claude", "m")
-        .unwrap();
-    m1.shared.db.set_status("nixer-app-5", "running").unwrap();
+    let run = m1.shared.db.start_run("app-repo-5", "claude", "m").unwrap();
+    m1.shared.db.set_status("app-repo-5", "running").unwrap();
     wait_until("the pushed start report", || {
-        heartbeat(&hub.shared).is_some_and(|h| h.last_event == "start nixer-app-5")
+        heartbeat(&hub.shared).is_some_and(|h| h.last_event == "start app-repo-5")
     })
     .await;
     let reports_before = heartbeat(&hub.shared).unwrap().reports;
@@ -336,7 +333,7 @@ status_url = "http://{m1_addr}/status"
     hub.kill().await;
     // The task finishes while the hub is down. The worker keeps the report.
     m1.shared.db.finish_run(run, "success", Some(0)).unwrap();
-    m1.shared.db.set_status("nixer-app-5", "done").unwrap();
+    m1.shared.db.set_status("app-repo-5", "done").unwrap();
     let m1_conf = m1.shared.config.read().unwrap().clone();
     let delivery = || atr::hub_report::delivery(&m1_conf, &m1.shared.db).unwrap();
     wait_until("the worker notices the hub is down", || {
@@ -373,13 +370,13 @@ status_url = "http://{m1_addr}/status"
             done.task_key.as_str(),
             done.created.as_str()
         ),
-        ("m1", "nixer-app-5", claimed.created.as_str())
+        ("m1", "app-repo-5", claimed.created.as_str())
     );
     wait_until("the end-wake", || wakes(&tincan) >= 1).await;
 
     // The worker's kept report arrives once the hub answers again.
     wait_until("the kept finish report", || {
-        heartbeat(&hub.shared).is_some_and(|h| h.last_event == "finish nixer-app-5")
+        heartbeat(&hub.shared).is_some_and(|h| h.last_event == "finish app-repo-5")
     })
     .await;
     wait_until("the worker sees the hub again", || {
@@ -389,13 +386,13 @@ status_url = "http://{m1_addr}/status"
     .await;
     assert!(heartbeat(&hub.shared).unwrap().reports > reports_before);
     let text = hub_view(&hub.shared);
-    assert!(text.contains("last report finish nixer-app-5"), "{text}");
+    assert!(text.contains("last report finish app-repo-5"), "{text}");
 
     // Still exactly one wake and one task; the issue was not claimed again.
     let log = std::fs::read_to_string(format!("{}.log", tincan.display())).unwrap();
     assert_eq!(wakes(&tincan), 1, "{log}");
     assert!(
-        log.contains("ask\nnixer\n") && log.contains("passed"),
+        log.contains("ask\napp-team\n") && log.contains("passed"),
         "{log}"
     );
     assert_eq!(m1.shared.db.list_tasks().unwrap().len(), 1);
@@ -446,7 +443,7 @@ async fn hub_report_route_refuses_strangers_browsers_and_bad_bodies() {
     };
     let report = |worker: &str| {
         serde_json::json!({"worker": worker, "interval_secs": 30,
-            "events": [{"kind": "finish", "task": "nixer-app-5"}]})
+            "events": [{"kind": "finish", "task": "app-repo-5"}]})
         .to_string()
     };
 

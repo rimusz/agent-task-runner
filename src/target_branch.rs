@@ -406,7 +406,7 @@ mod tests {
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         assert_eq!(get(&db, "k"), None);
         let t = Target {
-            branch: "annie/nixer-app-381".into(),
+            branch: "annie/app-repo-381".into(),
             base: String::new(),
         };
         set(&db, "k", &t).unwrap();

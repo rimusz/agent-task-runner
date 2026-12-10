@@ -112,7 +112,7 @@ pub struct Task {
     pub stall_resumes: Option<u32>,
     /// Per-task overflow-on-cap. `None` = inherit.
     pub overflow_on_cap: Option<bool>,
-    /// Comma-separated Dev Client flow ids for a Nixer proof lane. Empty = none.
+    /// Comma-separated Dev Client flow ids for an app proof lane. Empty = none.
     pub loop_flows: String,
     /// Why `loop_flows` was chosen (explicit, derived, fallback, or ignored).
     pub loop_flows_note: String,
