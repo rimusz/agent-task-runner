@@ -943,9 +943,7 @@ priority = 10
     assert_eq!(keys[1], "code-old", "{keys:?}");
 }
 
-#[test]
-fn ollama_same_model_is_serial() {
-    let dir = tempfile::tempdir().unwrap();
+fn ollama_cfg(dir: &std::path::Path) -> crate::config::Config {
     let cli = if std::path::Path::new("/bin/true").exists() {
         "/bin/true"
     } else {
@@ -979,13 +977,19 @@ preset = "ollama"
 model = "ollama/mistral"
 cli = "{cli}"
 "#,
-        db = dir.path().join("s.db").display(),
-        root = dir.path().display(),
+        db = dir.join("s.db").display(),
+        root = dir.display(),
         cli = cli,
     );
-    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
     let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
-    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    crate::config::Config::from_raw(raw).unwrap()
+}
+
+#[test]
+fn ollama_same_model_is_serial() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ollama_cfg(dir.path());
     let a = cfg.provider("ol-a").unwrap();
     let b = cfg.provider("ol-b").unwrap();
     let c = cfg.provider("ol-c").unwrap();
@@ -1016,6 +1020,38 @@ cli = "{cli}"
         unavailable(&cfg, c, &db, &inflight, false, &clock).unwrap(),
         None,
         "a different Ollama model can run"
+    );
+}
+
+#[test]
+fn chat_runs_on_an_ollama_model_do_not_make_real_work_wait() {
+    // A chat turn on the same Ollama model is not a slot for real work.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ollama_cfg(dir.path());
+    let b = cfg.provider("ol-b").unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("sl_C1_t1-2", "/etc", None).unwrap();
+    db.start_run("sl_C1_t1-2", "ol-a", "").unwrap();
+    let clock = crate::clock::Clock::system();
+    let slot = |provider: &str| InFlight {
+        provider: provider.into(),
+        pid: 1,
+        run_id: 1,
+        kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        shadow: false,
+    };
+    let mut inflight = HashMap::new();
+    inflight.insert("tg42".to_string(), slot("ol-a"));
+    assert_eq!(
+        unavailable(&cfg, b, &db, &inflight, false, &clock).unwrap(),
+        None,
+        "chat runs on the same model, in process and in the db, do not count"
+    );
+    inflight.insert("demo-1".to_string(), slot("ol-a"));
+    assert_eq!(
+        unavailable(&cfg, b, &db, &inflight, false, &clock).unwrap(),
+        Some("full"),
+        "a real run on the same model still does"
     );
 }
 

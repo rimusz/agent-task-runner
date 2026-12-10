@@ -377,14 +377,15 @@ pub(super) fn live_ollama_same_model(
         cfg.provider(prov)
             .is_some_and(|o| o.is_ollama() && o.model == model)
     };
+    // Chat turns never hold a provider slot (docs/OPTIONAL-FEATURES.md).
     for (k, i) in inflight {
-        if same(&i.provider) {
+        if same(&i.provider) && !crate::telegram::is_assistant_key(k) {
             keys.insert(k.clone());
         }
     }
     if let Ok(runs) = db.live_open_runs(None) {
         for r in runs {
-            if same(&r.provider) {
+            if same(&r.provider) && !crate::telegram::is_assistant_key(&r.task_key) {
                 keys.insert(r.task_key);
             }
         }

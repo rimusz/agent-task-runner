@@ -45,9 +45,7 @@ pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     let mut c = doctor_check_without_usage(cfg);
     if cfg.telegram.assistant.enabled && cfg.state_db.exists() {
         if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
-            let day = jiff::Timestamp::now()
-                .strftime("%Y-%m-%dT00:00:00")
-                .to_string();
+            let day = today_since(&cfg.display_timezone, jiff::Timestamp::now());
             if let Ok((runs, tokens)) = db.assistant_usage_since(&day) {
                 c.detail
                     .push_str(&format!("; chat today: {runs} runs, {tokens} tokens"));
@@ -55,6 +53,12 @@ pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         }
     }
     c
+}
+
+/// Lower bound for "chat today": local midnight in the display zone, in the
+/// same `…sssZ` form as `runs.started` so the text comparison holds.
+pub(crate) fn today_since(tz: &crate::tz::DisplayTz, now: jiff::Timestamp) -> String {
+    crate::rfc3339::millis(tz.start_of_day(now))
 }
 
 fn doctor_check_without_usage(cfg: &Config) -> crate::doctor::Check {
@@ -113,5 +117,52 @@ mod tests {
         let c = doctor_check(&cfg);
         assert_eq!(c.status, crate::doctor::Status::Warn);
         assert!(c.hint.unwrap().contains("shared_brain"));
+    }
+
+    #[test]
+    fn chat_today_starts_at_local_midnight_in_the_display_zone() {
+        // 21:00 UTC is already the next day in a UTC+4 zone; its midnight is 20:00 UTC.
+        let tz = crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();
+        let now = crate::clock::utc(2026, 10, 14, 21, 0, 0);
+        let since = today_since(&tz, now);
+        assert_eq!(since, "2026-10-14T20:00:00.000Z");
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        for (key, started) in [
+            ("tg1", "2026-10-14T19:59:59.000Z"),
+            ("tg2", "2026-10-14T20:00:00.000Z"),
+            ("tg3", "2026-10-14T20:00:01.000Z"),
+        ] {
+            db.upsert_task(key, "/r", None).unwrap();
+            let run = db.start_run(key, "grok", "").unwrap();
+            db.set_run_times(run, started, started).unwrap();
+            db.insert_usage(run, None, "grok", 10, 0, 0, 0, None, None, "{}")
+                .unwrap();
+        }
+        assert_eq!(
+            db.assistant_usage_since(&since).unwrap(),
+            (2, 20),
+            "the run one second before local midnight is yesterday's"
+        );
+    }
+
+    #[test]
+    fn doctor_shows_chat_use_when_the_assistant_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base();
+        cfg.state_db = dir.path().join("s.db");
+        cfg.telegram.assistant.enabled = true;
+        let db = crate::db::Db::open(&cfg.state_db).unwrap();
+        db.upsert_task("tg1", "/r", None).unwrap();
+        let run = db.start_run("tg1", "grok", "").unwrap();
+        db.insert_usage(run, None, "grok", 7, 3, 0, 0, None, None, "{}")
+            .unwrap();
+        drop(db);
+        let c = doctor_check(&cfg);
+        assert!(
+            c.detail.contains("chat today: 1 runs, 10 tokens"),
+            "{}",
+            c.detail
+        );
     }
 }
