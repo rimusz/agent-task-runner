@@ -171,9 +171,17 @@ pub fn route_event(
     body: &str,
     task: Option<&TincanTask>,
 ) -> Option<String> {
-    task.and_then(|t| crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref()))
-        .map(|(owner, _)| owner)
-        .or_else(|| route_agent(cfg, task))
+    task.and_then(|t| {
+        crate::notify::needs_attention_owner(
+            cfg,
+            event,
+            body,
+            t.repo.as_deref(),
+            Some(t.key.as_str()),
+        )
+    })
+    .map(|(owner, _)| owner)
+    .or_else(|| route_agent(cfg, task))
 }
 
 /// Owning agent: task-level `notify_agent`, else first matching label, else
@@ -223,7 +231,7 @@ pub fn validate_agent(field: &str, raw: &str) -> Result<String> {
     Ok(agent)
 }
 
-/// Agents doctor should ping: default plus unique per-label owners.
+/// Agents doctor should ping: default plus unique per-label and per-repo owners.
 pub fn configured_agents(cfg: &Config) -> Vec<String> {
     let mut out = Vec::new();
     let push = |out: &mut Vec<String>, raw: &str| {
@@ -238,6 +246,9 @@ pub fn configured_agents(cfg: &Config) -> Vec<String> {
             push(&mut out, a);
         }
     }
+    for r in &cfg.repos {
+        push(&mut out, &r.owner);
+    }
     out
 }
 
@@ -249,9 +260,13 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     let mut lines = vec![format!("atr {} {key}", event.as_str())];
     let mut fields: Vec<String> = vec![format!("task={key}"), format!("event={}", event.as_str())];
     if let Some(t) = task {
-        if let Some((owner, class)) =
-            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref())
-        {
+        if let Some((owner, class)) = crate::notify::needs_attention_owner(
+            cfg,
+            event,
+            body,
+            t.repo.as_deref(),
+            Some(t.key.as_str()),
+        ) {
             fields.push(format!("owner={owner}"));
             fields.push(format!("class={class}"));
         }
@@ -997,12 +1012,12 @@ enabled = true
 default_agent = "nixer"
 [[repo]]
 name = "app"
-path = "/tmp"
+path = "/tmp/app"
 github = "o/app"
 owner = " Termo "
 [[repo]]
 name = "plain"
-path = "/tmp"
+path = "/tmp/plain"
 github = "o/plain"
 "#;
 
@@ -1020,38 +1035,115 @@ github = "o/plain"
     fn needs_attention_goes_back_to_the_repo_owner() {
         let cfg = parse(OWNER_CFG);
         let body = "verify failed: cargo test";
-        for repo in ["o/app", "app"] {
+        for repo in ["/tmp/app", "/tmp/app/", "o/app", "app"] {
             let t = repo_task(repo);
             assert_eq!(
                 route_event(&cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
-                Some("termo")
+                Some("termo"),
+                "{repo}"
             );
             let msg = format_message(&cfg, Event::NeedsAttention, body, Some(&t));
             assert!(msg.contains("owner=termo class=verify_failed"), "{msg}");
             assert!(msg.contains("task=app-7"), "{msg}");
         }
-        // Other events and other repos keep the usual route.
-        let t = repo_task("o/app");
+        // Key-prefix fallback when repo is omitted.
+        let no_repo = TincanTask {
+            key: "app-7".into(),
+            repo: None,
+            issue: Some(7),
+            status: "needs_attention".into(),
+            ..Default::default()
+        };
         assert_eq!(
-            route_event(&cfg, Event::Failed, body, Some(&t)).as_deref(),
+            route_event(&cfg, Event::NeedsAttention, body, Some(&no_repo)).as_deref(),
+            Some("termo")
+        );
+        // Symlink / canonical path resolution.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("app");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("app-link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let sym_cfg = parse(&format!(
+                "[notify.tincan]\nenabled = true\ndefault_agent = \"nixer\"\n[[repo]]\nname = \"app\"\npath = {:?}\ngithub = \"o/app\"\nowner = \"termo\"\n",
+                real
+            ));
+            let t = repo_task(&link.to_string_lossy());
+            assert_eq!(
+                route_event(&sym_cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
+                Some("termo")
+            );
+        }
+        // Live CapReached parking (marking needs_attention) routes to owner;
+        // resume / overflow CapReached stays on the usual route.
+        let cap_park = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            "not overflowing; marking needs_attention",
+        );
+        let t_path = repo_task("/tmp/app");
+        assert_eq!(
+            route_event(&cfg, Event::CapReached, &cap_park, Some(&t_path)).as_deref(),
+            Some("termo")
+        );
+        let cap_msg = format_message(&cfg, Event::CapReached, &cap_park, Some(&t_path));
+        assert!(
+            cap_msg.contains("owner=termo class=cap_exhausted"),
+            "{cap_msg}"
+        );
+        for non_park in [
+            crate::scheduler::cap_resume_text(
+                "app-7",
+                "claude",
+                std::time::Duration::from_secs(600),
+                1,
+                2,
+            ),
+            crate::scheduler::cap_exhausted_text("app-7", 2, 2, "overflowing to next provider"),
+        ] {
+            assert_eq!(
+                route_event(&cfg, Event::CapReached, &non_park, Some(&t_path)).as_deref(),
+                Some("nixer"),
+                "{non_park}"
+            );
+            assert!(
+                !format_message(&cfg, Event::CapReached, &non_park, Some(&t_path))
+                    .contains("owner=")
+            );
+        }
+        // Other events and other repos keep the usual route; explicit path match
+        // to an unowned repo must not fall through to key-prefix matching.
+        assert_eq!(
+            route_event(&cfg, Event::Failed, body, Some(&t_path)).as_deref(),
             Some("nixer")
         );
-        assert!(!format_message(&cfg, Event::Failed, body, Some(&t)).contains("owner="));
-        let p = repo_task("o/plain");
-        assert_eq!(
-            route_event(&cfg, Event::NeedsAttention, body, Some(&p)).as_deref(),
-            Some("nixer")
-        );
-        assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&p)).contains("owner="));
+        assert!(!format_message(&cfg, Event::Failed, body, Some(&t_path)).contains("owner="));
+        for plain in ["o/plain", "/tmp/plain"] {
+            let p = repo_task(plain);
+            assert_eq!(
+                route_event(&cfg, Event::NeedsAttention, body, Some(&p)).as_deref(),
+                Some("nixer"),
+                "{plain}"
+            );
+            assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&p)).contains("owner="));
+        }
+        // Doctor pings include configured [[repo]] owners alongside default_agent.
+        assert_eq!(configured_agents(&cfg), vec!["nixer", "termo"]);
     }
 
     #[test]
     fn human_classes_stay_on_the_usual_route() {
         let cfg = parse(&format!(
-            "{OWNER_CFG}\n[notify]\nhuman_classes = [\"Tests_Modified\", \"review\"]\n"
+            "{OWNER_CFG}\n[notify]\nhuman_classes = [\"Tests_Modified\", \"review\", \"cap_exhausted\"]\n"
         ));
-        let t = repo_task("o/app");
-        for body in ["tests_modified: changed a test", "x (review) hit the limit"] {
+        let t = repo_task("/tmp/app");
+        for body in [
+            "needs_attention app-7 (tests_modified)",
+            "needs_attention app-7 (review)",
+        ] {
             assert_eq!(
                 route_event(&cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
                 Some("nixer"),
@@ -1059,10 +1151,48 @@ github = "o/plain"
             );
             assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&t)).contains("owner="));
         }
+        let cap_park = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            "not overflowing; marking needs_attention",
+        );
         assert_eq!(
-            route_event(&cfg, Event::NeedsAttention, "NO-OP: nothing", Some(&t)).as_deref(),
+            route_event(&cfg, Event::CapReached, &cap_park, Some(&t)).as_deref(),
+            Some("nixer")
+        );
+        assert!(!format_message(&cfg, Event::CapReached, &cap_park, Some(&t)).contains("owner="));
+        // Model text or compare arm details on later lines must not flip the class
+        // into a human_classes match.
+        let model_noise = "tests_modified verify failed (review) run wall-clock cap exceeded";
+        let task_row = Task {
+            key: "app-7".into(),
+            ..Default::default()
+        };
+        let noop = crate::output::noop_report(&task_row, "no changes", model_noise);
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, &noop, Some(&t)).as_deref(),
             Some("termo")
         );
+        let noop_msg = format_message(&cfg, Event::NeedsAttention, &noop, Some(&t));
+        assert!(noop_msg.contains("owner=termo class=no_op"), "{noop_msg}");
+        let check_only = crate::output::check_only_modified_report(model_noise);
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, &check_only, Some(&t)).as_deref(),
+            Some("termo")
+        );
+        let check_msg = format_message(&cfg, Event::NeedsAttention, &check_only, Some(&t));
+        assert!(
+            check_msg.contains("owner=termo class=check_only_modified"),
+            "{check_msg}"
+        );
+        let compare_body = "needs_attention app-7 (compare: no arm passed verify)\napp-7-a claude: tests_modified verify=fail\n  verify failed: (review)";
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, compare_body, Some(&t)).as_deref(),
+            Some("termo")
+        );
+        let cmp_msg = format_message(&cfg, Event::NeedsAttention, compare_body, Some(&t));
+        assert!(cmp_msg.contains("owner=termo class=other"), "{cmp_msg}");
     }
 
     #[test]
@@ -1070,6 +1200,24 @@ github = "o/plain"
         use crate::notify::needs_attention_class as c;
         assert_eq!(c("tests_modified x"), "tests_modified");
         assert_eq!(c("run wall-clock cap exceeded after 1h"), "cap_exhausted");
+        assert_eq!(
+            c(&crate::scheduler::cap_exhausted_text(
+                "app-7",
+                2,
+                2,
+                "not overflowing; marking needs_attention"
+            )),
+            "cap_exhausted"
+        );
+        assert_eq!(
+            c(&crate::scheduler::cap_exhausted_text(
+                "app-7",
+                2,
+                2,
+                "overflowing to next provider"
+            )),
+            "other"
+        );
         assert_eq!(c("verify failed"), "verify_failed");
         assert_eq!(c("loop (review)"), "review");
         assert_eq!(c("NO-OP: nothing"), "no_op");
@@ -1077,6 +1225,35 @@ github = "o/plain"
         assert_eq!(
             c(&format!("{}: 2 files", crate::hub::NOTHING_DELIVERED)),
             "nothing_delivered"
+        );
+        let noise = "tests_modified verify failed (review) run wall-clock cap exceeded";
+        let task_row = Task {
+            key: "app-7".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            c(&crate::output::noop_report(&task_row, "no changes", noise)),
+            "no_op"
+        );
+        assert_eq!(
+            c(&crate::output::check_only_modified_report(noise)),
+            "check_only_modified"
+        );
+        assert_eq!(
+            c(&crate::output::undelivered_report(
+                &task_row,
+                "1 unpushed commit",
+                noise
+            )),
+            "nothing_delivered"
+        );
+        assert_eq!(
+            c("needs_attention app-7 (compare: no arm passed verify)\napp-7-a: tests_modified"),
+            "other"
+        );
+        assert_eq!(
+            c("needs_attention check-only-1 (verify failed)"),
+            "verify_failed"
         );
         assert_eq!(c("something else"), "other");
         let base = "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n";

@@ -2769,7 +2769,7 @@ fn tincan_check(checks: &mut Vec<Check>, cfg: &Config) {
             checks,
             "tincan agent",
             Status::Fail,
-            "no default_agent or labels.*.notify_agent".into(),
+            "no default_agent, labels.*.notify_agent, or repo owner".into(),
             Some("set notify.tincan.default_agent (e.g. nixer)".into()),
         );
         return;

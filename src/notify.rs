@@ -191,22 +191,30 @@ pub const NEEDS_ATTENTION_CLASSES: &[&str] = &[
     "other",
 ];
 
-/// Class of a `needs_attention` event, read from its body.
+fn is_cap_needs_attention(body: &str) -> bool {
+    let head = body.trim().lines().next().unwrap_or("").trim();
+    head.starts_with("cap reached ") && head.contains("marking needs_attention")
+}
+
+/// Class of a `needs_attention` event, read from its structural first line.
 pub fn needs_attention_class(body: &str) -> &'static str {
-    if body.contains("tests_modified") {
-        "tests_modified"
-    } else if body.contains("run wall-clock cap exceeded") {
-        "cap_exhausted"
-    } else if body.contains("verify failed") {
-        "verify_failed"
-    } else if body.contains("(review)") {
-        "review"
-    } else if body.starts_with("NO-OP") {
+    let head = body.trim().lines().next().unwrap_or("").trim();
+    if head.starts_with("NO-OP") {
         "no_op"
-    } else if body.contains("check-only") {
+    } else if head.starts_with("check-only") {
         "check_only_modified"
-    } else if body.contains(crate::hub::NOTHING_DELIVERED) {
+    } else if head.contains("(compare:") {
+        "other"
+    } else if head.contains(crate::hub::NOTHING_DELIVERED) {
         "nothing_delivered"
+    } else if head.contains("tests_modified") {
+        "tests_modified"
+    } else if head.contains("run wall-clock cap exceeded") || is_cap_needs_attention(head) {
+        "cap_exhausted"
+    } else if head.contains("verify failed") {
+        "verify_failed"
+    } else if head.contains("(review)") {
+        "review"
     } else {
         "other"
     }
@@ -233,20 +241,23 @@ pub fn parse_human_classes(raw: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The owner agent and class when a `needs_attention` event of `repo` goes
-/// back to the repo's owner: the repo has an `owner` and the class is not in
+/// The owner agent and class when a `needs_attention` event (or a
+/// `cap_reached` event that marks `needs_attention`) of `repo` goes back to
+/// the repo's owner: the repo has an `owner` and the class is not in
 /// `[notify] human_classes`.
 pub fn needs_attention_owner(
     cfg: &crate::config::Config,
     event: Event,
     body: &str,
     repo: Option<&str>,
+    task_key: Option<&str>,
 ) -> Option<(String, &'static str)> {
-    if event != Event::NeedsAttention {
-        return None;
-    }
-    let owner = cfg.repo_owner(repo?.trim())?;
-    let class = needs_attention_class(body);
+    let class = match event {
+        Event::NeedsAttention => needs_attention_class(body),
+        Event::CapReached if is_cap_needs_attention(body) => "cap_exhausted",
+        _ => return None,
+    };
+    let owner = cfg.repo_owner_for_task(repo, task_key)?;
     if cfg.notify.human_classes.iter().any(|c| c == class) {
         return None;
     }

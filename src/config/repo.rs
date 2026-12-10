@@ -434,11 +434,45 @@ impl Config {
             .unwrap_or_else(|| self.hub.notify_agent.clone())
     }
 
-    /// Owner agent of the repo with GitHub slug (or `[[repo]]` name) `repo`.
+    /// Resolve a repo from a task's `repo` field (GitHub slug, `[[repo]]` name,
+    /// or checkout path) with key-prefix fallback when `repo` is empty or
+    /// unmatched. An explicit match stops the lookup even when `owner` is empty.
+    pub fn repo_for_ref(&self, repo: Option<&str>, key: Option<&str>) -> Option<RepoEntry> {
+        let repos = self.effective_repos();
+        if let Some(s) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(r) = repos.iter().find(|r| r.github == s || r.name == s) {
+                return Some(r.clone());
+            }
+            if let Some(r) = repos
+                .iter()
+                .find(|r| !r.path.as_os_str().is_empty() && paths_eq(&r.path, Path::new(s)))
+            {
+                return Some(r.clone());
+            }
+        }
+        if let Some(k) = key.map(str::trim).filter(|k| !k.is_empty()) {
+            if let Some(r) = repos
+                .iter()
+                .find(|r| k == r.name || k.starts_with(&format!("{}-", r.name)))
+            {
+                return Some(r.clone());
+            }
+        }
+        None
+    }
+
+    /// Owner agent of the repo matching `repo` (GitHub slug, `[[repo]]` name,
+    /// or checkout path).
     pub fn repo_owner(&self, repo: &str) -> Option<String> {
-        self.effective_repos()
-            .into_iter()
-            .find(|r| r.github == repo || r.name == repo)
+        self.repo_for_ref(Some(repo), None)
+            .map(|r| r.owner)
+            .filter(|a| !a.is_empty())
+    }
+
+    /// Owner agent of the repo matching `repo` (slug, name, or checkout path)
+    /// or `key` prefix fallback.
+    pub fn repo_owner_for_task(&self, repo: Option<&str>, key: Option<&str>) -> Option<String> {
+        self.repo_for_ref(repo, key)
             .map(|r| r.owner)
             .filter(|a| !a.is_empty())
     }

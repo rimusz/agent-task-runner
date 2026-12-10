@@ -1839,9 +1839,11 @@ probe).
 A `needs_attention` task goes back to its repo's owner when the repo has
 `[[repo]] owner = "<agent>"`: the one ping goes to that agent instead of the
 route above, still through `[notify.tincan]` (it must be enabled and allow
-`needs_attention`). The message adds `owner=` and `class=` next to the task key,
-repo, issue/PR and branch/SHA. `class` is one of `tests_modified`,
-`cap_exhausted`, `verify_failed`, `review`, `no_op`, `check_only_modified`,
+`needs_attention`, or `cap_reached` for cap-exhausted parks that mark
+`needs_attention` — both are in the default `[notify.tincan] events`). The
+message adds `owner=` and `class=` next to the task key, repo, issue/PR and
+branch/SHA. `class` is one of `tests_modified`, `cap_exhausted`,
+`verify_failed`, `review`, `no_op`, `check_only_modified`,
 `nothing_delivered`, `other` (the same split as the Telegram card). Classes
 listed in `[notify] human_classes` (same names, unknown names fail at load)
 stay on the usual route, for a person:
@@ -1853,7 +1855,8 @@ human_classes = ["tests_modified", "cap_exhausted"]
 
 Both keys are empty by default and then nothing changes.
 
-`atr doctor` checks the binary and `tincan ping <agent>` when this sink is
+`atr doctor` checks the binary and `tincan ping <agent>` (for `default_agent`,
+`[labels.<name>] notify_agent`, and `[[repo]] owner`) when this sink is
 enabled. The ping passes `--wait` of at least 20s, or `notify.tincan.timeout`
 when that is longer (a real pong often takes 10–12s): reachable is `ok`,
 a ping accepted/queued by the relay that has not ponged within the budget is
