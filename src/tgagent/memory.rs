@@ -154,7 +154,7 @@ pub fn read_soul(cfg: &Config) -> Option<String> {
         return None;
     }
     let path = soul_path(cfg);
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if crate::util::is_symlink(&dir_of(cfg)) || crate::util::is_symlink(&path) {
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
@@ -241,6 +241,9 @@ pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
 
 /// Topic notes: (topic, lines), by topic name.
 fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
+    if crate::util::is_symlink(&dir_of(cfg)) {
+        return Vec::new();
+    }
     let Ok(rd) = fs::read_dir(dir_of(cfg)) else {
         return Vec::new();
     };
@@ -275,7 +278,7 @@ fn topics_block(cfg: &Config, cap: usize) -> String {
 fn read_memory(cfg: &Config) -> String {
     let path = dir_of(cfg).join("MEMORY.md");
     // A planted link is never read into the prompt (#381 review).
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if crate::util::is_symlink(&dir_of(cfg)) || crate::util::is_symlink(&path) {
         return String::new();
     }
     fs::read_to_string(path).unwrap_or_default()
@@ -490,7 +493,8 @@ fn clip(s: &str, n: usize) -> String {
 /// when memory is off or all budgets are zero.
 pub fn inject_block(cfg: &Config) -> String {
     let mem = &cfg.telegram.agent.memory;
-    if !mem.enabled {
+    // A memory dir swapped for a link is not read at all (#381 review).
+    if !mem.enabled || crate::util::is_symlink(&dir_of(cfg)) {
         return String::new();
     }
     let any_explicit = mem.facts_inject_chars.is_some()

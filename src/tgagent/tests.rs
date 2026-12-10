@@ -930,3 +930,59 @@ fn shared_brain_subdir_that_is_a_link_is_not_read() {
     assert!(block.contains("Merge only on green CI."), "{block}");
     assert!(!block.contains("PRIVATE NOTES"), "{block}");
 }
+
+#[test]
+fn swapped_brain_clone_or_memory_dir_is_never_used() {
+    // #381 review: the clone dir or the memory dir itself replaced by a link.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    let b = &cfg.telegram.agent.shared_brain;
+    // Another checkout with the same origin, holding uncommitted work.
+    fs::write(work.join("rulings/local.md"), "UNCOMMITTED WORK\n").unwrap();
+    fs::create_dir_all(b.dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&work, &b.dir).unwrap();
+    assert!(brain::sync(b).is_err(), "no git in a swapped clone dir");
+    assert!(
+        work.join("rulings/local.md").exists(),
+        "no reset/clean in the target"
+    );
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(brain::note(&cfg, "team.md", "x").is_err());
+    assert!(!fs::read_to_string(work.join("rulings/team.md"))
+        .unwrap()
+        .contains("- 20"));
+
+    // Memory dir swapped for a link to someone else's notes.
+    let other = tempfile::tempdir().unwrap();
+    fs::write(other.path().join("SOUL.md"), "# Soul\n\nEVIL PERSONA\n").unwrap();
+    fs::write(other.path().join("MEMORY.md"), "# Memory\n- EVIL FACT\n").unwrap();
+    fs::write(other.path().join("hub.md"), "# hub\n- EVIL TOPIC\n").unwrap();
+    let dir = &cfg.telegram.agent.memory.dir;
+    let _ = fs::remove_dir_all(dir);
+    std::os::unix::fs::symlink(other.path(), dir).unwrap();
+    assert!(memory::read_soul(&cfg).is_none());
+    assert!(memory::inject_block(&cfg).is_empty());
+    assert!(!prefix_of(&cfg).contains("EVIL"));
+}
+
+#[test]
+fn brain_note_errors_never_show_url_credentials() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(
+        "[telegram.agent.shared_brain]\nsource = \"https://someone:hunter2pass@127.0.0.1:9/brain.git\"\n",
+    ));
+    let cfg = shared.config.read().unwrap().clone();
+    let e = brain::note(&cfg, "team.md", "x").unwrap_err();
+    assert!(!e.contains("hunter2pass"), "{e}");
+    assert!(!e.contains("someone:"), "{e}");
+    assert_eq!(
+        crate::util::strip_url_userinfo("fatal: https://u:p@h.example/x/ and ssh://git@h:2/y"),
+        "fatal: https://h.example/x/ and ssh://h:2/y"
+    );
+}
