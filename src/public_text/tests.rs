@@ -194,3 +194,31 @@ fn a_detail_split_by_an_escape_is_caught_after_sanitizing() {
         "see <rule-id> now"
     );
 }
+
+#[test]
+fn a_cap_never_cuts_a_name_before_the_scrubber_sees_it() {
+    // The secret starts a few characters before the cap: scrub first, cut
+    // after, so no prefix of it is posted.
+    let name = tailnet_name();
+    let tail = ["tail", "9q8w"].concat();
+    // `host-q.tail9q8w.t` is the part a cut at `cap` keeps: the cut lands
+    // inside the name, after the tailnet word and before `.ts.net`.
+    let kept = 17;
+    for cap in [40usize, 200] {
+        let text = format!("{}{} rest", "x".repeat(cap - 1 - kept), name);
+        let body = crate::triage::public_comment_body(&text, cap);
+        assert!(!body.contains(&tail), "cap {cap}: {body}");
+        assert!(body.chars().count() <= cap, "cap {cap}: {}", body.len());
+    }
+    // The PR body clips the brief (1500), the diffstat (3000) and the notes
+    // (2500): each is scrubbed before its cut.
+    let task = crate::db::Task {
+        key: "demo-1".into(),
+        ..Default::default()
+    };
+    let brief = format!("{}{} more", "b".repeat(1500 - kept), name);
+    let stat = format!("{}{} more", "s".repeat(3000 - kept), name);
+    let notes = format!("{}{} more", "n".repeat(2500 - kept), name);
+    let body = crate::output::pr_body(&task, &brief, &stat, &notes);
+    assert!(!body.contains(&tail), "{body}");
+}

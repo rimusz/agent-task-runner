@@ -1191,7 +1191,11 @@ pub fn pr_body(task: &Task, brief: &str, diffstat: &str, model_text: &str) -> St
     if let Some(n) = task.issue {
         out.push_str(&format!("\nFixes #{n}.\n"));
     }
-    let brief = crate::triage::sanitize_comment(brief);
+    // Scrub each part before it is cut (#408): a cut must not leave part of
+    // a name the scrubber would have caught.
+    let public =
+        |t: &str| crate::public_text::scrub(&crate::triage::sanitize_comment_max(t, usize::MAX));
+    let brief = public(brief);
     if !brief.trim().is_empty() {
         out.push_str("\n### Task\n");
         for l in clip(brief.trim(), 1500).lines() {
@@ -1201,7 +1205,8 @@ pub fn pr_body(task: &Task, brief: &str, diffstat: &str, model_text: &str) -> St
         }
     }
     out.push_str("\n## Changes\n");
-    let stat = diffstat.trim();
+    let stat = crate::public_text::scrub(diffstat);
+    let stat = stat.trim();
     if stat.is_empty() {
         out.push_str("(no diff summary available)\n");
     } else {
@@ -1210,7 +1215,7 @@ pub fn pr_body(task: &Task, brief: &str, diffstat: &str, model_text: &str) -> St
         out.push_str("\n```\n");
     }
     out.push_str("\n## Agent notes\n");
-    let notes = crate::triage::sanitize_comment(model_text);
+    let notes = public(model_text);
     if notes.trim().is_empty() {
         out.push_str("(the agent left no summary)\n");
     } else {

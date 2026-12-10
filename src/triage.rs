@@ -259,11 +259,12 @@ pub fn sanitize_comment_max(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// A comment body as atr posts it on GitHub: [`sanitize_comment_max`], then
-/// scrubbed of internal details such as host names and rule ids (#408),
-/// still within `max_chars`.
+/// A comment body as atr posts it on GitHub: escapes, controls and tool
+/// markup removed, scrubbed of internal details such as host names and rule
+/// ids (#408), and only then cut to `max_chars`, so a cut never leaves part
+/// of a name the scrubber would have caught.
 pub fn public_comment_body(text: &str, max_chars: usize) -> String {
-    let clean = sanitize_comment_max(text, max_chars);
+    let clean = sanitize_comment_max(text, usize::MAX);
     sanitize_comment_max(&crate::public_text::scrub(&clean), max_chars)
 }
 
