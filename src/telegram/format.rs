@@ -799,8 +799,15 @@ fn parse_task_args(repo: Option<&str>) -> (TaskListScope, Option<String>, usize)
     match first.to_ascii_lowercase().as_str() {
         "all" => (TaskListScope::All, None, 0),
         "failed" | "fail" => (TaskListScope::Failed, None, 0),
-        // `/tasks 7` was the 7 day tab before the shared windows.
+        // `/tasks 7` and `/tasks 30` were the day tabs before the shared
+        // windows; they keep that meaning here (elsewhere a bare number can
+        // be a repo name).
         "7" => (TaskListScope::Window(crate::period::Choice::Days7), None, 0),
+        "30" => (
+            TaskListScope::Window(crate::period::Choice::Days30),
+            None,
+            0,
+        ),
         w => match crate::period::Choice::parse(w).filter(|c| crate::period::FIXED.contains(c)) {
             Some(c) => (TaskListScope::Window(c), None, 0),
             None => (TaskListScope::recent(), Some(first.to_string()), 0),

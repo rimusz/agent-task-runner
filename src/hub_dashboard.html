@@ -518,12 +518,15 @@ function slotPips(slots) {
 // A machine is one compact row (#403): name, one state, atr version, what it
 // is doing, one capacity line, and a badge only when something is off. The
 // rest opens on a click; open cards are kept on this device by name.
+// States in which a machine is expected to answer: a late heartbeat matters
+// only there (down says so itself; resting and off are not problems).
+const ANSWERS = ["up", "busy", "draining", "paused", "attention", "limited"];
 function machineWarnings(w) {
   const out = [];
   const c = w.compute || {};
   const bad = l => l === "warn" || l === "fail";
   if (w.version_behind) out.push({level: "warn", text: "atr behind the hub"});
-  if (w.push_heartbeat && w.push_heartbeat.stale && w.state !== "down") out.push({level: "warn", text: "heartbeat late"});
+  if (w.push_heartbeat && w.push_heartbeat.stale && ANSWERS.includes(w.state)) out.push({level: "warn", text: "heartbeat late"});
   if (w.lists && w.lists.level === "warn") out.push({level: "warn", text: "lists differ from the hub"});
   if (bad(c.load_level)) out.push({level: c.load_level, text: "heavy load"});
   if (bad(c.mem_level)) out.push({level: c.mem_level, text: "low memory"});
@@ -536,7 +539,9 @@ function machineDoing(w) {
     const r = run[0], more = Math.max(0, (w.running_total || run.length) - 1);
     return "working on " + [r.what, r.title].filter(Boolean).join(": ") + (more ? " and " + more + " more" : "");
   }
-  if (w.state === "up") return "idle";
+  // Up with no task listed: the hub's own word ("idle", or "working" when it
+  // has a lane handed over that has not started yet).
+  if (w.state === "up") return w.note || "idle";
   return w.note || String(w.word || "").toLowerCase();
 }
 // "load 16% · 21.0 GB free · slots 1/2": live numbers only.
@@ -1165,13 +1170,16 @@ $("hero").addEventListener("click", e => {
 // A section is redrawn only when what it shows changed, so an open card, a
 // focused control and the scroll position stay put on a refresh (#403).
 // When it is redrawn, a box that scrolls inside it (a wide table, a log)
-// keeps its scroll position.
+// keeps its scroll position, and an open details block stays open (the
+// Chart/Table switch lives inside one and redraws its section).
 function setHtml(el, html) {
   if (el._html === html) return;
   const boxes = el.querySelectorAll(".scroll, pre");
   const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
+  const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
   el._html = html;
   el.innerHTML = html;
+  el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
   el.querySelectorAll(".scroll, pre").forEach((x, i) => {
     if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
   });
@@ -1179,7 +1187,7 @@ function setHtml(el, html) {
 // Keep the focused card toggle focused across a redraw.
 function keepFocus(draw) {
   const a = document.activeElement;
-  const key = a && a.dataset ? (a.dataset.machine != null ? ["machine", a.dataset.machine] : a.dataset.provider != null ? ["provider", a.dataset.provider] : null) : null;
+  const key = a && a.dataset ? (a.dataset.machine != null ? ["machine", a.dataset.machine] : a.dataset.provider != null ? ["provider", a.dataset.provider] : a.dataset.view != null ? ["view", a.dataset.view] : null) : null;
   draw();
   if (key && document.activeElement !== a) {
     const again = [...document.querySelectorAll("[data-" + key[0] + "]")].find(x => x.dataset[key[0]] === key[1]);

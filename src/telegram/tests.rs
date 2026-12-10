@@ -4347,3 +4347,25 @@ cli = "/bin/true"
     let total: i64 = report.by_provider.iter().map(super::format::row_read).sum();
     assert_eq!(total, 1120);
 }
+
+/// #403: `/tasks 7` and `/tasks 30` keep their old meaning, the 7 and 30 day
+/// lists (not a repo named "7" or "30"), like `/tasks 7d` and `/tasks 30d`.
+#[test]
+fn tasks_7_and_30_are_the_day_windows() {
+    let shared = harness_shared();
+    for (arg, label) in [
+        ("7", "7 days"),
+        ("7d", "7 days"),
+        ("30", "30 days"),
+        ("30d", "30 days"),
+    ] {
+        let out = handle_update(&shared, &tg_msg(&format!("/tasks {arg}"))).unwrap();
+        assert!(
+            out[0].text.contains(&format!("Tasks · {label} (")),
+            "/tasks {arg}: {}",
+            out[0].text
+        );
+        let kb = out[0].markup.as_ref().unwrap().to_string();
+        assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
+    }
+}

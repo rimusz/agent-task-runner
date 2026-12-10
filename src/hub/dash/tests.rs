@@ -2596,6 +2596,12 @@ function measure() {
 setTimeout(() => {
   const first = measure();
   const painted = !!document.querySelector(".machine") && !!document.querySelector(".chart");
+  // The Chart/Table switch lives inside the tokens panel: switching redraws
+  // the section, and the panel must stay open.
+  const panel = () => document.querySelector('details[data-id="usage/chart"]');
+  panel().open = true;
+  document.querySelector('button[data-view="table"]').click();
+  const kept = !!panel() && panel().open && !!panel().querySelector("table");
   // Open Custom: the two date inputs join the top bar.
   const sel = document.getElementById("period");
   sel.value = "custom";
@@ -2603,7 +2609,7 @@ setTimeout(() => {
   setTimeout(() => {
     const custom = measure();
     const shown = !document.getElementById("custom").hidden;
-    parent.document.title = "probe " + JSON.stringify({vw: first.vw, bad: first.bad, painted, custom: custom.bad, shown});
+    parent.document.title = "probe " + JSON.stringify({vw: first.vw, bad: first.bad, painted, custom: custom.bad, shown, kept});
   }, 1000);
 }, 1500);
 </script>
@@ -2654,6 +2660,7 @@ setTimeout(() => {
         "these stick out sideways at 360 px: {r}"
     );
     assert_eq!(r["shown"], true, "Custom did not open: {r}");
+    assert_eq!(r["kept"], true, "the tokens panel closed on Chart/Table: {r}");
     assert_eq!(
         r["custom"],
         json!([]),
@@ -2713,6 +2720,16 @@ assert.deepStrictEqual(machineWarnings(hot).map(w => w.text), ["atr behind the h
 assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state: "up"}).map(w => w.text), ["heartbeat late"]);
 // A down machine says it once (its state), not again as a late heartbeat.
 assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state: "down"}), []);
+// Only a machine expected to answer gets it: a resting laptop or a machine
+// turned off is not late.
+for (const state of ["up", "busy", "draining", "paused", "attention", "limited"]) {
+  assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state}).map(w => w.text), ["heartbeat late"], state);
+}
+for (const state of ["down", "resting", "off"]) {
+  assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state}), [], state);
+  assert.strictEqual(machineRank({push_heartbeat: {stale: true}, state, level: "muted"}), 2, state);
+}
+assert.strictEqual(machineDoing({state: "up", note: "working", running: []}), "working");
 const down = {name: "mac", level: "fail"};
 assert.deepStrictEqual(orderMachines([up, hot, down]).map(w => w === up ? "up" : w === hot ? "hot" : "down"), ["down", "hot", "up"]);
 assert.deepStrictEqual(toggled(["b"], "a"), ["a", "b"]);
