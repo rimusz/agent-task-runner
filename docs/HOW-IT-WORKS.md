@@ -450,7 +450,7 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   (`src/tgagent/brain.rs`), the notify tick pulls the brain every
   `interval` and a fresh chat session pulls it too, on a background thread
   (one at a time, at most once a minute for session starts); the turn reads
-  whatever copy is there as `## Shared brain`. `/brain note` is the only
+  whatever copy is there as `## Shared brain` (in the stable prefix). `/brain note` is the only
   write: after Confirm, one commit pushed to `branch`.
 - **Slack threads and one identity** (#400). `app_mention` events from
   allow-listed users become `sl_<channel>_t<ts>` sessions; the thread rides
@@ -479,8 +479,11 @@ These are best-effort. GitHub branch protection is the hard backstop.
 
 `[telegram.agent]` (default off) is a separate module. With the table
 absent, the paths above are unchanged. When `enabled = true`, the
-assistant's stable instructions carry the name and persona. Memory and the
-live hub/swarm block are appended after the variable marker on each turn
+assistant's stable instructions carry the name and persona, then the stable
+context (memory facts, topic notes, context files, shared brain), so the
+provider caches them with the session (#400 prompt caching). Who wrote, the
+recent turn log and the live hub/swarm block are appended after the variable
+marker on each turn
 (no extra HTTP: worker rows come from the hub's last `/status` poll, and a
 cache older than 5 minutes is labelled stale). Typed `/memory`, `/remember`,
 `/forget`, `/hub`, `/swarm`, `/whoami`, and `/label` exist only then.

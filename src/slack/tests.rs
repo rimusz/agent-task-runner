@@ -672,8 +672,8 @@ context_files = ["{root}/brain.md"]
     crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
     assert!(prefix.contains("Name: AtrBot"), "{prefix}");
     assert!(prefix.contains("concise hub operator"), "{prefix}");
-    let tail = crate::tgagent::variable_tail(&shared, "tg42");
-    assert!(tail.contains("shared brain context line"), "{tail}");
+    // Stable context (memory, context files) is in the cached prefix.
+    assert!(prefix.contains("shared brain context line"), "{prefix}");
 
     // Assistant reply parses ATR: commands into Confirm buttons on Slack.
     let run_id = shared.db.start_run(&key, "grok", "").unwrap();
