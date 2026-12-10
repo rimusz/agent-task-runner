@@ -269,14 +269,20 @@ summary:hover { color: var(--ink); }
 .group .empty, .work .empty { padding: 12px 16px; color: var(--muted); }
 .more { padding: 10px 16px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: .88rem; }
 .stuck-on { border-color: var(--critical); }
-.work { padding: 0; overflow: hidden; }
+/* The Work box keeps one height (#403): the tabs and filters stay at its top,
+   the rows scroll inside it under a sticky header row, and a long tab (200
+   failed rows) never pushes the rest of the page down. */
+.work { padding: 0; overflow: hidden; display: flex; flex-direction: column; height: max(320px, 65vh); }
+.work > * { flex: none; }
+.work > .scroll, .work > .empty { flex: 1 1 auto; min-height: 0; }
+.work > .scroll { overflow: auto; overscroll-behavior: contain; }
+.work thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); box-shadow: inset 0 -1px 0 var(--hairline); }
 .work .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 16px; border-bottom: 1px solid var(--hairline); }
 .work .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
 .work button, .work select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 10px; min-height: 30px; cursor: pointer; }
 .work button[aria-selected="true"], .work button.on { border-color: var(--accent); font-weight: 650; }
 .work .count { margin-left: 6px; color: var(--muted); font-weight: 400; }
 .work .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; align-items: center; }
-.work .scroll { overflow-x: auto; }
 .work table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 .work th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; white-space: nowrap; }
 .work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: break-word; }
@@ -322,6 +328,8 @@ summary:hover { color: var(--ink); }
 /* Below 600 px a Work row is a small block (label: value), not a
    seven-column table. */
 @media (max-width: 600px) {
+  /* The tabs and filters wrap onto several rows here: a taller box. */
+  .work { height: max(420px, 80vh); }
   .work table, .work tbody, .work tr, .work td { display: block; }
   .work thead { display: none; }
   .work tr { padding: 8px 12px; border-top: 1px solid var(--hairline); }
@@ -1154,12 +1162,20 @@ $("tasks").addEventListener("click", e => {
   if (!b) return;
   if (b.dataset.tab) Object.assign(work, {tab: b.dataset.tab, picked: true});
   paintWork();
+  if (b.dataset.tab) toTop();
 });
+// Another tab or filter starts at the top of its list; a refresh keeps the
+// place (setHtml restores the box's scroll).
+function toTop() {
+  const box = $("tasks").querySelector(".scroll");
+  if (box) box.scrollTop = 0;
+}
 $("tasks").addEventListener("change", e => {
   const f = e.target.dataset && e.target.dataset.filter;
   if (!f) return;
   work[f] = e.target.value;
   paintWork();
+  toTop();
 });
 // The open cards that still exist; the saved list drops the others.
 function keepKnown(open, names, key) {
@@ -1193,6 +1209,7 @@ $("hero").addEventListener("click", e => {
   if (!b) return;
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
+  toTop();
   const calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
   // The sticky top bar would cover the tab strip: stop below it. Measured
   // each time, since the bar wraps on a phone and grows by the notch inset.

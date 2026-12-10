@@ -6,6 +6,10 @@
 
 - The hub and every machine show their atr release on every front end (#418). One rule (`src/versions.rs`) decides whether a host is on the hub's release: the release numbers match (a build note does not count), and a host that never said its version is unknown, not behind. Hub dashboard: the hub's release in the top bar beside the title, a line under the headline (`all hosts on 0.1.82`, or `1 host not on 0.1.82 · 1 unknown` with the hosts listed behind a click), each machine's release on its compact card (without the build note) and again on the opened card. `/hub.json` adds `versions`, the hub's `/status` adds `hub_versions` (also read by `atr status`, which prints `hub versions: …`), and Telegram/Slack `/hosts` says `Versions: hub atr … · …` on a hub and `This host: atr … · hub atr …` elsewhere.
 
+### Changed
+
+- Hub dashboard: the Work box keeps one height (#403). A long tab (200 failed tasks in 30 days) no longer pushes the rest of the page down: the box is about two thirds of the window high (at least 320 px; taller on a phone, where the tabs and filters wrap), the tabs and filters stay at its top, the rows scroll inside it under a sticky header row, and a wide table scrolls sideways only inside the box. The 10 s refresh keeps the place in the list; another tab or filter starts at the top. A headless Chrome test checks this at 360 and 1280 px.
+
 ## v0.1.82 (2026-12-10)
 
 ### Changed
