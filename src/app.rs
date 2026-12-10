@@ -1265,7 +1265,7 @@ async fn prepare_serve(
         }
     }
     crate::opencode_cfg::apply_ollama_keep_alive(&cfg);
-    crate::util::write_pid(&cfg)?;
+    crate::util::write_pid_for(&cfg, &shared.config_path)?;
     let _ = shared.db.register_owner(crate::owner::KIND_SERVE);
     if cfg.shadow.enabled {
         crate::shadow::validate_github_cli(&cfg.github.cli)?;
@@ -1570,18 +1570,50 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+/// Reload on SIGHUP, and also when the config file changes on disk (checked
+/// every few seconds), so an edit whose SIGHUP missed this daemon still lands (#425).
 async fn sighup_loop(shared: Arc<Shared>) {
-    let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
-        tracing::warn!("SIGHUP handler unavailable; continuing without SIGHUP reload");
-        std::future::pending::<()>().await;
-        return;
+    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(h) => Some(h),
+        Err(_) => {
+            tracing::warn!("SIGHUP handler unavailable; continuing without SIGHUP reload");
+            None
+        }
     };
-    while hup.recv().await.is_some() {
+    let mut seen = config_stamp(&shared.config_path);
+    let mut tick = tokio::time::interval(CONFIG_WATCH_EVERY);
+    loop {
+        let signalled = tokio::select! {
+            r = async {
+                match hup.as_mut() {
+                    Some(h) => h.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => r.is_some(),
+            _ = tick.tick() => false,
+        };
+        let now = config_stamp(&shared.config_path);
+        if !signalled && (now == seen || now.is_none()) {
+            continue;
+        }
+        seen = now;
+        let why = if signalled {
+            "SIGHUP"
+        } else {
+            "config file changed"
+        };
         match shared.reload() {
-            Ok(_) => tracing::info!("SIGHUP: config reloaded"),
-            Err(e) => tracing::error!("SIGHUP reload failed: {e:#}"),
+            Ok(_) => tracing::info!("{why}: config reloaded"),
+            Err(e) => tracing::error!("{why}: reload failed: {e:#}"),
         }
     }
+}
+
+const CONFIG_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn config_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 pub async fn doctor(config: &Config) -> (bool, Vec<VersionCheck>) {
