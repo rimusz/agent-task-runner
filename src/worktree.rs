@@ -86,6 +86,89 @@ pub fn record_proof_start(repo: &Path, key: &str, sha: &str) -> Result<()> {
     git_ok(repo, &["update-ref", &proof_start_ref(key), sha])
 }
 
+/// The start note of a proof lane that got its kept tree back (#404).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptStart {
+    /// An earlier start wrote the note; it stays.
+    Noted(String),
+    /// There was no note; it is written now. `at_head` is false when the
+    /// pull request moved on since the tree was made: the note is then the
+    /// older head the tree holds.
+    Recorded { sha: String, at_head: bool },
+    /// No note, and none can be worked out: `protect_tests` compares with
+    /// the base branch. The text says why.
+    Base(String),
+}
+
+/// Make sure a proof lane on a kept tree (a pool slot it held before, its own
+/// tree from an earlier turn) has `refs/atr/proof-start/<key>`, as a fresh
+/// tree at the pull request head gets one. Without it `protect_tests` diffs
+/// against the base branch and blames every test file the pull request
+/// itself changes (#404).
+///
+/// The note is the commit the tree started at: the newest commit the tree
+/// shares with `pr_head`. That is `pr_head` itself while the pull request has
+/// not moved, else the older head the tree was made at. A tree that holds
+/// none of the pull request (it started at the base branch) gets no note.
+pub fn proof_start_on_kept_tree(
+    repo: &Path,
+    wt: &Path,
+    key: &str,
+    pr_head: &str,
+    base: &str,
+) -> KeptStart {
+    if let Some(sha) = proof_start(repo, key) {
+        return KeptStart::Noted(sha);
+    }
+    let Some(head) = resolve_commit(wt, "HEAD") else {
+        return KeptStart::Base("the kept tree has no HEAD commit".into());
+    };
+    let short = |s: &str| s.chars().take(12).collect::<String>();
+    let Some(shared) = merge_base(wt, &head, pr_head) else {
+        return KeptStart::Base(format!(
+            "the kept tree at {} shares no history with the pull request head {}",
+            short(&head),
+            short(pr_head)
+        ));
+    };
+    if shared != pr_head {
+        let mut bases = vec![base.to_string()];
+        if !base.starts_with("origin/") {
+            bases.push(format!("origin/{base}"));
+        }
+        let on_base = bases
+            .iter()
+            .any(|b| resolve_commit(repo, b).is_some() && is_merged_into(repo, &shared, b));
+        if on_base {
+            return KeptStart::Base(format!(
+                "the kept tree at {} holds none of the pull request (head {}): it started at the base branch",
+                short(&head),
+                short(pr_head)
+            ));
+        }
+    }
+    match record_proof_start(repo, key, &shared) {
+        Ok(()) => KeptStart::Recorded {
+            at_head: shared == pr_head,
+            sha: shared,
+        },
+        Err(e) => KeptStart::Base(format!("could not record the start commit: {e:#}")),
+    }
+}
+
+fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
+    let out = capture_git()
+        .args(["merge-base", a, b])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
 /// Move a kept read-only tree (a review lane, #356) to `head`: drop what an
 /// earlier run left in it and check out that commit. Ignored files (build
 /// caches) stay. Never used on a tree that may hold work to deliver.
