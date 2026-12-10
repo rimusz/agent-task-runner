@@ -1177,6 +1177,16 @@ github = "example/other-repo"
     let t2 = worker.db.get_task("app-2").unwrap().unwrap();
     assert!(left_to_hub(&cfg, Event::NeedsAttention, body, Some(&t1)));
     assert!(!left_to_hub(&cfg, Event::Failed, body, Some(&t1)));
+    // A wall-clock cap that parks the task takes the same decision.
+    let park = crate::scheduler::cap_exhausted_text(
+        "app-1",
+        2,
+        2,
+        "not overflowing; marking needs_attention",
+    );
+    assert!(left_to_hub(&cfg, Event::CapReached, &park, Some(&t1)));
+    let resume = "cap reached app-1, resuming same session (1/2)";
+    assert!(!left_to_hub(&cfg, Event::CapReached, resume, Some(&t1)));
     assert!(!left_to_hub(
         &cfg,
         Event::NeedsAttention,

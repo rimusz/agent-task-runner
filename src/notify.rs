@@ -429,7 +429,7 @@ pub fn task_needs_attention_owner(
     body: &str,
     task: &Task,
 ) -> Option<String> {
-    if event != Event::NeedsAttention || is_human_class(cfg, body) {
+    if !is_attention(event, body) || is_human_class(cfg, body) {
         return None;
     }
     cfg.task_owner(task)

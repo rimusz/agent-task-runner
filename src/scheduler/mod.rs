@@ -94,8 +94,8 @@ pub(super) fn notify_run(
         snap.key = task.key.clone();
     }
     snap.shadow = task.shadow;
-    if event == notify::Event::NeedsAttention {
-        // #424: the views that read this task later name the same class.
+    if notify::is_attention(event, body) {
+        // #424 (a cap park too): the views that read this task later name the same class.
         notify::record_class(&shared.db, &snap.key, body);
     }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
