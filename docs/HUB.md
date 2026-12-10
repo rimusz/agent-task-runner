@@ -467,7 +467,7 @@ All lanes are recorded before any failure is handled, so one lane passing in the
 
 ## End wake
 
-Exactly one Tincan ping per issue, to `[hub] notify_agent` (no default: when it and the repo's `notify_agent` are empty, no wake is sent) or, when the issue's `[[repo]]` sets `notify_agent`, to that agent, through the existing `[notify.tincan]` binary/timeout/scrubbing. A review cycle goes to the pull request author's agent instead (`[hub.author_agents]`, see [Review lanes](#review-lanes)):
+Exactly one Tincan ping per issue, to `[hub] notify_agent` (no default: when it and the repo's `notify_agent` are empty, no wake is sent; the wake is recorded as pending, then given up after the retry attempts, never as sent) or, when the issue's `[[repo]]` sets `notify_agent`, to that agent, through the existing `[notify.tincan]` binary/timeout/scrubbing. A review cycle goes to the pull request author's agent instead (`[hub.author_agents]`, see [Review lanes](#review-lanes)):
 
 - when every lane has passed (a proof issue only once both the iOS and Android rows exist and both have passed), or
 - when every lane has ended and at least one proof lane is `not_proven` (#362): verdict `not_proven`, urgent like a failure. It waits for the other lane, as a pass does; a final failure or an expiry does not wait. Or

@@ -384,11 +384,7 @@ impl Actions for RealActions {
     }
 
     fn wake(&self, agent: &str, message: &str, urgent: bool) -> Result<()> {
-        if agent.trim().is_empty() {
-            // No `[hub] notify_agent` (and none for the repo): nobody to wake.
-            tracing::info!("hub: no notify agent set; wake not sent");
-            return Ok(());
-        }
+        // An empty agent is an error here too (`no tincan agent to wake`).
         crate::tincan::send_message(&self.cfg, agent, message, urgent)
     }
 

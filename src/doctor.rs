@@ -444,8 +444,6 @@ pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db
     );
 }
 
-/// GitHub tasks whose labels say coding but whose stored output is `reply`
-/// (#301): created before #299, when a comment follow-up reset the output.
 /// `[proof]`: a host that runs proof lanes but names no app repo gives no
 /// lane the loop-flow scope or the standing approval note. Said once, so an
 /// upgrade from a build that had them built in is visible.
@@ -504,6 +502,8 @@ fn proof_app_check(checks: &mut Vec<Check>, cfg: &Config) {
     }
 }
 
+/// GitHub tasks whose labels say coding but whose stored output is `reply`
+/// (#301): created before #299, when a comment follow-up reset the output.
 fn coding_output_check(checks: &mut Vec<Check>, cfg: &Config) {
     if !cfg.state_db.exists() {
         return;
@@ -4818,6 +4818,20 @@ window = "00:00-00:01"
         let m1 = checks.iter().find(|c| c.name == "hub slots m1").unwrap();
         assert_eq!(m1.status, Status::Warn);
         assert!(m1.detail.contains("no host.slots"), "{}", m1.detail);
+    }
+
+    #[test]
+    fn hub_check_warns_when_no_notify_agent_is_set() {
+        let warn = |cfg: &Config| {
+            let mut checks = Vec::new();
+            hub_check(&mut checks, cfg, &|_| anyhow::bail!("refused"));
+            checks
+                .iter()
+                .find(|c| c.name == "hub notify agent")
+                .map(|c| c.status)
+        };
+        assert_eq!(warn(&hub_cfg("")), Some(Status::Warn));
+        assert_eq!(warn(&hub_cfg("notify_agent = \"ops\"")), None);
     }
 
     #[test]

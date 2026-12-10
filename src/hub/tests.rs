@@ -1645,6 +1645,36 @@ fn repo_notify_agent_is_parsed_and_validated() {
 }
 
 #[test]
+fn no_notify_agent_sends_no_wake_and_never_records_it_as_sent() {
+    let r = rig("notify_agent = \"\"");
+    assert_eq!(r.cfg.hub_notify_agent(REPO), "");
+    r.gh.issue(REPO, 16, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("app-repo-16", 16, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    let first = r.db.hub_wake(REPO, 16).unwrap();
+    assert!(
+        matches!(&first, Some((s, _)) if s == "pending"),
+        "{first:?}"
+    );
+    for _ in 0..5 {
+        r.hub().outcome_tick().unwrap();
+    }
+    assert_eq!(
+        r.db.hub_wake(REPO, 16).unwrap(),
+        Some(("gave_up".to_string(), WAKE_ATTEMPTS))
+    );
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_failed_wake_is_retried_a_bounded_number_of_times() {
     let r = rig("");
     r.gh.issue(REPO, 15, &["atr:code"]);
