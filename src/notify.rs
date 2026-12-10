@@ -26,6 +26,10 @@ pub enum Event {
     CacheMiss,
     /// The agent is blocked on a human (permission prompt, question). Once per wait.
     WaitingForInput,
+    /// A worker following the hub (`[upgrade] follow_hub`) upgraded itself (#418).
+    UpgradeDone,
+    /// A worker's follow-the-hub upgrade failed and was rolled back (#418).
+    UpgradeFailed,
 }
 
 impl Event {
@@ -48,6 +52,8 @@ impl Event {
         Event::CapReached,
         Event::CacheMiss,
         Event::WaitingForInput,
+        Event::UpgradeDone,
+        Event::UpgradeFailed,
     ];
 
     /// True for opt-in events excluded from Telegram's default empty list.
@@ -75,6 +81,8 @@ impl Event {
             Event::CapReached => "cap_reached",
             Event::CacheMiss => "cache_miss",
             Event::WaitingForInput => "waiting_for_input",
+            Event::UpgradeDone => "upgrade_done",
+            Event::UpgradeFailed => "upgrade_failed",
         }
     }
 
@@ -102,6 +110,8 @@ impl Event {
             "cap_reached" => Ok(Event::CapReached),
             "cache_miss" => Ok(Event::CacheMiss),
             "waiting_for_input" => Ok(Event::WaitingForInput),
+            "upgrade_done" => Ok(Event::UpgradeDone),
+            "upgrade_failed" => Ok(Event::UpgradeFailed),
             other => bail!(
                 "unknown {field} value {other:?}; expected one of: {}",
                 Event::ALL
@@ -125,6 +135,8 @@ pub const TINCAN_DEFAULT_EVENTS: &[Event] = &[
     Event::Held,
     Event::Cancelled,
     Event::WaitingForInput,
+    Event::UpgradeDone,
+    Event::UpgradeFailed,
 ];
 
 pub fn default_tincan_event_names() -> Vec<String> {
@@ -181,7 +193,11 @@ pub fn alerts_allow(
         crate::config::TelegramAlerts::Failures => {
             matches!(
                 event,
-                Event::Failed | Event::NeedsAttention | Event::Held | Event::WaitingForInput
+                Event::Failed
+                    | Event::NeedsAttention
+                    | Event::Held
+                    | Event::WaitingForInput
+                    | Event::UpgradeFailed
             ) || (event == Event::CapReached && is_terminal_failure)
         }
     }
@@ -460,7 +476,12 @@ mod tests {
         );
         assert_eq!(Event::parse("verify_retry").unwrap(), Event::VerifyRetry);
         assert_eq!(Event::parse("cache_miss").unwrap(), Event::CacheMiss);
-        assert_eq!(Event::ALL.len(), 18);
+        assert_eq!(Event::ALL.len(), 20);
+        assert_eq!(Event::parse("upgrade_done").unwrap(), Event::UpgradeDone);
+        assert_eq!(
+            Event::parse("upgrade_failed").unwrap(),
+            Event::UpgradeFailed
+        );
         assert_eq!(
             Event::parse("waiting_for_input").unwrap(),
             Event::WaitingForInput

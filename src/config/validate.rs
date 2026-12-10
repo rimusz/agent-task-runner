@@ -154,6 +154,7 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawRepo>(),
         introspect::fields::<RawPreset>(),
         introspect::fields::<RawUpdate>(),
+        introspect::fields::<RawUpgrade>(),
         introspect::fields::<RawNotify>(),
         introspect::fields::<RawTincan>(),
         introspect::fields::<RawRetry>(),
