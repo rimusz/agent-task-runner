@@ -38,6 +38,7 @@ pub struct AlertContext {
     pub tests_changed: Vec<(String, Option<(u64, u64)>)>,
     pub failed_check: Option<(String, i64, Option<String>)>,
     pub last_exit_code: Option<i64>,
+    pub sent_back_to: Option<String>,
 }
 
 pub fn short_hostname() -> String {
@@ -220,6 +221,22 @@ pub fn build_task_alert(
         .and_then(nonempty)
         .unwrap_or(&task.key)
         .to_string();
+    let sent_back_to = if event == Event::NeedsAttention {
+        let class = if raw_body.contains("tests_modified") || !tests_changed.is_empty() {
+            "tests_modified"
+        } else if task.result_text.contains("run wall-clock cap exceeded") {
+            "cap_exhausted"
+        } else {
+            crate::notify::needs_attention_class(raw_body)
+        };
+        if crate::notify::is_human_class(cfg, class) {
+            None
+        } else {
+            cfg.task_owner(task)
+        }
+    } else {
+        None
+    };
     let ctx = AlertContext {
         task_key: task.key.clone(),
         chain_key,
@@ -244,6 +261,7 @@ pub fn build_task_alert(
         tests_changed,
         failed_check,
         last_exit_code: last_run.and_then(|r| r.exit_code),
+        sent_back_to,
     };
     render_card(&ctx)
 }
@@ -268,7 +286,52 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         Event::Failed | Event::NeedsAttention | Event::Held
     ) || cap_exhausted;
 
+    let owner_back = ctx
+        .sent_back_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let (state_key, header) = match ctx.event {
+        Event::NeedsAttention if owner_back.is_some() => {
+            let owner = owner_back.unwrap();
+            let (state_key, what) = if tests_mod {
+                (
+                    "needs_attention:tests_modified",
+                    "agent changed existing tests",
+                )
+            } else if cap_exhausted {
+                ("needs_attention:cap_exhausted", "hit the run time cap")
+            } else if ctx.raw_body.contains("verify failed") {
+                ("needs_attention:verify_failed", "checks failed")
+            } else if ctx.raw_body.contains("(review)") {
+                ("needs_attention:review", "review hit the round limit")
+            } else if ctx.raw_body.trim_start().starts_with("NO-OP") {
+                ("needs_attention:no_op", "agent made no changes")
+            } else if ctx.raw_body.contains("check-only") {
+                (
+                    "needs_attention:check_only_modified",
+                    "check-only run modified files",
+                )
+            } else if ctx.raw_body.contains(crate::hub::NOTHING_DELIVERED)
+                || ctx.result_text.contains(crate::hub::NOTHING_DELIVERED)
+            {
+                ("needs_attention:nothing_delivered", "nothing delivered")
+            } else {
+                ("needs_attention", "needs attention")
+            };
+            let tries = match ctx.attempt {
+                Some(n) => match ctx.max_attempts {
+                    Some(m) if m > 0 => format!(" (try {n}/{m})"),
+                    _ if n > 1 => format!(" (try {n})"),
+                    _ => String::new(),
+                },
+                None => String::new(),
+            };
+            (
+                state_key.to_string(),
+                format!("↩️ {key} sent back to {owner}: {what}{tries}"),
+            )
+        }
         Event::NeedsAttention if tests_mod => (
             "needs_attention:tests_modified".to_string(),
             format!("✋ {key}: Waiting for your OK: the agent changed existing tests"),
@@ -604,6 +667,7 @@ mod tests {
             tests_changed: Vec::new(),
             failed_check: None,
             last_exit_code: None,
+            sent_back_to: None,
         }
     }
 
@@ -723,5 +787,65 @@ mod tests {
             .text
             .contains("PR #99 https://github.com/acme/app/pull/99"));
         assert!((3..=6).contains(&fin_card.text.lines().count()));
+    }
+
+    #[test]
+    fn a_card_sent_back_to_the_repo_owner_does_not_address_the_reader() {
+        let mut ctx = base_ctx(Event::NeedsAttention);
+        ctx.task_key = "app-42".into();
+        ctx.raw_body = format!(
+            "needs_attention app-42 ({}: 1 unpushed commit)",
+            crate::hub::NOTHING_DELIVERED
+        );
+        ctx.result_text = ctx.raw_body.clone();
+        ctx.attempt = Some(2);
+        ctx.max_attempts = Some(4);
+        ctx.sent_back_to = Some("owner-a".into());
+        let card = render_card(&ctx);
+        let first = card.text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            "↩️ app-42 sent back to owner-a: nothing delivered (try 2/4)"
+        );
+        assert!(!card.text.contains('✋'), "{}", card.text);
+        assert!(
+            !card
+                .text
+                .to_ascii_lowercase()
+                .contains("needs your attention"),
+            "{}",
+            card.text
+        );
+        assert!(
+            !card
+                .text
+                .to_ascii_lowercase()
+                .contains("waiting for your ok"),
+            "{}",
+            card.text
+        );
+
+        let mut tests_ctx = base_ctx(Event::NeedsAttention);
+        tests_ctx.raw_body = "needs_attention termo-fix-170 (tests_modified)".into();
+        tests_ctx.tests_changed = vec![("tests/login.rs".into(), Some((3, 1)))];
+        tests_ctx.attempt = Some(1);
+        tests_ctx.max_attempts = Some(3);
+        tests_ctx.sent_back_to = Some("owner-a".into());
+        let tests_card = render_card(&tests_ctx);
+        assert_eq!(
+            tests_card.text.lines().next().unwrap(),
+            "↩️ termo-fix-170 sent back to owner-a: agent changed existing tests (try 1/3)"
+        );
+        assert!(!tests_card.text.contains('✋'), "{}", tests_card.text);
+
+        // Human class or unowned repo keeps the reader-addressed card.
+        ctx.sent_back_to = None;
+        let human = render_card(&ctx);
+        assert!(human.text.starts_with('✋'), "{}", human.text);
+        assert!(
+            human.text.contains("Needs your attention"),
+            "{}",
+            human.text
+        );
     }
 }

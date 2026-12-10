@@ -864,7 +864,9 @@ A `[[repo]]` with no `label` inherits `[github] label`; if both are empty it use
 Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`,
 `lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
 `notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
-issues of this repo; empty = `[hub] notify_agent`).
+issues of this repo; empty = `[hub] notify_agent`),
+`owner` (optional Tincan agent that gets this repo's `needs_attention` tasks;
+empty = off, they stay on the usual route).
 
 ```bash
 atr repos list
@@ -1805,6 +1807,12 @@ you rely on the sink. If the mesh identity lives in a named file such as
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#7b-tincan-notify).
 
 ```toml
+[notify]
+# needs_attention classes that stay on the human route (empty by default):
+# tests_modified, cap_exhausted, verify_failed, review, no_op,
+# check_only_modified, nothing_delivered, other
+human_classes = []
+
 [notify.tincan]
 enabled = true                 # default is false; true turns the sink on
 bin = "tincan"                 # PATH name or absolute path
@@ -1820,7 +1828,15 @@ urgent = false                 # --urgent on failed / needs_attention / cap_reac
 notify_agent = "nixer"         # first matching task label wins (case-insensitive)
 ```
 
-Owner for one event: a task-level owner if the task carries one, else the
+Owner for one event: for `needs_attention` of a repo with `[[repo]] owner` whose
+class is not listed in `[notify] human_classes`, the ping goes to `owner` (with
+`owner=` and `class=`), and the task reads `sent back to <owner>` in
+`atr status`, Telegram, and the hub dashboard instead of addressing a human.
+When a worker reports to a hub (`[hub_report] hub_url`), it leaves that ping
+to the hub, which forwards it once over `[notify.tincan]`. An owner resolves
+the task with the existing CLI commands (`atr retry <key>`, `atr cancel <key>`,
+or `atr tasks rm <key>`), which takes it out of the sent-back count.
+Otherwise: a task-level owner if the task carries one, else the
 first `[labels.<name>] notify_agent` in the task's label list, else
 `default_agent`. One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
 `--about <request-id>` is added when the task came from a Tincan request

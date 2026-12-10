@@ -499,11 +499,49 @@ fn group_items(groups: &Value, bucket: Bucket) -> &[Value] {
         .unwrap_or(&[])
 }
 
+pub fn sent_back_to(t: &Value) -> Option<&str> {
+    t.get("sent_back_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn sent_back_counts(items: &[Value]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for item in items {
+        if let Some(owner) = sent_back_to(item) {
+            *counts.entry(owner.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+pub fn format_sent_back_summary(counts: &[(String, usize)]) -> String {
+    if counts.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(owner, n)| format!("{owner} ({n})"))
+        .collect();
+    format!("sent back to {}", parts.join(", "))
+}
+
 fn section_header(label: &str, total: usize, shown: usize) -> String {
     if shown < total {
         format!("{label} ({total}, showing {shown})\n")
     } else {
         format!("{label} ({total})\n")
+    }
+}
+
+fn failing_section_header(label: &str, items: &[Value], shown: usize) -> String {
+    let base = section_header(label, items.len(), shown);
+    let sb = format_sent_back_summary(&sent_back_counts(items));
+    if sb.is_empty() {
+        base
+    } else {
+        format!("{} · {sb}\n", base.trim_end_matches('\n'))
     }
 }
 
@@ -575,7 +613,24 @@ fn done_status_cell(t: &Value) -> String {
 fn cli_row(bucket: Bucket, t: &Value) -> Vec<String> {
     let key = cell(t, "key");
     let repo = cell(t, "repo");
-    let status = if is_check_only(t) && bucket != Bucket::Done {
+    let status = if bucket == Bucket::Failing {
+        if let Some(owner) = sent_back_to(t) {
+            if is_check_only(t) {
+                format!("sent back to {owner} check-only")
+            } else {
+                format!("sent back to {owner}")
+            }
+        } else if is_check_only(t) {
+            let s = cell(t, "status");
+            if s == "-" {
+                "check-only".into()
+            } else {
+                format!("{s} check-only")
+            }
+        } else {
+            cell(t, "status")
+        }
+    } else if is_check_only(t) && bucket != Bucket::Done {
         let s = cell(t, "status");
         if s == "-" {
             "check-only".into()
@@ -674,7 +729,12 @@ pub fn format_cli_task_sections(groups: &Value, filter: GroupFilter, caps: Caps)
         }
         let cap = caps.for_bucket(bucket);
         let shown = items.len().min(cap);
-        out.push_str(&section_header(bucket.cli_label(), items.len(), shown));
+        let header = if bucket == Bucket::Failing {
+            failing_section_header(bucket.cli_label(), items, shown)
+        } else {
+            section_header(bucket.cli_label(), items.len(), shown)
+        };
+        out.push_str(&header);
         let rows: Vec<Vec<String>> = items
             .iter()
             .take(shown)
@@ -716,10 +776,15 @@ fn telegram_bullet(bucket: Bucket, t: &Value) -> String {
     let stall = stall_note(t);
     match bucket {
         Bucket::Failing => {
-            let status = if is_check_only(t) {
-                format!("{} check-only", cell(t, "status"))
+            let base = if let Some(owner) = sent_back_to(t) {
+                format!("sent back to {owner}")
             } else {
                 cell(t, "status")
+            };
+            let status = if is_check_only(t) {
+                format!("{base} check-only")
+            } else {
+                base
             };
             let why = first_line(&json_text(t, "why"), 80);
             if why.is_empty() {
@@ -798,7 +863,12 @@ fn render_telegram_sections(
         }
         let cap = caps.for_bucket(bucket);
         let shown = items.len().min(cap);
-        out.push_str(&section_header(bucket.telegram_label(), items.len(), shown));
+        let header = if bucket == Bucket::Failing {
+            failing_section_header(bucket.telegram_label(), items, shown)
+        } else {
+            section_header(bucket.telegram_label(), items.len(), shown)
+        };
+        out.push_str(&header);
         for t in items.iter().take(shown) {
             out.push_str(&telegram_bullet(bucket, t));
         }
@@ -1184,5 +1254,47 @@ mod tests {
         assert_eq!(filtered["failing"], json!([]));
         assert_eq!(filtered["running"][0]["key"], "r");
         assert!(filtered.get("other").is_none());
+    }
+
+    #[test]
+    fn failing_rows_sent_back_to_an_owner_say_so_and_are_counted() {
+        let groups = json!({
+            "failing": [
+                {"key": "a-1", "repo": "a", "status": "needs_attention", "sent_back_to": "owner-a", "provider": "claude", "why": "verify failed"},
+                {"key": "a-2", "repo": "a", "status": "needs_attention", "sent_back_to": "owner-a", "provider": "claude", "why": "check-only", "check_only": true},
+                {"key": "b-3", "repo": "b", "status": "needs_attention", "sent_back_to": "owner-b", "provider": "claude", "why": "NO-OP"},
+                {"key": "h-4", "repo": "a", "status": "needs_attention", "provider": "claude", "why": "tests_modified"}
+            ],
+            "running": [],
+            "waiting": [],
+            "done": []
+        });
+        let cli = format_cli_task_sections(&groups, GroupFilter::all(), cli_caps(false, None));
+        assert!(
+            cli.contains("failing (4) · sent back to owner-a (2), owner-b (1)\n"),
+            "{cli}"
+        );
+        assert!(cli.contains("sent back to owner-a  "), "{cli}");
+        assert!(cli.contains("sent back to owner-a check-only"), "{cli}");
+        assert!(cli.contains("sent back to owner-b"), "{cli}");
+        assert!(cli.contains("needs_attention"), "{cli}");
+
+        let tg = format_telegram_task_sections(&groups, 3500);
+        assert!(
+            tg.contains("Failing (4) · sent back to owner-a (2), owner-b (1)\n"),
+            "{tg}"
+        );
+        assert!(
+            tg.contains("• a-1 — sent back to owner-a, verify failed\n"),
+            "{tg}"
+        );
+        assert!(
+            tg.contains("• a-2 — sent back to owner-a check-only, check-only\n"),
+            "{tg}"
+        );
+        assert!(
+            tg.contains("• h-4 — needs_attention, tests_modified\n"),
+            "{tg}"
+        );
     }
 }

@@ -1162,3 +1162,119 @@ providers = ["claude"]
     assert!(card(&v, "m1")["lists"].is_null());
     assert_eq!(v["overall"]["level"], "ok");
 }
+
+#[test]
+fn needs_attention_sent_back_to_the_repo_owner_is_counted_per_owner() {
+    let mut t1 = task("app-1", 1, "needs_attention", "2026-12-03T11:00:00Z");
+    t1["repo"] = json!("app");
+    t1["why"] = json!("1 unpushed commit, no PR");
+    let mut t2 = task("app-2", 2, "needs_attention", "2026-12-03T11:01:00Z");
+    t2["repo"] = json!("app");
+    t2["why"] = json!("verify failed");
+    let mut t3 = task("other-3", 3, "needs_attention", "2026-12-03T11:02:00Z");
+    t3["repo"] = json!("other");
+    t3["why"] = json!("NO-OP");
+
+    let extra = r#"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "acme/app"
+owner = "owner-a"
+[[repo]]
+name = "other"
+path = "/tmp/other"
+github = "acme/other"
+owner = "owner-b"
+"#;
+    let v = Fix::new(extra)
+        .snap("mini", up(status(vec![t1, t2, t3]), 2))
+        .snap("m1", up(status(vec![]), 2))
+        .build();
+
+    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+    assert_eq!(v["overall"]["headline"], "All good", "{}", v["overall"]);
+    assert!(
+        v["overall"]["problems"].as_array().unwrap().is_empty(),
+        "{}",
+        v["overall"]
+    );
+    assert_eq!(
+        v["overall"]["sent_back"],
+        json!({"owner-a": 2, "owner-b": 1})
+    );
+    let summary = v["overall"]["summary"].as_str().unwrap();
+    assert!(
+        summary.ends_with("0 stuck · sent back to owner-a (2), owner-b (1)"),
+        "{summary}"
+    );
+    let stuck = rows(&v, "stuck");
+    assert_eq!(stuck.len(), 3);
+    assert_eq!(
+        stuck.iter().find(|r| r["what"] == "app #1").unwrap()["reason"],
+        "sent back to owner-a: 1 unpushed commit, no PR"
+    );
+    assert_eq!(
+        stuck.iter().find(|r| r["what"] == "app #1").unwrap()["sent_back_to"],
+        "owner-a"
+    );
+    assert_eq!(
+        stuck.iter().find(|r| r["what"] == "other #3").unwrap()["reason"],
+        "sent back to owner-b: NO-OP"
+    );
+}
+
+#[test]
+fn a_human_class_stays_stuck_and_a_worker_owner_is_used_when_the_hub_has_none() {
+    let mut human = task("app-1", 1, "needs_attention", "2026-12-03T11:00:00Z");
+    human["repo"] = json!("app");
+    human["attention_class"] = json!("tests_modified");
+    human["why"] = json!("checks pass only with test edits");
+    human["sent_back_to"] = json!("owner-a");
+
+    let mut worker_owned = task("ext-2", 2, "needs_attention", "2026-12-03T11:01:00Z");
+    worker_owned["repo"] = json!("ext");
+    worker_owned["why"] = json!("verify failed");
+    worker_owned["sent_back_to"] = json!("owner-c");
+
+    let extra = r#"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "acme/app"
+owner = "owner-a"
+"#;
+    let v = Fix::new(extra)
+        .snap("mini", up(status(vec![human, worker_owned]), 2))
+        .snap("m1", up(status(vec![]), 2))
+        .build();
+
+    assert_eq!(
+        v["overall"]["headline"], "Needs attention",
+        "{}",
+        v["overall"]
+    );
+    assert_eq!(
+        v["overall"]["problems"][0]["text"], "1 task is stuck",
+        "{}",
+        v["overall"]
+    );
+    assert_eq!(v["overall"]["sent_back"], json!({"owner-c": 1}));
+    let summary = v["overall"]["summary"].as_str().unwrap();
+    assert!(
+        summary.ends_with("1 stuck · sent back to owner-c (1)"),
+        "{summary}"
+    );
+    let stuck = rows(&v, "stuck");
+    let h_row = stuck.iter().find(|r| r["what"] == "app #1").unwrap();
+    assert_eq!(
+        h_row["reason"],
+        "needs you: checks pass only with test edits"
+    );
+    assert!(h_row.get("sent_back_to").is_none());
+    let w_row = stuck.iter().find(|r| r["what"] == "ext #2").unwrap();
+    assert_eq!(w_row["reason"], "sent back to owner-c: verify failed");
+    assert_eq!(w_row["sent_back_to"], "owner-c");
+}

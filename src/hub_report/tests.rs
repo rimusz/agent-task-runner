@@ -936,3 +936,171 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
     );
     assert!(back[1].ends_with("sent 0 kept event(s)"), "{logs}");
 }
+
+#[test]
+fn needs_attention_of_an_owned_repo_goes_to_the_owner_through_the_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let tincan_bin = dir.path().join("tincan");
+    let log_path = dir.path().join("tincan.log");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-tincan.sh"),
+        &tincan_bin,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&tincan_bin).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&tincan_bin, p).unwrap();
+    }
+
+    let repo_dir = dir.path().join("app");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let worker_dir = dir.path().join("worker");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let worker_cfg = crate::config::parse_config_toml(&format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+[host]
+enabled = false
+[hub_report]
+hub_url = "http://127.0.0.1:9999"
+worker = "worker-a"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "app"
+path = "{repo}"
+github = "acme/app"
+owner = "owner-a"
+"#,
+        d = worker_dir.display(),
+        repo = repo_dir.display(),
+    ))
+    .unwrap();
+    let worker = Shared::from_config(worker_dir.join("config.toml"), worker_cfg.clone()).unwrap();
+    let tgt = target(&worker_cfg).unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &worker_cfg, &tgt).unwrap();
+    rep.settle(&worker, boot.events.len(), &Ok(Value::Null));
+
+    // Seed an owned needs_attention task and verify worker-side notify gate.
+    worker
+        .db
+        .upsert_task("app-7", &repo_dir.display().to_string(), Some(7))
+        .unwrap();
+    worker.db.set_status("app-7", "needs_attention").unwrap();
+    worker
+        .db
+        .set_task_result("app-7", "verify failed: cargo test", "", None)
+        .unwrap();
+    crate::notify::note_attention_class(&worker.db, "app-7", "verify_failed");
+    let task_owned = worker.db.get_task("app-7").unwrap().unwrap();
+    assert!(crate::notify::left_to_hub(
+        &worker_cfg,
+        crate::notify::Event::NeedsAttention,
+        "needs_attention app-7 (verify failed)",
+        Some(&task_owned),
+    ));
+    assert!(!crate::notify::left_to_hub(
+        &worker_cfg,
+        crate::notify::Event::NeedsAttention,
+        "needs_attention app-7 (tests_modified)",
+        Some(&task_owned),
+    ));
+
+    let r = rep.step(&worker, &worker_cfg, &tgt).unwrap();
+    assert_eq!(r.events.len(), 1);
+    let ev = &r.events[0];
+    assert_eq!(ev.owner, "owner-a");
+    assert_eq!(ev.repo, "acme/app");
+    assert!(!ev.note.is_empty());
+    assert!(ev.note.len() <= MAX_NOTE_BYTES, "{}", ev.note.len());
+    assert!(ev.note.contains("app-7"), "{}", ev.note);
+    assert!(ev.note.contains("class=verify_failed"), "{}", ev.note);
+
+    // Hub receives the report and sends once via tincan; a duplicate report is deduped.
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub = shared_with(
+        &hub_dir,
+        &format!(
+            r#"
+[hub]
+enabled = true
+[[worker]]
+name = "worker-a"
+status_url = "http://127.0.0.1:1/status"
+[[worker]]
+name = "local-w"
+local = true
+[notify.tincan]
+enabled = true
+bin = "{bin}"
+default_agent = "fallback"
+[[repo]]
+name = "app"
+path = "{repo}"
+github = "acme/app"
+owner = "owner-hub"
+"#,
+            bin = tincan_bin.display(),
+            repo = repo_dir.display(),
+        ),
+    );
+    let reply = receive(&hub, r.clone());
+    assert_eq!(reply.code, 200);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if log_path.exists()
+            && std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .contains("owner-hub")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "tincan was not called");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let first_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(first_log.contains("ask\nowner-hub\n"), "{first_log}");
+    assert_eq!(first_log.matches("app-7").count(), 1, "{first_log}");
+
+    // Duplicate event with same (worker, task, at) is deduped.
+    let dup = receive(&hub, r);
+    assert_eq!(dup.code, 200);
+    std::thread::sleep(Duration::from_millis(100));
+    let after_dup = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(after_dup, first_log);
+
+    // Local worker report skips hub forwarding (local worker notifies directly).
+    let local_hub_cfg = hub.config.read().unwrap().clone();
+    let local_tgt = Target::Local {
+        worker: "local-w".into(),
+    };
+    let mut local_rep = Reporter::default();
+    let lboot = local_rep.step(&hub, &local_hub_cfg, &local_tgt).unwrap();
+    local_rep.settle(&hub, lboot.events.len(), &Ok(Value::Null));
+    hub.db
+        .upsert_task("app-9", &repo_dir.display().to_string(), Some(9))
+        .unwrap();
+    hub.db.set_status("app-9", "needs_attention").unwrap();
+    let lr = local_rep.step(&hub, &local_hub_cfg, &local_tgt).unwrap();
+    assert!(lr.events[0].owner.is_empty());
+    assert!(lr.events[0].note.is_empty());
+    let mut fake_local_ev = lr.clone();
+    fake_local_ev.events[0].owner = "owner-hub".into();
+    fake_local_ev.events[0].note = "should not send".into();
+    assert_eq!(receive(&hub, fake_local_ev).code, 200);
+    std::thread::sleep(Duration::from_millis(100));
+    let after_local = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(after_local, first_log);
+}

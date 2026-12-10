@@ -96,7 +96,7 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         tracing::debug!(event = event.as_str(), "tincan event filtered");
         return;
     }
-    let Some(agent) = route_agent(cfg, task) else {
+    let Some(agent) = route_event(cfg, event, body, task) else {
         tracing::debug!("tincan: no agent; skip");
         return;
     };
@@ -160,6 +160,60 @@ fn urgent_event(event: Event) -> bool {
         event,
         Event::Failed | Event::NeedsAttention | Event::CapReached
     )
+}
+
+/// Fire-and-forget plain text ping to one validated agent (used by the hub
+/// to forward a worker's `needs_attention` report to the repo owner).
+pub fn notify_text(cfg: &Config, agent: &str, message: &str, urgent: bool) {
+    if !cfg.notify.tincan.enabled {
+        return;
+    }
+    if !crate::notify::tincan_allows(&cfg.notify.tincan, Event::NeedsAttention) {
+        tracing::debug!("tincan needs_attention filtered; skip hub owner ping");
+        return;
+    }
+    let Ok(agent) = validate_agent("[[repo]] owner", agent) else {
+        return;
+    };
+    if agent.is_empty() {
+        return;
+    }
+    let cfg = cfg.clone();
+    let msg = redact_secrets(message);
+    let sent = notify_sender().try_send(Box::new(move || {
+        let ping = Ping {
+            bin: cfg.notify.tincan.bin.clone(),
+            agent,
+            about: None,
+            urgent: cfg.notify.tincan.urgent && urgent,
+            timeout: cfg.notify.tincan.timeout,
+            message: msg,
+            scrub: scrub_keys(&cfg),
+        };
+        if let Err(e) = deliver(&ping) {
+            warn_fail(&e);
+        }
+    }));
+    if let Err(e) = sent {
+        warn_fail(&format!("tincan notify dropped: {e}"));
+    }
+}
+
+/// Owning agent for an event: a `needs_attention` event on an owned repo goes
+/// back to `[[repo]] owner` unless its class is in `[notify] human_classes`.
+/// Otherwise falls back to [`route_agent`].
+pub fn route_event(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    task: Option<&TincanTask>,
+) -> Option<String> {
+    if let Some((owner, _)) =
+        crate::notify::needs_attention_owner(cfg, event, body, task.and_then(|t| t.repo.as_deref()))
+    {
+        return Some(owner);
+    }
+    route_agent(cfg, task)
 }
 
 /// Owning agent: task-level `notify_agent`, else first matching label, else
@@ -235,6 +289,12 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     let mut lines = vec![format!("atr {} {key}", event.as_str())];
     let mut fields: Vec<String> = vec![format!("task={key}"), format!("event={}", event.as_str())];
     if let Some(t) = task {
+        if let Some((owner, class)) =
+            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref())
+        {
+            fields.push(format!("owner={owner}"));
+            fields.push(format!("class={class}"));
+        }
         if !t.status.trim().is_empty() {
             fields.push(format!("status={}", t.status.trim()));
         }
@@ -1388,5 +1448,106 @@ default_agent = "nixer"
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    const OWNER_CFG: &str = r#"
+[notify.tincan]
+enabled = true
+default_agent = "owner-default"
+[[repo]]
+name = "app"
+path = "/tmp/acme-app"
+github = "acme/app"
+owner = " Owner-A "
+[[repo]]
+name = "plain"
+path = "/tmp/acme-plain"
+github = "acme/plain"
+"#;
+
+    fn repo_task(repo: &str) -> TincanTask {
+        TincanTask {
+            key: "app-7".into(),
+            repo: Some(repo.into()),
+            issue: Some(7),
+            status: "needs_attention".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn needs_attention_goes_back_to_the_repo_owner() {
+        let cfg = parse(OWNER_CFG);
+        let body = "verify failed: cargo test";
+        for repo in ["acme/app", "app", "/tmp/acme-app"] {
+            let t = repo_task(repo);
+            assert_eq!(
+                route_event(&cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
+                Some("owner-a"),
+                "{repo}"
+            );
+            let msg = format_message(&cfg, Event::NeedsAttention, body, Some(&t));
+            assert!(
+                msg.contains("owner=owner-a class=verify_failed"),
+                "{repo}: {msg}"
+            );
+            assert!(msg.contains("task=app-7"), "{msg}");
+        }
+        // Other events and other repos keep the usual route.
+        let t = repo_task("acme/app");
+        assert_eq!(
+            route_event(&cfg, Event::Failed, body, Some(&t)).as_deref(),
+            Some("owner-default")
+        );
+        assert!(!format_message(&cfg, Event::Failed, body, Some(&t)).contains("owner="));
+        let p = repo_task("acme/plain");
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, body, Some(&p)).as_deref(),
+            Some("owner-default")
+        );
+        assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&p)).contains("owner="));
+    }
+
+    #[test]
+    fn human_classes_stay_on_the_usual_route() {
+        let cfg = parse(&format!(
+            "{OWNER_CFG}\n[notify]\nhuman_classes = [\"Tests_Modified\", \"review\"]\n"
+        ));
+        let t = repo_task("acme/app");
+        for body in ["tests_modified: changed a test", "x (review) hit the limit"] {
+            assert_eq!(
+                route_event(&cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
+                Some("owner-default"),
+                "{body}"
+            );
+            assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&t)).contains("owner="));
+        }
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, "NO-OP: nothing", Some(&t)).as_deref(),
+            Some("owner-a")
+        );
+    }
+
+    #[test]
+    fn needs_attention_classes_and_bad_config() {
+        use crate::notify::needs_attention_class as c;
+        assert_eq!(c("tests_modified x"), "tests_modified");
+        assert_eq!(c("run wall-clock cap exceeded after 1h"), "cap_exhausted");
+        assert_eq!(c("verify failed"), "verify_failed");
+        assert_eq!(c("loop (review)"), "review");
+        assert_eq!(c("NO-OP: nothing"), "no_op");
+        assert_eq!(c("check-only run modified files"), "check_only_modified");
+        assert_eq!(
+            c(&format!("{}: 2 files", crate::hub::NOTHING_DELIVERED)),
+            "nothing_delivered"
+        );
+        assert_eq!(c("something else"), "other");
+        let base = "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n";
+        let load = |extra: &str| crate::config::parse_config_toml(&format!("{base}{extra}"));
+        assert!(load("[[repo]]\nname=\"a\"\npath=\"/tmp\"\nowner=\"a b\"\n").is_err());
+        assert!(load("[[repo]]\nname=\"a\"\npath=\"/tmp\"\nowner=\"a,b\"\n").is_err());
+        assert!(load("[notify]\nhuman_classes=[\"nope\"]\n").is_err());
+        let ok = load("[notify]\nhuman_classes=[\"review\"]\n").unwrap();
+        assert_eq!(ok.notify.human_classes, ["review"]);
     }
 }

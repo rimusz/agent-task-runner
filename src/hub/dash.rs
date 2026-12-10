@@ -437,6 +437,51 @@ struct Groups {
     done: Vec<Value>,
     /// Failed tasks older than `RECENT_HOURS`, left out of the main view.
     older_failed: usize,
+    /// `needs_attention` tasks handled by a repo owner, keyed by owner name.
+    sent_back: BTreeMap<String, usize>,
+}
+
+/// Resolve the repo owner for a remote worker's task row, using `cfg` first
+/// (respecting `human_classes` and matching `host_status.repos` github slugs)
+/// and falling back to the worker's own `sent_back_to`.
+pub(crate) fn remote_sent_back_to(
+    cfg: Option<&Config>,
+    host_status: &Value,
+    item: &Value,
+) -> Option<String> {
+    if s(item, "status") != "needs_attention" {
+        return None;
+    }
+    if let Some(cfg) = cfg {
+        let raw_cls = s(item, "attention_class");
+        let class = if !raw_cls.is_empty() {
+            raw_cls
+        } else {
+            crate::notify::needs_attention_class(s(item, "why"))
+        };
+        if crate::notify::is_human_class(cfg, class) {
+            return None;
+        }
+        let repo = s(item, "repo");
+        if let Some(owner) = cfg.repo_owner(repo) {
+            return Some(owner);
+        }
+        if !repo.is_empty() {
+            if let Some(repos) = host_status.get("repos").and_then(Value::as_array) {
+                for r in repos {
+                    let name = s(r, "name");
+                    let slug = s(r, "github");
+                    if name == repo || (!slug.is_empty() && slug == repo) {
+                        if let Some(owner) = cfg.repo_owner(slug) {
+                            return Some(owner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let wb = s(item, "sent_back_to");
+    (!wb.is_empty()).then(|| wb.to_string())
 }
 
 struct Problem {
@@ -544,14 +589,18 @@ pub fn build(i: &Input<'_>) -> Value {
             text: "New work is paused on the hub (resume with `atr resume` or /resume)".into(),
         });
     }
-    if !groups.stuck.is_empty() {
-        let n = groups.stuck.len();
+    let stuck_count = groups
+        .stuck
+        .iter()
+        .filter(|r| r.get("sent_back_to").is_none())
+        .count();
+    if stuck_count > 0 {
         problems.push(Problem {
             fail: false,
-            text: if n == 1 {
+            text: if stuck_count == 1 {
                 "1 task is stuck".into()
             } else {
-                format!("{n} tasks are stuck")
+                format!("{stuck_count} tasks are stuck")
             },
         });
     }
@@ -589,13 +638,25 @@ pub fn build(i: &Input<'_>) -> Value {
             format!(", {n} {text}")
         }
     };
+    let sent_back_list: Vec<(String, usize)> = groups
+        .sent_back
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let sent_back_summary = crate::status::format_sent_back_summary(&sent_back_list);
+    let sent_back_tail = if sent_back_summary.is_empty() {
+        String::new()
+    } else {
+        format!(" · {sent_back_summary}")
+    };
     let summary = format!(
-        "{up} of {expected} machines up{} · {} · {}{} · {}",
+        "{up} of {expected} machines up{} · {} · {}{} · {}{}",
         extra(limited, "limited"),
         count(groups.running.len(), "task running", "tasks running"),
         format_args!("{} waiting", groups.waiting.len() + groups.held.len()),
         extra(untaken.len(), "cannot be taken"),
-        format_args!("{} stuck", groups.stuck.len()),
+        format_args!("{stuck_count} stuck"),
+        sent_back_tail,
     );
     let sub = if all_down && !none {
         "No machine is answering the hub.".to_string()
@@ -637,6 +698,7 @@ pub fn build(i: &Input<'_>) -> Value {
             "level": level,
             "headline": headline,
             "summary": sub,
+            "sent_back": groups.sent_back,
             "problems": problems.iter().map(|p| json!({
                 "level": if p.fail { "fail" } else { "warn" },
                 "text": p.text,
@@ -987,6 +1049,7 @@ fn worker_rows(
                 .or_else(|| super::policy::task_time(t));
             let status = s(t, "status");
             let why = clip(s(t, "why"), 160);
+            let mut sent_back_owner: Option<String> = None;
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {
                 Bucket::Running => {
                     let since = t
@@ -1024,13 +1087,17 @@ fn worker_rows(
                         out.older_failed += 1;
                         continue;
                     }
-                    let lead = if status == "needs_attention" {
-                        "needs you"
+                    sent_back_owner = remote_sent_back_to(Some(i.cfg), st, t);
+                    let lead = if let Some(owner) = &sent_back_owner {
+                        *out.sent_back.entry(owner.clone()).or_insert(0) += 1;
+                        format!("sent back to {owner}")
+                    } else if status == "needs_attention" {
+                        "needs you".to_string()
                     } else {
-                        "failed"
+                        "failed".to_string()
                     };
                     let reason = if why.is_empty() {
-                        lead.to_string()
+                        lead
                     } else {
                         format!("{lead}: {why}")
                     };
@@ -1092,7 +1159,7 @@ fn worker_rows(
             } else {
                 (key.to_string(), what)
             };
-            group.push(json!({
+            let mut row = json!({
                 "id": format!("{machine}/{key}"),
                 "title": shown_title,
                 "what": shown_what,
@@ -1108,7 +1175,11 @@ fn worker_rows(
                     ("Why this provider", s(t, "route_reason").to_string()),
                     ("Last change", at.map(|a| when.stamp(a)).unwrap_or_default()),
                 ]),
-            }));
+            });
+            if let Some(owner) = sent_back_owner {
+                row["sent_back_to"] = json!(owner);
+            }
+            group.push(row);
         }
     }
 }

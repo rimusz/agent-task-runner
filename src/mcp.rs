@@ -789,6 +789,7 @@ async fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
 
 fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
     let cfg = shared.config.read().unwrap().clone();
+    let attention_classes = crate::notify::attention_classes(&shared.db);
     let repo = arg_str(args, &["repo"]);
     let status = arg_str(args, &["status"]);
     let role = arg_str(args, &["role"]);
@@ -811,7 +812,7 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
             Some(p) => t.parent_key.as_deref() == Some(p),
         })
         .map(|t| {
-            let view = json!({
+            let mut view = json!({
                 "key": t.key,
                 "status": t.status,
                 "role": t.role,
@@ -830,6 +831,13 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
                 "hold_reason": t.hold_reason,
                 "retry_reason": t.retry_reason,
             });
+            if let (Some(owner), _) = crate::notify::task_sent_back_to_with(
+                &cfg,
+                &t,
+                attention_classes.get(&t.key).map(String::as_str),
+            ) {
+                view["sent_back_to"] = json!(owner);
+            }
             crate::output::with_task_model(view, &t)
         })
         .collect();
@@ -867,7 +875,7 @@ fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
         })
         .collect();
     let kids = shared.db.children_of(&key).unwrap_or_default();
-    let view = json!({
+    let mut view = json!({
         "key": t.key,
         "status": t.status,
         "role": t.role,
@@ -899,6 +907,9 @@ fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
             "ended": r.ended,
         })),
     });
+    if let Some(owner) = crate::notify::task_sent_back_to(&cfg, &shared.db, &t) {
+        view["sent_back_to"] = json!(owner);
+    }
     Ok(crate::output::with_task_model(view, &t))
 }
 
@@ -1082,6 +1093,16 @@ fn config_get(shared: &Shared) -> Result<Value, String> {
             "dir": s.dir.display().to_string(),
         })).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+pub(crate) fn list_tasks_for_test(shared: &Shared, args: &Value) -> Result<Value, String> {
+    list_tasks(shared, args)
+}
+
+#[cfg(test)]
+pub(crate) fn task_status_for_test(shared: &Shared, args: &Value) -> Result<Value, String> {
+    task_status(shared, args)
 }
 
 #[cfg(test)]

@@ -46,6 +46,7 @@ const MAX_QUEUED_EVENTS: usize = 100;
 /// Running task keys carried by one heartbeat.
 const MAX_RUNNING_KEYS: usize = 50;
 const MAX_KEY_BYTES: usize = 200;
+const MAX_NOTE_BYTES: usize = 300;
 /// `meta` key: the worker's last delivery state, for `atr doctor`.
 const META_STATE: &str = "hub_report_state";
 
@@ -235,6 +236,12 @@ pub struct TaskEvent {
     /// Worker clock, RFC 3339.
     #[serde(default)]
     pub at: String,
+    /// Repo owner agent for an owned `needs_attention` task; empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// One-line note for the hub to send to `owner` (at most 300 bytes).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 // ------------------------------------------------- worker: what changed
@@ -320,6 +327,8 @@ pub fn diff(
                     repo: clip(&row.repo),
                     issue: row.issue,
                     at: now.to_string(),
+                    owner: String::new(),
+                    note: String::new(),
                 });
             }
         }
@@ -392,12 +401,15 @@ impl Reporter {
             }
         };
         let now = crate::db::now_rfc3339();
-        let (next, events) = diff(
+        let (next, mut events) = diff(
             self.prev.as_ref(),
             &rows,
             &|key| shared.db.last_run_outcome(key).ok().flatten(),
             &now,
         );
+        if matches!(target, Target::Http { .. }) {
+            enrich_owner_events(shared, cfg, target.worker(), &mut events);
+        }
         self.prev = Some(next);
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
@@ -506,6 +518,110 @@ fn clean(s: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+fn clean_note(s: &str) -> String {
+    let flat: String = s
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    crate::util::truncate_utf8(flat.trim(), MAX_NOTE_BYTES).to_string()
+}
+
+fn enrich_owner_events(shared: &Shared, cfg: &Config, worker: &str, events: &mut [TaskEvent]) {
+    for ev in events.iter_mut().filter(|e| e.status == "needs_attention") {
+        let Ok(Some(t)) = shared.db.get_task(&ev.task) else {
+            continue;
+        };
+        let stored = shared
+            .db
+            .meta_get(&format!("{}{}", crate::notify::ATTENTION_CLASS_META, t.key))
+            .ok()
+            .flatten();
+        let (Some(owner), class) =
+            crate::notify::task_sent_back_to_with(cfg, &t, stored.as_deref())
+        else {
+            continue;
+        };
+        let repo_entry = cfg.repo_for_task(&t);
+        if let Some(r) = &repo_entry {
+            let repo_id = if !r.github.is_empty() {
+                r.github.as_str()
+            } else {
+                r.name.as_str()
+            };
+            ev.repo = clip(repo_id);
+        }
+        ev.owner = clip(&owner);
+        let mut msg = format!(
+            "atr needs_attention {} owner={owner} class={class} worker={worker}",
+            ev.task
+        );
+        if !ev.repo.is_empty() {
+            msg.push_str(&format!(" repo={}", ev.repo));
+        }
+        if let Some(n) = t.issue {
+            msg.push_str(&format!(" issue={n}"));
+        }
+        let pr = t.result_pr_url.trim();
+        if !pr.is_empty() {
+            msg.push_str(&format!(" pr={pr}"));
+        }
+        let why = crate::status::first_line(&t.result_text, 120);
+        if !why.is_empty() {
+            msg.push_str(&format!(": {why}"));
+        }
+        let redacted = crate::github_auth::redact_secrets(&msg);
+        ev.note = clean_note(&redacted);
+    }
+}
+
+fn notify_hub_owners(
+    shared: &Shared,
+    cfg: &Config,
+    worker: &crate::hub_config::WorkerEntry,
+    events: &[&TaskEvent],
+) {
+    if worker.local {
+        return;
+    }
+    for e in events.iter().filter(|e| e.status == "needs_attention") {
+        let raw_owner = clean(&e.owner);
+        if raw_owner.is_empty() {
+            continue;
+        }
+        let repo = clean(&e.repo);
+        let owner = cfg.repo_owner(&repo).or_else(|| {
+            crate::tincan::validate_agent("hub_report.owner", &raw_owner)
+                .ok()
+                .filter(|a| !a.is_empty())
+        });
+        let Some(owner) = owner else {
+            continue;
+        };
+        let task_key = clean(&e.task);
+        let at = clean(&e.at);
+        let meta_key = format!("hub_owner_notified:{}:{task_key}", worker.name);
+        if !at.is_empty()
+            && shared.db.meta_get(&meta_key).ok().flatten().as_deref() == Some(at.as_str())
+        {
+            continue;
+        }
+        if !at.is_empty() {
+            let _ = shared.db.meta_set(&meta_key, &at);
+        }
+        let note = clean_note(&e.note);
+        let msg = if note.is_empty() {
+            format!(
+                "atr needs_attention {task_key} owner={owner} worker={}",
+                worker.name
+            )
+        } else {
+            note
+        };
+        crate::tincan::notify_text(cfg, &owner, &msg, true);
+    }
 }
 
 fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
@@ -759,6 +875,7 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "hub: worker report"
         );
     }
+    notify_hub_owners(shared, &cfg, worker, &events);
     let poll = !events.is_empty() || report.boot;
     if poll {
         shared.hub_link.push();

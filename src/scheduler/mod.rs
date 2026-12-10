@@ -93,6 +93,9 @@ pub(super) fn notify_run(
         snap.key = task.key.clone();
     }
     snap.shadow = task.shadow;
+    if event == notify::Event::NeedsAttention {
+        notify::note_attention_class(&shared.db, &snap.key, notify::needs_attention_class(body));
+    }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
     notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
 }

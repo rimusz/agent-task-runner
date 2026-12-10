@@ -100,6 +100,7 @@ poll_interval = "60s"
 # base = "main"
 # system_prompt_file = ""
 # max_parallel = 0
+# owner = ""                      # Tincan agent that gets this repo's needs_attention tasks
 
 # Intake sources. Omit this table to keep today's defaults: GitHub follows
 # [github].enabled, MCP/CLI/HTTP always on, Telegram follows [telegram].enabled,
@@ -194,7 +195,10 @@ host_dir = "~/atr-ops"
 # then `tincan ping <agent>`. Named identity file: wrapper that exports
 # TINCAN_CONFIG, set as bin. See docs/TROUBLESHOOTING.md (7b).
 # Empty events = finished, failed, needs_attention, stalled, cap_reached,
-# review, held, cancelled. Owner: default_agent or [labels.<name>] notify_agent.
+# review, held, cancelled.
+# Owner: default_agent, [labels.<name>] notify_agent, or [[repo]] owner for needs_attention.
+# [notify]
+# human_classes = []              # needs_attention classes that stay on the human route
 # [notify.tincan]
 # enabled = false
 # bin = "tincan"

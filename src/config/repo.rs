@@ -24,6 +24,9 @@ pub struct RepoEntry {
     pub lessons: Option<bool>,
     /// `[[repo]] notify_agent`: hub end-wake agent; empty = `[hub] notify_agent`.
     pub notify_agent: String,
+    /// `[[repo]] owner`: Tincan agent that gets this repo's `needs_attention`
+    /// tasks; empty = they go the usual route.
+    pub owner: String,
     /// True when synthesized from top-level `repo_path` + `[github]` (no `[[repo]]`).
     pub shorthand: bool,
 }
@@ -408,6 +411,7 @@ impl Config {
             max_parallel: 0,
             lessons: None,
             notify_agent: String::new(),
+            owner: String::new(),
             shorthand: true,
         }
     }
@@ -428,6 +432,31 @@ impl Config {
             .map(|r| r.notify_agent)
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| self.hub.notify_agent.clone())
+    }
+
+    /// Owner agent of the repo matching GitHub slug, `[[repo]]` name, or checkout path.
+    pub fn repo_owner(&self, repo: &str) -> Option<String> {
+        let r = repo.trim();
+        if r.is_empty() {
+            return None;
+        }
+        self.effective_repos()
+            .into_iter()
+            .find(|entry| {
+                entry.github == r
+                    || entry.name == r
+                    || (!entry.path.as_os_str().is_empty() && paths_eq(&entry.path, Path::new(r)))
+            })
+            .map(|entry| entry.owner)
+            .filter(|a| !a.is_empty())
+    }
+
+    /// Owner agent for a task, matching its checkout path / prefix / repo field.
+    pub fn task_owner(&self, task: &crate::db::Task) -> Option<String> {
+        self.repo_for_task(task)
+            .map(|r| r.owner)
+            .filter(|a| !a.is_empty())
+            .or_else(|| task.repo.as_deref().and_then(|r| self.repo_owner(r)))
     }
 
     pub fn repo_by_name(&self, name: &str) -> Option<RepoEntry> {

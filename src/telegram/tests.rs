@@ -4176,3 +4176,123 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
         o.text
     );
 }
+
+#[test]
+fn other_hosts_say_who_a_needs_attention_task_went_back_to() {
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "acme/app"
+owner = "owner-a"
+"#,
+    )
+    .unwrap();
+    let workers = vec![super::format::RemoteHostStatus {
+        name: "worker-a".into(),
+        draining: false,
+        status: Ok(json!({
+            "groups": {
+                "failing": [
+                    {
+                        "key": "app-1",
+                        "repo": "app",
+                        "status": "needs_attention",
+                        "attention_class": "verify_failed",
+                        "why": "verify failed",
+                        "issue_url": "https://github.com/acme/app/issues/1",
+                    },
+                    {
+                        "key": "app-2",
+                        "repo": "app",
+                        "status": "needs_attention",
+                        "attention_class": "tests_modified",
+                        "sent_back_to": "owner-a",
+                        "why": "tests_modified",
+                        "issue_url": "https://github.com/acme/app/issues/2",
+                    },
+                    {
+                        "key": "ext-3",
+                        "repo": "ext",
+                        "status": "needs_attention",
+                        "sent_back_to": "owner-b",
+                        "why": "NO-OP",
+                    }
+                ],
+                "running": [],
+                "waiting": [],
+                "done": []
+            }
+        })),
+    }];
+    let txt = super::format::format_other_hosts_with(
+        Some(&cfg),
+        &workers,
+        status::GroupFilter::all(),
+        None,
+        false,
+    );
+    assert!(
+        txt.contains(
+            "app-1 — sent back to owner-a, verify failed https://github.com/acme/app/issues/1"
+        ),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("app-2 — needs you, tests_modified https://github.com/acme/app/issues/2"),
+        "{txt}"
+    );
+    assert!(txt.contains("ext-3 — sent back to owner-b, NO-OP"), "{txt}");
+}
+
+#[test]
+fn morning_digest_puts_sent_back_tasks_under_sent_back_not_needs_you() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "app"
+path = "{root}"
+github = "acme/app"
+owner = "owner-a"
+"#,
+    );
+    shared.db.upsert_task("app-1", "{root}", Some(10)).unwrap();
+    shared.db.set_status("app-1", "needs_attention").unwrap();
+    shared
+        .db
+        .set_task_result("app-1", "1 unpushed commit", "", None)
+        .unwrap();
+    crate::notify::note_attention_class(&shared.db, "app-1", "nothing_delivered");
+
+    shared.db.upsert_task("app-2", "{root}", Some(11)).unwrap();
+    shared.db.set_status("app-2", "needs_attention").unwrap();
+    shared
+        .db
+        .set_task_result("app-2", "protect_tests", "", None)
+        .unwrap();
+    crate::notify::note_attention_class(&shared.db, "app-2", "tests_modified");
+
+    let text = daily_summary_text(&shared);
+    assert!(text.contains("Sent back (1)"), "{text}");
+    assert!(
+        text.contains(
+            "app-1 — sent back to owner-a, 1 unpushed commit https://github.com/acme/app/issues/10"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Needs you (1)"), "{text}");
+    assert!(
+        text.contains("app-2 — needs you, protect_tests https://github.com/acme/app/issues/11"),
+        "{text}"
+    );
+}

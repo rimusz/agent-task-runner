@@ -900,6 +900,7 @@ impl Shared {
         // What a resting task left undelivered in its worktree, recorded
         // when it finished (#299). One read; no git here.
         let undelivered = crate::output::undelivered_notes(&self.db);
+        let attention_classes = crate::notify::attention_classes(&self.db);
         let mut hidden_older_failing = 0usize;
         let mut hidden_older_done = 0usize;
         for t in &tasks {
@@ -971,6 +972,17 @@ impl Shared {
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);
+            }
+            if t.status == "needs_attention" {
+                let (sent_back, class) = crate::notify::task_sent_back_to_with(
+                    &cfg,
+                    t,
+                    attention_classes.get(&t.key).map(String::as_str),
+                );
+                val["attention_class"] = json!(class);
+                if let Some(owner) = sent_back {
+                    val["sent_back_to"] = json!(owner);
+                }
             }
             task_vals.push(val.clone());
             let bucket = status::classify(&t.status, live);
@@ -3805,5 +3817,114 @@ status_url = "http://127.0.0.1:1/status"
             verbose.contains(&format!("run_cache\t{r2}\tavoidable\tidle 1h5m > 1h")),
             "{verbose}"
         );
+    }
+
+    #[test]
+    fn owner_resolve_takes_a_task_out_of_the_sent_back_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo-app");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+[host]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "app"
+path = "{repo}"
+github = "acme/app"
+owner = "owner-a"
+"#,
+            d = dir.path().display(),
+            repo = repo_dir.display(),
+        ))
+        .unwrap();
+        let shared = Shared::from_config(dir.path().join("config.toml"), cfg).unwrap();
+
+        let seed = |key: &str, issue: i64, class: &str, result: &str| {
+            shared
+                .db
+                .upsert_task(key, &repo_dir.display().to_string(), Some(issue))
+                .unwrap();
+            shared.db.enqueue_message(key, "do work", "cli").unwrap();
+            shared.db.set_status(key, "needs_attention").unwrap();
+            shared.db.set_task_result(key, result, "", None).unwrap();
+            crate::notify::note_attention_class(&shared.db, key, class);
+        };
+        seed("app-1", 1, "nothing_delivered", "1 unpushed commit");
+        seed("app-2", 2, "verify_failed", "cargo test failed");
+        seed("app-3", 3, "no_op", "nothing changed");
+        seed("app-human", 4, "tests_modified", "checks need approval");
+
+        let st = shared.status_json_opts(&StatusJsonOpts::default());
+        let failing = st["groups"]["failing"].as_array().unwrap();
+        assert_eq!(
+            crate::status::sent_back_counts(failing),
+            vec![("owner-a".to_string(), 3)]
+        );
+        let h_row = failing.iter().find(|r| r["key"] == "app-human").unwrap();
+        assert_eq!(h_row["attention_class"], "tests_modified");
+        assert!(h_row.get("sent_back_to").is_none());
+        let r1 = failing.iter().find(|r| r["key"] == "app-1").unwrap();
+        assert_eq!(r1["sent_back_to"], "owner-a");
+        assert_eq!(r1["attention_class"], "nothing_delivered");
+
+        // Resolving via retry, cancel, and tasks rm removes each from sent_back_counts
+        // and clears persisted attention_class.
+        shared.retry("app-1").unwrap();
+        assert!(shared
+            .db
+            .meta_get(&format!("{}app-1", crate::notify::ATTENTION_CLASS_META))
+            .unwrap()
+            .is_none());
+        shared.cancel("app-2", false).unwrap();
+        assert!(shared
+            .db
+            .meta_get(&format!("{}app-2", crate::notify::ATTENTION_CLASS_META))
+            .unwrap()
+            .is_none());
+        remove_tasks(&shared, &["app-3".into()], false).unwrap();
+        assert!(shared
+            .db
+            .meta_get(&format!("{}app-3", crate::notify::ATTENTION_CLASS_META))
+            .unwrap()
+            .is_none());
+
+        let st2 = shared.status_json_opts(&StatusJsonOpts::default());
+        let failing2 = st2["groups"]["failing"].as_array().unwrap();
+        assert!(
+            crate::status::sent_back_counts(failing2).is_empty(),
+            "{failing2:?}"
+        );
+
+        // MCP list_tasks / task_status also expose sent_back_to only for owned non-human tasks.
+        seed("app-5", 5, "verify_failed", "verify failed");
+        let listed = crate::mcp::list_tasks_for_test(&shared, &json!({})).unwrap();
+        let row5 = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "app-5")
+            .unwrap();
+        assert_eq!(row5["sent_back_to"], "owner-a");
+        let row_h = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "app-human")
+            .unwrap();
+        assert!(row_h.get("sent_back_to").is_none());
+
+        let detail = crate::mcp::task_status_for_test(&shared, &json!({"key": "app-5"})).unwrap();
+        assert_eq!(detail["sent_back_to"], "owner-a");
+        std::mem::forget(dir);
     }
 }

@@ -160,6 +160,12 @@ impl Db {
                 params![status, now_rfc3339(), key],
             )?;
         }
+        if status != "needs_attention" {
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![format!("{}{key}", crate::notify::ATTENTION_CLASS_META)],
+            )?;
+        }
         Ok(())
     }
 
@@ -172,6 +178,12 @@ impl Db {
             "UPDATE tasks SET status = 'queued', updated = ?1, finished_at = '' WHERE key = ?2 AND status != 'running'",
             params![now_rfc3339(), key],
         )?;
+        if n == 1 {
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![format!("{}{key}", crate::notify::ATTENTION_CLASS_META)],
+            )?;
+        }
         Ok(n == 1)
     }
 
@@ -948,6 +960,10 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
     conn.execute("DELETE FROM runs WHERE task_key = ?1", params![key])?;
     conn.execute("DELETE FROM idempotency WHERE task_key = ?1", params![key])?;
     conn.execute("DELETE FROM pool_slots WHERE task_key = ?1", params![key])?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![format!("{}{key}", crate::notify::ATTENTION_CLASS_META)],
+    )?;
     conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
     Ok(())
 }

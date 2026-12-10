@@ -527,6 +527,8 @@ pub struct NotifyConfig {
     pub command: String,
     pub timeout: Duration,
     pub tincan: TincanConfig,
+    /// `needs_attention` classes that stay on the usual route (a person).
+    pub human_classes: Vec<String>,
 }
 
 /// `[notify.tincan]`. Empty `events` after parse is the built-in default set.
@@ -1678,6 +1680,7 @@ impl Config {
                     parse_duration(&raw.notify.timeout)?
                 },
                 tincan: parse_tincan(raw.notify.tincan)?,
+                human_classes: crate::notify::parse_human_classes(&raw.notify.human_classes)?,
             },
             retry: parse_retry(raw.retry)?,
             restart: RestartConfig {
@@ -1728,6 +1731,14 @@ impl Config {
                                 crate::tincan::validate_agent(
                                     &format!("[[repo]] {name} notify_agent"),
                                     &r.notify_agent,
+                                )?
+                            },
+                            owner: if r.owner.trim().is_empty() {
+                                String::new()
+                            } else {
+                                crate::tincan::validate_agent(
+                                    &format!("[[repo]] {name} owner"),
+                                    &r.owner,
                                 )?
                             },
                             shorthand: false,

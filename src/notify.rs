@@ -217,9 +217,171 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
     notify_unless_shadow(cfg, body, shadow);
 }
 
+/// Known `needs_attention` classes, in the same order as the Telegram card.
+pub const NEEDS_ATTENTION_CLASSES: &[&str] = &[
+    "tests_modified",
+    "cap_exhausted",
+    "verify_failed",
+    "review",
+    "no_op",
+    "check_only_modified",
+    "nothing_delivered",
+    "other",
+];
+
+/// `meta` key prefix holding the recorded `needs_attention` class for a task.
+pub const ATTENTION_CLASS_META: &str = "attention_class:";
+
+/// Canonicalize `[notify] human_classes`. Unknown class names fail at load.
+pub fn parse_human_classes(raw: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for name in raw {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canon = trimmed.to_ascii_lowercase();
+        if !NEEDS_ATTENTION_CLASSES.contains(&canon.as_str()) {
+            bail!(
+                "unknown notify.human_classes value {trimmed:?}; expected one of: {}",
+                NEEDS_ATTENTION_CLASSES.join(", ")
+            );
+        }
+        if !out.iter().any(|c| c == &canon) {
+            out.push(canon);
+        }
+    }
+    Ok(out)
+}
+
+/// Canonical class name if `raw` matches [`NEEDS_ATTENTION_CLASSES`].
+pub fn canonical_attention_class(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase();
+    NEEDS_ATTENTION_CLASSES
+        .iter()
+        .copied()
+        .find(|&c| c == norm.as_str())
+}
+
+/// Classify a `needs_attention` body using the same order as the Telegram card.
+pub fn needs_attention_class(body: &str) -> &'static str {
+    if body.contains("tests_modified") {
+        "tests_modified"
+    } else if body.contains("run wall-clock cap exceeded")
+        || body.contains("same-session retries exhausted")
+    {
+        "cap_exhausted"
+    } else if body.contains("verify failed") {
+        "verify_failed"
+    } else if body.contains("(review)") {
+        "review"
+    } else if body.trim_start().starts_with("NO-OP") {
+        "no_op"
+    } else if body.contains("check-only") {
+        "check_only_modified"
+    } else if body.contains(crate::hub::NOTHING_DELIVERED) {
+        "nothing_delivered"
+    } else {
+        "other"
+    }
+}
+
+/// True when `class` is configured in `[notify] human_classes`.
+pub fn is_human_class(cfg: &Config, class: &str) -> bool {
+    let norm = class.trim().to_ascii_lowercase();
+    cfg.notify.human_classes.iter().any(|c| c == &norm)
+}
+
+/// Owner agent for a `needs_attention` task of `repo` and `class`, unless
+/// `class` is in `[notify] human_classes`.
+pub fn needs_attention_owner_for_class(
+    cfg: &Config,
+    repo: Option<&str>,
+    class: &str,
+) -> Option<String> {
+    if is_human_class(cfg, class) {
+        return None;
+    }
+    repo.and_then(|r| cfg.repo_owner(r))
+}
+
+/// Owner agent and class for a `needs_attention` event, unless its class is
+/// configured in `[notify] human_classes` or the repo has no `[[repo]] owner`.
+pub fn needs_attention_owner(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    repo: Option<&str>,
+) -> Option<(String, &'static str)> {
+    if event != Event::NeedsAttention {
+        return None;
+    }
+    let class = needs_attention_class(body);
+    let owner = needs_attention_owner_for_class(cfg, repo, class)?;
+    Some((owner, class))
+}
+
+/// Persist the `needs_attention` class for `key` so status/digest views keep it
+/// even when `result_text` does not repeat the trigger word.
+pub fn note_attention_class(db: &crate::db::Db, key: &str, class: &str) {
+    let _ = db.meta_set(&format!("{ATTENTION_CLASS_META}{key}"), class);
+}
+
+/// Bulk-load recorded `needs_attention` classes keyed by task key.
+pub fn attention_classes(db: &crate::db::Db) -> std::collections::HashMap<String, String> {
+    db.meta_with_prefix(ATTENTION_CLASS_META)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .collect()
+}
+
+/// Determine `(sent_back_to, attention_class)` for a task given an optional
+/// persisted class from `meta`.
+pub fn task_sent_back_to_with(
+    cfg: &Config,
+    task: &Task,
+    stored_class: Option<&str>,
+) -> (Option<String>, &'static str) {
+    let class = stored_class
+        .and_then(canonical_attention_class)
+        .unwrap_or_else(|| needs_attention_class(&task.result_text));
+    if task.status != "needs_attention" || is_human_class(cfg, class) {
+        return (None, class);
+    }
+    (cfg.task_owner(task), class)
+}
+
+/// Determine `sent_back_to` for a single task by looking up its persisted class.
+pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Option<String> {
+    let stored = db
+        .meta_get(&format!("{ATTENTION_CLASS_META}{}", task.key))
+        .ok()
+        .flatten();
+    task_sent_back_to_with(cfg, task, stored.as_deref()).0
+}
+
+/// True when this worker reports to a hub and the hub handles this
+/// `needs_attention` alert for the repo owner instead of the worker posting to
+/// Telegram, Slack, or Tincan itself.
+pub fn left_to_hub(cfg: &Config, event: Event, body: &str, task: Option<&Task>) -> bool {
+    if cfg.hub_report.hub_url.trim().is_empty() || event != Event::NeedsAttention {
+        return false;
+    }
+    let class = needs_attention_class(body);
+    if is_human_class(cfg, class) {
+        return false;
+    }
+    task.and_then(|t| cfg.task_owner(t)).is_some()
+}
+
 /// Telegram plus Slack plus `[notify.tincan]`. One call site so a task event
 /// cannot reach Telegram and skip Slack or Tincan.
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
+    if left_to_hub(cfg, event, body, task) {
+        tracing::debug!(event = event.as_str(), "owned needs_attention left to hub");
+        return;
+    }
     notify_event(&cfg.telegram, event, body, shadow);
     crate::slack::notify_event(cfg, event, body, shadow);
     crate::tincan::notify(cfg, event, body, shadow, task);
@@ -234,6 +396,10 @@ pub fn emit_alert(
     shadow: bool,
     task: Option<&Task>,
 ) {
+    if left_to_hub(cfg, event, body, task) {
+        tracing::debug!(event = event.as_str(), "owned needs_attention left to hub");
+        return;
+    }
     if !shadow
         && allows_event(&cfg.telegram, event)
         && alerts_allow(cfg.telegram.alerts, event, card.is_terminal_failure)

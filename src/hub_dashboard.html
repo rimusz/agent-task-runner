@@ -298,7 +298,7 @@ function tasks(t) {
         " not listed (more than a day old).</div>";
     }
     return '<h2 id="' + key + '">' + esc(title) + '<span class="count">' + (g.total || 0) + "</span></h2>" +
-      '<section class="card group' + (key === "stuck" && rows.length ? " stuck-on" : "") + '">' +
+      '<section class="card group' + (key === "stuck" && rows.some(r => !r.sent_back_to) ? " stuck-on" : "") + '">' +
       (rows.length ? rows.map(task).join("") : '<div class="empty">' + esc(none) + "</div>") + extra + "</section>";
   }).join("");
 }
