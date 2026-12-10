@@ -370,7 +370,7 @@ pub struct TelegramConfig {
     /// `[telegram] report_back` (#400, default off): chat-started tasks report
     /// failures and check-only results back to their chat / Slack thread.
     pub report_back: bool,
-    /// `[telegram] model_commands` (#400, default off): `/model`, `/task_model`.
+    /// `[telegram] model_commands` (#402, default off): `/model`, `/task_model`.
     pub model_commands: bool,
     pub assistant: TelegramAssistant,
     pub host_dir: String,

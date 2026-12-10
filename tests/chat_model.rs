@@ -1,4 +1,4 @@
-//! `/model` and `/task_model` (#400): the chat's own provider/model and the
+//! `/model` and `/task_model` (#402): the chat's own provider/model and the
 //! default for tasks it starts, chosen from the chat, both soft.
 #[allow(dead_code)]
 mod common;

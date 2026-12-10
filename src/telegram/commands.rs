@@ -709,7 +709,7 @@ pub(super) struct AddSpec {
     pub(super) workspace: AddWorkspace,
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
-    /// `--prefer <model>`: a soft model for the named provider (#400).
+    /// `--prefer <model>`: a soft model for the named provider (#402).
     pub(super) prefer: Option<String>,
     pub(super) agent: Option<String>,
     pub(super) check_only: bool,
@@ -1103,7 +1103,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     };
     let model = spec.model.clone();
     let mut provider_hint = spec.provider.clone();
-    // #400: `--prefer` is a soft model; with no provider or model on the
+    // #402: `--prefer` is a soft model; with no provider or model on the
     // line, this chat's `/task_model` default applies (also soft).
     let mut soft_model = spec.prefer.clone();
     if provider_hint.is_none() && model.is_none() && cfg.telegram.model_commands {

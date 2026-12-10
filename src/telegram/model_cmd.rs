@@ -1,4 +1,4 @@
-//! `/model` and `/task_model` (#400): which provider and model the chat
+//! `/model` and `/task_model` (#402): which provider and model the chat
 //! itself uses, and which the tasks it starts use, chosen from the chat.
 //!
 //! Both are soft: the named provider is preferred and the model applies

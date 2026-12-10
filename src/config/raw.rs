@@ -484,7 +484,7 @@ pub struct RawTelegram {
     /// check-only result back to that chat or Slack thread (#400). Default off.
     #[serde(default)]
     pub report_back: bool,
-    /// `/model` and `/task_model` from the chat (#400). Default off.
+    /// `/model` and `/task_model` from the chat (#402). Default off.
     #[serde(default)]
     pub model_commands: bool,
     #[serde(default)]

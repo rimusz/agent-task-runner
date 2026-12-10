@@ -498,7 +498,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 jiff::Timestamp::now(),
             );
             let prev_prefix = shared.db.last_prefix_hash(&sid, &provider.name, 0)?;
-            // #400 `/model`: a session started on another model is not
+            // #402 `/model`: a session started on another model is not
             // resumed (only when both models are named; a CLI default that a
             // run reported is not a change).
             let prev_model = shared

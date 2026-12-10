@@ -475,7 +475,7 @@ pub(super) fn handle_assistant(
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(shared, &key, &speaker);
-            // #400 `/model`: the chat's model applies while the turn runs on
+            // #402 `/model`: the chat's model applies while the turn runs on
             // the chat's provider (soft; a one-off @provider clears it).
             let model = if provider_override.is_none() && cfg.telegram.model_commands {
                 super::model_cmd::chat_model(shared, chat)
