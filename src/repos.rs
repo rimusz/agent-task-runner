@@ -7,7 +7,7 @@
 use crate::config::{
     expand_path, parse_github_slug, repo_short_name, valid_repo_name, Config, DEFAULT_GITHUB_LABEL,
 };
-use crate::util::sighup_daemon;
+use crate::util::sighup_daemon_for;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -380,7 +380,7 @@ fn clone_repo(github: &str, dest: &Path) -> Result<()> {
 
 fn sighup_ok(path: &Path) {
     if let Ok(cfg) = crate::config::load_config(path) {
-        match sighup_daemon(&cfg) {
+        match sighup_daemon_for(&cfg, path) {
             Ok(()) => eprintln!("sent SIGHUP to atr serve"),
             Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
         }
