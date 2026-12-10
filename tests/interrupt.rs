@@ -144,7 +144,13 @@ async fn interrupt_without_message_leaves_task_waiting() {
         Some("claude-hold-sid"),
         "session kept for the next message"
     );
-    // Nothing live any more: a second interrupt is a no-op.
+    // Nothing live any more: a second interrupt is a no-op. The task shows
+    // `waiting` a moment before the run's in-flight slot drops; wait for
+    // that (macos-integration saw `Interrupted` here, #381 PR C run).
+    h.wait_until(KEY, 8000, |h| {
+        !h.shared.inflight.lock().unwrap().contains_key(KEY)
+    })
+    .await;
     assert_eq!(
         h.shared.interrupt_live(KEY).unwrap(),
         atr::InterruptOutcome::NotRunning
