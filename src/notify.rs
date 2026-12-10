@@ -179,6 +179,80 @@ pub fn alerts_allow(
     }
 }
 
+/// The classes of a `needs_attention` task, the same split as the Telegram card.
+pub const NEEDS_ATTENTION_CLASSES: &[&str] = &[
+    "tests_modified",
+    "cap_exhausted",
+    "verify_failed",
+    "review",
+    "no_op",
+    "check_only_modified",
+    "nothing_delivered",
+    "other",
+];
+
+/// Class of a `needs_attention` event, read from its body.
+pub fn needs_attention_class(body: &str) -> &'static str {
+    if body.contains("tests_modified") {
+        "tests_modified"
+    } else if body.contains("run wall-clock cap exceeded") {
+        "cap_exhausted"
+    } else if body.contains("verify failed") {
+        "verify_failed"
+    } else if body.contains("(review)") {
+        "review"
+    } else if body.starts_with("NO-OP") {
+        "no_op"
+    } else if body.contains("check-only") {
+        "check_only_modified"
+    } else if body.contains(crate::hub::NOTHING_DELIVERED) {
+        "nothing_delivered"
+    } else {
+        "other"
+    }
+}
+
+/// Canonicalize `[notify] human_classes`; an unknown class fails at load.
+pub fn parse_human_classes(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for name in raw {
+        let n = name.trim().to_ascii_lowercase();
+        if n.is_empty() {
+            continue;
+        }
+        if !NEEDS_ATTENTION_CLASSES.contains(&n.as_str()) {
+            bail!(
+                "unknown notify.human_classes value {name:?}; expected one of: {}",
+                NEEDS_ATTENTION_CLASSES.join(", ")
+            );
+        }
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// The owner agent and class when a `needs_attention` event of `repo` goes
+/// back to the repo's owner: the repo has an `owner` and the class is not in
+/// `[notify] human_classes`.
+pub fn needs_attention_owner(
+    cfg: &crate::config::Config,
+    event: Event,
+    body: &str,
+    repo: Option<&str>,
+) -> Option<(String, &'static str)> {
+    if event != Event::NeedsAttention {
+        return None;
+    }
+    let owner = cfg.repo_owner(repo?.trim())?;
+    let class = needs_attention_class(body);
+    if cfg.notify.human_classes.iter().any(|c| c == class) {
+        return None;
+    }
+    Some((owner, class))
+}
+
 pub fn tincan_allows(cfg: &TincanConfig, event: Event) -> bool {
     // Parse fills the default set; empty here still means that subset,
     // not Telegram's empty-means-all.

@@ -24,6 +24,9 @@ pub struct RepoEntry {
     pub lessons: Option<bool>,
     /// `[[repo]] notify_agent`: hub end-wake agent; empty = `[hub] notify_agent`.
     pub notify_agent: String,
+    /// `[[repo]] owner`: Tincan agent that gets this repo's `needs_attention`
+    /// tasks; empty = they go the usual route.
+    pub owner: String,
     /// True when synthesized from top-level `repo_path` + `[github]` (no `[[repo]]`).
     pub shorthand: bool,
 }
@@ -408,6 +411,7 @@ impl Config {
             max_parallel: 0,
             lessons: None,
             notify_agent: String::new(),
+            owner: String::new(),
             shorthand: true,
         }
     }
@@ -428,6 +432,15 @@ impl Config {
             .map(|r| r.notify_agent)
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| self.hub.notify_agent.clone())
+    }
+
+    /// Owner agent of the repo with GitHub slug (or `[[repo]]` name) `repo`.
+    pub fn repo_owner(&self, repo: &str) -> Option<String> {
+        self.effective_repos()
+            .into_iter()
+            .find(|r| r.github == repo || r.name == repo)
+            .map(|r| r.owner)
+            .filter(|a| !a.is_empty())
     }
 
     pub fn repo_by_name(&self, name: &str) -> Option<RepoEntry> {

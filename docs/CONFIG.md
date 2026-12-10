@@ -864,7 +864,10 @@ A `[[repo]]` with no `label` inherits `[github] label`; if both are empty it use
 Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`,
 `lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
 `notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
-issues of this repo; empty = `[hub] notify_agent`).
+issues of this repo; empty = `[hub] notify_agent`), `owner` (one Tincan agent
+name, validated like `notify_agent`: a `needs_attention` task of this repo goes
+back to that agent through `[notify.tincan]` instead of the usual route; see
+[Tincan task pings](#tincan-task-pings-notifytincan); empty = off).
 
 ```bash
 atr repos list
@@ -1832,6 +1835,23 @@ short structured lines (task, label, repo, issue/PR, event, status after the
 transition, branch/SHA when known, dashboard URL, UTC) with secrets redacted.
 `dashboard=` is `[dashboard] public_url` or the local listen URL (no Tailscale
 probe).
+
+A `needs_attention` task goes back to its repo's owner when the repo has
+`[[repo]] owner = "<agent>"`: the one ping goes to that agent instead of the
+route above, still through `[notify.tincan]` (it must be enabled and allow
+`needs_attention`). The message adds `owner=` and `class=` next to the task key,
+repo, issue/PR and branch/SHA. `class` is one of `tests_modified`,
+`cap_exhausted`, `verify_failed`, `review`, `no_op`, `check_only_modified`,
+`nothing_delivered`, `other` (the same split as the Telegram card). Classes
+listed in `[notify] human_classes` (same names, unknown names fail at load)
+stay on the usual route, for a person:
+
+```toml
+[notify]
+human_classes = ["tests_modified", "cap_exhausted"]
+```
+
+Both keys are empty by default and then nothing changes.
 
 `atr doctor` checks the binary and `tincan ping <agent>` when this sink is
 enabled. The ping passes `--wait` of at least 20s, or `notify.tincan.timeout`

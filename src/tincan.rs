@@ -96,7 +96,7 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         tracing::debug!(event = event.as_str(), "tincan event filtered");
         return;
     }
-    let Some(agent) = route_agent(cfg, task) else {
+    let Some(agent) = route_event(cfg, event, body, task) else {
         tracing::debug!("tincan: no agent; skip");
         return;
     };
@@ -160,6 +160,20 @@ fn urgent_event(event: Event) -> bool {
         event,
         Event::Failed | Event::NeedsAttention | Event::CapReached
     )
+}
+
+/// Who gets this event: the repo owner for a `needs_attention` event of a
+/// repo with an `owner` (unless its class is in `[notify] human_classes`),
+/// else [`route_agent`].
+pub fn route_event(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    task: Option<&TincanTask>,
+) -> Option<String> {
+    task.and_then(|t| crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref()))
+        .map(|(owner, _)| owner)
+        .or_else(|| route_agent(cfg, task))
 }
 
 /// Owning agent: task-level `notify_agent`, else first matching label, else
@@ -235,6 +249,12 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     let mut lines = vec![format!("atr {} {key}", event.as_str())];
     let mut fields: Vec<String> = vec![format!("task={key}"), format!("event={}", event.as_str())];
     if let Some(t) = task {
+        if let Some((owner, class)) =
+            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref())
+        {
+            fields.push(format!("owner={owner}"));
+            fields.push(format!("class={class}"));
+        }
         if !t.status.trim().is_empty() {
             fields.push(format!("status={}", t.status.trim()));
         }
@@ -969,6 +989,103 @@ notify_agent = "other"
             route_agent(&cfg, Some(&unlabeled)).as_deref(),
             Some("nixer")
         );
+    }
+
+    const OWNER_CFG: &str = r#"
+[notify.tincan]
+enabled = true
+default_agent = "nixer"
+[[repo]]
+name = "app"
+path = "/tmp"
+github = "o/app"
+owner = " Termo "
+[[repo]]
+name = "plain"
+path = "/tmp"
+github = "o/plain"
+"#;
+
+    fn repo_task(repo: &str) -> TincanTask {
+        TincanTask {
+            key: "app-7".into(),
+            repo: Some(repo.into()),
+            issue: Some(7),
+            status: "needs_attention".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn needs_attention_goes_back_to_the_repo_owner() {
+        let cfg = parse(OWNER_CFG);
+        let body = "verify failed: cargo test";
+        for repo in ["o/app", "app"] {
+            let t = repo_task(repo);
+            assert_eq!(
+                route_event(&cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
+                Some("termo")
+            );
+            let msg = format_message(&cfg, Event::NeedsAttention, body, Some(&t));
+            assert!(msg.contains("owner=termo class=verify_failed"), "{msg}");
+            assert!(msg.contains("task=app-7"), "{msg}");
+        }
+        // Other events and other repos keep the usual route.
+        let t = repo_task("o/app");
+        assert_eq!(
+            route_event(&cfg, Event::Failed, body, Some(&t)).as_deref(),
+            Some("nixer")
+        );
+        assert!(!format_message(&cfg, Event::Failed, body, Some(&t)).contains("owner="));
+        let p = repo_task("o/plain");
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, body, Some(&p)).as_deref(),
+            Some("nixer")
+        );
+        assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&p)).contains("owner="));
+    }
+
+    #[test]
+    fn human_classes_stay_on_the_usual_route() {
+        let cfg = parse(&format!(
+            "{OWNER_CFG}\n[notify]\nhuman_classes = [\"Tests_Modified\", \"review\"]\n"
+        ));
+        let t = repo_task("o/app");
+        for body in ["tests_modified: changed a test", "x (review) hit the limit"] {
+            assert_eq!(
+                route_event(&cfg, Event::NeedsAttention, body, Some(&t)).as_deref(),
+                Some("nixer"),
+                "{body}"
+            );
+            assert!(!format_message(&cfg, Event::NeedsAttention, body, Some(&t)).contains("owner="));
+        }
+        assert_eq!(
+            route_event(&cfg, Event::NeedsAttention, "NO-OP: nothing", Some(&t)).as_deref(),
+            Some("termo")
+        );
+    }
+
+    #[test]
+    fn needs_attention_classes_and_bad_config() {
+        use crate::notify::needs_attention_class as c;
+        assert_eq!(c("tests_modified x"), "tests_modified");
+        assert_eq!(c("run wall-clock cap exceeded after 1h"), "cap_exhausted");
+        assert_eq!(c("verify failed"), "verify_failed");
+        assert_eq!(c("loop (review)"), "review");
+        assert_eq!(c("NO-OP: nothing"), "no_op");
+        assert_eq!(c("check-only run modified files"), "check_only_modified");
+        assert_eq!(
+            c(&format!("{}: 2 files", crate::hub::NOTHING_DELIVERED)),
+            "nothing_delivered"
+        );
+        assert_eq!(c("something else"), "other");
+        let base = "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n";
+        let load = |extra: &str| crate::config::parse_config_toml(&format!("{base}{extra}"));
+        assert!(load("[[repo]]\nname=\"a\"\npath=\"/tmp\"\nowner=\"a b\"\n").is_err());
+        assert!(load("[[repo]]\nname=\"a\"\npath=\"/tmp\"\nowner=\"a,b\"\n").is_err());
+        assert!(load("[notify]\nhuman_classes=[\"nope\"]\n").is_err());
+        let ok = load("[notify]\nhuman_classes=[\"review\"]\n").unwrap();
+        assert_eq!(ok.notify.human_classes, ["review"]);
     }
 
     #[test]

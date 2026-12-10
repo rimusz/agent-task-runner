@@ -195,6 +195,10 @@ host_dir = "~/atr-ops"
 # TINCAN_CONFIG, set as bin. See docs/TROUBLESHOOTING.md (7b).
 # Empty events = finished, failed, needs_attention, stalled, cap_reached,
 # review, held, cancelled. Owner: default_agent or [labels.<name>] notify_agent.
+# A needs_attention task of a repo with [[repo]] owner = "<agent>" goes to that
+# agent instead; [notify] human_classes lists the classes that stay with a person
+# (tests_modified, cap_exhausted, verify_failed, review, no_op,
+# check_only_modified, nothing_delivered, other).
 # [notify.tincan]
 # enabled = false
 # bin = "tincan"
