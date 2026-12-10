@@ -2417,11 +2417,12 @@ fn host_slots_check(
 /// delivered its work before it says `waiting` (#299, in v0.1.77).
 pub(crate) const MIN_DELIVERY_CHECK_VERSION: &str = "0.1.77";
 
-/// A `hub version <worker>` warning when a remote worker runs an atr older
-/// than [`MIN_DELIVERY_CHECK_VERSION`] (#301). Such a worker still shows a
-/// `pr` task whose push or `gh pr create` failed as `waiting`, and the hub
-/// passes it. Quiet when the hub itself is older (a dev build), or when the
-/// worker reports no version it can read.
+/// A `hub version <worker>` warning when a remote worker does not run the
+/// hub's atr release (#418: older or newer; the git sha is not compared), or,
+/// worded for what it breaks, an atr older than [`MIN_DELIVERY_CHECK_VERSION`]
+/// (#301): such a worker still shows a `pr` task whose push or `gh pr create`
+/// failed as `waiting`, and the hub passes it. Quiet when the worker reports
+/// no version it can read, or the same release as the hub.
 fn hub_worker_version_check(
     checks: &mut Vec<Check>,
     worker: &str,
@@ -2434,7 +2435,25 @@ fn hub_worker_version_check(
         .unwrap_or("")
         .trim();
     let behind = |v: &str| crate::hub::dash::version_behind(v, MIN_DELIVERY_CHECK_VERSION);
-    if version.is_empty() || !behind(version) || behind(hub_version) {
+    if version.is_empty() {
+        return;
+    }
+    if !behind(version) || behind(hub_version) {
+        if let Some(k) = crate::hub::dash::version_skew(version, hub_version) {
+            let release = |v: &str| v.split_whitespace().next().unwrap_or("").to_string();
+            push(
+                checks,
+                &format!("hub version {worker}"),
+                Status::Warn,
+                format!(
+                    "worker runs atr {}, {} (atr {})",
+                    release(version),
+                    k.of_hub(),
+                    release(hub_version)
+                ),
+                Some("run one atr release on the hub and every worker (`atr upgrade <version>` on the host that differs)".into()),
+            );
+        }
         return;
     }
     push(
@@ -4892,19 +4911,35 @@ window = "00:00-00:01"
             .as_deref()
             .unwrap_or("")
             .contains("upgrade workers with the hub"));
-        // A worker with the check, one with no version, a dev-build hub
-        // (Cargo.toml version): quiet.
+        // The hub's release (another build of it), no version, a version
+        // that does not parse: quiet.
         for (worker, hub) in [
-            (serde_json::json!({"version": "0.1.77 (abc1234)"}), "0.1.78"),
-            (serde_json::json!({"version": "0.2.0"}), "0.1.78"),
+            (
+                serde_json::json!({"version": "0.1.78 (abc1234)"}),
+                "0.1.78 (def5678)",
+            ),
             (serde_json::json!({"waiting": false}), "0.1.78"),
             (serde_json::json!({"version": "garbage"}), "0.1.78"),
-            (serde_json::json!({"version": "0.1.70"}), "0.1.1 (abc1234)"),
         ] {
             assert!(
                 line(worker.clone(), hub).is_empty(),
                 "{worker} on hub {hub}"
             );
+        }
+        // #418: any other release is a mismatch, older or newer; a worker
+        // past the delivery check gets the plain mismatch wording, and so
+        // does one behind a dev-build hub (Cargo.toml version).
+        for (worker, hub, word) in [
+            ("0.1.77 (abc1234)", "0.1.78", "behind the hub"),
+            ("0.2.0", "0.1.78", "ahead of the hub"),
+            ("0.1.70", "0.1.1 (abc1234)", "ahead of the hub"),
+        ] {
+            let got = line(serde_json::json!({ "version": worker }), hub);
+            assert_eq!(got.len(), 1, "{worker} on hub {hub}");
+            assert_eq!(got[0].name, "hub version m1");
+            assert_eq!(got[0].status, Status::Warn);
+            assert!(got[0].detail.contains(word), "{}", got[0].detail);
+            assert!(!got[0].detail.contains("gh pr create"), "{}", got[0].detail);
         }
     }
 
