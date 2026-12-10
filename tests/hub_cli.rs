@@ -29,7 +29,7 @@ cli = "/bin/true"
 [[repo]]
 name = "nixer-app"
 path = "{repo}"
-github = "NixerTechnologies/nixer-app"
+github = "ExampleOrg/nixer-app"
 "#,
             db = db_path.display(),
             prompt = prompt_path.display(),
@@ -40,10 +40,10 @@ github = "NixerTechnologies/nixer-app"
 
     let db = atr::db::Db::open(&db_path).unwrap();
     db.hub_replace_issue(
-        "NixerTechnologies/nixer-app",
+        "ExampleOrg/nixer-app",
         350,
         &[atr::db::HubLane {
-            repo: "NixerTechnologies/nixer-app".into(),
+            repo: "ExampleOrg/nixer-app".into(),
             issue: 350,
             lane: "ios".into(),
             intake: "atr:test".into(),
@@ -67,10 +67,7 @@ github = "NixerTechnologies/nixer-app"
     assert_eq!(json.as_array().unwrap().len(), 1);
     assert_eq!(json[0]["issue"], 350);
 
-    let out = atr(
-        &cfg_path,
-        &["hub", "reset", "NixerTechnologies/nixer-app#350"],
-    );
+    let out = atr(&cfg_path, &["hub", "reset", "ExampleOrg/nixer-app#350"]);
     assert!(
         out.status.success(),
         "reset failed: {}",
@@ -78,7 +75,7 @@ github = "NixerTechnologies/nixer-app"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("closed hub cycle NixerTechnologies/nixer-app#350"),
+        stdout.contains("closed hub cycle ExampleOrg/nixer-app#350"),
         "{stdout}"
     );
 

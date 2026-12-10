@@ -102,9 +102,20 @@ pub(crate) mod testing {
         let addr = l.local_addr().unwrap().to_string();
         let h = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
+            // Read the whole request head before answering: a reply that
+            // closes the socket with request bytes still unread makes the
+            // kernel send a reset, and the client then sees "connection reset"
+            // instead of the body (seen on macOS CI).
+            let mut got = Vec::new();
             let mut buf = [0u8; 2048];
-            let n = s.read(&mut buf).unwrap();
-            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&got).to_string();
             write!(
                 s,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -136,8 +147,8 @@ mod tests {
         assert_eq!(local_addr(" 100.64.0.7:7420 "), "100.64.0.7:7420");
         assert_eq!(local_addr("[::1]:7420"), "[::1]:7420");
         assert_eq!(
-            local_addr("mini.example.ts.net:7420"),
-            "mini.example.ts.net:7420"
+            local_addr("mhost.example.ts.net:7420"),
+            "mhost.example.ts.net:7420"
         );
     }
 

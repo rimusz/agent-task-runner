@@ -252,14 +252,14 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Human `/hosts` card as Telegram HTML: hub, today's queue, host load,
+/// Human `/hosts` card as Telegram HTML: hub, the queue (done and failed in
+/// the last 24 hours, the shared default window of #403), host load,
 /// workers and providers. The robotic `enabled=true inflight 1/2 ok` text
 /// stays in [`live_block`] for the LLM only.
 pub fn hosts_html(shared: &crate::app::Shared) -> String {
     let cfg = shared.config.read().unwrap().clone();
-    let tz = &cfg.display_timezone;
     let now = Timestamp::now();
-    let today = tz.day(now);
+    let since = crate::period::DEFAULT.since(now).unwrap_or(now);
     let mut out = format!("<b>🖥 Hosts &amp; Hub · {}</b>\n", esc(&fmt_utc_dubai(now)));
     let hub = if cfg.hub.enabled {
         "enabled"
@@ -275,7 +275,7 @@ pub fn hosts_html(shared: &crate::app::Shared) -> String {
             continue;
         }
         let is_today = crate::rfc3339::parse(&t.updated)
-            .map(|u| tz.day(u) == today)
+            .map(|u| u >= since)
             .unwrap_or(false);
         match t.status.as_str() {
             "queued" | "held" => queued += 1,
@@ -299,7 +299,8 @@ pub fn hosts_html(shared: &crate::app::Shared) -> String {
         }
     }
     out.push_str(&format!(
-        "Queue: {queued} queued · {running} running · {done} done · {failed} failed today\n"
+        "Queue: {queued} queued · {running} running · {done} done · {failed} failed in the {}\n",
+        crate::period::DEFAULT.phrase()
     ));
     let v = shared.status_json();
     if let Some(line) = v

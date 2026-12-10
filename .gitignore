@@ -9,3 +9,5 @@
 *.db-shm
 .netlify
 /tmp
+# local deny-list of names for tests/public-hygiene.sh (never committed)
+.public-hygiene.local

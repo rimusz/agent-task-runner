@@ -5,6 +5,7 @@ pub mod command_table;
 mod commands;
 mod confirm;
 pub mod diag;
+pub mod features;
 mod format;
 mod hub_cmds;
 pub mod knowledge;
@@ -226,7 +227,7 @@ pub(super) enum Action {
     Retry {
         key: String,
     },
-    /// Retry on another provider (watch's Switch provider, #400).
+    /// Retry on another provider (watch's Switch provider, #402).
     RetryOn {
         key: String,
         provider: String,

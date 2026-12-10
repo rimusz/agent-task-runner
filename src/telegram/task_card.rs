@@ -642,6 +642,10 @@ pub(crate) fn report_back(
     task: &Task,
 ) {
     use crate::notify::Event;
+    // Opt-in (#400): off, atr alerts exactly as before.
+    if !cfg.telegram.report_back {
+        return;
+    }
     if task.shadow || is_assistant_key(&task.key) || crate::tui::is_tui_key(&task.key) {
         return;
     }

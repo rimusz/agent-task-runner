@@ -1,4 +1,4 @@
-//! Exception-only supervision of atr tasks by the assistant (#400).
+//! Exception-only supervision of atr tasks by the assistant (#402).
 //!
 //! No polling LLM: atr's own task events (failed, needs attention, a limit
 //! that failed the task over) and a cheap tick (stuck tasks, pull requests

@@ -1066,7 +1066,7 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
         .unwrap();
         std::fs::write(
             fake.join("gh-comments.json"),
-            r#"[{"id":98,"body":"atr-hub: assigned ios -> mini","user":{"login":"rimusz","type":"User"}},
+            r#"[{"id":98,"body":"atr-hub: assigned ios -> mhost","user":{"login":"rimusz","type":"User"}},
                 {"id":97,"body":"atr review (cli) abc: PASS\n\nNo findings.","user":{"login":"rimusz","type":"User"}},
                 {"id":99,"body":"real follow-up","user":{"login":"alice","type":"User"}}]"#,
         )

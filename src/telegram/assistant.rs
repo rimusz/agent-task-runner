@@ -43,7 +43,13 @@ pub fn thread_from_assistant_key(key: &str) -> Option<i64> {
 pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String) {
     prefix.push_str(&assistant_stable_suffix());
     if cfg.telegram.agent.enabled {
+        // #400: which optional features are on (config-derived, stable).
+        // Agent off: the prefix bytes stay exactly as before.
+        prefix.push_str(&super::features::prompt_line(cfg));
         prefix.push_str(&crate::tgagent::stable_instructions(cfg));
+        // #400 prompt caching: memory facts and the shared brain are stable
+        // context, cached with the session (only the turn log is per turn).
+        prefix.push_str(&crate::tgagent::stable_context(cfg));
     }
 }
 
@@ -469,7 +475,7 @@ pub(super) fn handle_assistant(
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(shared, &key, &speaker);
-            // #400 `/model`: the chat's model applies while the turn runs on
+            // #402 `/model`: the chat's model applies while the turn runs on
             // the chat's provider (soft; a one-off @provider clears it).
             let model = if provider_override.is_none() && cfg.telegram.model_commands {
                 super::model_cmd::chat_model(shared, chat)
@@ -547,6 +553,7 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/new"
             | "/steer"
             | "/usage"
+            | "/dashboard"
             | "/ui"
             | "/shadow"
             | "/providers"
@@ -611,7 +618,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }) else {
         return Vec::new();
     };
-    // #400 watch: a turn that diagnosed an incident carries its buttons.
+    // #402 watch: a turn that diagnosed an incident carries its buttons.
     let watch = shared
         .db
         .messages_for_run(run_id)

@@ -172,7 +172,7 @@ pub struct TelegramAssistant {
     pub session_max_idle: Duration,
 }
 
-/// `[telegram.watch]` (#400): the assistant watches tasks and speaks only on
+/// `[telegram.watch]` (#402): the assistant watches tasks and speaks only on
 /// an exception (failed, needs attention, stuck, limit failover, ready PR).
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
@@ -346,6 +346,8 @@ pub struct SlackConfig {
     pub bot_token_env: String,
     pub app_token_env: String,
     pub allowed_user_ids: Vec<String>,
+    /// Channels where @mentions are served (#400); empty = none.
+    pub mention_channels: Vec<String>,
     /// `[slack] word_commands` (#400, default off): "dashboard" runs /dashboard.
     pub word_commands: bool,
     /// Canonical event names. Empty = send every task event.
@@ -363,6 +365,7 @@ impl Default for SlackConfig {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            mention_channels: Vec::new(),
             word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
@@ -390,10 +393,13 @@ pub struct TelegramConfig {
     pub api_base: String,
     /// `[telegram] stream_drafts`: live `sendMessageDraft` while the assistant works.
     pub stream_drafts: bool,
-    /// `[telegram] model_commands` (#400, default off): `/model`, `/task_model`.
+    /// `[telegram] report_back` (#400, default off): chat-started tasks report
+    /// failures and check-only results back to their chat / Slack thread.
+    pub report_back: bool,
+    /// `[telegram] model_commands` (#402, default off): `/model`, `/task_model`.
     pub model_commands: bool,
     pub assistant: TelegramAssistant,
-    /// `[telegram.watch]`: exception-only supervision (#400).
+    /// `[telegram.watch]`: exception-only supervision (#402).
     pub watch: WatchConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
@@ -417,6 +423,7 @@ impl Default for TelegramConfig {
             daily_summary: String::new(),
             api_base: String::new(),
             stream_drafts: false,
+            report_back: false,
             model_commands: false,
             assistant: TelegramAssistant::default(),
             watch: WatchConfig::default(),
@@ -1585,6 +1592,7 @@ impl Config {
                     daily_summary: t.daily_summary,
                     api_base: t.api_base,
                     stream_drafts: t.stream_drafts,
+                    report_back: t.report_back,
                     model_commands: t.model_commands,
                     watch: WatchConfig {
                         enabled: t.watch.enabled,
@@ -1659,6 +1667,12 @@ impl Config {
                         s.app_token_env.trim().to_string()
                     },
                     allowed_user_ids,
+                    mention_channels: s
+                        .mention_channels
+                        .iter()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                        .collect(),
                     word_commands: s.word_commands,
                     events: crate::notify::parse_event_names_in(&s.events, "slack.events")?,
                     prefix: if s.prefix.is_empty() {

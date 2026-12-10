@@ -183,7 +183,7 @@ inbox files).
 
 ### Display timezone
 
-Times in `atr status`, usage, and the dashboard use one zone. Telegram `/status` and `/tasks` use a **UTC** day (`Today (UTC)` in the card) because task timestamps are stored in UTC. Other Telegram clocks still use this zone:
+Times in `atr status`, usage, and the dashboard use one zone. Telegram `/status` and `/tasks` show the last 24 hours by default (`24 hours (UTC)` in the card; a rolling window, the same in every zone) and print times in UTC because task timestamps are stored in UTC. Other Telegram clocks still use this zone:
 
 ```toml
 display_timezone = ""          # empty or "local" = host local zone
@@ -479,7 +479,7 @@ file the key is read from depends on the host: see the table below.
 
 ```toml
 [dashboard]
-public_url = "https://ai-stack.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
+public_url = "https://host-a.<tailnet>.ts.net/"   # default "": Serve address if found, else the local URL
 ```
 
 Which file the key is read from depends on the host. The link is always to
@@ -544,7 +544,7 @@ allowed_chat_ids = [123456789]
 # Optional. Empty = check from.id against allowed_chat_ids.
 # allowed_user_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
-# Live Mini: only problems.
+# A live host: only problems.
 events = ["failed", "needs_attention", "stalled"]
 # "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted).
 # alerts = "failures"
@@ -556,6 +556,10 @@ events = ["failed", "needs_attention", "stalled"]
 # keeps the normal "thinking" message. Private-chat forum topics need no config:
 # each topic (`message_thread_id`) gets its own assistant session `tg<chat>_t<id>`.
 # stream_drafts = true
+# Default false (#400). true: a task started from a chat (/add, /code, /test)
+# reports failed / needs_attention and a check-only result back to that chat
+# or Slack thread. Off: alerts work exactly as before.
+# report_back = true
 # Plain-dir ops workspace for `/add host` (created if missing). Not a git
 # worktree; separate from repo worktrees and the assistant throwaway repo.
 # `mini_dir` is still accepted as a deprecated alias; host_dir wins if both set.
@@ -627,8 +631,8 @@ There is no `/sh` (or any other Telegram path that execs a shell).
 task after **Confirm**. Omit the workspace for answer-only. `host` uses
 `telegram.host_dir` (default `~/atr-ops`): a plain directory, created if
 missing, stored as workspace kind `dir`. Host tasks get a `host-` key
-prefix. `mini` is not reserved: a repo named `mini` is selectable, and
-`/add mini …` with no such repo is prompt text. `<repo>` must be an enabled
+prefix. `mhost` is not reserved: a repo named `mhost` is selectable, and
+`/add mhost …` with no such repo is prompt text. `<repo>` must be an enabled
 `[[repo]]` name (same git worktree and verify path as `atr add --repo` /
 a GitHub-issue task; branch-only, no PR). A disabled repo is rejected.
 iOS Smart Punctuation em/en dashes at the start of a flag token
@@ -694,7 +698,7 @@ no `telegram_agent` field. The assistant chat list is unchanged.
 [telegram.agent]
 enabled = false
 name = "atr"                 # empty = atr
-personality = ""             # empty = built-in persona (concise operator for Rimas); seeds SOUL.md
+personality = ""             # empty = built-in persona (concise operator for the owner); seeds SOUL.md
 persona_file = ""            # wins over SOUL.md and personality; a file that looks like a secret is ignored
 allow_issue_labels = false   # /label and ATR: /label
 status_inject_chars = 4000   # cap on the live status block
@@ -713,9 +717,16 @@ context_files = []           # read-only extras (files, dirs, or *.md globs), ne
 context_digest_files = []    # read-only extras compacted into a digest (e.g. rulings/*.md)
 ```
 
-When it is on, the assistant has a name and persona in the stable prompt
-(so the prefix hash stays put) and, after the variable marker, a `## Memory
-(atr)` block plus a `## atr status (live)` block. Memory is `MEMORY.md`
+When it is on, the assistant has a name and persona in the stable prompt,
+followed there by the stable context: a `## Memory (atr)` block (facts,
+topic notes, `context_files`, digest) and the `## Shared brain` block. They
+are built the same way every turn (fixed order, no clock), so the prefix
+hash stays put and the provider caches them with the session; an edit
+(`/remember`, a brain pull with changes) moves the hash once and the next
+turn starts a fresh session with a short chat summary (#400 prompt
+caching). After the variable marker come only what changes every turn:
+`## Who you are talking to`, `## Recent turns (atr log)` and
+`## atr status (live)`. Memory is `MEMORY.md`
 (one UTC-dated bullet per fact) and `log/YYYY-MM-DD.md` on the host. The
 directory is mode 0700, files 0600, and a local git repo with no remote
 (committed after each write, never pushed). Facts, logs, `context_files`, and
@@ -758,7 +769,7 @@ inject_chars = 6000          # characters of the brain in a turn's context
 atr clones `source` into `<worktree_root>/_src/assistant-brain` and pulls it
 (fetch + hard reset to `branch`) every `interval` and when a chat turn starts
 a fresh session, always on a background thread. Every `*.md` under `subdir`
-goes into the turn after the variable marker as `## Shared brain`, redacted;
+goes into the stable prompt prefix as `## Shared brain`, redacted;
 a file that looks like a secret is left out. A pull that fails (offline, no
 access) logs `shared brain pull failed (the chat keeps its last copy)` and
 never delays a reply. A local folder that is not a git repo is read in place.
@@ -785,7 +796,7 @@ warns when the memory directory exists and is not mode 0700. Dashboard JSON
 gains `telegram_agent` with `{name, memory, facts, log_days}` and never the
 memory text.
 
-Mini example (chat on grok then agy; work routed by class list; memory on
+Example (chat on grok then agy; work routed by class list; memory on
 the hub host). Existing installs leave this whole table out.
 
 ```toml
@@ -837,7 +848,7 @@ Every chat turn also gets, with the agent on or off (#400):
   `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
   cards.
 
-Exception-only task supervision (`[telegram.watch]`, #400). Off by default:
+Exception-only task supervision (`[telegram.watch]`, #402). Off by default:
 with `enabled = false` watch reads and writes nothing. With it on, `/watch on`
 sends the messages to the chat (Telegram chat, Slack DM or thread) where it is
 typed (default: the first owner's Telegram chat, else the first allowed chat),
@@ -881,8 +892,10 @@ Session and answer rules for the chat (#400):
 
 ```toml
 [telegram.assistant]
-# A stored CLI session idle longer than this is not resumed: the turn starts
-# a fresh session with a short summary of the chat. "0" = never by age.
+# A stored CLI session idle longer than this, or longer than the provider's
+# prompt-cache window (`cache_window`, claude 5m, others 1h; or the keep-warm
+# ttl), is not resumed: the turn starts a fresh session with a short summary
+# of the chat instead of re-reading a cold session. "0" = never by age.
 # A session whose stable prompt prefix changed always starts fresh.
 session_max_idle = "1h"
 ```
@@ -902,17 +915,18 @@ today's stall degrade / resume / failover behaviour.
 
 ### Slack (`[slack]`)
 
-Optional Slack transport for the same Atr Bot agent (`[telegram.agent]` / `[telegram.assistant]`) plus a Slack alert sink beside Telegram and `[notify.tincan]`. Off by default (`enabled = false`).
+Optional Slack transport for the same atr assistant agent (`[telegram.agent]` / `[telegram.assistant]`) plus a Slack alert sink beside Telegram and `[notify.tincan]`. Off by default (`enabled = false`).
 
 ```toml
 [slack]
 enabled = false
 bot_token_env = "ATR_SLACK_BOT_TOKEN"   # xoxb-... bot token (value in shadow.env, never in config.toml)
 app_token_env = "ATR_SLACK_APP_TOKEN"   # xapp-... app-level token for Socket Mode (in shadow.env)
-allowed_user_ids = []                   # Slack user IDs allowed to DM Atr Bot, e.g. ["U01234567"]
+allowed_user_ids = []                   # Slack user IDs allowed to DM atr assistant, e.g. ["U01234567"]
 events = []                             # empty = all standard task events except opt-in cache_miss; same names & filter as [telegram] events
 prefix = "atr:"                         # prefix on Slack alerts
 daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
+word_commands = false                   # true: a single command word in a DM or mention ("dashboard") runs that command
 
 [slack.alerts]
 channel = ""                            # Slack channel ID (e.g. "C01234567") for atr alerts
@@ -933,7 +947,7 @@ Setup:
 4. **Event Subscriptions** (*Features → Event Subscriptions* → turn on): under *Subscribe to bot events*, add `message.im` (and `app_mention` for channel @mentions).
 5. **Interactivity & Shortcuts** (*Features → Interactivity & Shortcuts* → turn on) so Block Kit **Confirm / Cancel** buttons deliver `block_actions` over Socket Mode.
 6. **App Home** (*Features → App Home*): enable *Messages Tab* and *Allow users to send Slash commands and messages from the messages tab* so you can DM the bot.
-7. **Install the app** to your workspace, copy the **Bot User OAuth Token** (`xoxb-...`), and invite the bot to your alerts channel (`/invite @AtrBot`) if using `[slack.alerts] channel`.
+7. **Install the app** to your workspace, copy the **Bot User OAuth Token** (`xoxb-...`), and invite the bot to your alerts channel (`/invite @<bot name>`) if using `[slack.alerts] channel`.
 8. **Store tokens on the host only** in `~/.config/atr/shadow.env` (mode `0600`), never in `config.toml`, chat, git, or logs:
    ```sh
    ATR_SLACK_BOT_TOKEN=xoxb-...
@@ -961,7 +975,7 @@ atr doctor
 
 `atr slack test` calls `auth.test` with the bot token, posts one test message to `[slack.alerts] channel` (`atr: test alert from `atr slack test` on <host>…`), and, when `allowed_user_ids` is set, checks the app-level token with `apps.connections.open`. It prints one `ok` / `FAIL` line per step with a `fix:` line for the usual errors (`not_in_channel`: invite the bot to the channel; `channel_not_found`: use the channel ID; `not_allowed_token_type`: the two tokens are swapped), and exits 1 on any failure. It reads the tokens from the shell or `shadow.env`, so it works before the restart and before `enabled = true`. It never prints a token.
 
-`atr serve` gets the tokens from its environment, which `atr-serve.sh` fills from `shadow.env` once, at start. `atr config set` reloads the config but not the environment, so **a token added to `shadow.env` needs `atr service restart`**. Until then the `slack` doctor line is not `ok`:
+`atr serve` gets the tokens from its environment, which `atr-serve.sh` fills from `shadow.env` once, at start. Host-local environment that is not a secret and not atr's (`JAVA_HOME`, `ADB_LIBUSB`, `TINCAN_CONFIG`, an extra `PATH` for maestro, …) goes in `~/.config/atr/serve-env.sh`, which the launcher sources after `shadow.env` when it exists, with `set -a` like `shadow.env`, so plain `KEY=value` lines are exported to `atr serve`. `atr service install` and `atr upgrade` rewrite `atr-serve.sh` from the template, so lines added to it by hand are lost; a rewrite of a launcher that differs keeps it as `atr-serve.sh.bak` and logs `replacing the service launcher`. `atr config set` reloads the config but not the environment, so **a token added to `shadow.env` needs `atr service restart`**. Until then the `slack` doctor line is not `ok`:
 
 ```text
 FAIL  slack   ATR_SLACK_BOT_TOKEN in shadow.env, ATR_SLACK_APP_TOKEN in shadow.env, reachable (Acme/atrbot), allow-list=1 user(s), alerts=C01234567, service: ATR_SLACK_APP_TOKEN is not set in the atr serve environment; restart atr serve after editing shadow.env
@@ -975,11 +989,11 @@ After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, 
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
-- **Channel @mentions and threads (#400):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
+- **Channel @mentions and threads (#400):** only in the channels listed in `[slack] mention_channels = ["C0123…"]` (default empty: no channel; team channels are opt-in one by one), an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply goes back into that thread (from a DM, to the DM). With `[telegram] report_back = true` (default off) a failure or needs-attention line goes there too, and a check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there as well. All chat features are optional: [OPTIONAL-FEATURES.md](OPTIONAL-FEATURES.md).
 - **One person across Telegram and Slack (#400):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
   ```toml
   [[telegram.agent.owner]]
-  name = "Rimas"
+  name = "the owner"
   telegram = 123456789        # Telegram chat id (private chat = user id); 0 = none
   slack = "U01234567"         # Slack member id; empty = none
   ```
@@ -1626,8 +1640,8 @@ free provider does not start the task.
 Research does **not** count against `max_total`. It is a light, API-bound
 turn (about the same steady RAM as one coding CLI, well under 1 GiB). Folding
 it into `max_total` would leave it queued behind a multi-hour proof even when
-the host still has room. `max_research` is its own cap. On the measured Mini
-(M4 Pro, 48 GiB) and M1 Pro (32 GiB), a safe set is `max_testing = 1`,
+the host still has room. `max_research` is its own cap. On a measured Mac mini
+(M4 Pro, 48 GiB) and an M1 Pro Mac (32 GiB), a safe set is `max_testing = 1`,
 `max_coding = 3`, `max_total = 3` (either 3 coding, or 1 testing + 2 coding),
 and `max_research = 3` beside that mix.
 
@@ -1766,8 +1780,8 @@ ack_timeout = "3m"            # unclaimed lane must show a task by then, else re
 cycle_max_age = "6h"          # open cycle closes as expired after this age (0 = off)
 
 [[worker]]
-name = "mini"                 # letters, digits, - or _; unique
-label = "atr:mini"            # default atr:<name>; starts with atr:, no lane suffix; unique
+name = "mhost"                 # letters, digits, - or _; unique
+label = "atr:mhost"            # default atr:<name>; starts with atr:, no lane suffix; unique
 local = true                  # this process; at most one local worker (a hub-only service has none)
 capabilities = ["ios", "android"]   # default both
 daytime_only = false
@@ -1787,7 +1801,7 @@ On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
 
 ```toml
 [hub_report]
-hub_url = ""                  # base URL of the hub's listener, e.g. "https://mini.example.ts.net"; empty = off
+hub_url = ""                  # base URL of the hub's listener, e.g. "https://mhost.example.ts.net"; empty = off
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
 ```
@@ -1805,8 +1819,8 @@ placement = true              # project load/memory before assigning; false = sl
 placement_max_load = 0.85     # per-core limit when a worker does not report its own [host] max_load
 
 [hub.allowed_workers]         # absent key = every worker; repo and class lists combine (both must allow)
-"acme/app" = ["mini", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
-coding = ["mini", "m1"]       # class: coding | proof | research | review
+"acme/app" = ["mhost", "m1"]   # a repo: its GitHub slug, or its [[repo]] name (app = [...])
+coding = ["mhost", "m1"]       # class: coding | proof | research | review
 
 [hub.author_agents]           # review end-wake (#356): pull request author's GitHub login -> Tincan agent; others get notify_agent
 "my-bot" = "codex-win"
@@ -2274,7 +2288,7 @@ line (`driver <name>`), `atr status --json | jq .driver`, and `atr doctor`
 ## Other commands
 
 `atr gc --dry-run`, `atr shadow report --since 7d`, `atr tasks rm`,
-`atr usage --period month --by provider`.
+`atr usage --period 30d --by provider`.
 
 ## Provider capabilities
 

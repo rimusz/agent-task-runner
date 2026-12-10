@@ -50,7 +50,8 @@ pub use reconcile::{
 };
 pub use stop::{stop_runs, stop_runs_begin, stop_runs_finish, StoppedRun};
 
-use dispatch::{fail_strict, live_ollama_same_model, live_provider_count};
+pub(crate) use dispatch::live_provider_count;
+use dispatch::{fail_strict, live_ollama_same_model};
 use execute::{git_diff, run_claimed};
 use failover::{handle_failover, try_transient_retry};
 use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_for_desktop};
@@ -93,7 +94,7 @@ pub(super) fn notify_run(
         snap.key = task.key.clone();
     }
     snap.shadow = task.shadow;
-    // #400 watch: while the assistant supervises, it speaks for this event
+    // #402 watch: while the assistant supervises, it speaks for this event
     // (one message per incident) instead of atr's own chat alert.
     if crate::telegram::watch::on_event(shared, cfg, event, body, &snap).handled() {
         crate::tincan::notify(cfg, event, body, snap.shadow, Some(&snap));

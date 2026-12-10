@@ -45,7 +45,7 @@ pub enum AgentAction {
         text: String,
         replace: bool,
     },
-    /// Append a line to a shared-brain file and push it (#400).
+    /// Append a line to a shared notes file and push it (#381).
     BrainNote {
         file: String,
         text: String,
@@ -54,7 +54,7 @@ pub enum AgentAction {
 
 pub fn default_personality(name: &str) -> String {
     format!(
-        "{name} is a concise, direct, friendly operator for Rimas. \
+        "{name} is a concise, direct, friendly operator for the owner. \
 Answer in plain language. Give times in UTC with Dubai in brackets (UTC+4). \
 Say plainly when you are unsure. Never invent status."
     )
@@ -91,7 +91,8 @@ fn seed_personality(cfg: &Config) -> String {
 
 /// Stable instructions (name + persona + routing). Not placed after
 /// `prompt::VARIABLE_MARKER`, so the prompt-cache prefix stays put while
-/// memory and live status change.
+/// the chat log and live status change (stable memory and the shared brain
+/// come from [`stable_context`] and move it only when they change).
 pub fn stable_instructions(cfg: &Config) -> String {
     let name = &cfg.telegram.agent.name;
     let persona = personality_text(cfg);
@@ -144,8 +145,32 @@ Do not push the memory git repo.\n",
     text.push_str("Do not edit files here. Do not use the shell.\n");
     let readme = dir.join("README.md");
     crate::util::refuse_symlinks_near(&readme, 0)?;
-    std::fs::write(readme, text)?;
+    // Write only on a real change (#400 prompt caching: no churn per turn).
+    if std::fs::read_to_string(&readme).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(readme, text)?;
+    }
     Ok(())
+}
+
+/// The part of the agent's context that changes only on a real edit:
+/// memory facts, topic notes, context files and the shared brain, in a
+/// fixed order with no clock (#400 prompt caching). It goes in the stable
+/// prefix, so the provider caches it with the session; a change moves the
+/// prefix hash once and the next turn starts a fresh session.
+pub fn stable_context(cfg: &Config) -> String {
+    if !cfg.telegram.agent.enabled {
+        return String::new();
+    }
+    let mut out = String::new();
+    for block in [memory::stable_block(cfg), brain::context_block(cfg)] {
+        if block.trim().is_empty() {
+            continue;
+        }
+        out.push('\n');
+        out.push_str(block.trim_end());
+        out.push('\n');
+    }
+    redact_secrets(&out)
 }
 
 /// Meta key that records who wrote the latest message of an assistant chat.
@@ -190,8 +215,9 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
     format!("## Who you are talking to\n{who}, on {place}.\n")
 }
 
-/// Who wrote, memory, shared brain, then live status. All belong after
-/// `VARIABLE_MARKER`.
+/// Who wrote, the recent memory log, then live status. All belong after
+/// `VARIABLE_MARKER`; stable memory and the shared brain are in
+/// [`stable_context`].
 pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     let cfg = shared.config.read().unwrap().clone();
     if !cfg.telegram.agent.enabled {
@@ -201,20 +227,14 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     if let Ok(Some(speaker)) = shared.db.meta_get(&speaker_key(task_key)) {
         out.push_str(&speaker_block(&cfg, &speaker, task_key));
     }
-    let mem = memory::inject_block(&cfg);
-    if !mem.is_empty() {
-        out.push_str(&mem);
+    // Facts, topics, context and the shared brain are in the stable prefix
+    // ([`stable_context`]); only what changes every turn goes here.
+    let log = memory::log_block(&cfg);
+    if !log.is_empty() {
+        out.push_str(&log);
         if !out.ends_with('\n') {
             out.push('\n');
         }
-    }
-    let brain = brain::context_block(&cfg);
-    if !brain.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&brain);
-        out.push('\n');
     }
     let live = status::live_block(shared);
     if !live.is_empty() {
