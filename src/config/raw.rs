@@ -554,7 +554,7 @@ impl Default for RawSlack {
 pub struct RawTelegramAssistant {
     #[serde(default)]
     pub enabled: bool,
-    /// Empty = first available provider in order.
+    /// Empty (and no `providers`) = Grok Build first, then `[[provider]]` order.
     #[serde(default)]
     pub provider: String,
     /// Ordered preference: the first enabled provider that is not busy,
@@ -563,6 +563,10 @@ pub struct RawTelegramAssistant {
     pub providers: Vec<String>,
     #[serde(default = "default_assistant_timeout")]
     pub timeout: String,
+    /// A stored chat session idle longer than this starts fresh with a short
+    /// summary of the chat instead of resuming (#381). "0" = never by age.
+    #[serde(default = "default_assistant_session_max_idle")]
+    pub session_max_idle: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

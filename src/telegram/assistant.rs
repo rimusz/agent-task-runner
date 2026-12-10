@@ -54,9 +54,12 @@ pub fn assistant_stable_suffix() -> String {
 You are answering in Telegram about atr.\n\
 Never use the shell, edit files, or run git/gh. Do not write config.toml or shadow.env.\n\
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
+Actions (retry, cancel, pause/resume, enable/disable, config) are only ever proposed that way; the owner confirms each one.\n\
+{}\
 For coding requests on a repo propose `ATR: /code <repo> <prompt>`, for test/proof requests `ATR: /test <repo> <prompt>` or `ATR: /test <repo> #<n>`; `ATR: /add` still works.\n\
 atr will show Confirm before applying anything (config as old → new; /add as workspace / provider / model / agent / prompt).\n\n\
 ## atr skill\n\n{}\n",
+        super::knowledge::prompt_lines(),
         crate::skill::SKILL_MD
     )
 }
@@ -526,6 +529,7 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/enable"
             | "/disable"
             | "/help"
+            | "/diag"
     )
 }
 
@@ -576,11 +580,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         return Vec::new();
     };
     if outcome != "success" {
-        let text = if outcome == "stalled" || outcome == "run_timeout" {
-            "assistant timed out. Try again or /status.".into()
-        } else {
-            format!("assistant run {outcome}. Try again or /status.")
-        };
+        let text = super::turn::not_answered_text(outcome);
         return vec![Outgoing {
             chat_id: chat,
             text: sanitize(&text, &[]),
@@ -592,16 +592,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         }];
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    // Never the run's outcome word: that once put a bare "success" in the
+    // chat (#381). The scheduler already turns a run with no answer text
+    // into `empty_reply`, so this is only a guard.
     let raw = crate::handoff::last_assistant_text(&events)
-        .or_else(|| {
-            shared
-                .db
-                .list_runs(Some(key))
-                .ok()
-                .and_then(|runs| runs.into_iter().rev().find(|r| r.id == run_id))
-                .and_then(|r| r.outcome.clone())
-        })
-        .unwrap_or_else(|| "(no assistant text)".into());
+        .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
     let mut cmds = parse_atr_commands(&raw);
     // telegram agent: /remember and /label are driveable only while the agent is on.
     if shared.config.read().unwrap().telegram.agent.enabled {
@@ -611,9 +606,21 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             }
         }
     }
+    // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
+    let diags = super::diag::requested(&cmds);
+    cmds.retain(|c| !diags.contains(c));
     let mut visible = strip_atr_lines(&raw);
     if visible.is_empty() {
-        visible = if cmds.is_empty() {
+        visible = if !diags.is_empty() && cmds.is_empty() {
+            let what: Vec<String> = diags
+                .iter()
+                .map(|d| match super::diag::parse(d) {
+                    Ok(c) => c.display(),
+                    Err(_) => d.clone(),
+                })
+                .collect();
+            format!("Checking: {}…", what.join(", "))
+        } else if cmds.is_empty() {
             "(no assistant text)".into()
         } else {
             "Proposed command — Confirm to apply.".into()
@@ -653,7 +660,17 @@ pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome
 fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let footer = if let Some(chat) = chat_from_assistant_key(key) {
-        let provider = inflight_provider(shared, key);
+        // The scheduler drops the in-flight entry before delivering, so the
+        // run row names the provider (the footer said "assistant", #381).
+        let provider = inflight_provider(shared, key).or_else(|| {
+            shared
+                .db
+                .run_by_id(run_id)
+                .ok()
+                .flatten()
+                .map(|r| r.provider)
+                .filter(|p| !p.is_empty())
+        });
         finish_interim(
             shared,
             &cfg,
@@ -677,6 +694,78 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     }
     // telegram agent: turn log + terminal task lines (no-op when the agent is off).
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    if let Some(chat) = chat_from_assistant_key(key) {
+        let (line, queued) = run_diag_followup(shared, key, run_id, outcome);
+        if let Some(line) = line {
+            send_one(&cfg, chat, &sanitize(&line, &[]), None);
+        }
+        if queued {
+            // Same "thinking" bubble as a typed message; the follow-up turn
+            // removes it when it answers.
+            send_outgoing(
+                shared,
+                &cfg,
+                Outgoing {
+                    chat_id: chat,
+                    text: interim_working_text(Some(&configured_agent_name(shared))),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                    thread_id: thread_from_assistant_key(key),
+                },
+            );
+        }
+    }
+}
+
+/// After an answered turn: run its `ATR: /diag …` requests (#381). Returns a
+/// line for the chat (refused, or the round limit) and whether a follow-up
+/// turn with the output was queued.
+pub fn run_diag_followup(
+    shared: &Shared,
+    key: &str,
+    run_id: i64,
+    outcome: &str,
+) -> (Option<String>, bool) {
+    if outcome != "success" {
+        return (None, false);
+    }
+    let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    let Some(answer) = crate::handoff::last_assistant_text(&events) else {
+        return (None, false);
+    };
+    match super::diag::after_turn(shared, key, run_id, &answer) {
+        super::diag::Followup::None => (None, false),
+        super::diag::Followup::Queued(_) => (None, true),
+        super::diag::Followup::Limit => (
+            Some(format!(
+                "Stopped after {} rounds of checks for this question. Ask again to look further.",
+                super::diag::MAX_DIAG_ROUNDS
+            )),
+            false,
+        ),
+        super::diag::Followup::Refused(why) => {
+            (Some(format!("Not run: {}", why.join("; "))), false)
+        }
+    }
+}
+
+/// The turn was queued again (next provider, fresh session, or a wait for a
+/// provider): one short line, and the "thinking" message stays up (#381).
+pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &str) {
+    let text = super::turn::retrying_text(provider, outcome);
+    if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
+        tracing::info!(task = %key, %channel, "{text}");
+        return;
+    }
+    let Some(chat) = chat_from_assistant_key(key) else {
+        return;
+    };
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    with_thread(thread_from_assistant_key(key), || {
+        send_one(&cfg, chat, &sanitize(&text, &[]), None);
+    });
 }
 
 pub async fn assistant_snapshot(shared: &Shared) -> String {

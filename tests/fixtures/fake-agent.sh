@@ -240,6 +240,8 @@ emit_success() {
 EOF
       ;;
     grok)
+      # Real grok streaming-json sends the answer as text deltas (#381).
+      echo '{"type":"text","data":"done"}'
       # Real grok repeats running totals; atr must store one row (last wins).
       echo '{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":12,"reasoning_tokens":3,"total_tokens":120}}'
       echo '{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":12,"reasoning_tokens":3,"total_tokens":120}}'
@@ -550,6 +552,20 @@ PY
     git add README.md >/dev/null 2>&1
     git -c user.name=fake -c user.email=fake@example.invalid commit -qm "agent commit" >/dev/null 2>&1 || true
     emit_success
+    exit 0
+    ;;
+  empty_answer)
+    # Exit 0 with no answer text (#381: grok resumed a stale session and
+    # printed only usage and end).
+    case "$KIND" in
+      grok)
+        echo '{"type":"thought","data":"hmm"}'
+        echo "{\"type\":\"end\",\"stopReason\":\"end_turn\",\"sessionId\":\"${sid}\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"output_tokens\":1}}"
+        ;;
+      *)
+        echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"session_id\":\"${sid}\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}"
+        ;;
+    esac
     exit 0
     ;;
   assistant)

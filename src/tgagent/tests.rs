@@ -580,3 +580,134 @@ fn status_and_doctor_lines_when_enabled() {
     assert_eq!(field["memory"], true);
     assert!(!dash.to_string().contains("one fact"), "{dash}");
 }
+
+#[test]
+fn soul_md_is_seeded_editable_after_confirm_and_in_the_prefix() {
+    // #381: SOUL.md in the memory dir is the persona from the first turn on.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let ws = telegram::ensure_assistant_repo(&cfg).unwrap();
+    let soul = cfg.telegram.agent.memory.dir.join("SOUL.md");
+    let seeded = fs::read_to_string(&soul).unwrap();
+    assert!(seeded.contains("short and direct"), "{seeded}");
+    let readme = fs::read_to_string(ws.join("README.md")).unwrap();
+    assert!(readme.contains("ATR: /diag"), "{readme}");
+    assert!(readme.contains("ATR: /soul add"), "{readme}");
+    let before = prompt::hash_prefix(&prefix_of(&cfg));
+
+    let shown = handle_update(&shared, &msg("/soul")).unwrap();
+    assert!(
+        shown[0].text.contains("short and direct"),
+        "{}",
+        shown[0].text
+    );
+
+    let ask = handle_update(&shared, &msg("/soul add Always name the task key.")).unwrap();
+    assert!(ask[0].markup.is_some(), "a SOUL change needs Confirm");
+    assert!(!fs::read_to_string(&soul).unwrap().contains("task key"));
+    let done = press(&shared, &ask[0]);
+    assert!(
+        done[0].text.contains("added to SOUL.md"),
+        "{}",
+        done[0].text
+    );
+    assert!(fs::read_to_string(&soul)
+        .unwrap()
+        .contains("Always name the task key."));
+    // The persona is in the stable prefix, so the next turn starts fresh.
+    let prefix = prefix_of(&cfg);
+    assert!(prefix.contains("Always name the task key."), "{prefix}");
+    assert_ne!(prompt::hash_prefix(&prefix), before);
+
+    // The assistant may only propose it; the owner still confirms.
+    let cmds = extra_commands("ok\nATR: /soul set Be terse.\n");
+    assert_eq!(cmds, vec!["/soul set Be terse.".to_string()]);
+    let proposed = try_pages(&shared, 42, &cmds[0]).unwrap();
+    assert!(proposed[0].markup.is_some());
+    let done = press(&shared, &proposed[0]);
+    assert!(done[0].text.contains("replaced"), "{}", done[0].text);
+    assert_eq!(fs::read_to_string(&soul).unwrap(), "# Soul\n\nBe terse.\n");
+
+    let secret = handle_update(
+        &shared,
+        &msg("/soul add key ghp_abcdefghijklmnopqrstuvwxyz"),
+    )
+    .unwrap();
+    assert!(
+        secret[0].text.contains("looks like a secret"),
+        "{}",
+        secret[0].text
+    );
+    assert!(secret[0].markup.is_none());
+}
+
+#[test]
+fn topic_notes_are_dated_and_injected() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let out = handle_update(&shared, &msg("/note hub drain a worker before its upgrade")).unwrap();
+    assert!(out[0].text.contains("noted in hub.md"), "{}", out[0].text);
+    let file = fs::read_to_string(cfg.telegram.agent.memory.dir.join("hub.md")).unwrap();
+    let today = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    assert!(
+        file.contains(&format!("- {today} drain a worker before its upgrade")),
+        "{file}"
+    );
+    let block = memory::inject_block(&cfg);
+    assert!(block.contains("### Topics"), "{block}");
+    assert!(block.contains("hub (hub.md)"), "{block}");
+    for bad in ["/note Hub x", "/note soul x", "/note ../x y", "/note hub"] {
+        let r = handle_update(&shared, &msg(bad)).unwrap();
+        assert!(
+            r[0].text.starts_with("usage") || r[0].text.contains("nothing to remember"),
+            "{bad}: {}",
+            r[0].text
+        );
+    }
+    assert!(!cfg.telegram.agent.memory.dir.join("soul.md").exists());
+}
+
+#[test]
+fn memory_writes_never_follow_a_symlink() {
+    // #381 review: a link planted in the memory dir is refused, not followed.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    memory::ensure(&cfg).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    fs::write(&victim, "keep\n").unwrap();
+    let dir = &cfg.telegram.agent.memory.dir;
+    std::os::unix::fs::symlink(&victim, dir.join("hub.md")).unwrap();
+    let e = memory::note(&cfg, "hub", "x").unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
+    std::os::unix::fs::symlink(&victim, dir.join("SOUL.md")).unwrap();
+    assert!(memory::edit_soul(&cfg, "be terse", false).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    // Nor read into the prompt.
+    assert!(!memory::inject_block(&cfg).contains("keep"));
+    assert!(!prefix_of(&cfg).contains("keep\n"));
+}
+
+#[test]
+fn topic_notes_survive_a_full_memory_block() {
+    // #381 review: facts and logs that fill `max_inject_chars` must not
+    // push `### Topics` out, also when the facts budget is 0.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    for extra in ["", "facts_inject_chars = 0\n"] {
+        let shared = shared_with(
+            &agent_toml(extra).replace("max_inject_chars = 12000", "max_inject_chars = 3000"),
+        );
+        let cfg = shared.config.read().unwrap().clone();
+        for i in 0..60 {
+            memory::remember(&cfg, &format!("fact {i} {}", "f".repeat(80))).unwrap();
+            memory::append_log(&cfg, &format!("- turn {i} {}", "l".repeat(200))).unwrap();
+        }
+        memory::note(&cfg, "hub", "TOPIC-LINE-KEPT drain first").unwrap();
+        let block = memory::inject_block(&cfg);
+        assert!(block.chars().count() <= 3000, "{}", block.len());
+        assert!(block.contains("TOPIC-LINE-KEPT"), "{extra}: {block}");
+    }
+}

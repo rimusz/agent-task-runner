@@ -110,6 +110,20 @@ fn opencode_text(events: &[EventRow]) -> Option<String> {
     }
 }
 
+fn is_tool_step(ty: &str) -> bool {
+    matches!(
+        ty,
+        "tool_call"
+            | "tool_call_update"
+            | "tool_use"
+            | "tool_result"
+            | "tool"
+            | "function_call"
+            | "SubagentCompleted"
+            | "subagent_completed"
+    )
+}
+
 fn grok_stream_text(events: &[EventRow]) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for ev in events.iter().rev() {
@@ -123,6 +137,10 @@ fn grok_stream_text(events: &[EventRow]) -> Option<String> {
                 None => break,
             },
             "thought" | "usage" | "end" => continue,
+            // Only a tool step ends the answer; any other line a newer grok
+            // prints after its text (a status, a compaction note) is skipped
+            // instead of losing the answer (#381).
+            t if !is_tool_step(t) => continue,
             _ => {
                 if !parts.is_empty() {
                     break;
@@ -1132,6 +1150,24 @@ mod grok_stream_tests {
             ev(r#"{"type":"end","usage":{"input_tokens":1}}"#),
         ];
         assert_eq!(last_assistant_text(&events).as_deref(), Some("OK"));
+    }
+
+    #[test]
+    fn grok_answer_survives_trailing_status_lines_but_not_a_tool_call() {
+        let events = vec![
+            ev(r#"{"type":"text","data":"OK"}"#),
+            ev(r#"{"type":"compaction","sessionId":"s1"}"#),
+            ev(r#"{"type":"usage","usage":{"input_tokens":1}}"#),
+            ev(r#"{"type":"end","stopReason":"end_turn","sessionId":"s1"}"#),
+        ];
+        assert_eq!(last_assistant_text(&events).as_deref(), Some("OK"));
+        // Text, then a tool call, then nothing: no final answer.
+        let events = vec![
+            ev(r#"{"type":"text","data":"Let me look."}"#),
+            ev(r#"{"type":"tool_call","name":"read_file"}"#),
+            ev(r#"{"type":"end","stopReason":"end_turn","sessionId":"s1"}"#),
+        ];
+        assert_eq!(last_assistant_text(&events), None);
     }
 
     #[test]

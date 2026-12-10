@@ -694,8 +694,8 @@ no `telegram_agent` field. The assistant chat list is unchanged.
 [telegram.agent]
 enabled = false
 name = "atr"                 # empty = atr
-personality = ""             # empty = built-in persona (concise operator for Rimas)
-persona_file = ""            # wins over personality; a file that looks like a secret is ignored
+personality = ""             # empty = built-in persona (concise operator for Rimas); seeds SOUL.md
+persona_file = ""            # wins over SOUL.md and personality; a file that looks like a secret is ignored
 allow_issue_labels = false   # /label and ATR: /label
 status_inject_chars = 4000   # cap on the live status block
 
@@ -728,6 +728,20 @@ ahead of noisy logs. `/remember` and `ATR: /remember`
 save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
+
+With memory on, the memory dir also holds (#381):
+
+- `SOUL.md`: the persona (name, role, tone, how it works). It is created
+  from `personality` (or the built-in persona) the first time and is the
+  persona from then on, unless `persona_file` is set. `/soul` shows it;
+  `/soul add <line>` and `/soul set <text>` change it after Confirm (the
+  assistant may propose them as `ATR:` lines; the owner still confirms).
+  It is in the stable prompt, so the next turn starts a fresh session.
+- `<topic>.md`: details on one topic, one UTC-dated bullet per line, from
+  `/note <topic> <text>` or `ATR: /note …` (like `/remember`: no Confirm in
+  Telegram, a Confirm card in Slack;
+  topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
+  memory block under `### Topics` (at most 1500 characters).
 
 `/hosts` (aliases `/hub`, `/swarm`) prints workers, queue and host load with no LLM turn, with the agent on or off. `/whoami` prints
 the name, the chat provider list, and whether memory is on. `/label <repo>
@@ -771,6 +785,46 @@ priority = 10
 enabled = true
 intake_labels = ["atr:go", "atr:test", "atr:code"]
 ```
+
+Every chat turn also gets, with the agent on or off (#381):
+
+- **Knowledge pack**: the atr docs (`README.md`, `CONFIG.md`,
+  `HOW-IT-WORKS.md`, `TROUBLESHOOTING.md`, `USAGE.md`, `HUB.md`,
+  `hub-and-workers.md`), the operator skill (`skills/atr`, the same file as
+  the `atr-operator` plugin skill) and the hub skill (`skills/atr-hub-ops`),
+  built into the binary and written under `knowledge/` in the chat's
+  worktree before each turn, with `knowledge/KNOWLEDGE.md`
+  (`docs/assistant/KNOWLEDGE.md`) as the map. The prompt points to it.
+- **Read-only diagnosis**: an answer line `ATR: /diag <command>` makes atr
+  run `atr --config <this config> <command>` (for `hub cycles` and
+  `worker list`, the `hub.toml` beside it when there is one) and queue the
+  output as the chat's next turn, so the assistant explains it. Allowed:
+  `status`, `doctor`, `tasks [<key>] [--verbose] [--repo <repo>]`, `usage`,
+  `logs [--task <key>]` (last 80 lines), `slots`, `providers`, `repos`,
+  `hub cycles [--all]`, `worker list`; anything else (`tasks rm`,
+  `providers move`, `hub reset`, other flags) is refused before it runs.
+  At most 4 commands an answer, 6000 characters each, redacted, and 2
+  diagnosis rounds in a row for one question. Actions (`/retry`, `/cancel`,
+  `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
+  cards.
+
+Session and answer rules for the chat (#381):
+
+```toml
+[telegram.assistant]
+# A stored CLI session idle longer than this is not resumed: the turn starts
+# a fresh session with a short summary of the chat. "0" = never by age.
+# A session whose stable prompt prefix changed always starts fresh.
+session_max_idle = "1h"
+```
+
+With neither `providers` nor `provider` set, the chat uses Grok Build first
+(every `kind = "grok"` provider), then the other providers in file order, and
+moves down that order when a provider is busy, cooling or limited. A run that
+exits cleanly without an answer is `empty_reply`, never success: it is retried
+on a fresh session (when it had resumed one), then on the next provider, and
+only then reported as `assistant gave an empty answer`. See
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#telegram).
 
 A Telegram assistant task (`tg<chat>`) that hits its timeout or stall fails
 only that run. The chat is told it timed out. The provider is not marked
@@ -2036,7 +2090,7 @@ Runnable tasks are ordered by label `priority` first (lower first; a task with n
 | **Driver** (planning + review) | top-level `driver = "<provider name>"` | `grok` if that provider is enabled, else the first enabled `[[provider]]` |
 | **Class list** (tasks that carry the label) | `[labels.<name>] providers`, `strict`, `priority` | global `[[provider]]` order; `strict` false; priority 0 |
 | **Workers** (no class list) | `[[provider]]` order + `enabled` | first available provider in order |
-| **Telegram assistant** (free-text chat) | `[telegram.assistant] providers` (ordered list), else `provider` | first available provider in order (it does **not** use `driver` or a class list) |
+| **Telegram assistant** (free-text chat) | `[telegram.assistant] providers` (ordered list), else `provider` | every `[[provider]]`, Grok Build (`kind = "grok"`) first, then file order; the first that is not busy, cooling or limited (it does **not** use `driver` or a class list) |
 | **TUI / ask** (bare `atr` / `atr tui` / `atr ask`) | session pin, then `--provider`, then `[tui] providers`, after any class list | first available provider in order (it does **not** use `driver`) |
 
 The model is always per provider: `[[provider]] model` (empty = the CLI's own
@@ -2057,7 +2111,7 @@ kind = "grok"
 
 [telegram.assistant]
 enabled = true
-provider = "grok"            # optional; empty = first available in order
+provider = "grok"            # optional; empty (and no providers) = grok-kind first, then file order
 # providers = ["grok", "codex", "claude"]  # optional ordered list; wins over provider
 
 # Optional TUI / ask order (bare `atr` / `atr tui` / `atr ask`). Empty = global [[provider]]

@@ -15,20 +15,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use defaults::{
-    default_agent_name, default_assistant_timeout, default_at, default_avoidable_miss_warn_rate,
-    default_branch, default_branch_prefix, default_cache_warn, default_checklist_bytes,
-    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_daily,
-    default_gc_events, default_gc_on_task_end, default_gc_pool_clean, default_gc_pool_idle_days,
-    default_gc_runs, default_gc_shadow, default_gc_warn_size_gb, default_gc_worktree, default_gh,
-    default_gh_coding_labels, default_gh_coding_output, default_gh_label, default_handoff_bytes,
-    default_headline_min_input, default_heartbeat, default_host_build_jobs_load,
-    default_host_cooldown, default_host_dir, default_host_external_ttl, default_host_load,
-    default_host_mem, default_host_pressure, default_host_settle, default_host_verify_wait,
-    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
-    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
-    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
-    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
-    default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_agent_name, default_assistant_session_max_idle, default_assistant_timeout, default_at,
+    default_avoidable_miss_warn_rate, default_branch, default_branch_prefix, default_cache_warn,
+    default_checklist_bytes, default_cooldown, default_dashboard_bind, default_degraded_stall,
+    default_gc_daily, default_gc_events, default_gc_on_task_end, default_gc_pool_clean,
+    default_gc_pool_idle_days, default_gc_runs, default_gc_shadow, default_gc_warn_size_gb,
+    default_gc_worktree, default_gh, default_gh_coding_labels, default_gh_coding_output,
+    default_gh_label, default_handoff_bytes, default_headline_min_input, default_heartbeat,
+    default_host_build_jobs_load, default_host_cooldown, default_host_dir,
+    default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
+    default_host_settle, default_host_verify_wait, default_kill_grace, default_lessons_bytes,
+    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
+    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
+    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
+    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
     default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
@@ -167,6 +167,9 @@ pub struct TelegramAssistant {
     /// Ordered provider list (deduplicated, validated against `[[provider]]`).
     pub providers: Vec<String>,
     pub timeout: Duration,
+    /// A chat session idle longer than this starts fresh with a short
+    /// summary (#381). Zero = never by age (a changed prompt prefix still does).
+    pub session_max_idle: Duration,
 }
 
 impl Default for TelegramAssistant {
@@ -176,6 +179,7 @@ impl Default for TelegramAssistant {
             provider: String::new(),
             providers: Vec::new(),
             timeout: Duration::from_secs(600),
+            session_max_idle: Duration::from_secs(3600),
         }
     }
 }
@@ -1152,18 +1156,37 @@ impl TelegramAssistant {
     }
 
     /// Human form of the configured choice: `grok > codex > claude`, the
-    /// single pin, or `first available`.
+    /// single pin, or `first available (grok first)` (the default order, #381).
     pub fn display(&self) -> String {
         if !self.providers.is_empty() {
             self.providers.join(" > ")
         } else if !self.provider.trim().is_empty() {
             self.provider.trim().to_string()
         } else {
-            "first available".into()
+            "first available (grok first)".into()
         }
     }
 }
 impl Config {
+    /// Ordered provider list for a Telegram/Slack assistant turn (#381):
+    /// `[telegram.assistant] providers` when set; empty when only the single
+    /// `provider` pin is set (that keeps its own path); otherwise every
+    /// `[[provider]]` with the Grok Build (`kind = "grok"`) ones first, then
+    /// the rest in file order. A limited or cooling provider is skipped, so
+    /// the turn fails over down this list.
+    pub fn assistant_order(&self) -> Vec<String> {
+        let ast = &self.telegram.assistant;
+        if !ast.providers.is_empty() {
+            return ast.providers.clone();
+        }
+        if !ast.provider.trim().is_empty() {
+            return Vec::new();
+        }
+        let grok = self.providers.iter().filter(|p| p.kind == "grok");
+        let rest = self.providers.iter().filter(|p| p.kind != "grok");
+        grok.chain(rest).map(|p| p.name.clone()).collect()
+    }
+
     pub fn from_raw(raw: RawConfig) -> Result<Self> {
         if raw.providers.is_empty() {
             bail!("config has no [[provider]] entries; order must be set in TOML");
@@ -1508,6 +1531,10 @@ impl Config {
                         },
                         timeout: parse_duration(&t.assistant.timeout)
                             .unwrap_or(Duration::from_secs(600)),
+                        session_max_idle: match t.assistant.session_max_idle.trim() {
+                            "0" => Duration::ZERO,
+                            v => parse_duration(v).unwrap_or(Duration::from_secs(3600)),
+                        },
                     },
                     host_dir: resolve_host_dir(&t.host_dir, &t.mini_dir),
                     deny: TelegramDeny {

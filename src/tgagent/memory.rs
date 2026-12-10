@@ -15,6 +15,9 @@ use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Characters of topic notes in the memory block.
+const TOPICS_INJECT_CHARS: usize = 1500;
+
 pub fn dir_of(cfg: &Config) -> PathBuf {
     cfg.telegram.agent.memory.dir.clone()
 }
@@ -80,6 +83,8 @@ fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    // #381 review: never through a planted link (the file, `log/`, the dir).
+    crate::util::refuse_symlinks_near(path, 2)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         if parent.ends_with("log") || parent.file_name().and_then(|n| n.to_str()) == Some("memory")
@@ -136,8 +141,144 @@ fn commit(dir: &Path) -> Result<()> {
     )
 }
 
+/// `SOUL.md` in the memory dir: the assistant's persona (name, role, tone,
+/// how it works), owner-editable (#381).
+pub fn soul_path(cfg: &Config) -> PathBuf {
+    dir_of(cfg).join("SOUL.md")
+}
+
+/// The persona from `SOUL.md`, when memory is on and the file has text that
+/// is not a secret.
+pub fn read_soul(cfg: &Config) -> Option<String> {
+    if !cfg.telegram.agent.memory.enabled {
+        return None;
+    }
+    let path = soul_path(cfg);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let body = raw.trim();
+    (!body.is_empty() && redact_secrets(body) == body && !looks_like_secret(body))
+        .then(|| body.to_string())
+}
+
+/// Create `SOUL.md` from `seed` when memory is on and the file is missing.
+pub fn ensure_soul(cfg: &Config, seed: &str) -> Result<()> {
+    if !cfg.telegram.agent.memory.enabled || soul_path(cfg).exists() {
+        return Ok(());
+    }
+    let _g = LOCK.lock().unwrap();
+    ensure_locked(cfg)?;
+    let path = soul_path(cfg);
+    if !path.exists() {
+        write_file(&path, &format!("# Soul\n\n{}\n", seed.trim()))?;
+        commit(&dir_of(cfg))?;
+    }
+    Ok(())
+}
+
+/// Replace `SOUL.md` (`replace`) or append one line to it.
+pub fn edit_soul(cfg: &Config, text: &str, replace: bool) -> Result<String, String> {
+    if !cfg.telegram.agent.memory.enabled {
+        return Err("memory is off: SOUL.md lives in the memory dir".into());
+    }
+    let text = accept_text(text).map_err(str::to_string)?;
+    let _g = LOCK.lock().unwrap();
+    ensure_locked(cfg).map_err(|e| e.to_string())?;
+    let path = soul_path(cfg);
+    let body = if replace {
+        format!("# Soul\n\n{text}\n")
+    } else {
+        let mut body = fs::read_to_string(&path).unwrap_or_else(|_| "# Soul\n\n".into());
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!("{text}\n"));
+        body
+    };
+    write_file(&path, &body).map_err(|e| e.to_string())?;
+    commit(&dir_of(cfg)).map_err(|e| e.to_string())?;
+    Ok(if replace {
+        "SOUL.md replaced. The next turn starts a fresh session with it.".into()
+    } else {
+        format!("added to SOUL.md: {text}")
+    })
+}
+
+/// A topic note name: lower-case letters, digits and `-`, not a reserved file.
+pub fn topic_ok(topic: &str) -> bool {
+    (1..=40).contains(&topic.len())
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !matches!(topic, "memory" | "soul" | "log" | "queued")
+}
+
+/// Append a dated line to `<memory dir>/<topic>.md` (details beside the
+/// one-line facts in `MEMORY.md`, #381).
+pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
+    if !cfg.telegram.agent.memory.enabled {
+        return Err("memory is off".into());
+    }
+    if !topic_ok(topic) {
+        return Err("usage: /note <topic> <text> (topic: a-z, 0-9, -)".into());
+    }
+    let text = accept_text(text).map_err(str::to_string)?;
+    let _g = LOCK.lock().unwrap();
+    ensure_locked(cfg).map_err(|e| e.to_string())?;
+    let path = dir_of(cfg).join(format!("{topic}.md"));
+    let mut body = fs::read_to_string(&path).unwrap_or_else(|_| format!("# {topic}\n"));
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let stamp = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    body.push_str(&format!("- {stamp} {text}\n"));
+    write_file(&path, &body).map_err(|e| e.to_string())?;
+    commit(&dir_of(cfg)).map_err(|e| e.to_string())?;
+    Ok(format!("noted in {topic}.md: {text}"))
+}
+
+/// Topic notes: (topic, lines), by topic name.
+fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
+    let Ok(rd) = fs::read_dir(dir_of(cfg)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, Vec<String>)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let topic = name.strip_suffix(".md")?.to_string();
+            // A link is never read into the prompt (#381 review).
+            let link = e.file_type().is_ok_and(|t| t.is_symlink());
+            (topic_ok(&topic) && !link).then_some((topic, e.path()))
+        })
+        .map(|(t, p)| (t, bullets(&fs::read_to_string(p).unwrap_or_default())))
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `### Topics`: each topic's newest lines, at most `cap` characters.
+fn topics_block(cfg: &Config, cap: usize) -> String {
+    let mut out = String::new();
+    for (topic, lines) in topic_notes(cfg) {
+        out.push_str(&format!("{topic} ({topic}.md):\n"));
+        for l in lines.iter().rev().take(3) {
+            out.push_str(&format!("  {l}\n"));
+        }
+    }
+    truncate_end(&redact_secrets(&out), cap)
+}
+
 fn read_memory(cfg: &Config) -> String {
-    fs::read_to_string(dir_of(cfg).join("MEMORY.md")).unwrap_or_default()
+    let path = dir_of(cfg).join("MEMORY.md");
+    // A planted link is never read into the prompt (#381 review).
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return String::new();
+    }
+    fs::read_to_string(path).unwrap_or_default()
 }
 
 pub fn bullets(text: &str) -> Vec<String> {
@@ -388,7 +529,14 @@ pub fn inject_block(cfg: &Config) -> String {
         String::new()
     };
 
-    let framing = section_framing_chars(has_facts, has_logs, has_context, has_digest);
+    // #381 review: topic notes get their own reserve from the pool and sit
+    // right after the facts, so a full log can never cut them off.
+    let topics = topics_block(cfg, TOPICS_INJECT_CHARS);
+    let topics_section =
+        (!topics.trim().is_empty()).then(|| format!("### Topics\n{}", topics.trim_end()));
+    let topics_reserve = topics_section.as_ref().map_or(0, |t| t.chars().count() + 2);
+    let framing =
+        section_framing_chars(has_facts, has_logs, has_context, has_digest) + topics_reserve;
     let budgets = resolve_budgets(
         mem,
         [has_facts, has_logs, has_context, has_digest],
@@ -404,6 +552,9 @@ pub fn inject_block(cfg: &Config) -> String {
     let mut sections: Vec<String> = Vec::new();
     if has_facts && budgets.facts > 0 {
         sections.push(truncate_end(&facts_raw, budgets.facts));
+    }
+    if let Some(t) = topics_section {
+        sections.push(t);
     }
     if has_logs && budgets.logs > 0 {
         sections.push(format!(

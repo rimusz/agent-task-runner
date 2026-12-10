@@ -1978,6 +1978,9 @@ async fn telegram_assistant_uses_fake_cli_and_counts_usage() {
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;
         cfg.telegram.assistant.timeout = Duration::from_secs(60);
+        // With nothing set the chat asks grok first (#381); this test is
+        // about the claude CLI.
+        cfg.telegram.assistant.providers = vec!["claude".into()];
     }
     let upd = serde_json::json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"how do I add kimi?"}});
     let out = atr::telegram::handle_update(&h.shared, &upd).unwrap();

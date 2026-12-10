@@ -419,9 +419,63 @@ pub(super) async fn run_claimed_with_proof_timings(
             .set_provider_session(&key, Some(&provider.name), None);
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
+    if assistant {
+        // #381: atr docs and skills the chat reads with its file tools.
+        if let Err(e) = crate::telegram::knowledge::sync(&wt) {
+            tracing::warn!(task = %key, "assistant knowledge pack: {e:#}");
+        }
+    }
 
     if task.role == "plan" {
         crate::plan::apply_plan_args(&mut provider, cfg.planner.max_turns);
+    }
+
+    let prompt_override = entry.as_ref().and_then(|e| {
+        if e.system_prompt_file.as_os_str().is_empty() {
+            None
+        } else {
+            Some(e.system_prompt_file.as_path())
+        }
+    });
+    let mut prefix = prompt::assemble_stable_with(&cfg, &provider, &repo, prompt_override);
+    if assistant {
+        // telegram agent: name and persona stay in the stable prefix (no-op when off).
+        crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
+    }
+    let prefix_hash = prompt::hash_prefix(&prefix);
+    // #381: a chat session idle past `session_max_idle`, or one whose stable
+    // prefix changed, is not resumed. The turn starts a fresh session and
+    // gets a short summary of the chat (below) instead.
+    let mut assistant_fresh = false;
+    if assistant {
+        if let Some(sid) = shared.db.task_session(&key, &provider.name)? {
+            let idle = crate::telegram::turn::session_idle(
+                &shared.db,
+                &key,
+                &provider.name,
+                &sid,
+                jiff::Timestamp::now(),
+            );
+            let prev_prefix = shared.db.last_prefix_hash(&sid, &provider.name, 0)?;
+            if let Some(why) = crate::telegram::turn::stale_reason(
+                idle,
+                cfg.telegram.assistant.session_max_idle,
+                prev_prefix.as_deref(),
+                &prefix_hash,
+            ) {
+                tracing::info!(
+                    task = %key,
+                    provider = %provider.name,
+                    session = %sid,
+                    reason = %why,
+                    "assistant session is stale; starting a fresh one with a short chat summary"
+                );
+                shared
+                    .db
+                    .set_provider_session(&key, Some(&provider.name), None)?;
+                assistant_fresh = true;
+            }
+        }
     }
 
     let run_id = match shared.db.try_start_run(
@@ -473,19 +527,6 @@ pub(super) async fn run_claimed_with_proof_timings(
     let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
     shared.db.mark_consumed(&ids, run_id)?;
 
-    let prompt_override = entry.as_ref().and_then(|e| {
-        if e.system_prompt_file.as_os_str().is_empty() {
-            None
-        } else {
-            Some(e.system_prompt_file.as_path())
-        }
-    });
-    let mut prefix = prompt::assemble_stable_with(&cfg, &provider, &repo, prompt_override);
-    if assistant {
-        // telegram agent: name and persona stay in the stable prefix (no-op when off).
-        crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
-    }
-    let prefix_hash = prompt::hash_prefix(&prefix);
     if let Some(sid) = session.as_deref() {
         if let Ok(Some(prev)) = shared.db.last_prefix_hash(sid, &provider.name, run_id) {
             if prev != prefix_hash {
@@ -567,7 +608,16 @@ pub(super) async fn run_claimed_with_proof_timings(
         .unwrap_or(false);
     let cannot_resume = !prior.is_empty() && (new_session || session.is_none());
     let pending_h = task.handoff.as_deref().filter(|s| !s.is_empty());
-    let handoff_text = if crate::handoff::needs_handoff(pending_h, switching, cannot_resume) {
+    let handoff_text = if assistant {
+        // A chat starting a fresh CLI session (stale session, provider
+        // switch, lost session) gets a short summary of the chat, not a
+        // worktree handoff brief (#381).
+        if switching || cannot_resume || assistant_fresh {
+            crate::telegram::turn::context_summary(&shared.db, &key, run_id)
+        } else {
+            None
+        }
+    } else if crate::handoff::needs_handoff(pending_h, switching, cannot_resume) {
         if let Some(existing) = pending_h {
             Some(existing.to_string())
         } else {
@@ -899,7 +949,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         return Ok(());
     }
 
-    let result = match result {
+    let mut result = match result {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(task = %key, "cli: {e:#}");
@@ -941,16 +991,29 @@ pub(super) async fn run_claimed_with_proof_timings(
             };
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
             if assistant {
-                shared
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
+                let requeued = shared
+                    .db
+                    .get_task(&key)?
+                    .is_some_and(|t| t.status == "queued");
+                // See the end of this function: a requeued turn keeps its
+                // in-flight entry until its slot drops.
+                if !requeued {
+                    shared
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                }
                 shared.kick.notify_waiters();
                 let sh = Arc::clone(&shared);
                 let k = key.clone();
+                let pname = provider.name.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    crate::telegram::deliver_assistant_result(&sh, &k, run_id, "unavailable");
+                    if requeued {
+                        crate::telegram::assistant_retrying(&sh, &k, &pname, "unavailable");
+                    } else {
+                        crate::telegram::deliver_assistant_result(&sh, &k, run_id, "unavailable");
+                    }
                 })
                 .await;
             }
@@ -958,6 +1021,24 @@ pub(super) async fn run_claimed_with_proof_timings(
             return Ok(());
         }
     };
+
+    // #381: a chat turn that exited cleanly with no answer text is not a
+    // success (the chat once got the bare word "success").
+    if assistant
+        && result.outcome == "success"
+        && !crate::telegram::turn::run_has_answer(
+            &shared.db.events_for_run(run_id).unwrap_or_default(),
+        )
+    {
+        tracing::warn!(
+            task = %key,
+            provider = %provider.name,
+            run = run_id,
+            resumed = resume_delta,
+            "assistant run ended without an answer; not reporting it as success"
+        );
+        result.outcome = crate::telegram::turn::EMPTY_REPLY_OUTCOME.into();
+    }
 
     if let Some(sid) = &result.session_id {
         shared
@@ -1596,6 +1677,42 @@ pub(super) async fn run_claimed_with_proof_timings(
             );
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
         }
+        o if o == crate::telegram::turn::EMPTY_REPLY_OUTCOME => {
+            // Never resume the session that answered nothing.
+            shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), None)?;
+            let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
+            if resume_delta {
+                // A resumed session gave nothing: once more on a fresh
+                // session of the same provider, with the chat summary.
+                shared.db.unconsume_run(run_id)?;
+                shared.db.set_status(&key, "queued")?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: retrying on a fresh session");
+            } else if failover::failover_has_next(&shared, &cfg, &task_now, &provider)? {
+                shared.db.unconsume_run(run_id)?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer on a fresh session; failing over");
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            } else if assistant_other_provider_later(&shared, &cfg, &task_now, &provider) {
+                // #381 review: the next provider is only busy, cooling or
+                // limited. Keep the question, skip this provider, and wait
+                // (no `settle_no_provider`: it would clear `tried`).
+                shared.db.unconsume_run(run_id)?;
+                let mut tried = task_now.tried.clone().unwrap_or_default();
+                if !tried.split(',').any(|t| t.trim() == provider.name) {
+                    if !tried.is_empty() {
+                        tried.push(',');
+                    }
+                    tried.push_str(&provider.name);
+                }
+                shared.db.set_tried(&key, Some(&tried))?;
+                shared.db.set_status(&key, "queued")?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer; waiting for the next provider");
+            } else {
+                shared.db.set_tried(&key, None)?;
+                shared.db.set_status(&key, "failed")?;
+            }
+        }
         o if o == crate::config::PROOF_HARD_FAIL_OUTCOME => {
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
@@ -1671,17 +1788,44 @@ pub(super) async fn run_claimed_with_proof_timings(
         let _ = crate::output::capture(&shared, &key);
     }
     if assistant {
-        shared
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        // #381 review: a chat turn that ended for good starts the next
+        // question from the top of the provider order again.
+        if shared
+            .db
+            .get_task(&key)?
+            .is_some_and(|t| t.status == "failed")
+        {
+            shared.db.set_tried(&key, None)?;
+        }
+        // A turn that failed over or retries is queued again: say so and
+        // keep the "thinking" message; the next run delivers the answer.
+        let requeued = final_outcome != "success"
+            && shared
+                .db
+                .get_task(&key)?
+                .is_some_and(|t| t.status == "queued");
+        // Free the chat for its next message at once, except when this
+        // turn was queued again: then the next run may be claimed before
+        // this one's in-flight slot drops, and that drop would remove the
+        // new run's entry (the reconciler then failed it as orphaned).
+        if !requeued {
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
         shared.kick.notify_waiters();
         let sh = Arc::clone(&shared);
         let k = key.clone();
         let out = final_outcome.clone();
+        let pname = provider.name.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::telegram::deliver_assistant_result(&sh, &k, run_id, &out);
+            if requeued {
+                crate::telegram::assistant_retrying(&sh, &k, &pname, &out);
+            } else {
+                crate::telegram::deliver_assistant_result(&sh, &k, run_id, &out);
+            }
         })
         .await;
     }
@@ -1841,6 +1985,43 @@ pub(super) fn grok_fork_from(
 /// same name is reset, as before), when the branch has no commit the base
 /// lacks, and when the start commit is pinned (a proof lane starts at the
 /// pull request head, not where the task left off).
+/// A chat turn could still run on another provider later: one that is not
+/// `current`, not tried, enabled and has its CLI (it may be busy, cooling or
+/// limited right now).
+fn assistant_other_provider_later(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    current: &Provider,
+) -> bool {
+    let tried: Vec<&str> = task
+        .tried
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let order = cfg.assistant_order();
+    let names: Vec<&str> = if order.is_empty() {
+        cfg.providers.iter().map(|p| p.name.as_str()).collect()
+    } else {
+        order.iter().map(String::as_str).collect()
+    };
+    names.into_iter().any(|n| {
+        n != current.name
+            && !tried.contains(&n)
+            && cfg.provider(n).is_some_and(|p| {
+                p.cli.exists()
+                    && shared
+                        .db
+                        .enabled_override(&p.name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(p.enabled)
+            })
+    })
+}
+
 pub(super) fn resume_branch(
     db: &Db,
     repo: &std::path::Path,
