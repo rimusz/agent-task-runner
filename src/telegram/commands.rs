@@ -426,20 +426,9 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         "/pr" => propose_pr(shared, chat, parts.next().unwrap_or("")),
         "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
         "/usage" => {
-            let a = parts.next();
-            let b = parts.next();
-            let (spec, repo) = match (a, b) {
-                (None, _) => ("today", None),
-                (Some(x), None) => {
-                    if crate::usage::parse_period(x).is_ok() {
-                        (x, None)
-                    } else {
-                        ("today", Some(x))
-                    }
-                }
-                (Some(x), Some(y)) => (x, Some(y)),
-            };
-            usage_outgoing(shared, chat, spec, repo, None)
+            let args: Vec<&str> = parts.collect();
+            let (spec, repo) = usage_args(&args);
+            usage_outgoing(shared, chat, &spec, repo, None)
         }
         "/shadow" => Outgoing {
             chat_id: chat,
@@ -561,13 +550,27 @@ pub(super) fn hosts_outgoing(shared: &Shared, chat: i64, edit: Option<i64>) -> O
         ),
         markup: Some(json!({"inline_keyboard": [[
             {"text": "↻ Refresh", "callback_data": "ho:refresh"},
-            {"text": "📊 Status", "callback_data": "st:today"},
+            {"text": "📊 Status", "callback_data": "st:24h"},
             {"text": "🩺 Doctor", "callback_data": "doctor"},
         ]]})),
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
         thread_id: None,
+    }
+}
+
+/// `/usage [window | from to | from..to] [repo]`: the window is one of the
+/// shared choices (#403, default 24 hours), or two dates for a custom range.
+pub(super) fn usage_args<'a>(args: &[&'a str]) -> (String, Option<&'a str>) {
+    let is_day = |s: &str| crate::usage::parse_ymd(s).is_ok();
+    match args {
+        [] => (crate::period::DEFAULT.token().to_string(), None),
+        [a, b, rest @ ..] if is_day(a) && is_day(b) => (format!("{a}..{b}"), rest.first().copied()),
+        [a, rest @ ..] if crate::usage::parse_period(a).is_ok() => {
+            (a.to_string(), rest.first().copied())
+        }
+        [a, ..] => (crate::period::DEFAULT.token().to_string(), Some(*a)),
     }
 }
 
@@ -1081,8 +1084,8 @@ const HELP_CARD: &str = "\
 • Reply to any task card to steer or follow up
 
 📊 <b>Ops</b>
-• /status — today's overview · /tasks — task list
-• /usage — quotas &amp; spend · /hosts — hub &amp; workers
+• /status — last 24 hours · /tasks — task list
+• /usage [24h|7d|30d|from to] — quotas &amp; spend · /hosts — hub &amp; workers
 • /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
 • /doctor — health checks";
@@ -1093,7 +1096,7 @@ fn help_keyboard(public_url: &str, admin: bool) -> Value {
     } else {
         json!({"text": "⚙️ Admin Commands", "callback_data": "hp:admin"})
     };
-    let mut rows = vec![json!([first, {"text": "📊 Status", "callback_data": "st:today"}])];
+    let mut rows = vec![json!([first, {"text": "📊 Status", "callback_data": "st:24h"}])];
     let url = public_url.trim();
     if url.starts_with("https://") {
         rows.push(json!([{"text": "🔗 Dashboard ↗", "url": url}]));

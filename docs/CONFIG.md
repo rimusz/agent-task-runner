@@ -183,7 +183,7 @@ inbox files).
 
 ### Display timezone
 
-Times in `atr status`, usage, and the dashboard use one zone. Telegram `/status` and `/tasks` use a **UTC** day (`Today (UTC)` in the card) because task timestamps are stored in UTC. Other Telegram clocks still use this zone:
+Times in `atr status`, usage, and the dashboard use one zone. Telegram `/status` and `/tasks` show the last 24 hours by default (`24 hours (UTC)` in the card; a rolling window, the same in every zone) and print times in UTC because task timestamps are stored in UTC. Other Telegram clocks still use this zone:
 
 ```toml
 display_timezone = ""          # empty or "local" = host local zone
@@ -2243,7 +2243,7 @@ line (`driver <name>`), `atr status --json | jq .driver`, and `atr doctor`
 ## Other commands
 
 `atr gc --dry-run`, `atr shadow report --since 7d`, `atr tasks rm`,
-`atr usage --period month --by provider`.
+`atr usage --period 30d --by provider`.
 
 ## Provider capabilities
 
