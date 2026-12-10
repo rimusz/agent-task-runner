@@ -3,7 +3,7 @@
 //! A proof lane can sit in the queue for hours. Before one starts, atr asks
 //! GitHub about the task's issue or pull request:
 //!
-//! - merged or closed: the lane is refused. `nixer-app-363-android` started
+//! - merged or closed: the lane is refused. `app-repo-363-android` started
 //!   11 hours after its pull request had merged and reported a failure about
 //!   work that was already done.
 //! - an open pull request: the lane's tree is reset to the pull request head,
@@ -371,8 +371,8 @@ mod tests {
             merged: true,
         };
         assert_eq!(
-            merged.refusal("ExampleOrg/nixer-app", 363).unwrap(),
-            "Not started: pull request ExampleOrg/nixer-app#363 is already merged."
+            merged.refusal("ExampleOrg/app-repo", 363).unwrap(),
+            "Not started: pull request ExampleOrg/app-repo#363 is already merged."
         );
         let closed = Target::Gone {
             pr: false,

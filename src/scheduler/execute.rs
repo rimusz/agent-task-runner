@@ -654,11 +654,11 @@ pub(super) async fn run_claimed_with_proof_timings(
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
     let preauth = (!assistant && crate::slots::is_proof_lane(&cfg, &task)).then(|| {
-        let nixer = crate::proof_scope::is_nixer_repo(&repo.display().to_string())
+        let app = cfg.proof.is_app_repo(&repo.display().to_string())
             || entry
                 .as_ref()
-                .is_some_and(|e| crate::proof_scope::is_nixer_repo(&e.github));
-        prompt::proof_preauth(nixer)
+                .is_some_and(|e| cfg.proof.is_app_repo(&e.github));
+        prompt::proof_preauth(app.then_some(cfg.proof.standing_approval.as_str()))
     });
     if resume_delta {
         let comment = bodies.iter().position(|b| prompt::is_untrusted_comment(b));
@@ -706,7 +706,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             rendered =
                 crate::task::insert_before_messages(&rendered, crate::task::check_only_note());
         }
-        if let Some(block) = crate::proof_scope::injection_for_task(&task) {
+        if let Some(block) = crate::proof_scope::injection_for_task(&cfg, &task) {
             rendered = crate::task::insert_before_messages(&rendered, &block);
         }
         if let Some(note) = &preauth {
@@ -794,7 +794,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 crate::deny::wrapper_dir(&cfg.state_db)
             };
             if wrapper {
-                let _ = crate::deny::write_wrappers(&bin);
+                let _ = crate::deny::write_wrappers(&bin, &cfg.telegram.deny.protected_branches);
             }
             Some(bin)
         } else {

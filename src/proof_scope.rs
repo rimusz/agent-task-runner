@@ -1,4 +1,4 @@
-//! Nixer proof-lane scope.
+//! The app team proof-lane scope.
 //!
 //! One full pass of the Dev Client suite, then [`DEFAULT_LOOP_COUNT`] loops of
 //! only the flows the pull request touches. The suite and path map live in
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 /// Loops of the touched set after the single full-suite pass.
 pub const DEFAULT_LOOP_COUNT: u32 = 5;
 
-pub const NOTE_IGNORED: &str = "loop-flows ignored: not a Nixer proof lane";
+pub const NOTE_IGNORED: &str = "loop-flows ignored: not an app proof lane";
 pub const NOTE_EXPLICIT: &str = "loop-flows explicit";
 pub const NOTE_BODY: &str = "loop-flows from brief";
 pub const NOTE_DERIVED_PREFIX: &str = "loop-flows derived from PR files: ";
@@ -147,8 +147,27 @@ pub fn parse_scope(text: &str) -> Result<Scope, String> {
 
 /// Repo-local override, else the built-in file. An unreadable or empty
 /// override is logged and ignored.
-pub fn load_scope(repo: Option<&str>) -> Scope {
-    let embedded = embedded_scope();
+/// The scope a repo without its own file uses: `[proof] scope_file` when it
+/// parses with a non-empty suite, else the built-in example.
+pub fn fallback_scope(scope_file: Option<&Path>) -> Scope {
+    let Some(path) = scope_file else {
+        return embedded_scope();
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_scope(&text) {
+            Ok(scope) if !scope.suite.is_empty() => return scope,
+            Ok(_) => {
+                tracing::info!(path = %path.display(), "[proof] scope_file has an empty suite; using the built-in example")
+            }
+            Err(e) => tracing::info!(path = %path.display(), "[proof] scope_file ignored: {e}"),
+        },
+        Err(e) => tracing::info!(path = %path.display(), "[proof] scope_file unreadable: {e}"),
+    }
+    embedded_scope()
+}
+
+pub fn load_scope(repo: Option<&str>, scope_file: Option<&Path>) -> Scope {
+    let embedded = fallback_scope(scope_file);
     let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) else {
         return embedded;
     };
@@ -352,10 +371,6 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub fn is_nixer_repo(repo: &str) -> bool {
-    repo_basename(repo).eq_ignore_ascii_case("nixer-app")
-}
-
 pub fn repo_basename(repo: &str) -> String {
     let trimmed = repo.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
@@ -387,12 +402,11 @@ fn has_coding_label(labels: &str, coding_class: &str) -> bool {
     has_label(labels, "atr:code") || has_label(labels, coding_class.trim())
 }
 
-/// Nixer proof lane: repo basename `nixer-app`, a proof label, and no coding
-/// class label. A `proof` label on any other repo is not this lane.
-pub fn nixer_proof_lane(repo: &str, labels: &str, proof_class: &str, coding_class: &str) -> bool {
-    is_nixer_repo(repo)
-        && has_proof_label(labels, proof_class)
-        && !has_coding_label(labels, coding_class)
+/// App proof lane: a repo in `[proof] app_repos` (`app_repo`), a proof label,
+/// and no coding class label. A `proof` label on any other repo is not this
+/// lane.
+pub fn app_proof_lane(app_repo: bool, labels: &str, proof_class: &str, coding_class: &str) -> bool {
+    app_repo && has_proof_label(labels, proof_class) && !has_coding_label(labels, coding_class)
 }
 
 /// First matching glob wins per path. The union follows suite order.
@@ -423,6 +437,8 @@ pub fn derive(scope: &Scope, files: &[String]) -> Vec<String> {
 
 pub struct ResolveIn<'a> {
     pub repo: &'a str,
+    /// Whether `repo` is in `[proof] app_repos`.
+    pub app_repo: bool,
     pub labels: &'a str,
     pub body: &'a str,
     pub explicit: Option<&'a str>,
@@ -446,8 +462,8 @@ pub fn resolve(input: ResolveIn<'_>) -> Result<Decision, String> {
     } else {
         None
     };
-    let lane = nixer_proof_lane(
-        input.repo,
+    let lane = app_proof_lane(
+        input.app_repo,
         input.labels,
         input.proof_class_label,
         input.coding_class_label,
@@ -528,12 +544,13 @@ pub struct PrepareOpts<'a> {
 
 /// Decide the stored list. Does not call `gh` when `changed_files` is `Some`,
 /// when an explicit flag or brief field is present, or when the task is not a
-/// Nixer proof lane.
+/// app proof lane.
 pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
-    let scope = load_scope(Some(opts.repo));
+    let scope = load_scope(Some(opts.repo), opts.cfg.proof.scope_file.as_deref());
     let body_present = opts.explicit.is_none() && body_loop_flows(opts.body).is_some();
-    let lane = nixer_proof_lane(
-        opts.repo,
+    let app_repo = opts.cfg.proof.is_app_repo(opts.repo);
+    let lane = app_proof_lane(
+        app_repo,
         opts.labels,
         &opts.cfg.hub.proof_class_label,
         &opts.cfg.hub.coding_class_label,
@@ -559,6 +576,7 @@ pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
     };
     let decision = resolve(ResolveIn {
         repo: opts.repo,
+        app_repo,
         labels: opts.labels,
         body: opts.body,
         explicit: opts.explicit,
@@ -682,11 +700,11 @@ fn scope_active(task: &Task) -> bool {
     !task.loop_flows.trim().is_empty() && !task.loop_flows_note.starts_with("loop-flows ignored")
 }
 
-pub fn injection_for_task(task: &Task) -> Option<String> {
+pub fn injection_for_task(cfg: &Config, task: &Task) -> Option<String> {
     if !scope_active(task) {
         return None;
     }
-    let scope = load_scope(task.repo.as_deref());
+    let scope = load_scope(task.repo.as_deref(), cfg.proof.scope_file.as_deref());
     Some(prompt_block(&scope, task.loop_flows.trim()))
 }
 
@@ -772,6 +790,13 @@ mod tests {
         embedded_scope()
     }
 
+    fn plain_cfg() -> Config {
+        crate::config::parse_config_toml(
+            "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+        )
+        .unwrap()
+    }
+
     fn decide(
         repo: &str,
         labels: &str,
@@ -790,6 +815,7 @@ mod tests {
         };
         resolve(ResolveIn {
             repo,
+            app_repo: repo_basename(repo).eq_ignore_ascii_case("app-repo"),
             labels,
             body,
             explicit,
@@ -809,7 +835,7 @@ mod tests {
         assert!(s.suite.iter().any(|id| id == "customer.smoke"));
         assert!(s.suite.iter().any(|id| id == "provider.smoke"));
         assert!(s.suite.iter().any(|id| id == "negative.mobile"));
-        assert_eq!(s.repos, vec!["nixer-app".to_string()]);
+        assert_eq!(s.repos, vec!["app-repo".to_string()]);
     }
 
     #[test]
@@ -850,7 +876,7 @@ mod tests {
         assert!(body_loop_flows("no field here").is_none());
 
         let flag = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             plain,
             Some("customer.smoke"),
@@ -862,7 +888,7 @@ mod tests {
         assert_eq!(flag.note, NOTE_EXPLICIT);
 
         let from_body = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "atr:test",
             plain,
             None,
@@ -879,8 +905,8 @@ mod tests {
         let files = vec![
             "mobile/src/components/provider/screens/ProviderHome.js".into(),
             "mobile/src/components/customer/CustomerHomePresentation.js".into(),
-            "mobile/src/components/customer/PostJobLocationModal.js".into(),
-            "mobile/src/components/customer/CustomerQuoteRequestForm.js".into(),
+            "mobile/src/components/customer/CreateRequestFieldModal.js".into(),
+            "mobile/src/components/customer/CustomerRequestForm.js".into(),
             "README.md".into(),
             "mobile/App.js".into(),
         ];
@@ -889,13 +915,13 @@ mod tests {
             got,
             vec![
                 "customer.smoke".to_string(),
-                "customer.marketplace-post-job".to_string(),
-                "customer.post-job-location-empty".to_string(),
+                "customer.create-request".to_string(),
+                "customer.create-request-empty-field".to_string(),
                 "provider.smoke".to_string(),
             ]
         );
         let decision = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "prove it",
             None,
@@ -910,18 +936,18 @@ mod tests {
         );
         let only_location = derive(
             &embedded(),
-            &["mobile/src/components/customer/PostJobLocationModal.js".into()],
+            &["mobile/src/components/customer/CreateRequestFieldModal.js".into()],
         );
         assert_eq!(
             only_location,
-            vec!["customer.post-job-location-empty".to_string()]
+            vec!["customer.create-request-empty-field".to_string()]
         );
     }
 
     #[test]
     fn explicit_list_is_not_overlaid_with_derivation() {
         let d = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "loop-flows: provider.smoke\n",
             Some("customer.smoke"),
@@ -939,7 +965,7 @@ mod tests {
     #[test]
     fn empty_derivation_falls_back_and_logs_a_reason() {
         let no_hit = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "prove",
             None,
@@ -951,7 +977,7 @@ mod tests {
         assert_eq!(no_hit.flows, embedded().suite.join(","));
 
         let no_pr = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "prove",
             None,
@@ -963,7 +989,7 @@ mod tests {
         assert_eq!(no_pr.flows, no_hit.flows);
 
         let empty_diff = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "prove",
             None,
@@ -974,7 +1000,7 @@ mod tests {
         assert_eq!(empty_diff.note, NOTE_FALLBACK_EMPTY_DIFF);
 
         let gh = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "prove",
             None,
@@ -988,7 +1014,7 @@ mod tests {
         custom.repos = vec!["other-app".into()];
         custom.suite = vec!["customer.smoke".into(), "provider.smoke".into()];
         let unknown = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "proof",
             "prove",
             None,
@@ -1019,7 +1045,7 @@ mod tests {
         assert!(absent.note.is_empty());
 
         let coding = decide(
-            "/src/nixer-app",
+            "/src/app-repo",
             "atr:code,proof",
             "",
             Some("customer.smoke"),
@@ -1045,7 +1071,7 @@ mod tests {
             loop_flows_note: stored.note.clone(),
             ..Task::default()
         };
-        assert!(injection_for_task(&task).is_none());
+        assert!(injection_for_task(&plain_cfg(), &task).is_none());
         assert!(env_value(&task).is_none());
     }
 
@@ -1069,12 +1095,12 @@ mod tests {
         assert!(block.contains("ATR_LOOP_FLOWS=customer.smoke,provider.smoke"));
         assert!(block.contains("Do not rewrite the brief above."));
         let active = Task {
-            repo: Some("/src/nixer-app".into()),
+            repo: Some("/src/app-repo".into()),
             loop_flows: "customer.smoke".into(),
             loop_flows_note: NOTE_EXPLICIT.into(),
             ..Task::default()
         };
-        let injected = injection_for_task(&active).unwrap();
+        let injected = injection_for_task(&plain_cfg(), &active).unwrap();
         assert!(injected.contains("loop1..loop5: customer.smoke"));
         assert_eq!(env_value(&active).as_deref(), Some("customer.smoke"));
     }
@@ -1085,39 +1111,44 @@ mod tests {
         assert_eq!(pr_from_labels("PR:12"), Some(12));
         assert_eq!(pr_from_body("pr: 88\n"), Some(88));
         assert_eq!(
-            pr_from_body("see https://github.com/acme/nixer-app/pull/15/files"),
+            pr_from_body("see https://github.com/acme/app-repo/pull/15/files"),
             Some(15)
         );
-        assert!(pr_from_body("Source: GitHub acme/nixer-app#15").is_none());
+        assert!(pr_from_body("Source: GitHub acme/app-repo#15").is_none());
     }
 
     #[test]
-    fn repo_basename_recognises_nixer_app_only() {
-        assert!(is_nixer_repo("/home/src/nixer-app"));
-        assert!(is_nixer_repo("acme/nixer-app"));
-        assert!(is_nixer_repo("Nixer-App"));
-        assert!(!is_nixer_repo("nixer-app-ios"));
-        assert!(!is_nixer_repo(""));
-        assert!(!is_nixer_repo("/tmp/acme-lane-test"));
+    fn repo_basename_matches_app_repos_only() {
+        let cfg = crate::config::ProofConfig {
+            app_repos: vec!["app-repo".into()],
+            ..Default::default()
+        };
+        assert!(cfg.is_app_repo("/home/src/app-repo"));
+        assert!(cfg.is_app_repo("acme/app-repo"));
+        assert!(cfg.is_app_repo("App-Repo"));
+        assert!(!cfg.is_app_repo("app-repo-ios"));
+        assert!(!cfg.is_app_repo(""));
+        assert!(!cfg.is_app_repo("/tmp/acme-lane-test"));
+        assert!(!crate::config::ProofConfig::default().is_app_repo("app-repo"));
     }
 
     #[test]
     fn override_file_replaces_the_built_in_suite() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("nixer-app");
+        let root = dir.path().join("app-repo");
         std::fs::create_dir_all(root.join(".atr")).unwrap();
         std::fs::write(
             root.join(".atr/proof-scope.toml"),
-            "loop_count = 5\nrepos = [\"nixer-app\"]\nsuite = [\"customer.smoke\", \"provider.smoke\"]\n[[rule]]\nflow = \"customer.smoke\"\nglobs = [\"**/*home*\"]\n",
+            "loop_count = 5\nrepos = [\"app-repo\"]\nsuite = [\"customer.smoke\", \"provider.smoke\"]\n[[rule]]\nflow = \"customer.smoke\"\nglobs = [\"**/*home*\"]\n",
         )
         .unwrap();
-        let loaded = load_scope(Some(root.to_str().unwrap()));
+        let loaded = load_scope(Some(root.to_str().unwrap()), None);
         assert_eq!(loaded.suite.len(), 2);
         let bad = root.join("qa/e2e");
         std::fs::remove_dir_all(root.join(".atr")).unwrap();
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("proof-scope.toml"), "this is not toml [[[").unwrap();
-        let fell = load_scope(Some(root.to_str().unwrap()));
+        let fell = load_scope(Some(root.to_str().unwrap()), None);
         assert_eq!(fell.suite, embedded().suite);
     }
 
@@ -1134,7 +1165,7 @@ mod tests {
         let cfg_path = dir.join("config.toml");
         let prompt = dir.join("p.md");
         std::fs::write(&prompt, "p\n").unwrap();
-        let repo = dir.join("nixer-app");
+        let repo = dir.join("app-repo");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(
             &cfg_path,
@@ -1148,7 +1179,9 @@ system_prompt_file = "{prompt}"
 display_timezone = "UTC"
 [github]
 cli = "/no/such/gh-proof-scope"
-repo = "acme/nixer-app"
+repo = "acme/app-repo"
+[proof]
+app_repos = ["app-repo"]
 [[provider]]
 name = "claude"
 kind = "claude"
@@ -1237,7 +1270,7 @@ cli = "/bin/true"
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.db");
         let db = crate::db::Db::open(&path).unwrap();
-        db.upsert_task("k", "/src/nixer-app", Some(3)).unwrap();
+        db.upsert_task("k", "/src/app-repo", Some(3)).unwrap();
         let fresh = db.get_task("k").unwrap().unwrap();
         assert!(fresh.loop_flows.is_empty());
         assert!(fresh.loop_flows_note.is_empty());

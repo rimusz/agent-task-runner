@@ -330,7 +330,7 @@ name = "mhost"
 local = true
 "#,
     );
-    let refused = handle_update(&off, &msg("/label nixer-app 350 atr:go")).unwrap();
+    let refused = handle_update(&off, &msg("/label app-repo 350 atr:go")).unwrap();
     assert!(
         refused[0].text.contains("issue labels are off"),
         "{}",
@@ -347,7 +347,7 @@ allow_issue_labels = true
 enabled = false
 "#,
     );
-    let refused = handle_update(&no_hub, &msg("/label nixer-app 350 atr:go")).unwrap();
+    let refused = handle_update(&no_hub, &msg("/label app-repo 350 atr:go")).unwrap();
     assert!(refused[0].text.contains("not a hub"), "{}", refused[0].text);
 
     let dir = tempfile::tempdir().unwrap();
@@ -379,16 +379,16 @@ intake_labels = ["atr:go"]
 name = "mhost"
 local = true
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{root}"
-github = "acme/nixer-app"
+github = "acme/app-repo"
 enabled = true
 [labels."atr:code"]
 providers = ["claude"]
 "#,
     );
     shared.config.write().unwrap().github.cli = script.display().to_string();
-    let bad_label = handle_update(&shared, &msg("/label nixer-app 350 bug")).unwrap();
+    let bad_label = handle_update(&shared, &msg("/label app-repo 350 bug")).unwrap();
     assert!(
         bad_label[0].text.contains("not a hub intake label"),
         "{}",
@@ -396,7 +396,7 @@ providers = ["claude"]
     );
 
     fs::write(&labels, "{\"labels\":[{\"name\":\"atr:code\"}]}\n").unwrap();
-    let ask = handle_update(&shared, &msg("/label nixer-app 350 atr:go")).unwrap();
+    let ask = handle_update(&shared, &msg("/label app-repo 350 atr:go")).unwrap();
     assert!(ask[0].markup.is_some(), "{}", ask[0].text);
     assert!(!log.exists(), "no gh call before Confirm");
     let done = press(&shared, &ask[0]);
@@ -407,7 +407,7 @@ providers = ["claude"]
 
     fs::write(&labels, "{\"labels\":[]}\n").unwrap();
     fs::write(&log, "").unwrap();
-    let ask = handle_update(&shared, &msg("/label nixer-app 350 atr:go")).unwrap();
+    let ask = handle_update(&shared, &msg("/label app-repo 350 atr:go")).unwrap();
     let done = press(&shared, &ask[0]);
     assert!(done[0].text.contains("labelled"), "{}", done[0].text);
     let calls = fs::read_to_string(&log).unwrap();
@@ -519,12 +519,12 @@ fn memory_show_numbers_facts_with_short_dates() {
     let path = cfg.telegram.agent.memory.dir.join("MEMORY.md");
     fs::write(
         &path,
-        "# Memory\n- 2026-11-28T10:00:00Z Default nixer proofs\n- 2026-12-01T10:00:00Z Prefer short diffs\n",
+        "# Memory\n- 2026-11-28T10:00:00Z Default app-team proofs\n- 2026-12-01T10:00:00Z Prefer short diffs\n",
     )
     .unwrap();
     let out = handle_update(&shared, &msg("/memory")).unwrap();
     assert!(
-        out[0].text.contains("1. Nov 28 — Default nixer proofs"),
+        out[0].text.contains("1. Nov 28 — Default app-team proofs"),
         "{}",
         out[0].text
     );

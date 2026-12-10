@@ -374,8 +374,8 @@ mod tests {
             vec!["tasks", "--repo", "acme/app"]
         );
         assert_eq!(
-            ok("/diag logs --task nixer-app-410"),
-            vec!["logs", "--task", "nixer-app-410"]
+            ok("/diag logs --task app-repo-410"),
+            vec!["logs", "--task", "app-repo-410"]
         );
         assert_eq!(ok("/diag repos"), vec!["repos"]);
         assert_eq!(ok("/diag repos list"), vec!["repos", "list"]);

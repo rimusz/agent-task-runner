@@ -422,7 +422,7 @@ fn tool_schema(name: &str) -> Value {
                 "run_timeout": {"type": "string", "description": "Per-task run wall-clock cap (90m, 3h). Empty inherits provider/label/default."},
                 "stall_resumes": {"type": "integer", "description": "Per-task same-session resume budget after a cap or stall"},
                 "overflow_on_cap": {"type": "boolean", "description": "Overflow to another provider when the run cap is exhausted"},
-                "loop_flows": {"type": "string", "description": "Comma-separated Dev Client flow ids for a Nixer proof lane, e.g. customer.smoke,provider.smoke. Unknown or empty tokens are an error. Stored and ignored when the task is not a Nixer proof lane."},
+                "loop_flows": {"type": "string", "description": "Comma-separated Dev Client flow ids for an app proof lane ([proof] app_repos), e.g. customer.smoke,provider.smoke. Unknown or empty tokens are an error. Stored and ignored when the task is not an app proof lane."},
                 "pr": {"type": "integer", "description": "Pull request number used to derive touched flows when loop_flows is omitted"},
                 "liveness_paths": {"type": "array", "items": {"type": "string"}, "description": "Extra directories whose recent file writes count as heartbeat liveness. Omit to inherit label/global."},
                 "branch": {"type": "string", "description": "Existing branch on origin to commit on and push to, instead of a new task branch. Needs a git repo and output branch or pr. The task fails if the branch is not on origin when it starts."},

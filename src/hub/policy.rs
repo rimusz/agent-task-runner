@@ -123,7 +123,7 @@ pub struct ProofLaneKey {
 }
 
 /// `mhost-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
-/// `nixer-app-11-ios` → issue 11, lane ios, round 1.
+/// `app-repo-11-ios` → issue 11, lane ios, round 1.
 ///
 /// A trailing `-rN` is the round. The token before the lane is a git sha when
 /// it is 7 or more hex characters, and that token is not the issue number even
@@ -165,7 +165,7 @@ pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
 }
 
 /// Short sha embedded in a dispatcher proof key (`m1-347-3ea14be3-android-r3`).
-/// Absent for `nixer-app-11-ios` style keys.
+/// Absent for `app-repo-11-ios` style keys.
 pub fn proof_lane_sha_token(key: &str) -> Option<&str> {
     let stem = match key.rsplit_once("-r") {
         Some((head, tail))
@@ -740,7 +740,7 @@ pub fn is_fail_outcome(outcome: &str) -> bool {
 /// so an older round later in the list does not win.
 ///
 /// A proof lane matches when the key parses to this issue and lane
-/// (`mhost-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
+/// (`mhost-347-<sha>-ios-r3`, `app-repo-11-ios`) or, as before, when `issue`
 /// is that number and the key ends with `-{lane}`. The repo may be the watch
 /// name, `owner/name`, or a checkout path ending in the name or `{name}-atr`.
 /// An empty repo is accepted only when the key itself parses to this lane.

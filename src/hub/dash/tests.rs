@@ -19,9 +19,9 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "/tmp"
-github = "acme/nixer-app"
+github = "acme/app-repo"
 label = "atr:mhost"
 [hub]
 enabled = true
@@ -73,10 +73,10 @@ fn status(tasks: Vec<Value>) -> Value {
 
 fn task(key: &str, issue: i64, st: &str, updated: &str) -> Value {
     json!({
-        "key": key, "issue": issue, "repo": "nixer-app", "role": "worker", "status": st,
+        "key": key, "issue": issue, "repo": "app-repo", "role": "worker", "status": st,
         "title": format!("Fix the thing in #{issue}"), "provider": "claude",
         "updated": updated, "why": "", "last_outcome": if st == "done" { "success" } else { "" },
-        "issue_url": format!("https://github.com/acme/nixer-app/issues/{issue}"),
+        "issue_url": format!("https://github.com/acme/app-repo/issues/{issue}"),
     })
 }
 
@@ -162,7 +162,7 @@ impl Fix {
 
 fn lane(issue: i64, name: &str, worker: &str, state: &str, created: &str) -> HubLane {
     HubLane {
-        repo: "acme/nixer-app".into(),
+        repo: "acme/app-repo".into(),
         issue,
         lane: name.into(),
         intake: "atr:go".into(),
@@ -205,7 +205,7 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
             "mhost",
             up(
                 status(vec![task(
-                    "nixer-app-363",
+                    "app-repo-363",
                     363,
                     "running",
                     "2026-12-03T10:50:00Z",
@@ -236,7 +236,7 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
     assert_eq!(mhost["running"][0]["title"], "Fix the thing in #363");
     assert_eq!(
         mhost["running"][0]["url"],
-        "https://github.com/acme/nixer-app/issues/363"
+        "https://github.com/acme/app-repo/issues/363"
     );
     let m1 = card(&v, "m1");
     assert_eq!(
@@ -249,7 +249,7 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
     let run = rows(&v, "running");
     assert_eq!(run.len(), 1);
     assert_eq!(run[0]["machine"], "mhost");
-    assert_eq!(run[0]["what"], "nixer-app #363");
+    assert_eq!(run[0]["what"], "app-repo #363");
     assert_eq!(run[0]["links"][0]["text"], "issue #363");
 }
 
@@ -376,7 +376,7 @@ fn a_limited_machine_and_issues_nobody_can_take_need_attention() {
                 .into(),
         ),
         (
-            "acme/nixer-app#520".into(),
+            "acme/app-repo#520".into(),
             "no worker under limits (mhost: busy (coding); m1: GitHub intake off)".into(),
         ),
     ];
@@ -419,7 +419,7 @@ fn an_issue_nobody_can_take_needs_attention_and_a_busy_wait_does_not() {
         .snap("mhost", up(status(vec![]), 1))
         .snap("m1", up(status(vec![]), 1));
     f.waiting = vec![(
-        "acme/nixer-app#520".into(),
+        "acme/app-repo#520".into(),
         "no worker under limits (mhost: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
     )];
     let v = f.build();
@@ -512,34 +512,34 @@ fn a_paused_hub_needs_attention() {
 
 #[test]
 fn tasks_are_grouped_with_plain_reasons_and_links() {
-    let mut queued = task("nixer-app-401", 401, "queued", "2026-12-03T11:00:00Z");
-    queued["why"] = json!("after nixer-app-170");
-    let mut held = task("nixer-app-402", 402, "held", "2026-12-03T10:05:00Z");
+    let mut queued = task("app-repo-401", 401, "queued", "2026-12-03T11:00:00Z");
+    queued["why"] = json!("after app-repo-170");
+    let mut held = task("app-repo-402", 402, "held", "2026-12-03T10:05:00Z");
     held["why"] = json!("waiting for #170 to merge");
     let mut needs = task(
-        "nixer-app-403",
+        "app-repo-403",
         403,
         "needs_attention",
         "2026-12-03T09:05:00Z",
     );
     needs["why"] = json!("tests edited; approve to continue");
-    let mut failed = task("nixer-app-404", 404, "failed", "2026-12-03T08:05:00Z");
+    let mut failed = task("app-repo-404", 404, "failed", "2026-12-03T08:05:00Z");
     failed["why"] = json!("stalled");
-    let old_failed = task("nixer-app-300", 300, "failed", "2026-11-20T08:05:00Z");
-    let cancelled = task("nixer-app-405", 405, "cancelled", "2026-12-03T08:05:00Z");
-    let mut done = task("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
-    done["pr_url"] = json!("https://github.com/acme/nixer-app/pull/410");
+    let old_failed = task("app-repo-300", 300, "failed", "2026-11-20T08:05:00Z");
+    let cancelled = task("app-repo-405", 405, "cancelled", "2026-12-03T08:05:00Z");
+    let mut done = task("app-repo-406", 406, "done", "2026-12-03T07:00:00Z");
+    done["pr_url"] = json!("https://github.com/acme/app-repo/pull/410");
     // Both finished the day before; the default range (30 days) holds them.
-    let done_yesterday = task("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
-    let done_early = task("nixer-app-391", 391, "waiting", "2026-12-02T21:00:00Z");
+    let done_yesterday = task("app-repo-390", 390, "done", "2026-12-02T19:00:00Z");
+    let done_early = task("app-repo-391", 391, "waiting", "2026-12-02T21:00:00Z");
     let chat = task("tg42", 0, "waiting", "2026-12-03T10:00:00Z");
     let tui = task("cli-default", 0, "waiting", "2026-12-03T10:00:00Z");
     let mut plain = task("free-queue", 0, "queued", "2026-12-03T11:04:00Z");
     plain["title"] = json!("");
     plain["issue"] = Value::Null;
     plain["issue_url"] = Value::Null;
-    let mut queued2 = task("nixer-app-407", 407, "queued", "2026-12-03T11:00:00Z");
-    queued2["why"] = json!("after nixer-app-401,other-key");
+    let mut queued2 = task("app-repo-407", 407, "queued", "2026-12-03T11:00:00Z");
+    queued2["why"] = json!("after app-repo-401,other-key");
     let f = Fix::new("")
         .snap(
             "mhost",
@@ -567,13 +567,13 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
 
     let w = rows(&v, "waiting");
     assert_eq!(w.len(), 3, "{w:?}");
-    let q = w.iter().find(|r| r["what"] == "nixer-app #401").unwrap();
+    let q = w.iter().find(|r| r["what"] == "app-repo #401").unwrap();
     // The task it waits for is not on this machine's list: its name stays.
-    assert_eq!(q["reason"], "waiting for nixer-app-170 to finish");
-    let q2 = w.iter().find(|r| r["what"] == "nixer-app #407").unwrap();
+    assert_eq!(q["reason"], "waiting for app-repo-170 to finish");
+    let q2 = w.iter().find(|r| r["what"] == "app-repo #407").unwrap();
     assert_eq!(
         q2["reason"],
-        "waiting for nixer-app #401, other-key to finish"
+        "waiting for app-repo #401, other-key to finish"
     );
     assert_eq!(q["since"], "5 min ago");
     let p = w.iter().find(|r| r["title"] == "free-queue").unwrap();
@@ -586,18 +586,18 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 2, "{s:?}");
     assert_eq!(
-        s.iter().find(|r| r["what"] == "nixer-app #403").unwrap()["reason"],
+        s.iter().find(|r| r["what"] == "app-repo #403").unwrap()["reason"],
         "needs you: tests edited; approve to continue"
     );
     assert_eq!(
-        s.iter().find(|r| r["what"] == "nixer-app #404").unwrap()["reason"],
+        s.iter().find(|r| r["what"] == "app-repo #404").unwrap()["reason"],
         "failed: stalled"
     );
     // The Nov 20 failure is past 7 days but inside 30, and no longer hidden.
     assert_eq!(v["tasks"]["failed_7d"]["total"], s.len());
     let f30 = rows(&v, "failed_30d");
     assert_eq!(f30.len(), s.len() + 1, "{f30:?}");
-    assert!(f30.iter().any(|r| r["what"] == "nixer-app #300"));
+    assert!(f30.iter().any(|r| r["what"] == "app-repo #300"));
     assert!(v["tasks"].get("older_failed").is_none());
 
     let d = rows(&v, "done");
@@ -605,16 +605,16 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     // Newest first.
     assert_eq!(
         whats,
-        ["nixer-app #406", "nixer-app #391", "nixer-app #390"],
+        ["app-repo #406", "app-repo #391", "app-repo #390"],
         "{whats:?}"
     );
-    let pr = d.iter().find(|r| r["what"] == "nixer-app #406").unwrap();
+    let pr = d.iter().find(|r| r["what"] == "app-repo #406").unwrap();
     assert_eq!(pr["reason"], "finished");
     assert_eq!(pr["since"], "07:00 UTC (11:00 Dubai)");
     assert_eq!(pr["links"][0]["text"], "pull request");
     assert_eq!(
         pr["links"][0]["url"],
-        "https://github.com/acme/nixer-app/pull/410"
+        "https://github.com/acme/app-repo/pull/410"
     );
     assert_eq!(pr["links"][1]["text"], "issue #406");
 
@@ -640,13 +640,13 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     // The rows behind those lines carry the badge's reason.
     let stuck_of = |what: &str| s.iter().find(|r| r["what"] == what).unwrap()["stuck"].clone();
     assert_eq!(
-        stuck_of("nixer-app #403"),
+        stuck_of("app-repo #403"),
         "asked for you in the last 24 hours"
     );
-    assert_eq!(stuck_of("nixer-app #404"), "failed in the last 24 hours");
+    assert_eq!(stuck_of("app-repo #404"), "failed in the last 24 hours");
     assert!(f30
         .iter()
-        .any(|r| r["what"] == "nixer-app #300" && r.get("stuck").is_none()));
+        .any(|r| r["what"] == "app-repo #300" && r.get("stuck").is_none()));
 }
 
 /// #365: "N stuck" in the headline leads to its rows. Each problem line says
@@ -654,7 +654,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
 /// that tab with a `stuck` reason, first, even a lane handed over long ago.
 #[test]
 fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
-    let mut t = task("nixer-app-363", 363, "failed", "2026-12-03T10:00:00Z");
+    let mut t = task("app-repo-363", 363, "failed", "2026-12-03T10:00:00Z");
     t["why"] = json!("stalled");
     let mut f = Fix::new("")
         .snap(
@@ -663,7 +663,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
                 status(vec![
                     t,
                     // Failed two days ago: in the tab, not stuck.
-                    task("nixer-app-300", 300, "failed", "2026-12-01T10:00:00Z"),
+                    task("app-repo-300", 300, "failed", "2026-12-01T10:00:00Z"),
                 ]),
                 2,
             ),
@@ -739,7 +739,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
         assert!(rows[6..].iter().all(|r| r.get("stuck").is_none()));
         // #366: the 1 day window is exactly the stuck rows here.
         assert_eq!(
-            rows.iter().any(|r| r["what"] == "nixer-app #300"),
+            rows.iter().any(|r| r["what"] == "app-repo #300"),
             window != "failed_1d",
             "{window}: {rows:?}"
         );
@@ -753,7 +753,7 @@ fn one_failed_task_reads_in_the_singular() {
             "mhost",
             up(
                 status(vec![task(
-                    "nixer-app-1",
+                    "app-repo-1",
                     1,
                     "failed",
                     "2026-12-03T10:00:00Z",
@@ -772,7 +772,7 @@ fn one_failed_task_reads_in_the_singular() {
 #[test]
 fn main_view_shows_no_task_names_or_raw_states() {
     let mut t = task(
-        "nixer-app-363-ios",
+        "app-repo-363-ios",
         363,
         "needs_attention",
         "2026-12-03T10:00:00Z",
@@ -784,21 +784,21 @@ fn main_view_shows_no_task_names_or_raw_states() {
         .snap("m1", up(status(vec![]), 2));
     let v = f.build();
     let r = &rows(&v, "failed_7d")[0];
-    assert_eq!(r["what"], "nixer-app #363 · iOS");
+    assert_eq!(r["what"], "app-repo #363 · iOS");
     let main = format!("{} {} {} {}", r["title"], r["what"], r["reason"], r["note"]);
-    assert!(!main.contains("nixer-app-363-ios"), "{main}");
+    assert!(!main.contains("app-repo-363-ios"), "{main}");
     assert!(!main.contains("needs_attention"), "{main}");
     assert!(!main.contains("tier normal"), "{main}");
     // They are one click away.
     let details = r["details"].to_string();
-    assert!(details.contains("nixer-app-363-ios"), "{details}");
+    assert!(details.contains("app-repo-363-ios"), "{details}");
     assert!(details.contains("tier normal"), "{details}");
 }
 
 #[test]
 fn groups_from_a_newer_worker_use_its_reasons_and_progress() {
     // A worker that reports `groups`: display-zone `updated`, `why`, progress.
-    let raw = task("nixer-app-363", 363, "running", "2026-12-03T10:50:00Z");
+    let raw = task("app-repo-363", 363, "running", "2026-12-03T10:50:00Z");
     let mut st = status(vec![raw.clone()]);
     let mut item = raw;
     item["updated"] = json!("2026-12-03 14:50 Asia/Dubai");
@@ -831,7 +831,7 @@ fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
     ];
     f.events = vec![HubEvent {
         id: 1,
-        repo: "acme/nixer-app".into(),
+        repo: "acme/app-repo".into(),
         issue: 500,
         lane: String::new(),
         kind: "ack_timeout_reassigned".into(),
@@ -841,7 +841,7 @@ fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
     let v = f.build();
     let w = rows(&v, "waiting");
     assert_eq!(w.len(), 1);
-    assert_eq!(w[0]["title"], "acme/nixer-app #500 · code");
+    assert_eq!(w[0]["title"], "acme/app-repo #500 · code");
     assert_eq!(w[0]["machine"], "mhost");
     assert_eq!(
         w[0]["reason"],
@@ -854,16 +854,16 @@ fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
     );
     assert_eq!(
         w[0]["links"][0]["url"],
-        "https://github.com/acme/nixer-app/issues/500"
+        "https://github.com/acme/app-repo/issues/500"
     );
     let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 1);
-    assert_eq!(s[0]["title"], "acme/nixer-app #501 · iOS · test");
+    assert_eq!(s[0]["title"], "acme/app-repo #501 · iOS · test");
     assert_eq!(
         s[0]["reason"],
         "m1 is not answering (2 of 3 checks missed); the hub moves or fails it after that"
     );
-    assert_eq!(v["hub"]["events"][0]["issue"], "acme/nixer-app #500");
+    assert_eq!(v["hub"]["events"][0]["issue"], "acme/app-repo #500");
     assert_eq!(v["hub"]["events"][0]["ago"], "40 s ago");
 }
 
@@ -874,8 +874,8 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
             "mhost",
             up(
                 status(vec![
-                    task("nixer-app-500", 500, "running", "2026-12-03T11:00:00Z"),
-                    task("nixer-app-502-ios", 502, "queued", "2026-12-03T11:00:00Z"),
+                    task("app-repo-500", 500, "running", "2026-12-03T11:00:00Z"),
+                    task("app-repo-502-ios", 502, "queued", "2026-12-03T11:00:00Z"),
                 ]),
                 2,
             ),
@@ -884,7 +884,7 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
     f.lanes = vec![
         // Acked: the hub recorded the task key.
         HubLane {
-            task_key: "nixer-app-500".into(),
+            task_key: "app-repo-500".into(),
             ..lane(500, "", "mhost", "assigned", "2026-12-03T10:59:00Z")
         },
         // Not acked by the hub yet, but the worker already lists the task.
@@ -894,7 +894,7 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
     ];
     f.events = vec![HubEvent {
         id: 1,
-        repo: "acme/nixer-app".into(),
+        repo: "acme/app-repo".into(),
         issue: 500,
         lane: String::new(),
         kind: "lane_moved".into(),
@@ -904,7 +904,7 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
     let v = f.build();
     assert_eq!(rows(&v, "running").len(), 1);
     assert_eq!(rows(&v, "waiting").len(), 1, "{:?}", rows(&v, "waiting"));
-    assert_eq!(rows(&v, "waiting")[0]["what"], "nixer-app #502 · iOS");
+    assert_eq!(rows(&v, "waiting")[0]["what"], "app-repo #502 · iOS");
     assert!(rows(&v, "failed_7d").is_empty());
     assert_eq!(
         rows(&v, "running")[0]["note"],
@@ -929,7 +929,7 @@ fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
         },
     ];
     f.waiting = vec![(
-        "acme/nixer-app#520".into(),
+        "acme/app-repo#520".into(),
         "no worker under limits (mhost: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
     )];
     let v = f.build();
@@ -940,14 +940,14 @@ fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
         "no machine started it in time; the hub gave it back"
     );
     let w = rows(&v, "waiting");
-    assert_eq!(w[0]["title"], "acme/nixer-app #520");
+    assert_eq!(w[0]["title"], "acme/app-repo #520");
     assert_eq!(
         w[0]["reason"],
         "no machine can take it yet: mhost: busy (coding); m1: projected load 1.10/core > 0.85"
     );
     assert_eq!(
         w[0]["links"][0]["url"],
-        "https://github.com/acme/nixer-app/issues/520"
+        "https://github.com/acme/app-repo/issues/520"
     );
 }
 
@@ -1115,16 +1115,16 @@ fn finished_rows_use_the_finish_time_not_the_last_write() {
         t["finished_at"] = json!(finished_at);
         t
     };
-    let done = fin("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
+    let done = fin("app-repo-406", 406, "done", "2026-12-03T07:00:00Z");
     // The day before, though its row was written a moment ago.
-    let done_yesterday = fin("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
-    let failed = fin("nixer-app-404", 404, "failed", "2026-12-03T08:05:00Z");
-    let old_failed = fin("nixer-app-300", 300, "failed", "2026-11-20T08:05:00Z");
+    let done_yesterday = fin("app-repo-390", 390, "done", "2026-12-02T19:00:00Z");
+    let failed = fin("app-repo-404", 404, "failed", "2026-12-03T08:05:00Z");
+    let old_failed = fin("app-repo-300", 300, "failed", "2026-11-20T08:05:00Z");
     // Not finished: no finish time, `updated` is when it was queued.
-    let mut queued = task("nixer-app-401", 401, "queued", "2026-12-03T11:00:00Z");
+    let mut queued = task("app-repo-401", 401, "queued", "2026-12-03T11:00:00Z");
     queued["finished_at"] = Value::Null;
     // A worker from before #246 has no such field: `updated`, as before.
-    let legacy = task("nixer-app-407", 407, "done", "2026-12-03T09:30:00Z");
+    let legacy = task("app-repo-407", 407, "done", "2026-12-03T09:30:00Z");
     let v = Fix::new("")
         .snap(
             "mhost",
@@ -1145,18 +1145,18 @@ fn finished_rows_use_the_finish_time_not_the_last_write() {
             .clone()
     };
     assert_eq!(d.len(), 2, "{d:?}");
-    assert_eq!(since("nixer-app #406"), "07:00 UTC (11:00 Dubai)");
-    assert_eq!(since("nixer-app #407"), "09:30 UTC (13:30 Dubai)");
+    assert_eq!(since("app-repo #406"), "07:00 UTC (11:00 Dubai)");
+    assert_eq!(since("app-repo #407"), "09:30 UTC (13:30 Dubai)");
 
     let s = rows(&v, "failed_7d");
     assert_eq!(s.len(), 1, "{s:?}");
-    assert_eq!(s[0]["what"], "nixer-app #404");
+    assert_eq!(s[0]["what"], "app-repo #404");
     assert_eq!(s[0]["since"], "3 h ago");
     // The Nov 20 failure is past 7 days but inside 30, and no longer hidden.
     assert_eq!(v["tasks"]["failed_7d"]["total"], s.len());
     let f30 = rows(&v, "failed_30d");
     assert_eq!(f30.len(), s.len() + 1, "{f30:?}");
-    assert!(f30.iter().any(|r| r["what"] == "nixer-app #300"));
+    assert!(f30.iter().any(|r| r["what"] == "app-repo #300"));
     assert!(v["tasks"].get("older_failed").is_none());
 
     let w = rows(&v, "waiting");
@@ -1168,7 +1168,7 @@ fn group_rows_are_capped_and_the_total_is_kept() {
     let tasks: Vec<Value> = (0..(GROUP_CAP as i64 + 5))
         .map(|n| {
             task(
-                &format!("nixer-app-{n}"),
+                &format!("app-repo-{n}"),
                 n + 1,
                 "queued",
                 "2026-12-03T11:00:00Z",
@@ -1324,11 +1324,11 @@ fn a_machine_with_github_intake_off_is_limited_and_needs_attention() {
 
 #[test]
 fn a_lane_is_matched_under_the_workers_own_repo_name() {
-    // The worker calls acme/nixer-app `app`; the hub calls it `nixer-app`.
+    // The worker calls acme/app-repo `app`; the hub calls it `app-repo`.
     let mut t = task("app-502", 502, "queued", "2026-12-03T11:00:00Z");
     t["repo"] = json!("app");
     let mut st = status(vec![t]);
-    st["repos"] = json!([{"name": "app", "github": "acme/nixer-app", "mode": "direct",
+    st["repos"] = json!([{"name": "app", "github": "acme/app-repo", "mode": "direct",
                           "enabled": true, "label": "atr:mhost"}]);
     let mut f = Fix::new("")
         .snap("mhost", up(st, 2))
@@ -1534,20 +1534,20 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
     assert_eq!(cost_text(-1.0), "");
     assert_eq!(cost_text(f64::NAN), "");
 
-    let mut done = task("nixer-app-410", 410, "done", "2026-12-03T10:00:00Z");
+    let mut done = task("app-repo-410", 410, "done", "2026-12-03T10:00:00Z");
     done["elapsed_s"] = json!(900);
     done["tokens"] = json!(1_400_000);
     done["cost_usd"] = json!(1.10);
 
-    let mut done_no_cost = task("nixer-app-411", 411, "waiting", "2026-12-03T10:01:00Z");
+    let mut done_no_cost = task("app-repo-411", 411, "waiting", "2026-12-03T10:01:00Z");
     done_no_cost["elapsed_s"] = json!(120);
     done_no_cost["tokens"] = json!(970);
     done_no_cost["cost_usd"] = Value::Null;
 
     // Legacy worker without metric fields.
-    let done_legacy = task("nixer-app-412", 412, "done", "2026-12-03T10:02:00Z");
+    let done_legacy = task("app-repo-412", 412, "done", "2026-12-03T10:02:00Z");
 
-    let mut failed = task("nixer-app-413", 413, "failed", "2026-12-03T10:03:00Z");
+    let mut failed = task("app-repo-413", 413, "failed", "2026-12-03T10:03:00Z");
     failed["why"] = json!("stalled");
     failed["elapsed_s"] = json!(45);
     failed["tokens"] = json!(50);
@@ -1560,12 +1560,12 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
         )
         .snap("m1", up(status(vec![]), 2));
     f.lanes = vec![HubLane {
-        task_key: "nixer-app-413".into(),
+        task_key: "app-repo-413".into(),
         ..lane(413, "", "mhost", "assigned", "2026-12-03T10:00:00Z")
     }];
     f.events = vec![HubEvent {
         id: 1,
-        repo: "acme/nixer-app".into(),
+        repo: "acme/app-repo".into(),
         issue: 413,
         lane: String::new(),
         kind: "lane_moved".into(),
@@ -1582,7 +1582,7 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
             .clone()
     };
 
-    let r410 = find_done("nixer-app #410");
+    let r410 = find_done("app-repo #410");
     assert_eq!(r410["reason"], "finished");
     assert_eq!(r410["note"], "15 min · 1.4 M tokens · $1.10");
     assert_eq!(r410["elapsed_s"], 900);
@@ -1593,7 +1593,7 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
     assert!(det410.contains("\"Tokens\",\"1.4 M tokens\""), "{det410}");
     assert!(det410.contains("\"Cost\",\"$1.10\""), "{det410}");
 
-    let r411 = find_done("nixer-app #411");
+    let r411 = find_done("app-repo #411");
     assert_eq!(r411["reason"], "finished");
     assert_eq!(r411["note"], "2 min · 970 tokens");
     assert_eq!(r411["elapsed_s"], 120);
@@ -1602,7 +1602,7 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
     let det411 = r411["details"].to_string();
     assert!(!det411.contains("\"Cost\""), "{det411}");
 
-    let r412 = find_done("nixer-app #412");
+    let r412 = find_done("app-repo #412");
     assert_eq!(r412["reason"], "finished");
     assert_eq!(r412["note"], "");
     assert!(r412["elapsed_s"].is_null(), "{r412}");
@@ -1629,11 +1629,11 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
 #[test]
 fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
     let mut tasks = vec![
-        task("nixer-app-1", 1, "failed", "2026-12-03T08:05:00Z"),
-        task("nixer-app-2", 2, "failed", "2026-11-30T08:05:00Z"),
-        task("nixer-app-3", 3, "failed", "2026-11-20T08:05:00Z"),
+        task("app-repo-1", 1, "failed", "2026-12-03T08:05:00Z"),
+        task("app-repo-2", 2, "failed", "2026-11-30T08:05:00Z"),
+        task("app-repo-3", 3, "failed", "2026-11-20T08:05:00Z"),
         // Past 30 days: in neither window.
-        task("nixer-app-4", 4, "failed", "2026-10-01T08:05:00Z"),
+        task("app-repo-4", 4, "failed", "2026-10-01T08:05:00Z"),
     ];
     tasks[1]["why"] = json!("stalled");
     let v = Fix::new("").snap("mhost", up(status(tasks), 2)).build();
@@ -1642,18 +1642,18 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
     let w30 = rows(&v, "failed_30d");
     // #366: the last 24 hours, the same rows the headline counts as stuck.
     assert_eq!(w1.len(), 1, "{w1:?}");
-    assert_eq!(w1[0]["what"], "nixer-app #1");
+    assert_eq!(w1[0]["what"], "app-repo #1");
     assert_eq!(w1[0]["stuck"], "failed in the last 24 hours");
     assert_eq!(v["tasks"]["failed_1d"]["total"], 1);
     assert_eq!(w7.len(), 2, "{w7:?}");
     assert_eq!(w30.len(), 3, "{w30:?}");
     // Newest first.
-    assert_eq!(w30[0]["what"], "nixer-app #1");
-    assert_eq!(w30[2]["what"], "nixer-app #3");
+    assert_eq!(w30[0]["what"], "app-repo #1");
+    assert_eq!(w30[2]["what"], "app-repo #3");
     assert_eq!(w7[1]["reason"], "failed: stalled");
     assert_eq!(w7[0]["machine"], "mhost");
     assert_eq!(w7[0]["provider"], "claude");
-    assert_eq!(w7[0]["repo"], "nixer-app");
+    assert_eq!(w7[0]["repo"], "app-repo");
     assert_eq!(w7[0]["class"], "coding");
     assert!(w7[0]["age_s"].as_i64().unwrap() > 0);
     // Only the last 24 h counts as stuck for the headline.
@@ -1673,13 +1673,13 @@ fn done_follows_the_chosen_range() {
         t["finished_at"] = json!(finished_at);
         t
     };
-    let mut on_m1 = fin("nixer-app-500", 500, "2026-12-03T10:05:00Z"); // 1 h ago
+    let mut on_m1 = fin("app-repo-500", 500, "2026-12-03T10:05:00Z"); // 1 h ago
     on_m1["provider"] = json!("codex");
     let mhost = vec![
-        fin("nixer-app-501", 501, "2026-12-02T05:05:00Z"), // 30 h ago
-        fin("nixer-app-502", 502, "2026-11-28T09:00:00Z"), // 5 days ago
-        fin("nixer-app-503", 503, "2026-11-13T09:00:00Z"), // 20 days ago
-        fin("nixer-app-504", 504, "2026-10-24T09:00:00Z"), // 40 days ago
+        fin("app-repo-501", 501, "2026-12-02T05:05:00Z"), // 30 h ago
+        fin("app-repo-502", 502, "2026-11-28T09:00:00Z"), // 5 days ago
+        fin("app-repo-503", 503, "2026-11-13T09:00:00Z"), // 20 days ago
+        fin("app-repo-504", 504, "2026-10-24T09:00:00Z"), // 40 days ago
     ];
     let base = || {
         Fix::new("")
@@ -1703,10 +1703,10 @@ fn done_follows_the_chosen_range() {
     assert_eq!(
         whats,
         [
-            "nixer-app #500",
-            "nixer-app #501",
-            "nixer-app #502",
-            "nixer-app #503"
+            "app-repo #500",
+            "app-repo #501",
+            "app-repo #502",
+            "app-repo #503"
         ]
     );
     assert_eq!(d["total"], 4);
@@ -1716,25 +1716,22 @@ fn done_follows_the_chosen_range() {
     assert_eq!(d30, d);
 
     let (d, whats) = done(base().period("period=24h"));
-    assert_eq!(whats, ["nixer-app #500"]);
+    assert_eq!(whats, ["app-repo #500"]);
     assert_eq!(d["total"], 1);
     assert_eq!(d["range"], "last 24 hours");
     assert_eq!(d["short"], "24 h");
 
     let (d, whats) = done(base().period("period=7d"));
-    assert_eq!(
-        whats,
-        ["nixer-app #500", "nixer-app #501", "nixer-app #502"]
-    );
+    assert_eq!(whats, ["app-repo #500", "app-repo #501", "app-repo #502"]);
     assert_eq!(d["short"], "7 d");
 
     let (d, whats) = done(base().period("period=month"));
-    assert_eq!(whats, ["nixer-app #500", "nixer-app #501"]);
+    assert_eq!(whats, ["app-repo #500", "app-repo #501"]);
     assert_eq!(d["short"], "this month");
 
     // Whole UTC days, both ends included.
     let (d, whats) = done(base().period("period=custom&from=2026-11-13&to=2026-11-28"));
-    assert_eq!(whats, ["nixer-app #502", "nixer-app #503"]);
+    assert_eq!(whats, ["app-repo #502", "app-repo #503"]);
     assert_eq!(d["range"], "2026-11-13 to 2026-11-28");
     assert_eq!(d["short"], "16 d");
     let (d, _) = done(base().period("period=custom&from=2026-11-14&to=2026-11-27"));
@@ -1745,14 +1742,14 @@ fn done_follows_the_chosen_range() {
     let r = &d["rows"][0];
     assert_eq!(
         (&r["machine"], &r["provider"], &r["repo"]),
-        (&json!("m1"), &json!("codex"), &json!("nixer-app"))
+        (&json!("m1"), &json!("codex"), &json!("app-repo"))
     );
     assert!(d["rows"].as_array().unwrap()[1..]
         .iter()
         .all(|r| r["machine"] == "mhost" && r["provider"] == "claude"));
 
     // The range does not reach the other tabs.
-    let mut failed = task("nixer-app-505", 505, "failed", "2026-11-20T08:05:00Z");
+    let mut failed = task("app-repo-505", 505, "failed", "2026-11-20T08:05:00Z");
     failed["finished_at"] = json!("2026-11-20T08:05:00Z");
     let v = Fix::new("")
         .snap("mhost", up(status(vec![failed]), 2))
@@ -1766,7 +1763,7 @@ fn done_is_capped_newest_first_and_the_total_kept() {
     let tasks: Vec<Value> = (0..(DONE_CAP as i64 + 5))
         .map(|n| {
             let mut t = task(
-                &format!("nixer-app-{n}"),
+                &format!("app-repo-{n}"),
                 n + 1,
                 "done",
                 "2026-12-03T11:04:55Z",
@@ -1780,7 +1777,7 @@ fn done_is_capped_newest_first_and_the_total_kept() {
     let d = rows(&v, "done");
     assert_eq!(d.len(), DONE_CAP);
     assert_eq!(v["tasks"]["done"]["total"], DONE_CAP + 5);
-    assert_eq!(d[0]["what"], "nixer-app #1");
+    assert_eq!(d[0]["what"], "app-repo #1");
     assert!(d
         .windows(2)
         .all(|w| w[0]["age_s"].as_i64() <= w[1]["age_s"].as_i64()));
@@ -1867,7 +1864,7 @@ fn failed_windows_are_capped_and_totals_kept() {
     let tasks: Vec<Value> = (0..(GROUP_CAP as i64 + 5))
         .map(|n| {
             task(
-                &format!("nixer-app-{n}"),
+                &format!("app-repo-{n}"),
                 n + 1,
                 "failed",
                 "2026-12-03T08:05:00Z",
@@ -2148,35 +2145,35 @@ fn cache_keeps_last_slots_and_heavy_across_failed_read() {
 
 #[test]
 fn wide_card_capacity_identity_and_work_fields() {
-    let mut run_task = task("nixer-app-411", 411, "running", "2026-12-03T10:51:00Z");
+    let mut run_task = task("app-repo-411", 411, "running", "2026-12-03T10:51:00Z");
     run_task["elapsed_s"] = json!(840);
     run_task["progress"] = json!("editing app/lib/home/filter_bar.dart");
     run_task["output"] = json!("pr");
 
     // 5 done + 2 failing (one older than 24h) + 1 cancelled + 1 chat -> recent takes top 5 non-cancelled.
-    let mut d1 = task("nixer-app-410", 410, "done", "2026-12-03T10:50:00Z");
+    let mut d1 = task("app-repo-410", 410, "done", "2026-12-03T10:50:00Z");
     d1["finished_at"] = json!("2026-12-03T10:50:00Z");
-    d1["pr_url"] = json!("https://github.com/acme/nixer-app/pull/417");
-    let mut f1 = task("nixer-app-409", 409, "failed", "2026-12-03T10:40:00Z");
+    d1["pr_url"] = json!("https://github.com/acme/app-repo/pull/417");
+    let mut f1 = task("app-repo-409", 409, "failed", "2026-12-03T10:40:00Z");
     f1["finished_at"] = json!("2026-12-03T10:40:00Z");
     f1["why"] = json!("check-only task modified files");
-    let mut d2 = task("nixer-app-408", 408, "done", "2026-12-03T10:30:00Z");
+    let mut d2 = task("app-repo-408", 408, "done", "2026-12-03T10:30:00Z");
     d2["finished_at"] = json!("2026-12-03T10:30:00Z");
     let mut f_old = task(
-        "nixer-app-405",
+        "app-repo-405",
         405,
         "needs_attention",
         "2026-12-01T08:00:00Z",
     );
     f_old["finished_at"] = json!("2026-12-01T08:00:00Z");
     f_old["why"] = json!("needs approval");
-    let mut d3 = task("nixer-app-404", 404, "done", "2026-12-03T10:20:00Z");
+    let mut d3 = task("app-repo-404", 404, "done", "2026-12-03T10:20:00Z");
     d3["finished_at"] = json!("2026-12-03T10:20:00Z");
-    let mut d4 = task("nixer-app-403", 403, "done", "2026-12-03T10:10:00Z");
+    let mut d4 = task("app-repo-403", 403, "done", "2026-12-03T10:10:00Z");
     d4["finished_at"] = json!("2026-12-03T10:10:00Z");
-    let mut d5 = task("nixer-app-402", 402, "done", "2026-12-02T10:00:00Z");
+    let mut d5 = task("app-repo-402", 402, "done", "2026-12-02T10:00:00Z");
     d5["finished_at"] = json!("2026-12-02T10:00:00Z");
-    let mut cancelled = task("nixer-app-401", 401, "cancelled", "2026-12-03T10:55:00Z");
+    let mut cancelled = task("app-repo-401", 401, "cancelled", "2026-12-03T10:55:00Z");
     cancelled["finished_at"] = json!("2026-12-03T10:55:00Z");
     let chat = task("tg42", 0, "done", "2026-12-03T10:59:00Z");
 
@@ -2236,18 +2233,18 @@ fn wide_card_capacity_identity_and_work_fields() {
     assert_eq!(
         whats,
         vec![
-            "nixer-app #410",
-            "nixer-app #409",
-            "nixer-app #408",
-            "nixer-app #404",
-            "nixer-app #403",
+            "app-repo #410",
+            "app-repo #409",
+            "app-repo #408",
+            "app-repo #404",
+            "app-repo #403",
         ]
     );
     assert_eq!(recent[0]["level"], "ok");
     assert_eq!(recent[0]["pr_text"], "PR #417");
     assert_eq!(
         recent[0]["pr_url"],
-        "https://github.com/acme/nixer-app/pull/417"
+        "https://github.com/acme/app-repo/pull/417"
     );
     assert_eq!(recent[1]["level"], "fail");
     assert_eq!(recent[1]["why"], "check-only task modified files");
@@ -2334,27 +2331,27 @@ fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
         t
     };
     let not_proven = verdict(
-        "nixer-app-432-ios",
+        "app-repo-432-ios",
         432,
         json!("NOT PROVEN"),
         json!("VERDICT: NOT PROVEN — the Preview fixtures were not reset"),
     );
-    let flaky = verdict("nixer-app-433-ios", 433, json!("FLAKY"), Value::Null);
+    let flaky = verdict("app-repo-433-ios", 433, json!("FLAKY"), Value::Null);
     let failed = verdict(
-        "nixer-app-434-android",
+        "app-repo-434-android",
         434,
         json!("FAIL"),
         json!("VERDICT: FAIL — sign-in crashes"),
     );
-    let silent = verdict("nixer-app-435-ios", 435, Value::Null, Value::Null);
+    let silent = verdict("app-repo-435-ios", 435, Value::Null, Value::Null);
     let passed = verdict(
-        "nixer-app-436-ios",
+        "app-repo-436-ios",
         436,
         json!("PASS"),
         json!("VERDICT: PASS"),
     );
     // A coding task carries no verdict field and reads as before.
-    let coding = task("nixer-app-437", 437, "waiting", "2026-12-03T10:00:00Z");
+    let coding = task("app-repo-437", 437, "waiting", "2026-12-03T10:00:00Z");
     let mut f = Fix::new("")
         .snap(
             "mhost",
@@ -2381,21 +2378,21 @@ fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
             .to_string()
     };
     assert_eq!(
-        reason("nixer-app #432"),
+        reason("app-repo #432"),
         "not proven: VERDICT: NOT PROVEN — the Preview fixtures were not reset"
     );
-    assert_eq!(reason("nixer-app #433"), "not proven: flaky");
+    assert_eq!(reason("app-repo #433"), "not proven: flaky");
     assert_eq!(
-        reason("nixer-app #434"),
+        reason("app-repo #434"),
         "proof failed: VERDICT: FAIL — sign-in crashes"
     );
     assert_eq!(
-        reason("nixer-app #435"),
+        reason("app-repo #435"),
         "not proven: its last message has no verdict"
     );
     let hub_row = failed_rows
         .iter()
-        .find(|r| r["id"] == "hub/acme/nixer-app#438/android")
+        .find(|r| r["id"] == "hub/acme/app-repo#438/android")
         .unwrap_or_else(|| panic!("{failed_rows:?}"));
     assert_eq!(
         hub_row["reason"],
@@ -2407,18 +2404,18 @@ fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
         .map(|r| r["what"].as_str().unwrap())
         .collect();
     assert!(
-        done.iter().any(|w| w.starts_with("nixer-app #436")),
+        done.iter().any(|w| w.starts_with("app-repo #436")),
         "{done:?}"
     );
     assert!(
-        done.iter().any(|w| w.starts_with("nixer-app #437")),
+        done.iter().any(|w| w.starts_with("app-repo #437")),
         "{done:?}"
     );
     for n in 432..=435 {
         assert!(
             !done
                 .iter()
-                .any(|w| w.starts_with(&format!("nixer-app #{n}"))),
+                .any(|w| w.starts_with(&format!("app-repo #{n}"))),
             "{n}: {done:?}"
         );
     }
@@ -2432,7 +2429,7 @@ fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
         .snap("mhost", up(status(vec![]), 2))
         .snap("m1", up(status(vec![]), 2));
     f.lanes = vec![HubLane {
-        detail: "waiting: m1 already had nixer-app-502-ios before this assignment".into(),
+        detail: "waiting: m1 already had app-repo-502-ios before this assignment".into(),
         ..lane(502, "ios", "m1", "assigned", "2026-12-03T10:55:00Z")
     }];
     let v = f.build();
@@ -2448,10 +2445,10 @@ fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
 /// other failure (30 days), not only 7: from day 8 it was in neither list.
 #[test]
 fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
-    let mut old = task("nixer-app-440-ios", 440, "waiting", "2026-11-20T10:00:00Z");
+    let mut old = task("app-repo-440-ios", 440, "waiting", "2026-11-20T10:00:00Z");
     old["verdict"] = json!("NOT PROVEN");
     old["verdict_line"] = json!("VERDICT: NOT PROVEN — no simulator");
-    let mut too_old = task("nixer-app-441-ios", 441, "waiting", "2026-10-20T10:00:00Z");
+    let mut too_old = task("app-repo-441-ios", 441, "waiting", "2026-10-20T10:00:00Z");
     too_old["verdict"] = json!("FLAKY");
     let v = Fix::new("")
         .snap("mhost", up(status(vec![old, too_old]), 2))
@@ -2461,7 +2458,7 @@ fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
         rows(&v, group).iter().any(|r| {
             r["what"]
                 .as_str()
-                .is_some_and(|w| w.starts_with(&format!("nixer-app #{n}")))
+                .is_some_and(|w| w.starts_with(&format!("app-repo #{n}")))
         })
     };
     assert!(has("failed_30d", 440), "{}", v["tasks"]);

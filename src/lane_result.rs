@@ -4,8 +4,8 @@
 //! when its turn ends: the lane, the commit it ran on, and `PASS` /
 //! `CHANGES` (review) or `PASS` / `FLAKY` / `FAIL` with the loop count
 //! (proof). `/status` shows it as `tasks[].lane_result`, read from the state db
-//! (no git, no prompt text), and the hub turns it into `nixer/review-cli`,
-//! `nixer/review-agy`, `atr/ios` and `atr/android` on that commit.
+//! (no git, no prompt text), and the hub turns it into `atr/review-cli`,
+//! `atr/review-agy`, `atr/ios` and `atr/android` on that commit.
 
 use crate::app::Shared;
 use crate::db::Task;

@@ -2601,7 +2601,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let pair = pair_in(home.path(), "127.0.0.1:47422", "");
             touch_services(&pair, &[Kind::Hub, Kind::Worker]);
-            add_task(&pair, "nixer-app-12", status);
+            add_task(&pair, "app-repo-12", status);
             let ops = RecOps::default();
             ops.set_up("127.0.0.1:47422");
             let err = restart_with_ops(&pair, RestartOpts::default(), &ops)
@@ -2609,7 +2609,7 @@ mod tests {
                 .to_string();
             assert!(err.contains("not idle"), "{err}");
             assert!(err.contains(status), "{err}");
-            assert!(err.contains("nixer-app-12"), "{err}");
+            assert!(err.contains("app-repo-12"), "{err}");
             assert!(ops.calls().is_empty(), "{status}: {:?}", ops.calls());
 
             // The hub alone is always safe to restart: it runs no tasks.
@@ -3531,7 +3531,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let pair = upgrade_host(home.path(), "127.0.0.1:47442", "127.0.0.1:47443", true);
             install_older(&pair, &[(Kind::Hub, "hub"), (Kind::Worker, "worker")]);
-            add_task(&pair, "nixer-app-12", status);
+            add_task(&pair, "app-repo-12", status);
             let old_worker = fs::read_to_string(pair.file(Kind::Worker)).unwrap();
             let old_hub = fs::read_to_string(pair.file(Kind::Hub)).unwrap();
             let backup = home.path().join("service-upgrade-backup");
@@ -3542,10 +3542,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("not idle"), "{err}");
-            assert!(
-                err.contains(status) && err.contains("nixer-app-12"),
-                "{err}"
-            );
+            assert!(err.contains(status) && err.contains("app-repo-12"), "{err}");
             assert!(err.contains("--force"), "{err}");
             assert!(ops.calls().is_empty(), "{status}: {:?}", ops.calls());
             assert_eq!(

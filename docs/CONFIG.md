@@ -237,7 +237,7 @@ released. Default `24h`; `off` (or `0s`) never releases a slot, and then
 Each release logs `auto-released held worktree slot` with the task, the slot,
 the reason (`needs_attention for 1d 2h (held_slot_release_after 1d)`) and the
 leftover ref. `atr status` lists every held slot with its age and when it is
-released (`held slot claude-0 (app): nixer-app-359 needs_attention; held 26h
+released (`held slot claude-0 (app): app-repo-359 needs_attention; held 26h
 3m; auto-release due now`; `/status` `held_slots`). A slot whose work is all
 delivered is never held, so it needs no timeout. Set it with
 `atr config set worktree.held_slot_release_after 12h` (or `off`).
@@ -563,12 +563,14 @@ host_dir = "~/atr-ops"
 
 # Best-effort deny rules for Telegram-originated runs and the host dir.
 # Empty `rules` uses the built-in defaults (rm -rf, launchctl bootout/unload,
-# git push --force/-f, git push --delete, git branch -D of main/develop/
-# rimas-develop, sudo). `wrapper` (off) PATH-prepends git/rm/launchctl/sudo
-# shims. Not a hard guarantee — GitHub branch protection is the backstop.
+# git push --force/-f, git push --delete, git branch -D of main/develop and
+# of each `protected_branches` entry, sudo). `wrapper` (off) PATH-prepends
+# git/rm/launchctl/sudo shims. Not a hard guarantee — GitHub branch
+# protection is the backstop.
 # [telegram.deny]
 # rules = []
 # wrapper = false
+# protected_branches = []   # more branches `git branch -D` refuses (letters, digits, . _ - /)
 ```
 
 `events` filters task-lifecycle Telegram notifies (`start`, `finished`,
@@ -1160,7 +1162,7 @@ clears the schedule and starts again.
 # Optional extra directories whose recent file writes count as heartbeat
 # liveness (e.g. detached proof/test evidence written outside the worktree).
 # Precedence: task > [labels.<name>] > global. Empty by default.
-# liveness_paths = ["~/nixer-qa"]
+# liveness_paths = ["~/app-qa"]
 
 [[provider]]
 name = "grok"
@@ -1229,9 +1231,9 @@ global / provider default**.
 [labels.proof]
 run_timeout = "3h"
 stall_resumes = 4
-# liveness_paths = ["~/nixer-qa"]
+# liveness_paths = ["~/app-qa"]
 # overflow_on_cap = false
-# notify_agent = "nixer"   # [notify.tincan] owner for this label
+# notify_agent = "app-team"   # [notify.tincan] owner for this label
 
 # Optional class list. Empty or missing = today's global [[provider]] order.
 # providers = ["claude", "grok"]   # ordered; names must be a [[provider]]
@@ -1259,14 +1261,22 @@ atr add --provider claude --labels proof --run-timeout 3h --stall-resumes 4 \
 `tasks.labels` (GitHub issue labels, `--labels`, HTTP/MCP `labels`)
 case-insensitively.
 
-`--labels proof` on a repo other than `nixer-app` is this timeout and class
-label. It does not start the Dev Client proof scope. That scope applies when
-the repo basename is `nixer-app` and the labels include `proof` and/or
-`atr:test` (or `[hub] proof_class_label`) and not `atr:code`. See
-[Proof scope](HOW-IT-WORKS.md#proof-scope). The touched-flow list is
+`--labels proof` on a repo that is not in `[proof] app_repos` is this timeout
+and class label. It does not start the Dev Client proof scope. That scope
+applies when the repo is in `[proof] app_repos` and the labels include
+`proof` and/or `atr:test` (or `[hub] proof_class_label`) and not `atr:code`.
+See [Proof scope](HOW-IT-WORKS.md#proof-scope). The touched-flow list is
 `atr add --loop-flows customer.smoke,provider.smoke` or a brief line
-`loop-flows: customer.smoke,provider.smoke`. The default map is
-`config/proof-scope.toml`.
+`loop-flows: customer.smoke,provider.smoke`. The map is the repo's own
+`.atr/proof-scope.toml` or `qa/e2e/proof-scope.toml`, else `[proof]
+scope_file`, else the built-in example `config/proof-scope.toml`.
+
+```toml
+[proof]
+app_repos = []          # repo names (last part of the path or GitHub slug, any case); empty = none (doctor warns when proof lanes are set up)
+standing_approval = ""  # text added to the pre-authorized block of a proof lane on such a repo
+scope_file = ""         # proof scope map used when the repo has none of its own; empty = built-in example
+```
 
 ### Serve restart recovery
 
@@ -1706,7 +1716,7 @@ the file they go in (`hub.toml` or the worker's config).
 ```toml
 [hub]
 enabled = false
-intake_labels = ["atr:go"]    # Nixer labels an issue with one of these
+intake_labels = ["atr:go"]    # The app team labels an issue with one of these
 coding_labels = []            # intake labels that go whole to one worker (coding slot)
 research_labels = []          # intake labels that need a free research slot; empty = none
 review_labels = []            # intake labels for a read-only CLI + agy review of a pull request (#356); empty = off
@@ -1719,7 +1729,8 @@ repos = []                    # [[repo]] names the hub watches; empty = all enab
 poll_interval = "60s"         # GitHub intake (>= 5s)
 status_poll_interval = "2m"   # worker /status, outcomes, retries (>= 5s)
 retry_once = true             # retry a local lane / move a remote lane once
-notify_agent = "nixer"        # the one Tincan agent that gets the end-wake
+notify_agent = "app-team"     # the one Tincan agent that gets the end-wake; default "" = no end-wake (doctor warns)
+review_status_prefix = "atr"  # review lane commit statuses: <prefix>/review-cli, <prefix>/review-agy
 listen_agent = ""             # reserved, unused (workers push over HTTP; see [hub_report] below)
 audit_comment = false         # post "atr-hub: assigned ..." on the issue
 ack_timeout = "3m"            # unclaimed lane must show a task by then, else reassigned or released (0 = off); a worker that already has the lane's task keeps it (#363)
@@ -1946,7 +1957,7 @@ you rely on the sink. If the mesh identity lives in a named file such as
 [notify.tincan]
 enabled = true                 # default is false; true turns the sink on
 bin = "tincan"                 # PATH name or absolute path
-default_agent = "nixer"        # one lowercase name (no spaces or commas)
+default_agent = "app-team"        # one lowercase name (no spaces or commas)
 # Empty = finished, failed, needs_attention, stalled, cap_reached,
 # review, held, cancelled (opt-in `cache_miss` is excluded by default).
 # Unknown names fail at load.
@@ -1955,7 +1966,7 @@ timeout = "10s"                # at least 100ms; kills the process group
 urgent = false                 # --urgent on failed / needs_attention / cap_reached
 
 [labels.proof]
-notify_agent = "nixer"         # first matching task label wins (case-insensitive)
+notify_agent = "app-team"         # first matching task label wins (case-insensitive)
 ```
 
 Owner for one event: a task-level owner if the task carries one, else the

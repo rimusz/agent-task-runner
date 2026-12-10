@@ -1269,13 +1269,13 @@ kind = "claude"
             )
         };
         let off = crate::config::parse_config_toml(&base(
-            "[github]\nenabled = false\nrepo = \"owner/nixer\"\n[shadow]\nenabled = true\nrepo = \"OtherOrg/nixer-app\"\nrepo_path = \"/tmp/s\"\ngh_token_env = \"ATR_SHADOW_GH_TOKEN\"\n[telegram]\nenabled = true\n[telegram.assistant]\nenabled = true\n",
+            "[github]\nenabled = false\nrepo = \"owner/app-team\"\n[shadow]\nenabled = true\nrepo = \"OtherOrg/app-repo\"\nrepo_path = \"/tmp/s\"\ngh_token_env = \"ATR_SHADOW_GH_TOKEN\"\n[telegram]\nenabled = true\n[telegram.assistant]\nenabled = true\n",
         ))
         .unwrap();
         let rows = repo_rows(&off, &dir.path().join("c.toml"));
         let modes: Vec<&str> = rows.iter().map(|r| r["mode"].as_str().unwrap()).collect();
         assert_eq!(modes, ["shadow"], "assistant is not a repo: {rows:?}");
-        assert_eq!(rows[0]["github"], "OtherOrg/nixer-app");
+        assert_eq!(rows[0]["github"], "OtherOrg/app-repo");
         assert_eq!(rows[0]["token_env"], "ATR_SHADOW_GH_TOKEN");
         let on = crate::config::parse_config_toml(&base(
             "[github]\nenabled = true\nrepo = \"acme/app\"\nlabel = \"for:atr\"\n",

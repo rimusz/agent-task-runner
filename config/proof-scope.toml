@@ -1,4 +1,4 @@
-# Dev Client proof scope for a Nixer proof lane.
+# Dev Client proof scope for an app proof lane.
 # One full pass of `suite`, then `loop_count` loops of only the flows the PR
 # touches. Suite length is this list, not a hardcoded count.
 # A repo checkout may override this file with `.atr/proof-scope.toml` or
@@ -7,13 +7,13 @@
 # the lane. A basename outside a non-empty list is the unknown-repo fallback.
 
 loop_count = 5
-repos = ["nixer-app"]
+repos = ["app-repo"]
 
 suite = [
   "customer.smoke",
-  "customer.marketplace-open-jobs",
-  "customer.marketplace-post-job",
-  "customer.post-job-location-empty",
+  "customer.browse-list",
+  "customer.create-request",
+  "customer.create-request-empty-field",
   "customer.account",
   "customer.messaging",
   "provider.smoke",
@@ -26,35 +26,35 @@ suite = [
 # Globs are case-insensitive. `*` does not cross `/`. `**` does.
 
 [[rule]]
-flow = "customer.post-job-location-empty"
+flow = "customer.create-request-empty-field"
 globs = [
-  "**/*post-job-location*",
-  "**/*postjoblocation*",
-  "**/*location-picker*",
-  "**/*locationpicker*",
-  "**/*location-empty*",
-  "**/*locationempty*",
-  "qa/e2e/maestro/flows/customer/**/*location*",
+  "**/*create-request-field*",
+  "**/*createrequestfield*",
+  "**/*field-picker*",
+  "**/*fieldpicker*",
+  "**/*field-empty*",
+  "**/*fieldempty*",
+  "qa/e2e/maestro/flows/customer/**/*field*",
 ]
 
 [[rule]]
-flow = "customer.marketplace-open-jobs"
+flow = "customer.browse-list"
 globs = [
-  "**/*marketplace-open-jobs*",
-  "**/*open-jobs*",
-  "**/*openjobs*",
-  "qa/e2e/maestro/flows/customer/marketplace-open-jobs.yaml",
+  "**/*browse-list*",
+  "**/*browse-items*",
+  "**/*browselist*",
+  "qa/e2e/maestro/flows/customer/browse-list.yaml",
 ]
 
 [[rule]]
-flow = "customer.marketplace-post-job"
+flow = "customer.create-request"
 globs = [
-  "**/*marketplace-post-job*",
-  "**/*post-job*",
-  "**/*postjob*",
-  "**/*customerquoterequest*",
-  "qa/e2e/maestro/flows/customer/marketplace.yaml",
-  "qa/e2e/maestro/flows/customer/marketplace-post-job.yaml",
+  "**/*create-request*",
+  "**/*new-request*",
+  "**/*createrequest*",
+  "**/*customerrequest*",
+  "qa/e2e/maestro/flows/customer/catalog.yaml",
+  "qa/e2e/maestro/flows/customer/create-request.yaml",
 ]
 
 [[rule]]
