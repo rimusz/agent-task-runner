@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.82 (2026-12-10)
+
 ### Changed
 
 - App-specific values are config now, with neutral defaults (#411, part 2). A host that relied on the built-in ones sets them before it upgrades: `[proof] app_repos` (the repo whose proof lanes get the Dev Client loop-flow scope; until now one repo name was built in), `[proof] standing_approval` (the note added to such a lane's pre-authorized block) and `[proof] scope_file` (the built-in `config/proof-scope.toml` is now a neutral example; a repo's own `.atr/proof-scope.toml` or `qa/e2e/proof-scope.toml` still wins), `[hub] notify_agent` (no default: empty sends no end-wake; the wake stays pending and is never recorded as sent, so a key set within the retry attempts still gets it), `[hub] review_status_prefix` (default `atr`: review lane statuses are `atr/review-cli` and `atr/review-agy`), and `[telegram.deny] protected_branches` (branches besides `main` and `develop` that `git branch -D` refuses). `atr doctor` warns when proof lanes are set up without `[proof] app_repos`, when `scope_file` is missing, and when a hub has no notify agent.
