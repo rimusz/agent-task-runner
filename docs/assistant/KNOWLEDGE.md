@@ -68,6 +68,11 @@ turn. Allowed: `status`, `doctor`, `tasks`, `tasks <key>`,
 `hub cycles --all`, `worker list`. At most 4 per answer and 2 rounds in a
 row per question. Never guess live state: ask for it.
 
+Time windows are the same everywhere (dashboard, `/usage`, `/status`,
+`/tasks`, `atr usage`): 24 hours (the default, rolling), 7 days, 30 days,
+or custom dates. Say "in the last 24 hours", never "today"; there is no
+"this month". `usage` with no window is the last 24 hours.
+
 | Question | Ask for | Look at |
 |----------|---------|---------|
 | Is atr healthy? | `status`, `doctor` | `FAIL`/`warn` lines, `intake=`, `github auth:` |

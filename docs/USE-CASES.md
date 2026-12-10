@@ -109,7 +109,7 @@ atr providers detect
 atr providers add deepseek
 atr providers move claude --to 1
 atr providers enable cursor
-atr usage --period 7d
+atr usage --period 7d   # or 24h (the default), 30d, --from/--to
 ```
 
 ### 9. Mobile app proofs
