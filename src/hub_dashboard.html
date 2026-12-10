@@ -63,6 +63,8 @@ a:hover { text-decoration-color: var(--ink); }
   max-width: 1320px; margin: 0 auto;
   padding: 0 max(var(--gutter), env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left));
 }
+/* Laptops and up: the KPI tiles stay in one row of four. */
+@media (min-width: 1100px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (min-width: 1600px) { .page { max-width: 1480px; } }
 /* The top bar holds the range picker (it drives the totals, the Done and
    Failed tabs and usage), so it stays in view while the page scrolls. */
@@ -290,7 +292,7 @@ summary:hover { color: var(--ink); }
 .meter.ok { --fill: var(--accent); }
 .meter.warn { --fill: var(--warning); }
 .meter.fail { --fill: var(--critical); }
-@media (max-width: 560px) {
+@media (max-width: 480px) {
   .meter { grid-template-columns: 1fr auto; }
   .meter .track { grid-column: 1 / -1; grid-row: 2; }
   .gauge { grid-template-columns: 1fr auto; }
@@ -305,6 +307,8 @@ summary:hover { color: var(--ink); }
   .top .tools { margin-left: 0; width: 100%; }
   .top .rangepick { flex: 1 1 auto; }
   .top .rangepick select { flex: 1 1 auto; }
+  .top .rangepick #custom { width: 100%; }
+  .top .rangepick input[type="date"] { flex: 1 1 8rem; width: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
@@ -342,13 +346,16 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .kpi .v { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .kpi .s { color: var(--ink-2); font-size: .82rem; }
 .rangepick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .88rem; color: var(--ink-2); }
-.rangepick select, .rangepick input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 8px; min-height: 32px; }
+.rangepick select, .rangepick input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 8px; min-height: 32px; min-width: 0; max-width: 100%; }
+.rangepick #custom { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; max-width: 100%; }
+.rangepick #custom[hidden] { display: none; }
+.rangepick input[type="date"] { width: 10.5rem; }
 .usage .chartbox { padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
 .chart { display: flex; align-items: flex-end; gap: 2px; height: 150px; border-bottom: 1px solid var(--hairline); }
 .chart .day { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column-reverse; cursor: default; }
 .chart .day i { display: block; width: 100%; }
 .chart .day:hover, .chart .day:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-.axis { display: flex; justify-content: space-between; color: var(--muted); font-size: .8rem; margin-top: 2px; }
+.axis { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; color: var(--muted); font-size: .8rem; margin-top: 2px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: .85rem; color: var(--ink-2); }
 .legend .sw, .pname .sw { display: inline-block; width: .8em; height: .8em; border-radius: 2px; margin-right: 5px; background: var(--c); }
 .usage table { width: 100%; border-collapse: collapse; font-size: .88rem; }
@@ -1127,6 +1134,9 @@ $("hero").addEventListener("click", e => {
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
   const calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // The sticky top bar would cover the tab strip: stop below it. Measured
+  // each time, since the bar wraps on a phone and grows by the notch inset.
+  $("tasks").style.scrollMarginTop = (document.querySelector(".top").offsetHeight + 8) + "px";
   $("tasks").scrollIntoView({behavior: calm ? "auto" : "smooth", block: "start"});
 });
 // A section is redrawn only when what it shows changed, so an open card, a

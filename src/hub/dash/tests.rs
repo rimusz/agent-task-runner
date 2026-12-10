@@ -529,7 +529,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     let cancelled = task("nixer-app-405", 405, "cancelled", "2026-12-03T08:05:00Z");
     let mut done = task("nixer-app-406", 406, "done", "2026-12-03T07:00:00Z");
     done["pr_url"] = json!("https://github.com/acme/nixer-app/pull/410");
-    // Both finished the day before; the default range (30 days) holds them.
+    // Both finished the day before; `Fix`'s range (30 days) holds them.
     let done_yesterday = task("nixer-app-390", 390, "done", "2026-12-02T19:00:00Z");
     let done_early = task("nixer-app-391", 391, "waiting", "2026-12-02T21:00:00Z");
     let chat = task("tg42", 0, "waiting", "2026-12-03T10:00:00Z");
@@ -1667,7 +1667,9 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
 }
 
 /// #345: the Done tab lists what finished in the range the page picked,
-/// counted on the hub; no `?period=` is the last 30 days.
+/// counted on the hub. `Fix` asks for 30 days unless a test picks another
+/// range (the page's own default, 24 hours, is tested in `history.rs` and
+/// `http.rs`).
 #[test]
 fn done_follows_the_chosen_range() {
     // NOW is 2026-12-03 11:05 UTC.
@@ -1701,7 +1703,7 @@ fn done_follows_the_chosen_range() {
         (d, whats)
     };
 
-    // The default range: the last 30 days.
+    // `Fix`'s range: the last 30 days.
     let (d, whats) = done(base());
     assert_eq!(
         whats,
@@ -2510,8 +2512,10 @@ fn chrome() -> Option<std::path::PathBuf> {
 
 /// #390: on a 360 px phone nothing sticks out sideways, so the page never
 /// scrolls left and right (a wide table scrolls inside its own box). Runs the
-/// real page in headless Chrome over a busy `/hub.json`; skipped where no
-/// Chrome is installed. To see it fail, give `.top .tools` a `min-width: 400px`.
+/// real page in headless Chrome over a busy `/hub.json` on the default range
+/// (24 hourly buckets), then again with Custom open (two date inputs in the
+/// top bar). Skipped only where no Chrome is installed; a Chrome that does not
+/// run the probe fails. To see it fail, give `.top .tools` a `min-width: 400px`.
 #[test]
 fn the_page_has_no_horizontal_overflow_at_360_px() {
     let Some(chrome) = chrome() else {
@@ -2534,13 +2538,22 @@ fn the_page_has_no_horizontal_overflow_at_360_px() {
         .snap("mini", up(status(tasks), 4))
         .snap("m1", silent(Some(3600)))
         .build();
-    let day = |n: i64| json!({"runs": n, "successes": n, "input": n * 1_000_000, "cached": n * 4_000_000, "cache_write": 0, "output": n * 100_000, "cost_usd": null});
+    let cell = |n: i64| json!({"runs": n, "successes": n, "input": n * 1_000_000, "cached": n * 4_000_000, "cache_write": 0, "output": n * 100_000, "cost_usd": null});
+    let hours: Vec<String> = (0..24)
+        .map(|h| {
+            format!(
+                "2026-12-0{}T{:02}:00:00Z",
+                if h < 13 { 2 } else { 3 },
+                (h + 11) % 24
+            )
+        })
+        .collect();
     v["history"] = json!({
-        "unit": "day", "period": "7d", "label": "last 7 days",
-        "days": ["2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"],
+        "unit": "hour", "period": "24h", "label": "last 24 hours",
+        "days": hours,
         "providers": [
-            {"name": "claude", "kind": "claude", "by_day": (1..=7).map(day).collect::<Vec<_>>()},
-            {"name": "a-provider-with-a-long-name", "kind": "grok", "by_day": (1..=7).map(day).collect::<Vec<_>>()},
+            {"name": "claude", "kind": "claude", "by_day": (1..=24).map(cell).collect::<Vec<_>>()},
+            {"name": "a-provider-with-a-long-name", "kind": "grok", "by_day": (1..=24).map(cell).collect::<Vec<_>>()},
         ],
         "workers": [],
     });
@@ -2551,7 +2564,7 @@ fn the_page_has_no_horizontal_overflow_at_360_px() {
     );
     assert_ne!(page, PAGE, "the fetch line moved; update this test");
     let probe = r#"<script>
-setTimeout(() => {
+function measure() {
   const vw = document.documentElement.clientWidth, bad = [];
   const inBox = el => { for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
     if (getComputedStyle(p).overflowX !== "visible") return true; } return false; };
@@ -2559,7 +2572,20 @@ setTimeout(() => {
     const r = el.getBoundingClientRect();
     if (r.width && (r.right > vw + 1 || r.left < -1) && !inBox(el)) bad.push((el.id || el.className || el.tagName) + " " + Math.round(r.left) + ".." + Math.round(r.right));
   }
-  parent.document.title = "probe " + JSON.stringify({vw, bad: bad.slice(0, 10), painted: !!document.querySelector(".machine")});
+  return {vw, bad: bad.slice(0, 10)};
+}
+setTimeout(() => {
+  const first = measure();
+  const painted = !!document.querySelector(".machine") && !!document.querySelector(".chart");
+  // Open Custom: the two date inputs join the top bar.
+  const sel = document.getElementById("period");
+  sel.value = "custom";
+  sel.dispatchEvent(new Event("change"));
+  setTimeout(() => {
+    const custom = measure();
+    const shown = !document.getElementById("custom").hidden;
+    parent.document.title = "probe " + JSON.stringify({vw: first.vw, bad: first.bad, painted, custom: custom.bad, shown});
+  }, 1000);
 }, 1500);
 </script>
 </body>"#;
@@ -2585,24 +2611,18 @@ setTimeout(() => {
             dir.path().join("profile").display()
         ))
         .arg("--window-size=800,900")
-        .arg("--virtual-time-budget=5000")
+        .arg("--virtual-time-budget=8000")
         .arg("--dump-dom")
         .arg(format!("file://{}", file.display()));
-    let out = match crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(90)) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("Chrome did not run ({e:#}): skipping");
-            return;
-        }
-    };
+    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+        .unwrap_or_else(|e| panic!("Chrome is installed but did not run the page: {e:#}"));
     let dom = String::from_utf8_lossy(&out.stdout);
-    let Some(at) = dom.find("<title>probe ") else {
-        eprintln!(
-            "Chrome gave no probe result: skipping\n{}",
+    let at = dom.find("<title>probe ").unwrap_or_else(|| {
+        panic!(
+            "Chrome ran but the probe wrote no result\n{}",
             String::from_utf8_lossy(&out.stderr)
-        );
-        return;
-    };
+        )
+    });
     let text = &dom[at + "<title>probe ".len()..];
     let text = &text[..text.find("</title>").unwrap()];
     let r: Value =
@@ -2613,6 +2633,12 @@ setTimeout(() => {
         r["bad"],
         json!([]),
         "these stick out sideways at 360 px: {r}"
+    );
+    assert_eq!(r["shown"], true, "Custom did not open: {r}");
+    assert_eq!(
+        r["custom"],
+        json!([]),
+        "with Custom open these stick out at 360 px: {r}"
     );
 }
 
