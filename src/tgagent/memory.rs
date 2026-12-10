@@ -60,7 +60,7 @@ fn dir_trusted(cfg: &Config) -> bool {
 
 fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
     let dir = dir_of(cfg);
-    // Before any mkdir, chmod or git (#381 review).
+    // Before any mkdir, chmod or git (#400 review).
     crate::util::trusted_dir(&cfg.worktree_root, &dir)?;
     fs::create_dir_all(&dir)?;
     set_mode(&dir, 0o700);
@@ -90,7 +90,7 @@ fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<()> {
-    // #381 review: never through a planted link (the file, `log/`, the dir).
+    // #400 review: never through a planted link (the file, `log/`, the dir).
     crate::util::refuse_symlinks_near(path, 2)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -149,7 +149,7 @@ fn commit(dir: &Path) -> Result<()> {
 }
 
 /// `SOUL.md` in the memory dir: the assistant's persona (name, role, tone,
-/// how it works), owner-editable (#381).
+/// how it works), owner-editable (#400).
 pub fn soul_path(cfg: &Config) -> PathBuf {
     dir_of(cfg).join("SOUL.md")
 }
@@ -223,7 +223,7 @@ pub fn topic_ok(topic: &str) -> bool {
 }
 
 /// Append a dated line to `<memory dir>/<topic>.md` (details beside the
-/// one-line facts in `MEMORY.md`, #381).
+/// one-line facts in `MEMORY.md`, #400).
 pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
     if !cfg.telegram.agent.memory.enabled {
         return Err("memory is off".into());
@@ -259,7 +259,7 @@ fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let topic = name.strip_suffix(".md")?.to_string();
-            // A link is never read into the prompt (#381 review).
+            // A link is never read into the prompt (#400 review).
             let link = e.file_type().is_ok_and(|t| t.is_symlink());
             (topic_ok(&topic) && !link).then_some((topic, e.path()))
         })
@@ -284,7 +284,7 @@ fn topics_block(cfg: &Config, cap: usize) -> String {
 
 fn read_memory(cfg: &Config) -> String {
     let path = dir_of(cfg).join("MEMORY.md");
-    // A planted link is never read into the prompt (#381 review).
+    // A planted link is never read into the prompt (#400 review).
     if !dir_trusted(cfg) || crate::util::is_symlink(&path) {
         return String::new();
     }
@@ -500,7 +500,7 @@ fn clip(s: &str, n: usize) -> String {
 /// when memory is off or all budgets are zero.
 pub fn inject_block(cfg: &Config) -> String {
     let mem = &cfg.telegram.agent.memory;
-    // A memory dir swapped for a link is not read at all (#381 review).
+    // A memory dir swapped for a link is not read at all (#400 review).
     if !mem.enabled || !dir_trusted(cfg) {
         return String::new();
     }
@@ -540,7 +540,7 @@ pub fn inject_block(cfg: &Config) -> String {
         String::new()
     };
 
-    // #381 review: topic notes get their own reserve from the pool and sit
+    // #400 review: topic notes get their own reserve from the pool and sit
     // right after the facts, so a full log can never cut them off.
     let topics = topics_block(cfg, TOPICS_INJECT_CHARS);
     let topics_section =

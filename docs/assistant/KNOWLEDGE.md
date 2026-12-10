@@ -79,6 +79,26 @@ row per question. Never guess live state: ask for it.
 | Hub lane stuck or moved? | `hub cycles`, `worker list` | lane state per worker, `no ack`, `not_proven`, a worker label missing on GitHub |
 | Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
 
+## Chat commands
+
+The person can type any command from the one command table (`/help` lists
+them all): `/dashboard` (alias `/ui`) for the dashboard link, `/status`,
+`/tasks`, `/usage`, `/diag <command>`, `/pause`, `/resume`, `/retry <id>`,
+`/cancel <id>`, `/new`. Point them at the right one instead of guessing.
+With `[telegram] model_commands` on, `/model <provider> [model]` changes
+which provider/model this chat itself uses, `/task_model <provider> [model]` the default for tasks started from the
+chat (`reset` clears either). When they ask for a provider/model for one
+task, propose `ATR: /add … --provider <p> --prefer <model>`, or
+`--model <model>` only when they want that one and no fallback.
+
+## Watch (exception-only supervision)
+
+`/watch on|off|status`. With watch on you get a turn whose message starts
+`## atr watch: incident`: explain in 2-4 short plain lines what happened and
+the likely cause (code, infrastructure flake or quota), using the given
+context. Do not add `ATR:` lines; the message gets Retry, Switch provider,
+Cancel and Show log buttons.
+
 ## Actions (owner confirms)
 
 Never run an action yourself. Propose it as one `ATR:` line; atr shows a

@@ -503,7 +503,7 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
-- The chat answered only `success` (#381, before this fix): the CLI exited 0
+- The chat answered only `success` (#400, before this fix): the CLI exited 0
   with no answer text, typically grok `--resume` of a session idle for days
   whose prompt prefix had changed. Now such a run is `empty_reply`: atr
   retries on a fresh session, then the next provider, and only then says
@@ -523,6 +523,11 @@ owner's env var, ok/warn/fail and days left without printing values.
   check that this host can `git clone` the source without a prompt (SSH key
   or credential helper). `/brain note` says `not saved`: the push was
   refused (no write access, branch protected); the local copy was reset.
+- Watch is on but says nothing: `/watch` shows where messages go and the
+  quiet hours; one message per task per hour; chat sessions and shadow runs
+  are never supervised. Too much: `/watch off`, or set `quiet_hours`. A
+  task retried by itself once: `auto_actions` has `retry_flake` and the
+  failure looked like an infrastructure flake; set `auto_actions = []` to stop.
 - The assistant does not know a newer setting: the docs it reads are the
   ones built into this atr binary (`knowledge/` in its worktree); upgrade
   atr to refresh them.
@@ -606,7 +611,7 @@ owner's env var, ok/warn/fail and days left without printing values.
 - `slack` says `service: ATR_SLACK_…_TOKEN is not set in the atr serve environment`, or alerts and DMs do nothing after the tokens were added: `atr serve` reads `shadow.env` only when it starts. `atr service restart`. `atr config set` and SIGHUP reload the config, not the environment.
 - `slack` says `service: no Slack state recorded by atr serve yet`: the service is not running, was not restarted since Slack was enabled, or has not connected yet. Check `atr service restart`, then `atr logs`.
 - `atr slack test` says `not_in_channel`: invite the bot to the alerts channel (`/invite @<bot name>` in that channel). `channel_not_found`: `[slack.alerts] channel` must be the channel ID (`C…`), and the bot must be in a private channel before it can see it. `not_allowed_token_type` or `invalid_auth`: the bot token (`xoxb-`) and the app-level token (`xapp-`) are swapped or wrong.
-- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose, except an @mention of the bot (#381): that needs the `app_mentions:read` scope, the `app_mention` bot event, and the bot invited to the channel. A mention that gets no reply: check those three and that the sender is in `allowed_user_ids`. `only an owner … can start tasks`: the sender is allow-listed but not in `[[telegram.agent.owner]]`.
+- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose, except an @mention of the bot (#400): that needs the `app_mentions:read` scope, the `app_mention` bot event, and the bot invited to the channel. A mention that gets no reply: check those three and that the sender is in `allowed_user_ids`. `only an owner … can start tasks`: the sender is allow-listed but not in `[[telegram.agent.owner]]`.
 - Confirm / Cancel buttons do nothing: turn on **Interactivity** in the Slack app.
 
 ## 7. Notify hook

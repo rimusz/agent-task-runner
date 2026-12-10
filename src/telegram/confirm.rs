@@ -426,7 +426,7 @@ pub(super) fn handle_callback(
             thread_id: None,
         };
     }
-    // #381 review: with owners listed, only an owner may press a button that
+    // #400 review: with owners listed, only an owner may press a button that
     // changes something: Confirm / Cancel, the provider picker and "New
     // chat" (`as:`), interrupt (`ix:`) and cancel-run (`cx:`). A guest's
     // press changes nothing and is answered only to the clicker.
@@ -530,6 +530,16 @@ pub(super) fn handle_callback(
             Ok(()) => format!("cancelled {key}"),
             Err(e) => format!("cancel failed: {e:#}"),
         },
+        Action::RetryOn { key, provider } => {
+            match shared
+                .db
+                .set_provider_hint(&key, &provider)
+                .and_then(|_| retry_task(shared, &key))
+            {
+                Ok(()) => format!("retried {key} on {provider}"),
+                Err(e) => format!("retry failed: {e:#}"),
+            }
+        }
         Action::Retry { key } => match retry_task(shared, &key) {
             Ok(()) => format!("retried {key}"),
             Err(e) => format!("retry failed: {e:#}"),

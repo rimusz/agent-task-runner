@@ -56,6 +56,8 @@ Never use the shell, edit files, or run git/gh. Do not write config.toml or shad
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
 Actions (retry, cancel, pause/resume, enable/disable, config) are only ever proposed that way; the owner confirms each one.\n\
 {}\
+When the person names a provider or model for a task (\"use claude for this\", \"run it with grok\"), add `--provider <name>` and `--prefer <model>`; \
+use `--model <model>` only when they say only that provider/model. `/model` sets the chat's own provider/model, `/task_model` the default for tasks.\n\
 For coding requests on a repo propose `ATR: /code <repo> <prompt>`, for test/proof requests `ATR: /test <repo> <prompt>` or `ATR: /test <repo> #<n>`; `ATR: /add` still works.\n\
 atr will show Confirm before applying anything (config as old → new; /add as workspace / provider / model / agent / prompt).\n\n\
 ## atr skill\n\n{}\n",
@@ -80,12 +82,18 @@ pub fn ensure_host_dir(cfg: &Config) -> Result<PathBuf> {
 }
 
 /// Per-chat provider pin. A Slack channel thread pins only itself (its
-/// session key), not every thread of the channel (#381 review).
+/// session key), not every thread of the channel (#400 review).
 pub(super) fn assistant_pref_key(chat: i64) -> String {
+    format!("telegram.assistant.{}", pref_scope(chat))
+}
+
+/// What a per-chat setting is keyed on: the chat id, or a Slack thread's
+/// session key (a thread's choice is that thread's only).
+pub(super) fn pref_scope(chat: i64) -> String {
     if current_slack_thread().is_some() {
-        return format!("telegram.assistant.{}", assistant_task_key(chat));
+        return assistant_task_key(chat);
     }
-    format!("telegram.assistant.{chat}")
+    chat.to_string()
 }
 
 pub(super) fn chat_assistant_provider(shared: &Shared, chat: i64) -> Option<String> {
@@ -454,13 +462,23 @@ pub(super) fn handle_assistant(
         },
     ) {
         Ok(outcome) => {
-            // #381: who wrote, for `## Who you are talking to`.
+            // #400: who wrote, for `## Who you are talking to`.
             let speaker = match current_slack_user() {
                 Some(u) => format!("slack:{u}"),
                 None if is_slack_transport() => String::new(),
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(shared, &key, &speaker);
+            // #400 `/model`: the chat's model applies while the turn runs on
+            // the chat's provider (soft; a one-off @provider clears it).
+            let model = if provider_override.is_none() && cfg.telegram.model_commands {
+                super::model_cmd::chat_model(shared, chat)
+            } else {
+                None
+            };
+            let _ = shared
+                .db
+                .set_model_override(&key, model.as_deref().unwrap_or(""));
             if !pin.is_empty() {
                 let _ = shared
                     .db
@@ -593,7 +611,34 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }) else {
         return Vec::new();
     };
+    // #400 watch: a turn that diagnosed an incident carries its buttons.
+    let watch = shared
+        .db
+        .messages_for_run(run_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|m| m.source == super::watch::WATCH_SOURCE);
+    let watch_task = watch
+        .as_ref()
+        .and_then(|m| super::watch::incident_task(&m.body));
     if outcome != "success" {
+        if let (Some(m), Some(task)) = (&watch, &watch_task) {
+            // The assistant could not answer: the facts and the buttons still go out.
+            let facts: Vec<&str> = m
+                .body
+                .lines()
+                .filter(|l| l.starts_with("What: ") || l.starts_with("Likely cause"))
+                .collect();
+            return vec![Outgoing {
+                chat_id: chat,
+                text: sanitize(&format!("⚠️ {}", facts.join("\n")), &[]),
+                markup: super::watch::incident_markup(shared, task, true),
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            }];
+        }
         let text = super::turn::not_answered_text(outcome);
         return vec![Outgoing {
             chat_id: chat,
@@ -607,7 +652,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
-    // chat (#381). The scheduler already turns a run with no answer text
+    // chat (#400). The scheduler already turns a run with no answer text
     // into `empty_reply`, so this is only a guard.
     let raw = crate::handoff::last_assistant_text(&events)
         .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
@@ -643,7 +688,9 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     let mut outs = vec![Outgoing {
         chat_id: chat,
         text: sanitize_full(&visible, &[]),
-        markup: None,
+        markup: watch_task
+            .as_deref()
+            .and_then(|t| super::watch::incident_markup(shared, t, true)),
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
@@ -675,7 +722,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     let cfg = shared.config.read().unwrap().telegram.clone();
     let footer = if let Some(chat) = chat_from_assistant_key(key) {
         // The scheduler drops the in-flight entry before delivering, so the
-        // run row names the provider (the footer said "assistant", #381).
+        // run row names the provider (the footer said "assistant", #400).
         let provider = inflight_provider(shared, key).or_else(|| {
             shared
                 .db
@@ -733,7 +780,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     }
 }
 
-/// After an answered turn: run its `ATR: /diag …` requests (#381). Returns a
+/// After an answered turn: run its `ATR: /diag …` requests (#400). Returns a
 /// line for the chat (refused, or the round limit) and whether a follow-up
 /// turn with the output was queued.
 pub fn run_diag_followup(
@@ -766,7 +813,7 @@ pub fn run_diag_followup(
 }
 
 /// The turn was queued again (next provider, fresh session, or a wait for a
-/// provider): one short line, and the "thinking" message stays up (#381).
+/// provider): one short line, and the "thinking" message stays up (#400).
 pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &str) {
     let text = super::turn::retrying_text(provider, outcome);
     if let Some(channel) = crate::slack::channel_from_assistant_key(key) {

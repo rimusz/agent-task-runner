@@ -126,6 +126,8 @@ pub(crate) fn pending_notify_lines() -> Vec<String> {
 pub fn flush_due(shared: &Shared) {
     // telegram agent: settle queued task keys on the existing notify tick (no-op when off).
     crate::tgagent::on_notify_tick(shared);
+    // #400 watch: stuck tasks, held incidents, ready pull requests.
+    super::watch::on_tick(shared);
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());

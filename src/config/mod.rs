@@ -168,8 +168,34 @@ pub struct TelegramAssistant {
     pub providers: Vec<String>,
     pub timeout: Duration,
     /// A chat session idle longer than this starts fresh with a short
-    /// summary (#381). Zero = never by age (a changed prompt prefix still does).
+    /// summary (#400). Zero = never by age (a changed prompt prefix still does).
     pub session_max_idle: Duration,
+}
+
+/// `[telegram.watch]` (#400): the assistant watches tasks and speaks only on
+/// an exception (failed, needs attention, stuck, limit failover, ready PR).
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    pub enabled: bool,
+    pub stuck_after: Duration,
+    pub quiet_hours: String,
+    pub auto_actions: Vec<String>,
+    pub pr_check_interval: Duration,
+    /// Assistant turns per UTC day for incidents (the bot token budget).
+    pub max_turns_per_day: u32,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stuck_after: Duration::from_secs(2 * 3600),
+            quiet_hours: String::new(),
+            auto_actions: Vec::new(),
+            pr_check_interval: Duration::from_secs(600),
+            max_turns_per_day: 20,
+        }
+    }
 }
 
 impl Default for TelegramAssistant {
@@ -231,7 +257,7 @@ pub struct TelegramAgent {
     pub status_inject_chars: usize,
     pub memory: TelegramAgentMemory,
     pub shared_brain: SharedBrain,
-    /// `[[telegram.agent.owner]]`: the same person on Telegram and Slack (#381).
+    /// `[[telegram.agent.owner]]`: the same person on Telegram and Slack (#400).
     pub owners: Vec<Owner>,
 }
 
@@ -244,7 +270,7 @@ pub struct Owner {
     pub slack: String,
 }
 
-/// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#381).
+/// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#400).
 #[derive(Debug, Clone, Default)]
 pub struct SharedBrain {
     /// Git URL or local path; empty = off.
@@ -320,6 +346,8 @@ pub struct SlackConfig {
     pub bot_token_env: String,
     pub app_token_env: String,
     pub allowed_user_ids: Vec<String>,
+    /// `[slack] word_commands` (#400, default off): "dashboard" runs /dashboard.
+    pub word_commands: bool,
     /// Canonical event names. Empty = send every task event.
     pub events: Vec<String>,
     pub prefix: String,
@@ -335,6 +363,7 @@ impl Default for SlackConfig {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),
@@ -361,7 +390,11 @@ pub struct TelegramConfig {
     pub api_base: String,
     /// `[telegram] stream_drafts`: live `sendMessageDraft` while the assistant works.
     pub stream_drafts: bool,
+    /// `[telegram] model_commands` (#400, default off): `/model`, `/task_model`.
+    pub model_commands: bool,
     pub assistant: TelegramAssistant,
+    /// `[telegram.watch]`: exception-only supervision (#400).
+    pub watch: WatchConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
@@ -384,7 +417,9 @@ impl Default for TelegramConfig {
             daily_summary: String::new(),
             api_base: String::new(),
             stream_drafts: false,
+            model_commands: false,
             assistant: TelegramAssistant::default(),
+            watch: WatchConfig::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
@@ -1190,7 +1225,7 @@ impl TelegramAssistant {
     }
 
     /// Human form of the configured choice: `grok > codex > claude`, the
-    /// single pin, or `first available (grok first)` (the default order, #381).
+    /// single pin, or `first available (grok first)` (the default order, #400).
     pub fn display(&self) -> String {
         if !self.providers.is_empty() {
             self.providers.join(" > ")
@@ -1202,7 +1237,7 @@ impl TelegramAssistant {
     }
 }
 impl Config {
-    /// Ordered provider list for a Telegram/Slack assistant turn (#381):
+    /// Ordered provider list for a Telegram/Slack assistant turn (#400):
     /// `[telegram.assistant] providers` when set; empty when only the single
     /// `provider` pin is set (that keeps its own path); otherwise every
     /// `[[provider]]` with the Grok Build (`kind = "grok"`) ones first, then
@@ -1550,6 +1585,24 @@ impl Config {
                     daily_summary: t.daily_summary,
                     api_base: t.api_base,
                     stream_drafts: t.stream_drafts,
+                    model_commands: t.model_commands,
+                    watch: WatchConfig {
+                        enabled: t.watch.enabled,
+                        stuck_after: parse_duration(t.watch.stuck_after.trim())
+                            .unwrap_or(Duration::from_secs(2 * 3600)),
+                        quiet_hours: t.watch.quiet_hours.trim().to_string(),
+                        auto_actions: t
+                            .watch
+                            .auto_actions
+                            .clone()
+                            .unwrap_or_default(),
+                        pr_check_interval: parse_duration(t.watch.pr_check_interval.trim())
+                            .unwrap_or(Duration::from_secs(600)),
+                        max_turns_per_day: match t.watch.max_turns_per_day {
+                            0 => 20,
+                            n => n,
+                        },
+                    },
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
                         provider: t.assistant.provider,
@@ -1606,6 +1659,7 @@ impl Config {
                         s.app_token_env.trim().to_string()
                     },
                     allowed_user_ids,
+                    word_commands: s.word_commands,
                     events: crate::notify::parse_event_names_in(&s.events, "slack.events")?,
                     prefix: if s.prefix.is_empty() {
                         default_tg_prefix()

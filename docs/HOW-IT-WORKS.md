@@ -415,9 +415,9 @@ db; `/assistant` shows it. When the hint is set, `pick_provider` skips
 `telegram.assistant.provider` and `providers` stay empty by default: then
 the chat uses every `[[provider]]` with Grok Build (`kind = "grok"`) first and
 the rest in file order, skipping a provider that is busy, cooling or limited
-(`Config::assistant_order`, #381).
+(`Config::assistant_order`, #400).
 
-Assistant turn rules (#381, `src/telegram/turn.rs`):
+Assistant turn rules (#400, `src/telegram/turn.rs`):
 
 - **No empty success.** A chat run whose CLI exits 0 without answer text
   (no grok `text` delta after its last tool step, no `result` text) ends
@@ -452,7 +452,7 @@ Assistant turn rules (#381, `src/telegram/turn.rs`):
   (one at a time, at most once a minute for session starts); the turn reads
   whatever copy is there as `## Shared brain`. `/brain note` is the only
   write: after Confirm, one commit pushed to `branch`.
-- **Slack threads and one identity** (#381). `app_mention` events from
+- **Slack threads and one identity** (#400). `app_mention` events from
   allow-listed users become `sl_<channel>_t<ts>` sessions; the thread rides
   along in the Slack transport, so replies, Confirm cards, the `/add`
   `output_spec` (`<channel>/<ts>`) and the end-of-task reply all go into the
@@ -463,6 +463,15 @@ Assistant turn rules (#381, `src/telegram/turn.rs`):
   the alert card to the starting Slack DM or thread (Slack alerts go to the
   alerts channel) and to the starting Telegram chat when the `[telegram]
   events` / `alerts` filters kept the normal alert away from it.
+- **Watch** (`src/telegram/watch.rs`, `[telegram.watch]`): the scheduler's
+  `notify_run` hands `failed`, `needs_attention` and limit `fallback` events to
+  `watch::on_event`; the notify tick (`watch::on_tick`) finds stuck tasks,
+  releases incidents held for quiet hours, and checks open pull requests for
+  ready-to-merge (`gh pr view --json state,headRefOid,statusCheckRollup`).
+  Each incident is rate-limited per task (one hour), may run one allow-listed
+  automatic action, and otherwise queues one assistant turn with source
+  `watch` in the watch chat; the reply gets the incident's buttons. A handled
+  event skips atr's own chat alert.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"

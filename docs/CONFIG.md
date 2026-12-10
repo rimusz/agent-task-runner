@@ -729,7 +729,7 @@ save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
 
-With memory on, the memory dir also holds (#381):
+With memory on, the memory dir also holds (#400):
 
 - `SOUL.md`: the persona (name, role, tone, how it works). It is created
   from `personality` (or the built-in persona) the first time and is the
@@ -743,7 +743,7 @@ With memory on, the memory dir also holds (#381):
   topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
   memory block under `### Topics` (at most 1500 characters).
 
-Optional shared brain (#381): team rulings and notes from a git repo that
+Optional shared brain (#400): team rulings and notes from a git repo that
 every chat turn reads, with the agent on. Off by default.
 
 ```toml
@@ -815,7 +815,7 @@ enabled = true
 intake_labels = ["atr:go", "atr:test", "atr:code"]
 ```
 
-Every chat turn also gets, with the agent on or off (#381):
+Every chat turn also gets, with the agent on or off (#400):
 
 - **Knowledge pack**: the atr docs (`README.md`, `CONFIG.md`,
   `HOW-IT-WORKS.md`, `TROUBLESHOOTING.md`, `USAGE.md`, `HUB.md`,
@@ -837,7 +837,47 @@ Every chat turn also gets, with the agent on or off (#381):
   `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
   cards.
 
-Session and answer rules for the chat (#381):
+Exception-only task supervision (`[telegram.watch]`, #400). Off by default:
+with `enabled = false` watch reads and writes nothing. With it on, `/watch on`
+sends the messages to the chat (Telegram chat, Slack DM or thread) where it is
+typed (default: the first owner's Telegram chat, else the first allowed chat),
+`/watch off` pauses it, `/watch` shows the state.
+
+```toml
+[telegram.watch]
+enabled = false
+stuck_after = "2h"             # running (or queued) longer than this is "stuck"
+quiet_hours = ""               # e.g. "23:00-07:00" in the display time zone: held until it ends
+auto_actions = []              # default none; ["retry_flake"] = one automatic retry per task on an infra flake
+pr_check_interval = "10m"      # how often open pull requests are checked for ready-to-merge
+max_turns_per_day = 20         # assistant turns for incidents per UTC day; past it, plain cards
+```
+
+While watch is on, the assistant speaks only on an exception, with ONE
+message per incident and at most one per task per hour: a task failed, needs
+attention, is stuck past `stuck_after`, hit a usage limit and failed over, or
+its pull request is ready to merge (open, every check passed and
+`atr/cli-review` success; the link plus the head commit, the number of passed
+checks and every commit status with its state, once per head commit). For
+the other incidents atr asks the assistant for a short diagnosis with the
+task's context (repo, provider/model, status, last outcome, output tail as
+data, issue/PR, and atr's guess: code, infrastructure flake or quota); its
+reply carries **Retry**, **Switch provider** (the next enabled provider, after
+Confirm), **Cancel** and **Show log**. With the assistant off, or when its
+turn fails, a plain card with the same buttons goes out. No LLM runs between
+events. Actions need the owner's tap (the existing Confirm cards); the only
+automatic one, `retry_flake`, is off unless listed: one retry per task when
+the failure text looks like an infrastructure flake (network, runner setup,
+service unavailable), never while intake is paused, never on a proof/test
+lane and never on an issue-driven task. Watch never labels, merges or
+comments on GitHub. Past `max_turns_per_day` an incident gets a plain card
+with the same buttons and no LLM turn. A limit hit already fails over by itself.
+Chat sessions, the TUI and shadow runs are never supervised, so a watch turn
+cannot set off another. While watch is on its message replaces atr's own
+Telegram/Slack alert for the same event (Tincan pings are unchanged). Watch
+never changes host config, services, or repos atr does not have.
+
+Session and answer rules for the chat (#400):
 
 ```toml
 [telegram.assistant]
@@ -900,7 +940,7 @@ Setup:
    ATR_SLACK_APP_TOKEN=xapp-...
    ```
    Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
-9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#381); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
+9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#400); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
 10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, alerts channel, and what the running service sees (`socket ok`, or `service ok` in alerts-only mode), without printing either token.
 
 Go live on a running host (one host only, normally the hub):
@@ -935,8 +975,8 @@ After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, 
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
-- **Channel @mentions and threads (#381):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
-- **One person across Telegram and Slack (#381):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
+- **Channel @mentions and threads (#400):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
+- **One person across Telegram and Slack (#400):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
   ```toml
   [[telegram.agent.owner]]
   name = "Rimas"

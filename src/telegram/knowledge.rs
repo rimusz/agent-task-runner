@@ -1,4 +1,4 @@
-//! Knowledge pack for the chat assistant (#381): the atr docs and skills,
+//! Knowledge pack for the chat assistant (#400): the atr docs and skills,
 //! built into the binary and written under `knowledge/` in the assistant's
 //! worktree before every turn, so it can read them with its own (read-only)
 //! file tools. `knowledge/KNOWLEDGE.md` is the maintained entry point
@@ -47,7 +47,7 @@ pub fn sync(workspace: &Path) -> Result<usize> {
     for (rel, text) in FILES {
         let path = root.join(rel);
         // Never follow a link the agent may have planted: every component
-        // under the workspace must be a real dir or file (#381 review).
+        // under the workspace must be a real dir or file (#400 review).
         crate::util::refuse_symlinks_below(workspace, &path)?;
         if std::fs::read(&path).ok().as_deref() == Some(text.as_bytes()) {
             continue;

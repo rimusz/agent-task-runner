@@ -527,7 +527,7 @@ pub(super) fn task_callback(
     message_id: Option<i64>,
 ) -> Option<Outgoing> {
     let (prefix, rest) = data.split_once(':')?;
-    if !matches!(prefix, "tk" | "df" | "dl" | "rt" | "cn" | "pr") {
+    if !matches!(prefix, "tk" | "df" | "dl" | "rt" | "cn" | "pr" | "sp") {
         return None;
     }
     let invalid = || {
@@ -564,6 +564,20 @@ pub(super) fn task_callback(
             Action::Retry { key: key.clone() },
             &format!("Retry {key}?"),
         ),
+        "sp" => {
+            let cfg = shared.config.read().unwrap().clone();
+            match super::watch::next_provider(shared, &cfg, &key) {
+                Some(p) => confirm(
+                    chat,
+                    Action::RetryOn {
+                        key: key.clone(),
+                        provider: p.clone(),
+                    },
+                    &format!("Retry {key} on {p}?"),
+                ),
+                None => outgoing(chat, "no other provider is available".into(), None, None),
+            }
+        }
         _ => confirm(
             chat,
             Action::Cancel {
@@ -615,7 +629,7 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     true
 }
 
-/// #381: a task started from a chat (Telegram, or a Slack DM or thread)
+/// #400: a task started from a chat (Telegram, or a Slack DM or thread)
 /// reports a failure or a needs-attention stop back where it was started.
 /// Slack alerts go to the alerts channel, so the starting DM/thread always
 /// gets this line; a Telegram chat gets it only when the `[telegram] events`
