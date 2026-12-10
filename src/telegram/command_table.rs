@@ -177,6 +177,20 @@ pub const TABLE: &[Cmd] = &[
     c("shadow", &[], "", "Shadow mode summary", Control),
     c("new", &[], "", "Start a fresh chat session", Chat),
     c(
+        "model",
+        &[],
+        "[provider [model]|reset]",
+        "Chat provider & model",
+        Chat,
+    ),
+    c(
+        "task_model",
+        &[],
+        "[provider [model]|reset]",
+        "Provider & model for new tasks",
+        Chat,
+    ),
+    c(
         "assistant",
         &[],
         "[provider|auto]",

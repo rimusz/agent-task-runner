@@ -762,6 +762,50 @@ pub(super) fn unavailable(
 
 /// Use the task's model override on the provider it named. The pin keeps the
 /// task there; the name check guards the id against any other provider.
+/// State db meta key of a task's soft model (#402).
+pub fn soft_model_key(key: &str) -> String {
+    format!("task.soft_model.{key}")
+}
+
+/// A task's soft model (`/model`, `/task_model`, `/add --prefer`, #402):
+/// applied only when no strict model is set and the run is on the task's
+/// hinted provider. It never pins the task, so a limited or cooling
+/// provider still falls back to the next one, which runs its own model.
+/// Returns whether it was applied.
+pub fn apply_soft_model(
+    provider: &mut Provider,
+    task: &crate::db::Task,
+    db: &crate::db::Db,
+) -> bool {
+    if !task.model_override.is_empty() || provider.name != task.provider_hint {
+        return false;
+    }
+    let Some(model) = db
+        .meta_get(&soft_model_key(&task.key))
+        .ok()
+        .flatten()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+    else {
+        return false;
+    };
+    if !crate::task::model_allowed(&provider.kind, &model) {
+        tracing::warn!(task = %task.key, provider = %provider.name, %model, "ignoring unusable soft model");
+        return false;
+    }
+    // A soft model that hit its limit is cooling: leave the pick to the
+    // provider's own model chain (or its default) instead of retrying it.
+    if db
+        .cooled_models(&provider.name)
+        .is_ok_and(|c| c.iter().any(|m| m == &model))
+    {
+        tracing::info!(task = %task.key, provider = %provider.name, %model, "soft model is cooling; using the provider's own choice");
+        return false;
+    }
+    provider.model = model;
+    true
+}
+
 pub fn apply_task_model(provider: &mut Provider, task: &crate::db::Task) {
     let model = task.model_override.as_str();
     if model.is_empty() {

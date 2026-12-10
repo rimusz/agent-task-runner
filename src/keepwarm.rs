@@ -408,7 +408,11 @@ pub async fn tick(shared: &Arc<Shared>) -> Result<u32> {
                 continue;
             }
             let sid = c.session.clone().unwrap_or_default();
-            let r = run_ping(&cfg, p, &task, &sid).await;
+            // The ping uses the model the task's turns use, soft model
+            // included (#402): another `--model` would warm another cache.
+            let mut with_model = p.clone();
+            crate::scheduler::apply_soft_model(&mut with_model, &task, &shared.db);
+            let r = run_ping(&cfg, &with_model, &task, &sid).await;
             tracing::info!(
                 task = %task.key,
                 provider = %p.name,

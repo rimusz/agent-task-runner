@@ -373,6 +373,8 @@ pub struct TelegramConfig {
     /// `[telegram] report_back` (#400, default off): chat-started tasks report
     /// failures and check-only results back to their chat / Slack thread.
     pub report_back: bool,
+    /// `[telegram] model_commands` (#402, default off): `/model`, `/task_model`.
+    pub model_commands: bool,
     pub assistant: TelegramAssistant,
     pub host_dir: String,
     pub deny: TelegramDeny,
@@ -397,6 +399,7 @@ impl Default for TelegramConfig {
             api_base: String::new(),
             stream_drafts: false,
             report_back: false,
+            model_commands: false,
             assistant: TelegramAssistant::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
@@ -1586,6 +1589,7 @@ impl Config {
                     api_base: t.api_base,
                     stream_drafts: t.stream_drafts,
                     report_back: t.report_back,
+                    model_commands: t.model_commands,
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
                         provider: t.assistant.provider,

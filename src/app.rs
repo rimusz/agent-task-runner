@@ -203,6 +203,14 @@ pub struct SubmitOpts {
     /// Work on this existing branch of origin instead of `<prefix>/<key>`
     /// (`atr add --branch`, #302). `None` keeps what the task had.
     pub target_branch: Option<crate::target_branch::Target>,
+    /// A soft model for the hinted provider (`/model`, `/task_model`,
+    /// `/add --prefer`, #402): used only when the run is on that provider,
+    /// never a pin. `Some("")` clears it. Stored before the task is queued.
+    pub soft_model: Option<String>,
+    /// With no `provider_hint`, clear the stored one (a chat turn with no
+    /// pin after `/model reset` or `/assistant auto` goes back to the
+    /// assistant order, #402).
+    pub clear_provider_hint: bool,
 }
 
 impl Shared {
@@ -472,9 +480,15 @@ impl Shared {
             .filter(|s| !s.is_empty())
         {
             self.db.set_provider_hint(key, h)?;
+        } else if opts.clear_provider_hint {
+            self.db.set_provider_hint(key, "")?;
         }
         if let Some(m) = model {
             self.db.set_model_override(key, m)?;
+        }
+        if let Some(m) = opts.soft_model.as_deref() {
+            self.db
+                .meta_set(&crate::scheduler::soft_model_key(key), m.trim())?;
         }
         if let Some(a) = opts
             .agent
