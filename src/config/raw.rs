@@ -520,6 +520,10 @@ pub struct RawSlack {
     /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM atr assistant. Empty serves nobody.
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
+    /// A single command word in a DM or mention ("dashboard") runs that
+    /// command (#400). Default off: such a word goes to the chat as before.
+    #[serde(default)]
+    pub word_commands: bool,
     /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
     #[serde(default)]
     pub events: Vec<String>,
@@ -543,6 +547,7 @@ impl Default for RawSlack {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),

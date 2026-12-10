@@ -884,6 +884,7 @@ allowed_user_ids = []                   # Slack user IDs allowed to DM atr assis
 events = []                             # empty = all standard task events except opt-in cache_miss; same names & filter as [telegram] events
 prefix = "atr:"                         # prefix on Slack alerts
 daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
+word_commands = false                   # true: a single command word in a DM or mention ("dashboard") runs that command
 
 [slack.alerts]
 channel = ""                            # Slack channel ID (e.g. "C01234567") for atr alerts

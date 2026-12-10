@@ -532,6 +532,7 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/new"
             | "/steer"
             | "/usage"
+            | "/dashboard"
             | "/ui"
             | "/shadow"
             | "/providers"
