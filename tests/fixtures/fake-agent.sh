@@ -382,6 +382,12 @@ PY
 EOF
     exit 0
     ;;
+  empty_success)
+    # #400: exits 0 with a success result and no reply text at all.
+    echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"${sid}\"}"
+    echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"session_id\":\"${sid}\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}"
+    exit 0
+    ;;
   rate_limit)
     echo "rate limit exceeded (429)" >&2
     if [[ "$KIND" == "codex" ]]; then

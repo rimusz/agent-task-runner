@@ -578,6 +578,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     if outcome != "success" {
         let text = if outcome == "stalled" || outcome == "run_timeout" {
             "assistant timed out. Try again or /status.".into()
+        } else if outcome == "empty_reply" {
+            "The assistant produced no answer. Send the message again; the next turn starts a fresh session.".into()
         } else {
             format!("assistant run {outcome}. Try again or /status.")
         };

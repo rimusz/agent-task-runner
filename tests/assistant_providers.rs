@@ -138,3 +138,18 @@ async fn empty_list_keeps_the_single_provider_pin() {
     h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
 }
+
+#[tokio::test]
+async fn an_empty_answer_is_not_a_success_and_drops_the_session() {
+    // #400: a run that ends success with no reply text must not be reported
+    // as success, and the next turn must not resume the same session.
+    let h = harness("empty_success", false, &["grok"]).await;
+    ask(&h);
+    h.wait_status("tg42", &["failed", "waiting"], 60_000).await;
+    let runs = h.shared.db.list_runs(Some("tg42")).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome.as_deref(), Some("empty_reply"));
+    assert_eq!(h.shared.db.task_session("tg42", "grok").unwrap(), None);
+    let replies = atr::telegram::assistant_reply(&h.shared, "tg42", runs[0].id, "empty_reply");
+    assert!(replies[0].text.contains("no answer"), "{replies:?}");
+}

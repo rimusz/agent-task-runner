@@ -815,7 +815,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         return Ok(());
     }
 
-    let result = match result {
+    let mut result = match result {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(task = %key, "cli: {e:#}");
@@ -956,6 +956,30 @@ pub(super) async fn run_claimed_with_proof_timings(
                     "cache-hit ratio below threshold"
                 );
             }
+        }
+    }
+
+    // An assistant turn that "succeeded" with no reply text is not a success
+    // (#400: grok --resume of a stale session ended success with nothing to
+    // say). Fail the run, drop this provider's session so the next turn starts
+    // fresh instead of resuming the same dead one.
+    if assistant && result.outcome == "success" {
+        let events = shared.db.events_for_run(run_id).unwrap_or_default();
+        let empty = result.snippet.trim().is_empty()
+            && crate::handoff::last_assistant_text(&events)
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(true);
+        if empty {
+            tracing::warn!(
+                task = %key,
+                run = run_id,
+                provider = %provider.name,
+                "assistant run ended success with no reply text; failing it and dropping the session"
+            );
+            result.outcome = "empty_reply".into();
+            let _ = shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), None);
         }
     }
 
