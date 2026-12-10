@@ -592,8 +592,10 @@ fn a_review_claim_sets_both_review_statuses_pending_on_the_head() {
     r.gh.pr(REPO, 30, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     for ctx in ["atr/review-cli", "atr/review-agy"] {
-        let (state, _) = r.gh.status_of(SHA, ctx).expect(ctx);
+        let (state, desc) = r.gh.status_of(SHA, ctx).expect(ctx);
         assert_eq!(state, "pending", "{ctx}");
+        // Commit statuses are public: no worker (host) name (#408).
+        assert_eq!(desc, "review on a worker", "{ctx}");
     }
     assert!(r.gh.status_of(SHA, "atr/ios").is_none());
     // Polled again: no second write of the same state.
@@ -648,6 +650,8 @@ fn a_review_lane_on_a_worker_that_went_away_is_error_never_failure() {
         let (state, desc) = r.gh.status_of(SHA, ctx).expect(ctx);
         assert_eq!(state, "error", "{ctx}: {desc}");
         assert!(desc.contains("unreachable"), "{desc}");
+        assert!(!desc.contains("mhost"), "{desc}");
+        assert!(desc.contains("<worker>"), "{desc}");
     }
     assert!(!r
         .gh
@@ -964,4 +968,32 @@ fn pending_after_an_error_on_the_same_commit_is_written_again() {
     r.hub().intake_tick().unwrap();
     assert!(r.lanes(45).iter().all(|l| l.state == "assigned"));
     assert_eq!(r.gh.status_of(SHA, "atr/review-cli").unwrap().0, "pending");
+}
+
+#[test]
+fn a_status_detail_split_by_escapes_is_scrubbed_before_it_is_posted() {
+    // #408: a failure line is model text. An escape inside a rule id or a
+    // tailnet name is removed first, then the line is scrubbed, then cut.
+    let r = review_rig("");
+    r.gh.pr(REPO, 31, &["atr:review"], SHA);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    let lane = r.lanes(31).remove(0);
+    let tail = ["tail", "9q8w"].concat();
+    let detail = format!(
+        "E-{}\u{1b}[0m{}-{} on host-q.{}\u{1b}[1m{}.ts.net failed",
+        "OPS", "GATE", 1234, "tail", "9q8w"
+    );
+    r.hub().put_status(&lane, SHA, "failure", &detail);
+    let ctx = format!("atr/{}", lane.lane);
+    let (state, desc) = r.gh.status_of(SHA, &ctx).expect("status");
+    assert_eq!(state, "failure");
+    assert!(
+        desc.contains("<rule-id>") && desc.contains("<host>"),
+        "{desc}"
+    );
+    assert!(!desc.contains(&tail) && !desc.contains('\u{1b}'), "{desc}");
+    // The same through the gh arguments of a status write.
+    let args = super::super::io::gh_status_args(REPO, SHA, &ctx, "failure", &detail);
+    let d = args.iter().find(|a| a.starts_with("description=")).unwrap();
+    assert!(d.contains("<rule-id>") && d.contains("<host>"), "{d}");
 }
