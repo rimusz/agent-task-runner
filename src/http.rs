@@ -1383,7 +1383,8 @@ token_file = "{token}"
         assert!(hub["logs"].is_array());
         // The usage range (#338): `?period=` picks the history the hub sends.
         // This fake worker has no `/usage/daily`, so it has no hourly data.
-        assert_eq!(hub["history"]["period"], "30d");
+        // No `period` is the last 24 hours (#403).
+        assert_eq!(hub["history"]["period"], "24h");
         let (h24, week, bad) = tokio::task::spawn_blocking({
             let base = base.clone();
             move || {
@@ -1404,7 +1405,7 @@ token_file = "{token}"
         assert_eq!(h24["history"]["missing"][0], "no hourly data from up");
         assert_eq!(week["history"]["label"], "last 7 days");
         assert_eq!(week["history"]["days"].as_array().unwrap().len(), 7);
-        assert_eq!(bad["history"]["period"], "30d");
+        assert_eq!(bad["history"]["period"], "24h");
         assert!(bad["history"]["error"]
             .as_str()
             .unwrap()

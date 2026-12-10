@@ -130,7 +130,7 @@ impl Fix {
             hub_version: crate::VERSION.to_string(),
             paused: false,
             worker_samples: HashMap::new(),
-            range: super::super::history::Range::from_query(None, now()).unwrap(),
+            range: super::super::history::Range::from_query(Some("period=30d"), now()).unwrap(),
         }
     }
     /// The range the page asked for (`?period=…`).
@@ -529,7 +529,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     let cancelled = task("app-repo-405", 405, "cancelled", "2026-12-03T08:05:00Z");
     let mut done = task("app-repo-406", 406, "done", "2026-12-03T07:00:00Z");
     done["pr_url"] = json!("https://github.com/acme/app-repo/pull/410");
-    // Both finished the day before; the default range (30 days) holds them.
+    // Both finished the day before; `Fix`'s range (30 days) holds them.
     let done_yesterday = task("app-repo-390", 390, "done", "2026-12-02T19:00:00Z");
     let done_early = task("app-repo-391", 391, "waiting", "2026-12-02T21:00:00Z");
     let chat = task("tg42", 0, "waiting", "2026-12-03T10:00:00Z");
@@ -1664,7 +1664,9 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
 }
 
 /// #345: the Done tab lists what finished in the range the page picked,
-/// counted on the hub; no `?period=` is the last 30 days.
+/// counted on the hub. `Fix` asks for 30 days unless a test picks another
+/// range (the page's own default, 24 hours, is tested in `history.rs` and
+/// `http.rs`).
 #[test]
 fn done_follows_the_chosen_range() {
     // NOW is 2026-12-03 11:05 UTC.
@@ -1698,7 +1700,7 @@ fn done_follows_the_chosen_range() {
         (d, whats)
     };
 
-    // The default range: the last 30 days.
+    // `Fix`'s range: the last 30 days.
     let (d, whats) = done(base());
     assert_eq!(
         whats,
@@ -1725,9 +1727,10 @@ fn done_follows_the_chosen_range() {
     assert_eq!(whats, ["app-repo #500", "app-repo #501", "app-repo #502"]);
     assert_eq!(d["short"], "7 d");
 
+    // `month` is no longer a choice; an old page asking for it gets 30 days.
     let (d, whats) = done(base().period("period=month"));
-    assert_eq!(whats, ["app-repo #500", "app-repo #501"]);
-    assert_eq!(d["short"], "this month");
+    assert_eq!(whats, done(base().period("period=30d")).1);
+    assert_eq!(d["short"], "30 d");
 
     // Whole UTC days, both ends included.
     let (d, whats) = done(base().period("period=custom&from=2026-11-13&to=2026-11-28"));
@@ -1809,7 +1812,7 @@ assert.strictEqual(tabLabel(t, "done", "Done", 7), "Done · 7 d");
 assert.strictEqual(tabLabel({{}}, "done", "Done", 7), "Done");
 assert.strictEqual(tabLabel(t, "failed", "Failed", 30), "Failed · 30 d");
 // #366: Failed follows the range picker: 24 h, 7 d, else 30 d.
-assert.deepStrictEqual(["24h", "7d", "30d", "month", "custom"].map(failedDays), [1, 7, 30, 30, 30]);
+assert.deepStrictEqual(["24h", "7d", "30d", "custom"].map(failedDays), [1, 7, 30, 30]);
 const f1 = {{failed_1d: {{total: 1, rows: [row("m1", "codex", "app")]}}, failed_7d: {{total: 2, rows: []}}}};
 assert.strictEqual(tabGroup(f1, "failed", 1).total, 1);
 assert.strictEqual(tabGroup(f1, "failed", 7).total, 2);
@@ -1986,7 +1989,6 @@ const hours = {{unit: "hour", period: "24h", days: ["2026-12-07T09:00:00Z"], pro
 assert.strictEqual(isHourly(hours), true);
 assert.strictEqual(bucketLabel(hours, "2026-12-07T09:00:00Z"), "2026-12-07 09:00 UTC");
 assert.strictEqual(rangeShort(hours), "24 h");
-assert.strictEqual(rangeShort({{period: "month", days: ["a", "b"]}}), "this month");
 assert.strictEqual(rangeShort({{period: "custom", days: ["a", "b"]}}), "2 d");
 assert.strictEqual(rangeShort(h), "3 d");
 "#
@@ -2284,8 +2286,13 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
     assert!(PAGE.contains("function spark"));
     assert!(PAGE.contains("lastTasks = d.tasks"));
     assert!(PAGE.contains("paintRange"));
-    assert!(PAGE.contains("id=\"range\""));
-    assert!(PAGE.find("id=\"range\"").unwrap() > i_machines);
+    // The range picker drives the totals, the Done and Failed tabs and
+    // usage, so it sits in the sticky top bar, above the headline, not under
+    // the machines.
+    let i_range = PAGE.find("id=\"range\"").unwrap();
+    assert!(i_range < i_hero);
+    assert!(PAGE[..i_range].contains("<div class=\"top\">"));
+    assert!(PAGE.contains("position: sticky"));
     assert!(PAGE.contains("id=\"kpis\""));
     assert!(PAGE.contains("Usage by provider"));
     assert!(PAGE.contains("machines-count"));
@@ -2298,11 +2305,10 @@ fn hub_page_has_wide_cards_and_bottom_machine_section() {
 #[test]
 fn usage_range_picker_has_every_period_and_asks_again() {
     for (value, words) in [
-        ("24h", "Last 24 hours"),
-        ("7d", "Last 7 days"),
-        ("30d", "Last 30 days"),
-        ("month", "This month"),
-        ("custom", "Custom"),
+        ("24h", ">24 hours<"),
+        ("7d", ">7 days<"),
+        ("30d", ">30 days<"),
+        ("custom", ">Custom<"),
     ] {
         let option = format!("<option value=\"{value}\"");
         let at = PAGE.find(&option).unwrap_or_else(|| panic!("{value}"));
@@ -2314,6 +2320,13 @@ fn usage_range_picker_has_every_period_and_asks_again() {
         )
         .unwrap_or_else(|e| panic!("{value}: {e}"));
     }
+    // Exactly those four: "This month" is gone, and a saved "month" reads
+    // as 30 days.
+    let picker = &PAGE[PAGE.find("<select id=\"period\"").unwrap()..];
+    let picker = &picker[..picker.find("</select>").unwrap()];
+    assert_eq!(picker.matches("<option").count(), 4, "{picker}");
+    assert!(!PAGE.contains("This month"));
+    assert!(PAGE.contains("saved.period === \"month\") range.period = \"30d\""));
     assert!(PAGE.contains("id=\"from\"") && PAGE.contains("id=\"to\""));
     assert!(PAGE.contains("addEventListener(\"change\", setRange)"));
     assert!(PAGE.contains("\"period=\" + encodeURIComponent(r.period)"));
@@ -2467,4 +2480,173 @@ fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
     // Past 30 days it ages out like any failure, and is still not "finished".
     assert!(!has("failed_30d", 441));
     assert!(!has("done", 441));
+}
+
+/// A Chrome or Chromium to run the page in, if this host has one.
+fn chrome() -> Option<std::path::PathBuf> {
+    let mut names: Vec<std::path::PathBuf> = std::env::var_os("CHROME")
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .collect();
+    names.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+    for n in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ] {
+        names.push(n.into());
+    }
+    names.into_iter().find(|n| {
+        std::process::Command::new(n)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// #403: on a 360 px phone nothing sticks out sideways, so the page never
+/// scrolls left and right (a wide table scrolls inside its own box). Runs the
+/// real page in headless Chrome over a busy `/hub.json` on the default range
+/// (24 hourly buckets), then again with Custom open (two date inputs in the
+/// top bar). Skipped only where no Chrome is installed outside CI; a Chrome
+/// that does not run the probe fails. To see it fail, give `.top .tools` a `min-width: 400px`.
+#[test]
+fn the_page_has_no_horizontal_overflow_at_360_px() {
+    let Some(chrome) = chrome() else {
+        // CI runners have one: there a missing Chrome is a failure, not a skip.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI has no Chrome or Chromium (set CHROME to its path)"
+        );
+        eprintln!("no Chrome or Chromium: skipping");
+        return;
+    };
+    let long = "A very long task title that keeps going to see whether it wraps or pushes the page sideways on a phone";
+    let mut tasks = vec![
+        task("a-1", 401, "running", "2026-12-03T10:40:00Z"),
+        task("a-2", 398, "done", "2026-12-03T09:40:00Z"),
+        task("a-3", 395, "failed", "2026-12-03T08:40:00Z"),
+        task("a-4", 399, "queued", "2026-12-03T10:50:00Z"),
+    ];
+    for t in &mut tasks {
+        t["title"] = json!(long);
+    }
+    tasks[2]["why"] =
+        json!("tests failed: 3 of 212 in a_test_with_a_very_long_name_without_spaces_at_all");
+    let mut v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+[[worker]]
+name = "host-b"
+status_url = "http://127.0.0.1:4/status"
+"#,
+    )
+    .snap("host-a", up(status(tasks), 4))
+    .snap("host-b", silent(Some(3600)))
+    .build();
+    let cell = |n: i64| json!({"runs": n, "successes": n, "input": n * 1_000_000, "cached": n * 4_000_000, "cache_write": 0, "output": n * 100_000, "cost_usd": null});
+    let hours: Vec<String> = (0..24)
+        .map(|h| {
+            format!(
+                "2026-12-0{}T{:02}:00:00Z",
+                if h < 13 { 2 } else { 3 },
+                (h + 11) % 24
+            )
+        })
+        .collect();
+    v["history"] = json!({
+        "unit": "hour", "period": "24h", "label": "last 24 hours",
+        "days": hours,
+        "providers": [
+            {"name": "claude", "kind": "claude", "by_day": (1..=24).map(cell).collect::<Vec<_>>()},
+            {"name": "a-provider-with-a-long-name", "kind": "grok", "by_day": (1..=24).map(cell).collect::<Vec<_>>()},
+        ],
+        "workers": [],
+    });
+    let page = PAGE.replacen(
+        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+        &format!("const r = {{ok: true, json: async () => ({v})}};"),
+        1,
+    );
+    assert_ne!(page, PAGE, "the fetch line moved; update this test");
+    let probe = r#"<script>
+function measure() {
+  const vw = document.documentElement.clientWidth, bad = [];
+  const inBox = el => { for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+    if (getComputedStyle(p).overflowX !== "visible") return true; } return false; };
+  for (const el of document.body.querySelectorAll("*")) {
+    const r = el.getBoundingClientRect();
+    if (r.width && (r.right > vw + 1 || r.left < -1) && !inBox(el)) bad.push((el.id || el.className || el.tagName) + " " + Math.round(r.left) + ".." + Math.round(r.right));
+  }
+  return {vw, bad: bad.slice(0, 10)};
+}
+setTimeout(() => {
+  const first = measure();
+  const painted = !!document.querySelector(".machine") && !!document.querySelector(".chart");
+  // Open Custom: the two date inputs join the top bar.
+  const sel = document.getElementById("period");
+  sel.value = "custom";
+  sel.dispatchEvent(new Event("change"));
+  setTimeout(() => {
+    const custom = measure();
+    const shown = !document.getElementById("custom").hidden;
+    parent.document.title = "probe " + JSON.stringify({vw: first.vw, bad: first.bad, painted, custom: custom.bad, shown});
+  }, 1000);
+}, 1500);
+</script>
+</body>"#;
+    let page = page.replacen("</body>", probe, 1);
+    // Headless Chrome keeps a window at least 500 px wide, so the page runs
+    // in a 360 px frame of its own (a `srcdoc` frame shares the wrapper's
+    // origin, so the probe can write the wrapper's title).
+    let wrapper = format!(
+        "<!DOCTYPE html><html><head><title>wait</title></head><body style=\"margin:0\">\
+         <iframe style=\"width:360px;height:800px;border:0\" srcdoc=\"{}\"></iframe></body></html>",
+        page.replace('&', "&amp;").replace('"', "&quot;")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index.html");
+    std::fs::write(&file, wrapper).unwrap();
+    let mut cmd = std::process::Command::new(chrome);
+    cmd.arg("--headless=new")
+        .arg("--no-sandbox")
+        .arg("--disable-gpu")
+        .arg("--hide-scrollbars")
+        .arg(format!(
+            "--user-data-dir={}",
+            dir.path().join("profile").display()
+        ))
+        .arg("--window-size=800,900")
+        .arg("--virtual-time-budget=8000")
+        .arg("--dump-dom")
+        .arg(format!("file://{}", file.display()));
+    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+        .unwrap_or_else(|e| panic!("Chrome is installed but did not run the page: {e:#}"));
+    let dom = String::from_utf8_lossy(&out.stdout);
+    let at = dom.find("<title>probe ").unwrap_or_else(|| {
+        panic!(
+            "Chrome ran but the probe wrote no result\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let text = &dom[at + "<title>probe ".len()..];
+    let text = &text[..text.find("</title>").unwrap()];
+    let r: Value =
+        serde_json::from_str(&text.replace("&quot;", "\"").replace("&amp;", "&")).unwrap();
+    assert_eq!(r["vw"], 360, "{r}");
+    assert_eq!(r["painted"], true, "the page did not draw the data: {r}");
+    assert_eq!(
+        r["bad"],
+        json!([]),
+        "these stick out sideways at 360 px: {r}"
+    );
+    assert_eq!(r["shown"], true, "Custom did not open: {r}");
+    assert_eq!(
+        r["custom"],
+        json!([]),
+        "with Custom open these stick out at 360 px: {r}"
+    );
 }
