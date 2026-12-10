@@ -35,17 +35,17 @@ pub enum AgentAction {
         issue: i64,
         label: String,
     },
-    /// A dated line in `<memory dir>/<topic>.md` (Slack asks first, #381).
+    /// A dated line in `<memory dir>/<topic>.md` (Slack asks first, #400).
     Note {
         topic: String,
         text: String,
     },
-    /// Replace `SOUL.md` (`replace`) or add one line to it (#381).
+    /// Replace `SOUL.md` (`replace`) or add one line to it (#400).
     Soul {
         text: String,
         replace: bool,
     },
-    /// Append a line to a shared-brain file and push it (#381).
+    /// Append a line to a shared-brain file and push it (#400).
     BrainNote {
         file: String,
         text: String,
@@ -60,7 +60,7 @@ Say plainly when you are unsure. Never invent status."
     )
 }
 
-/// Persona: `persona_file`, else `SOUL.md` in the memory dir (#381), else
+/// Persona: `persona_file`, else `SOUL.md` in the memory dir (#400), else
 /// the inline `personality`, else the default.
 fn personality_text(cfg: &Config) -> String {
     let file = &cfg.telegram.agent.persona_file;
@@ -160,7 +160,7 @@ pub fn record_speaker(shared: &Shared, task_key: &str, speaker: &str) {
     }
 }
 
-/// `## Who you are talking to` (#381): the owner's name from
+/// `## Who you are talking to` (#400): the owner's name from
 /// `[[telegram.agent.owner]]` and where they wrote from.
 pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
     let (via, id) = speaker.split_once(':').unwrap_or(("", ""));
@@ -433,7 +433,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
             let rest = parts.collect::<Vec<&str>>().join(" ");
             if crate::telegram::is_slack_transport() {
                 // Same rule as `/remember` on Slack: nothing is written
-                // until the owner confirms (#381 review).
+                // until the owner confirms (#400 review).
                 if !cfg.telegram.agent.memory.enabled {
                     return Some(one(chat, "memory is off".into()));
                 }

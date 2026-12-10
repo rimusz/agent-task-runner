@@ -1,4 +1,4 @@
-//! Turn rules for the chat assistant (Telegram `tg<chat>`, Slack `sl_<channel>`), #381:
+//! Turn rules for the chat assistant (Telegram `tg<chat>`, Slack `sl_<channel>`), #400:
 //!
 //! - a run that ends `success` with no answer text is `empty_reply`, never
 //!   success (the chat once got the bare word "success");
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn grok_run_without_text_has_no_answer() {
-        // Run 743 (#381): thoughts, a tool call, usage, end; no text delta.
+        // Run 743 (#400): thoughts, a tool call, usage, end; no text delta.
         let events = vec![
             ev(r#"{"type":"thought","data":"the user says hello"}"#),
             ev(r#"{"type":"tool_call","name":"read_file"}"#),

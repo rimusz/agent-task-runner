@@ -168,7 +168,7 @@ pub struct TelegramAssistant {
     pub providers: Vec<String>,
     pub timeout: Duration,
     /// A chat session idle longer than this starts fresh with a short
-    /// summary (#381). Zero = never by age (a changed prompt prefix still does).
+    /// summary (#400). Zero = never by age (a changed prompt prefix still does).
     pub session_max_idle: Duration,
 }
 
@@ -231,7 +231,7 @@ pub struct TelegramAgent {
     pub status_inject_chars: usize,
     pub memory: TelegramAgentMemory,
     pub shared_brain: SharedBrain,
-    /// `[[telegram.agent.owner]]`: the same person on Telegram and Slack (#381).
+    /// `[[telegram.agent.owner]]`: the same person on Telegram and Slack (#400).
     pub owners: Vec<Owner>,
 }
 
@@ -244,7 +244,7 @@ pub struct Owner {
     pub slack: String,
 }
 
-/// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#381).
+/// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#400).
 #[derive(Debug, Clone, Default)]
 pub struct SharedBrain {
     /// Git URL or local path; empty = off.
@@ -320,6 +320,8 @@ pub struct SlackConfig {
     pub bot_token_env: String,
     pub app_token_env: String,
     pub allowed_user_ids: Vec<String>,
+    /// `[slack] word_commands` (#400, default off): "dashboard" runs /dashboard.
+    pub word_commands: bool,
     /// Canonical event names. Empty = send every task event.
     pub events: Vec<String>,
     pub prefix: String,
@@ -335,6 +337,7 @@ impl Default for SlackConfig {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),
@@ -1190,7 +1193,7 @@ impl TelegramAssistant {
     }
 
     /// Human form of the configured choice: `grok > codex > claude`, the
-    /// single pin, or `first available (grok first)` (the default order, #381).
+    /// single pin, or `first available (grok first)` (the default order, #400).
     pub fn display(&self) -> String {
         if !self.providers.is_empty() {
             self.providers.join(" > ")
@@ -1202,7 +1205,7 @@ impl TelegramAssistant {
     }
 }
 impl Config {
-    /// Ordered provider list for a Telegram/Slack assistant turn (#381):
+    /// Ordered provider list for a Telegram/Slack assistant turn (#400):
     /// `[telegram.assistant] providers` when set; empty when only the single
     /// `provider` pin is set (that keeps its own path); otherwise every
     /// `[[provider]]` with the Grok Build (`kind = "grok"`) ones first, then
@@ -1606,6 +1609,7 @@ impl Config {
                         s.app_token_env.trim().to_string()
                     },
                     allowed_user_ids,
+                    word_commands: s.word_commands,
                     events: crate::notify::parse_event_names_in(&s.events, "slack.events")?,
                     prefix: if s.prefix.is_empty() {
                         default_tg_prefix()
