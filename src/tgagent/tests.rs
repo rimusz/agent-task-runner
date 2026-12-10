@@ -143,20 +143,41 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     assert!(prefix.contains("Name: the operator"), "{prefix}");
     assert!(prefix.contains("short and direct"), "{prefix}");
     assert!(!prefix.contains(VARIABLE_MARKER));
+    // #400 prompt caching: the same memory gives the same bytes every turn.
     let hash = prompt::hash_prefix(&prefix);
-    memory::remember(&cfg, "likes tea").unwrap();
     assert_eq!(prompt::hash_prefix(&prefix_of(&cfg)), hash);
+    // A MEMORY.md change moves the prefix once, then it is stable again.
+    memory::remember(&cfg, "likes tea").unwrap();
+    let after = prefix_of(&cfg);
+    assert_ne!(prompt::hash_prefix(&after), hash);
+    assert!(
+        after.contains("## Memory (atr)") && after.contains("likes tea"),
+        "{after}"
+    );
+    assert_eq!(
+        prompt::hash_prefix(&prefix_of(&cfg)),
+        prompt::hash_prefix(&after)
+    );
+    // The turn log changes every turn: never in the prefix.
+    memory::log_turn(&cfg, "grok", "hello", "hi there", "", "").unwrap();
+    assert_eq!(
+        prompt::hash_prefix(&prefix_of(&cfg)),
+        prompt::hash_prefix(&after)
+    );
 
-    let rendered = format!("{prefix}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
+    let rendered = format!("{after}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
     let tail = variable_tail(&shared, "tg42");
-    assert!(tail.contains("## Memory (atr)"), "{tail}");
+    assert!(tail.contains("## Recent turns (atr log)"), "{tail}");
     assert!(tail.contains("## atr status (live)"), "{tail}");
+    assert!(
+        !tail.contains("likes tea"),
+        "facts are not repeated per turn: {tail}"
+    );
     let injected = crate::task::insert_before_messages(&rendered, &tail);
     let (head, rest) = prompt::split_variable(&injected).unwrap();
-    assert_eq!(prompt::hash_prefix(head), hash);
-    assert!(rest.contains("## Memory (atr)"), "{rest}");
-    assert!(rest.contains("likes tea"), "{rest}");
-    assert!(!head.contains("## Memory (atr)"));
+    assert_eq!(prompt::hash_prefix(head), prompt::hash_prefix(&after));
+    assert!(rest.contains("hi there"), "{rest}");
+    assert!(!head.contains("## Recent turns"));
     assert!(!head.contains("## atr status (live)"));
 
     let bare = shared_with("");
@@ -583,7 +604,7 @@ fn status_and_doctor_lines_when_enabled() {
 
 #[test]
 fn soul_md_is_seeded_editable_after_confirm_and_in_the_prefix() {
-    // #381: SOUL.md in the memory dir is the persona from the first turn on.
+    // #400: SOUL.md in the memory dir is the persona from the first turn on.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
     let cfg = shared.config.read().unwrap().clone();
@@ -731,7 +752,8 @@ fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
     assert!(block.contains("## Shared brain"), "{block}");
     assert!(block.contains("Merge only on green CI."), "{block}");
     assert!(!block.contains("outside the subdir"), "{block}");
-    assert!(variable_tail(&shared, "tg42").contains("Merge only on green CI."));
+    assert!(prefix_of(&cfg).contains("Merge only on green CI."));
+    assert!(!variable_tail(&shared, "tg42").contains("Merge only on green CI."));
     assert!(prefix_of(&cfg).contains("Propose a lasting ruling"));
 
     // Upstream moves on: the next pull follows it.
@@ -828,7 +850,7 @@ fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
 
 #[test]
 fn memory_writes_never_follow_a_symlink() {
-    // #381 review: a link planted in the memory dir is refused, not followed.
+    // #400 review: a link planted in the memory dir is refused, not followed.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
     let cfg = shared.config.read().unwrap().clone();
@@ -850,7 +872,7 @@ fn memory_writes_never_follow_a_symlink() {
 
 #[test]
 fn shared_brain_never_follows_a_symlink() {
-    // #381 review: a brain repo that ships a link cannot make atr read or
+    // #400 review: a brain repo that ships a link cannot make atr read or
     // overwrite the link's target.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let up = tempfile::tempdir().unwrap();
@@ -878,7 +900,7 @@ fn shared_brain_never_follows_a_symlink() {
 
 #[test]
 fn topic_notes_survive_a_full_memory_block() {
-    // #381 review: facts and logs that fill `max_inject_chars` must not
+    // #400 review: facts and logs that fill `max_inject_chars` must not
     // push `### Topics` out, also when the facts budget is 0.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     for extra in ["", "facts_inject_chars = 0\n"] {
@@ -899,7 +921,7 @@ fn topic_notes_survive_a_full_memory_block() {
 
 #[test]
 fn shared_brain_subdir_that_is_a_link_is_not_read() {
-    // #381 review: `subdir` (or a part of it) pointing out of the clone.
+    // #400 review: `subdir` (or a part of it) pointing out of the clone.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let up = tempfile::tempdir().unwrap();
     let (bare, work) = brain_upstream(up.path());
@@ -933,7 +955,7 @@ fn shared_brain_subdir_that_is_a_link_is_not_read() {
 
 #[test]
 fn swapped_brain_clone_or_memory_dir_is_never_used() {
-    // #381 review: the clone dir or the memory dir itself replaced by a link.
+    // #400 review: the clone dir or the memory dir itself replaced by a link.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let up = tempfile::tempdir().unwrap();
     let (bare, work) = brain_upstream(up.path());
@@ -989,7 +1011,7 @@ fn brain_note_errors_never_show_url_credentials() {
 
 #[test]
 fn swapped_memory_dir_is_not_touched_by_a_turn() {
-    // #381 review: no mkdir, chmod or git in a memory dir that is a link.
+    // #400 review: no mkdir, chmod or git in a memory dir that is a link.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
     let cfg = shared.config.read().unwrap().clone();
@@ -1026,7 +1048,7 @@ fn swapped_memory_dir_is_not_touched_by_a_turn() {
 
 #[test]
 fn swapped_src_dir_or_git_dir_stops_brain_and_memory() {
-    // #381 review: a link at `_src` (above the leaf) or a swapped `.git`.
+    // #400 review: a link at `_src` (above the leaf) or a swapped `.git`.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let up = tempfile::tempdir().unwrap();
     let (bare, work) = brain_upstream(up.path());
