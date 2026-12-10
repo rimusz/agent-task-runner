@@ -79,7 +79,7 @@ fn read_doc(path: &Path) -> Result<DocumentMut> {
 
 fn sighup(path: &Path) {
     if let Ok(cfg) = crate::config::load_config(path) {
-        match crate::util::sighup_daemon(&cfg) {
+        match crate::util::sighup_daemon_for(&cfg, path) {
             Ok(()) => eprintln!("sent SIGHUP to atr serve"),
             Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
         }
