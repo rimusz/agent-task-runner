@@ -1443,7 +1443,43 @@ impl Hub<'_> {
                 tracing::warn!(%repo, issue, "hub wake failed: {e:#}");
             }
         }
+        self.note_foreign_locks(&statuses);
         Ok(())
+    }
+
+    /// One Telegram line per worker lock state (`owner|since`). Cleared when
+    /// `/status` no longer says `runner_lock.foreign`. Goes to
+    /// `[notify.tincan] default_agent` when that is set, never to a task's
+    /// `notify_agent`. The worker does not send this.
+    fn note_foreign_locks(&self, statuses: &Statuses) {
+        for (name, st) in statuses {
+            let key = format!("runner_lock_foreign:{name}");
+            let sig = st.as_ref().and_then(crate::runnerlock::foreign_sig);
+            let prev = self
+                .db
+                .meta_get(&key)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty());
+            match sig {
+                Some(sig) if prev.as_deref() != Some(sig.as_str()) => {
+                    let _ = self.db.meta_set(&key, &sig);
+                    let msg = crate::runnerlock::foreign_alert(name, &sig);
+                    tracing::warn!(worker = %name, "{msg}");
+                    crate::notify::notify(&self.cfg.telegram, &msg);
+                    let agent = self.cfg.notify.tincan.default_agent.trim();
+                    if self.cfg.notify.tincan.enabled && !agent.is_empty() {
+                        if let Err(e) = crate::tincan::send_message(self.cfg, agent, &msg, false) {
+                            tracing::warn!("runner lock alert: {e:#}");
+                        }
+                    }
+                }
+                None if prev.is_some() => {
+                    let _ = self.db.meta_set(&key, "");
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Record proof lanes that are on a worker but were not claimed here.

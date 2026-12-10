@@ -8,11 +8,14 @@
 //! `owner` task is terminal or missing; `/status`, self-heal, and the gc tick
 //! then stop those pids and remove the directory.
 //!
-//! The `owner` string is host-written and is not trusted on its own. A lock
-//! whose pid (or any listed pid) belongs to a live atr run, meaning an open
-//! run's CLI pid or one of its descendants, is never reaped, whatever the owner
-//! says (#181). atr exports `ATR_TASK_KEY` to the CLI so host scripts can write
-//! the real task key as the owner.
+//! atr writes `owner` itself, as the task key (#431). A host script that
+//! writes a fixed name or an old key is corrected when a listed pid is this
+//! run's CLI or one of its descendants. A lock whose owner is not a live or
+//! queued task, and whose pids are not a live run, stays until
+//! [`FOREIGN_OWNER_TTL`] and is then reaped. A listed pid of a live run is
+//! never killed (#181). The worker logs a foreign lock once per owner; the
+//! hub sends one Telegram message for that `/status` state, to
+//! `[notify.tincan] default_agent` when that is set, not to a task owner.
 
 use crate::config::Config;
 use crate::db::Db;
@@ -103,9 +106,11 @@ fn sample_loop(cfg: Config, key: String, pid: Arc<Mutex<Option<u32>>>, stop: Arc
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    let batch = collect(&cfg, &key, inflight_pid(&pid));
+    let root = inflight_pid(&pid);
+    let batch = collect(&cfg, &key, root);
     let _g = lock_ops();
     merge_persist(&cfg, &key, &mut seen, &mut port, &batch);
+    claim_run(&cfg, &key, root);
     release_locked(&cfg, &key);
 }
 
@@ -237,14 +242,7 @@ fn release_locked_with(cfg: &Config, key: &str, db: Option<&Db>) {
 /// so this answer still reports `stale=true` for the directory that was just cleared.
 pub fn status_snapshot(db: &Db, cfg: &Config) -> RunnerLock {
     let _g = lock_ops();
-    let verdict = assess(db, &cfg.host.runner_lock_path);
-    if let Some(hit) = &verdict.blocked {
-        report_blocked(cfg, db, &verdict.lock, hit);
-    }
-    if verdict.lock.stale {
-        clean_stale_locked(cfg, db);
-    }
-    verdict.lock
+    judge(cfg, db).lock
 }
 
 /// [`maintain`] for a serve process. A hub-only process (`--role hub`) runs no
@@ -273,13 +271,7 @@ pub fn maintain(cfg: &Config, db: &Db) {
     let _g = lock_ops();
     reap_abandoned_locked(cfg, db);
     sweep_releasing_for(cfg);
-    let verdict = assess(db, &cfg.host.runner_lock_path);
-    if let Some(hit) = &verdict.blocked {
-        report_blocked(cfg, db, &verdict.lock, hit);
-    }
-    if verdict.lock.stale {
-        clean_stale_locked(cfg, db);
-    }
+    judge(cfg, db);
 }
 
 /// Serve shutdown: stop in-flight CLI trees, then the same release as a task end.
@@ -392,29 +384,144 @@ struct Verdict {
 }
 
 fn classify(db: &Db, path: &Path) -> RunnerLock {
+    adopt_live(db, path);
     assess(db, path).lock
+}
+
+/// How long a lock whose owner is not a live task, and whose pids are not a
+/// live run, is left in place before it is reaped.
+const FOREIGN_OWNER_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn judge(cfg: &Config, db: &Db) -> Verdict {
+    let path = &cfg.host.runner_lock_path;
+    adopt_live(db, path);
+    let verdict = assess(db, path);
+    if verdict.lock.foreign {
+        report_foreign(db, &verdict.lock);
+    } else if let Some(hit) = &verdict.blocked {
+        report_blocked(db, &verdict.lock, hit);
+    } else if db
+        .meta_get(BLOCKED_META)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.is_empty())
+    {
+        let _ = db.meta_set(BLOCKED_META, "");
+    }
+    if verdict.lock.stale {
+        clean_stale_locked(cfg, db);
+    }
+    verdict
+}
+
+/// When this run's CLI (or a child) is listed in the lock, `owner` becomes
+/// the task key. A live task's own owner is left as it is.
+fn claim_run(cfg: &Config, key: &str, root: u32) {
+    if root <= 1 || key.is_empty() {
+        return;
+    }
+    let path = &cfg.host.runner_lock_path;
+    let Some(meta) = read_meta(path) else {
+        return;
+    };
+    if meta.owner == key {
+        return;
+    }
+    let mut tree = crate::runner::descendant_pids(root);
+    tree.push(root);
+    if !meta.pids.iter().any(|pid| tree.contains(pid)) {
+        return;
+    }
+    if write_owner(path, key) {
+        tracing::info!(
+            task = %key,
+            previous = %meta.owner,
+            "runner lock owner set to the task"
+        );
+    }
+}
+
+/// A listed pid of a live run names the owner, unless that would take the
+/// lock from a different task that is still running or queued.
+fn adopt_live(db: &Db, path: &Path) {
+    let Some(meta) = read_meta(path) else {
+        return;
+    };
+    let Some(hit) = live_hit(db, path) else {
+        return;
+    };
+    if meta.owner == hit.task {
+        return;
+    }
+    if fate(db, Some(&meta.owner)) == Fate::Live {
+        return;
+    }
+    if write_owner(path, &hit.task) {
+        tracing::info!(
+            task = %hit.task,
+            previous = %meta.owner,
+            "runner lock owner set to the live task"
+        );
+    }
+}
+
+fn write_owner(path: &Path, key: &str) -> bool {
+    let key = key.trim();
+    if key.is_empty() || key.chars().count() > 120 {
+        return false;
+    }
+    fs::write(path.join("owner"), format!("{key}\n")).is_ok()
+}
+
+fn lock_is_old(path: &Path) -> bool {
+    if let Some(text) = read_field(path, "started") {
+        if let Some(ts) = crate::rfc3339::parse(&text) {
+            let age = jiff::Timestamp::now().duration_since(ts);
+            return age >= jiff::SignedDuration::from_secs(FOREIGN_OWNER_TTL.as_secs() as i64);
+        }
+        if let Ok(secs) = text.parse::<i64>() {
+            let Some(ts) = jiff::Timestamp::from_second(secs).ok() else {
+                return true;
+            };
+            let age = jiff::Timestamp::now().duration_since(ts);
+            return age >= jiff::SignedDuration::from_secs(FOREIGN_OWNER_TTL.as_secs() as i64);
+        }
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().unwrap_or(FOREIGN_OWNER_TTL) >= FOREIGN_OWNER_TTL)
+        .unwrap_or(true)
 }
 
 fn assess(db: &Db, path: &Path) -> Verdict {
     let mut lock = crate::hostcaps::runner_lock(path);
-    if !lock.configured {
+    if !lock.configured || !path.is_dir() {
         return Verdict {
             lock,
             blocked: None,
         };
     }
     match fate(db, lock.owner.as_deref()) {
-        Fate::Terminal | Fate::Missing => {
+        Fate::Terminal => {
             lock.held = false;
             lock.stale = true;
         }
-        Fate::Live | Fate::Unknown | Fate::None => {}
+        Fate::Missing | Fate::None => {
+            if !lock.held || lock_is_old(path) {
+                lock.held = false;
+                lock.stale = true;
+            } else {
+                lock.foreign = true;
+            }
+        }
+        Fate::Live | Fate::Unknown => {}
     }
     let mut blocked = None;
     if lock.stale {
         if let Some(hit) = live_hit(db, path) {
             lock.held = true;
             lock.stale = false;
+            lock.foreign = false;
             blocked = Some(hit);
         }
     }
@@ -488,44 +595,59 @@ fn drop_live(
 
 const BLOCKED_META: &str = "runner_lock_live_block";
 
-/// Log and alert (once per lock state) when a stale-looking lock was spared
-/// because it lists a live run's pid. This is the case that killed the CLI in #181.
-fn report_blocked(cfg: &Config, db: &Db, lock: &RunnerLock, hit: &LiveHit) {
+/// One warn per owner. The worker does not send Telegram: the hub does, from
+/// `/status` `runner_lock.foreign` (#424, #431).
+fn report_foreign(db: &Db, lock: &RunnerLock) {
     let owner = lock.owner.clone().unwrap_or_default();
-    let list = join_pids(&hit.pids);
-    tracing::warn!(
-        owner = %owner,
-        pids = %list,
-        live_pid = hit.pid,
-        live_task = %hit.task,
-        path = %cfg.host.runner_lock_path.display(),
-        "runner lock not reaped: a listed pid belongs to a live run"
-    );
-    let sig = format!("{owner}|{list}|{}", hit.task);
+    let since = lock.since.clone().unwrap_or_default();
+    let sig = format!("foreign|{owner}|{since}");
     if db.meta_get(BLOCKED_META).ok().flatten().as_deref() == Some(sig.as_str()) {
         return;
     }
     let _ = db.meta_set(BLOCKED_META, &sig);
-    let msg = format!(
-        "runner lock reap blocked: owner '{owner}' is not a live task, but pid {} belongs to live run {} (pids {list}). Host lock scripts should write $ATR_TASK_KEY as the owner.",
-        hit.pid, hit.task
+    tracing::warn!(
+        owner = %owner,
+        since = %since,
+        "runner lock held by an owner that is not a live task"
     );
-    alert(cfg, "runner_lock_live_block", &msg);
 }
 
-fn alert(cfg: &Config, kind: &str, msg: &str) {
-    crate::notify::notify(&cfg.telegram, msg);
-    crate::slack::send_unfiltered_alert(cfg, msg);
-    if cfg.notify.command.is_empty() {
+/// A stale-looking lock was spared because it lists a live run's pid, and
+/// rewriting `owner` did not stick. Logged once per owner and task. No
+/// Telegram from the worker.
+fn report_blocked(db: &Db, lock: &RunnerLock, hit: &LiveHit) {
+    let owner = lock.owner.clone().unwrap_or_default();
+    let sig = format!("blocked|{owner}|{}", hit.task);
+    if db.meta_get(BLOCKED_META).ok().flatten().as_deref() == Some(sig.as_str()) {
         return;
     }
-    let hook = cfg.notify.clone();
-    let kind = kind.to_string();
-    let message = msg.to_string();
-    let extra = vec![("ATR_ALERT_SOURCE", "runner_lock".to_string())];
-    std::thread::spawn(move || {
-        crate::gh_token::run_hook(&hook, &kind, &message, &extra);
-    });
+    let _ = db.meta_set(BLOCKED_META, &sig);
+    tracing::warn!(
+        owner = %owner,
+        live_pid = hit.pid,
+        live_task = %hit.task,
+        pids = %join_pids(&hit.pids),
+        "runner lock not reaped: a listed pid belongs to a live run"
+    );
+}
+
+/// `owner|since` when a worker `/status` reports a foreign runner lock.
+pub fn foreign_sig(status: &serde_json::Value) -> Option<String> {
+    let rl = status.get("runner_lock")?;
+    if rl.get("foreign").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let owner = rl.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+    let since = rl.get("since").and_then(|v| v.as_str()).unwrap_or("");
+    Some(format!("{owner}|{since}"))
+}
+
+/// Plain infra text. It does not name a task state, so it is not a task alert.
+pub fn foreign_alert(worker: &str, sig: &str) -> String {
+    let (owner, since) = sig.split_once('|').unwrap_or((sig, ""));
+    format!(
+        "runner lock on {worker}: owner '{owner}' since {since} is not a live task. Infra alert, not a task owner."
+    )
 }
 
 fn join_pids(pids: &[u32]) -> String {
@@ -1735,6 +1857,8 @@ except Exception:
         let logs = capture_logs(|| {
             let snap = status_snapshot(&w.shared.db, &w.cfg);
             assert!(snap.held && !snap.stale, "{snap:?}");
+            assert!(!snap.foreign, "{snap:?}");
+            assert_eq!(snap.owner.as_deref(), Some(w.key.as_str()));
             maintain(&w.cfg, &w.shared.db);
             maintain(&w.cfg, &w.shared.db);
         });
@@ -1743,34 +1867,90 @@ except Exception:
         assert!(w.lock.is_dir());
         assert!(!logs.contains("stopped task dev server"), "{logs}");
         assert!(
-            logs.contains("runner lock not reaped: a listed pid belongs to a live run"),
-            "{logs}"
+            !logs.contains("runner lock not reaped"),
+            "a matched pid is claimed, not warned on every check: {logs}"
         );
-        assert!(logs.contains("atr-proof"), "{logs}");
         assert_eq!(
-            w.shared.db.meta_get(BLOCKED_META).unwrap().as_deref(),
-            Some(
-                format!(
-                    "atr-proof|{}|{}",
-                    join_pids(&{
-                        let mut v = vec![cli, metro];
-                        v.sort_unstable();
-                        v
-                    }),
-                    w.key
-                )
-                .as_str()
-            )
+            fs::read_to_string(w.lock.join("owner")).unwrap().trim(),
+            w.key
         );
+        let sets = logs.matches("runner lock owner set").count();
+        assert_eq!(sets, 1, "owner is written once: {logs}");
 
-        // Once the run ends the same lock is stale and is reaped, with a log line.
+        // Once the task is terminal the same lock is stale and is reaped.
         w.shared.db.finish_run(run_id, "success", Some(0)).unwrap();
+        w.shared.db.set_status(&w.key, "done").unwrap();
         let logs = capture_logs(|| maintain(&w.cfg, &w.shared.db));
         assert!(logs.contains("runner lock reap"), "{logs}");
         assert!(logs.contains("terminal-owner"), "{logs}");
         wait_dead(cli);
         wait_dead(metro);
         assert!(!w.lock.exists());
+    }
+
+    /// A fixed owner whose pid is not a live run, with a fresh `started`,
+    /// stays until the TTL. The warn is once, not once per check.
+    #[test]
+    fn fresh_fixed_owner_is_foreign_and_warned_once() {
+        let w = world("exit0", true, fast());
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", pid, &[]);
+        let now = crate::rfc3339::secs(jiff::Timestamp::now());
+        fs::write(w.lock.join("started"), format!("{now}\n")).unwrap();
+        let logs = capture_logs(|| {
+            let snap = status_snapshot(&w.shared.db, &w.cfg);
+            assert!(snap.held && !snap.stale && snap.foreign, "{snap:?}");
+            maintain(&w.cfg, &w.shared.db);
+            maintain(&w.cfg, &w.shared.db);
+        });
+        assert!(w.lock.is_dir());
+        assert!(crate::db::pid_alive(i64::from(pid)));
+        assert_eq!(
+            logs.matches("runner lock held by an owner that is not a live task")
+                .count(),
+            1,
+            "{logs}"
+        );
+        assert!(!logs.contains("needs_attention"), "{logs}");
+    }
+
+    /// An old owner that is not a task, and not a live run, is reaped.
+    #[test]
+    fn stale_fixed_owner_past_ttl_is_reaped() {
+        let w = world("exit0", true, fast());
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", pid, &[pid]);
+        let logs = capture_logs(|| maintain(&w.cfg, &w.shared.db));
+        assert!(logs.contains("runner lock reap"), "{logs}");
+        wait_dead(pid);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn claim_run_rewrites_a_fixed_owner_when_the_pid_is_the_cli() {
+        let w = world("exit0", true, fast());
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", pid, &[]);
+        claim_run(&w.cfg, &w.key, pid);
+        assert_eq!(
+            fs::read_to_string(w.lock.join("owner")).unwrap().trim(),
+            w.key
+        );
+        claim_run(&w.cfg, &w.key, pid);
+        assert_eq!(
+            fs::read_to_string(w.lock.join("owner")).unwrap().trim(),
+            w.key
+        );
+    }
+
+    #[test]
+    fn foreign_sig_is_owner_and_since_only_when_foreign() {
+        let on = serde_json::json!({"runner_lock": {"foreign": true, "owner": "atr-proof", "since": "t"}});
+        assert_eq!(foreign_sig(&on).as_deref(), Some("atr-proof|t"));
+        assert!(foreign_alert("m1", "atr-proof|t").contains("Infra alert"));
+        assert!(!foreign_alert("m1", "atr-proof|t").contains("needs_attention"));
+        let off = serde_json::json!({"runner_lock": {"foreign": false, "owner": "k"}});
+        assert!(foreign_sig(&off).is_none());
     }
 
     #[test]

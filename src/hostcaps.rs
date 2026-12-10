@@ -15,6 +15,9 @@ pub struct RunnerLock {
     pub stale: bool,
     pub since: Option<String>,
     pub owner: Option<String>,
+    /// Held by a live pid whose `owner` is not a live or queued task.
+    /// The hub alerts once for this; the worker does not.
+    pub foreign: bool,
 }
 
 impl RunnerLock {
@@ -25,6 +28,7 @@ impl RunnerLock {
             "stale": self.stale,
             "since": self.since,
             "owner": self.owner,
+            "foreign": self.foreign,
         })
     }
 }
