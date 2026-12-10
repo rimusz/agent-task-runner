@@ -382,6 +382,11 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         ),
         Event::Compare => ("compare".to_string(), format!("⚖️ {key}: Compare finished")),
         Event::Hook => ("hook".to_string(), format!("🔔 {key}: Event")),
+        Event::UpgradeDone => ("upgrade_done".to_string(), "⬆️ atr upgraded".to_string()),
+        Event::UpgradeFailed => (
+            "upgrade_failed".to_string(),
+            "⚠️ atr upgrade failed".to_string(),
+        ),
         Event::WaitingForInput => (
             "waiting_for_input".to_string(),
             format!("✋ {key}: Waiting for input"),
@@ -543,7 +548,9 @@ fn render_why(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Optio
         | Event::Compare
         | Event::Hook
         | Event::WaitingForInput
-        | Event::CacheMiss => {
+        | Event::CacheMiss
+        | Event::UpgradeDone
+        | Event::UpgradeFailed => {
             return first_nonempty_line(&ctx.raw_body);
         }
     }
@@ -605,6 +612,7 @@ fn render_next(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Stri
         Event::Cancelled | Event::Compare | Event::QuotaSkip | Event::Hook | Event::CacheMiss => {
             format!("/task {key}")
         }
+        Event::UpgradeDone | Event::UpgradeFailed => "/status".to_string(),
         Event::Stalled
         | Event::CapReached
         | Event::VerifyRetry

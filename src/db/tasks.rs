@@ -960,6 +960,34 @@ impl Db {
         Ok(())
     }
 
+    /// Read one `meta` row, compute its new value and write it, in one
+    /// `BEGIN IMMEDIATE` transaction: another connection (another process on
+    /// the same db file too) cannot write the row in between. `f` returns
+    /// `None` to leave the row as it is. Returns what was stored.
+    pub fn meta_update(
+        &self,
+        key: &str,
+        f: impl FnOnce(Option<&str>) -> Option<String>,
+    ) -> Result<Option<String>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        let new = f(old.as_deref());
+        if let Some(v) = &new {
+            tx.execute(
+                r#"INSERT INTO meta (key, value) VALUES (?1, ?2)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+                params![key, v],
+            )?;
+        }
+        tx.commit()?;
+        Ok(new.or(old))
+    }
+
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

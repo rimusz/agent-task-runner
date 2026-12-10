@@ -67,7 +67,8 @@ pub use raw::{
     RawPreset, RawProof, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview,
     RawScratch, RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource,
     RawSwarmAwareness, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant,
-    RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo, RawWorktree,
+    RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawUpgrade, RawVerify, RawVerifyRepo,
+    RawWorktree,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -448,6 +449,8 @@ pub struct Config {
     pub log: LogConfig,
     pub gc: GcConfig,
     pub update: UpdateConfig,
+    /// `[upgrade]`: follow the hub's version (#418).
+    pub upgrade: UpgradeConfig,
     pub notify: NotifyConfig,
     pub presets: Vec<Preset>,
     pub providers: Vec<Provider>,
@@ -871,6 +874,13 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
     pub github_repo: String,
+}
+
+/// `[upgrade]` (#418).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpgradeConfig {
+    /// Upgrade to the hub's exact version when idle (`src/follow_hub.rs`).
+    pub follow_hub: bool,
 }
 
 /// Why a provider was skipped after the run wall-clock cap (not a usage limit).
@@ -1833,6 +1843,9 @@ impl Config {
                 } else {
                     raw.update.github_repo
                 },
+            },
+            upgrade: UpgradeConfig {
+                follow_hub: raw.upgrade.follow_hub,
             },
             notify: NotifyConfig {
                 command: raw.notify.command.trim().to_string(),

@@ -205,6 +205,12 @@ pub struct Report {
     pub heartbeat: Beat,
     #[serde(default)]
     pub events: Vec<TaskEvent>,
+    /// The atr version this worker wants to upgrade to now, asking the hub
+    /// for the one upgrade slot (#418, `[upgrade] follow_hub`). Empty = it
+    /// does not ask (and gives back a slot it held). Optional on the wire:
+    /// an older hub ignores it, an older worker never sends it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upgrade_to: String,
 }
 
 /// What the worker says about itself in every report.
@@ -558,6 +564,14 @@ pub struct Reporter {
     drain: Option<bool>,
     /// The atr version the hub last answered with (#418); empty = none yet.
     hub_version: String,
+    /// `upgrade_to` of the report in flight (#418).
+    asked: String,
+    /// The version the hub's last answer gave this worker the upgrade slot
+    /// for; empty = no slot.
+    upgrade_slot: String,
+    /// The hub's last `upgrade_hold`; `None` = it never said (an older hub
+    /// hands out no slot).
+    upgrade_hold: Option<bool>,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -635,8 +649,11 @@ impl Reporter {
         }
         let interval = cfg.hub_report.heartbeat_interval;
         let retry = interval.min(RETRY_MAX);
+        let upgrade_to = crate::follow_hub::asking(&shared.db);
         let due = match (self.last_attempt, self.last_ok) {
             (None, _) => true,
+            // A new ask for the upgrade slot (or giving it back) goes now.
+            (Some(_), Some(_)) if self.failures == 0 && upgrade_to != self.asked => true,
             // The last report failed: wait `retry`, whatever is queued.
             (Some(at), _) if self.failures > 0 => at.elapsed() >= retry,
             (Some(_), Some(ok)) => !self.queue.is_empty() || ok.elapsed() >= interval,
@@ -646,6 +663,7 @@ impl Reporter {
             return None;
         }
         self.last_attempt = Some(Instant::now());
+        self.asked = upgrade_to.clone();
         Some(Report {
             worker: target.worker().to_string(),
             version: crate::VERSION.to_string(),
@@ -653,6 +671,7 @@ impl Reporter {
             boot: !self.booted,
             heartbeat: beat(shared, cfg, &rows),
             events: self.queue.clone(),
+            upgrade_to,
         })
     }
 
@@ -667,6 +686,13 @@ impl Reporter {
                 self.queue.drain(..sent);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 self.hub_version = hub_version_of(reply);
+                self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
+                self.upgrade_slot =
+                    if reply.get("upgrade_slot").and_then(Value::as_bool) == Some(true) {
+                        self.asked.clone()
+                    } else {
+                        String::new()
+                    };
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -703,6 +729,8 @@ impl Reporter {
             pending_events: self.queue.len(),
             drain: self.drain,
             hub_version: self.hub_version.clone(),
+            upgrade_slot: self.upgrade_slot.clone(),
+            upgrade_hold: self.upgrade_hold,
         };
         // In the state db, not in memory: `atr status` and `atr doctor` are
         // other processes and must see the same delivery state as `/status`.
@@ -887,6 +915,14 @@ pub struct Link {
     /// has not answered yet, or it sends no version.
     #[serde(default)]
     pub hub_version: String,
+    /// The version the hub's last answer gave this worker the upgrade slot
+    /// for (#418). Empty = no slot.
+    #[serde(default)]
+    pub upgrade_slot: String,
+    /// The hub's last word on holding upgrades (`[hub] upgrade_hold`).
+    /// `None` = the hub never said: it is too old to hand out a slot.
+    #[serde(default)]
+    pub upgrade_hold: Option<bool>,
 }
 
 impl Link {
@@ -923,6 +959,98 @@ pub fn delivery(cfg: &Config, db: &crate::db::Db) -> Option<Link> {
 pub struct Runtime {
     pushed: AtomicBool,
     wake: tokio::sync::Notify,
+}
+
+/// Who holds the upgrade slot, for which version, until when (RFC 3339).
+/// Kept in the hub's state db (`meta`), so a hub restart in the middle of a
+/// worker's upgrade does not hand the slot to a second worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Lease {
+    worker: String,
+    version: String,
+    until: String,
+}
+
+/// `meta` key of the hub's [`Lease`].
+const META_LEASE: &str = "hub_upgrade_lease";
+
+/// How long one grant of the upgrade slot lasts. The worker asks again with
+/// every report while it still wants it, so the lease only runs out when the
+/// worker went quiet (an upgrade that never came back).
+pub const UPGRADE_LEASE: Duration = Duration::from_secs(15 * 60);
+
+fn lease_live(l: &Lease, now: Timestamp) -> bool {
+    crate::rfc3339::parse(&l.until).is_some_and(|t| t > now)
+}
+
+/// The upgrade slot for `worker` (#418), in one transaction on the hub's
+/// state db. `want` is the version it asks to upgrade to now (empty = it
+/// does not ask), `running` the version it runs. True when the slot is this
+/// worker's: it was free, its lease ran out, or this worker holds it already
+/// (the ask renews it). A worker that stops asking, or reports the version
+/// it asked for, gives it back. A db error gives no slot.
+pub fn upgrade_slot(
+    db: &crate::db::Db,
+    worker: &str,
+    want: &str,
+    running: &str,
+    now: Timestamp,
+) -> bool {
+    let mut given = false;
+    let res = db.meta_update(META_LEASE, |old| {
+        let mut lease: Option<Lease> = old
+            .filter(|t| !t.is_empty())
+            .and_then(|t| serde_json::from_str(t).ok());
+        let before = lease.clone();
+        if lease.as_ref().is_some_and(|l| !lease_live(l, now)) {
+            lease = None;
+        }
+        if let Some(l) = lease.as_ref().filter(|l| l.worker == worker) {
+            let arrived = crate::hub::dash::version_skew(running, &l.version).is_none()
+                && !running.trim().is_empty();
+            if want.is_empty() || arrived {
+                lease = None;
+            }
+        }
+        // Nothing to ask for: empty, or the version it already runs.
+        let runs_it =
+            !running.trim().is_empty() && crate::hub::dash::version_skew(running, want).is_none();
+        if !want.is_empty() && !runs_it && lease.as_ref().is_none_or(|l| l.worker == worker) {
+            let until = now
+                .checked_add(jiff::SignedDuration::from_secs(
+                    UPGRADE_LEASE.as_secs() as i64
+                ))
+                .unwrap_or(now);
+            lease = Some(Lease {
+                worker: worker.to_string(),
+                version: want.to_string(),
+                until: until.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
+            given = true;
+        }
+        (lease != before).then(|| {
+            lease
+                .as_ref()
+                .and_then(|l| serde_json::to_string(l).ok())
+                .unwrap_or_default()
+        })
+    });
+    if let Err(e) = res {
+        tracing::warn!(worker, "hub: upgrade slot not read: {e:#}");
+        return false;
+    }
+    given
+}
+
+/// The worker that holds the upgrade slot now, and the version, if any.
+pub fn upgrade_holder(db: &crate::db::Db, now: Timestamp) -> Option<(String, String)> {
+    db.meta_get(META_LEASE)
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .and_then(|t| serde_json::from_str::<Lease>(&t).ok())
+        .filter(|l| lease_live(l, now))
+        .map(|l| (l.worker, l.version))
 }
 
 impl Runtime {
@@ -1049,6 +1177,24 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     } else {
         tracing::debug!(worker = %worker.name, "hub: heartbeat");
     }
+    // The upgrade slot (#418): one worker at a time, none while held.
+    let want =
+        crate::util::truncate_utf8(&clean(&report.upgrade_to), MAX_VERSION_BYTES).to_string();
+    let hold = cfg.hub.upgrade_hold;
+    let now_t = Timestamp::now();
+    let had = upgrade_holder(&shared.db, now_t).map(|(w, _)| w);
+    let slot = upgrade_slot(
+        &shared.db,
+        &worker.name,
+        if hold { "" } else { &want },
+        &report.version,
+        now_t,
+    );
+    if slot && had.as_deref() != Some(worker.name.as_str()) {
+        tracing::info!(worker = %worker.name, version = %want, "hub: upgrade slot given");
+    } else if !want.is_empty() && !slot {
+        tracing::debug!(worker = %worker.name, version = %want, hold, "hub: upgrade slot not free");
+    }
     let open_lanes = shared
         .db
         .hub_active_lanes()
@@ -1065,6 +1211,9 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "open_lanes": open_lanes,
             // So the worker's own page can say it is draining (#242).
             "drain": worker.drain,
+            // #418: whether this worker may upgrade now, and the hub's hold.
+            "upgrade_slot": slot,
+            "upgrade_hold": hold,
         }),
     }
 }
@@ -1180,6 +1329,9 @@ pub fn worker_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
         "drain": link.drain,
         "hub_version": link.hub_version,
         "version_skew": link.skew().map(|k| k.word()),
+        // #418: the upgrade slot the hub last gave, and its hold.
+        "upgrade_slot": link.upgrade_slot,
+        "upgrade_hold": link.upgrade_hold,
     }))
 }
 
