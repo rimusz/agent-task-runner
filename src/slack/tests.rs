@@ -672,8 +672,8 @@ context_files = ["{root}/brain.md"]
     crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
     assert!(prefix.contains("Name: AtrBot"), "{prefix}");
     assert!(prefix.contains("concise hub operator"), "{prefix}");
-    let tail = crate::tgagent::variable_tail(&shared, "tg42");
-    assert!(tail.contains("shared brain context line"), "{tail}");
+    // Stable context (memory, context files) is in the cached prefix.
+    assert!(prefix.contains("shared brain context line"), "{prefix}");
 
     // Assistant reply parses ATR: commands into Confirm buttons on Slack.
     let run_id = shared.db.start_run(&key, "grok", "").unwrap();
@@ -1517,7 +1517,7 @@ fn thread_action_envelope(user: &str, channel: &str, thread_ts: &str, value: &st
 
 #[test]
 fn mentions_in_channels_get_one_session_per_thread() {
-    // #381: an allow-listed user @mentions the bot in a channel or thread.
+    // #400: an allow-listed user @mentions the bot in a channel or thread.
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
@@ -1753,7 +1753,7 @@ slack = "U_OWNER"
 
 #[test]
 fn slack_note_waits_for_confirm_like_remember() {
-    // #381 review: on Slack a topic note (typed or `ATR: /note`) is written
+    // #400 review: on Slack a topic note (typed or `ATR: /note`) is written
     // only after the owner presses Confirm.
     let (shared, dir) = shared_with(
         r#"
@@ -1808,7 +1808,7 @@ dir = "{root}/mem"
 
 #[test]
 fn mentions_in_dms_and_group_dms_are_ignored() {
-    // #381 review: a group DM has members who are not on the allow-list.
+    // #400 review: a group DM has members who are not on the allow-list.
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
@@ -1867,7 +1867,7 @@ telegram = 42
 
 #[test]
 fn check_only_task_from_a_thread_reports_its_result_there() {
-    // #381 review: `/test <repo> <prompt>` is check-only; a PASS must still
+    // #400 review: `/test <repo> <prompt>` is check-only; a PASS must still
     // reach the Slack thread that asked for it.
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(
@@ -1929,7 +1929,7 @@ api_base = "{base}"
 
 #[test]
 fn guests_in_a_thread_cannot_reset_repin_or_interrupt() {
-    // #381 review: with owners listed, `/new`, the `as:` picker, `ix:` and
+    // #400 review: with owners listed, `/new`, the `as:` picker, `ix:` and
     // `cx:` are owner-only, and a thread's provider pin is that thread's.
     let (shared, _dir) = shared_with(
         r#"
@@ -2029,7 +2029,7 @@ slack = "U_OWNER"
 
 #[test]
 fn mention_channel_kind_fails_closed() {
-    // #381 review: a DM id is never a thread session, and a mention whose
+    // #400 review: a DM id is never a thread session, and a mention whose
     // conversation kind is unknown is ignored.
     let cfg = SlackConfig {
         enabled: true,

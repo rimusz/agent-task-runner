@@ -60,7 +60,7 @@ fn dir_trusted(cfg: &Config) -> bool {
 
 fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
     let dir = dir_of(cfg);
-    // Before any mkdir, chmod or git (#381 review).
+    // Before any mkdir, chmod or git (#400 review).
     crate::util::trusted_dir(&cfg.worktree_root, &dir)?;
     fs::create_dir_all(&dir)?;
     set_mode(&dir, 0o700);
@@ -90,7 +90,7 @@ fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<()> {
-    // #381 review: never through a planted link (the file, `log/`, the dir).
+    // #400 review: never through a planted link (the file, `log/`, the dir).
     crate::util::refuse_symlinks_near(path, 2)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -149,7 +149,7 @@ fn commit(dir: &Path) -> Result<()> {
 }
 
 /// `SOUL.md` in the memory dir: the assistant's persona (name, role, tone,
-/// how it works), owner-editable (#381).
+/// how it works), owner-editable (#400).
 pub fn soul_path(cfg: &Config) -> PathBuf {
     dir_of(cfg).join("SOUL.md")
 }
@@ -223,7 +223,7 @@ pub fn topic_ok(topic: &str) -> bool {
 }
 
 /// Append a dated line to `<memory dir>/<topic>.md` (details beside the
-/// one-line facts in `MEMORY.md`, #381).
+/// one-line facts in `MEMORY.md`, #400).
 pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
     if !cfg.telegram.agent.memory.enabled {
         return Err("memory is off".into());
@@ -259,7 +259,7 @@ fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let topic = name.strip_suffix(".md")?.to_string();
-            // A link is never read into the prompt (#381 review).
+            // A link is never read into the prompt (#400 review).
             let link = e.file_type().is_ok_and(|t| t.is_symlink());
             (topic_ok(&topic) && !link).then_some((topic, e.path()))
         })
@@ -284,7 +284,7 @@ fn topics_block(cfg: &Config, cap: usize) -> String {
 
 fn read_memory(cfg: &Config) -> String {
     let path = dir_of(cfg).join("MEMORY.md");
-    // A planted link is never read into the prompt (#381 review).
+    // A planted link is never read into the prompt (#400 review).
     if !dir_trusted(cfg) || crate::util::is_symlink(&path) {
         return String::new();
     }
@@ -498,9 +498,42 @@ fn clip(s: &str, n: usize) -> String {
 /// files, and optional compact context digest. Newest facts and log lines go
 /// first; context always goes last and never steals the facts budget. Empty
 /// when memory is off or all budgets are zero.
+/// Whole memory block (facts, topics, logs, context). Kept for callers and
+/// tests that want everything; a chat turn uses [`stable_block`] in the
+/// cached prefix and [`log_block`] after the marker (#400 prompt caching).
+#[cfg(test)]
 pub fn inject_block(cfg: &Config) -> String {
+    build_block(cfg, true)
+}
+
+/// The memory that changes only on a real edit (facts, topic notes,
+/// context files, digest): byte-stable between turns, so it can sit in the
+/// stable prompt prefix. No turn log, no clock.
+pub fn stable_block(cfg: &Config) -> String {
+    build_block(cfg, false)
+}
+
+/// The turn log only (changes every turn): goes after the variable marker.
+pub fn log_block(cfg: &Config) -> String {
     let mem = &cfg.telegram.agent.memory;
-    // A memory dir swapped for a link is not read at all (#381 review).
+    if !mem.enabled || !dir_trusted(cfg) || mem.log_inject_chars == Some(0) {
+        return String::new();
+    }
+    let cap = mem
+        .log_inject_chars
+        .unwrap_or(mem.max_inject_chars / 2)
+        .max(1);
+    let lines = newest_log_lines(cfg);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let body = truncate_end(&redact_secrets(&lines.join("\n")), cap);
+    format!("## Recent turns (atr log)\n{body}\n")
+}
+
+fn build_block(cfg: &Config, with_logs: bool) -> String {
+    let mem = &cfg.telegram.agent.memory;
+    // A memory dir swapped for a link is not read at all (#400 review).
     if !mem.enabled || !dir_trusted(cfg) {
         return String::new();
     }
@@ -519,7 +552,11 @@ pub fn inject_block(cfg: &Config) -> String {
         redact_secrets(&facts_lines.join("\n"))
     };
 
-    let log_lines = newest_log_lines(cfg);
+    let log_lines = if with_logs {
+        newest_log_lines(cfg)
+    } else {
+        Vec::new()
+    };
     let logs_raw = if log_lines.is_empty() {
         "(none)".to_string()
     } else {
@@ -530,7 +567,7 @@ pub fn inject_block(cfg: &Config) -> String {
     let digest_docs = read_digest_docs(&mem.context_digest_files);
 
     let has_facts = mem.facts_inject_chars != Some(0);
-    let has_logs = mem.log_inject_chars != Some(0);
+    let has_logs = with_logs && mem.log_inject_chars != Some(0);
     let has_context = !ctx_raw.is_empty() && mem.context_inject_chars != Some(0);
     let has_digest = !digest_docs.is_empty() && mem.context_digest_chars != Some(0);
 
@@ -540,7 +577,7 @@ pub fn inject_block(cfg: &Config) -> String {
         String::new()
     };
 
-    // #381 review: topic notes get their own reserve from the pool and sit
+    // #400 review: topic notes get their own reserve from the pool and sit
     // right after the facts, so a full log can never cut them off.
     let topics = topics_block(cfg, TOPICS_INJECT_CHARS);
     let topics_section =

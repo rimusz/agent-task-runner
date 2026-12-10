@@ -859,7 +859,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
-/// #381: with `[[telegram.agent.owner]]` set (and the agent on), only a
+/// #400: with `[[telegram.agent.owner]]` set (and the agent on), only a
 /// listed owner may start a task from chat; everyone else on the allow-list
 /// can still ask questions.
 pub(super) fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
@@ -997,7 +997,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let provider_hint = spec.provider.clone();
     let agent = spec.agent.clone();
     drop(cfg);
-    // A task started from a Slack thread reports back into that thread (#381).
+    // A task started from a Slack thread reports back into that thread (#400).
     let output_spec = match slack_channel {
         Some(ch) => crate::slack::output_spec(&ch, current_slack_thread().as_deref()),
         None => chat.to_string(),
