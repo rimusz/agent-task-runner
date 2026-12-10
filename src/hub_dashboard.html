@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>atr hub</title>
 <style>
 :root {
@@ -51,23 +51,33 @@ body {
   margin: 0;
   background: var(--page);
   color: var(--ink);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: clamp(14px, 13.2px + .25vw, 16px)/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
   -webkit-text-size-adjust: 100%;
 }
 a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
 a:hover { text-decoration-color: var(--ink); }
-.page { max-width: 1320px; margin: 0 auto; padding: 16px 20px 48px; }
+/* Mobile first (#390): one fluid column, a content width cap on wide
+   screens, the notch kept clear, and breakpoints at 480 / 768 / 1100 / 1600. */
+.page {
+  --gutter: clamp(12px, 2.5vw, 24px);
+  max-width: 1320px; margin: 0 auto;
+  padding: 0 max(var(--gutter), env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left));
+}
+@media (min-width: 1600px) { .page { max-width: 1480px; } }
 /* The top bar holds the range picker (it drives the totals, the Done and
    Failed tabs and usage), so it stays in view while the page scrolls. */
 .top {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 -20px 12px;
-  padding: 8px 20px; position: sticky; top: 0; z-index: 5;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  margin: 0 calc(-1 * var(--gutter)) 12px;
+  padding: max(8px, env(safe-area-inset-top)) var(--gutter) 8px;
+  position: sticky; top: 0; z-index: 5;
   background: color-mix(in srgb, var(--page) 92%, transparent);
   -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
   border-bottom: 1px solid var(--hairline);
 }
 .top h1 { font-size: 1.05rem; font-weight: 650; margin: 0; }
-.top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 auto; }
+.top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 12rem; min-width: 0; }
+.top .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-left: auto; }
 button.theme {
   font: inherit; font-size: .85rem; color: var(--ink-2);
   background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
@@ -199,7 +209,7 @@ summary:hover { color: var(--ink); }
 .work .scroll { overflow-x: auto; }
 .work table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 .work th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; white-space: nowrap; }
-.work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: anywhere; }
+.work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: break-word; }
 .work td.nowrap { white-space: nowrap; }
 .work tr.stuck td { background: color-mix(in srgb, var(--critical) 7%, var(--surface)); }
 .work .tag.stuck { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: .78rem; font-weight: 650; color: #fff; background: var(--critical); }
@@ -226,9 +236,16 @@ summary:hover { color: var(--ink); }
   .wtask { grid-template-columns: 1.3em minmax(0, 1fr); }
   .wtask .m { grid-column: 2; }
   .hero .headline { font-size: 1.35rem; }
-  .page { padding: 12px 12px 40px; }
-  .top { margin: 0 -12px 12px; padding: 6px 12px; }
-  .top .when { flex-basis: calc(100% - 7rem); }
+}
+/* Phones: KPI tiles two by two. */
+@media (max-width: 480px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .top .tools { margin-left: 0; width: 100%; }
+  .top .rangepick { flex: 1 1 auto; }
+  .top .rangepick select { flex: 1 1 auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
 pre {
   white-space: pre-wrap; overflow-wrap: anywhere;
@@ -272,6 +289,11 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .meter.stale .fill { opacity: .35; }
 .trend { color: var(--muted); font-size: .82rem; margin: 6px 0 0; }
 .meter .trend { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 0 8px; color: var(--ink-2); font-size: inherit; vertical-align: middle; }
+/* Touch screens and narrow windows: every control is at least 44 px tall. */
+@media (pointer: coarse), (max-width: 768px) {
+  button, select, input, summary, button.theme, .seg button, .work button, .work select, .rangepick select, .rangepick input { min-height: 44px; }
+  summary { padding: 0 4px; }
+}
 </style>
 </head>
 <body>
@@ -279,6 +301,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <div class="top">
     <h1>atr hub</h1>
     <span class="when" id="when">loading…</span>
+    <div class="tools">
     <span class="rangepick" id="range">
       <select id="period" aria-label="Range" title="Range for the totals, the Done and Failed tabs, and usage">
         <option value="24h" selected>24 hours</option>
@@ -291,6 +314,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
       </span>
     </span>
     <button class="theme" id="theme" type="button" title="Switch between light and dark">Theme: auto</button>
+    </div>
   </div>
   <section class="card hero" id="hero" aria-live="polite">
     <span class="mark muted" aria-hidden="true">…</span>
@@ -893,7 +917,8 @@ $("hero").addEventListener("click", e => {
   if (!b) return;
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
-  $("tasks").scrollIntoView({behavior: "smooth", block: "start"});
+  const calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("tasks").scrollIntoView({behavior: calm ? "auto" : "smooth", block: "start"});
 });
 function paint(d) {
   const open = new Set([...document.querySelectorAll("details[open]")].map(x => x.dataset.id));
