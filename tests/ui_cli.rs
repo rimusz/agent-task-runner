@@ -140,7 +140,7 @@ fn ui_on_a_worker_only_host_prints_the_worker_page() {
     h.write(
         &h.worker_cfg(),
         "127.0.0.1:47420",
-        "[hub_report]\nhub_url = \"https://mini.example.ts.net\"\nworker = \"here\"\n",
+        "[hub_report]\nhub_url = \"https://mhost.example.ts.net\"\nworker = \"here\"\n",
     );
     h.install_worker("worker");
     let ran = h.atr(&["ui", "--print"]);
@@ -152,7 +152,7 @@ fn ui_on_a_worker_only_host_prints_the_worker_page() {
     );
     assert!(
         ran.stderr
-            .contains("on this worker's hub: https://mini.example.ts.net/"),
+            .contains("on this worker's hub: https://mhost.example.ts.net/"),
         "{}",
         ran.stderr
     );

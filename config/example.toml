@@ -186,6 +186,8 @@ daily_summary = ""
 # Plain-dir ops workspace for `/add host` (created if missing).
 # `mini_dir` is still accepted as a deprecated alias.
 host_dir = "~/atr-ops"
+# A task started from a chat reports failures and check-only results back there.
+# report_back = false
 # Best-effort deny for Telegram-originated runs and host. Empty rules =
 # built-in defaults. wrapper (off) PATH-prepends git/rm/launchctl/sudo shims.
 # Not a guarantee — GitHub branch protection is the hard backstop.
@@ -286,8 +288,8 @@ bind = "127.0.0.1"
 #
 # One block per machine that runs tasks.
 # [[worker]]
-# name = "mini"                   # letters, digits, - or _
-# label = "atr:mini"              # default atr:<name>
+# name = "mhost"                   # letters, digits, - or _
+# label = "atr:mhost"              # default atr:<name>
 # The address of that worker's /status. On the hub's own host this is the
 # worker service on loopback. No token.
 # status_url = "http://127.0.0.1:7420/status"
@@ -305,8 +307,8 @@ bind = "127.0.0.1"
 #
 # Keep a repo, or a kind of work, on named workers. No entry = every worker.
 # [hub.allowed_workers]
-# "owner/my-repo" = ["mini", "m1"]
-# coding = ["mini"]               # coding, proof, research or review
+# "owner/my-repo" = ["mhost", "m1"]
+# coding = ["mhost"]               # coding, proof, research or review
 #
 # Who gets the end-wake of a review (review_labels): the GitHub login that
 # opened the pull request -> its Tincan agent. Anyone else: notify_agent.
@@ -349,13 +351,13 @@ bind = "127.0.0.1"
 # in on a host that also runs the hub.
 # [hub_report]
 # hub_url = "http://127.0.0.1:7421"   # the hub's address; on another machine its https://...ts.net address
-# worker = "mini"                     # this machine's [[worker]] name in hub.toml
+# worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
 #
 # Take the provider lists and the repo list from the hub (see above).
 # [shared_config]
 # hub_url = "http://127.0.0.1:7421"
-# worker = "mini"                 # also take this machine's labels from the hub
+# worker = "mhost"                 # also take this machine's labels from the hub
 # poll_interval = "60s"
 # ---------------------------------------------------------------------------
 

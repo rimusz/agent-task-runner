@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>atr hub</title>
 <style>
 :root {
@@ -46,20 +46,38 @@
   --accent: #3987e5;
 }
 *, *::before, *::after { box-sizing: border-box; }
-html, body { overflow-x: hidden; }
+html, body { overflow-x: clip; }
 body {
   margin: 0;
   background: var(--page);
   color: var(--ink);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: clamp(14px, 13.2px + .25vw, 16px)/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
   -webkit-text-size-adjust: 100%;
 }
 a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
 a:hover { text-decoration-color: var(--ink); }
-.page { max-width: 1320px; margin: 0 auto; padding: 16px 20px 48px; }
-.top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 0 12px; }
+/* Mobile first (#403): one fluid column, a content width cap on wide
+   screens, the notch kept clear, and breakpoints at 480 / 768 / 1100 / 1600. */
+.page {
+  --gutter: clamp(12px, 2.5vw, 24px);
+  max-width: 1320px; margin: 0 auto;
+  padding: 0 max(var(--gutter), env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left));
+}
+@media (min-width: 1600px) { .page { max-width: 1480px; } }
+/* The top bar holds the range picker (it drives the totals, the Done and
+   Failed tabs and usage), so it stays in view while the page scrolls. */
+.top {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  margin: 0 calc(-1 * var(--gutter)) 12px;
+  padding: max(8px, env(safe-area-inset-top)) var(--gutter) 8px;
+  position: sticky; top: 0; z-index: 5;
+  background: color-mix(in srgb, var(--page) 92%, transparent);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border-bottom: 1px solid var(--hairline);
+}
 .top h1 { font-size: 1.05rem; font-weight: 650; margin: 0; }
-.top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 auto; }
+.top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 12rem; min-width: 0; }
+.top .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-left: auto; }
 button.theme {
   font: inherit; font-size: .85rem; color: var(--ink-2);
   background: var(--surface); border: 1px solid var(--border); border-radius: 999px;
@@ -78,6 +96,9 @@ h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .muted { color: var(--muted); }
 .ink2 { color: var(--ink-2); }
 .small { font-size: .88rem; }
+/* Totals tiles: as many as fit; two by two on a phone, four in a row from
+   1100 px (the media rules below come after this one on purpose). */
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 12px 0 0; }
 
 /* Status is always an icon plus a word; colour never stands alone. */
 .mark {
@@ -107,28 +128,90 @@ h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
 .hero button.goto { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
 .hero button.goto:hover { text-decoration-color: var(--ink); }
 
-.machines { display: grid; grid-template-columns: 1fr; gap: 12px; }
-.machine {
-  display: grid;
-  grid-template-columns: minmax(220px, 0.9fr) minmax(300px, 1.15fr) minmax(340px, 1.45fr);
-  gap: 0; padding: 0;
-  border-left: 6px solid var(--muted);
-  overflow: hidden;
-}
+/* One column on a phone, as many ~440 px columns as fit on a wide screen;
+   an open card takes the whole row. */
+.machines { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr)); gap: 10px; align-items: start; }
+.machine.open { grid-column: 1 / -1; }
+/* A machine is one compact row (#403); the rest opens on a click. */
+.machine { padding: 0; border-left: 6px solid var(--muted); overflow: hidden; }
 .machine.ok { border-left-color: var(--good); }
 .machine.warn { border-left-color: var(--warning); }
 .machine.fail { border-left-color: var(--critical); }
 .machine.info { border-left-color: var(--accent); }
 .machine.muted { border-left-color: var(--muted); }
-.machine > div { padding: 14px 16px; min-width: 0; }
-.machine > div + div { border-left: 1px solid var(--hairline); }
-@media (max-width: 980px) {
-  .machine { grid-template-columns: 1fr; }
-  .machine > div + div { border-left: 0; border-top: 1px solid var(--hairline); }
+button.mtoggle {
+  font: inherit; color: inherit; background: none; border: 0; margin: 0;
+  width: 100%; text-align: left; cursor: pointer; padding: 11px 16px;
+  display: grid; grid-template-columns: 1em minmax(0, 1fr); gap: 2px 8px; align-items: baseline;
+  min-height: 44px;
 }
-.machine .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.machine .name { font-size: 1.15rem; font-weight: 700; overflow-wrap: anywhere; }
-.machine .sub { color: var(--ink-2); font-size: .86rem; margin: 2px 0 8px; overflow-wrap: anywhere; }
+button.mtoggle:hover { background: color-mix(in srgb, var(--ink) 3%, var(--surface)); }
+button.mtoggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mtoggle .chev { color: var(--muted); }
+.mtoggle .chev::before { content: "▸"; }
+.mtoggle[aria-expanded="true"] .chev::before { content: "▾"; }
+.mline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; min-width: 0; }
+.mline .name { font-size: 1.05rem; font-weight: 700; overflow-wrap: anywhere; }
+.mline .ver { color: var(--muted); font-size: .86rem; }
+.mline .badge { margin-left: 0; border: 1px solid var(--border); border-radius: 999px; padding: 0 8px 0 3px; }
+.mline2 { grid-column: 2; display: flex; flex-wrap: wrap; gap: 0 14px; color: var(--ink-2); font-size: .88rem; min-width: 0; }
+.mline2 .doing { flex: 1 1 14rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mline2 .capl { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mbody { display: grid; grid-template-columns: minmax(0, 1fr); border-top: 1px solid var(--hairline); }
+.mbody[hidden] { display: none; }
+.mbody > div { padding: 12px 16px 14px; min-width: 0; }
+.mbody > div + div { border-top: 1px solid var(--hairline); }
+@media (min-width: 768px) {
+  .mbody { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .mbody > div:nth-child(2) { border-top: 0; border-left: 1px solid var(--hairline); }
+  .mbody > div:nth-child(3) { grid-column: 1 / -1; }
+}
+@media (min-width: 1100px) {
+  .mbody { grid-template-columns: minmax(0, .9fr) minmax(0, 1.15fr) minmax(0, 1.45fr); }
+  .mbody > div:nth-child(3) { grid-column: auto; border-top: 0; border-left: 1px solid var(--hairline); }
+}
+/* Providers (#403): one row each, quota left in the middle, tokens and
+   savings on the right; details open in place. */
+.prows { display: grid; }
+.prow { border-top: 1px solid var(--hairline); border-left: 4px solid transparent; }
+.prow:first-child { border-top: 0; }
+.prow.warn { border-left-color: var(--warning); }
+.prow.fail { border-left-color: var(--critical); }
+button.ptoggle {
+  font: inherit; color: inherit; background: none; border: 0; margin: 0; width: 100%; text-align: left; cursor: pointer;
+  padding: 10px 16px 10px 12px; min-height: 44px;
+  display: grid; grid-template-columns: 1em minmax(0, 1fr); gap: 4px 10px; align-items: center;
+}
+button.ptoggle:hover { background: color-mix(in srgb, var(--ink) 3%, var(--surface)); }
+button.ptoggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ptoggle .chev { color: var(--muted); align-self: start; }
+.ptoggle .chev::before { content: "▸"; }
+.ptoggle[aria-expanded="true"] .chev::before { content: "▾"; }
+.ptoggle .pid, .ptoggle .pleft, .ptoggle .ptok { grid-column: 2; min-width: 0; }
+.pid { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.pid .pname { font-weight: 650; }
+.pid .pmodel { color: var(--muted); font-size: .86rem; overflow-wrap: anywhere; }
+.pid .badge { margin-left: 0; border: 1px solid var(--border); border-radius: 999px; padding: 0 8px 0 3px; }
+.pleft { display: grid; gap: 3px; font-size: .86rem; color: var(--ink-2); }
+.ltrack { display: block; height: 8px; border-radius: 4px; --fill: var(--good); background: color-mix(in srgb, var(--fill) 18%, var(--surface)); overflow: hidden; }
+.ltrack.warn { --fill: var(--warning); }
+.ltrack.fail { --fill: var(--critical); }
+.lfill { display: block; height: 100%; background: var(--fill); border-radius: 4px; min-width: 2px; }
+.ptok { display: flex; flex-wrap: wrap; gap: 0 12px; font-size: .88rem; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.ptok .saved b { color: var(--ink); }
+.pbody { padding: 0 16px 12px 40px; }
+.pbody[hidden] { display: none; }
+.pbody .meters .meter { margin-top: 8px; }
+.pday { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+@media (min-width: 768px) {
+  button.ptoggle { grid-template-columns: 1em minmax(10rem, 1fr) minmax(12rem, 1.4fr) minmax(10rem, auto); }
+  .ptoggle .pid { grid-column: 2; }
+  .ptoggle .pleft { grid-column: 3; }
+  .ptoggle .ptok { grid-column: 4; flex-direction: column; align-items: flex-end; text-align: right; }
+}
+.empty-card { padding: 14px 16px; color: var(--muted); }
+.usage > details { padding: 4px 16px 12px; border-top: 1px solid var(--hairline); margin: 0; }
+.machine .sub { color: var(--ink-2); font-size: .86rem; margin: 0 0 8px; overflow-wrap: anywhere; }
 .machine .note { color: var(--ink-2); font-size: .86rem; margin: 0 0 8px; overflow-wrap: anywhere; }
 .facts { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: .88rem; }
 .facts dt { color: var(--muted); }
@@ -191,7 +274,7 @@ summary:hover { color: var(--ink); }
 .work .scroll { overflow-x: auto; }
 .work table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 .work th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; white-space: nowrap; }
-.work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: anywhere; }
+.work td { padding: 8px 10px; border-top: 1px solid var(--hairline); vertical-align: top; overflow-wrap: break-word; }
 .work td.nowrap { white-space: nowrap; }
 .work tr.stuck td { background: color-mix(in srgb, var(--critical) 7%, var(--surface)); }
 .work .tag.stuck { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; font-size: .78rem; font-weight: 650; color: #fff; background: var(--critical); }
@@ -210,7 +293,7 @@ summary:hover { color: var(--ink); }
 .meter.ok { --fill: var(--accent); }
 .meter.warn { --fill: var(--warning); }
 .meter.fail { --fill: var(--critical); }
-@media (max-width: 560px) {
+@media (max-width: 480px) {
   .meter { grid-template-columns: 1fr auto; }
   .meter .track { grid-column: 1 / -1; grid-row: 2; }
   .gauge { grid-template-columns: 1fr auto; }
@@ -218,7 +301,32 @@ summary:hover { color: var(--ink); }
   .wtask { grid-template-columns: 1.3em minmax(0, 1fr); }
   .wtask .m { grid-column: 2; }
   .hero .headline { font-size: 1.35rem; }
-  .page { padding: 12px 12px 40px; }
+}
+/* Phones: KPI tiles two by two. */
+@media (max-width: 480px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .top .tools { margin-left: 0; width: 100%; }
+  .top .rangepick { flex: 1 1 auto; }
+  .top .rangepick select { flex: 1 1 auto; }
+  .top .rangepick #custom { width: 100%; }
+  .top .rangepick input[type="date"] { flex: 1 1 8rem; width: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+/* Below 600 px a Work row is a small block (label: value), not a
+   seven-column table. */
+@media (max-width: 600px) {
+  .work table, .work tbody, .work tr, .work td { display: block; }
+  .work thead { display: none; }
+  .work tr { padding: 8px 12px; border-top: 1px solid var(--hairline); }
+  .work tr:first-child { border-top: 0; }
+  .work td { border: 0; padding: 1px 0; }
+  .work td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); }
+  .work td.empty-cell { display: none; }
+  .work td.title { font-weight: 600; }
+  .work td.title::before { content: none; }
+  .work td.nowrap { white-space: normal; }
 }
 pre {
   white-space: pre-wrap; overflow-wrap: anywhere;
@@ -234,20 +342,23 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
 .seg button { font: inherit; font-size: .85rem; color: var(--ink-2); background: var(--surface); border: 0; padding: 4px 12px; min-height: 32px; cursor: pointer; }
 .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; font-weight: 650; }
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 12px 0 0; }
+/* Laptops and up: the KPI tiles stay in one row of four. */
+@media (min-width: 1100px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .kpi { padding: 10px 14px; }
 .kpi .k { color: var(--muted); font-size: .85rem; }
 .kpi .v { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .kpi .s { color: var(--ink-2); font-size: .82rem; }
-.usehead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
-.rangepick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; font-size: .88rem; color: var(--ink-2); }
-.rangepick select, .rangepick input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 8px; min-height: 32px; }
+.rangepick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .88rem; color: var(--ink-2); }
+.rangepick select, .rangepick input { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 4px 8px; min-height: 32px; min-width: 0; max-width: 100%; }
+.rangepick #custom { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; max-width: 100%; }
+.rangepick #custom[hidden] { display: none; }
+.rangepick input[type="date"] { width: 10.5rem; }
 .usage .chartbox { padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
 .chart { display: flex; align-items: flex-end; gap: 2px; height: 150px; border-bottom: 1px solid var(--hairline); }
 .chart .day { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column-reverse; cursor: default; }
 .chart .day i { display: block; width: 100%; }
 .chart .day:hover, .chart .day:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-.axis { display: flex; justify-content: space-between; color: var(--muted); font-size: .8rem; margin-top: 2px; }
+.axis { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; color: var(--muted); font-size: .8rem; margin-top: 2px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: .85rem; color: var(--ink-2); }
 .legend .sw, .pname .sw { display: inline-block; width: .8em; height: .8em; border-radius: 2px; margin-right: 5px; background: var(--c); }
 .usage table { width: 100%; border-collapse: collapse; font-size: .88rem; }
@@ -255,14 +366,19 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .usage td { padding: 4px 8px; border-top: 1px solid var(--hairline); font-variant-numeric: tabular-nums; }
 .usage .scroll { overflow-x: auto; }
 .phead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
-.prov .mini { display: flex; align-items: flex-end; gap: 1px; height: 22px; width: 90px; }
-.prov .mini i { flex: 1 1 0; background: var(--c); min-height: 1px; }
+.daybars { display: flex; align-items: flex-end; gap: 1px; height: 22px; width: 90px; }
+.daybars i { flex: 1 1 0; background: var(--c); min-height: 1px; }
 .prov .totals { color: var(--ink-2); font-size: .88rem; }
 .meter.stale { --fill: var(--warning); }
 .meter.stale .track { background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--warning) 25%, var(--surface)) 0 4px, var(--surface) 4px 8px); }
 .meter.stale .fill { opacity: .35; }
 .trend { color: var(--muted); font-size: .82rem; margin: 6px 0 0; }
 .meter .trend { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 0 8px; color: var(--ink-2); font-size: inherit; vertical-align: middle; }
+/* Touch screens and narrow windows: every control is at least 44 px tall. */
+@media (pointer: coarse), (max-width: 768px) {
+  button, select, input, summary, button.theme, .seg button, .work button, .work select, .rangepick select, .rangepick input { min-height: 44px; }
+  summary { padding: 0 4px; }
+}
 </style>
 </head>
 <body>
@@ -270,14 +386,25 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <div class="top">
     <h1>atr hub</h1>
     <span class="when" id="when">loading…</span>
+    <div class="tools">
+    <span class="rangepick" id="range">
+      <select id="period" aria-label="Range" title="Range for the totals, the Done and Failed tabs, and usage">
+        <option value="24h" selected>24 hours</option>
+        <option value="7d">7 days</option>
+        <option value="30d">30 days</option>
+        <option value="custom">Custom</option>
+      </select>
+      <span id="custom" hidden>
+        <input type="date" id="from" aria-label="From"> to <input type="date" id="to" aria-label="To">
+      </span>
+    </span>
     <button class="theme" id="theme" type="button" title="Switch between light and dark">Theme: auto</button>
+    </div>
   </div>
   <section class="card hero" id="hero" aria-live="polite">
     <span class="mark muted" aria-hidden="true">…</span>
     <div><p class="headline">Loading…</p></div>
   </section>
-
-  <section class="kpis" id="kpis" aria-label="Totals for the chosen range"></section>
 
   <h2>Work</h2>
   <section class="card work" id="tasks"></section>
@@ -285,22 +412,9 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <h2>Machines<span class="count" id="machines-count"></span></h2>
   <div class="machines" id="machines"></div>
 
-  <div class="usehead">
-    <h2>Usage by provider <span class="count muted" id="usage-range"></span></h2>
-    <span class="rangepick" id="range">
-      <select id="period" aria-label="Range" title="Range for the totals, usage, and the Done and Failed tabs">
-        <option value="24h">Last 24 hours</option>
-        <option value="7d" selected>Last 7 days</option>
-        <option value="30d">Last 30 days</option>
-        <option value="month">This month</option>
-        <option value="custom">Custom</option>
-      </select>
-      <span id="custom" hidden>
-        <input type="date" id="from" aria-label="From"> to <input type="date" id="to" aria-label="To">
-      </span>
-    </span>
-  </div>
-  <section class="card group meters usage" id="usage"></section>
+  <h2>Providers <span class="count muted" id="usage-range"></span></h2>
+  <section class="kpis" id="kpis" aria-label="Totals across providers for the chosen range"></section>
+  <section class="card group usage" id="usage"></section>
 
   <h2>Behind the scenes</h2>
   <section class="card" id="behind"></section>
@@ -352,7 +466,6 @@ function spark(h) {
   const top = Math.max(0.1, h.max_load || 0, ...h.load.map(p => p[1])) * 1.1;
   const y = v => (H - Math.min(v, top) / top * (H - 2) - 1).toFixed(1);
   const pts = a => a.map(p => x(p[0]) + "," + y(p[1])).join(" ");
-  const last = h.load[h.load.length - 1][1];
   let svg = '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" role="img" aria-label="Load per core over 24 hours">';
   if (h.memory && h.memory.length > 1) {
     const ym = v => (H - v / 100 * (H - 2) - 1).toFixed(1);
@@ -362,9 +475,10 @@ function spark(h) {
   }
   if (h.max_load > 0) svg += '<polyline class="gate" points="0,' + y(h.max_load) + " " + W + "," + y(h.max_load) + '"/>';
   svg += '<polyline class="line" points="' + pts(h.load) + '"/></svg>';
-  const mem = h.memory && h.memory.length ? Math.round(h.memory[h.memory.length - 1][1]) + "% memory free" : "";
-  return '<div class="spark">' + svg + '<div class="cap"><span>Load per core, 24 h' +
-    (h.max_load > 0 ? " (dashed: limit " + h.max_load + ")" : "") + " · now " + last + "</span><span>" + esc(mem) + "</span></div></div>";
+  // The figures now are on the gauges; the caption only says what the lines are.
+  return '<div class="spark">' + svg + '<div class="cap"><span>Load per core, last 24 hours' +
+    (h.max_load > 0 ? " (dashed: limit " + h.max_load + ")" : "") + "</span>" +
+    (h.memory && h.memory.length ? "<span>shaded: memory free</span>" : "") + "</div></div>";
 }
 
 function gauge(label, pct, lvl, fig, title, gatePct) {
@@ -400,51 +514,98 @@ function slotPips(slots) {
   }).join("") + "</div>";
 }
 
-function machine(w) {
-  const hb = w.heartbeat;
-  const push = w.push_heartbeat;
-  const pull = w.status_read;
-  const subParts = [
-    w.hardware || "",
-    w.window ? ("daytime " + w.window) : "",
-    w.drain ? "draining" : "",
-  ].filter(Boolean);
-  let hbHtml = "never";
+// BEGIN machine helpers (pure; tested under node by src/hub/dash/tests.rs)
+// A machine is one compact row (#403): name, one state, atr version, what it
+// is doing, one capacity line, and a badge only when something is off. The
+// rest opens on a click; open cards are kept on this device by name.
+// States in which a machine is expected to answer: a late heartbeat matters
+// only there (down says so itself; resting and off are not problems).
+const ANSWERS = ["up", "busy", "draining", "paused", "attention", "limited"];
+function machineWarnings(w) {
+  const out = [];
+  const c = w.compute || {};
+  const bad = l => l === "warn" || l === "fail";
+  if (w.version_behind) out.push({level: "warn", text: "atr behind the hub"});
+  if (w.push_heartbeat && w.push_heartbeat.stale && ANSWERS.includes(w.state)) out.push({level: "warn", text: "heartbeat late"});
+  if (w.lists && w.lists.level === "warn") out.push({level: "warn", text: "lists differ from the hub"});
+  if (bad(c.load_level)) out.push({level: c.load_level, text: "heavy load"});
+  if (bad(c.mem_level)) out.push({level: c.mem_level, text: "low memory"});
+  return out;
+}
+// What it is doing now: its first running task, else its own word.
+function machineDoing(w) {
+  const run = w.running || [];
+  if (run.length) {
+    const r = run[0], more = Math.max(0, (w.running_total || run.length) - 1);
+    return "working on " + [r.what, r.title].filter(Boolean).join(": ") + (more ? " and " + more + " more" : "");
+  }
+  // Up with no task listed: the hub's own word ("idle", or "working" when it
+  // has a lane handed over that has not started yet).
+  if (w.state === "up") return w.note || "idle";
+  return w.note || String(w.word || "").toLowerCase();
+}
+// "load 16% · 21.0 GB free · slots 1/2": live numbers only.
+function machineCapacity(w) {
+  const c = w.compute, parts = [];
+  if (c && c.load_pct != null) parts.push("load " + c.load_pct + "%");
+  if (c && c.mem_avail_mb != null) parts.push((c.mem_avail_mb / 1024).toFixed(1) + " GB free");
+  const s = w.slots;
+  if (s && !s.last_known) {
+    const total = (s.rows || []).find(r => r.name === "total");
+    if (total) parts.push("slots " + total.used + "/" + total.max);
+    else if (s.text) parts.push(s.text);
+  }
+  return parts.join(" · ");
+}
+// Down or failing first, then anything with a badge, then the rest; the
+// hub's order otherwise.
+function machineRank(w) {
+  if (w.level === "fail") return 0;
+  if (w.level === "warn" || machineWarnings(w).length) return 1;
+  return 2;
+}
+function orderMachines(list) {
+  return (list || []).map((w, i) => [machineRank(w), i, w]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
+}
+// The open names after a click on `name`, sorted so the saved list is stable.
+function toggled(open, name) {
+  const s = new Set(open || []);
+  if (s.has(name)) s.delete(name); else s.add(name);
+  return [...s].sort();
+}
+// END machine helpers
+
+let openMachines = [];
+try { openMachines = JSON.parse(localStorage.getItem("atr-hub-open-machines") || "[]").map(String); } catch (e) {}
+
+function heartbeatHtml(w) {
+  const hb = w.heartbeat, push = w.push_heartbeat;
   if (push) {
-    hbHtml = '<span title="' + esc(push.at) + '">' + esc(push.text) + '</span> <span class="muted">(push)</span>' +
-      ((w.state === "down" || push.stale) ? ' · <span class="muted">' + esc(push.at) + "</span>" : "") +
-      (push.stale ? '<span class="badge">' + mark("warn") + "stale</span>" : "");
-  } else if (hb) {
-    hbHtml = '<span title="' + esc(hb.at) + '">' + esc(hb.text) + "</span>";
+    return '<span title="' + esc(push.at) + '">' + esc(push.text) + '</span> <span class="muted">(push)</span>' +
+      ((w.state === "down" || push.stale) ? ' · <span class="muted">' + esc(push.at) + "</span>" : "");
   }
-  let readHtml = push ? "never since hub restart" : "never";
-  if (pull) {
-    readHtml = '<span title="' + esc(pull.at) + '">' + esc(pull.text) + "</span>";
-  }
-  const verHtml = esc(w.version || "") +
-    (w.version_behind ? '<span class="badge">' + mark("warn") + "behind hub</span>" : "");
+  return hb ? '<span title="' + esc(hb.at) + '">' + esc(hb.text) + "</span>" : "never";
+}
+
+function machineBody(w) {
+  const push = w.push_heartbeat, pull = w.status_read;
+  const subParts = [w.hardware || "", w.window ? ("daytime " + w.window) : "", w.drain ? "draining" : ""].filter(Boolean);
+  const readHtml = pull ? '<span title="' + esc(pull.at) + '">' + esc(pull.text) + "</span>" : (push ? "never since hub restart" : "never");
   const ident = "<div>" +
-    '<div class="head"><span class="name">' + esc(w.name) + "</span>" +
-    '<span class="state">' + mark(w.level) + esc(w.word) + "</span></div>" +
     (subParts.length ? '<div class="sub">' + esc(subParts.join(" · ")) + "</div>" : "") +
     (w.state !== "up" && w.note ? '<div class="note">' + esc(w.note) + "</div>" : "") +
     '<dl class="facts">' +
-    "<dt>Heartbeat</dt><dd>" + hbHtml + "</dd>" +
+    "<dt>Heartbeat</dt><dd>" + heartbeatHtml(w) + "</dd>" +
     "<dt>/status read</dt><dd>" + readHtml + "</dd>" +
-    (w.version ? "<dt>atr</dt><dd>" + verHtml + "</dd>" : "") +
     (w.capabilities ? "<dt>Can test</dt><dd>" + esc(w.capabilities) + "</dd>" : "") +
     (w.disk ? "<dt>Disk</dt><dd>" + esc(w.disk) + "</dd>" : "") +
-    (w.lists ? "<dt>Shared lists</dt><dd>" + (w.lists.level === "warn" ? '<span class="state">' + mark("warn") + "</span> " : "") + esc(w.lists.text) + "</dd>" : "") +
+    (w.lists ? "<dt>Shared lists</dt><dd>" + esc(w.lists.text) + "</dd>" : "") +
     "</dl>" + spark(w.history) +
     (w.error && w.state === "down" ? '<div class="down-err">' + mark("fail") + "<span>" + esc(w.error) + "</span></div>" : "") +
     details("machine/" + w.name, "Details",
       kv((push ? [["Last push heartbeat", push.at]] : [])
         .concat(pull ? [["Last /status read", pull.at]] : [])
-        .concat(!push && !pull && hb ? [["Last heartbeat at", hb.at]] : [])
-        .concat(((w.slots && w.slots.rows) || []).map(r => [
-          "Slots for " + r.name,
-          (w.slots && w.slots.last_known) ? ("last known max " + r.max) : (r.free + " of " + r.max + " free"),
-        ]))
+        .concat(!push && !pull && w.heartbeat ? [["Last heartbeat at", w.heartbeat.at]] : [])
         .concat(w.details || []))) +
     "</div>";
 
@@ -453,60 +614,64 @@ function machine(w) {
   if (c) {
     const loadPct = Math.round((Number(c.load_per_core) || 0) * 100);
     const gatePct = (Number(c.max_load) > 0 && Number(c.max_load) <= 1) ? Number(c.max_load) * 100 : 0;
-    capBody += gauge("Load", loadPct, c.load_level, c.load_text || w.cpu || "", "", gatePct);
+    capBody += gauge("Load", loadPct, c.load_level, c.load_text || w.cpu || "",
+      Number(c.max_load) > 0 ? "dashed line: the load gate, " + Number(c.max_load).toFixed(2) + " per core" : "", gatePct);
     if (c.mem_used_pct != null) {
       capBody += gauge("Memory", c.mem_used_pct, c.mem_level, c.mem_text || w.memory || "", c.mem_note || "", 0);
     }
-    const notes = [
-      c.mem_note || "",
-      Number(c.max_load) > 0 ? ("load gate " + Number(c.max_load).toFixed(2) + "/core") : "",
-    ].filter(Boolean);
-    if (notes.length) {
-      capBody += '<div class="cap-note">' + esc(notes.join(" · ")) + "</div>";
-    }
+    if (c.mem_note) capBody += '<div class="cap-note">' + esc(c.mem_note) + "</div>";
   } else {
     capBody += '<div class="cap-note">' +
-      ((w.slots && w.slots.last_known) ? "No live numbers: last known slot sizes below." : "No live numbers.") +
-      "</div>";
+      ((w.slots && w.slots.last_known) ? "No live numbers: last known slot sizes below." : "No live numbers.") + "</div>";
   }
   const cap = '<div><div class="col-title">Capacity</div>' + capBody + slotPips(w.slots) + "</div>";
 
   const run = w.running || [];
   const more = (w.running_total || 0) - run.length;
-  const idleWord = w.state === "down" ? "unreachable" : w.state === "resting" ? "off hours" : w.state === "off" ? "turned off" : "idle";
   const nowHtml = run.length
     ? run.map(r => {
         const meta = [r.what, r.provider, r.class, r.since].filter(Boolean).join(" · ");
         return '<div class="livebox"><div class="lhead">' + mark("info") + "<span>" +
           (r.url ? link({url: r.url, text: r.title}) : esc(r.title)) + "</span></div>" +
           (meta ? '<div class="lmeta">' + esc(meta) + "</div>" : "") +
-          (r.progress ? '<div class="lmeta">' + esc(r.progress) + "</div>" : "") +
-          "</div>";
+          (r.progress ? '<div class="lmeta">' + esc(r.progress) + "</div>" : "") + "</div>";
       }).join("") + (more > 0 ? '<div class="small muted" style="margin-bottom:8px">and ' + more + " more running</div>" : "")
-    : '<div class="ink2 small" style="margin-bottom:10px">' + esc(idleWord) + "</div>";
-
+    : "";
   const recent = w.recent || [];
   const recentHtml = recent.length
     ? recent.map(t => {
         const title = t.url ? link({url: t.url, text: t.title}) : esc(t.title);
         const right = [t.provider, t.when].filter(Boolean).join(" · ");
-        const sub = [
-          t.what ? esc(t.what) : "",
-          t.pr_url ? link({url: t.pr_url, text: t.pr_text || "PR"}) : "",
-          t.why ? esc(t.why) : "",
-        ].filter(Boolean).join(" · ");
+        const sub = [t.what ? esc(t.what) : "", t.pr_url ? link({url: t.pr_url, text: t.pr_text || "PR"}) : "", t.why ? esc(t.why) : ""].filter(Boolean).join(" · ");
         return '<div class="wtask">' + mark(t.level) +
           '<span class="t" title="' + esc(t.title) + '">' + title + "</span>" +
           '<span class="m">' + esc(right) + "</span>" +
-          (sub ? '<span class="why' + (t.level === "fail" ? " fail" : "") + '">' + sub + "</span>" : "") +
-          "</div>";
+          (sub ? '<span class="why' + (t.level === "fail" ? " fail" : "") + '">' + sub + "</span>" : "") + "</div>";
       }).join("")
-    : '<div class="muted small">No recent finished tasks.</div>';
-
-  const work = '<div><div class="col-title">Now</div>' + nowHtml +
+    : '<div class="muted small">Nothing finished recently.</div>';
+  const work = "<div>" + (run.length ? '<div class="col-title">Now</div>' + nowHtml : "") +
     '<div class="col-title">Recent</div>' + recentHtml + "</div>";
-  const lvl = w.level === "ok" || w.level === "warn" || w.level === "fail" || w.level === "info" ? w.level : "muted";
-  return '<section class="card machine ' + lvl + '">' + ident + cap + work + "</section>";
+  return ident + cap + work;
+}
+
+function machine(w, i) {
+  const open = openMachines.includes(w.name);
+  const warns = machineWarnings(w);
+  const capLine = machineCapacity(w);
+  const lvl = ["ok", "warn", "fail", "info"].includes(w.level) ? w.level : "muted";
+  const id = "mbody-" + i;
+  return '<section class="card machine ' + lvl + (open ? " open" : "") + '">' +
+    '<button type="button" class="mtoggle" data-machine="' + esc(w.name) + '" aria-expanded="' + open + '" aria-controls="' + id + '">' +
+    '<span class="chev" aria-hidden="true"></span>' +
+    '<span class="mline"><span class="name">' + esc(w.name) + "</span>" +
+    '<span class="state">' + mark(w.level) + esc(w.word) + "</span>" +
+    (w.version ? '<span class="ver">atr ' + esc(w.version) + "</span>" : "") +
+    warns.map(x => '<span class="badge">' + mark(x.level) + esc(x.text) + "</span>").join("") + "</span>" +
+    '<span class="mline2"><span class="doing">' + esc(machineDoing(w)) + "</span>" +
+    (capLine ? '<span class="capl">' + esc(capLine) + "</span>" : "") + "</span>" +
+    "</button>" +
+    '<div class="mbody" id="' + id + '"' + (open ? "" : " hidden") + ">" + machineBody(w) + "</div>" +
+    "</section>";
 }
 
 // A problem line that has rows behind it (#365) is a button that opens the
@@ -554,8 +719,10 @@ function matches(r, f) {
     (!f.provider || providerName(r) === f.provider) &&
     (!f.repo || r.repo === f.repo);
 }
+// Stuck rows first (#403), the hub's order otherwise.
 function workRows(t, st) {
-  return (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
+  const rows = (tabGroup(t, st.tab, st.days).rows || []).filter(r => matches(r, st));
+  return rows.filter(r => r.stuck).concat(rows.filter(r => !r.stuck));
 }
 // The page opens on Running, or, when nothing runs, on the tab that holds the
 // rows of the first headline problem that has any (#365).
@@ -582,16 +749,21 @@ function select(field, label, values, cur) {
     values.map(v => '<option value="' + esc(v) + '"' + (v === cur ? " selected" : "") + ">" + esc(v) + "</option>").join("") +
     "</select>";
 }
-function workRow(r) {
+// One row; below 600 px each cell shows its column name (`data-label`).
+function workRow(r, when) {
   const links = (r.links || []).map(link).join(" · ");
   const stuck = r.stuck ? '<span class="tag stuck" title="' + esc(r.stuck) + '">stuck</span>' : "";
-  return "<tr" + (r.stuck ? ' class="stuck"' : "") + "><td>" + esc(r.machine || "–") + "</td>" +
-    '<td class="nowrap">' + (r.what ? esc(r.what) : "") + (links ? '<div class="small">' + links + "</div>" : "") + "</td>" +
-    "<td>" + esc(r.title) + "</td>" +
-    "<td>" + esc(r.provider || "–") + "</td>" +
-    "<td>" + esc(r.class || "–") + "</td>" +
-    '<td class="nowrap">' + esc(r.since || "") + "</td>" +
-    "<td>" + stuck + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
+  const cell = (label, v, cls) => v
+    ? '<td data-label="' + esc(label) + '"' + (cls ? ' class="' + cls + '"' : "") + ">" + v + "</td>"
+    : '<td class="empty-cell' + (cls ? " " + cls : "") + '">–</td>';
+  return "<tr" + (r.stuck ? ' class="stuck"' : "") + ">" +
+    cell("Machine", esc(r.machine || "")) +
+    cell("Task", (r.what ? esc(r.what) : "") + (links ? '<div class="small">' + links + "</div>" : ""), "nowrap") +
+    '<td class="title" data-label="Title">' + esc(r.title) + "</td>" +
+    cell("Provider", esc(r.provider || "")) +
+    cell("Class", esc(r.class || "")) +
+    cell(when, esc(r.since || ""), "nowrap") +
+    '<td data-label="Reason">' + stuck + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
 }
 function tasks(t) {
   const tabs = TABS.map(([key, title]) => {
@@ -604,6 +776,7 @@ function tasks(t) {
   const rows = workRows(t, work);
   const hidden = (g.total || 0) - (g.rows || []).length;
   const none = emptyText(t, work.tab, work.days);
+  const whenHead = work.tab === "failed" ? "Failed" : work.tab === "done" ? "Finished" : work.tab === "running" ? "For" : "Waiting";
   return '<div class="bar"><div class="tabs" role="tablist">' + tabs + "</div>" +
     '<div class="filters">' +
     select("machine", "All machines", filterValues(t, "machine"), work.machine) +
@@ -611,36 +784,48 @@ function tasks(t) {
     select("repo", "All repos", filterValues(t, "repo"), work.repo) + "</div></div>" +
     (rows.length
       ? '<div class="scroll"><table><thead><tr><th>Machine</th><th>Task</th><th>Title</th><th>Provider</th><th>Class</th><th>' +
-        esc(work.tab === "failed" ? "Failed" : work.tab === "done" ? "Finished" : work.tab === "running" ? "For" : "Waiting") +
-        "</th><th>Reason</th></tr></thead><tbody>" + rows.map(workRow).join("") + "</tbody></table></div>"
+        esc(whenHead) + "</th><th>Reason</th></tr></thead><tbody>" + rows.map(r => workRow(r, whenHead)).join("") + "</tbody></table></div>"
       : '<div class="empty">' + esc(none) + "</div>") +
     (hidden > 0 ? '<div class="more">and ' + hidden + (work.tab === "done" ? " more that finished earlier in this range" : " more") + "</div>" : "");
 }
 
 // BEGIN usage helpers (pure; tested under node by src/hub/dash/tests.rs)
 const PALETTE = ["#2a78d6", "#e08a1e", "#1aa37a", "#9a5bd1", "#d03b6e", "#5f6b7a", "#b0a21b", "#2aa5b8"];
-function cellTokens(c) {
-  return (c.input || 0) + (c.cached || 0) + (c.cache_write || 0) + (c.output || 0);
+// Everything read, by the provider kind's rule (as `usage::prompt_tokens`):
+// a codex input already holds its cache writes, other kinds add them.
+function readTokens(c, kind) {
+  const r = (c.input || 0) + (c.cached || 0);
+  return kind === "codex" ? r : r + (c.cache_write || 0);
 }
+// Read plus written: the height of a bar in the tokens chart.
+function cellTokens(c, kind) { return readTokens(c, kind) + (c.output || 0); }
 // Cached tokens over everything read: null when nothing was read.
-function cacheHit(c) {
-  const all = (c.input || 0) + (c.cached || 0) + (c.cache_write || 0);
+function cacheHit(c, kind) {
+  const all = readTokens(c, kind);
   return all > 0 ? Math.round(100 * (c.cached || 0) / all) : null;
 }
-function addCells(list) {
+// Cells of one provider (`kind`) added up; `read` and `tokens` by its rule.
+function addCells(list, kind) {
   const t = {runs: 0, successes: 0, input: 0, cached: 0, cache_write: 0, output: 0, cost_usd: null};
   list.forEach(c => {
     ["runs", "successes", "input", "cached", "cache_write", "output"].forEach(k => { t[k] += c[k] || 0; });
     if (c.cost_usd != null) t.cost_usd = (t.cost_usd || 0) + c.cost_usd;
   });
-  t.tokens = cellTokens(t);
+  t.read = readTokens(t, kind);
+  t.tokens = cellTokens(t, kind);
   return t;
 }
 // The last n cells of a by_day list (the list ends today).
 function lastDays(list, n) { return (list || []).slice(-n); }
-function providerTotals(p, n) { return addCells(lastDays(p.by_day, n)); }
+function providerTotals(p, n) { return addCells(lastDays(p.by_day, n), p.kind); }
+// Every provider added up; `read` and `tokens` are each provider's own,
+// summed (merged fields have no kind).
 function historyTotals(h, n) {
-  return addCells(((h && h.providers) || []).flatMap(p => lastDays(p.by_day, n)));
+  const per = ((h && h.providers) || []).map(p => providerTotals(p, n));
+  const t = addCells(per, "");
+  t.read = per.reduce((a, x) => a + x.read, 0);
+  t.tokens = per.reduce((a, x) => a + x.tokens, 0);
+  return t;
 }
 // One entry per day in the range, with each provider's cell for that day.
 function dailySeries(h, n) {
@@ -649,8 +834,8 @@ function dailySeries(h, n) {
   const total = ((h && h.days) || []).length;
   return days.map((day, i) => {
     const at = total - days.length + i;
-    const cells = provs.map(p => ({name: p.name, cell: (p.by_day || [])[at] || {}}));
-    return {day, cells, tokens: cells.reduce((a, c) => a + cellTokens(c.cell), 0)};
+    const cells = provs.map(p => ({name: p.name, kind: p.kind, cell: (p.by_day || [])[at] || {}}));
+    return {day, cells, tokens: cells.reduce((a, c) => a + cellTokens(c.cell, c.kind), 0)};
   });
 }
 function fmtTok(n) {
@@ -669,42 +854,74 @@ function isHourly(h) { return !!(h && h.unit === "hour"); }
 function bucketLabel(h, key) {
   return isHourly(h) ? String(key).slice(0, 10) + " " + String(key).slice(11, 16) + " UTC" : String(key);
 }
-// What a KPI says about the range: "24 h", "7 d", "this month", "14 d".
+// What a KPI says about the range: "24 h", "7 d", "14 d".
 function rangeShort(h) {
   const p = h && h.period;
   if (p === "24h") return "24 h";
-  if (p === "month") return "this month";
   return bucketCount(h) + " d";
+}
+// Providers (#403): "5 hours" -> "5h"; a per-machine bar keeps its machine.
+function windowShort(label) {
+  const [base, machine] = String(label || "").split(" · ");
+  const w = ({"5 hours": "5h", "7 days": "7d", "24 hours": "24h", "30 days": "30d"})[base] || base;
+  return machine ? w + " (" + machine + ")" : w;
+}
+// What is LEFT of a provider's quota: the tightest window fills the bar.
+function leftSummary(p, bars) {
+  const live = (bars || []).filter(b => !b.stale);
+  const limited = p && (p.state === "limited" || p.state === "cooling");
+  if (limited) {
+    return {pct: 0, level: "fail", text: (p.state === "cooling" ? "cooling down" : "quota reached") + (p.resets ? " · " + p.resets : "")};
+  }
+  if (!live.length) {
+    const old = (bars || []).length ? " (last read is old)" : "";
+    return {pct: null, level: "muted", text: "usage left: not reported" + old};
+  }
+  const left = live.map(b => ({w: windowShort(b.label), left: Math.max(0, 100 - (Number(b.pct) || 0)), resets: b.resets}));
+  const tight = left.reduce((a, b) => (b.left < a.left ? b : a));
+  const level = tight.left <= 10 ? "fail" : tight.left <= 30 ? "warn" : "ok";
+  return {pct: tight.left, level, text: left.map(x => x.w + ": " + x.left + "% left").join(" · ") + (tight.resets ? " · " + tight.resets : "")};
+}
+// Limited or cooling first, then the hub's order.
+function orderProviders(list) {
+  const rank = s => ({cooling: 0, limited: 1, degraded: 2, ready: 3})[s] ?? 4;
+  return (list || []).map((p, i) => [rank(p.state), i, p]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
+}
+function fmtUsd(v) {
+  if (v == null) return "–";
+  const n = Number(v) || 0;
+  return n >= 100 ? "$" + Math.round(n).toLocaleString("en-US") : "$" + n.toFixed(2);
 }
 // END usage helpers
 
 function kpi(k, v, s) {
   return '<div class="card kpi"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div><div class="s">' + esc(s) + "</div></div>";
 }
+// The Providers totals (#403): every provider in the range, once.
 function kpis(h, n) {
-  const r = rangeShort(h);
-  if (!hasHistory(h)) return kpi("Tokens · " + r, "–", "no history yet") + kpi("Cost · " + r, "–", "no history yet");
-  const t = historyTotals(h, n);
-  const hit = cacheHit(t);
-  return kpi("Tokens · " + r, fmtTok(t.tokens), fmtTok(t.output) + " out") +
-    kpi("Cost · " + r, t.cost_usd == null ? "–" : fmtCost(t.cost_usd), t.cost_usd == null ? "no cost reported" : "where a provider reports it") +
-    kpi("Runs · " + r, String(t.runs), t.successes + " succeeded") +
-    kpi("Cache hit", hit == null ? "–" : hit + "%", "cached ÷ input read");
+  if (!hasHistory(h)) return "";
+  const t = h.totals || historyTotals(h, n);
+  const read = t.read != null ? t.read : historyTotals(h, n).read;
+  const hit = t.hit_pct != null ? t.hit_pct : (read > 0 ? Math.round(100 * (t.cached || 0) / read) : null);
+  return kpi("Tokens in", fmtTok(read), (t.runs || 0) + " runs") +
+    kpi("Served from cache", hit == null ? "–" : hit + "%", fmtTok(t.cached) + " cached") +
+    kpi("Tokens out", fmtTok(t.output), (t.successes || 0) + " runs succeeded") +
+    kpi("Saved by caching", fmtUsd(t.saved_usd), t.saved_usd == null ? "no cost reported" : "where a provider reports cost");
 }
 function colorOf(h, name) {
   const i = ((h && h.providers) || []).findIndex(p => p.name === name);
   return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
 }
 function dayTitle(h, d) {
-  return bucketLabel(h, d.day) + "\n" + d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
-    c.name + ": " + fmtTok((c.cell.input || 0) + (c.cell.cached || 0) + (c.cell.cache_write || 0)) + " in, " + fmtTok(c.cell.output) + " out, " + (c.cell.runs || 0) + " runs").join("\n");
+  return bucketLabel(h, d.day) + "\n" + d.cells.filter(c => cellTokens(c.cell, c.kind) || c.cell.runs).map(c =>
+    c.name + ": " + fmtTok(readTokens(c.cell, c.kind)) + " in, " + fmtTok(c.cell.output) + " out, " + (c.cell.runs || 0) + " runs").join("\n");
 }
 function chart(h, n) {
   const series = dailySeries(h, n);
   const max = Math.max(1, ...series.map(d => d.tokens));
   const bars = series.map(d => '<div class="day" tabindex="0" title="' + esc(dayTitle(h, d)) + '" aria-label="' + esc(dayTitle(h, d).replace(/\n/g, "; ")) + '">' +
     d.cells.map(c => {
-      const t = cellTokens(c.cell);
+      const t = cellTokens(c.cell, c.kind);
       return t ? '<i style="height:' + (100 * t / max).toFixed(2) + '%;background:' + colorOf(h, c.name) + '"></i>' : "";
     }).join("") + "</div>").join("");
   const first = series[0] ? bucketLabel(h, series[0].day) : "", last = series.length ? bucketLabel(h, series[series.length - 1].day) : "";
@@ -717,17 +934,17 @@ function chart(h, n) {
 function tableView(h, n) {
   const series = dailySeries(h, n).slice().reverse();
   return '<div class="scroll"><table><thead><tr><th>' + (isHourly(h) ? "Hour" : "Day") + "</th><th>Provider</th><th>Runs</th><th>In</th><th>Out</th><th>Cached</th></tr></thead><tbody>" +
-    series.flatMap(d => d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
-      "<tr><td>" + esc(bucketLabel(h, d.day)) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok((c.cell.input || 0) + (c.cell.cache_write || 0)) +
+    series.flatMap(d => d.cells.filter(c => cellTokens(c.cell, c.kind) || c.cell.runs).map(c =>
+      "<tr><td>" + esc(bucketLabel(h, d.day)) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok(readTokens(c.cell, c.kind)) +
       "</td><td>" + fmtTok(c.cell.output) + "</td><td>" + fmtTok(c.cell.cached) + "</td></tr>")).join("") +
     "</tbody></table></div>";
 }
 let usageView = "chart";
-function miniBars(h, p) {
+function dayBars(h, p) {
   const days = (p.by_day || []).slice(-92);
-  const max = Math.max(1, ...days.map(cellTokens));
-  return '<span class="mini" style="--c:' + colorOf(h, p.name) + '" title="' + esc("Tokens per " + (isHourly(h) ? "hour" : "day") + ", " + (h.label || "")) + '">' +
-    days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c) / max).toFixed(1) + '%"></i>').join("") + "</span>";
+  const max = Math.max(1, ...days.map(c => cellTokens(c, p.kind)));
+  return '<span class="daybars" style="--c:' + colorOf(h, p.name) + '" title="' + esc("Tokens per " + (isHourly(h) ? "hour" : "day") + ", " + (h.label || "")) + '">' +
+    days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c, p.kind) / max).toFixed(1) + '%"></i>').join("") + "</span>";
 }
 function trend(t) {
   if (!t || !(t.points || []).length || t.to <= t.from) return "";
@@ -752,40 +969,69 @@ function meters(p) {
     ((b.machines || []).length > 1 ? "<span>same on " + esc(b.machines.join(", ")) + "</span>" : "") +
     "</span></div>").join("");
 }
-function usage(u, h, n) {
-  const rows = u.rows || [];
-  const hist = (h && h.providers) || [];
-  let out = "";
-  if (hasHistory(h)) {
-    out += '<div class="chartbox"><div class="phead"><span class="pname">Tokens per ' + (isHourly(h) ? "hour" : "day") + "</span>" +
-      '<span class="seg" style="margin-left:auto"><button type="button" data-view="chart" aria-pressed="' + (usageView === "chart") + '">Chart</button>' +
-      '<button type="button" data-view="table" aria-pressed="' + (usageView === "table") + '">Table</button></span></div>' +
-      (usageView === "table" ? tableView(h, n) : chart(h, n)) + "</div>";
-  } else {
-    out += '<div class="empty">' + (isHourly(h) ? "No tokens used in the last 24 hours, or no machine reports hourly data yet." : "No token history in this range.") + "</div>";
+let openProviders = [];
+try { openProviders = JSON.parse(localStorage.getItem("atr-hub-open-providers") || "[]").map(String); } catch (e) {}
+function providerRow(h, u, sum, hp, i) {
+  const name = sum.name;
+  const bars = ((u.rows || []).find(r => r.provider === name) || {}).bars || [];
+  const t = hp && hp.totals;
+  const left = leftSummary(sum, bars);
+  const open = openProviders.includes(name);
+  const id = "pbody-" + i;
+  const why = (u.no_numbers_why || {})[name];
+  const model = (sum.models || []).join(", ");
+  const badge = sum.state && sum.state !== "ready"
+    ? '<span class="badge">' + mark(sum.level) + esc(sum.word + (sum.where ? " on " + sum.where.join(", ") : "")) + "</span>" : "";
+  const fill = left.pct == null ? "" :
+    '<span class="ltrack ' + left.level + '"><span class="lfill" style="width:' + Math.max(0, Math.min(100, left.pct)) + '%"></span></span>';
+  const tok = t
+    ? '<span class="ptok"><span>' + fmtTok(t.read) + " in" + (t.hit_pct == null ? "" : " · " + t.hit_pct + "% cached") + "</span>" +
+      '<span class="saved">' + (t.saved_usd == null ? '<span class="muted">saved –</span>' : "saved <b>" + esc(fmtUsd(t.saved_usd)) + "</b>") + "</span></span>"
+    : '<span class="ptok muted">no runs in this range</span>';
+  const kvs = [];
+  if (!bars.length) kvs.push(["Usage left", "not reported" + (sum.state === "limited" || sum.state === "cooling" ? " (quota hit)" : "") + (why ? ": " + why : "")]);
+  kvs.push(["Running", sum.max != null ? sum.inflight + " / " + sum.max : String(sum.inflight || 0)]);
+  if (t) {
+    kvs.push(["Tokens in / cached / out", fmtTok(t.read) + " / " + fmtTok(t.cached) + " / " + fmtTok(t.output)]);
+    kvs.push(["Runs", t.runs + " (" + t.successes + " succeeded)"]);
+    kvs.push(["Cost", fmtCost(t.cost_usd)]);
   }
-  if (h && h.error) out += '<div class="more">' + esc("Range not understood (" + h.error + "); showing " + (h.label || "the last 30 days")) + ".</div>";
-  const seen = new Set();
-  const why = u.no_numbers_why || {};
-  const row = (name, p) => {
-    seen.add(name);
-    const hp = hist.find(x => x.name === name);
-    const t = hp ? providerTotals(hp, n) : null;
-    const hit = t ? cacheHit(t) : null;
-    return '<div class="prov"><div class="phead"><span class="pname">' +
-      (hp ? '<span class="sw" style="--c:' + colorOf(h, name) + '"></span>' : "") + esc(name) + "</span>" +
-      (hp ? miniBars(h, hp) : "") +
-      (t ? '<span class="totals">' + t.runs + " runs · " + fmtTok(t.input + t.cached + t.cache_write) + " in · " + fmtTok(t.output) + " out" +
-        (hit == null ? "" : " · " + hit + "% cache hit") + " · " + esc(fmtCost(t.cost_usd)) + "</span>" : "") + "</div>" +
-      (p && p.note ? '<div class="small ink2">' + esc(p.note) + "</div>" : "") +
-      (p ? meters(p) : "") +
-      (!p || !(p.bars || []).length ? '<div class="small muted">No quota meter: ' + esc(why[name] || "this provider reports no usage numbers") + ".</div>" : "") +
-      "</div>";
-  };
-  rows.forEach(p => { out += row(p.provider, p); });
-  (u.no_numbers || []).forEach(name => { if (!seen.has(name)) out += row(name, null); });
-  hist.forEach(hp => { if (!seen.has(hp.name)) out += row(hp.name, null); });
-  if (!rows.length && !hist.length) out += '<div class="empty">No machine reports usage numbers yet.</div>';
+  if ((sum.classes || []).length) kvs.push(["Class order", sum.classes.join(", ")]);
+  if ((sum.machines || []).length > 1 || model) {
+    kvs.push(["On", (sum.machines || []).map(m => m.name + ": " + m.state + (m.model ? " (" + m.model + ")" : "")).join(" · ")]);
+  }
+  return '<section class="prow ' + esc(sum.level || "muted") + (open ? " open" : "") + '">' +
+    '<button type="button" class="ptoggle" data-provider="' + esc(name) + '" aria-expanded="' + open + '" aria-controls="' + id + '">' +
+    '<span class="chev" aria-hidden="true"></span>' +
+    '<span class="pid"><span class="pname">' + (hp ? '<span class="sw" style="--c:' + colorOf(h, name) + '"></span>' : "") + esc(name) + "</span>" +
+    (model ? '<span class="pmodel">' + esc(model) + "</span>" : "") + badge + "</span>" +
+    '<span class="pleft">' + fill + '<span class="ltext">' + esc(left.text) + "</span></span>" +
+    tok + "</button>" +
+    '<div class="pbody" id="' + id + '"' + (open ? "" : " hidden") + ">" + kv(kvs) +
+    (bars.length ? '<div class="meters">' + meters({bars}) + "</div>" : "") +
+    (hp ? '<div class="pday"><span class="small muted">Tokens per ' + (isHourly(h) ? "hour" : "day") + "</span>" + dayBars(h, hp) + "</div>" : "") +
+    "</div></section>";
+}
+function usage(u, h, n) {
+  const hist = (h && h.providers) || [];
+  const sums = orderProviders(u.providers || []);
+  // A provider seen only in the history (no machine lists it now) still gets a row.
+  hist.forEach(hp => { if (!sums.some(p => p.name === hp.name)) sums.push({name: hp.name, state: "", word: "", level: "muted", inflight: 0, max: null, models: [], classes: [], machines: []}); });
+  let out = "";
+  if (h && h.error) out += '<div class="more">' + esc("Range not understood (" + h.error + "); showing " + (h.label || "the last 24 hours")) + ".</div>";
+  if (!sums.length) {
+    out += '<div class="empty">No machine reports providers yet.</div>';
+  } else {
+    out += '<div class="prows">' + sums.map((p, i) => providerRow(h, u, p, hist.find(x => x.name === p.name), i)).join("") + "</div>";
+  }
+  if (hasHistory(h)) {
+    out += details("usage/chart", "Tokens per " + (isHourly(h) ? "hour" : "day") + ", all providers",
+      '<div class="chartbox"><div class="phead"><span class="seg" style="margin-left:auto"><button type="button" data-view="chart" aria-pressed="' + (usageView === "chart") + '">Chart</button>' +
+      '<button type="button" data-view="table" aria-pressed="' + (usageView === "table") + '">Table</button></span></div>' +
+      (usageView === "table" ? tableView(h, n) : chart(h, n)) + "</div>");
+  } else {
+    out += '<div class="more">' + (isHourly(h) ? "No tokens used in the last 24 hours, or no machine reports hourly data yet." : "No tokens used in this range.") + "</div>";
+  }
   const miss = ((h && h.workers) || []).filter(w => w.text).map(w => w.text);
   if (miss.length) out += '<div class="more">' + esc(miss.join("; ")) + ".</div>";
   return out;
@@ -813,14 +1059,15 @@ function paintWork() {
     work.tab = startTab(lastTasks, lastData.overall && lastData.overall.problems, work.days);
     work.picked = true;
   }
-  $("tasks").innerHTML = tasks(lastTasks);
+  setHtml($("tasks"), tasks(lastTasks));
 }
 // The range picker (#338) drives the KPIs, the usage section and the Done
 // and Failed tabs (#345, #366); it is the page's one range control. The hub
 // sends history for the range asked (`hub.json?period=`), so a change
 // asks again and redraws; the choice is kept on this device.
-const PERIODS = ["24h", "7d", "30d", "month", "custom"];
-const range = {period: "7d", from: "", to: ""};
+const PERIODS = ["24h", "7d", "30d", "custom"];
+// A device with no saved choice opens on the last 24 hours (#403).
+const range = {period: "24h", from: "", to: ""};
 function rangeQuery(r) {
   let q = "period=" + encodeURIComponent(r.period);
   if (r.period === "custom") q += "&from=" + encodeURIComponent(r.from) + "&to=" + encodeURIComponent(r.to);
@@ -830,9 +1077,9 @@ function paintRange() {
   const d = lastData || {};
   const h = d.history;
   const n = bucketCount(h);
-  $("kpis").innerHTML = kpis(h, n);
+  setHtml($("kpis"), kpis(h, n));
   $("usage-range").textContent = h && h.label ? h.label + ", all machines" : "";
-  $("usage").innerHTML = usage(d.usage || {}, h, n);
+  keepFocus(() => setHtml($("usage"), usage(d.usage || {}, h, n)));
 }
 function showRange() {
   $("period").value = range.period;
@@ -843,13 +1090,15 @@ function showRange() {
 function utcDay(offsetDays) { return new Date(Date.now() - offsetDays * 86400000).toISOString().slice(0, 10); }
 try {
   const saved = JSON.parse(localStorage.getItem("atr-hub-period") || "null");
-  if (saved && PERIODS.includes(saved.period)) Object.assign(range, {period: saved.period, from: String(saved.from || ""), to: String(saved.to || "")});
+  // The picker lost its month choice: a saved "month" reads as 30 days.
+  if (saved && saved.period === "month") range.period = "30d";
+  else if (saved && PERIODS.includes(saved.period)) Object.assign(range, {period: saved.period, from: String(saved.from || ""), to: String(saved.to || "")});
   else if (Number(localStorage.getItem("atr-hub-range")) === 30) range.period = "30d";
 } catch (e) {}
-if (range.period === "custom" && !(range.from && range.to)) range.period = "7d";
+if (range.period === "custom" && !(range.from && range.to)) range.period = "24h";
 showRange();
 function setRange() {
-  range.period = PERIODS.includes($("period").value) ? $("period").value : "7d";
+  range.period = PERIODS.includes($("period").value) ? $("period").value : "24h";
   if (range.period === "custom") {
     if (!$("from").value) $("from").value = utcDay(6);
     if (!$("to").value) $("to").value = utcDay(0);
@@ -880,29 +1129,92 @@ $("tasks").addEventListener("change", e => {
   work[f] = e.target.value;
   paintWork();
 });
+// The open cards that still exist; the saved list drops the others.
+function keepKnown(open, names, key) {
+  if (!names.length) return open;
+  const kept = open.filter(n => names.includes(n));
+  if (kept.length !== open.length) { try { localStorage.setItem(key, JSON.stringify(kept)); } catch (e) {} }
+  return kept;
+}
+// A card opens and closes in place (no redraw), and the page remembers it.
+function toggleCard(btn, attr, list, key) {
+  const name = btn.dataset[attr];
+  const next = toggled(list, name);
+  const open = next.includes(name);
+  btn.setAttribute("aria-expanded", String(open));
+  const body = $(btn.getAttribute("aria-controls"));
+  if (body) body.hidden = !open;
+  btn.parentElement.classList.toggle("open", open);
+  try { localStorage.setItem(key, JSON.stringify(next)); } catch (e) {}
+  return next;
+}
+$("machines").addEventListener("click", e => {
+  const b = e.target.closest("button[data-machine]");
+  if (b) openMachines = toggleCard(b, "machine", openMachines, "atr-hub-open-machines");
+});
+$("usage").addEventListener("click", e => {
+  const b = e.target.closest("button[data-provider]");
+  if (b) openProviders = toggleCard(b, "provider", openProviders, "atr-hub-open-providers");
+});
 $("hero").addEventListener("click", e => {
   const b = e.target.closest("button[data-goto]");
   if (!b) return;
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
-  $("tasks").scrollIntoView({behavior: "smooth", block: "start"});
+  const calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // The sticky top bar would cover the tab strip: stop below it. Measured
+  // each time, since the bar wraps on a phone and grows by the notch inset.
+  $("tasks").style.scrollMarginTop = (document.querySelector(".top").offsetHeight + 8) + "px";
+  $("tasks").scrollIntoView({behavior: calm ? "auto" : "smooth", block: "start"});
 });
+// A section is redrawn only when what it shows changed, so an open card, a
+// focused control and the scroll position stay put on a refresh (#403).
+// When it is redrawn, a box that scrolls inside it (a wide table, a log)
+// keeps its scroll position, and an open details block stays open (the
+// Chart/Table switch lives inside one and redraws its section).
+function setHtml(el, html) {
+  if (el._html === html) return;
+  const boxes = el.querySelectorAll(".scroll, pre");
+  const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
+  const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
+  el._html = html;
+  el.innerHTML = html;
+  el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
+  el.querySelectorAll(".scroll, pre").forEach((x, i) => {
+    if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
+  });
+}
+// Keep the focused card toggle focused across a redraw.
+function keepFocus(draw) {
+  const a = document.activeElement;
+  const key = a && a.dataset ? (a.dataset.machine != null ? ["machine", a.dataset.machine] : a.dataset.provider != null ? ["provider", a.dataset.provider] : a.dataset.view != null ? ["view", a.dataset.view] : null) : null;
+  draw();
+  if (key && document.activeElement !== a) {
+    const again = [...document.querySelectorAll("[data-" + key[0] + "]")].find(x => x.dataset[key[0]] === key[1]);
+    if (again) again.focus({preventScroll: true});
+  }
+}
 function paint(d) {
   const open = new Set([...document.querySelectorAll("details[open]")].map(x => x.dataset.id));
   $("root").classList.remove("stale");
   $("when").textContent = "Updated " + d.now;
   const h = $("hero");
   h.className = "card hero " + d.overall.level;
-  h.innerHTML = hero(d.overall, null);
-  const workers = d.workers || [];
+  setHtml(h, hero(d.overall, null));
+  const workers = orderMachines(d.workers || []);
+  openMachines = keepKnown(openMachines, workers.map(w => w.name), "atr-hub-open-machines");
+  const provNames = ((d.usage || {}).providers || []).map(p => p.name)
+    .concat(((d.history || {}).providers || []).map(p => p.name));
+  if (provNames.length) openProviders = keepKnown(openProviders, provNames, "atr-hub-open-providers");
+  // The count only: how many are up is in the headline already.
   $("machines-count").textContent = workers.length ? String(workers.length) : "";
-  $("machines").innerHTML = workers.map(machine).join("") ||
-    '<section class="card muted">No machines yet.</section>';
+  keepFocus(() => setHtml($("machines"), workers.map(machine).join("") ||
+    '<section class="card empty-card">No machines yet. Add one with <code>atr worker add</code>.</section>'));
   lastData = d;
   lastTasks = d.tasks || {};
   paintWork();
   paintRange();
-  $("behind").innerHTML = behind(d);
+  setHtml($("behind"), behind(d));
   $("foot").textContent = "atr " + (d.version || "") + " · read-only · refreshes every " + (d.refresh_s || 10) +
     " s · this machine's own page: /machine (on the machine itself)";
   document.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
@@ -912,6 +1224,7 @@ function lost(err) {
   $("root").classList.add("stale");
   const h = $("hero");
   h.className = "card hero down";
+  h._html = null;
   h.innerHTML = hero({}, "This page cannot reach the hub (" + err + ")." +
     (lastGood ? " Showing what it said at " + lastGood + "." : ""));
   document.title = "Down · atr hub";

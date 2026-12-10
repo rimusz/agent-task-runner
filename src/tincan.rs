@@ -1310,7 +1310,7 @@ default_agent = "nixer"
     #[test]
     fn classify_ping_failure_splits_queued_slow_from_errors() {
         let queued = classify_ping_failure(
-            r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
+            r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
             false,
             "tincan exited exit status: 1".into(),
         );
@@ -1318,7 +1318,7 @@ default_agent = "nixer"
             queued,
             PingOutcome::Slow {
                 request_id: Some("900722e81e91cdc4b714".into()),
-                detail: r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
+                detail: r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
             }
         );
 
@@ -1343,14 +1343,14 @@ default_agent = "nixer"
         assert!(matches!(unknown, PingOutcome::Failed { .. }), "{unknown:?}");
 
         let refused = classify_ping_failure(
-            r#"tincan: Post "http://100.117.255.7:8077/v1/send": dial tcp 100.117.255.7:8077: connect: connection refused"#,
+            r#"tincan: Post "http://100.64.0.20:8080/v1/send": dial tcp 100.64.0.20:8080: connect: connection refused"#,
             false,
             "tincan exited exit status: 1".into(),
         );
         assert!(matches!(refused, PingOutcome::Failed { .. }), "{refused:?}");
 
         let send_timeout = classify_ping_failure(
-            r#"tincan: Post "http://100.117.255.7:8077/v1/send": context deadline exceeded"#,
+            r#"tincan: Post "http://100.64.0.20:8080/v1/send": context deadline exceeded"#,
             false,
             "tincan exited exit status: 1".into(),
         );

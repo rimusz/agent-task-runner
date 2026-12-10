@@ -480,6 +480,10 @@ pub struct RawTelegram {
     /// (Bot API 9.3+, private chats). Default off.
     #[serde(default)]
     pub stream_drafts: bool,
+    /// A task started from a chat reports failed / needs_attention and a
+    /// check-only result back to that chat or Slack thread (#400). Default off.
+    #[serde(default)]
+    pub report_back: bool,
     /// `/model` and `/task_model` from the chat (#400). Default off.
     #[serde(default)]
     pub model_commands: bool,
@@ -518,9 +522,13 @@ pub struct RawSlack {
     /// Env var holding the Slack app-level token (`xapp-...`) for Socket Mode.
     #[serde(default = "default_slack_app_token_env")]
     pub app_token_env: String,
-    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
+    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM atr assistant. Empty serves nobody.
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
+    /// Channel IDs where an @mention opens a thread session (#400). Empty =
+    /// no channel: team channels are opt-in, one by one.
+    #[serde(default)]
+    pub mention_channels: Vec<String>,
     /// A single command word in a DM or mention ("dashboard") runs that
     /// command (#400). Default off: such a word goes to the chat as before.
     #[serde(default)]
@@ -548,6 +556,7 @@ impl Default for RawSlack {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            mention_channels: Vec::new(),
             word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),

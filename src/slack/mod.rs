@@ -1,4 +1,4 @@
-//! Slack Socket Mode transport and alert sink for Atr Bot.
+//! Slack Socket Mode transport and alert sink for atr assistant.
 //!
 //! Uses the same agent, commands, host-local memory, and Confirm gates as
 //! Telegram (`src/telegram/`, `src/tgagent/`). Default off (`[slack] enabled = false`).
@@ -453,6 +453,10 @@ pub fn set_conversation_kind_for_test(channel: &str, kind: &str) {
 /// unknown answer is a no.
 fn mention_channel_ok(cfg: &SlackConfig, channel: &str, channel_type: &str) -> bool {
     if channel.starts_with('D') {
+        return false;
+    }
+    // Team channels are opt-in, one by one (#400).
+    if !cfg.mention_channels.iter().any(|c| c == channel) {
         return false;
     }
     match channel_type {

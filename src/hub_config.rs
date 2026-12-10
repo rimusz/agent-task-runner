@@ -1209,7 +1209,7 @@ cli = "/bin/true"
         );
         // Another worker's lane label is not watched here.
         assert_eq!(
-            lanes_for_issue(&w(&["atr:m1"]), &["atr:mini:ios"]),
+            lanes_for_issue(&w(&["atr:m1"]), &["atr:mhost:ios"]),
             vec![None]
         );
         assert!(lane_prompt("ios").contains("only the ios proof lane"));
@@ -1242,8 +1242,8 @@ audit_comment = true
 [host]
 runner_lock_path = "/tmp/x.lock"
 [[worker]]
-name = "mini"
-label = "atr:mini"
+name = "mhost"
+label = "atr:mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -1285,7 +1285,7 @@ window = "22:00-06:00"
         let c = cfg(&format!(
             r#"{BASE}
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 daytime_only = true
 "#
         ))
@@ -1354,8 +1354,8 @@ daytime_only = true
 [[repo]]
 name = "nixer-app"
 path = "/tmp/nixer-app"
-github = "NixerTechnologies/nixer-app"
-label = "atr:mini,atr:mini:ios,atr:mini:android,atr:go"
+github = "ExampleOrg/nixer-app"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android,atr:go"
 [[repo]]
 name = "atr"
 path = "/tmp/atr"
@@ -1367,14 +1367,14 @@ path = "/tmp/notes"
 github = "rimusz/notes"
 label = "atr:code"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
 status_url = "https://m1.example.ts.net/status"
 [[worker]]
-name = "rsmbp"
-status_url = "https://rsmbp.example.ts.net/status"
+name = "rhost"
+status_url = "https://rhost.example.ts.net/status"
 [hub]
 enabled = true
 intake_labels = ["atr:go", "atr:code"]
@@ -1384,21 +1384,21 @@ coding_labels = ["atr:code"]
     #[test]
     fn allowed_workers_take_repo_names_and_slugs() {
         let c = cfg(&format!(
-            "{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n\"NixerTechnologies/nixer-app\" = [\"mini\", \"m1\"]\ncoding = [\"rsmbp\", \"m1\"]\n"
+            "{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\n\"ExampleOrg/nixer-app\" = [\"mhost\", \"m1\"]\ncoding = [\"rhost\", \"m1\"]\n"
         ))
         .unwrap();
         // The `[[repo]]` name is re-keyed to the slug the hub looks up.
         assert_eq!(
             c.hub.allowed_for("rimusz/agent-task-runner", "coding"),
-            Some(vec!["rsmbp".to_string()])
+            Some(vec!["rhost".to_string()])
         );
         assert_eq!(
-            c.hub.allowed_for("NixerTechnologies/nixer-app", "proof"),
-            Some(vec!["mini".to_string(), "m1".to_string()])
+            c.hub.allowed_for("ExampleOrg/nixer-app", "proof"),
+            Some(vec!["mhost".to_string(), "m1".to_string()])
         );
         // Repo and class lists combine: both must allow.
         assert_eq!(
-            c.hub.allowed_for("nixertechnologies/nixer-app", "coding"),
+            c.hub.allowed_for("exampleorg/nixer-app", "coding"),
             Some(vec!["m1".to_string()])
         );
         assert!(c.hub_allowed_problems().is_empty());
@@ -1407,33 +1407,33 @@ coding_labels = ["atr:code"]
             vec![
                 (
                     "coding".to_string(),
-                    vec!["rsmbp".to_string(), "m1".to_string()]
+                    vec!["rhost".to_string(), "m1".to_string()]
                 ),
                 (
-                    "NixerTechnologies/nixer-app".to_string(),
-                    vec!["mini".to_string(), "m1".to_string()]
+                    "ExampleOrg/nixer-app".to_string(),
+                    vec!["mhost".to_string(), "m1".to_string()]
                 ),
                 (
                     "rimusz/agent-task-runner".to_string(),
-                    vec!["rsmbp".to_string()]
+                    vec!["rhost".to_string()]
                 ),
             ]
         );
         // A name key and a slug key for one repo: a worker must be in both.
         let both = cfg(&format!(
-            "{BASE}{FLEET}[hub.allowed_workers]\natr = [\"rsmbp\", \"m1\"]\n\"rimusz/agent-task-runner\" = [\"rsmbp\"]\n"
+            "{BASE}{FLEET}[hub.allowed_workers]\natr = [\"rhost\", \"m1\"]\n\"rimusz/agent-task-runner\" = [\"rhost\"]\n"
         ))
         .unwrap();
         assert_eq!(
             both.hub.allowed_for("rimusz/agent-task-runner", "coding"),
-            Some(vec!["rsmbp".to_string()])
+            Some(vec!["rhost".to_string()])
         );
     }
 
     #[test]
     fn allowed_workers_problems_name_what_cannot_work() {
         let c = cfg(&format!(
-            "{BASE}{FLEET}repos = [\"nixer-app\"]\n[hub.allowed_workers]\natr = [\"rsmbp\"]\nnixerapp = [\"mini\"]\nnixer-app = [\"mini\", \"m2\"]\nresearch = []\n"
+            "{BASE}{FLEET}repos = [\"nixer-app\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\nnixerapp = [\"mhost\"]\nnixer-app = [\"mhost\", \"m2\"]\nresearch = []\n"
         ))
         .unwrap();
         let p = c.hub_allowed_problems();
@@ -1473,9 +1473,9 @@ coding_labels = ["atr:code"]
         // Hub-routed: only this host's worker labels are polled.
         assert_eq!(
             c.poll_labels(&repo("nixer-app")),
-            vec!["atr:mini", "atr:mini:ios", "atr:mini:android"]
+            vec!["atr:mhost", "atr:mhost:ios", "atr:mhost:android"]
         );
-        // The Mini's direct `atr:code` poll of the atr repo is off once the
+        // The hub host's direct `atr:code` poll of the atr repo is off once the
         // hub routes that repo.
         assert!(c.poll_labels(&repo("atr")).is_empty());
         // Not in [hub] repos: polled as before.
@@ -1523,7 +1523,7 @@ easy = ["spark", "grok"]
 normal = ["claude", "grok", "agy", "spark"]
 hard = ["claude", "agy", "grok", "spark"]
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#
         ))
@@ -1543,7 +1543,7 @@ enabled = true
 [hub.router]
 enabled = false
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#
         ))

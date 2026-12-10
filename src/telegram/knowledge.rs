@@ -38,6 +38,10 @@ pub const FILES: &[(&str, &str)] = &[
         "docs/hub-and-workers.md",
         include_str!("../../docs/hub-and-workers.md"),
     ),
+    (
+        "docs/OPTIONAL-FEATURES.md",
+        include_str!("../../docs/OPTIONAL-FEATURES.md"),
+    ),
 ];
 
 /// Write every file that is missing or differs. Returns how many were written.

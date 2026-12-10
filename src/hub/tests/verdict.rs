@@ -1,6 +1,6 @@
-//! #362: a proof lane passes only on its own `VERDICT: PASS`. nixer-app #432
+//! #362: a proof lane passes only on its own `VERDICT: PASS`. an app repo issue
 //! (iOS): the lane agent ended "still NOT PROVEN", the task rested green on
-//! the Mini, and the hub sent `verdict="passed"`.
+//! the hub host, and the hub sent `verdict="passed"`.
 
 use super::*;
 use policy::NOT_PROVEN;
@@ -110,7 +110,7 @@ fn lane_of(state: &str, name: &str) -> HubLane {
         issue: 432,
         lane: name.into(),
         kind: "proof".into(),
-        worker: if name == "ios" { "mini" } else { "m1" }.into(),
+        worker: if name == "ios" { "mhost" } else { "m1" }.into(),
         state: state.into(),
         ..HubLane::default()
     }
@@ -144,7 +144,7 @@ fn the_end_wake_names_the_verdict_and_the_lane() {
     );
     assert!(
         msg.contains(
-            "ios: mini not_proven (nixer-app-432-ios): VERDICT: NOT PROVEN — fixtures not reset"
+            "ios: mhost not_proven (nixer-app-432-ios): VERDICT: NOT PROVEN — fixtures not reset"
         ),
         "{msg}"
     );
@@ -157,13 +157,13 @@ fn the_end_wake_names_the_verdict_and_the_lane() {
     );
 }
 
-/// The hub with a fake worker for each lane: mini (local) runs ios, m1
+/// The hub with a fake worker for each lane: mhost (local) runs ios, m1
 /// (remote) runs android. Each ends green with `ios` as the iOS verdict.
 fn cycle(n: i64, ios: Option<Option<&str>>) -> Rig {
     let r = rig("");
     two_lane_issue(&r, n);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![proof(&format!("nixer-app-{n}-ios"), n, "waiting", ios)],
@@ -205,7 +205,7 @@ fn a_green_run_ends_the_cycle_by_its_verdict() {
         let r = cycle(n, v);
         let ios = state_of(&r, n, "ios");
         assert_eq!(ios.state, lane_state, "{v:?}: {}", ios.detail);
-        assert_eq!(ios.worker, "mini", "{v:?}: never moved");
+        assert_eq!(ios.worker, "mhost", "{v:?}: never moved");
         assert_eq!(ios.tries, 0, "{v:?}: never retried");
         assert!(r.act.retries.lock().unwrap().is_empty(), "{v:?}");
         assert_eq!(state_of(&r, n, "android").state, "passed");

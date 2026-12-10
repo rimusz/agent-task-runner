@@ -22,7 +22,7 @@ Cursor substitutes these from the plugin Configure form. `mcp.json` contains the
 
 | Variable | Secret | What it is |
 |----------|--------|------------|
-| `ATR_MCP_HOST` | no | Hostname that serves `/mcp` over HTTPS. No `https://` and no `/mcp`. Add `:port` only when HTTPS is not on 443. Example: `ai-stack.tailxxxx.ts.net`. |
+| `ATR_MCP_HOST` | no | Hostname that serves `/mcp` over HTTPS. No `https://` and no `/mcp`. Add `:port` only when HTTPS is not on 443. Example: `host-a.tailxxxx.ts.net`. |
 | `ATR_MCP_TOKEN` | yes (`writeOnly`, `format: password`) | Bearer token from `~/.config/atr/mcp.token` (or `ATR_MCP_TOKEN`) on the atr host. Cursor stores it and does not show it back. |
 
 Other Agent Plugins clients do not substitute these `${VAR}`s. Use stdio, or the per-CLI remote snippets in [REMOTE-ACCESS.md](../../docs/REMOTE-ACCESS.md).

@@ -127,33 +127,50 @@ pub(super) async fn run_claimed_with_proof_timings(
     // open pull request gives the head the tree is reset to (#235).
     let mut pr_head: Option<String> = None;
     if ws_kind == crate::task::WorkspaceKind::Git && !assistant && !cfg.dry_run {
-        if let Some((slug, number)) = crate::proof_target::item_for(&cfg, &task) {
-            let (c2, p2, r2, k2) = (
-                cfg.clone(),
-                shared.config_path.clone(),
-                repo.clone(),
-                key.clone(),
-            );
-            let start = tokio::task::spawn_blocking(move || {
-                crate::proof_target::decide(&c2, &p2, &r2, &k2, &slug, number)
-            })
-            .await
-            .unwrap_or(crate::proof_target::Start::Base);
-            match start {
-                crate::proof_target::Start::Refuse(why) => {
-                    refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
-                    return Ok(());
+        // A sha in the key that is in the repo is the baseline already.
+        let key_sha = crate::hub::proof_lane_sha_token(&task.key)
+            .and_then(|t| worktree::resolve_commit(&repo, t));
+        match crate::proof_target::item_for(&cfg, &task) {
+            None => {}
+            Some(Err(why)) => {
+                if key_sha.is_none() {
+                    tracing::warn!(
+                        task = %key,
+                        "proof lane: cannot ask GitHub for the pull request head, starting at the base branch: {why}"
+                    );
                 }
-                crate::proof_target::Start::At(head) => {
-                    if crate::hub::proof_lane_sha_token(&task.key)
-                        .and_then(|t| worktree::resolve_commit(&repo, t))
-                        .is_none()
-                    {
-                        start_rev = head.clone();
-                        pr_head = Some(head);
+            }
+            Some(Ok((slug, number))) => {
+                let (c2, p2, r2, k2) = (
+                    cfg.clone(),
+                    shared.config_path.clone(),
+                    repo.clone(),
+                    key.clone(),
+                );
+                let start = tokio::task::spawn_blocking(move || {
+                    crate::proof_target::decide(&c2, &p2, &r2, &k2, &slug, number)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        task = %key,
+                        "proof lane: the GitHub lookup did not finish, starting at the base branch: {e}"
+                    );
+                    crate::proof_target::Start::Base
+                });
+                match start {
+                    crate::proof_target::Start::Refuse(why) => {
+                        refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
+                        return Ok(());
                     }
+                    crate::proof_target::Start::At(head) => {
+                        if key_sha.is_none() {
+                            start_rev = head.clone();
+                            pr_head = Some(head);
+                        }
+                    }
+                    crate::proof_target::Start::Base => {}
                 }
-                crate::proof_target::Start::Base => {}
             }
         }
     }
@@ -379,12 +396,36 @@ pub(super) async fn run_claimed_with_proof_timings(
                 }
                 None => worktree::clear_proof_start(&repo, &key),
             }
-        } else if worktree::refresh_stale_index(&wt) {
-            tracing::info!(
+        } else {
+            // A kept tree (the task's pool slot or its own tree from an
+            // earlier turn) is not reset, but it needs the note as much as a
+            // fresh one: without it `protect_tests` diffs against the base
+            // branch and blames the pull request's own test edits (#404).
+            // A named branch wrote its note above.
+            if let (Some(head), None) = (pr_head.as_deref(), branch_tip.as_deref()) {
+                match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
+                    worktree::KeptStart::Noted(_) => {}
+                    worktree::KeptStart::Recorded { sha, at_head: true } => {
+                        tracing::info!(task = %key, head = %sha, "proof lane starts at the pull request head (kept tree)");
+                    }
+                    worktree::KeptStart::Recorded {
+                        sha,
+                        at_head: false,
+                    } => {
+                        tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
+                    }
+                    worktree::KeptStart::Base(why) => {
+                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
+                    }
+                }
+            }
+            if worktree::refresh_stale_index(&wt) {
+                tracing::info!(
                 task = %key,
                 worktree = %wt.display(),
                 "index only held stale blobs of files equal to HEAD; refreshed it"
-            );
+                );
+            }
         }
     }
     let check_only_baseline = if task.check_only
@@ -470,7 +511,10 @@ pub(super) async fn run_claimed_with_proof_timings(
                 && prev_model != provider.model;
             if let Some(why) = crate::telegram::turn::stale_reason(
                 idle,
-                cfg.telegram.assistant.session_max_idle,
+                crate::telegram::turn::resume_window(
+                    cfg.telegram.assistant.session_max_idle,
+                    crate::cache_miss::effective_cache_lifetime(&provider),
+                ),
                 prev_prefix.as_deref(),
                 &prefix_hash,
             )

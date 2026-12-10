@@ -1,11 +1,19 @@
 use super::*;
 
-/// `/status` window. Bare `/status` is today in UTC. A group name or `all`
-/// switches to all-time so `/status failed` can still reach older rows.
+/// `/status` window. Bare `/status` is the shared default window (#403: the
+/// last 24 hours, rolling). A group name or `all` switches to all-time so
+/// `/status failed` can still reach older rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TgStatusScope {
-    Today,
+    /// One of [`crate::period::FIXED`]; bare `/status` is the default.
+    Window(crate::period::Choice),
     AllTime,
+}
+
+impl TgStatusScope {
+    pub(super) fn recent() -> Self {
+        TgStatusScope::Window(crate::period::DEFAULT)
+    }
 }
 
 pub(super) struct TgStatusQuery {
@@ -21,10 +29,13 @@ pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
             filter: status::GroupFilter::all(),
             full: true,
             repo: None,
-            scope: TgStatusScope::Today,
+            scope: TgStatusScope::recent(),
         };
     };
-    if first.eq_ignore_ascii_case("today") {
+    // `/status 7d [repo]`: any of the fixed windows.
+    if let Some(c) =
+        crate::period::Choice::parse(first).filter(|c| crate::period::FIXED.contains(c))
+    {
         let repo = rest
             .get(1)
             .copied()
@@ -34,7 +45,7 @@ pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
             filter: status::GroupFilter::all(),
             full: true,
             repo,
-            scope: TgStatusScope::Today,
+            scope: TgStatusScope::Window(c),
         };
     }
     if let Some(filter) = status::GroupFilter::from_name(first) {
@@ -54,7 +65,7 @@ pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
         filter: status::GroupFilter::all(),
         full: true,
         repo: Some(first.to_string()),
-        scope: TgStatusScope::Today,
+        scope: TgStatusScope::recent(),
     }
 }
 
@@ -338,10 +349,9 @@ pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool
     let cfg = shared.config.read().unwrap().clone();
     let opts = crate::app::StatusJsonOpts {
         repo: q.repo.as_deref(),
-        since_ts: if q.scope == TgStatusScope::Today {
-            Some(utc_tz().start_of_today())
-        } else {
-            None
+        since_ts: match q.scope {
+            TgStatusScope::Window(c) => c.since(Timestamp::now()),
+            TgStatusScope::AllTime => None,
         },
         ..crate::app::StatusJsonOpts::default()
     };
@@ -355,7 +365,7 @@ pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool
     format_status_body_with(&v, paused, q, html, &remote)
 }
 
-/// Phone card for `/status`. Today is the UTC day (atr stores UTC).
+/// Phone card for `/status`. The recent window is the last 24 hours (#403).
 /// Repos and the 7-day cache block stay on `/repos` and `/usage`.
 #[cfg(test)]
 pub(super) fn format_status_body(v: &Value, paused: bool, q: &TgStatusQuery, html: bool) -> String {
@@ -371,10 +381,9 @@ pub(super) fn format_status_body_with(
 ) -> String {
     let now = Timestamp::now();
     let day_label = utc_tz().format_day_label(now);
-    let scope = if q.scope == TgStatusScope::Today {
-        format!("{day_label} · Today (UTC)")
-    } else {
-        "All (UTC)".to_string()
+    let scope = match q.scope {
+        TgStatusScope::Window(c) => format!("{day_label} · {} (UTC)", c.label()),
+        TgStatusScope::AllTime => "All (UTC)".to_string(),
     };
     let intake = if paused { "paused" } else { "on" };
     let mut out = String::new();
@@ -424,7 +433,7 @@ pub(super) fn format_status_body_with(
         });
         out.push_str(&providers);
     }
-    if q.scope == TgStatusScope::Today {
+    if matches!(q.scope, TgStatusScope::Window(_)) {
         let failing = v
             .get("hidden_older_failing")
             .and_then(|n| n.as_u64())
@@ -511,13 +520,17 @@ fn status_keyboard(q: &TgStatusQuery) -> Value {
             "callback_data": id,
         })
     };
-    let today = q.scope == TgStatusScope::Today && q.filter.is_all();
+    let recent = q.scope == TgStatusScope::recent() && q.filter.is_all();
     let running = q.filter.running && !q.filter.failing && !q.filter.done;
     let failed = q.filter.failing && !q.filter.running && !q.filter.done;
     let all = q.scope == TgStatusScope::AllTime && q.filter.is_all();
     json!({
         "inline_keyboard": [[
-            mark("st:today", "Today", today),
+            mark(
+                &format!("st:{}", crate::period::DEFAULT.token()),
+                crate::period::DEFAULT.label(),
+                recent,
+            ),
             mark("st:run", "Running", running),
             mark("st:fail", "Failed (all)", failed),
             mark("st:all", "All", all),
@@ -541,7 +554,7 @@ pub(super) fn nav_outgoing(
     }
     if let Some(tok) = usage_callback(data) {
         return vec![super::commands::usage_outgoing(
-            shared, chat, tok, None, edit,
+            shared, chat, &tok, None, edit,
         )];
     }
     if data == "ho:refresh" {
@@ -563,12 +576,20 @@ pub(super) fn nav_outgoing(
 
 pub(super) fn status_callback(data: &str) -> Option<TgStatusQuery> {
     let q = match data {
-        "st:today" | "st:refresh" => parse_status_args(&[]),
+        "st:refresh" => parse_status_args(&[]),
+        // `st:24h` (and `st:today`, the button of an older card).
+        d if d
+            .strip_prefix("st:")
+            .and_then(crate::period::Choice::parse)
+            .is_some_and(|c| crate::period::FIXED.contains(&c)) =>
+        {
+            parse_status_args(&[d.trim_start_matches("st:")])
+        }
         "st:run" => TgStatusQuery {
             filter: status::GroupFilter::from_name("running").unwrap(),
             full: true,
             repo: None,
-            scope: TgStatusScope::Today,
+            scope: TgStatusScope::recent(),
         },
         "st:fail" => parse_status_args(&["failed"]),
         "st:all" => parse_status_args(&["all"]),
@@ -759,22 +780,38 @@ const TASK_PAGE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TaskListScope {
-    Today,
-    Days7,
+    /// One of [`crate::period::FIXED`] (#403): 24 hours, 7 days, 30 days.
+    Window(crate::period::Choice),
     Failed,
     All,
 }
 
+impl TaskListScope {
+    fn recent() -> Self {
+        TaskListScope::Window(crate::period::DEFAULT)
+    }
+}
+
 fn parse_task_args(repo: Option<&str>) -> (TaskListScope, Option<String>, usize) {
     let Some(first) = repo.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (TaskListScope::Today, None, 0);
+        return (TaskListScope::recent(), None, 0);
     };
     match first.to_ascii_lowercase().as_str() {
-        "today" => (TaskListScope::Today, None, 0),
         "all" => (TaskListScope::All, None, 0),
         "failed" | "fail" => (TaskListScope::Failed, None, 0),
-        "7d" | "7" => (TaskListScope::Days7, None, 0),
-        _ => (TaskListScope::Today, Some(first.to_string()), 0),
+        // `/tasks 7` and `/tasks 30` were the day tabs before the shared
+        // windows; they keep that meaning here (elsewhere a bare number can
+        // be a repo name).
+        "7" => (TaskListScope::Window(crate::period::Choice::Days7), None, 0),
+        "30" => (
+            TaskListScope::Window(crate::period::Choice::Days30),
+            None,
+            0,
+        ),
+        w => match crate::period::Choice::parse(w).filter(|c| crate::period::FIXED.contains(c)) {
+            Some(c) => (TaskListScope::Window(c), None, 0),
+            None => (TaskListScope::recent(), Some(first.to_string()), 0),
+        },
     }
 }
 
@@ -812,8 +849,6 @@ fn tasks_card(
     let cfg = shared.config.read().unwrap().clone();
     let utc = utc_tz();
     let now = Timestamp::now();
-    let start_today = utc.start_of_today();
-    let start_7d = now - jiff::SignedDuration::from_hours(24 * 7);
     let mut rows: Vec<crate::db::Task> = Vec::new();
     let mut older_hidden = 0usize;
     let mut failed_all = 0usize;
@@ -835,12 +870,14 @@ fn tasks_card(
         let keep = match scope {
             TaskListScope::All => true,
             TaskListScope::Failed => failing,
-            TaskListScope::Today => sticky || updated.is_some_and(|u| u >= start_today),
-            TaskListScope::Days7 => sticky || updated.is_some_and(|u| u >= start_7d),
+            TaskListScope::Window(c) => {
+                let since = c.since(now).unwrap_or(now);
+                sticky || updated.is_some_and(|u| u >= since)
+            }
         };
         if keep {
             rows.push(t);
-        } else if scope == TaskListScope::Today {
+        } else if matches!(scope, TaskListScope::Window(_)) {
             older_hidden += 1;
         }
     }
@@ -854,8 +891,7 @@ fn tasks_card(
         &[]
     };
     let label = match scope {
-        TaskListScope::Today => "Today",
-        TaskListScope::Days7 => "Last 7d",
+        TaskListScope::Window(c) => c.label(),
         TaskListScope::Failed => "Failed",
         TaskListScope::All => "All",
     };
@@ -884,7 +920,7 @@ fn tasks_card(
     let from = if total == 0 { 0 } else { start + 1 };
     let to = start + slice.len();
     body.push_str(&format!("\nShowing {from}–{to} of {total}"));
-    if scope == TaskListScope::Today && older_hidden > 0 {
+    if matches!(scope, TaskListScope::Window(_)) && older_hidden > 0 {
         body.push_str(&format!(" ({older_hidden} older hidden)"));
     }
     body.push('\n');
@@ -895,20 +931,20 @@ fn tasks_card(
 
 fn scope_token(scope: TaskListScope) -> &'static str {
     match scope {
-        TaskListScope::Today => "today",
-        TaskListScope::Days7 => "7d",
+        TaskListScope::Window(c) => c.token(),
         TaskListScope::Failed => "fail",
         TaskListScope::All => "all",
     }
 }
 
+/// A `ts:` / `ti:` token; `today` is on the buttons of an older card.
 fn parse_scope_token(s: &str) -> Option<TaskListScope> {
     match s {
-        "today" => Some(TaskListScope::Today),
-        "7d" => Some(TaskListScope::Days7),
         "fail" => Some(TaskListScope::Failed),
         "all" => Some(TaskListScope::All),
-        _ => None,
+        w => crate::period::Choice::parse(w)
+            .filter(|c| crate::period::FIXED.contains(c))
+            .map(TaskListScope::Window),
     }
 }
 
@@ -937,16 +973,23 @@ fn tasks_keyboard(
     if !inspect.is_empty() {
         rows.push(Value::Array(inspect));
     }
-    rows.push(json!([
-        tab("ts:today:0", "Today".into(), scope == TaskListScope::Today),
-        tab("ts:7d:0", "7d".into(), scope == TaskListScope::Days7),
-        tab(
-            "ts:fail:0",
-            format!("Failed ({failed_all})"),
-            scope == TaskListScope::Failed
-        ),
-        tab("ts:all:0", "All".into(), scope == TaskListScope::All),
-    ]));
+    let mut tabs: Vec<Value> = crate::period::FIXED
+        .iter()
+        .map(|c| {
+            tab(
+                &format!("ts:{}:0", c.token()),
+                c.label().into(),
+                scope == TaskListScope::Window(*c),
+            )
+        })
+        .collect();
+    tabs.push(tab(
+        "ts:fail:0",
+        format!("Failed ({failed_all})"),
+        scope == TaskListScope::Failed,
+    ));
+    tabs.push(tab("ts:all:0", "All".into(), scope == TaskListScope::All));
+    rows.push(Value::Array(tabs));
     let mut nav = Vec::new();
     if page > 0 {
         nav.push(json!({
@@ -1007,10 +1050,7 @@ fn task_key_at(shared: &Shared, scope: TaskListScope, page: usize, idx: usize) -
 
 fn listed_tasks(shared: &Shared, scope: TaskListScope, repo: Option<&str>) -> Vec<crate::db::Task> {
     let cfg = shared.config.read().unwrap().clone();
-    let utc = utc_tz();
     let now = Timestamp::now();
-    let start_today = utc.start_of_today();
-    let start_7d = now - jiff::SignedDuration::from_hours(24 * 7);
     let mut rows = Vec::new();
     for t in shared.db.list_tasks().unwrap_or_default() {
         if let Some(f) = repo {
@@ -1027,8 +1067,10 @@ fn listed_tasks(shared: &Shared, scope: TaskListScope, repo: Option<&str>) -> Ve
         let keep = match scope {
             TaskListScope::All => true,
             TaskListScope::Failed => failing,
-            TaskListScope::Today => sticky || updated.is_some_and(|u| u >= start_today),
-            TaskListScope::Days7 => sticky || updated.is_some_and(|u| u >= start_7d),
+            TaskListScope::Window(c) => {
+                let since = c.since(now).unwrap_or(now);
+                sticky || updated.is_some_and(|u| u >= since)
+            }
         };
         if keep {
             rows.push(t);
@@ -1113,12 +1155,11 @@ pub(super) fn fmt_tokens(n: i64) -> String {
 }
 
 fn usage_period_token(spec: &str) -> Option<&'static str> {
-    match crate::usage::parse_period(spec).ok()? {
-        crate::usage::Period::Today => Some("today"),
-        crate::usage::Period::Days(7) => Some("7d"),
-        crate::usage::Period::Days(30) => Some("30d"),
-        _ => None,
-    }
+    crate::usage::parse_period(spec)
+        .ok()?
+        .choice()
+        .filter(|c| crate::period::FIXED.contains(c))
+        .map(|c| c.token())
 }
 
 fn usage_keyboard(spec: &str) -> Value {
@@ -1129,18 +1170,35 @@ fn usage_keyboard(spec: &str) -> Value {
             "callback_data": format!("us:{tok}"),
         })
     };
-    let refresh = format!("us:r:{}", cur.unwrap_or("today"));
-    json!({"inline_keyboard": [[
-        tab("today", "Today"), tab("7d", "7d"), tab("30d", "30d"),
-        {"text": "↻ Refresh", "callback_data": refresh},
-    ]]})
+    // A custom card refreshes its own dates; the buttons are the fixed windows.
+    let refresh = match cur {
+        Some(t) => format!("us:r:{t}"),
+        None => format!("us:r:{}", spec.trim()),
+    };
+    let mut row: Vec<Value> = crate::period::FIXED
+        .iter()
+        .map(|c| tab(c.token(), c.label()))
+        .collect();
+    row.push(json!({"text": "↻ Refresh", "callback_data": refresh}));
+    json!({"inline_keyboard": [row]})
 }
 
-/// `us:<period>` / `us:r:<period>` taps.
-pub(super) fn usage_callback(data: &str) -> Option<&str> {
+/// `us:<period>` / `us:r:<period>` taps: a fixed window (`us:today` from an
+/// older card reads as 24 hours), or the dates of a custom card's refresh.
+pub(super) fn usage_callback(data: &str) -> Option<String> {
     let tok = data.strip_prefix("us:")?;
     let tok = tok.strip_prefix("r:").unwrap_or(tok);
-    matches!(tok, "today" | "7d" | "30d").then_some(tok)
+    if let Some(c) = crate::period::Choice::parse(tok).filter(|c| crate::period::FIXED.contains(c))
+    {
+        return Some(c.token().to_string());
+    }
+    // Dates (`2026-12-01..2026-12-09`) or another number of days (`14d`),
+    // so the Refresh button of such a card works too.
+    let plain = tok.len() <= 40
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    (plain && crate::usage::parse_period(tok).is_ok()).then(|| tok.to_string())
 }
 
 /// `/usage [period] [repo]` card: plan quotas first, then tokens and cache.
@@ -1206,7 +1264,7 @@ fn plan_quotas_html(shared: &Shared) -> String {
 pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String {
     let mut out = format!(
         "<b>📈 Usage · {}</b>\n{} → {} · {}\n",
-        html_escape(&report.period),
+        html_escape(&report.label),
         html_escape(&report.from),
         html_escape(&report.to),
         html_escape(&report.timezone)
@@ -1219,12 +1277,14 @@ pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String 
         out.push_str(&format!(
             "• {} — {}\n",
             html_escape(&r.provider),
-            usage_row_line(r)
+            usage_row_line(r, row_read(r))
         ));
     }
+    // The total row has no kind: its "in" is each provider's own, summed.
+    let read: i64 = report.by_provider.iter().map(row_read).sum();
     out.push_str(&format!(
         "\n<b>Total</b>: {}\n",
-        usage_row_line(&report.total)
+        usage_row_line(&report.total, read)
     ));
     let min = fmt_tokens(report.headline_min_input);
     out.push_str(&format!(
@@ -1238,10 +1298,18 @@ pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String 
     out
 }
 
-/// `134k in · 85k cached (39%) · 2.2k out · saved $0.06`, human units.
-pub(super) fn usage_row_line(r: &crate::usage::SavingsRow) -> String {
-    let input = format!("{} in", fmt_tokens(r.input));
-    let cached = format!("{} cached ({})", fmt_tokens(r.cache_read), fmt_pct(r.hit));
+/// Everything a provider row read, by its kind's rule (`prompt_tokens`: a
+/// codex input already holds its cache writes).
+pub(super) fn row_read(r: &crate::usage::SavingsRow) -> i64 {
+    crate::usage::prompt_tokens(&r.kind, r.input, r.cache_read, r.cache_write)
+}
+
+/// `219k in · 39% cached · 2.2k out · saved $0.06`, human units: the same
+/// figures as a provider row on the hub dashboard (#403). `read` ("in") is
+/// everything read ([`row_read`], or the providers' sum for the total).
+pub(super) fn usage_row_line(r: &crate::usage::SavingsRow, read: i64) -> String {
+    let input = format!("{} in", fmt_tokens(read));
+    let cached = format!("{} cached", fmt_pct(r.hit));
     let output = format!("{} out", fmt_tokens(r.output));
     let saved = fmt_saved(r.saved_usd);
     join_dot(&[&input, &cached, &output, &saved])
@@ -1442,9 +1510,14 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
     let cfg = shared.config.read().unwrap().clone();
     let day = tz.today();
     let tasks = shared.db.list_tasks().unwrap_or_default();
+    // The shared default window (#403): the last 24 hours, not the calendar day.
+    let window = crate::period::DEFAULT;
+    let since = window
+        .since(Timestamp::now())
+        .unwrap_or_else(Timestamp::now);
     let is_today = |t: &crate::db::Task| {
         crate::rfc3339::parse(&t.updated)
-            .map(|u| tz.day(u) == day)
+            .map(|u| u >= since)
             .unwrap_or(false)
     };
     let visible: Vec<&crate::db::Task> = tasks
@@ -1466,7 +1539,8 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         .count();
     let mut out = format!("daily {day} ({})\n", tz.label);
     out.push_str(&format!(
-        "tasks today: done={done} failed={failed} · now: running={running} queued={held}\n"
+        "tasks in the {}: done={done} failed={failed} · now: running={running} queued={held}\n",
+        window.phrase()
     ));
 
     let needs_you: Vec<String> = visible
@@ -1550,19 +1624,37 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         }
     }
 
-    let usage = shared.db.usage_by_day_tz(1, tz).unwrap_or_default();
-    let runs = shared.db.runs_on_day(tz, &day).unwrap_or_default();
+    // The provider lines cover the same window as the task line above: the
+    // rows recorded (and runs started) since `since`, not the calendar day.
+    let usage = shared
+        .db
+        .usage_by_day_range_since(&tz.day(since), &day, tz, None, Some(since))
+        .unwrap_or_default();
+    let mut runs = shared
+        .db
+        .runs_on_day(tz, &tz.day(since))
+        .unwrap_or_default();
+    if tz.day(since) != day {
+        runs.extend(shared.db.runs_on_day(tz, &day).unwrap_or_default());
+    }
+    runs.retain(|r| crate::tz::DisplayTz::parse_utc(&r.started).is_some_and(|t| t >= since));
     let now = crate::clock::Clock::system().now();
     if !cfg.providers.is_empty() {
         out.push_str("\nProviders\n");
     }
     for p in &cfg.providers {
-        let u = usage.iter().find(|r| r.provider == p.name && r.day == day);
-        let hit = u
-            .and_then(|u| hit_ratio_from_sums(&p.kind, u.input, u.cache_read, u.cache_write))
+        let rows = usage.iter().filter(|r| r.provider == p.name);
+        let (input, cache_read, cache_write, cost) = rows.fold((0, 0, 0, 0.0), |a, r| {
+            (
+                a.0 + r.input,
+                a.1 + r.cache_read,
+                a.2 + r.cache_write,
+                a.3 + r.cost_usd,
+            )
+        });
+        let hit = hit_ratio_from_sums(&p.kind, input, cache_read, cache_write)
             .map(|h| format!("{:.0}%", h * 100.0))
             .unwrap_or_else(|| "-".into());
-        let cost = u.map(|u| u.cost_usd).unwrap_or(0.0);
         let ok = runs
             .iter()
             .filter(|r| r.provider == p.name && r.outcome.as_deref() == Some("success"))

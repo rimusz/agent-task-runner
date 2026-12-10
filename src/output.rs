@@ -154,7 +154,8 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
             SourceKind::from_message_source(&task.source_kind),
             SourceKind::Telegram | SourceKind::Slack
         );
-        if !(chat_started && task.output_kind == "reply") {
+        let report_back = shared.config.read().unwrap().telegram.report_back;
+        if !(report_back && chat_started && task.output_kind == "reply") {
             return Ok(());
         }
     }
@@ -1697,8 +1698,8 @@ cli = "/bin/true"
         let e = env();
         e.shared.config.write().unwrap().telegram.enabled = true;
         let payload = json!({"text": "UNIQ-ASSISTANT-`x`"});
-        task(&e, "tg873752741", "reply", "", "telegram", "hi");
-        let at = e.shared.db.get_task("tg873752741").unwrap().unwrap();
+        task(&e, "tg12345", "reply", "", "telegram", "hi");
+        let at = e.shared.db.get_task("tg12345").unwrap().unwrap();
         deliver_reply(&e.shared, &at, SourceKind::Telegram, &payload).unwrap();
         assert!(!crate::telegram::pending_notify_lines()
             .iter()

@@ -122,12 +122,12 @@ pub struct ProofLaneKey {
     pub round: u32,
 }
 
-/// `mini-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
+/// `mhost-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
 /// `nixer-app-11-ios` → issue 11, lane ios, round 1.
 ///
 /// A trailing `-rN` is the round. The token before the lane is a git sha when
 /// it is 7 or more hex characters, and that token is not the issue number even
-/// when it is all digits (`mini-345-47835836-ios` is issue 345, not 47835836).
+/// when it is all digits (`mhost-345-47835836-ios` is issue 345, not 47835836).
 /// The issue is the rightmost all-digit segment of at most 6 digits before that.
 pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
     let (stem, round) = match key.rsplit_once("-r") {
@@ -164,7 +164,7 @@ pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
     Some(ProofLaneKey { issue, lane, round })
 }
 
-/// Short sha embedded in a dispatcher proof key (`m1pro-347-3ea14be3-android-r3`).
+/// Short sha embedded in a dispatcher proof key (`m1-347-3ea14be3-android-r3`).
 /// Absent for `nixer-app-11-ios` style keys.
 pub fn proof_lane_sha_token(key: &str) -> Option<&str> {
     let stem = match key.rsplit_once("-r") {
@@ -562,12 +562,15 @@ pub fn view_for(
         (live == Some(false)).then_some(LaneGap::NotReported)
     };
     let lane_gap = [gap("ios"), gap("android")];
+    // Chat assistant turns (`tg…`, `sl_…`) are not work: they never make a
+    // worker busy for hub lanes (#400).
     let mut running: Vec<String> = st
         .get("running")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|k| k.as_str().map(String::from))
+                .filter(|k| !crate::telegram::is_assistant_key(k))
                 .collect()
         })
         .unwrap_or_default();
@@ -575,7 +578,7 @@ pub fn view_for(
         for t in tasks {
             if t.get("status").and_then(|s| s.as_str()) == Some("running") {
                 if let Some(k) = t.get("key").and_then(|k| k.as_str()) {
-                    if !running.iter().any(|r| r == k) {
+                    if !crate::telegram::is_assistant_key(k) && !running.iter().any(|r| r == k) {
                         running.push(k.to_string());
                     }
                 }
@@ -740,7 +743,7 @@ pub fn is_fail_outcome(outcome: &str) -> bool {
 /// so an older round later in the list does not win.
 ///
 /// A proof lane matches when the key parses to this issue and lane
-/// (`mini-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
+/// (`mhost-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
 /// is that number and the key ends with `-{lane}`. The repo may be the watch
 /// name, `owner/name`, or a checkout path ending in the name or `{name}-atr`.
 /// An empty repo is accepted only when the key itself parses to this lane.

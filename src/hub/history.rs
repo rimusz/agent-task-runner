@@ -67,9 +67,10 @@ impl HistoryCache {
     }
 }
 
-/// What the usage section covers (#338): `?period=` on `/hub.json`, the same
-/// words as the machine dashboard's period (`24h`, `7d`, `30d`, `month`,
-/// `custom` with `from` and `to`).
+/// What the usage section covers (#338): `?period=` on `/hub.json`, one of
+/// the shared choices ([`crate::period::CHOICES`]: `24h`, `7d`, `30d`, or
+/// `custom` with `from` and `to`). Old words are read as their shared choice
+/// (`month` as `30d`), so an old page or a bookmark still gets an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Range {
     /// The last N hours, one bucket per UTC hour, read live from the workers.
@@ -91,7 +92,8 @@ pub const HOURLY_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Range {
     /// `?period=` (and `from`/`to` for `custom`) of a `/hub.json` request.
-    /// No period is the last 30 days; a bad one is an error the page shows.
+    /// No period is the last 24 hours (#403: the page opens on it); a bad one
+    /// is an error the page shows.
     pub fn from_query(query: Option<&str>, now: Timestamp) -> Result<Range> {
         let (mut period, mut from, mut to) = (None, None, None);
         for part in query.unwrap_or("").split('&') {
@@ -105,20 +107,24 @@ impl Range {
                 _ => {}
             }
         }
-        let period = period.unwrap_or_else(|| "30d".to_string());
-        if period == "24h" {
-            return Ok(Range::Hours(HOURS));
-        }
+        use crate::period::Choice;
+        let choice = match period.as_deref() {
+            None => crate::period::DEFAULT,
+            Some(p) => Choice::parse(p).ok_or_else(|| {
+                anyhow::anyhow!("unknown period {p:?} ({})", crate::period::tokens_line())
+            })?,
+        };
         let utc = crate::tz::DisplayTz::parse("UTC")?;
         let today = crate::usage::parse_ymd(&utc.day(now))?;
-        let (p, word) = match period.as_str() {
-            "7d" | "30d" | "month" => (crate::usage::parse_period(&period)?, period.clone()),
-            "custom" => {
-                let p = crate::usage::resolve(None, 0, from.as_deref(), to.as_deref())?;
-                (p, "custom".to_string())
+        let p = match choice {
+            Choice::Hours24 => return Ok(Range::Hours(HOURS)),
+            Choice::Custom if from.is_none() && to.is_none() => {
+                anyhow::bail!("custom needs a from and a to date")
             }
-            other => anyhow::bail!("unknown period {other:?} (24h, 7d, 30d, month or custom)"),
+            Choice::Custom => crate::usage::resolve(None, None, from.as_deref(), to.as_deref())?,
+            fixed => crate::usage::Period::from_choice(fixed).expect("a fixed window"),
         };
+        let word = choice.token().to_string();
         let (from, to) = p.range(&utc, now)?;
         let to = to.min(today);
         if from > to {
@@ -165,11 +171,10 @@ impl Range {
         t >= from && to.is_none_or(|end| t < end)
     }
 
-    /// The short form a tab or a total says: "24 h", "7 d", "this month".
+    /// The short form a tab or a total says: "24 h", "7 d", "16 d".
     pub fn short(&self) -> String {
         match self {
             Range::Hours(h) => format!("{h} h"),
-            Range::Days { period, .. } if period == "month" => "this month".into(),
             Range::Days { from, to, .. } => {
                 let days = to.since(*from).map(|s| s.get_days()).unwrap_or(0) + 1;
                 format!("{days} d")
@@ -180,11 +185,12 @@ impl Range {
     /// What the section heading says: "last 7 days", "1 to 14 Nov 2026".
     pub fn label(&self) -> String {
         match self {
+            Range::Hours(24) => crate::period::Choice::Hours24.phrase().into(),
             Range::Hours(h) => format!("last {h} hours"),
             Range::Days { period, from, to } => match period.as_str() {
-                "7d" => "last 7 days".into(),
-                "30d" => "last 30 days".into(),
-                "month" => "this month".into(),
+                "7d" | "30d" => crate::period::Choice::parse(period)
+                    .map(|c| c.phrase().to_string())
+                    .unwrap_or_default(),
                 _ if from == to => format!("{from}"),
                 _ => format!("{from} to {to}"),
             },
@@ -430,7 +436,57 @@ struct Cell {
     cost: Option<f64>,
 }
 
+/// The share served from cache in percent, by the same rule as `atr usage`
+/// and `/usage` (`hit_ratio_from_sums`); `None` when nothing was read.
+fn kind_hit(kind: &str, c: &Cell) -> Option<i64> {
+    crate::providers::hit_ratio_from_sums(kind, c.input, c.cached, c.cache_write)
+        .map(|h| (h * 100.0).round() as i64)
+}
+
 impl Cell {
+    fn sum(cells: &[Cell]) -> Cell {
+        let mut t = Cell::default();
+        for c in cells {
+            t.merge(c);
+        }
+        t
+    }
+
+    fn merge(&mut self, c: &Cell) {
+        self.runs += c.runs;
+        self.successes += c.successes;
+        self.input += c.input;
+        self.cached += c.cached;
+        self.cache_write += c.cache_write;
+        self.output += c.output;
+        if let Some(v) = c.cost {
+            self.cost = Some(self.cost.unwrap_or(0.0) + v);
+        }
+    }
+
+    /// One provider's range totals (#403): tokens read and written, the share
+    /// served from cache (`hit_pct`, cached over everything read, as the page
+    /// shows it) and the money caching saved (`saved_usd`, the same estimate
+    /// as `atr usage` and `/usage`; `null` without a reported cost).
+    fn totals(&self, kind: &str) -> Value {
+        json!({
+            "runs": self.runs,
+            "successes": self.successes,
+            "input": self.input,
+            "cached": self.cached,
+            "cache_write": self.cache_write,
+            "output": self.output,
+            // Everything read, by the provider kind's rule (`prompt_tokens`:
+            // a codex input already holds its cache writes).
+            "read": crate::usage::prompt_tokens(kind, self.input, self.cached, self.cache_write),
+            "cost_usd": self.cost,
+            "hit_pct": kind_hit(kind, self),
+            "saved_usd": self.cost.and_then(|c| {
+                crate::usage::estimated_usd_saved(kind, self.input, self.cached, self.cache_write, c)
+            }),
+        })
+    }
+
     fn add(&mut self, r: &HubUsageDay) {
         self.runs += r.runs;
         self.successes += r.successes;
@@ -458,7 +514,7 @@ impl Cell {
 
 /// The `history` object for `/hub.json` over the last [`DAYS`] days.
 pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Value {
-    let range = Range::from_query(None, now).expect("the default range is valid");
+    let range = Range::from_query(Some("period=30d"), now).expect("30d is a valid range");
     build_range(db, cfg, cache, now, &range)
 }
 
@@ -535,6 +591,10 @@ pub fn build_range(
             .or_insert_with(|| vec![Cell::default(); days.len()])[i]
             .add(r);
     }
+    let mut all = Cell::default();
+    let mut saved_all: Option<f64> = None;
+    let mut hit_den = 0i64;
+    let mut read_all = 0i64;
     let providers: Vec<Value> = provs
         .into_iter()
         .map(|(name, (kind, by_day, by_worker))| {
@@ -542,14 +602,32 @@ pub fn build_range(
                 .into_iter()
                 .map(|(w, cells)| (w, Value::Array(cells.iter().map(Cell::json).collect())))
                 .collect();
+            let sum = Cell::sum(&by_day);
+            let totals = sum.totals(&kind);
+            all.merge(&sum);
+            hit_den += crate::usage::hit_denom(&kind, sum.input, sum.cached, sum.cache_write);
+            read_all += crate::usage::prompt_tokens(&kind, sum.input, sum.cached, sum.cache_write);
+            if let Some(v) = totals["saved_usd"].as_f64() {
+                saved_all = Some(saved_all.unwrap_or(0.0) + v);
+            }
             json!({
                 "name": name,
                 "kind": kind,
                 "by_day": by_day.iter().map(Cell::json).collect::<Vec<_>>(),
                 "by_worker": by_worker,
+                "totals": totals,
             })
         })
         .collect();
+    // The section's totals (#403): every provider in the range, with the
+    // money caching saved where a provider reports cost.
+    let mut totals = all.totals("");
+    // Each provider's own "read", summed: merged fields have no kind.
+    totals["read"] = json!(read_all);
+    // Cached over each provider's own denominator, as the `/usage` total.
+    totals["hit_pct"] =
+        json!((hit_den > 0).then(|| ((all.cached as f64 / hit_den as f64) * 100.0).round() as i64));
+    totals["saved_usd"] = json!(saved_all);
 
     let workers: Vec<Value> = cfg
         .workers
@@ -591,6 +669,7 @@ pub fn build_range(
         "label": range.label(),
         "days": days,
         "providers": providers,
+        "totals": totals,
         "workers": workers,
         "missing": missing,
     })
@@ -618,13 +697,13 @@ cli = "/bin/true"
 name = "r"
 path = "/tmp"
 github = "acme/r"
-label = "atr:mini"
+label = "atr:mhost"
 [hub]
 enabled = true
 intake_labels = ["atr:go", "atr:code"]
 coding_labels = ["atr:code"]
 [[worker]]
-name = "mini"
+name = "mhost"
 status_url = "http://127.0.0.1:1/status"
 [[worker]]
 name = "m1"
@@ -653,12 +732,12 @@ status_url = "http://127.0.0.1:2/status"
     #[test]
     fn usage_url_follows_the_status_url() {
         assert_eq!(
-            usage_url("http://mini:7420/status", 30),
-            "http://mini:7420/usage/daily?days=30"
+            usage_url("http://mhost:7420/status", 30),
+            "http://mhost:7420/usage/daily?days=30"
         );
         assert_eq!(
-            usage_url("http://mini:7420/status/", 7),
-            "http://mini:7420/usage/daily?days=7"
+            usage_url("http://mhost:7420/status/", 7),
+            "http://mhost:7420/usage/daily?days=7"
         );
     }
 
@@ -669,7 +748,7 @@ status_url = "http://127.0.0.1:2/status"
         let cfg = cfg();
         let n = refresh_with(&db, &cache, &cfg.workers, now(), INTERVAL, &|w| {
             Ok(match w.name.as_str() {
-                "mini" => body(vec![
+                "mhost" => body(vec![
                     row("2026-12-07", "claude", 100, Some(1.5)),
                     row("2026-12-06", "claude", 40, None),
                 ]),
@@ -690,7 +769,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(p["by_day"][28]["input"], 40);
         assert!(p["by_day"][28]["cost_usd"].is_null(), "no cost reported");
         assert_eq!(p["by_day"][0]["input"], 0);
-        assert_eq!(p["by_worker"]["mini"][29]["input"], 100);
+        assert_eq!(p["by_worker"]["mhost"][29]["input"], 100);
         assert_eq!(p["by_worker"]["m1"][29]["input"], 50);
         assert!(p["by_worker"]["m1"][28]["input"] == 0);
         assert!(h["missing"].as_array().unwrap().is_empty());
@@ -738,7 +817,7 @@ status_url = "http://127.0.0.1:2/status"
         assert!(missing[0]
             .as_str()
             .unwrap()
-            .starts_with("no history from mini"));
+            .starts_with("no history from mhost"));
     }
 
     #[test]
@@ -868,19 +947,17 @@ status_url = "http://127.0.0.1:2/status"
             days("period=30d"),
             ("30d".into(), d("2026-11-08"), d("2026-12-07"))
         );
+        // `month` left the picker: it is read as the last 30 days.
         assert_eq!(
             days("period=month"),
-            ("month".into(), d("2026-12-01"), d("2026-12-07"))
+            ("30d".into(), d("2026-11-08"), d("2026-12-07"))
         );
         assert_eq!(
             days("period=custom&from=2026-11-01&to=2026-11-14"),
             ("custom".into(), d("2026-11-01"), d("2026-11-14"))
         );
-        // No period is the last 30 days, as before #338.
-        assert_eq!(
-            Range::from_query(None, now()).unwrap(),
-            Range::from_query(Some("period=30d"), now()).unwrap()
-        );
+        // No period is the last 24 hours (#403; it was 30 days before).
+        assert_eq!(Range::from_query(None, now()).unwrap(), Range::Hours(24));
         // A custom end in the future stops today; a long one is cut to 92 days.
         assert_eq!(
             days("period=custom&from=2026-12-05&to=2027-01-01").2,
@@ -903,7 +980,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(label("period=24h"), "last 24 hours");
         assert_eq!(label("period=7d"), "last 7 days");
         assert_eq!(label("period=30d"), "last 30 days");
-        assert_eq!(label("period=month"), "this month");
+        assert_eq!(label("period=month"), "last 30 days");
         assert_eq!(
             label("period=custom&from=2026-11-01&to=2026-11-14"),
             "2026-11-01 to 2026-11-14"
@@ -934,7 +1011,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(hours.short(), "24 h");
         assert_eq!(r("period=7d").short(), "7 d");
         assert_eq!(r("period=30d").short(), "30 d");
-        assert_eq!(r("period=month").short(), "this month");
+        assert_eq!(r("period=month").short(), "30 d");
     }
 
     #[test]
@@ -960,6 +1037,19 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(by_day.len(), 7);
         assert_eq!(by_day[6]["input"], 200, "two workers");
         assert_eq!(by_day[1]["input"], 80);
+        // #403: the range totals per provider and for the section, with the
+        // money caching saved by the same estimate as `atr usage`.
+        let t = &h["providers"][0]["totals"];
+        assert_eq!(t["input"], 280);
+        assert_eq!(t["cached"], 40);
+        assert_eq!(t["read"], 340);
+        assert_eq!(t["runs"], 8);
+        assert_eq!(t["hit_pct"], 12);
+        assert_eq!(t["cost_usd"], 2.0);
+        let saved = crate::usage::estimated_usd_saved("claude", 280, 40, 20, 2.0).unwrap();
+        assert_eq!(t["saved_usd"].as_f64(), Some(saved));
+        assert_eq!(h["totals"]["read"], 340);
+        assert_eq!(h["totals"]["saved_usd"].as_f64(), Some(saved));
         // A custom range that ends before today leaves later days out.
         let range =
             Range::from_query(Some("period=custom&from=2026-11-19&to=2026-11-21"), now()).unwrap();
@@ -969,6 +1059,54 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(h["providers"].as_array().unwrap().len(), 1);
     }
 
+    /// #403: "in" is everything read by the provider kind's rule. A codex
+    /// input already holds its cache writes (stored input 40, cache read 160,
+    /// cache write 10 is 200 read, 80% cached, not 210); the section total is
+    /// each provider's own read, summed.
+    #[test]
+    fn read_follows_the_kind_and_the_total_sums_each_provider() {
+        let (_d, db) = db();
+        let cache = HistoryCache::default();
+        let cfg = cfg();
+        let first = cfg.workers[0].name.clone();
+        let cell = |provider: &str, kind: &str, input: i64, cached: i64, write: i64| {
+            json!({"day": "2026-12-07", "provider": provider, "kind": kind, "runs": 1,
+                   "successes": 1, "input": input, "cached": cached, "cache_write": write,
+                   "output": 5, "cost_usd": null})
+        };
+        refresh_with(&db, &cache, &cfg.workers, now(), INTERVAL, &|w| {
+            Ok(body(if w.name == first {
+                vec![
+                    cell("codex", "codex", 40, 160, 10),
+                    cell("claude", "claude", 100, 800, 20),
+                ]
+            } else {
+                vec![]
+            }))
+        });
+        let range = Range::from_query(Some("period=7d"), now()).unwrap();
+        let h = build_range(&db, &cfg, &cache, now(), &range);
+        let p = |name: &str| {
+            h["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .unwrap()["totals"]
+                .clone()
+        };
+        assert_eq!(p("codex")["read"], 200);
+        assert_eq!(p("codex")["hit_pct"], 80);
+        assert_eq!(p("claude")["read"], 920);
+        assert_eq!(p("claude")["hit_pct"], 87);
+        let codex = crate::usage::prompt_tokens("codex", 40, 160, 10);
+        let claude = crate::usage::prompt_tokens("claude", 100, 800, 20);
+        assert_eq!(h["totals"]["read"], codex + claude);
+        assert_eq!(h["totals"]["read"], 1120);
+        // 960 cached over 200 + 920 read.
+        assert_eq!(h["totals"]["hit_pct"], 86);
+    }
+
     #[test]
     fn last_24_hours_merges_hourly_reads_and_names_old_workers() {
         let (_d, db) = db();
@@ -976,7 +1114,7 @@ status_url = "http://127.0.0.1:2/status"
         let cfg = cfg();
         let n = refresh_hourly_with(&cache, &cfg.workers, now(), HOURLY_INTERVAL, &|w| {
             Ok(match w.name.as_str() {
-                "mini" => hourly_body(vec![
+                "mhost" => hourly_body(vec![
                     hour_row("2026-12-07T10:00:00Z", "claude", 5),
                     hour_row("2026-12-06T11:00:00Z", "claude", 7),
                     // Outside the 24 buckets: left out.
@@ -999,7 +1137,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(p["by_day"][23]["input"], 5);
         assert_eq!(p["by_day"][0]["input"], 7);
         assert_eq!(p["by_day"][0]["cost_usd"], 0.25);
-        assert_eq!(p["by_worker"]["mini"][23]["input"], 5);
+        assert_eq!(p["by_worker"]["mhost"][23]["input"], 5);
         assert!(p["by_worker"].get("m1").is_none());
         assert_eq!(h["missing"], json!(["no hourly data from m1"]));
         // Read again no sooner than a minute; a failed read keeps the rows.
@@ -1027,8 +1165,8 @@ status_url = "http://127.0.0.1:2/status"
     #[test]
     fn hourly_url_follows_the_status_url() {
         assert_eq!(
-            hourly_url("http://mini:7420/status", 24),
-            "http://mini:7420/usage/daily?hours=24"
+            hourly_url("http://mhost:7420/status", 24),
+            "http://mhost:7420/usage/daily?hours=24"
         );
     }
 

@@ -115,6 +115,9 @@ jobs:
         run: sh tests/release-decide.sh
       - name: skills in sync
         run: sh tests/skills-sync.sh
+      # No internal data in tracked files (tests/public-hygiene.patterns).
+      - name: public hygiene
+        run: sh tests/public-hygiene.sh
       - name: Job timing
         if: always()
         run: |

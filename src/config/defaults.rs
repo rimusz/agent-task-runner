@@ -453,7 +453,7 @@ pub fn default_config_path() -> PathBuf {
     default_atr_dir().join("config.toml")
 }
 
-/// SQLite lives under XDG data, not next to config. A Mini upgrade that
+/// SQLite lives under XDG data, not next to config. An upgrade that
 /// pointed `state_db` at `~/.config/atr/state.db` would otherwise open a
 /// brand-new empty database and drop the live task/run history.
 pub fn default_state_db_path() -> PathBuf {

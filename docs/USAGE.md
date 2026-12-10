@@ -153,8 +153,8 @@ Hub mode (opt-in, [HUB.md](HUB.md)) keeps a `[[worker]]` list. Edit it with comm
 ```bash
 atr worker list [--json] [--no-check]
 atr worker add --name m1 --status-url https://m1.example.ts.net/status
-atr worker add --name rsmbp --status-url https://rs.example.ts.net/status --daytime-only --window 09:00-18:00
-atr worker add --name mini --local
+atr worker add --name rhost --status-url https://rs.example.ts.net/status --daytime-only --window 09:00-18:00
+atr worker add --name mhost --local
 atr worker remove --name m1
 atr worker drain --name m1      # no new lanes; in-flight finish
 atr worker undrain --name m1
@@ -221,7 +221,8 @@ atr slack test
 /assistant
 /assistant grok
 @claude how do I add kimi?
-/usage month
+/usage 7d
+/usage 2026-12-01 2026-12-09
 /cancel my-task
 /dashboard
 ```
@@ -247,6 +248,8 @@ atr config get telegram.assistant.providers
 
 **Dashboard.** While atr is running, open the dashboard with `atr ui`: `http://127.0.0.1:7421/` (the hub service) after `atr service install`, or `http://127.0.0.1:7420/` when atr runs as one process ([Dashboard](#dashboard) below). It is read-only: what is running, what is queued, recent results, and usage. No buttons. Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter are merged, with one reset date (the later one when they differ). Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
 
+**Time windows.** Every place that shows a window offers the same ones, in the same order and words (#403): **24 hours** (the default), **7 days**, **30 days**, and **Custom** (a from and a to date). That is the hub dashboard picker (`/hub.json?period=24h|7d|30d|custom`), the machine page, `atr usage --period 24h|7d|30d` (or `--from`/`--to`), the MCP `usage_summary` tool, and Telegram and Slack `/usage`, `/status` and `/tasks`. 24 hours is rolling (the last 24 hours, not the calendar day). For usage the longer windows are whole days ending today (usage is kept per day); task lists (`/tasks`, the machine page's task filter) count 7 × 24 and 30 × 24 hours back from now. "Today" and "This month" are gone; the old words still work and mean 24 hours and 30 days.
+
 **Terminal.**
 
 ```bash
@@ -259,7 +262,9 @@ atr status --watch
 atr status --json
 atr tasks
 atr tasks my-task
+atr usage
 atr usage --repo demo-1 --period 7d
+atr usage --from 2026-12-01 --to 2026-12-09
 atr usage --plan
 atr usage --plan --json
 atr logs -f
@@ -308,7 +313,7 @@ Telegram command to CLI:
 | `/config pull` | `atr config pull` | none |
 | `/providers …`, `/enable`, `/disable` | `atr providers [add\|enable\|disable\|move\|model]` | none |
 | `/repos` | `atr repos list` | none |
-| `/usage [period] [repo]` | `atr usage [--period P] [--repo R]` or `atr usage --plan [--json]` | none |
+| `/usage [24h\|7d\|30d\|<from> <to>] [repo]` | `atr usage [--period 24h\|7d\|30d] [--from D --to D] [--repo R]` or `atr usage --plan [--json]` | none |
 | `/shadow` | `atr shadow report` | none |
 | `/doctor` | `atr doctor` | none |
 | `/tokens` | `atr github token list` | none |
@@ -646,11 +651,11 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | Command | What it does | Group |
 |---|---|---|
 | `/dashboard` (also `/ui`) | Dashboard link | Watch |
-| `/status [done\|failed\|running\|waiting\|idle\|all]` | Today's summary & live tasks | Watch |
-| `/tasks` | Today's & recent tasks | Watch |
+| `/status [done\|failed\|running\|waiting\|idle\|all]` | Last 24 hours & live tasks | Watch |
+| `/tasks` | Tasks: 24 hours, 7 days, 30 days | Watch |
 | `/task <id>` | Inspect a task | Watch |
 | `/diff <id>` | View a task's diff | Watch |
-| `/usage [period] [repo]` | Spend, cache & plan quotas | Watch |
+| `/usage [24h\|7d\|30d\|from to] [repo]` | Spend, cache & plan quotas | Watch |
 | `/doctor` | Health checks (problems only) | Watch |
 | `/tokens` | GitHub token health | Watch |
 | `/diag <command>` | Read-only atr command output | Watch |
@@ -692,8 +697,8 @@ Details (allowed private chats only):
 
 | Command | What it does |
 |---|---|
-| `/status [today\|done\|failed\|running\|waiting\|idle\|all] [repo]` | HTML card. Bare `/status` is **today in UTC** (header says `Today (UTC)`), plus anything still `running`, `queued`, or `held`. Older failures are one history line. `failed` and `all` (and the other group names) are all-time and split under 4096 characters instead of cutting off at 3500. Buttons: Today, Running, Failed (all), All, Refresh. Repos and the 7-day cache stay on `/repos` and `/usage` |
-| `/tasks [today\|7d\|failed\|all\|repo]`, `/task <id>` | HTML list, 8 per page, default today (UTC) plus live/queued/held. `Next` / `Prev` edit the same message. No mid-line `…[truncated]` |
+| `/status [24h\|7d\|30d\|done\|failed\|running\|waiting\|idle\|all] [repo]` | HTML card. Bare `/status` is **the last 24 hours** (`7d` / `30d` for a longer window) (header says `24 hours (UTC)`), plus anything still `running`, `queued`, or `held`. Older failures are one history line. `failed` and `all` (and the other group names) are all-time and split under 4096 characters instead of cutting off at 3500. Buttons: 24 hours, Running, Failed (all), All, Refresh. Repos and the 7-day cache stay on `/repos` and `/usage` |
+| `/tasks [24h\|7d\|30d\|failed\|all\|repo]`, `/task <id>` | HTML list, 8 per page, default the last 24 hours plus live/queued/held. Buttons: 24 hours, 7 days, 30 days, Failed, All. `Next` / `Prev` edit the same message. No mid-line `…[truncated]` |
 | `/cancel <id>` | cancel a task (asks Confirm) |
 | `/doctor` | `atr doctor`, warn/FAIL lines only |
 | `/tokens` | GitHub tokens: owner, env var, ok/warn/fail, days left — never values |

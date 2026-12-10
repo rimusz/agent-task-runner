@@ -17,7 +17,7 @@
       "ATR_MCP_HOST": {
         "type": "string",
         "title": "atr host",
-        "description": "Hostname that serves atr's /mcp over HTTPS, for example ai-stack.tailxxxx.ts.net from Tailscale Serve. No https:// and no /mcp; add :port only if HTTPS is not on 443.",
+        "description": "Hostname that serves atr's /mcp over HTTPS, for example host-a.tailxxxx.ts.net from Tailscale Serve. No https:// and no /mcp; add :port only if HTTPS is not on 443.",
         "minLength": 1
       },
       "ATR_MCP_TOKEN": {

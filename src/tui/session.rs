@@ -691,7 +691,7 @@ pub fn check_provider_available(shared: &Shared, key: &str) -> Result<()> {
 }
 
 /// Assistant bubble for the **latest** run only. Never falls back to
-/// `tasks.result_text` (that can be an older success — Rs-MBP painted
+/// `tasks.result_text` (that can be an older success — host-b painted
 /// Claude's "stray keystroke" over a dead grok run).
 pub fn collect_result(shared: &Shared, key: &str) -> TurnResult {
     let runs = shared.db.list_runs(Some(key)).unwrap_or_default();

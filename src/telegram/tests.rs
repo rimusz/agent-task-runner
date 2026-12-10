@@ -130,7 +130,7 @@ fn tasks_and_task_are_readable_on_phone() {
     let empty =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
     let out = handle_update(&shared, &empty).unwrap();
-    assert!(out[0].text.contains("Tasks · Today"), "{}", out[0].text);
+    assert!(out[0].text.contains("Tasks · 24 hours"), "{}", out[0].text);
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("(none)"), "{}", out[0].text);
 
@@ -337,10 +337,13 @@ fn parse_status_args_treats_group_names_not_as_repo() {
     let repo = parse_status_args(&["nixer"]);
     assert!(repo.full);
     assert_eq!(repo.repo.as_deref(), Some("nixer"));
-    assert!(matches!(
-        repo.scope,
-        crate::telegram::format::TgStatusScope::Today
-    ));
+    assert!(repo.scope == crate::telegram::format::TgStatusScope::recent());
+    // #403: every fixed window is a window, not a repo name.
+    let week = parse_status_args(&["7d", "app"]);
+    assert!(
+        week.scope == crate::telegram::format::TgStatusScope::Window(crate::period::Choice::Days7)
+    );
+    assert_eq!(week.repo.as_deref(), Some("app"));
     let both = parse_status_args(&["failed", "nixer"]);
     assert!(both.full);
     assert!(both.filter.failing && !both.filter.done);
@@ -355,7 +358,7 @@ fn format_status_is_readable_on_phone() {
             {
                 "name": "nixer",
                 "enabled": true,
-                "github": "TaskrApps/nixer-app",
+                "github": "OtherOrg/nixer-app",
                 "label": "for:annie"
             },
         ],
@@ -410,7 +413,7 @@ fn format_status_is_readable_on_phone() {
     });
     let q = parse_status_args(&[]);
     let text = format_status_body(&v, false, &q, true);
-    assert!(text.contains("Today (UTC)"), "{text}");
+    assert!(text.contains("24 hours (UTC)"), "{text}");
     assert!(text.contains("intake on"), "{text}");
     assert!(!text.contains("Repos"), "{text}");
     assert!(!text.contains("headline 83%"), "{text}");
@@ -629,6 +632,7 @@ fn bot_commands_menu_equals_the_command_table() {
     }
     assert!(!names.iter().any(|c| *c == "sh" || *c == "shell"));
     assert!(!is_driveable_command("/sh"));
+    assert!(is_driveable_command("/dashboard") && is_driveable_command("/ui"));
     let help = commands_text(false);
     assert!(!help.contains("/sh "));
     assert!(help.contains("/doctor") && help.contains("/tokens"));
@@ -739,7 +743,7 @@ fn usage_today_uses_timezone() {
     let out = handle_update(&shared, &upd).unwrap();
     assert!(out[0].text.contains("Usage"), "{}", out[0].text);
     assert!(out[0].text.contains("UTC"));
-    assert!(out[0].text.contains("today"), "{}", out[0].text);
+    assert!(out[0].text.contains("last 24 hours"), "{}", out[0].text);
     assert!(!out[0].text.contains("in="), "{}", out[0].text);
 }
 
@@ -767,10 +771,19 @@ fn usage_month_includes_savings() {
         .unwrap();
     let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/usage month"}});
     let out = handle_update(&shared, &upd).unwrap();
-    assert!(out[0].text.contains("Usage · month"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("Usage · last 30 days"),
+        "{}",
+        out[0].text
+    );
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("• claude"), "{}", out[0].text);
-    assert!(out[0].text.contains("800 cached"), "{}", out[0].text);
+    // #403: "in" is everything read (100 + 800 + 20), as on the hub dashboard.
+    assert!(
+        out[0].text.contains("920 in · 87% cached"),
+        "{}",
+        out[0].text
+    );
     assert!(!out[0].text.contains("cached="), "{}", out[0].text);
     assert!(!out[0].text.contains("saved=800"), "{}", out[0].text);
     assert!(out[0].text.contains("Total"), "{}", out[0].text);
@@ -1205,9 +1218,9 @@ cli = "/bin/true"
     let repo = parse_add_command(&cfg, "/add demo --provider grok ship it").unwrap();
     assert_eq!(repo.workspace, AddWorkspace::Repo("demo".into()));
     assert_eq!(repo.provider.as_deref(), Some("grok"));
-    let mini_prompt = parse_add_command(&cfg, "/add mini say hello").unwrap();
+    let mini_prompt = parse_add_command(&cfg, "/add mhost say hello").unwrap();
     assert_eq!(mini_prompt.workspace, AddWorkspace::None);
-    assert_eq!(mini_prompt.prompt, "mini say hello");
+    assert_eq!(mini_prompt.prompt, "mhost say hello");
     assert!(parse_add_command(&cfg, "/add --provider nope hi")
         .unwrap_err()
         .contains("unknown provider"));
@@ -1264,15 +1277,15 @@ fn parse_add_mini_selects_repo_when_configured() {
     let shared = harness_shared_with(
         r#"
 [[repo]]
-name = "mini"
+name = "mhost"
 path = "{root}"
-github = "o/mini"
+github = "o/mhost"
 enabled = true
 "#,
     );
     let cfg = shared.config.read().unwrap().clone();
-    let spec = parse_add_command(&cfg, "/add mini ship it").unwrap();
-    assert_eq!(spec.workspace, AddWorkspace::Repo("mini".into()));
+    let spec = parse_add_command(&cfg, "/add mhost ship it").unwrap();
+    assert_eq!(spec.workspace, AddWorkspace::Repo("mhost".into()));
     assert_eq!(spec.prompt, "ship it");
 }
 
@@ -1291,7 +1304,7 @@ host_dir = "{root}/ops"
     );
     assert!(body.contains("queued"), "{body}");
     assert!(body.contains("host"), "{body}");
-    assert!(!body.contains("mini"), "{body}");
+    assert!(!body.contains("mhost"), "{body}");
     let tasks = shared.db.list_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].workspace_kind, "dir");
@@ -1895,8 +1908,8 @@ mod send_retry {
             "/add repo fix user@example.com"
         );
         assert_eq!(
-            strip_bot_mention("/remember email is rimas@example.com"),
-            "/remember email is rimas@example.com"
+            strip_bot_mention("/remember email is owner@example.com"),
+            "/remember email is owner@example.com"
         );
         assert_eq!(strip_bot_mention("/status@mybot"), "/status");
     }
@@ -1973,7 +1986,7 @@ fn status_defaults_to_today_and_hides_old_failures() {
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
     let out = handle_update(&shared, &upd).unwrap();
     let text = &out[0].text;
-    assert!(text.contains("Today (UTC)"), "{text}");
+    assert!(text.contains("24 hours (UTC)"), "{text}");
     assert!(text.contains("<code>live-1</code>"), "{text}");
     assert!(text.contains("<code>done-today</code>"), "{text}");
     assert!(!text.contains("old-0"), "{text}");
@@ -2065,7 +2078,7 @@ fn tasks_paginates_without_midword_truncation() {
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
     let out = handle_update(&shared, &upd).unwrap();
     let text = &out[0].text;
-    assert!(text.contains("Today (30)"), "{text}");
+    assert!(text.contains("24 hours (30)"), "{text}");
     assert!(text.contains("<code>page-task-00</code>"), "{text}");
     assert!(text.contains("<code>page-task-07</code>"), "{text}");
     assert!(!text.contains("page-task-08"), "{text}");
@@ -2081,7 +2094,7 @@ fn tasks_paginates_without_midword_truncation() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(next, "ts:today:1");
+    assert_eq!(next, "ts:24h:1");
     let cb = json!({"callback_query":{
         "from":{"id":42},
         "data": next,
@@ -2245,7 +2258,7 @@ fn typing_ticker_pulses_every_four_seconds_then_stops() {
 }
 
 #[test]
-fn slow_commands_are_doctor_and_label_only() {
+fn slow_commands_are_doctor_label_and_diag() {
     assert!(update_is_slow(&json!({"message":{"text":"/doctor"}})));
     assert!(update_is_slow(
         &json!({"message":{"text":"/doctor@atrbot"}})
@@ -2254,6 +2267,11 @@ fn slow_commands_are_doctor_and_label_only() {
         &json!({"message":{"text":"/label nixer-app 345 atr:test"}})
     ));
     assert!(update_is_slow(&json!({"callback_query":{"data":"doctor"}})));
+    // Typed /diag runs atr (up to a minute): off the poll thread too.
+    assert!(update_is_slow(&json!({"message":{"text":"/diag status"}})));
+    assert!(update_is_slow(
+        &json!({"message":{"text":"/diag@atrbot tasks"}})
+    ));
     assert!(!update_is_slow(&json!({"message":{"text":"/status"}})));
     assert!(!update_is_slow(
         &json!({"message":{"text":"please run /doctor"}})
@@ -2281,7 +2299,7 @@ fn doctor_handler_does_not_block_other_updates() {
     let status =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
     let out = handle_update(&shared, &status).unwrap();
-    assert!(out[0].text.contains("Today"), "{}", out[0].text);
+    assert!(out[0].text.contains("24 hours"), "{}", out[0].text);
     assert!(
         started.elapsed() < Duration::from_secs(15),
         "status waited on /doctor ({:?})",
@@ -2325,7 +2343,7 @@ fn assistant_snapshot_uses_today_status_not_historical_failures() {
         .unwrap();
     let snap = rt.block_on(assistant_snapshot(&shared));
     assert!(snap.contains("done-today-snap"), "{snap}");
-    assert!(snap.contains("Today"), "{snap}");
+    assert!(snap.contains("24 hours"), "{snap}");
     assert!(!snap.contains("old-fail-snap"), "{snap}");
     assert!(
         snap.contains("older failed/attn") || snap.contains("History:"),
@@ -3094,7 +3112,7 @@ intake_labels = ["atr:go", "atr:test"]
 proof_labels = ["atr:test"]
 proof_class_label = "atr:test"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [labels."atr:test"]
 providers = ["claude"]
@@ -3217,7 +3235,7 @@ fn test_refuses_issue_trigger_cleanly_when_hub_or_allow_issue_labels_off() {
     assert!(out[0].markup.is_none());
     // Hub on, labels off.
     let shared = harness_shared_with(&format!(
-        "{CODE_REPO_CFG}\n[telegram.agent]\nenabled = true\nallow_issue_labels = false\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n"
+        "{CODE_REPO_CFG}\n[telegram.agent]\nenabled = true\nallow_issue_labels = false\n[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\n"
     ));
     let out = handle_update(&shared, &priv_msg("/test demo #345")).unwrap();
     assert!(
@@ -3274,10 +3292,9 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
     let out = handle_update(&shared, &tg_msg("/usage")).unwrap();
     let t = &out[0].text;
     assert!(t.starts_with(HTML_MARK), "{t}");
-    assert!(t.contains("Usage · today"), "{t}");
+    assert!(t.contains("Usage · last 24 hours"), "{t}");
     assert!(t.contains("<b>Plan quotas</b>"), "{t}");
-    assert!(t.contains("134k in"), "{t}");
-    assert!(t.contains("85M cached"), "{t}");
+    assert!(t.contains("85.1M in · 100% cached"), "{t}");
     assert!(t.contains("2.2k out"), "{t}");
     assert!(!t.contains("85000000"), "{t}");
     assert!(!t.contains(".0873"), "{t}");
@@ -3285,23 +3302,36 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
     assert!(t.find("Plan quotas").unwrap() < t.find("Tokens &amp; cache").unwrap());
     let kb = out[0].markup.as_ref().unwrap()["inline_keyboard"][0].to_string();
     assert!(
-        kb.contains("Today ●") && kb.contains("us:7d") && kb.contains("us:30d"),
+        kb.contains("24 hours ●") && kb.contains("us:7d") && kb.contains("us:30d"),
         "{kb}"
     );
     // Tapping 7d edits the same message in place.
     let cb = json!({"callback_query":{"from":{"id":42},"data":"us:7d","message":{"message_id":9,"chat":{"id":42,"type":"private"}}}});
     let o = handle_update(&shared, &cb).unwrap();
     assert_eq!(o[0].edit_message_id, Some(9));
-    assert!(o[0].text.contains("Usage · 7d"), "{}", o[0].text);
-    assert!(o[0].markup.as_ref().unwrap().to_string().contains("7d ●"));
+    assert!(o[0].text.contains("Usage · last 7 days"), "{}", o[0].text);
+    assert!(o[0]
+        .markup
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("7 days ●"));
 }
 
 #[test]
 fn usage_callbacks_stay_under_64_bytes_and_reject_junk() {
     use super::format::usage_callback;
-    assert_eq!(usage_callback("us:r:30d"), Some("30d"));
-    assert_eq!(usage_callback("us:today"), Some("today"));
+    assert_eq!(usage_callback("us:r:30d").as_deref(), Some("30d"));
+    assert_eq!(
+        usage_callback("us:r:2026-12-01..2026-12-09").as_deref(),
+        Some("2026-12-01..2026-12-09")
+    );
+    // The button of an older card.
+    assert_eq!(usage_callback("us:today").as_deref(), Some("24h"));
     assert_eq!(usage_callback("us:evil"), None);
+    // A card for another number of days refreshes itself.
+    assert_eq!(usage_callback("us:r:14d").as_deref(), Some("14d"));
+    assert_eq!(usage_callback("us:r:14d;rm").as_deref(), None);
     let shared = harness_shared();
     let out = handle_update(&shared, &tg_msg("/usage 30d")).unwrap();
     for row in out[0].markup.as_ref().unwrap()["inline_keyboard"]
@@ -3323,7 +3353,7 @@ fn hosts_command_works_with_agent_off_and_hub_aliases_match() {
     let t = &hosts[0].text;
     assert!(t.starts_with(HTML_MARK), "{t}");
     assert!(t.contains("Hosts &amp; Hub"), "{t}");
-    assert!(t.contains("failed today"), "{t}");
+    assert!(t.contains("failed in the last 24 hours"), "{t}");
     assert!(t.contains("<b>Providers</b>"), "{t}");
     assert!(!t.contains("enabled=true"), "{t}");
     assert!(!t.contains("inflight"), "{t}");
@@ -3630,7 +3660,7 @@ const HUB_EXTRA: &str = r#"
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -3711,8 +3741,8 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         lane: "ios".into(),
         intake: "atr:go".into(),
         kind: "proof".into(),
-        worker: "mini".into(),
-        label: "atr:mini:ios".into(),
+        worker: "mhost".into(),
+        label: "atr:mhost:ios".into(),
         state: "assigned".into(),
         tries: 0,
         misses: 0,
@@ -3729,7 +3759,7 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         .unwrap()
         .remove(0);
     assert!(
-        o.text.contains("acme/app#5 ios → mini: assigned"),
+        o.text.contains("acme/app#5 ios → mhost: assigned"),
         "{}",
         o.text
     );
@@ -3971,7 +4001,7 @@ github = "acme/app"
             })),
         },
         super::format::RemoteHostStatus {
-            name: "mini".into(),
+            name: "mhost".into(),
             draining: true,
             status: Err("connection refused".into()),
         },
@@ -3991,7 +4021,7 @@ github = "acme/app"
         !txt.contains("app-4"),
         "default hides done on remote hosts: {txt}"
     );
-    assert!(txt.contains("mini (draining) — unreachable"), "{txt}");
+    assert!(txt.contains("mhost (draining) — unreachable"), "{txt}");
 
     let done_only = super::format::format_other_hosts(
         &workers,
@@ -4078,7 +4108,7 @@ serve = true
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [labels."atr:code"]
 providers = ["claude"]
@@ -4086,7 +4116,7 @@ providers = ["claude"]
 name = "app"
 path = "{root}"
 github = "acme/app"
-label = "atr:mini"
+label = "atr:mhost"
 [[provider]]
 name = "grok"
 kind = "grok"
@@ -4111,7 +4141,7 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         );
         assert!(o.text.contains("class atr:code: claude"), "{}", o.text);
         assert!(o.text.contains("app  acme/app"), "{}", o.text);
-        assert!(o.text.contains("mini  local"), "{}", o.text);
+        assert!(o.text.contains("mhost  local"), "{}", o.text);
         assert!(o.markup.is_none(), "showing needs no confirm");
     }
 
@@ -4147,12 +4177,15 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         o.text
     );
 
-    let o = handle_update(&shared, &tg_msg("/config repo notify app termo"))
+    let o = handle_update(&shared, &tg_msg("/config repo notify app operator"))
         .unwrap()
         .remove(0);
     assert!(o.text.contains("Set repo.app.notify_agent?"), "{}", o.text);
     tap(&shared, &confirm_id(&o));
-    assert_eq!(shared.config.read().unwrap().repos[0].notify_agent, "termo");
+    assert_eq!(
+        shared.config.read().unwrap().repos[0].notify_agent,
+        "operator"
+    );
     assert_ne!(version(&shared), v2, "the repo list is versioned too");
 
     let o = handle_update(&shared, &tg_msg("/config class remove atr:code"))
@@ -4198,7 +4231,7 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
         "/config class remove atr:code",
         "/config repo add acme/app /tmp/app",
         "/config repo remove app",
-        "/config repo notify app termo",
+        "/config repo notify app operator",
     ] {
         let o = handle_update(&shared, &tg_msg(cmd)).unwrap().remove(0);
         assert!(
@@ -4226,4 +4259,240 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
         "{}",
         o.text
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn typed_diag_runs_only_allowed_commands_and_redacts_and_escapes_the_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let shared = harness_shared();
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran.txt");
+    // Token-like value built at run time (no literal in the source).
+    let token = format!("{}{}", "gh", "p_0123456789abcdefghijABCDEFGHIJ012345");
+    let stub = dir.path().join("atr");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\necho 'state <b>ok</b> & token {token}'\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::telegram::diag::set_thread_bin_for_test(Some(stub));
+
+    let out = commands::handle_command(&shared, 42, "/diag@atrbot status");
+    let args = std::fs::read_to_string(&ran).unwrap();
+    assert!(args.trim_end().ends_with("status"), "{args}");
+    assert!(out.text.contains("<b>$ atr status</b>"), "{}", out.text);
+    assert!(
+        out.text.contains("state &lt;b&gt;ok&lt;/b&gt; &amp; token"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains(&token), "{}", out.text);
+
+    // A mutating command is refused and nothing runs.
+    std::fs::remove_file(&ran).unwrap();
+    let out = commands::handle_command(&shared, 42, "/diag tasks rm demo-1");
+    assert!(
+        out.text.contains("not a read-only diagnosis command"),
+        "{}",
+        out.text
+    );
+    assert!(!ran.exists(), "a refused /diag must not run atr");
+    crate::telegram::diag::set_thread_bin_for_test(None);
+}
+
+#[test]
+fn typed_diag_output_is_cut_after_escaping_to_fit_one_message() {
+    // Under the old char cap, but `<` escapes to four characters.
+    let out = "<".repeat(3000);
+    let html = commands::diag_html("atr status", &out, false);
+    assert!(
+        html.chars().count() <= MAX_TEXT + HTML_MARK.chars().count(),
+        "{}",
+        html.len()
+    );
+    assert!(html.contains("…(cut to fit one message)"));
+    assert!(
+        html.ends_with("&lt;\n…(cut to fit one message)</pre>"),
+        "no split entity"
+    );
+    // logs keep the newest lines.
+    let logs = format!("{}\nNEWEST", "old line\n".repeat(1000));
+    let html = commands::diag_html("atr logs", &logs, true);
+    assert!(html.chars().count() <= MAX_TEXT + HTML_MARK.chars().count());
+    assert!(html.contains("<pre>…(cut to fit one message)\n"), "{html}");
+    assert!(html.ends_with("NEWEST</pre>"));
+    // Short output is unchanged.
+    let html = commands::diag_html("atr status", "a < b", false);
+    assert!(html.ends_with("<pre>a &lt; b</pre>"), "{html}");
+}
+
+/// #403: the window buttons of `/usage`, `/tasks` and `/status` are the
+/// shared choices ([`crate::period::FIXED`], default first), in that order.
+#[test]
+fn window_buttons_are_the_shared_list() {
+    use crate::period::{DEFAULT, FIXED};
+    let shared = harness_shared();
+    let labels = |text: &str| -> Vec<Vec<String>> {
+        let out = handle_update(&shared, &tg_msg(text)).unwrap();
+        out[0].markup.as_ref().unwrap()["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| {
+                        b["text"]
+                            .as_str()
+                            .unwrap()
+                            .trim_end_matches(" ●")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let fixed: Vec<String> = FIXED.iter().map(|c| c.label().to_string()).collect();
+    let usage = labels("/usage");
+    assert_eq!(usage[0][..FIXED.len()], fixed[..], "{usage:?}");
+    let tasks = labels("/tasks");
+    let tab_row = tasks.iter().find(|r| r.iter().any(|b| b == "All")).unwrap();
+    assert_eq!(tab_row[..FIXED.len()], fixed[..], "{tasks:?}");
+    let status = labels("/status");
+    assert_eq!(status[0][0], DEFAULT.label(), "{status:?}");
+    // `/usage 2026-12-01 2026-12-09` is a custom range.
+    let (spec, repo) = super::commands::usage_args(&["2026-12-01", "2026-12-09", "app"]);
+    assert_eq!(
+        (spec.as_str(), repo),
+        ("2026-12-01..2026-12-09", Some("app"))
+    );
+    assert_eq!(super::commands::usage_args(&[]).0, DEFAULT.token());
+    assert_eq!(
+        super::commands::usage_args(&["app"]),
+        (DEFAULT.token().to_string(), Some("app"))
+    );
+    let out = handle_update(&shared, &tg_msg("/usage 2026-12-01 2026-12-09")).unwrap();
+    assert!(
+        out[0].text.contains("Usage · 2026-12-01 to 2026-12-09"),
+        "{}",
+        out[0].text
+    );
+}
+
+/// #403: the digest's provider lines cover the same window as its task line,
+/// the last 24 hours: a run and its usage 25 h old are left out, the ones
+/// 23 h old (the day before, most hours of the day) are in.
+#[test]
+fn daily_summary_provider_lines_cover_the_last_24_hours() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let now = Timestamp::now();
+    let ago = |h: i64| crate::rfc3339::secs(now - jiff::SignedDuration::from_hours(h));
+    for (key, hours, outcome, cost) in [
+        ("old-25h", 25, "failed", 5.0),
+        ("new-23h", 23, "success", 0.7),
+    ] {
+        shared.db.upsert_task(key, "/repo", None).unwrap();
+        let run = shared.db.start_run(key, "claude", "m").unwrap();
+        shared.db.finish_run(run, outcome, Some(0)).unwrap();
+        shared
+            .db
+            .set_run_times(run, &ago(hours), &ago(hours))
+            .unwrap();
+        shared
+            .db
+            .insert_usage_at(
+                run,
+                None,
+                "claude",
+                100,
+                5,
+                0,
+                0,
+                Some(cost),
+                Some("est"),
+                "{}",
+                &ago(hours),
+            )
+            .unwrap();
+    }
+    let text = daily_summary_text(&shared);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("claude $"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.starts_with("claude $0.70 "), "{line}");
+    assert!(line.contains(" ok=1 fail=0"), "{line}");
+}
+
+/// #403: a `/usage` line's "in" is everything read by the provider kind's
+/// rule: a codex input already holds its cache writes (40 / 160 / 10 is 200
+/// in, 80% cached), and the total is each provider's own "in", summed.
+#[test]
+fn usage_in_follows_the_kind_and_the_total_sums_each_provider() {
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[[provider]]
+name = "codex"
+kind = "codex"
+cli = "/bin/true"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+    )
+    .unwrap();
+    let day = |provider: &str, input: i64, cache_read: i64, cache_write: i64| crate::db::UsageDay {
+        provider: provider.into(),
+        day: "2026-12-07".into(),
+        input,
+        output: 5,
+        cache_read,
+        cache_write,
+        cost_usd: 0.0,
+        runs: 1,
+    };
+    let d = crate::usage::parse_ymd("2026-12-07").unwrap();
+    let report = crate::usage::report_from_days(
+        &cfg,
+        &crate::usage::Period::Days(1),
+        d,
+        d,
+        &[day("codex", 40, 160, 10), day("claude", 100, 800, 20)],
+    );
+    let body = super::format::format_usage_body(&report);
+    assert!(body.contains("codex — 200 in · 80% cached"), "{body}");
+    assert!(body.contains("claude — 920 in · 87% cached"), "{body}");
+    assert!(body.contains("<b>Total</b>: 1.1k in"), "{body}");
+    let total: i64 = report.by_provider.iter().map(super::format::row_read).sum();
+    assert_eq!(total, 1120);
+}
+
+/// #403: `/tasks 7` and `/tasks 30` keep their old meaning, the 7 and 30 day
+/// lists (not a repo named "7" or "30"), like `/tasks 7d` and `/tasks 30d`.
+#[test]
+fn tasks_7_and_30_are_the_day_windows() {
+    let shared = harness_shared();
+    for (arg, label) in [
+        ("7", "7 days"),
+        ("7d", "7 days"),
+        ("30", "30 days"),
+        ("30d", "30 days"),
+    ] {
+        let out = handle_update(&shared, &tg_msg(&format!("/tasks {arg}"))).unwrap();
+        assert!(
+            out[0].text.contains(&format!("Tasks · {label} (")),
+            "/tasks {arg}: {}",
+            out[0].text
+        );
+        let kb = out[0].markup.as_ref().unwrap().to_string();
+        assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
+    }
 }
