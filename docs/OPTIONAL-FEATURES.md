@@ -5,8 +5,8 @@ pull request flow) does not depend on any of these. Each one is off unless its
 switch is set, so an upgrade changes nothing for a host that does not turn it
 on. With all of them off atr runs exactly as before: no extra background work,
 network calls or tokens. `atr doctor` shows them on one line
-(`bot features: assistant off, agent off, …`, plus `chat today: N runs, M
-tokens` while the assistant is on) and warns about a setting that has no
+(`bot features: assistant off, agent off, …`, plus `chat, last 24 hours:
+N runs, M tokens` while the assistant is on) and warns about a setting that has no
 effect (for example a shared brain while the agent is off). Secrets stay in
 the environment or `shadow.env`: they are never stored in the database, and
 `/diag` output and the knowledge pack are redacted.

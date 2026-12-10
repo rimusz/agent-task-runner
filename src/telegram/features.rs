@@ -40,25 +40,29 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
 }
 
 /// `atr doctor` line: `bot features: assistant on, agent off, …` plus the
-/// chat's use today (runs and tokens) when the assistant is on.
+/// chat's use in the last 24 hours (runs and tokens) when the assistant is on.
 pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     let mut c = doctor_check_without_usage(cfg);
     if cfg.telegram.assistant.enabled && cfg.state_db.exists() {
         if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
-            let day = today_since(&cfg.display_timezone, jiff::Timestamp::now());
-            if let Ok((runs, tokens)) = db.assistant_usage_since(&day) {
-                c.detail
-                    .push_str(&format!("; chat today: {runs} runs, {tokens} tokens"));
+            let since = window_since(jiff::Timestamp::now());
+            if let Ok((runs, tokens)) = db.assistant_usage_since(&since) {
+                c.detail.push_str(&format!(
+                    "; chat, {}: {runs} runs, {tokens} tokens",
+                    crate::period::DEFAULT.phrase()
+                ));
             }
         }
     }
     c
 }
 
-/// Lower bound for "chat today": local midnight in the display zone, in the
-/// same `…sssZ` form as `runs.started` so the text comparison holds.
-pub(crate) fn today_since(tz: &crate::tz::DisplayTz, now: jiff::Timestamp) -> String {
-    crate::rfc3339::millis(tz.start_of_day(now))
+/// Lower bound of the chat use window: the default window every front end
+/// shows (the last 24 hours, rolling), in the same `…sssZ` form as
+/// `runs.started` so the text comparison holds.
+pub(crate) fn window_since(now: jiff::Timestamp) -> String {
+    let span = crate::period::DEFAULT.span().expect("a fixed default window");
+    crate::rfc3339::millis(now - span)
 }
 
 fn doctor_check_without_usage(cfg: &Config) -> crate::doctor::Check {
@@ -120,18 +124,16 @@ mod tests {
     }
 
     #[test]
-    fn chat_today_starts_at_local_midnight_in_the_display_zone() {
-        // 21:00 UTC is already the next day in a UTC+4 zone; its midnight is 20:00 UTC.
-        let tz = crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();
+    fn chat_use_counts_the_last_24_hours_rolling() {
         let now = crate::clock::utc(2026, 10, 14, 21, 0, 0);
-        let since = today_since(&tz, now);
-        assert_eq!(since, "2026-10-14T20:00:00.000Z");
+        let since = window_since(now);
+        assert_eq!(since, "2026-10-13T21:00:00.000Z");
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
         for (key, started) in [
-            ("tg1", "2026-10-14T19:59:59.000Z"),
-            ("tg2", "2026-10-14T20:00:00.000Z"),
-            ("tg3", "2026-10-14T20:00:01.000Z"),
+            ("tg1", "2026-10-13T20:59:59.000Z"),
+            ("tg2", "2026-10-13T21:00:00.000Z"),
+            ("tg3", "2026-10-13T21:00:01.000Z"),
         ] {
             db.upsert_task(key, "/r", None).unwrap();
             let run = db.start_run(key, "grok", "").unwrap();
@@ -142,7 +144,7 @@ mod tests {
         assert_eq!(
             db.assistant_usage_since(&since).unwrap(),
             (2, 20),
-            "the run one second before local midnight is yesterday's"
+            "the run one second before the window is out"
         );
     }
 
@@ -160,7 +162,7 @@ mod tests {
         drop(db);
         let c = doctor_check(&cfg);
         assert!(
-            c.detail.contains("chat today: 1 runs, 10 tokens"),
+            c.detail.contains("chat, last 24 hours: 1 runs, 10 tokens"),
             "{}",
             c.detail
         );
