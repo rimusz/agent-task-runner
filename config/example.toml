@@ -299,6 +299,7 @@ bind = "127.0.0.1"
 # cycle_max_age = "6h"            # an issue still open after this long is closed as expired; 0 = off
 # placement = true                # check a worker's load and memory before handing it work
 # placement_max_load = 0.85       # load limit per core for a worker that reports none
+# upgrade_hold = false            # true: hand no upgrade slot to workers that follow the hub ([upgrade] follow_hub)
 #
 # One block per machine that runs tasks.
 # [[worker]]
@@ -367,6 +368,11 @@ bind = "127.0.0.1"
 # hub_url = "http://127.0.0.1:7421"   # the hub's address; on another machine its https://...ts.net address
 # worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
+#
+# Upgrade this worker to the hub's exact atr version by itself, when idle,
+# one worker at a time (needs [hub_report] hub_url). Off by default.
+# [upgrade]
+# follow_hub = false
 #
 # Take the provider lists and the repo list from the hub (see above).
 # [shared_config]

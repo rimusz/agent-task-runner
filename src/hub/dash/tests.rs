@@ -2986,3 +2986,65 @@ fn class_places_read_as_ordinals() {
         ]
     );
 }
+
+/// #418: `/hub.json` says which release every host runs against the hub's,
+/// by the shared rule (`crate::versions`); a machine turned off is left out.
+#[test]
+fn hub_json_summarises_every_host_release() {
+    let mut f = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+[[worker]]
+name = "host-b"
+status_url = "http://127.0.0.1:4/status"
+"#,
+    );
+    f.hub_version = "0.1.82".into();
+    let mut a = status(vec![]);
+    a["version"] = json!("0.1.82 (abc1234)");
+    let mut b = status(vec![]);
+    b["version"] = json!("0.1.81");
+    let v = f.snap("host-a", up(a, 2)).snap("host-b", up(b, 2)).build();
+    let vs = &v["versions"];
+    assert_eq!(vs["hub"], "0.1.82");
+    // The two fixture machines that never answered are unknown, not behind.
+    assert_eq!(vs["text"], "1 host not on 0.1.82 · 2 unknown", "{vs}");
+    assert_eq!(vs["off"][0]["name"], "host-b");
+    assert_eq!(vs["off"][0]["label"], "atr 0.1.81 (behind the hub)");
+    assert_eq!(card(&v, "host-a")["version"], "0.1.82 (abc1234)");
+    assert_eq!(card(&v, "host-b")["version_behind"], true);
+    assert_eq!(
+        card(&v, "host-b")["version_label"],
+        "atr 0.1.81 (behind the hub)"
+    );
+    assert_eq!(card(&v, "host-a")["version_label"], "atr 0.1.82");
+}
+
+/// #418: the page's version line and the expanded card's atr line.
+#[test]
+fn the_version_helpers_say_the_release_once() {
+    node_check(
+        "version helpers",
+        r#"
+const esc = s => String(s);
+const mark = l => "[" + l + "]";
+const details = (id, label, inner) => inner ? "<details>" + label + inner + "</details>" : "";
+assert.strictEqual(versionsLine(null), "");
+assert.ok(versionsLine({text: "all hosts on 0.1.82", all_on: true}).includes("[ok]<span>all hosts on 0.1.82</span>"));
+// A div, not a p: a details block inside a p would close the p early.
+assert.ok(versionsLine({text: "x", all_on: true}).startsWith('<div class="vers">'));
+const off = versionsLine({text: "1 host not on 0.1.82", all_on: false,
+  off: [{name: "host-b", label: "atr 0.1.81 (behind the hub)"}], unknown: []});
+assert.ok(off.includes("[warn]"));
+assert.ok(off.includes("<li>host-b atr 0.1.81 (behind the hub)</li>"));
+assert.strictEqual(shortVersion("0.1.82 (abc1234)"), "0.1.82");
+assert.strictEqual(versionText({version: "0.1.81", version_label: "atr 0.1.81 (behind the hub)"}), "0.1.81 (behind the hub)");
+assert.strictEqual(versionText({version: "dev", version_label: "atr dev (not the hub's 0.1.82)"}), "dev (not the hub's 0.1.82)");
+assert.strictEqual(versionText({version: "0.1.83", version_ahead: true}), "0.1.83 (ahead of the hub)");
+assert.strictEqual(versionText({version: "0.1.82 (abc)"}), "0.1.82");
+assert.strictEqual(versionText({}), "version unknown");
+"#,
+    );
+}

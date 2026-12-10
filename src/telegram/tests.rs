@@ -4496,3 +4496,13 @@ fn tasks_7_and_30_are_the_day_windows() {
         assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
     }
 }
+
+/// #418: `/hosts` names this host's atr release (a hub adds the same summary
+/// as the dashboard and `atr status`).
+#[test]
+fn hosts_card_names_this_host_release() {
+    let shared = harness_shared();
+    let html = crate::tgagent::hosts_html(&shared);
+    let short = crate::versions::short(crate::VERSION);
+    assert!(html.contains(&format!("This host: atr {short}")), "{html}");
+}
