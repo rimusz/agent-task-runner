@@ -663,6 +663,9 @@ struct Groups {
     /// or handed to a machine that is not answering. Each row is also in
     /// `failed` and carries `stuck` (why, in words) for the page's badge.
     stuck: Vec<Value>,
+    /// needs_attention rows sent back to their repo owner (#424): counted
+    /// per owner in a neutral line, never a "Needs attention" headline.
+    sent_back: Vec<Value>,
     /// Every failed task of the last 30 days; each row has `age_s` (or null).
     failed: Vec<Value>,
     done: Vec<Value>,
@@ -864,6 +867,7 @@ pub fn build(i: &Input<'_>) -> Value {
             });
         }
     }
+    let sent_back = sent_back_line(&groups.sent_back);
     let all_down = expected > 0 && up == 0;
     let none = i.cfg.workers.iter().filter(|w| w.enabled).count() == 0;
     if none {
@@ -911,6 +915,8 @@ pub fn build(i: &Input<'_>) -> Value {
         "No machine is answering the hub.".to_string()
     } else if expected == 0 && !none {
         "No machine is due to be up right now (all resting or turned off).".to_string()
+    } else if let Some(sb) = &sent_back {
+        format!("{summary} · {sb}")
     } else {
         summary
     };
@@ -947,6 +953,7 @@ pub fn build(i: &Input<'_>) -> Value {
             "level": level,
             "headline": headline,
             "summary": sub,
+            "sent_back": sent_back,
             "problems": problems.iter().map(|p| {
                 let mut v = json!({
                     "level": if p.fail { "fail" } else { "warn" },
@@ -2022,13 +2029,33 @@ fn worker_rows(
                 row["tokens"] = json!(tokens);
                 row["cost_usd"] = json!(cost_usd);
             }
+            // #424: a needs_attention task its repo owner handles is not
+            // stuck on a person; it is counted as sent back to that owner.
+            let owner = (status == "needs_attention")
+                .then(|| {
+                    crate::notify::needs_attention_owner(
+                        i.cfg,
+                        crate::notify::Event::NeedsAttention,
+                        s(t, "why"),
+                        Some(s(t, "repo")),
+                    )
+                })
+                .flatten();
+            if let Some(o) = &owner {
+                row["sent_back_to"] = json!(o);
+            }
             if recent_failure {
-                row["stuck"] = json!(if status == "needs_attention" {
-                    STUCK_NEEDS
+                if let Some(o) = owner {
+                    row["sent_back"] = json!(o);
+                    out.sent_back.push(row.clone());
                 } else {
-                    STUCK_FAILED
-                });
-                out.stuck.push(row.clone());
+                    row["stuck"] = json!(if status == "needs_attention" {
+                        STUCK_NEEDS
+                    } else {
+                        STUCK_FAILED
+                    });
+                    out.stuck.push(row.clone());
+                }
             }
             group.push(row);
         }
@@ -2611,3 +2638,24 @@ fn no_meter_reason(cfg: &Config, name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+/// `sent back to app-bot (2), other-bot (1)` over the rows' `sent_back`
+/// owners, most first; `None` when there are none (#424).
+fn sent_back_line(rows: &[Value]) -> Option<String> {
+    let mut by: Vec<(String, usize)> = Vec::new();
+    for r in rows {
+        let Some(o) = r.get("sent_back").and_then(Value::as_str) else {
+            continue;
+        };
+        match by.iter_mut().find(|(n, _)| n == o) {
+            Some((_, c)) => *c += 1,
+            None => by.push((o.to_string(), 1)),
+        }
+    }
+    if by.is_empty() {
+        return None;
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let parts: Vec<String> = by.iter().map(|(o, n)| format!("{o} ({n})")).collect();
+    Some(format!("sent back to {}", parts.join(", ")))
+}

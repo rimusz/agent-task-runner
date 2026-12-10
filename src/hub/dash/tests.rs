@@ -2882,3 +2882,45 @@ fn class_places_read_as_ordinals() {
         ]
     );
 }
+
+/// #424: a needs_attention task whose repo has an owner is "sent back to"
+/// that owner: no stuck row, no "asked for you" line, a neutral headline.
+#[test]
+fn needs_attention_sent_back_to_the_repo_owner_is_counted_per_owner() {
+    let row = |key: &str, issue: i64, why: &str| {
+        let mut t = task(key, issue, "needs_attention", "2026-12-03T10:00:00Z");
+        t["repo"] = json!("example-app");
+        t["why"] = json!(why);
+        t
+    };
+    let f = Fix::new(
+        r#"
+[[repo]]
+name = "example-app"
+path = "/tmp"
+github = "example/app-repo"
+owner = "app-bot"
+"#,
+    )
+    .snap(
+        "mhost",
+        up(
+            status(vec![
+                row(
+                    "example-app-1",
+                    1,
+                    "passed with nothing delivered: 1 unpushed commit",
+                ),
+                row("example-app-2", 2, "NO-OP example-app-2: no file changes"),
+            ]),
+            2,
+        ),
+    )
+    .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+    assert_eq!(v["overall"]["sent_back"], "sent back to app-bot (2)");
+    let summary = v["overall"]["summary"].as_str().unwrap();
+    assert!(summary.ends_with("· sent back to app-bot (2)"), "{summary}");
+    assert!(summary.contains("0 stuck"), "{summary}");
+}
