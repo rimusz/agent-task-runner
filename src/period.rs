@@ -111,9 +111,8 @@ impl Choice {
         }
         match s.as_str() {
             "today" | "day" | "1d" | "24 h" | "24hours" => Some(Choice::Hours24),
-            "week" | "7 d" | "7" => Some(Choice::Days7),
-            "month" | "this month" | "30 d" | "30" => Some(Choice::Days30),
-            // A bare 7 or 30 was `/tasks 7`; it stays a window, not a repo name.
+            "week" | "7 d" => Some(Choice::Days7),
+            "month" | "this month" | "30 d" => Some(Choice::Days30),
             _ => None,
         }
     }

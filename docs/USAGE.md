@@ -693,7 +693,7 @@ Details (allowed private chats only):
 
 | Command | What it does |
 |---|---|
-| `/status [24h\|done\|failed\|running\|waiting\|idle\|all] [repo]` | HTML card. Bare `/status` is **the last 24 hours** (header says `24 hours (UTC)`), plus anything still `running`, `queued`, or `held`. Older failures are one history line. `failed` and `all` (and the other group names) are all-time and split under 4096 characters instead of cutting off at 3500. Buttons: 24 hours, Running, Failed (all), All, Refresh. Repos and the 7-day cache stay on `/repos` and `/usage` |
+| `/status [24h\|7d\|30d\|done\|failed\|running\|waiting\|idle\|all] [repo]` | HTML card. Bare `/status` is **the last 24 hours** (`7d` / `30d` for a longer window) (header says `24 hours (UTC)`), plus anything still `running`, `queued`, or `held`. Older failures are one history line. `failed` and `all` (and the other group names) are all-time and split under 4096 characters instead of cutting off at 3500. Buttons: 24 hours, Running, Failed (all), All, Refresh. Repos and the 7-day cache stay on `/repos` and `/usage` |
 | `/tasks [24h\|7d\|30d\|failed\|all\|repo]`, `/task <id>` | HTML list, 8 per page, default the last 24 hours plus live/queued/held. Buttons: 24 hours, 7 days, 30 days, Failed, All. `Next` / `Prev` edit the same message. No mid-line `…[truncated]` |
 | `/cancel <id>` | cancel a task (asks Confirm) |
 | `/doctor` | `atr doctor`, warn/FAIL lines only |

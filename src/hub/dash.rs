@@ -2379,7 +2379,189 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
         "no_numbers": silent,
         "no_numbers_why": why,
         "machines_reporting": reporting,
+        "providers": provider_summary(i, when),
     })
+}
+
+/// `1st`, `2nd`, `3rd`, `4th`, `11th`, `21st`, `112th`.
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// One provider on one machine, from its `/status` `providers[]`.
+struct ProvOn {
+    machine: String,
+    state: &'static str,
+    inflight: u64,
+    max: u64,
+    model: String,
+    reset: Option<Timestamp>,
+}
+
+/// How bad a provider state is: lower needs attention first (#403).
+fn prov_rank(state: &str) -> u8 {
+    match state {
+        "cooling" => 0,
+        "limited" => 1,
+        "degraded" => 2,
+        "ready" => 3,
+        _ => 4,
+    }
+}
+
+/// One compact row per provider for the Providers section (#403): one state
+/// across the machines (the worst one that is not off, and where when only
+/// some machines have it), running n/max, the models, the class lists that
+/// name it, and the reset time only while it is limited or cooling down.
+/// Sorted by what needs attention, then config order.
+fn provider_summary(i: &Input<'_>, when: &When<'_>) -> Value {
+    let mut order: Vec<String> = i.cfg.providers.iter().map(|p| p.name.clone()).collect();
+    let mut on: BTreeMap<String, Vec<ProvOn>> = BTreeMap::new();
+    for w in i.cfg.workers.iter().filter(|w| w.enabled) {
+        let Some(st) = i.snaps.get(&w.name).and_then(|x| x.status.as_ref()) else {
+            continue;
+        };
+        let states = super::router::states_from_status(i.cfg, st, &[]);
+        for p in st
+            .get("providers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let flag = |k: &str| p.get(k).and_then(Value::as_bool) == Some(true);
+            let state = if p.get("enabled").and_then(Value::as_bool) == Some(false) {
+                "off"
+            } else if flag("cooling") {
+                "cooling"
+            } else if flag("skip_new") {
+                "limited"
+            } else if flag("degraded") {
+                "degraded"
+            } else {
+                "ready"
+            };
+            // The window that holds it back resets first.
+            let reset = states.iter().find(|s| s.name == name).and_then(|s| {
+                s.windows
+                    .iter()
+                    .filter(|w| w.rejected || w.used_ratio.is_some_and(|r| r >= w.threshold))
+                    .filter_map(|w| w.resets_at)
+                    .filter(|t| *t > i.now)
+                    .min()
+            });
+            if !order.iter().any(|n| n == name) {
+                order.push(name.to_string());
+            }
+            on.entry(name.to_string()).or_default().push(ProvOn {
+                machine: w.name.clone(),
+                state,
+                inflight: p.get("inflight").and_then(Value::as_u64).unwrap_or(0),
+                max: p.get("max_parallel").and_then(Value::as_u64).unwrap_or(0),
+                model: p
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                reset,
+            });
+        }
+    }
+    let classes = i.cfg.class_lists();
+    let mut rows: Vec<(u8, usize, Value)> = Vec::new();
+    for (idx, name) in order.iter().enumerate() {
+        let Some(list) = on.get(name) else {
+            continue;
+        };
+        let live: Vec<&ProvOn> = list.iter().filter(|p| p.state != "off").collect();
+        let state = live
+            .iter()
+            .map(|p| p.state)
+            .min_by_key(|s| prov_rank(s))
+            .unwrap_or("off");
+        let with: Vec<&str> = list
+            .iter()
+            .filter(|p| p.state == state)
+            .map(|p| p.machine.as_str())
+            .collect();
+        let shared_by_all = with.len()
+            == if state == "off" {
+                list.len()
+            } else {
+                live.len()
+            };
+        let (word, level) = match state {
+            "cooling" => ("Cooling down", "warn"),
+            "limited" => ("Limited", "warn"),
+            "degraded" => ("Degraded", "warn"),
+            "ready" => ("Ready", "ok"),
+            _ => ("Off", "muted"),
+        };
+        let reset = list
+            .iter()
+            .filter(|p| p.state == state)
+            .filter_map(|p| p.reset)
+            .min();
+        let mut models: Vec<String> = Vec::new();
+        for p in list {
+            if !p.model.is_empty() && !models.contains(&p.model) {
+                models.push(p.model.clone());
+            }
+        }
+        let max = (!live.is_empty() && live.iter().all(|p| p.max > 0))
+            .then(|| live.iter().map(|p| p.max).sum::<u64>());
+        let class_order: Vec<String> = classes
+            .iter()
+            .filter_map(|c| {
+                let at = c.providers.iter().position(|p| p == name)?;
+                Some(format!("{} {}", c.name, ordinal(at + 1)))
+            })
+            .collect();
+        let attention = matches!(state, "cooling" | "limited");
+        rows.push((
+            prov_rank(state),
+            idx,
+            json!({
+                "name": name,
+                "state": state,
+                "word": word,
+                "level": level,
+                "where": if shared_by_all || list.len() < 2 { Value::Null } else { json!(with) },
+                "inflight": live.iter().map(|p| p.inflight).sum::<u64>(),
+                "max": max,
+                "models": models,
+                "classes": class_order,
+                "resets": if attention {
+                    reset.map(|t| format!(
+                        "resets {} (in {})",
+                        when.stamp(t),
+                        span_text((t - i.now).as_secs())
+                    ))
+                } else {
+                    None
+                },
+                "machines": list.iter().map(|p| json!({
+                    "name": p.machine,
+                    "state": p.state,
+                    "inflight": p.inflight,
+                    "max": p.max,
+                    "model": p.model,
+                })).collect::<Vec<_>>(),
+            }),
+        ));
+    }
+    rows.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    Value::Array(rows.into_iter().map(|(_, _, v)| v).collect())
 }
 
 /// Why a provider has no quota meter, in a few words.
