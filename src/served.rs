@@ -136,8 +136,8 @@ mod tests {
         assert_eq!(local_addr(" 100.64.0.7:7420 "), "100.64.0.7:7420");
         assert_eq!(local_addr("[::1]:7420"), "[::1]:7420");
         assert_eq!(
-            local_addr("mini.example.ts.net:7420"),
-            "mini.example.ts.net:7420"
+            local_addr("mhost.example.ts.net:7420"),
+            "mhost.example.ts.net:7420"
         );
     }
 

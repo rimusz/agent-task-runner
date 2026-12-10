@@ -13,13 +13,13 @@ This runbook moves a host that runs one process (`dev.atr.serve`, role `both`) t
 
 ## Hosts
 
-These names are the live fleet this runbook was written for. They are not hardcoded in atr.
+These names are an example fleet. They are not hardcoded in atr.
 
 | Host | User | Before | After |
 |---|---|---|---|
-| Mini (`ai-stack`) | `tom` | one `dev.atr.serve`, role `both` | `dev.atr.hub` and `dev.atr.serve` (worker) |
-| `rs-mbp-m1` | `jerry` | worker of the Mini's hub | worker (`atr service install --role worker`) |
-| `Rs-MBP` | `rimas` | worker by day, off at night | worker (`atr service install --role worker`), only when awake and idle |
+| `host-a` | `alice` | one `dev.atr.serve`, role `both` | `dev.atr.hub` and `dev.atr.serve` (worker) |
+| `host-c` | `bob` | worker of host-a's hub | worker (`atr service install --role worker`) |
+| `host-b` | `carol` | worker by day, off at night | worker (`atr service install --role worker`), only when awake and idle |
 
 Hub assignment stays rule-based. atr does not call an LLM to pick a worker.
 
@@ -52,7 +52,7 @@ A host whose `[hub_report] hub_url` points at another machine gets the worker se
 
 ## Before you start
 
-1. **Rimas has said the Nixer pause is over** (`E-ATR-NIXER-PAUSE`), in this change window. No atr command reports that pause.
+1. **The owner has agreed to the change window.** No atr command reports that.
 2. **Versions.** `atr --version` on the host is the release that has this command (v0.1.76 or newer).
 3. **A desktop session exists** for the user on a Mac. See [Headless Mac over SSH](#headless-mac-over-ssh).
 4. **You know the pause state.** `atr status` prints `intake=on` or `intake=paused`. Next to it, `github=on`, `github=off` or `github=paused` is the GitHub label poller: `intake=on  github=off` means nothing is paused but `[github] enabled = false`, so no issue is picked up.
@@ -67,7 +67,7 @@ atr service install
 
 If it refuses because the worker is busy, wait and run it again. `--force` skips the idle check and interrupts the task; it never skips the open-cycle check.
 
-Remote workers (`rs-mbp-m1`, `Rs-MBP`), when awake and idle:
+Remote workers (`host-c`, `host-b`), when awake and idle:
 
 ```sh
 atr service install --role worker
@@ -95,8 +95,8 @@ curl -fsS http://127.0.0.1:7420/health
 curl -fsS http://127.0.0.1:7421/health
 ATR_CONFIG="$HOME/.config/atr/hub.toml" atr doctor
 ATR_CONFIG="$HOME/.config/atr/hub.toml" atr worker list
-ATR_CONFIG="$HOME/.config/atr/hub.toml" atr status      # hub heartbeats: mini heartbeat 12s ago …
-atr status                                              # hub report: as mini to http://127.0.0.1:7421/hub/report — last ok 12s ago
+ATR_CONFIG="$HOME/.config/atr/hub.toml" atr status      # hub heartbeats: mhost heartbeat 12s ago …
+atr status                                              # hub report: as mhost to http://127.0.0.1:7421/hub/report — last ok 12s ago
 ```
 
 Use the ports the command printed if they are not 7420 and 7421.
@@ -123,7 +123,7 @@ The new hub starts with an empty state db, while its workers still list old task
 ```text
 hub: started; no in-flight lanes in the state db
 hub: new state db; tasks a worker already shows are recorded as history and not adopted or woken for (start once with --import-history to adopt them)
-hub: first read of this worker; its existing tasks are recorded as history, no cycle or wake for them until their status changes worker=mini tasks=13 in_flight=0
+hub: first read of this worker; its existing tasks are recorded as history, no cycle or wake for them until their status changes worker=mhost tasks=13 in_flight=0
 ```
 
 There must be no `hub: observed lane` and no `hub: end-wake sent` line for a task that was on a worker before the hub started, and `ATR_CONFIG=~/.config/atr/hub.toml atr hub cycles --all` prints no cycle for one. A recorded task is followed again once its status changes (it runs again), and tasks that start after the first read are followed as usual.
@@ -161,7 +161,7 @@ Do not pass `--legacy-label dev.atr.serve` or `--legacy-label dev.atr.hub`. That
 
 ## A host that was split by hand
 
-A host that already has `hub.toml` and a hand-made `dev.atr.hub` plist (the Mini, before this command existed):
+A host that already has `hub.toml` and a hand-made `dev.atr.hub` plist (the hub host, before this command existed):
 
 ```sh
 atr service install --dry-run
@@ -184,7 +184,7 @@ That domain exists only while the user is logged in at the desktop. On a Mac wit
    defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser
    ```
 
-   It prints the user name when automatic login is on (the Mini: `tom`), and an error with exit 1 when it is off. `atr doctor` reads the same key and warns with a `desktop login` line when the installed plists are Aqua-only and it is off ([INSTALL.md](../INSTALL.md#headless-mac)).
+   It prints the user name when automatic login is on (on `host-a`: `alice`), and an error with exit 1 when it is off. `atr doctor` reads the same key and warns with a `desktop login` line when the installed plists are Aqua-only and it is off ([INSTALL.md](../INSTALL.md#headless-mac)).
 2. **Check it, from SSH:**
 
    ```sh
@@ -194,7 +194,7 @@ That domain exists only while the user is logged in at the desktop. On a Mac wit
    A session prints `type = login` and `creator = loginwindow[…]`. Without one it prints `Could not find domain for user gui: <uid>`.
 3. **Run the atr commands from SSH.** `atr service install`, `atr service restart` and `atr upgrade` call `launchctl bootstrap gui/<uid> <plist>` and `launchctl kickstart gui/<uid>/<label>`. They name the desktop domain, so the service starts inside the desktop session whichever shell ran the command. You do not need a Terminal window on the Mac's screen for these.
 
-   Checked on the Mini (`ai-stack`, user `tom`, automatic login, `gui/502`) on 2026-12-04, for #234: a LaunchAgent bootstrapped over SSH ran with `managername = Aqua` (`launchctl print "gui/$(id -u)/<label>" | grep -i managername`), and a throwaway Aqua LaunchAgent bootstrapped over SSH could reach the login keychain (its keychain probe exited 44, item not found, so the keychain was reachable and not locked).
+   Checked on the hub host (`host-a`, user `alice`, automatic login, `gui/502`) on 2026-12-04, for #234: a LaunchAgent bootstrapped over SSH ran with `managername = Aqua` (`launchctl print "gui/$(id -u)/<label>" | grep -i managername`), and a throwaway Aqua LaunchAgent bootstrapped over SSH could reach the login keychain (its keychain probe exited 44, item not found, so the keychain was reachable and not locked).
 4. **Check the services:**
 
    ```sh
@@ -213,7 +213,7 @@ When `launchctl bootstrap` fails:
 | Message | Meaning |
 |---|---|
 | `Could not find domain for user gui: <uid>`, or `125: Domain does not support specified action` | Usually no desktop session for this user. Step 1. |
-| `5: Input/output error` | Usually the label is still loaded. atr boots it out, waits for it to go and tries the bootstrap up to three times a few seconds apart (on the Mini on 2026-12-04 a bootstrap straight after a bootout returned rc 5 and the same line a few seconds later worked); if you ran `launchctl` by hand, run `launchctl bootout gui/$(id -u)/<label>`, wait a few seconds and try again. Also check the file with `plutil -lint <plist>`. |
+| `5: Input/output error` | Usually the label is still loaded. atr boots it out, waits for it to go and tries the bootstrap up to three times a few seconds apart (on the hub host on 2026-12-04 a bootstrap straight after a bootout returned rc 5 and the same line a few seconds later worked); if you ran `launchctl` by hand, run `launchctl bootout gui/$(id -u)/<label>`, wait a few seconds and try again. Also check the file with `plutil -lint <plist>`. |
 
 A service that loads and exits at once writes its reason to `~/Library/Logs/atr.boot.err` (worker) or `~/Library/Logs/atr.hub.boot.err` (hub).
 
@@ -228,5 +228,5 @@ A service that loads and exits at once writes its reason to `~/Library/Logs/atr.
 - **Heartbeats need `[hub_report]` on the worker.** The command writes it for the worker on the hub's host. Remote workers need it written by hand. Without it the hub follows that worker by polling alone.
 - **Ack timeout is coarse without reports.** The ack is checked at the status poll, so for a worker without `[hub_report]` the wait is `ack_timeout` rounded up to the next poll (default `3m` and `2m`).
 - **Load gate can refuse the test task** with `hub waiting: … no worker under limits` even when the move is fine. Read `ATR_CONFIG=~/.config/atr/hub.toml atr status` before calling it a failed migration.
-- **Rs-MBP asleep** is normal. Do not wake the machine for this.
+- **host-b asleep** is normal. Do not wake the machine for this.
 - **Secrets.** `shadow.env` stays on the host and is not copied into the backup. Both services read it through `atr-serve.sh`. The service files hold no tokens.

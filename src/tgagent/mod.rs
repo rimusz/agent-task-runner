@@ -45,7 +45,7 @@ pub enum AgentAction {
         text: String,
         replace: bool,
     },
-    /// Append a line to a shared-brain file and push it (#400).
+    /// Append a line to a shared notes file and push it (#381).
     BrainNote {
         file: String,
         text: String,
@@ -54,7 +54,7 @@ pub enum AgentAction {
 
 pub fn default_personality(name: &str) -> String {
     format!(
-        "{name} is a concise, direct, friendly operator for Rimas. \
+        "{name} is a concise, direct, friendly operator for the owner. \
 Answer in plain language. Give times in UTC with Dubai in brackets (UTC+4). \
 Say plainly when you are unsure. Never invent status."
     )

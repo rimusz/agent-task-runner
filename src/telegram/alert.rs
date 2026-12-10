@@ -589,8 +589,8 @@ mod tests {
 
     fn base_ctx(event: Event) -> AlertContext {
         AlertContext {
-            task_key: "termo-fix-170".into(),
-            chain_key: "termo-fix-170".into(),
+            task_key: "ops-fix-170".into(),
+            chain_key: "ops-fix-170".into(),
             title: "Fix flaky login test".into(),
             issue: Some(170),
             issue_url: Some("https://github.com/acme/app/issues/170".into()),
@@ -601,7 +601,7 @@ mod tests {
             hold_reason: String::new(),
             is_git_repo: true,
             has_git_diff: true,
-            host: "m1pro".into(),
+            host: "m1".into(),
             provider: Some("claude".into()),
             model: Some("opus".into()),
             duration: Some(Duration::from_secs(12 * 60)),
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn tests_modified_card_lists_files_and_approve_command() {
         let mut ctx = base_ctx(Event::NeedsAttention);
-        ctx.raw_body = "needs_attention termo-fix-170 (tests_modified)".into();
+        ctx.raw_body = "needs_attention ops-fix-170 (tests_modified)".into();
         ctx.tests_changed = vec![
             ("tests/login.rs".into(), Some((3, 1))),
             ("tests/util.rs".into(), Some((0, 2))),
@@ -634,10 +634,10 @@ mod tests {
         assert!(card
             .text
             .contains("Tests changed: tests/login.rs +3/-1, tests/util.rs +0/-2"));
-        assert!(card.text.contains("m1pro · claude/opus · ran 12m"));
+        assert!(card.text.contains("m1 · claude/opus · ran 12m"));
         assert!(card
             .text
-            .contains("Next: /approve termo-fix-170 (keep test edits) · /diff termo-fix-170 · /cancel termo-fix-170"));
+            .contains("Next: /approve ops-fix-170 (keep test edits) · /diff ops-fix-170 · /cancel ops-fix-170"));
         assert!(
             (3..=6).contains(&card.text.lines().count()),
             "{}",
@@ -680,8 +680,7 @@ mod tests {
     fn cap_reached_never_mentions_stalled() {
         let mut ctx = base_ctx(Event::CapReached);
         ctx.raw_body =
-            "cap reached termo-fix-170 provider=claude after 90m, resuming same session (1/2)"
-                .into();
+            "cap reached ops-fix-170 provider=claude after 90m, resuming same session (1/2)".into();
         ctx.max_attempts = Some(2);
         let resume = render_card(&ctx);
         assert!(!resume.is_terminal_failure);
@@ -690,13 +689,13 @@ mod tests {
         assert!(!resume.text.to_ascii_lowercase().contains("hang"));
 
         ctx.raw_body =
-            "cap reached termo-fix-170, same-session retries exhausted (2/2), marking needs_attention"
+            "cap reached ops-fix-170, same-session retries exhausted (2/2), marking needs_attention"
                 .into();
         ctx.attempt = Some(2);
         let exhausted = render_card(&ctx);
         assert!(exhausted.is_terminal_failure);
         assert_eq!(exhausted.state_key, "cap_reached:exhausted");
-        assert!(exhausted.text.contains("/retry termo-fix-170"));
+        assert!(exhausted.text.contains("/retry ops-fix-170"));
     }
 
     #[test]
@@ -707,14 +706,14 @@ mod tests {
         assert!(h_card.is_terminal_failure);
         assert!(h_card.text.contains("Held"));
         assert!(h_card.text.contains("Why: waiting for acme-10"));
-        assert!(h_card.text.contains("/retry termo-fix-170"));
+        assert!(h_card.text.contains("/retry ops-fix-170"));
 
         let stalled = render_card(&base_ctx(Event::Stalled));
         assert!(!stalled.is_terminal_failure);
         assert!(stalled.text.contains("Stalled (no output from agent)"));
 
         let mut vf = base_ctx(Event::NeedsAttention);
-        vf.raw_body = "needs_attention termo-fix-170 (verify failed)".into();
+        vf.raw_body = "needs_attention ops-fix-170 (verify failed)".into();
         vf.failed_check = Some(("npm test".into(), 1, Some("AssertionError: 1 != 2".into())));
         let vf_card = render_card(&vf);
         assert!(vf_card.text.contains("checks failed"));

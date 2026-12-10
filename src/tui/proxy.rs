@@ -69,7 +69,7 @@ fn cache_key(kind: &str, cli: &Path) -> CacheKey {
     }
 }
 
-/// Live Rs-MBP: `grok models`, `opencode models`, `cursor-agent models`
+/// Live host-b: `grok models`, `opencode models`, `cursor-agent models`
 /// (and `agent models`) are non-interactive catalogs. `claude models`
 /// hangs; `codex models` starts a TUI and refuses `TERM=dumb`.
 pub(crate) fn models_argv(kind: &str) -> Option<&'static [&'static str]> {
@@ -367,7 +367,7 @@ fn kind_seed_models(kind: &str) -> &'static [&'static str] {
 
 /// Model ids from a provider `models` CLI (or help text we must not trust).
 ///
-/// Shapes (Rs-MBP live captures):
+/// Shapes (host-b live captures):
 /// * Grok: login banner + `Default model: id` + `Available models:` + bullets
 /// * Cursor / agent: header `Available models` then `id - Display Name`
 /// * OpenCode: one `provider/model` per line

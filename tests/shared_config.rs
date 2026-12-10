@@ -80,7 +80,7 @@ enabled = true
 [hub.router]
 enabled = false
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -94,7 +94,7 @@ providers = ["grok", "claude"]
 name = "app"
 path = "{{dir}}"
 github = "acme/app"
-label = "atr:mini,atr:mini:ios,atr:mini:android"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
 notify_agent = "nixer"
 "#
     )
@@ -401,7 +401,7 @@ async fn the_cli_shows_pulls_and_edits_the_shared_config() {
     assert!(ok, "{out}");
     assert!(out.contains("(this host is the hub)"), "{out}");
     assert!(
-        out.contains("  mini  local\n") && out.contains("  m1  in sync\n"),
+        out.contains("  mhost  local\n") && out.contains("  m1  in sync\n"),
         "{out}"
     );
     let (ok, out) = run(

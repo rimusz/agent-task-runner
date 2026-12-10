@@ -10,7 +10,7 @@ use common::{Harness, Stall, PATIENT_MS};
 use jiff::{SignedDuration, Timestamp};
 use std::fs;
 
-/// What made nixer-app #399 end 0/8: a comment that reads like a gate.
+/// What made an app repo issue end 0/8: a comment that reads like a gate.
 const GATE: &str =
     "Do not build or boot a simulator or the Dev Client until an approver replies here.";
 const HOLD: &str = "The atr hold still applies: wait for sign-off before the emulator run.";
@@ -242,7 +242,7 @@ async fn a_nixer_app_proof_lane_names_the_standing_proof_ok() {
     poll(&h).await;
     let first = prompt(&h, "demo-5-ios", 1).await;
     let block = atr::prompt::proof_preauth(true);
-    assert!(block.contains("Rimas's standing proof OK"), "{block}");
+    assert!(block.contains("the owner's standing proof OK"), "{block}");
     assert!(first.contains(block.trim()), "{first}");
     assert!(first.contains("only the ios proof lane"), "{first}");
     let (blocks, outside) = split_comments(&first);
@@ -254,5 +254,5 @@ async fn a_nixer_app_proof_lane_names_the_standing_proof_ok() {
     poll(&h).await;
     let other = prompt(&h, "demo-5-ios", 1).await;
     assert!(other.contains(PROOF_PREAUTH_HEADING), "{other}");
-    assert!(!other.contains("Rimas"), "{other}");
+    assert!(!other.contains("the owner"), "{other}");
 }

@@ -153,8 +153,8 @@ Hub mode (opt-in, [HUB.md](HUB.md)) keeps a `[[worker]]` list. Edit it with comm
 ```bash
 atr worker list [--json] [--no-check]
 atr worker add --name m1 --status-url https://m1.example.ts.net/status
-atr worker add --name rsmbp --status-url https://rs.example.ts.net/status --daytime-only --window 09:00-18:00
-atr worker add --name mini --local
+atr worker add --name rhost --status-url https://rs.example.ts.net/status --daytime-only --window 09:00-18:00
+atr worker add --name mhost --local
 atr worker remove --name m1
 atr worker drain --name m1      # no new lanes; in-flight finish
 atr worker undrain --name m1
