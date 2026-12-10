@@ -342,7 +342,9 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
 }
 
 /// In-process inflight plus open runs from every owner that is still alive.
-/// TUI turns count toward the same `max_parallel` as serve.
+/// TUI turns count toward the same `max_parallel` as serve. Chat assistant
+/// sessions (Telegram `tg<chat>`, Slack `sl_…`) do not: chat never takes a
+/// provider slot from real work (#381, Termo).
 pub(super) fn live_provider_count(
     db: &Db,
     inflight: &HashMap<String, InFlight>,
@@ -350,13 +352,15 @@ pub(super) fn live_provider_count(
 ) -> u32 {
     let mut keys = HashSet::new();
     for (k, i) in inflight {
-        if i.provider == name {
+        if i.provider == name && !crate::telegram::is_assistant_key(k) {
             keys.insert(k.clone());
         }
     }
     if let Ok(runs) = db.live_open_runs(Some(name)) {
         for r in runs {
-            keys.insert(r.task_key);
+            if !crate::telegram::is_assistant_key(&r.task_key) {
+                keys.insert(r.task_key);
+            }
         }
     }
     keys.len() as u32

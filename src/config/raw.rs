@@ -522,6 +522,10 @@ pub struct RawSlack {
     /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
+    /// Channel IDs where an @mention opens a thread session (#381). Empty =
+    /// no channel: team channels are opt-in, one by one.
+    #[serde(default)]
+    pub mention_channels: Vec<String>,
     /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
     #[serde(default)]
     pub events: Vec<String>,
@@ -545,6 +549,7 @@ impl Default for RawSlack {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            mention_channels: Vec::new(),
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),

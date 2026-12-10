@@ -144,14 +144,22 @@ pub(super) fn has_open_run_conn(conn: &Connection, key: &str) -> Result<bool> {
 
 pub(super) fn count_live_provider_runs_locked(conn: &Connection, provider: &str) -> Result<u32> {
     let mut stmt = conn.prepare(
-        "SELECT owner_pid, owner_started FROM runs WHERE ended IS NULL AND provider = ?1",
+        "SELECT owner_pid, owner_started, task_key FROM runs WHERE ended IS NULL AND provider = ?1",
     )?;
     let rows = stmt.query_map(params![provider], |r| {
-        Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?))
+        Ok((
+            r.get::<_, Option<i64>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     })?;
     let mut n = 0u32;
     for row in rows {
-        let (pid, started) = row?;
+        let (pid, started, key) = row?;
+        // Chat assistant sessions never count toward `max_parallel` (#381).
+        if crate::telegram::is_assistant_key(&key) {
+            continue;
+        }
         if crate::owner::owner_alive(pid.unwrap_or(0), started.as_deref().unwrap_or("")) {
             n += 1;
         }

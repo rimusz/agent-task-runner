@@ -253,6 +253,15 @@ fn allow_list_and_dm_only_enforced() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
 
@@ -1521,6 +1530,15 @@ fn mentions_in_channels_get_one_session_per_thread() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
     let top = mention_envelope(
@@ -1613,6 +1631,7 @@ report_back = true
 enabled = true
 bot_token_env = "ATR_TEST_SLACK_THREAD_BOT"
 allowed_user_ids = ["U_OWNER", "U_GUEST"]
+mention_channels = ["C42"]
 api_base = "{base}"
 [telegram.assistant]
 enabled = true
@@ -1814,6 +1833,15 @@ fn mentions_in_dms_and_group_dms_are_ignored() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
     for ct in ["mpim", "im"] {
@@ -1940,6 +1968,7 @@ fn guests_in_a_thread_cannot_reset_repin_or_interrupt() {
 [slack]
 enabled = true
 allowed_user_ids = ["U_OWNER", "U_GUEST"]
+mention_channels = ["C42"]
 [telegram.assistant]
 enabled = true
 [telegram.agent]
@@ -2038,6 +2067,15 @@ fn mention_channel_kind_fails_closed() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
     let no_type = |ch: &str| {
@@ -2141,4 +2179,26 @@ fn report_back_is_off_by_default() {
         &slack_action_envelope("U_OWNER", "D1", Some(true), &y),
     );
     assert!(!done[0].text.contains("report back"), "{}", done[0].text);
+}
+
+#[test]
+fn mentions_only_in_listed_channels() {
+    // #381 (Termo, Nixer): team channels are opt-in, one by one.
+    let mut cfg = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec!["U_OWNER".into()],
+        ..SlackConfig::default()
+    };
+    let env = mention_envelope("U_OWNER", "C42", "1.2", None, "<@UBOT> hi");
+    assert!(
+        parse_inbound(&cfg, &env).is_none(),
+        "no channel listed: ignored"
+    );
+    cfg.mention_channels = vec!["C99".into()];
+    assert!(
+        parse_inbound(&cfg, &env).is_none(),
+        "another channel listed"
+    );
+    cfg.mention_channels = vec!["C42".into()];
+    assert!(parse_inbound(&cfg, &env).is_some());
 }

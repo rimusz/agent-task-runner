@@ -39,8 +39,25 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
     out
 }
 
-/// `atr doctor` line: `bot features: assistant on, agent off, …`.
+/// `atr doctor` line: `bot features: assistant on, agent off, …` plus the
+/// chat's use today (runs and tokens) when the assistant is on.
 pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
+    let mut c = doctor_check_without_usage(cfg);
+    if cfg.telegram.assistant.enabled && cfg.state_db.exists() {
+        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
+            let day = jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT00:00:00")
+                .to_string();
+            if let Ok((runs, tokens)) = db.assistant_usage_since(&day) {
+                c.detail
+                    .push_str(&format!("; chat today: {runs} runs, {tokens} tokens"));
+            }
+        }
+    }
+    c
+}
+
+fn doctor_check_without_usage(cfg: &Config) -> crate::doctor::Check {
     let items = list(cfg);
     let warns: Vec<String> = items.iter().filter_map(|(_, _, w)| w.clone()).collect();
     crate::doctor::Check {

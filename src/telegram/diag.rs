@@ -458,3 +458,48 @@ mod tests {
         assert_eq!(config_for(&worker, false), worker);
     }
 }
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn diag_output_never_shows_env_secrets() {
+        // #381 (Termo): a token in the serve environment that a command
+        // prints must not reach the chat or the assistant.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-atr");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho \"telegram=$ATR_TELEGRAM_TOKEN gh=$GH_TOKEN slack=$ATR_SLACK_BOT_TOKEN\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tg = "123456789:AAH-telegram-secret-value-0123456789";
+        let gh = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let sl = "xoxb-1111-2222-slacksecretvalue";
+        std::env::set_var("ATR_TELEGRAM_TOKEN", tg);
+        std::env::set_var("GH_TOKEN", gh);
+        std::env::set_var("ATR_SLACK_BOT_TOKEN", sl);
+        let cfg = crate::config::parse_config_toml(
+            "repo_path = \"/tmp/x\"\n[slack]\nbot_token_env = \"ATR_SLACK_BOT_TOKEN\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+        )
+        .unwrap();
+        let secrets = super::super::assistant::snapshot_secrets(&cfg);
+        set_bin_for_test(Some(bin));
+        let out = run(
+            &parse("/diag status").unwrap(),
+            &dir.path().join("c.toml"),
+            &secrets,
+        );
+        set_bin_for_test(None);
+        for k in ["ATR_TELEGRAM_TOKEN", "GH_TOKEN", "ATR_SLACK_BOT_TOKEN"] {
+            std::env::remove_var(k);
+        }
+        for v in [tg, gh, sl] {
+            assert!(!out.contains(v), "{v} leaked: {out}");
+        }
+        assert!(out.contains("telegram="), "{out}");
+    }
+}

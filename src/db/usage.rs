@@ -180,6 +180,32 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// Chat assistant runs started at or after `since` and their tokens
+    /// (input + output + cache read) for the `bot features` doctor line (#381).
+    pub fn assistant_usage_since(&self, since: &str) -> Result<(u64, u64)> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT r.task_key,
+                      COALESCE(SUM(u.input + u.output + u.cache_read), 0)
+               FROM runs r LEFT JOIN usage u ON u.run_id = r.id
+               WHERE r.started >= ?1
+                 AND (r.task_key LIKE 'tg%' OR r.task_key LIKE 'sl!_%' ESCAPE '!')
+               GROUP BY r.id"#,
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let (mut runs, mut tokens) = (0u64, 0u64);
+        for row in rows {
+            let (key, t) = row?;
+            if crate::telegram::is_assistant_key(&key) {
+                runs += 1;
+                tokens += t.max(0) as u64;
+            }
+        }
+        Ok((runs, tokens))
+    }
+
     pub fn list_usage_for_run(&self, run_id: i64) -> Result<Vec<UsageRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(

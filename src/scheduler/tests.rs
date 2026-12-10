@@ -1466,6 +1466,49 @@ fn unavailable_counts_live_foreign_owner_runs() {
 }
 
 #[test]
+fn chat_runs_never_take_a_provider_slot_from_real_work() {
+    // #381 (Termo): a live Telegram or Slack assistant run does not count
+    // toward max_parallel, in process or in the db.
+    let dir = tempfile::tempdir().unwrap();
+    let serve = shared_with_cli(dir.path(), existing_true_cli());
+    for key in ["tg42", "sl_C1_t1-2"] {
+        serve.db.upsert_task(key, "/etc", None).unwrap();
+        serve.db.start_run(key, "claude", "").unwrap();
+    }
+    let cfg = crate::util::read_or_recover(&serve.config).clone();
+    let p = cfg.provider("claude").unwrap();
+    let clock = crate::clock::Clock::system();
+    let mut inflight = HashMap::new();
+    inflight.insert(
+        "tg42".to_string(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: 1,
+            kill: Arc::new(Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert_eq!(
+        unavailable(&cfg, p, &serve.db, &inflight, false, &clock).unwrap(),
+        None,
+        "max_parallel=1 is still free for a real task"
+    );
+    // The db-side cap check agrees: a worker run starts.
+    serve.db.upsert_task("demo-1", "/etc", None).unwrap();
+    assert!(serve
+        .db
+        .try_start_run("demo-1", "claude", "", 1)
+        .unwrap()
+        .is_some());
+    // And a real run does fill it.
+    assert_eq!(
+        unavailable(&cfg, p, &serve.db, &inflight, false, &clock).unwrap(),
+        Some("full")
+    );
+}
+
+#[test]
 fn reconcile_fails_open_run_whose_pid_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let shared = shared_with_cli(dir.path(), "/bin/sleep");
