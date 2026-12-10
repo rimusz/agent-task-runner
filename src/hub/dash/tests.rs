@@ -2073,6 +2073,7 @@ drain = true
     assert!(r["status_read"].is_null());
     assert_eq!(r["version"], "0.1.77");
     assert_eq!(r["version_behind"], true);
+    assert_eq!(r["version_ahead"], false);
     assert_eq!(r["window"], "05:00-17:00");
     assert_eq!(r["drain"], true);
     assert!(r["error"].as_str().unwrap().contains("connection refused"));
@@ -2271,6 +2272,19 @@ fn version_behind_compares_semver_safely() {
     assert!(!version_behind("0.1.79", "0.1.78"));
     assert!(!version_behind("", "0.1.78"));
     assert!(!version_behind("dev", "0.1.78"));
+}
+
+#[test]
+fn version_skew_says_behind_ahead_or_nothing() {
+    assert_eq!(
+        version_skew("0.1.77", "0.1.78 (abc1234)"),
+        Some(Skew::Behind)
+    );
+    assert_eq!(version_skew("0.2.0 (def5678)", "0.1.78"), Some(Skew::Ahead));
+    // Two builds of one release are the same version.
+    assert_eq!(version_skew("0.1.78 (abc1234)", "v0.1.78 (def5678)"), None);
+    assert_eq!(version_skew("", "0.1.78"), None);
+    assert_eq!(version_skew("0.1.78", "dev"), None);
 }
 
 #[test]
@@ -2720,6 +2734,7 @@ assert.strictEqual(machineCapacity({slots: {last_known: true, rows: [{name: "tot
 assert.deepStrictEqual(machineWarnings(up), []);
 const hot = Object.assign({}, up, {version_behind: true, compute: {load_pct: 92, load_level: "fail", mem_level: "warn"}});
 assert.deepStrictEqual(machineWarnings(hot).map(w => w.text), ["atr behind the hub", "heavy load", "low memory"]);
+assert.deepStrictEqual(machineWarnings(Object.assign({}, up, {version_ahead: true})).map(w => w.text), ["atr newer than the hub"]);
 assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state: "up"}).map(w => w.text), ["heartbeat late"]);
 // A down machine says it once (its state), not again as a late heartbeat.
 assert.deepStrictEqual(machineWarnings({push_heartbeat: {stale: true}, state: "down"}), []);
