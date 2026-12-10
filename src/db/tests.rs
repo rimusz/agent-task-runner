@@ -2756,3 +2756,21 @@ fn migrate_v13_adds_hub_worker_samples_and_keeps_quota_samples() {
     assert!(db.hub_worker_samples_since("").unwrap().is_empty());
     assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
 }
+
+#[test]
+fn assistant_usage_counts_only_chat_runs_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    for key in ["tg42", "sl_C1_t1-2", "tgbot-task", "demo-1"] {
+        db.upsert_task(key, "/r", None).unwrap();
+        let run = db.start_run(key, "grok", "").unwrap();
+        db.insert_usage(run, None, "grok", 100, 20, 30, 0, None, None, "{}")
+            .unwrap();
+    }
+    let (runs, tokens) = db.assistant_usage_since("2000-01-01T00:00:00").unwrap();
+    assert_eq!((runs, tokens), (2, 300), "tg42 and sl_… only");
+    assert_eq!(
+        db.assistant_usage_since("2999-01-01T00:00:00").unwrap(),
+        (0, 0)
+    );
+}

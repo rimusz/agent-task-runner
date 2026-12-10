@@ -253,6 +253,15 @@ fn allow_list_and_dm_only_enforced() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
 
@@ -1521,6 +1530,15 @@ fn mentions_in_channels_get_one_session_per_thread() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
     let top = mention_envelope(
@@ -1607,10 +1625,13 @@ fn thread_replies_tasks_and_failures_go_back_into_the_thread() {
     );
     let (shared, _dir) = shared_with(&format!(
         r#"
+[telegram]
+report_back = true
 [slack]
 enabled = true
 bot_token_env = "ATR_TEST_SLACK_THREAD_BOT"
 allowed_user_ids = ["U_OWNER", "U_GUEST"]
+mention_channels = ["C42"]
 api_base = "{base}"
 [telegram.assistant]
 enabled = true
@@ -1812,6 +1833,15 @@ fn mentions_in_dms_and_group_dms_are_ignored() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
     for ct in ["mpim", "im"] {
@@ -1881,6 +1911,8 @@ fn check_only_task_from_a_thread_reports_its_result_there() {
     );
     let (shared, dir) = shared_with(&format!(
         r#"
+[telegram]
+report_back = true
 [slack]
 enabled = true
 bot_token_env = "ATR_TEST_SLACK_CHECK_BOT"
@@ -1936,6 +1968,7 @@ fn guests_in_a_thread_cannot_reset_repin_or_interrupt() {
 [slack]
 enabled = true
 allowed_user_ids = ["U_OWNER", "U_GUEST"]
+mention_channels = ["C42"]
 [telegram.assistant]
 enabled = true
 [telegram.agent]
@@ -2034,6 +2067,15 @@ fn mention_channel_kind_fails_closed() {
     let cfg = SlackConfig {
         enabled: true,
         allowed_user_ids: vec!["U_OWNER".into()],
+        mention_channels: vec![
+            "C42".into(),
+            "G42".into(),
+            "CPUB1".into(),
+            "GPRIV1".into(),
+            "GMPIM1".into(),
+            "C_UNKNOWN1".into(),
+            "D777".into(),
+        ],
         ..SlackConfig::default()
     };
     let no_type = |ch: &str| {
@@ -2104,6 +2146,64 @@ fn conversation_kind_reads_conversations_info() {
 }
 
 #[test]
+fn report_back_is_off_by_default() {
+    // Optional bot features (#400): with `[telegram] report_back` unset, a
+    // chat-started task behaves exactly as before: no report-back post, no
+    // check-only delivery, no "report back" wording.
+    let (shared, _dir) = shared_with("[slack]\nenabled = true\nallowed_user_ids = [\"U_OWNER\"]\n");
+    let cfg = shared.config.read().unwrap().clone();
+    assert!(!cfg.telegram.report_back);
+    let task = crate::db::Task {
+        key: "t-1".into(),
+        source_kind: "slack".into(),
+        output_spec: "C42/1.2".into(),
+        ..Default::default()
+    };
+    let card = crate::telegram::AlertCard {
+        task_key: "t-1".into(),
+        state_key: "failed".into(),
+        chain_key: "t-1".into(),
+        text: "failed t-1".into(),
+        is_terminal_failure: true,
+    };
+    // No token and no api_base: a send would panic on a missing mock; the
+    // gate returns first.
+    crate::telegram::report_back(&shared, &cfg, Event::Failed, &card, &task);
+    let outs = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D1", "/add host check disk"),
+    );
+    let y = find_button_value(&outs[0], "y:").expect("confirm");
+    let done = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D1", Some(true), &y),
+    );
+    assert!(!done[0].text.contains("report back"), "{}", done[0].text);
+}
+
+#[test]
+fn mentions_only_in_listed_channels() {
+    // #400: team channels are opt-in, one by one.
+    let mut cfg = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec!["U_OWNER".into()],
+        ..SlackConfig::default()
+    };
+    let env = mention_envelope("U_OWNER", "C42", "1.2", None, "<@UBOT> hi");
+    assert!(
+        parse_inbound(&cfg, &env).is_none(),
+        "no channel listed: ignored"
+    );
+    cfg.mention_channels = vec!["C99".into()];
+    assert!(
+        parse_inbound(&cfg, &env).is_none(),
+        "another channel listed"
+    );
+    cfg.mention_channels = vec!["C42".into()];
+    assert!(parse_inbound(&cfg, &env).is_some());
+}
+
+#[test]
 fn dashboard_answers_in_slack_by_word_slash_and_mention() {
     // One command table (#400): "dashboard", "/dashboard", "/ui", "/atr
     // dashboard" and an @mention all answer with the public URL + button.
@@ -2113,6 +2213,7 @@ fn dashboard_answers_in_slack_by_word_slash_and_mention() {
 enabled = true
 allowed_user_ids = ["U_OWNER"]
 word_commands = true
+mention_channels = ["C42"]
 [dashboard]
 public_url = "https://dash.example.com/"
 "#,
