@@ -159,6 +159,10 @@ pub trait Actions {
     fn wake(&self, agent: &str, message: &str, urgent: bool) -> Result<()>;
     /// (hour, minute) now in the display timezone.
     fn now_hm(&self) -> (u32, u32);
+    /// The time now, for a worker's own `timezone` and `weekends = false`.
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
 }
 
 pub struct Env<'a> {
@@ -253,7 +257,8 @@ impl Hub<'_> {
 
     fn views(&self, statuses: &Statuses) -> Result<(Vec<&WorkerEntry>, Vec<WorkerView>)> {
         let active = self.db.hub_active_lanes()?;
-        let now = jiff::Timestamp::now();
+        let now = self.env.act.now();
+        let display_hm = self.env.act.now_hm();
         let tz = &self.cfg.display_timezone;
         let ws = self.workers();
         let views = ws
@@ -263,7 +268,11 @@ impl Hub<'_> {
                     w,
                     statuses.get(&w.name).and_then(|s| s.as_ref()),
                     &active,
-                    w.zone_hm(now, tz),
+                    if w.timezone.is_empty() {
+                        display_hm
+                    } else {
+                        w.zone_hm(now, tz)
+                    },
                     Some(now),
                 )
             })
@@ -2327,18 +2336,22 @@ impl Hub<'_> {
             return Ok(());
         }
 
-        let worker = self.cfg.workers.iter().find(|w| w.name == lane.worker);
-        let local = worker.is_some_and(|w| w.local);
-        // A drained or held worker must not be asked to run the lane again.
-        // Move it when another worker may take the repo.
-        let held_out = worker.is_some_and(|w| w.held());
+        let local = self
+            .cfg
+            .workers
+            .iter()
+            .find(|w| w.name == lane.worker)
+            .is_some_and(|w| w.local);
         // The owner asked to move this lane (`/hub reassign`, `/drain --cancel`):
         // move it whatever the automatic-retry budget says, never retry it here.
-        let requested =
-            fail_kind == FailKind::ReassignRequested || lane.detail == crate::db::HUB_REASSIGN_MARK;
+        // A plain drain or hold is not such a request: in-flight lanes finish
+        // there, with the usual retry (#429).
+        let requested = !observed
+            && (fail_kind == FailKind::ReassignRequested
+                || lane.detail == crate::db::HUB_REASSIGN_MARK);
         let budget = self.cfg.hub.retry_once && lane.tries == 0;
         if !observed && (budget || requested) {
-            if local && !held_out && !requested && !lane.task_key.is_empty() {
+            if local && !requested && !lane.task_key.is_empty() {
                 match self.env.act.retry_local(&lane.task_key) {
                     Ok(()) => {
                         lane.tries = 1;
@@ -2348,7 +2361,7 @@ impl Hub<'_> {
                     }
                     Err(e) => tracing::warn!(task = %lane.task_key, "hub retry failed: {e:#}"),
                 }
-            } else if !local || held_out || requested {
+            } else if !local || requested {
                 if let Some((to, to_label, route_reason)) = self.move_target(&lane, statuses)? {
                     let prev_worker = lane.worker.clone();
                     let prev_label = lane.label.clone();
@@ -2392,6 +2405,21 @@ impl Hub<'_> {
                     }
                 }
             }
+        }
+        if requested {
+            // No worker may take it now (busy, off hours, not allowed). The
+            // owner's move stands: keep the lane assigned with its mark and
+            // try again on the next pass. No end-wake: nothing has ended.
+            tracing::info!(
+                repo = %lane.repo,
+                issue = lane.issue,
+                lane = %lane_name(&lane),
+                worker = %lane.worker,
+                "hub: reassign requested, no other worker can take the lane yet; trying again next pass"
+            );
+            lane.state = "assigned".into();
+            lane.detail = crate::db::HUB_REASSIGN_MARK.into();
+            return self.db.hub_update_lane(&lane);
         }
         lane.state = "failed".into();
         lane.detail = if observed {

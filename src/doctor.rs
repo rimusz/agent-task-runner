@@ -3185,7 +3185,11 @@ fn hub_check(
                     checks,
                     &name,
                     Status::Warn,
-                    format!("unreachable outside its daytime window ({e:#})"),
+                    if w.weekend_off(now) {
+                        format!("unreachable on its weekend off ({e:#})")
+                    } else {
+                        format!("unreachable outside its daytime window ({e:#})")
+                    },
                     None,
                 )
             }

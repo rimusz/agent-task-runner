@@ -4614,3 +4614,73 @@ fn tasks_7_and_30_are_the_day_windows() {
         assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
     }
 }
+
+/// `/drain <worker> --cancel` from the chat: every hub lane on that worker is
+/// marked for a move; a remote worker's task keys wait for its next report,
+/// the hub's own worker stops its task at once.
+#[test]
+fn slash_drain_cancel_marks_lanes_and_stops_the_runs() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let extra = r#"
+[hub]
+enabled = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+[[worker]]
+name = "mini"
+local = true
+"#;
+    let shared = harness_shared_with(extra);
+    let lane = |issue: i64, worker: &str, key: &str| crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue,
+        lane: String::new(),
+        intake: "atr:code".into(),
+        kind: "coding".into(),
+        worker: worker.into(),
+        label: format!("atr:{worker}"),
+        state: "assigned".into(),
+        tries: 1,
+        task_key: key.into(),
+        ..crate::db::HubLane::default()
+    };
+    for (issue, worker, key) in [(12, "m1", "atr-12"), (13, "m1", ""), (14, "mini", "atr-14")] {
+        shared
+            .db
+            .hub_replace_issue("acme/app", issue, &[lane(issue, worker, key)])
+            .unwrap();
+    }
+    shared.db.upsert_task("atr-14", "app", Some(14)).unwrap();
+
+    let o = handle_update(&shared, &tg_msg("/drain m1 --cancel"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("cancel requested"), "{}", o.text);
+    let marked = |issue: i64| {
+        let l = shared
+            .db
+            .hub_lanes_for("acme/app", issue)
+            .unwrap()
+            .remove(0);
+        (l.detail == crate::db::HUB_REASSIGN_MARK, l.tries)
+    };
+    assert_eq!(marked(12), (true, 0), "a started lane is marked too");
+    assert_eq!(marked(13), (true, 0));
+    assert_eq!(marked(14), (false, 1), "another worker's lane is not");
+    assert_eq!(
+        crate::hub_report::pending_worker_cancels(&shared.db, "m1"),
+        vec!["atr-12"]
+    );
+
+    let o = handle_update(&shared, &tg_msg("/drain mini --cancel"))
+        .unwrap()
+        .remove(0);
+    assert!(!o.text.contains("cancel atr-14"), "{}", o.text);
+    assert_eq!(marked(14), (true, 0));
+    assert_eq!(
+        shared.db.get_task("atr-14").unwrap().unwrap().status,
+        "failed"
+    );
+    assert!(crate::hub_report::pending_worker_cancels(&shared.db, "mini").is_empty());
+}

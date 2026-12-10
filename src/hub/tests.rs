@@ -821,6 +821,11 @@ impl Actions for MockAct {
     fn now_hm(&self) -> (u32, u32) {
         (12, 0)
     }
+
+    /// Thursday noon UTC: a weekday, like `now_hm`.
+    fn now(&self) -> jiff::Timestamp {
+        "2026-12-10T12:00:00Z".parse().unwrap()
+    }
 }
 
 struct Rig {
@@ -4604,4 +4609,85 @@ fn owner_reassign_waits_for_a_running_local_lane_that_was_not_cancelled() {
     r.hub().outcome_tick().unwrap();
     let l = r.lanes(42).into_iter().find(|l| l.lane == "ios").unwrap();
     assert_eq!((l.worker.as_str(), l.state.as_str()), ("mhost", "assigned"));
+}
+
+/// A plain drain or hold of the hub's own worker is not a cancel: an
+/// in-flight lane that fails there gets the usual retry in place, not a move.
+#[test]
+fn a_drained_local_worker_still_retries_an_ordinary_failure_in_place() {
+    let mut r = rig("");
+    two_lane_issue(&r, 43);
+    hold(&mut r, "mhost");
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-43-ios", 43, "failed", "failed")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        r.act.retries.lock().unwrap().as_slice(),
+        ["nixer-app-43-ios".to_string()]
+    );
+    let l = r.lanes(43).into_iter().find(|l| l.lane == "ios").unwrap();
+    assert_eq!(
+        (l.worker.as_str(), l.state.as_str(), l.tries),
+        ("mhost", "assigned", 1)
+    );
+}
+
+/// `/drain mhost --cancel` while the only other worker is busy with coding:
+/// the lane waits, assigned and marked, with no end-wake, and moves once that
+/// worker is free.
+#[test]
+fn a_requested_move_waits_for_a_busy_peer_instead_of_failing() {
+    let mut r = rig("");
+    r.gh.issue(REPO, 44, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    let lane = |r: &Rig| r.lanes(44).remove(0);
+    assert_eq!(lane(&r).worker, "mhost");
+    r.st.set(
+        "mhost",
+        Some(status(
+            &["nixer-app-44"],
+            vec![task("nixer-app-44", 44, "running", "")],
+        )),
+    );
+    let busy = || {
+        Some(status(
+            &["nixer-app-99"],
+            vec![task("nixer-app-99", 99, "running", "")],
+        ))
+    };
+    r.st.set("m1", busy());
+    r.hub().outcome_tick().unwrap();
+    hold(&mut r, "mhost");
+    assert_eq!(r.db.hub_mark_reassign_worker("mhost").unwrap(), 1);
+    // The cancelled run shows; m1 is busy for two passes.
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-44", 44, "failed", "cancelled")],
+        )),
+    );
+    for _ in 0..2 {
+        r.hub().outcome_tick().unwrap();
+        let l = lane(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str(), l.detail.as_str()),
+            ("mhost", "assigned", crate::db::HUB_REASSIGN_MARK)
+        );
+        assert!(r.act.wakes.lock().unwrap().is_empty(), "nothing ended");
+    }
+    r.st.set("m1", Some(status(&[], vec![])));
+    r.hub().outcome_tick().unwrap();
+    let l = lane(&r);
+    assert_eq!(
+        (l.worker.as_str(), l.state.as_str()),
+        ("m1", "assigned"),
+        "{}",
+        l.detail
+    );
 }

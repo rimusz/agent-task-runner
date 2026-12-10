@@ -1253,7 +1253,7 @@ fn worker_card(
         "version_behind": behind,
         "version_ahead": skew == Some(Skew::Ahead),
         "window": window_str,
-        "drain": w.drain,
+        "drain": w.held(),
         "error": error,
         "compute": compute,
         "slots": slots,
