@@ -659,7 +659,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/doctor` | Health checks (problems only) | Watch |
 | `/tokens` | GitHub token health | Watch |
 | `/diag <command>` | Read-only atr command output | Watch |
-| `/hosts` (also `/hub`, `/swarm`) | Workers, hub queue & host load; on a hub `Versions: hub atr 0.1.82 · all hosts on 0.1.82` (or `1 host not on 0.1.82` and the hosts behind, ahead or unknown), elsewhere `This host: atr 0.1.81 (behind the hub) · hub atr 0.1.82` | Watch |
+| `/hosts` (also `/hub`, `/swarm`) | Workers, hub queue & host load | Watch |
 | `/workers` | Hub workers | Watch |
 | `/add [repo\|host] [flags] <prompt>` | Queue a task (Confirm) | Work |
 | `/code <repo> [--pr] <prompt>` | Code on a repo (diff & PR) | Work |
