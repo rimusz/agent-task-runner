@@ -592,8 +592,10 @@ fn a_review_claim_sets_both_review_statuses_pending_on_the_head() {
     r.gh.pr(REPO, 30, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     for ctx in ["nixer/review-cli", "nixer/review-agy"] {
-        let (state, _) = r.gh.status_of(SHA, ctx).expect(ctx);
+        let (state, desc) = r.gh.status_of(SHA, ctx).expect(ctx);
         assert_eq!(state, "pending", "{ctx}");
+        // Commit statuses are public: no worker (host) name (#408).
+        assert_eq!(desc, "review on a worker", "{ctx}");
     }
     assert!(r.gh.status_of(SHA, "atr/ios").is_none());
     // Polled again: no second write of the same state.
@@ -648,6 +650,8 @@ fn a_review_lane_on_a_worker_that_went_away_is_error_never_failure() {
         let (state, desc) = r.gh.status_of(SHA, ctx).expect(ctx);
         assert_eq!(state, "error", "{ctx}: {desc}");
         assert!(desc.contains("unreachable"), "{desc}");
+        assert!(!desc.contains("mhost"), "{desc}");
+        assert!(desc.contains("<worker>"), "{desc}");
     }
     assert!(!r
         .gh

@@ -109,13 +109,15 @@ pub fn comment_head(lane: &str, sha: &str) -> String {
     )
 }
 
-/// The whole comment. Pure.
+/// The whole comment, the findings scrubbed of internal details such as
+/// host names and rule ids (#408). Pure apart from the host name
+/// [`crate::public_text::scrub`] reads.
 pub fn comment_body(lane: &str, sha: &str, verdict: Verdict, findings: &str) -> String {
-    let findings = findings.trim();
+    let findings = crate::public_text::scrub(findings.trim());
     let findings = if findings.is_empty() {
         "No findings."
     } else {
-        findings
+        &findings
     };
     format!(
         "{} {}\n\n{findings}",

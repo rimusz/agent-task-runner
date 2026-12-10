@@ -3,3 +3,4 @@ description: Developing the atr source (build, test, PR, release rule)
 alwaysApply: true
 ---
 When changing this repository, follow `skills/atr-dev/SKILL.md` (also at `.cursor/skills/atr-dev/SKILL.md`) and `AGENTS.md`.
+This repository is public: follow "No internal information in this public repo" in `AGENTS.md` (no host names, tailnet names or addresses, home paths, internal rule ids, private repo names, emails or tokens).

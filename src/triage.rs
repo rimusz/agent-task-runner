@@ -259,6 +259,14 @@ pub fn sanitize_comment_max(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// A comment body as atr posts it on GitHub: [`sanitize_comment_max`], then
+/// scrubbed of internal details such as host names and rule ids (#408),
+/// still within `max_chars`.
+pub fn public_comment_body(text: &str, max_chars: usize) -> String {
+    let clean = sanitize_comment_max(text, max_chars);
+    sanitize_comment_max(&crate::public_text::scrub(&clean), max_chars)
+}
+
 /// Remove `<function=…>…</function>`, `<tool_call>…</tool_call>`, and stray
 /// `<parameter=…>` tags (Qwen sometimes prints its tool calls as text).
 pub fn strip_tool_markup(text: &str) -> String {
@@ -567,7 +575,7 @@ fn post_comment_max_with(
     body: &str,
     max_chars: usize,
 ) -> Result<String> {
-    let body = sanitize_comment_max(body, max_chars);
+    let body = public_comment_body(body, max_chars);
     if body.is_empty() {
         bail!("refusing to post an empty comment");
     }

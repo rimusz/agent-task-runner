@@ -1062,6 +1062,22 @@ Nothing was delivered; review and restore those files there.",
     )
 }
 
+/// The message of the commit atr makes for a task: its title (else its
+/// key) and the key, scrubbed of internal details (#408). Pure apart from
+/// the host name [`crate::public_text::scrub`] reads.
+pub fn commit_message(task: &Task) -> String {
+    let title = task.title.trim();
+    let title = if title.is_empty() { &task.key } else { title };
+    crate::public_text::scrub(&format!("{title}\n\natr task {}", task.key))
+}
+
+/// The title of the pull request atr opens for a task: its title, else its
+/// key, scrubbed of internal details (#408).
+pub fn pr_title(task: &Task) -> String {
+    let title = task.title.trim();
+    crate::public_text::scrub(if title.is_empty() { &task.key } else { title })
+}
+
 /// Commit any uncommitted worktree edits on the task branch (the model
 /// never commits). Returns true when a commit was made.
 pub fn commit_pending(wt: &Path, task: &Task) -> Result<bool> {
@@ -1075,12 +1091,7 @@ pub fn commit_pending(wt: &Path, task: &Task) -> Result<bool> {
     if !add.status.success() {
         anyhow::bail!("git add: {}", String::from_utf8_lossy(&add.stderr).trim());
     }
-    let title = if task.title.trim().is_empty() {
-        task.key.clone()
-    } else {
-        task.title.trim().to_string()
-    };
-    let msg = format!("{title}\n\natr task {}", task.key);
+    let msg = commit_message(task);
     let mut commit = crate::util::git_capture();
     // Fall back to a neutral identity only when the repo has none.
     if git_out(wt, &["config", "user.email"]).is_none_or(|s| s.trim().is_empty()) {
@@ -1169,7 +1180,8 @@ fn note_before_footer(body: String, heading: &str, intro: &str, paths: &[String]
 }
 
 /// A non-empty PR description built from the task, the diff summary, and
-/// the model's own summary (sanitized).
+/// the model's own summary (sanitized, and scrubbed of internal details
+/// such as host names and rule ids, #408).
 pub fn pr_body(task: &Task, brief: &str, diffstat: &str, model_text: &str) -> String {
     let mut out = String::from("## Summary\n");
     let title = task.title.trim();
@@ -1212,7 +1224,7 @@ pub fn pr_body(task: &Task, brief: &str, diffstat: &str, model_text: &str) -> St
             .map(|p| format!(" (provider `{p}`)"))
             .unwrap_or_default()
     ));
-    out
+    crate::public_text::scrub(&out)
 }
 
 fn deliver_reply(shared: &Shared, task: &Task, source: SourceKind, payload: &Value) -> Result<()> {
@@ -1459,16 +1471,13 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
     let _ = push_head(task, wt);
-    let title = if task.title.trim().is_empty() {
-        task.key.clone()
-    } else {
-        task.title.clone()
-    };
+    let title = pr_title(task);
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let diffstat = git_out(wt, &["diff", "--stat", &format!("{base}...HEAD")]).unwrap_or_default();
     let mut body = pr_body(task, &task_brief(shared, task), &diffstat, text);
     body = with_dropped_note(body, &crate::scratch::recorded(wt));
     body = with_reverted_note(body, &crate::scratch::recorded_reverts(wt));
+    let body = crate::public_text::scrub(&body);
     let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
         .unwrap_or_else(|_| PathBuf::from(&cfg.github.cli));
     let mut args: Vec<String> = vec![
