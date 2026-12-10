@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.82 (2026-12-10)
+
 ### Changed
 
 - Workers show their hub's atr version, part 1 of #418. The hub already sent `hub_version` in its answer to every worker report; the worker now keeps it (`/status` `hub_report.hub_version` and `version_skew`, `behind` / `ahead` / null), `atr status` on the worker ends the `hub report:` line with `; hub atr <version>` (plus `(this atr is behind|ahead)`), and the worker's own page has a `Hub's atr version` line. On the hub, `atr worker list` and the `hub heartbeats:` line of `atr status` name each worker's atr release (`(behind the hub)` / `(ahead of the hub)`), and the dashboard card adds the badge `atr newer than the hub` beside `atr behind the hub` (`/hub.json` `version_ahead`). `atr doctor` flags any release mismatch: `hub version` on the worker (with the `atr upgrade <version>` to run) and `hub version <worker>` on the hub, which until now warned only about a worker older than v0.1.77. Two builds of one release are not a mismatch. No wire change: a worker reporting to an older hub shows no hub version. The documented upgrade order across hosts is now hub first, then each worker to the hub's version (a worker newer than its hub is not supported); a release marked `LOCKSTEP` or `WORKERS-FIRST` is rolled out by hand.
