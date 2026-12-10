@@ -891,8 +891,9 @@ max_turns_per_day = 20         # assistant turns for incidents per UTC day; past
 While watch is on, the assistant speaks only on an exception, with ONE
 message per incident and at most one per task per hour: a task failed, needs
 attention, is stuck past `stuck_after`, hit a usage limit and failed over, or
-its pull request is ready to merge (open, every check passed and
-`atr/cli-review` success; the link plus the head commit, the number of passed
+its pull request is ready to merge (open, every check passed and the hub's
+CLI review status `<[hub] review_status_prefix>/review-cli`, default
+`atr/review-cli`, a success; the link plus the head commit, the number of passed
 checks and every commit status with its state, once per head commit). For
 the other incidents atr asks the assistant for a short diagnosis with the
 task's context (repo, provider/model, status, last outcome, output tail as

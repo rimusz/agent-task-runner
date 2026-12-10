@@ -26,13 +26,17 @@ const META_ON: &str = "watch.enabled";
 const META_TARGET: &str = "watch.target";
 const META_HELD: &str = "watch.held";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Failed,
     NeedsAttention,
     Stuck(u64),
     Limit,
-    ReadyToMerge { url: String, summary: String },
+    ReadyToMerge {
+        url: String,
+        sha: String,
+        summary: String,
+    },
 }
 
 impl Kind {
@@ -46,15 +50,6 @@ impl Kind {
             ),
             Kind::Limit => "hit a usage limit and failed over".into(),
             Kind::ReadyToMerge { url, .. } => format!("is ready to merge: {url}"),
-        }
-    }
-    fn tag(&self) -> &'static str {
-        match self {
-            Kind::Failed => "failed",
-            Kind::NeedsAttention => "needs_attention",
-            Kind::Stuck(_) => "stuck",
-            Kind::Limit => "limit",
-            Kind::ReadyToMerge { .. } => "ready",
         }
     }
 }
@@ -277,7 +272,9 @@ pub fn on_event(shared: &Shared, cfg: &Config, event: Event, body: &str, task: &
     let kind = match event {
         Event::Failed => Kind::Failed,
         Event::NeedsAttention => Kind::NeedsAttention,
-        Event::Fallback if body.contains("limit") => Kind::Limit,
+        // `fallback <key> <provider> (limit…)`: the outcome token, not any
+        // "limit" in a task key.
+        Event::Fallback if body.contains("(limit") => Kind::Limit,
         _ => return Outcome::NotWatched,
     };
     incident(shared, cfg, task, kind)
@@ -313,7 +310,7 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     );
     let cause = likely_cause(&text, run.as_ref().and_then(|r| r.outcome.as_deref()));
 
-    if let Kind::ReadyToMerge { url, summary } = &kind {
+    if let Kind::ReadyToMerge { url, sha, summary } = &kind {
         post(
             shared,
             cfg,
@@ -321,6 +318,8 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
             format!("✅ {} is ready to merge: {url}\n{summary}", task.key),
             None,
         );
+        // Recorded only once it is sent: a held one is not "told" yet.
+        let _ = shared.db.meta_set(&ready_key(url), sha);
         return Outcome::Posted;
     }
 
@@ -399,12 +398,14 @@ fn take_turn(shared: &Shared, cfg: &Config) -> bool {
     true
 }
 
+/// Keep an incident for after quiet hours, whole (a stuck age, a ready
+/// pull request's link and head), so it is replayed as itself.
 fn hold(shared: &Shared, key: &str, kind: &Kind) {
-    let mut held: Vec<(String, String)> = meta(shared, META_HELD)
+    let mut held: Vec<(String, Kind)> = meta(shared, META_HELD)
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     held.retain(|(k, _)| k != key);
-    held.push((key.to_string(), kind.tag().to_string()));
+    held.push((key.to_string(), kind.clone()));
     let _ = shared
         .db
         .meta_set(META_HELD, &serde_json::to_string(&held).unwrap_or_default());
@@ -588,22 +589,18 @@ pub fn on_tick(shared: &Shared) {
     // Held incidents, newest per task, if the task is still in that state.
     if let Some(held) = meta(shared, META_HELD) {
         let _ = shared.db.meta_set(META_HELD, "");
-        let held: Vec<(String, String)> = serde_json::from_str(&held).unwrap_or_default();
-        for (key, tag) in held {
+        let held: Vec<(String, Kind)> = serde_json::from_str(&held).unwrap_or_default();
+        for (key, kind) in held {
             if let Ok(Some(t)) = shared.db.get_task(&key) {
-                let still = match tag.as_str() {
-                    "failed" => t.status == "failed",
-                    "needs_attention" => t.status == "needs_attention",
-                    _ => true,
+                let still = match &kind {
+                    Kind::Failed => t.status == "failed",
+                    Kind::NeedsAttention => t.status == "needs_attention",
+                    Kind::Stuck(_) => matches!(t.status.as_str(), "running" | "queued"),
+                    Kind::Limit => true,
+                    Kind::ReadyToMerge { .. } => !matches!(t.status.as_str(), "cancelled" | "done"),
                 };
                 if still {
                     let _ = shared.db.meta_set(&format!("watch.last.{key}"), "");
-                    let kind = match tag.as_str() {
-                        "failed" => Kind::Failed,
-                        "needs_attention" => Kind::NeedsAttention,
-                        "limit" => Kind::Limit,
-                        _ => Kind::Stuck(0),
-                    };
                     incident(shared, &cfg, &t, kind);
                 }
             }
@@ -631,6 +628,11 @@ pub fn on_tick(shared: &Shared) {
     ready_to_merge_tick(shared, &cfg);
 }
 
+/// State db meta key: the pull request head last announced as ready.
+fn ready_key(url: &str) -> String {
+    format!("watch.ready.{url}")
+}
+
 static LAST_PR_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 fn ready_to_merge_tick(shared: &Shared, cfg: &Config) {
@@ -649,17 +651,16 @@ fn ready_to_merge_tick(shared: &Shared, cfg: &Config) {
         let Some(ready) = pr_ready(cfg, &shared.config_path, url) else {
             continue;
         };
-        let once = format!("watch.ready.{url}");
-        if meta(shared, &once).as_deref() == Some(ready.sha.as_str()) {
+        if meta(shared, &ready_key(url)).as_deref() == Some(ready.sha.as_str()) {
             continue;
         }
-        let _ = shared.db.meta_set(&once, &ready.sha);
         incident(
             shared,
             cfg,
             &t,
             Kind::ReadyToMerge {
                 url: url.to_string(),
+                sha: ready.sha.clone(),
                 summary: ready.summary(),
             },
         );
@@ -693,7 +694,7 @@ fn pr_ready(cfg: &Config, config_path: &std::path::Path, url: &str) -> Option<Re
         return None;
     }
     let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-    ready_from_json(&v)
+    ready_from_json(&v, &review_context(cfg))
 }
 
 /// A pull request that is ready to merge.
@@ -707,7 +708,7 @@ pub struct Ready {
 }
 
 impl Ready {
-    /// `head abc1234 · 7 checks passed · atr/cli-review success, …`.
+    /// `head abc1234 · 7 checks passed · atr/review-cli success, …`.
     pub fn summary(&self) -> String {
         let statuses = self
             .statuses
@@ -723,9 +724,15 @@ impl Ready {
     }
 }
 
+/// The commit status a pull request needs before it is ready: the hub's
+/// CLI review lane, `<[hub] review_status_prefix>/review-cli`.
+pub fn review_context(cfg: &Config) -> String {
+    format!("{}/review-cli", cfg.hub.review_status_prefix)
+}
+
 /// Ready when the pull request is open, every check passed and every
-/// commit status (including `atr/cli-review`) is a success.
-pub fn ready_from_json(v: &Value) -> Option<Ready> {
+/// commit status (including `review_context`) is a success.
+pub fn ready_from_json(v: &Value, review_context: &str) -> Option<Ready> {
     if v.get("state").and_then(|s| s.as_str()) != Some("OPEN") {
         return None;
     }
@@ -739,7 +746,7 @@ pub fn ready_from_json(v: &Value) -> Option<Ready> {
             if state != "SUCCESS" {
                 return None;
             }
-            if ctx == "atr/cli-review" {
+            if ctx == review_context {
                 reviewed = true;
             }
             statuses.push((ctx.to_string(), state.to_string()));
@@ -1073,6 +1080,50 @@ cli = "/bin/sh"
     }
 
     #[test]
+    fn quiet_hours_replay_a_stuck_or_ready_incident_as_itself() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        let (h, _) = cfg(&shared).display_timezone.now_local_hm();
+        shared.config.write().unwrap().telegram.watch.quiet_hours = format!("{h:02}:00-{h:02}:59");
+        // A stuck task that finished during quiet hours is not replayed.
+        shared.db.upsert_task("demo-s", "/repo", None).unwrap();
+        shared.db.set_status("demo-s", "running").unwrap();
+        let stuck = shared.db.get_task("demo-s").unwrap().unwrap();
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &stuck, Kind::Stuck(3 * 3600)),
+            Outcome::Held
+        );
+        // A ready pull request is held, and not yet recorded as told.
+        shared.db.upsert_task("demo-r", "/repo", None).unwrap();
+        shared.db.set_status("demo-r", "waiting").unwrap();
+        let ready_task = shared.db.get_task("demo-r").unwrap().unwrap();
+        let url = "https://github.com/o/r/pull/7";
+        let ready = Kind::ReadyToMerge {
+            url: url.into(),
+            sha: "abc1234".into(),
+            summary: "head abc1234 · 3 checks passed · atr/review-cli success".into(),
+        };
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &ready_task, ready),
+            Outcome::Held
+        );
+        assert!(meta(&shared, &ready_key(url)).is_none(), "held is not told");
+        assert!(take_sent_for_test().is_empty());
+        shared.db.set_status("demo-s", "done").unwrap();
+        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        on_tick(&shared);
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 1, "only the ready line: {sent:?}");
+        assert!(
+            sent[0].1.contains("demo-r is ready to merge") && sent[0].1.contains(url),
+            "{}",
+            sent[0].1
+        );
+        assert!(!sent[0].1.contains("stuck"), "{}", sent[0].1);
+        assert_eq!(meta(&shared, &ready_key(url)).as_deref(), Some("abc1234"));
+    }
+
+    #[test]
     fn switch_provider_button_retries_on_the_next_provider_after_confirm() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
@@ -1199,27 +1250,40 @@ cli = "/bin/sh"
             Cause::Infra
         );
         assert_eq!(likely_cause("assertion failed", None), Cause::Code);
+        // The required review is the hub's CLI review lane status.
+        const REVIEW: &str = "atr/review-cli";
+        let defaults = crate::config::parse_config_toml(
+            "repo_path = \"/tmp/x\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+        )
+        .unwrap();
+        assert_eq!(review_context(&defaults), REVIEW);
         let ok = json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":[
             {"name":"linux","status":"COMPLETED","conclusion":"SUCCESS"},
             {"name":"readme","status":"COMPLETED","conclusion":"SKIPPED"},
-            {"context":"atr/cli-review","state":"SUCCESS"}]});
-        let ready = ready_from_json(&ok).unwrap();
+            {"context":"atr/review-cli","state":"SUCCESS"}]});
+        let ready = ready_from_json(&ok, REVIEW).unwrap();
         assert_eq!(ready.sha, "abc");
         assert_eq!(
             ready.summary(),
-            "head abc · 2 checks passed · atr/cli-review success"
+            "head abc · 2 checks passed · atr/review-cli success"
         );
         let mut pending = ok.clone();
         pending["statusCheckRollup"][0]["status"] = json!("IN_PROGRESS");
-        assert_eq!(ready_from_json(&pending), None);
+        assert_eq!(ready_from_json(&pending, REVIEW), None);
         let mut no_review = ok.clone();
         no_review["statusCheckRollup"].as_array_mut().unwrap().pop();
-        assert_eq!(ready_from_json(&no_review), None);
+        assert_eq!(ready_from_json(&no_review, REVIEW), None);
         let mut changes = ok.clone();
         changes["statusCheckRollup"][2]["state"] = json!("FAILURE");
-        assert_eq!(ready_from_json(&changes), None);
+        assert_eq!(ready_from_json(&changes, REVIEW), None);
         let mut merged = ok;
         merged["state"] = json!("MERGED");
-        assert_eq!(ready_from_json(&merged), None);
+        assert_eq!(ready_from_json(&merged, REVIEW), None);
+        // Another name, such as a separate reviewer's status, is not it.
+        let mut other = json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":[
+            {"context":"atr/cli-review","state":"SUCCESS"}]});
+        assert_eq!(ready_from_json(&other, REVIEW), None);
+        other["statusCheckRollup"][0]["context"] = json!("ops/review-cli");
+        assert!(ready_from_json(&other, "ops/review-cli").is_some());
     }
 }
