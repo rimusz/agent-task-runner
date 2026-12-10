@@ -56,7 +56,6 @@ fn the_choices_are_24_hours_7_days_30_days_and_custom() {
         ("Today", Choice::Hours24),
         ("1d", Choice::Hours24),
         ("week", Choice::Days7),
-        ("7", Choice::Days7),
         ("month", Choice::Days30),
         ("this month", Choice::Days30),
         ("this_month", Choice::Days30),
@@ -64,6 +63,9 @@ fn the_choices_are_24_hours_7_days_30_days_and_custom() {
         assert_eq!(Choice::parse(old), Some(c), "{old}");
     }
     assert_eq!(Choice::parse("1y"), None);
+    // A bare number can be a repo name (`/tasks 7` keeps its old meaning there).
+    assert_eq!(Choice::parse("7"), None);
+    assert_eq!(Choice::parse("30"), None);
     assert_eq!(Choice::parse("-1d"), None);
     assert_eq!(Choice::parse("this-month"), Some(Choice::Days30));
     assert_eq!(Choice::parse(""), None);
