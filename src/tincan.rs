@@ -309,13 +309,13 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
 /// reports to a hub leaves a needs_attention of an owned repo to the hub and
 /// puts this in its report. Key, owner, what happened, the class and where
 /// the work is (issue, pull request, branch and head of the worktree).
-pub fn sent_back_note(cfg: &Config, task: &Task, owner: &str) -> String {
+///
+/// `class` is the stored class ([`crate::notify::task_class`]): the result
+/// text alone does not name `tests_modified`, `verify_failed` or `review`.
+pub fn sent_back_note(cfg: &Config, task: &Task, owner: &str, class: &str) -> String {
     let why: String = first_line(&task.result_text).chars().take(120).collect();
     let mut fields = vec![
-        format!(
-            "class={}",
-            crate::notify::needs_attention_class(&task.result_text)
-        ),
+        format!("class={class}"),
         format!("repo={}", cfg.task_repo_name(task)),
     ];
     if let Some(n) = task.issue {

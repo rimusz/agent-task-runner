@@ -445,7 +445,9 @@ pub fn class_meta_key(task_key: &str) -> String {
 /// Keep the class of a needs_attention notify for the views that read the
 /// task later ([`task_class`]).
 pub fn record_class(db: &crate::db::Db, task_key: &str, body: &str) {
-    let _ = db.meta_set(&class_meta_key(task_key), needs_attention_class(body));
+    if let Err(e) = db.meta_set(&class_meta_key(task_key), needs_attention_class(body)) {
+        tracing::warn!(task = %task_key, "needs_attention class not kept: {e:#}");
+    }
 }
 
 /// The needs_attention class of a stored task: the one its notify named,
@@ -526,6 +528,10 @@ pub fn left_to_hub(cfg: &Config, event: Event, body: &str, task: Option<&Task>) 
     let Some(task) = task else {
         return false;
     };
+    // A shadow task stays silent on the usual path; the hub sends nothing.
+    if task.shadow {
+        return false;
+    }
     // Only what the hub hears about: a top-level work task (the same rule
     // as `hub_report::reportable`).
     let top_level = (task.role.is_empty() || task.role == "worker")
