@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.82 (2026-12-10)
+
 ### Changed
 
 - Chat ("bot") features are optional and ship off (#400). The chat report-back added with Slack threads (a chat-started task posting failed / needs attention to its chat or Slack thread, and a check-only task answering there) is now behind `[telegram] report_back = false`; off, a chat-started task alerts exactly as in v0.1.81. `atr doctor` adds one line, `bot features: assistant …, agent …, memory …, shared brain …, owners …, report back …, slack …`, and warns about a setting with no effect (memory, shared brain or owners while `[telegram.agent]` is off). With the agent on, its prompt says which features are on. Channel @mentions in Slack are served only in the channels listed in the new `[slack] mention_channels` (default empty: none). Chat assistant runs (Telegram `tg<chat>`, Slack `sl_…`) no longer count toward a provider's `max_parallel`, so chat never takes a provider slot from real work (a chat turn waits when real work fills the provider). The `bot features` doctor line adds `chat, last 24 hours: N runs, M tokens` while the assistant is on. New page `docs/OPTIONAL-FEATURES.md`. `tests/bot_optional.rs` runs a task with all features off and with all on but broken (Telegram, Slack and the shared brain unreachable) and expects the same result in the same time.
