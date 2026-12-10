@@ -64,10 +64,10 @@ use raw::{
 pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
     RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
-    RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
-    RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource, RawSwarmAwareness,
-    RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny,
-    RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo, RawWorktree,
+    RawPreset, RawProof, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview,
+    RawScratch, RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource,
+    RawSwarmAwareness, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant,
+    RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo, RawWorktree,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -188,6 +188,9 @@ impl Default for TelegramAssistant {
 pub struct TelegramDeny {
     pub rules: Vec<String>,
     pub wrapper: bool,
+    /// Extra protected branch names, checked at load (letters, digits,
+    /// `.`, `_`, `-`, `/`).
+    pub protected_branches: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +436,8 @@ pub struct Config {
     pub shadow: ShadowConfig,
     pub verify: VerifyConfig,
     pub checklist: ChecklistConfig,
+    /// `[proof]`: app repos with a loop-flow scope and a standing approval.
+    pub proof: ProofConfig,
     pub scratch: ScratchConfig,
     pub lessons: LessonsConfig,
     /// `[swarm_awareness]`: same-repo parallel-task overlap notes & messaging (off by default).
@@ -1149,6 +1154,23 @@ impl Default for SwarmAwarenessConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProofConfig {
+    /// Lower-case repo names (last path or slug part).
+    pub app_repos: Vec<String>,
+    pub standing_approval: String,
+    /// Expanded `scope_file`, `None` when unset.
+    pub scope_file: Option<PathBuf>,
+}
+
+impl ProofConfig {
+    /// Whether `repo` (a path, a GitHub slug or a name) is one of `app_repos`.
+    pub fn is_app_repo(&self, repo: &str) -> bool {
+        let name = crate::proof_scope::repo_basename(repo);
+        !name.is_empty() && self.app_repos.iter().any(|r| r.eq_ignore_ascii_case(&name))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChecklistConfig {
     pub enabled: bool,
@@ -1594,6 +1616,9 @@ impl Config {
                             .filter(|s| !s.is_empty())
                             .collect(),
                         wrapper: t.deny.wrapper,
+                        protected_branches: crate::deny::protected_branches_of(
+                            &t.deny.protected_branches,
+                        )?,
                     },
                     agent: parse_telegram_agent(t.agent, &worktree_root),
                 }
@@ -1703,6 +1728,19 @@ impl Config {
             checklist: ChecklistConfig {
                 enabled: raw.checklist.enabled,
                 max_bytes: raw.checklist.max_bytes.max(256),
+            },
+            proof: ProofConfig {
+                app_repos: raw
+                    .proof
+                    .app_repos
+                    .iter()
+                    .map(|r| crate::proof_scope::repo_basename(r).to_ascii_lowercase())
+                    .filter(|r| !r.is_empty())
+                    .collect(),
+                standing_approval: raw.proof.standing_approval.trim().to_string(),
+                scope_file: Some(raw.proof.scope_file.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(expand_path),
             },
             scratch: ScratchConfig {
                 drop: raw.scratch.drop,

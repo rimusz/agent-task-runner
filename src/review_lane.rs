@@ -193,7 +193,7 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     };
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let (verdict, findings) = parse(text);
-    // For the hub's `nixer/review-cli|agy` status, whatever the comment does.
+    // For the hub's `atr/review-cli|agy` status, whatever the comment does.
     crate::lane_result::record(
         shared,
         &task.key,
