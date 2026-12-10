@@ -2583,18 +2583,13 @@ done
         );
         let (_dir, db, cfg, provider, wt, files_dir, _run_id, _turn_id) =
             make_runner_test_env(&script, Duration::from_secs(5), Duration::from_secs(60));
-        db.upsert_task(
-            "nixer-app-356-android",
-            &wt.display().to_string(),
-            Some(356),
-        )
-        .unwrap();
-        db.set_task_labels("nixer-app-356-android", "proof")
+        db.upsert_task("app-repo-356-android", &wt.display().to_string(), Some(356))
             .unwrap();
+        db.set_task_labels("app-repo-356-android", "proof").unwrap();
         let run_id = db
-            .start_run("nixer-app-356-android", "claude", "opus")
+            .start_run("app-repo-356-android", "claude", "opus")
             .unwrap();
-        let turn_id = db.start_turn(run_id, "nixer-app-356-android").unwrap();
+        let turn_id = db.start_turn(run_id, "app-repo-356-android").unwrap();
 
         let started = Instant::now();
         let res = run_cli_with_options(
@@ -2607,7 +2602,7 @@ done
             true,
             run_id,
             turn_id,
-            "nixer-app-356-android",
+            "app-repo-356-android",
             Arc::new(Mutex::new(None)),
             None,
             None,
@@ -2709,18 +2704,13 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
         );
         let (_dir, db, cfg, provider, wt, files_dir, _run_id, _turn_id) =
             make_runner_test_env(&script, Duration::from_secs(5), Duration::from_secs(60));
-        db.upsert_task(
-            "nixer-app-356-android",
-            &wt.display().to_string(),
-            Some(356),
-        )
-        .unwrap();
-        db.set_task_labels("nixer-app-356-android", "proof")
+        db.upsert_task("app-repo-356-android", &wt.display().to_string(), Some(356))
             .unwrap();
+        db.set_task_labels("app-repo-356-android", "proof").unwrap();
         let run_id = db
-            .start_run("nixer-app-356-android", "claude", "opus")
+            .start_run("app-repo-356-android", "claude", "opus")
             .unwrap();
-        let turn_id = db.start_turn(run_id, "nixer-app-356-android").unwrap();
+        let turn_id = db.start_turn(run_id, "app-repo-356-android").unwrap();
 
         let res = run_cli_with_options(
             &db,
@@ -2732,7 +2722,7 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
             true,
             run_id,
             turn_id,
-            "nixer-app-356-android",
+            "app-repo-356-android",
             Arc::new(Mutex::new(None)),
             None,
             None,

@@ -2291,7 +2291,13 @@ impl Hub<'_> {
                                 lane.repo,
                                 lane.issue,
                             );
-                            if let Err(e) = self.env.act.wake(&agent, &msg, false) {
+                            if agent.trim().is_empty() {
+                                tracing::warn!(
+                                    repo = %lane.repo,
+                                    issue = lane.issue,
+                                    "hub ack-timeout notice not sent: no notify agent set"
+                                );
+                            } else if let Err(e) = self.env.act.wake(&agent, &msg, false) {
                                 tracing::warn!(
                                     repo = %lane.repo,
                                     issue = lane.issue,
@@ -2538,7 +2544,17 @@ impl Hub<'_> {
                 v != "passed",
             )
         };
-        match self.env.act.wake(&agent, &msg, urgent) {
+        // No `[hub] notify_agent` and none for the repo: nothing is sent, so
+        // the wake is not recorded as `sent`. It stays pending (a key set
+        // later still gets it) until the attempts run out.
+        let sent = if agent.trim().is_empty() {
+            Err(anyhow::anyhow!(
+                "no notify agent set ([hub] notify_agent or the repo's notify_agent)"
+            ))
+        } else {
+            self.env.act.wake(&agent, &msg, urgent)
+        };
+        match sent {
             Ok(()) => {
                 self.db.hub_set_wake(repo, issue, v, "sent", attempts + 1)?;
                 tracing::info!(%repo, issue, verdict = v, "hub: end-wake sent");

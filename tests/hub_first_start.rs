@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-const REPO: &str = "acme/nixer-app";
+const REPO: &str = "acme/app-repo";
 
 fn install(root: &Path, fixture: &str, name: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -35,7 +35,7 @@ fn install(root: &Path, fixture: &str, name: &str) -> PathBuf {
 /// Write one atr's config in its own directory and return its path.
 fn write_config(root: &Path, name: &str, gh: &Path, body: &str) -> PathBuf {
     let dir = root.join(name);
-    atr::worktree::init_sample_repo(&dir.join("nixer-app")).unwrap();
+    atr::worktree::init_sample_repo(&dir.join("app-repo")).unwrap();
     std::fs::write(dir.join("prompt.md"), "system\n").unwrap();
     let d = dir.display().to_string();
     let path = dir.join("config.toml");
@@ -57,8 +57,8 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 [[repo]]
-name = "nixer-app"
-path = "{d}/nixer-app"
+name = "app-repo"
+path = "{d}/app-repo"
 github = "{REPO}"
 {body}
 "#,
@@ -77,6 +77,7 @@ fn hub_config(root: &Path, name: &str, gh: &Path, tincan: &Path, m1: &str) -> Pa
         &format!(
             r#"[hub]
 enabled = true
+notify_agent = "app-team"
 intake_labels = ["atr:code"]
 coding_labels = ["atr:code"]
 poll_interval = "5s"
@@ -166,7 +167,7 @@ fn wakes(tincan: &Path) -> usize {
 
 /// Put a task that already ran on the worker, in the state it was left in.
 fn leftover(worker: &Shared, key: &str, status: &str, outcome: Option<&str>) {
-    worker.db.upsert_task(key, "nixer-app", None).unwrap();
+    worker.db.upsert_task(key, "app-repo", None).unwrap();
     if let Some(outcome) = outcome {
         let run = worker.db.start_run(key, "claude", "m").unwrap();
         worker.db.finish_run(run, outcome, Some(0)).unwrap();

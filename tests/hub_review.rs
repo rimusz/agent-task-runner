@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-const NIXER: &str = "acme/nixer-app";
+const APP_REPO: &str = "acme/app-repo";
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 struct Node {
@@ -84,7 +84,7 @@ fn install_gh(root: &Path) -> Gh {
 /// One atr with its own config, state db and port; only HTTP is served.
 async fn node(root: &Path, name: &str, gh: &Gh, body: &str) -> Node {
     let dir = root.join(name);
-    atr::worktree::init_sample_repo(&dir.join("nixer-app")).unwrap();
+    atr::worktree::init_sample_repo(&dir.join("app-repo")).unwrap();
     std::fs::write(dir.join("prompt.md"), "system\n").unwrap();
     let cfg_path = dir.join("config.toml");
     let d = dir.display().to_string();
@@ -196,7 +196,7 @@ async fn atr_review_queues_two_read_only_lanes_and_sets_their_statuses_on_the_he
         "m1",
         &gh,
         &format!(
-            "[[repo]]\nname = \"nixer-app\"\npath = \"{{dir}}/nixer-app\"\ngithub = \"{NIXER}\"\nlabel = \"atr:m1,atr:m1:ios,atr:m1:android,atr:m1:review-cli,atr:m1:review-agy\"\n"
+            "[[repo]]\nname = \"app-repo\"\npath = \"{{dir}}/app-repo\"\ngithub = \"{APP_REPO}\"\nlabel = \"atr:m1,atr:m1:ios,atr:m1:android,atr:m1:review-cli,atr:m1:review-agy\"\n"
         ),
     )
     .await;
@@ -206,13 +206,14 @@ async fn atr_review_queues_two_read_only_lanes_and_sets_their_statuses_on_the_he
         &gh,
         &format!(
             r#"[[repo]]
-name = "nixer-app"
-path = "{{dir}}/nixer-app"
-github = "{NIXER}"
+name = "app-repo"
+path = "{{dir}}/app-repo"
+github = "{APP_REPO}"
 label = "atr:hub-only"
 [hub]
 enabled = true
-repos = ["nixer-app"]
+notify_agent = "app-team"
+repos = ["app-repo"]
 intake_labels = ["atr:go", "atr:review"]
 review_labels = ["atr:review"]
 placement = false
@@ -231,22 +232,22 @@ status_url = "{m1}"
         router: router::Memo::new(),
     });
 
-    gh.run(&["seed", NIXER, "40", "atr:review,bug"]);
-    gh.run(&["head", NIXER, "40", SHA]);
+    gh.run(&["seed", APP_REPO, "40", "atr:review,bug"]);
+    gh.run(&["head", APP_REPO, "40", SHA]);
     hub_tick(&hub, &memos, &gh, true).await;
 
     // One edit: both review lanes on m1, the intake label gone.
     assert_eq!(
-        gh.labels(NIXER, 40),
+        gh.labels(APP_REPO, 40),
         vec!["atr:m1:review-agy", "atr:m1:review-cli", "bug"]
     );
-    let lanes = hub.shared.db.hub_lanes_for(NIXER, 40).unwrap();
+    let lanes = hub.shared.db.hub_lanes_for(APP_REPO, 40).unwrap();
     assert_eq!(lanes.len(), 2, "{lanes:?}");
     assert!(lanes
         .iter()
         .all(|l| l.kind == "review" && l.head_sha == SHA));
-    for ctx in ["nixer/review-cli", "nixer/review-agy"] {
-        assert_eq!(gh.status(NIXER, SHA, ctx).unwrap().0, "pending", "{ctx}");
+    for ctx in ["atr/review-cli", "atr/review-agy"] {
+        assert_eq!(gh.status(APP_REPO, SHA, ctx).unwrap().0, "pending", "{ctx}");
     }
 
     // The worker's own poller makes exactly the two read-only tasks.
@@ -270,24 +271,24 @@ status_url = "{m1}"
         })
         .collect();
     keys.sort();
-    assert_eq!(keys, ["nixer-app-40-review-agy", "nixer-app-40-review-cli"]);
+    assert_eq!(keys, ["app-repo-40-review-agy", "app-repo-40-review-cli"]);
 
     // The CLI review passes, the agy review asks for changes.
-    finish_review(&m1, "nixer-app-40-review-cli", "review-cli", "PASS");
-    finish_review(&m1, "nixer-app-40-review-agy", "review-agy", "CHANGES");
+    finish_review(&m1, "app-repo-40-review-cli", "review-cli", "PASS");
+    finish_review(&m1, "app-repo-40-review-agy", "review-agy", "CHANGES");
     hub_tick(&hub, &memos, &gh, false).await;
     assert_eq!(
-        gh.status(NIXER, SHA, "nixer/review-cli"),
+        gh.status(APP_REPO, SHA, "atr/review-cli"),
         Some(("success".into(), "PASS".into()))
     );
     assert_eq!(
-        gh.status(NIXER, SHA, "nixer/review-agy"),
+        gh.status(APP_REPO, SHA, "atr/review-agy"),
         Some(("failure".into(), "CHANGES".into()))
     );
     assert!(hub
         .shared
         .db
-        .hub_lanes_for(NIXER, 40)
+        .hub_lanes_for(APP_REPO, 40)
         .unwrap()
         .iter()
         .all(|l| l.state == "passed"));

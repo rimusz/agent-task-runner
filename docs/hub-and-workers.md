@@ -90,7 +90,7 @@ coding_labels = ["atr:code"]
 proof_class_label = "atr:test"
 coding_class_label = "atr:code"
 ack_timeout = "3m"
-notify_agent = "nixer"
+notify_agent = "app-team"
 
 [[worker]]
 name = "mhost"
@@ -161,7 +161,7 @@ So a **worker-only host still polls GitHub** for its own labels (`atr:<name>`, `
 `atr worker list` on the hub shows each worker's atr release (with `(behind the hub)` or `(ahead of the hub)` when it is not the hub's), heartbeat age and last report:
 
 ```
-m1         atr:m1       remote ios+android [up, running 1, auth ok, atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start example-app-12-ios 40s ago
+m1         atr:m1       remote ios+android [up, running 1, auth ok, atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start app-repo-12-ios 40s ago
 ```
 
 `heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
@@ -203,11 +203,11 @@ On the hub:
 
 ```toml
 [hub]
-repos = ["nixer-app", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
+repos = ["app-repo", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
 
 [hub.allowed_workers]
 atr = ["rhost"]                     # [[repo]] name or GitHub slug
-nixer-app = ["mhost", "m1"]
+app-repo = ["mhost", "m1"]
 ```
 
 On each worker, the `[[repo]] label` of a repo it should work on lists that

@@ -10,12 +10,12 @@ Operating it (separate hub and worker services, the one hub dashboard, drain, Te
 
 ```mermaid
 sequenceDiagram
-  participant Nixer
+  participant App as App team
   participant GH as GitHub issue
   participant Hub as Hub (one atr)
   participant W as Worker atr
 
-  Nixer->>GH: add intake label (atr:go)
+  App->>GH: add intake label (atr:go)
   Hub->>GH: poll intake labels
   Hub->>W: GET /status (tailnet, no token)
   Hub->>GH: one edit: add worker or lane labels, remove intake label unless it is the class label
@@ -26,7 +26,7 @@ sequenceDiagram
     Hub->>W: local worker: retry in process
     Hub->>GH: remote worker: move the lane label to another worker
   end
-  Hub->>Nixer: one Tincan wake (all passed, or a final fail)
+  Hub->>App: one Tincan wake (all passed, or a final fail)
 ```
 
 **Hub** (any `atr serve` with `[hub] enabled = true`, unless it runs as `--role worker`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
@@ -37,7 +37,7 @@ sequenceDiagram
 
 | Label | Set by | Meaning |
 |---|---|---|
-| `atr:go` (config: `[hub] intake_labels`) | Nixer | "Someone run this." Removed by the hub when it claims, unless that label is the class label for the issue's kind. |
+| `atr:go` (config: `[hub] intake_labels`) | The app team | "Someone run this." Removed by the hub when it claims, unless that label is the class label for the issue's kind. |
 | `atr:<worker>` | hub | Whole issue, one task (coding). |
 | `atr:<worker>:ios`, `atr:<worker>:android` | hub | That proof lane only. |
 | `[hub] proof_class_label` / `coding_class_label` (example `atr:test`, `atr:code`) | hub, on claim | Class label added in the same edit. Empty = off. May also be an intake label; then the claim keeps it and the end of the cycle removes it. |
@@ -69,8 +69,8 @@ With `[hub] review_labels = ["atr:review"]` (the label must also be in `intake_l
 - **The worker.** `atr:<worker>:review-cli` gives the task `<repo>-<n>-review-cli` (and `-review-agy` likewise). It must be in that worker's `[[repo]] label`, like the proof lane labels; the hub skips a worker that does not watch both. The task is read-only: its tree is reset to the pull request head (a merged or closed pull request is refused, as for a proof lane), pushing from it is blocked, its output is `text` (the agent posts nothing), and its brief asks for a first line `VERDICT: PASS` or `VERDICT: CHANGES` followed by the findings. It also carries the label `atr:review-cli` or `atr:review-agy` first, so the worker's `[labels."atr:review-cli"] providers = ["grok"]` and `[labels."atr:review-agy"] providers = ["agy"]` choose each lane's agent; that label is never put on GitHub.
 - **The comment.** When the task's turn ends, atr posts its answer as one comment `atr review (cli) <sha>: PASS|CHANGES` (or `(agy)`), followed by the findings. A run of the same lane on the same commit edits that comment instead of adding one. An answer without a verdict line is posted as `CHANGES` with a note; a line that names both `PASS` and `CHANGES` (a quote of the brief) is not a verdict line. Workers do not read comments starting `atr review (` into a task, like `atr-hub:` lines.
 - **Outcome.** A review lane passes when its task has answered on the lane's head commit (`tasks[].lane_result.sha`), whatever the verdict (the verdict is in the comment and the status). An answer about another commit leaves the lane pending: the worker reviews the new head as a follow-up on the same task, and that run may start before the hub hands the lane out again, so a review lane is matched by commit, not by time. It fails like any lane when the task fails or the worker is unreachable; a failure older than the lane is ignored and is no ack, so a lane nobody reruns times out after `ack_timeout` as before. A worker too old to report a verdict is judged by time, as before. The cycle ends when both lanes have passed, or one has finally failed.
-- **Commit statuses.** On the commit the lane runs on, with the hub's own token: `nixer/review-cli` and `nixer/review-agy` are `pending` when the lanes are handed out, then `success` for `PASS` and `failure` for `CHANGES`; `error` when the lane failed for a reason that is not a finding (the worker went away, no ack, the agent crashed or timed out), never `failure`. See [Commit statuses](#commit-statuses).
-- **End wake.** One Tincan wake when the cycle ends, to the agent of the pull request's author: `[hub.author_agents]` maps a GitHub login (any case) to a Tincan agent, and an author not listed gets the repo's `notify_agent`. The text starts `atr review: <repo>#<n> PASS` (both reviews `success`) or `FAIL` (anything else; sent urgent), then the pull request URL, the head SHA and the last state of `nixer/review-cli`, `nixer/review-agy`, `atr/ios` and `atr/android` on that head (`none` when the hub wrote none). Never on hand-out or a retry, never for a merged or closed pull request, once per cycle (see [End wake](#end-wake)).
+- **Commit statuses.** On the commit the lane runs on, with the hub's own token: `atr/review-cli` and `atr/review-agy` are `pending` when the lanes are handed out, then `success` for `PASS` and `failure` for `CHANGES`; `error` when the lane failed for a reason that is not a finding (the worker went away, no ack, the agent crashed or timed out), never `failure`. See [Commit statuses](#commit-statuses).
+- **End wake.** One Tincan wake when the cycle ends, to the agent of the pull request's author: `[hub.author_agents]` maps a GitHub login (any case) to a Tincan agent, and an author not listed gets the repo's `notify_agent`. The text starts `atr review: <repo>#<n> PASS` (both reviews `success`) or `FAIL` (anything else; sent urgent), then the pull request URL, the head SHA and the last state of `atr/review-cli`, `atr/review-agy`, `atr/ios` and `atr/android` on that head (`none` when the hub wrote none). Never on hand-out or a retry, never for a merged or closed pull request, once per cycle (see [End wake](#end-wake)).
 - **End of the cycle.** When the cycle ends the hub removes the two `atr:<worker>:review-*` labels in one edit (once per cycle, `hub_notes` kind `review_release`). A push after that starts no review. Label the pull request `atr:review` again to review its new head; on the same head the earlier answer stands.
 - **New head.** A push while the review runs supersedes the cycle: every status the hub left `pending` on the old head becomes `error` with `superseded`, and the lanes are handed out again on the new head. The worker sees the new head in its `gh pr list` (`headRefOid`) while its lane label is on the pull request and queues one follow-up per new head on the same task; the run resets the kept tree to the new head (`git reset --hard` + `git clean -fd`, ignored files stay), so the review, the comment and the verdict are about the new commit.
 - **Beside a proof.** A pull request has one open cycle at a time. A review label added while a proof or coding cycle is open waits for that cycle to end (it neither supersedes it nor counts as a second class label), and a proof label added during a review waits the same way. A claim of either side leaves the other side's labels alone. A new head SHA supersedes an open review cycle as it does a proof cycle, and the cycle starts again on its own side: a review restarts as a review and a proof as a proof, while the other side's label keeps waiting. When the restart cannot be placed yet (no worker has room), the lane labels come off, the cycle's intake label goes back on, and the hub notes the side (`hub_notes` kind `restart_side`), so the next claim restarts that side first. Review task keys carry no SHA, so a review run still going when the head moves would end under the new cycle's lane. The hub notes each such run (`hub_notes` kind `review_stale`, lane label and worker) and does not count its result, pass or fail: that lane stays pending until a later run of the same task ends (a follow-up, or the next head). A run that ended before the restart was claimed is left out by the lane's start time as usual.
@@ -323,7 +323,7 @@ With `[hub] review_labels` set (#356) the hub writes commit statuses on a pull r
 
 | Context | Lane | `pending` | `success` | `failure` | `error` |
 |---|---|---|---|---|---|
-| `nixer/review-cli`, `nixer/review-agy` | review | lanes handed out (or moved) | `PASS` | `CHANGES` | lane failed (worker unreachable, no ack, agent failed), or no verdict reported |
+| `atr/review-cli`, `atr/review-agy` | review | lanes handed out (or moved) | `PASS` | `CHANGES` | lane failed (worker unreachable, no ack, agent failed), or no verdict reported |
 | `atr/ios`, `atr/android` | proof | lanes handed out (or moved) | `PASS n/m` | `FAIL n/m`, `flaky n/m`, a hard flow failure | lane failed for another reason, or no verdict reported |
 
 The verdict comes from the worker: when a review lane's or a proof lane's turn ends it records the lane, the commit it ran on and `PASS` / `CHANGES` (review) or `PASS` / `FLAKY` / `FAIL` with the loop count (proof, from the last line of the answer that names one; a count `n/m` decides by the proof rule: `m/m` PASS, `0/m` FAIL, else FLAKY). `/status` shows it as `tasks[].lane_result` (`{lane, sha, verdict, passes, of}`), read from the state db. The status goes on the commit the lane ran on; if that is not the head the hub handed out, that head's context becomes `error` (`ran on <sha>, not this commit`). A state is not written again while it is the last one the hub wrote for that context and commit (`hub_notes` kind `commit_status`), so `pending` after an `error` (a new claim on the same head) is written; a write that fails is logged. A proof on a plain issue (no head commit) gets no status. When a new head SHA supersedes a cycle, each context whose last status on the old head is `pending` becomes `error` `superseded`.
@@ -365,7 +365,7 @@ On the hub (`POST /hub/report`):
 
 **The report is a doorbell, not a verdict.** A lane passes or fails only from what the worker's own `/status` shows. So the route needs no token: a forged report can make the hub poll early or show a wrong heartbeat age, and nothing else. A pass started by a report never counts a "worker unreachable" miss; only the timed poll does, so three misses still mean three polls `status_poll_interval` apart.
 
-**Where the heartbeat shows.** `atr worker list` (and Telegram `/workers`) appends `· heartbeat 12s ago, last report finish nixer-app-12-ios 40s ago` to each worker, `· heartbeat LATE 9m ago` after three missed intervals (at least 90 seconds), and `· no heartbeat yet` for a worker that never reported. `atr status` prints one `hub heartbeats: …` line, `/status` and `dashboard.json` carry `hub_heartbeats`, the header of the hub machine's own page (`/machine`) shows `hb 12s` per worker, and `atr doctor` warns on a late one (`hub heartbeat <worker>`). The [hub dashboard](hub-and-workers.md#hub-dashboard) card's "Last heartbeat" is a different reading: the last time that worker's `/status` answered. On the worker, `atr status` prints `hub report: as m1 to <url> — last ok 12s ago` (or `FAILING (…)`), `/status` carries `hub_report`, `atr doctor` has a `hub report` line, and [the worker's own page](#the-workers-own-page) has a `Last heartbeat to the hub` row.
+**Where the heartbeat shows.** `atr worker list` (and Telegram `/workers`) appends `· heartbeat 12s ago, last report finish app-repo-12-ios 40s ago` to each worker, `· heartbeat LATE 9m ago` after three missed intervals (at least 90 seconds), and `· no heartbeat yet` for a worker that never reported. `atr status` prints one `hub heartbeats: …` line, `/status` and `dashboard.json` carry `hub_heartbeats`, the header of the hub machine's own page (`/machine`) shows `hb 12s` per worker, and `atr doctor` warns on a late one (`hub heartbeat <worker>`). The [hub dashboard](hub-and-workers.md#hub-dashboard) card's "Last heartbeat" is a different reading: the last time that worker's `/status` answered. On the worker, `atr status` prints `hub report: as m1 to <url> — last ok 12s ago` (or `FAILING (…)`), `/status` carries `hub_report`, `atr doctor` has a `hub report` line, and [the worker's own page](#the-workers-own-page) has a `Last heartbeat to the hub` row.
 
 **One process as hub and worker** (`local = true`): it reports to itself in process. No `[hub_report]` and no HTTP are needed, and a local lane's result is read within seconds too.
 
@@ -473,7 +473,7 @@ All lanes are recorded before any failure is handled, so one lane passing in the
 
 ## End wake
 
-Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`) or, when the issue's `[[repo]]` sets `notify_agent`, to that agent, through the existing `[notify.tincan]` binary/timeout/scrubbing. A review cycle goes to the pull request author's agent instead (`[hub.author_agents]`, see [Review lanes](#review-lanes)):
+Exactly one Tincan ping per issue, to `[hub] notify_agent` (no default: when it and the repo's `notify_agent` are empty, no wake is sent; the wake is recorded as pending, then given up after the retry attempts, never as sent) or, when the issue's `[[repo]]` sets `notify_agent`, to that agent, through the existing `[notify.tincan]` binary/timeout/scrubbing. A review cycle goes to the pull request author's agent instead (`[hub.author_agents]`, see [Review lanes](#review-lanes)):
 
 - when every lane has passed (a proof issue only once both the iOS and Android rows exist and both have passed), or
 - when every lane has ended and at least one proof lane is `not_proven` (#362): verdict `not_proven`, urgent like a failure. It waits for the other lane, as a pass does; a final failure or an expiry does not wait. Or
@@ -481,7 +481,7 @@ Exactly one Tincan ping per issue, to `[hub] notify_agent` (default `nixer`) or,
 
 Never on start, never mid-retry, and never for an issue or pull request that GitHub has merged or closed: that cycle is dropped without a wake (see [Merged and closed issues](#merged-and-closed-issues)). The text holds the issue URL, the verdict and one line per lane (worker, state, task key, result line). When the cycle did not pass, the first line also names the lanes that did not (`atr-hub: acme/app#432 not_proven (ios not_proven)`), and a proof lane's result line is its verdict line. It is recorded in `hub_wakes`; a restart never repeats it. A failed send is retried on later polls, at most 3 attempts, then recorded as `gave_up`. `[notify.tincan] enabled = true` is required (doctor warns otherwise).
 
-When the cycle ends (every lane passed, or a lane has finally failed) the hub removes the class label in one `gh issue edit` if that label is also an intake label, so a leftover `atr:test` or `atr:code` cannot start another claim. A class label that is not an intake label is left in place. A new claim of the same issue (Nixer re-applies an intake label after that removal) starts a new cycle and may wake again. The removal is recorded in `hub_notes` so a restart does not edit twice; the same table dedupes the multi-class comment. A 0.1.66 database ignores that table.
+When the cycle ends (every lane passed, or a lane has finally failed) the hub removes the class label in one `gh issue edit` if that label is also an intake label, so a leftover `atr:test` or `atr:code` cannot start another claim. A class label that is not an intake label is left in place. A new claim of the same issue (the app team re-applies an intake label after that removal) starts a new cycle and may wake again. The removal is recorded in `hub_notes` so a restart does not edit twice; the same table dedupes the multi-class comment. A 0.1.66 database ignores that table.
 
 ## Config
 
@@ -493,11 +493,11 @@ coding_labels = ["atr:code"]      # one worker, whole issue; other intake labels
 proof_labels = ["atr:go", "atr:test"]
 proof_class_label = "atr:test"   # added on a proof claim; kept when it is the intake label
 coding_class_label = "atr:code"  # added on a coding claim; kept when it is the intake label
-# repos = ["nixer-app"]           # [[repo]] names; empty = every enabled [[repo]] with a GitHub slug
+# repos = ["app-repo"]           # [[repo]] names; empty = every enabled [[repo]] with a GitHub slug
 poll_interval = "60s"             # GitHub intake
 status_poll_interval = "2m"       # worker /status
 retry_once = true
-notify_agent = "nixer"
+notify_agent = "app-team"
 # audit_comment = false
 
 [[worker]]
@@ -565,4 +565,4 @@ Tokens stay on the host that holds them. The hub reads only `/status` (unauthent
 - **Repo-name matching.** The hub finds a lane's task by repo and issue number. The repo is the hub's `[[repo]] name`, the GitHub slug, or the name the worker's own `/status` `repos` row gives that slug, so the hub and a worker may name one GitHub repo differently (`atr` on the hub, `agent-task-runner` on the worker). A worker that reports no `repos` list (older atr) still needs the same name as the hub.
 - **Both lanes on one worker run concurrently** (two tasks, subject to that host's `[host]` gate and provider limits); there is no ordering between them.
 - Class labels may be the intake labels themselves (`proof_class_label = "atr:test"`, `coding_class_label = "atr:code"`). The claim keeps that label until the cycle ends, then removes it. The worker's `[labels.<name>]` is what picks the provider list. An issue with more than one class or intake label is not claimed.
-- **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so Nixer cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.
+- **No inbound Tincan start-work path.** atr has no inbound Tincan receive path for starting work either, so the app team cannot start work by Tincan. A future hub listener at `listen_agent` is where that would land.

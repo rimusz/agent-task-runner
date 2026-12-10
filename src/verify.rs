@@ -624,7 +624,7 @@ fn diff_names(worktree: &Path, revs: &[&str], files: &[String]) -> Option<HashSe
 /// local base was behind its remote, a merge, a rebase. Every test file the
 /// base branch changed in between then differs from `start`, and running the
 /// old tests against the new code fails, so each one looked like a weakened
-/// test (#235: 28 files on `nixer-app-363-android`).
+/// test (#235: 28 files on `app-repo-363-android`).
 ///
 /// A file counts as the base branch's when, for the newest base commit `up`
 /// that `HEAD` contains, the file on disk equals `up`'s version and `start`
@@ -1727,7 +1727,7 @@ cli = "/bin/true"
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// #235, `nixer-app-363-android`: the slot was reset to a local `develop`
+    /// #235, `app-repo-363-android`: the slot was reset to a local `develop`
     /// that was behind its remote, the run fast-forwarded to `origin/develop`,
     /// and every test file `develop` had changed in between was reported as
     /// an agent test edit. The check for it also left the old blobs staged.
@@ -1946,7 +1946,7 @@ cli = "/bin/true"
         let pre = PreRunTestSnapshot::capture(&repo, globs);
 
         let db = Db::open(&dir.path().join("s.db")).unwrap();
-        let key = "nixer-app-356-android";
+        let key = "app-repo-356-android";
         db.upsert_task(key, &repo.to_string_lossy(), Some(356))
             .unwrap();
         let mut task = git_task(&repo);
@@ -1985,7 +1985,7 @@ cli = "/bin/true"
         std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
 
         let db = Db::open(&dir.path().join("s.db")).unwrap();
-        let key = "nixer-app-356-android";
+        let key = "app-repo-356-android";
         db.upsert_task(key, &repo.to_string_lossy(), Some(356))
             .unwrap();
         let mut task = git_task(&repo);
@@ -2018,7 +2018,7 @@ cli = "/bin/true"
         git(&repo, &["commit", "-m", "agent edited test"]);
 
         let db = Db::open(&dir.path().join("s.db")).unwrap();
-        let key = "nixer-app-356-android";
+        let key = "app-repo-356-android";
         db.upsert_task(key, &repo.to_string_lossy(), Some(356))
             .unwrap();
         let mut task = git_task(&repo);
@@ -2043,7 +2043,7 @@ cli = "/bin/true"
         let pre = PreRunTestSnapshot::capture(&repo, globs);
 
         let db = Db::open(&dir.path().join("s.db")).unwrap();
-        let key = "nixer-app-356-android";
+        let key = "app-repo-356-android";
         db.upsert_task(key, &repo.to_string_lossy(), Some(356))
             .unwrap();
         let mut task = git_task(&repo);
