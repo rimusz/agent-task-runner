@@ -304,6 +304,48 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     redact_secrets(&lines.join("\n"))
 }
 
+/// One line for the hub to send on to the repo owner (#424): a worker that
+/// reports to a hub leaves a needs_attention of an owned repo to the hub and
+/// puts this in its report. Key, owner, what happened, the class and where
+/// the work is (issue, pull request, branch and head of the worktree).
+pub fn sent_back_note(cfg: &Config, task: &Task, owner: &str) -> String {
+    let why: String = first_line(&task.result_text).chars().take(120).collect();
+    let mut fields = vec![
+        format!(
+            "class={}",
+            crate::notify::needs_attention_class(&task.result_text)
+        ),
+        format!("repo={}", cfg.task_repo_name(task)),
+    ];
+    if let Some(n) = task.issue {
+        fields.push(format!("issue={n}"));
+    }
+    let pr = task.result_pr_url.trim();
+    if !pr.is_empty() {
+        fields.push(format!("pr={pr}"));
+    }
+    if let Some(wt) = task
+        .worktree
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (branch, sha) = git_head(wt);
+        if let Some(b) = branch {
+            fields.push(format!("branch={b}"));
+        }
+        if let Some(s) = sha {
+            fields.push(format!("sha={s}"));
+        }
+    }
+    let head = if why.is_empty() {
+        format!("{} sent back to {owner}", task.key)
+    } else {
+        format!("{} sent back to {owner}: {why}", task.key)
+    };
+    redact_secrets(&format!("{head} · {}", fields.join(" ")))
+}
+
 fn first_line(body: &str) -> String {
     let line = body.lines().next().unwrap_or("").trim();
     if line.is_empty() {
@@ -973,6 +1015,8 @@ github = "example/other-repo"
             Some("app-bot")
         );
         assert_eq!(cfg.repo_owner("app").as_deref(), Some("app-bot"));
+        // A task row stores the checkout path.
+        assert_eq!(cfg.repo_owner("/tmp/app").as_deref(), Some("app-bot"));
         assert_eq!(cfg.repo_owner("example/other-repo"), None);
         let body = "passed with nothing delivered: 1 unpushed commit and no pull request";
         let owned = Some("example/app-repo");

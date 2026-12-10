@@ -1118,3 +1118,144 @@ fn a_proof_lane_finish_carries_its_verdict() {
     // The hub takes it.
     assert_eq!(receive(&s, r).code, 200);
 }
+
+/// #424: a worker that reports to a hub leaves a needs_attention of a repo
+/// with an owner to the hub. It posts nothing itself (`left_to_hub`) and its
+/// report names the owner and a note; the hub sends that note to the owner
+/// once over `[notify.tincan]`. A human class, another event, a repo with no
+/// owner and a `local = true` worker keep the usual route.
+#[test]
+fn needs_attention_of_an_owned_repo_goes_to_the_owner_through_the_hub() {
+    use crate::notify::{left_to_hub, Event};
+    let d = tempfile::tempdir().unwrap();
+    let app = d.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let repos = format!(
+        r#"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "app"
+path = "{app}"
+github = "example/app-repo"
+owner = "app-bot"
+[[repo]]
+name = "other"
+path = "{root}/other"
+github = "example/other-repo"
+"#,
+        app = app.display(),
+        root = d.path().display(),
+    );
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let worker = shared_with(
+        &wd,
+        &format!("{repos}\n[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n"),
+    );
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    assert!(matches!(tgt, Target::Http { .. }));
+    let repo = app.display().to_string();
+    worker.db.upsert_task("app-1", &repo, Some(1)).unwrap();
+    worker.db.upsert_task("app-2", &repo, Some(2)).unwrap();
+    let mut rep = Reporter::default();
+    rep.step(&worker, &cfg, &tgt).expect("boot report");
+    rep.settle(&worker, 0, &Ok(Value::Null));
+
+    let body = "NO-OP app-1: no file changes in the worktree";
+    worker.db.set_task_result("app-1", body, "", None).unwrap();
+    worker.db.set_status("app-1", "needs_attention").unwrap();
+    crate::notify::record_class(&worker.db, "app-1", body);
+    worker.db.set_status("app-2", "needs_attention").unwrap();
+    crate::notify::record_class(
+        &worker.db,
+        "app-2",
+        "needs_attention app-2 (tests_modified)",
+    );
+    let t1 = worker.db.get_task("app-1").unwrap().unwrap();
+    let t2 = worker.db.get_task("app-2").unwrap().unwrap();
+    assert!(left_to_hub(&cfg, Event::NeedsAttention, body, Some(&t1)));
+    assert!(!left_to_hub(&cfg, Event::Failed, body, Some(&t1)));
+    assert!(!left_to_hub(
+        &cfg,
+        Event::NeedsAttention,
+        "needs_attention app-2 (tests_modified)",
+        Some(&t2)
+    ));
+    let mut stray = t1.clone();
+    stray.repo = Some(d.path().join("other").display().to_string());
+    stray.key = "other-3".into();
+    assert!(!left_to_hub(
+        &cfg,
+        Event::NeedsAttention,
+        body,
+        Some(&stray)
+    ));
+
+    let r = rep.step(&worker, &cfg, &tgt).expect("fail events are due");
+    let ev = |k: &str| r.events.iter().find(|e| e.task == k).unwrap().clone();
+    let e1 = ev("app-1");
+    assert_eq!((e1.kind.as_str(), e1.owner.as_str()), ("fail", "app-bot"));
+    assert!(
+        e1.note
+            .starts_with("app-1 sent back to app-bot: NO-OP app-1"),
+        "{}",
+        e1.note
+    );
+    assert!(
+        e1.note.contains("class=no_op repo=app issue=1"),
+        "{}",
+        e1.note
+    );
+    let e2 = ev("app-2");
+    assert!(e2.owner.is_empty() && e2.note.is_empty(), "{e2:?}");
+
+    // The hub: a fake tincan records what it was asked to send.
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\n",
+            bin.display()
+        ),
+    );
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let report = Report {
+        worker: "m1".into(),
+        events: r.events.clone(),
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, report.clone()).code, 200);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sent().contains("app-bot") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let got = sent();
+    assert!(got.contains("ask\napp-bot\n"), "{got}");
+    assert!(got.contains("atr needs_attention app-1"), "{got}");
+    assert!(got.contains("worker=m1 owner=app-bot"), "{got}");
+    assert!(got.contains("app-1 sent back to app-bot: NO-OP"), "{got}");
+    assert!(!got.contains("app-2"), "{got}");
+
+    // The same report again (its answer was lost): not sent twice. The same
+    // event from the hub's own `local = true` worker: never sent by the hub.
+    assert_eq!(receive(&hub, report.clone()).code, 200);
+    let mut local = report;
+    local.worker = "mhost".into();
+    assert_eq!(receive(&hub, local).code, 200);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(sent().matches("ask\napp-bot\n").count(), 1, "{}", sent());
+}

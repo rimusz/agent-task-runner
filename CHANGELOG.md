@@ -9,6 +9,12 @@
 ### Changed
 
 - A `needs_attention` task sent back to its repo owner no longer reads as a request to a person, part 2 of #424. The Telegram card says `↩️ <key> sent back to <owner>: <what happened> (try N/M)` with no ✋ and no "needs your attention"; the hub dashboard row says `sent back to <owner>: <why>`, is not counted as stuck and adds no "asked for you" line (so it never turns the headline into "Needs attention"), and the summary ends with `sent back to <owner> (N)` (`overall.sent_back` in `hub.json`); the Telegram daily digest says `sent back to <owner>`. Human classes and repos without an owner read as before.
+- Part 2 of #424, continued: `atr status` and the Telegram `/status` card mark such a row `sent back to <owner>` and end the failing header with `sent back to <owner> (N)`; `/status` and the MCP `list_tasks` / `task_status` carry `sent_back_to` (and `/status` the `attention_class`), so the hub dashboard and the Telegram "Other hosts" view name the owner too (the viewing host's own `[[repo]] owner` and `human_classes` decide, else the worker's word). The daily digest lists these under "Sent back" instead of "Needs you". The owner resolves a task with `atr retry <key>`, `atr cancel <key>` or `atr tasks rm <key>`, and it leaves the count.
+- The hub alone sends these on, part 2 of #424: a worker that reports to a hub over HTTP (`[hub_report] hub_url`) posts nothing to Telegram, Slack or Tincan for a `needs_attention` its repo owner has. Its report carries the owner and a one-line note (what happened, class, repo, issue, pull request, branch and head); the hub sends that once to the owner over its own `[notify.tincan]` (its own `[[repo]] owner` first). A `local = true` worker, a human class, a repo without an owner and a worker without a hub keep today's route. The hub needs `[notify.tincan] enabled = true`.
+
+### Fixed
+
+- `[[repo]] owner` now finds the repo of a real task: a task row stores the checkout path, which the part 1 lookup (GitHub slug or name only) never matched.
 
 ## v0.1.82 (2026-12-10)
 

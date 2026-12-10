@@ -1045,6 +1045,10 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
         "DELETE FROM meta WHERE key = ?1",
         params![super::pool::slot_released_key(key)],
     )?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![crate::notify::class_meta_key(key)],
+    )?;
     conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
     Ok(())
 }

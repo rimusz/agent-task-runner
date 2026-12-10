@@ -815,7 +815,7 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
             Some(p) => t.parent_key.as_deref() == Some(p),
         })
         .map(|t| {
-            let view = json!({
+            let mut view = json!({
                 "key": t.key,
                 "status": t.status,
                 "role": t.role,
@@ -834,6 +834,10 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
                 "hold_reason": t.hold_reason,
                 "retry_reason": t.retry_reason,
             });
+            // #424: the repo owner a needs_attention task went back to.
+            if let Some(o) = crate::notify::task_sent_back_to(&cfg, &shared.db, &t) {
+                view["sent_back_to"] = json!(o);
+            }
             crate::output::with_task_model(view, &t)
         })
         .collect();
@@ -871,7 +875,7 @@ fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
         })
         .collect();
     let kids = shared.db.children_of(&key).unwrap_or_default();
-    let view = json!({
+    let mut view = json!({
         "key": t.key,
         "status": t.status,
         "role": t.role,
@@ -903,6 +907,10 @@ fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
             "ended": r.ended,
         })),
     });
+    // #424: the repo owner a needs_attention task went back to.
+    if let Some(o) = crate::notify::task_sent_back_to(&cfg, &shared.db, &t) {
+        view["sent_back_to"] = json!(o);
+    }
     Ok(crate::output::with_task_model(view, &t))
 }
 

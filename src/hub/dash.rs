@@ -1183,7 +1183,9 @@ fn worker_card(
     let (now_running, running_total) = st
         .map(|v| worker_running_rows(i, &w.name, v))
         .unwrap_or_default();
-    let recent = st.map(|v| worker_recent_rows(when, v)).unwrap_or_default();
+    let recent = st
+        .map(|v| worker_recent_rows(i.cfg, when, v))
+        .unwrap_or_default();
     let caps = w.capabilities.join(", ");
     let cap_text = capabilities_text(&w.capabilities, st);
     let live_caps = st
@@ -1663,7 +1665,7 @@ fn worker_running_rows(i: &Input<'_>, machine: &str, st: &Value) -> (Vec<Value>,
     (out, total)
 }
 
-fn worker_recent_rows(when: &When<'_>, st: &Value) -> Vec<Value> {
+fn worker_recent_rows(cfg: &Config, when: &When<'_>, st: &Value) -> Vec<Value> {
     let updated: HashMap<&str, Timestamp> = st
         .get("tasks")
         .and_then(Value::as_array)
@@ -1710,7 +1712,10 @@ fn worker_recent_rows(when: &When<'_>, st: &Value) -> Vec<Value> {
                 let w = clip(s(t, "why"), 160);
                 if w.is_empty() {
                     if status == "needs_attention" {
-                        "needs you".to_string()
+                        match sent_back_owner(cfg, t) {
+                            Some(o) => format!("sent back to {o}"),
+                            None => "needs you".to_string(),
+                        }
                     } else {
                         "failed".to_string()
                     }
@@ -1904,12 +1909,7 @@ fn worker_rows(
                     }
                     recent_failure = at.is_none_or(|a| when.recent(a));
                     let lead = if status == "needs_attention" {
-                        match crate::notify::needs_attention_owner(
-                            i.cfg,
-                            crate::notify::Event::NeedsAttention,
-                            s(t, "why"),
-                            Some(s(t, "repo")),
-                        ) {
+                        match sent_back_owner(i.cfg, t) {
                             Some(o) => format!("sent back to {o}"),
                             None => "needs you".to_string(),
                         }
@@ -2040,14 +2040,7 @@ fn worker_rows(
             // #424: a needs_attention task its repo owner handles is not
             // stuck on a person; it is counted as sent back to that owner.
             let owner = (status == "needs_attention")
-                .then(|| {
-                    crate::notify::needs_attention_owner(
-                        i.cfg,
-                        crate::notify::Event::NeedsAttention,
-                        s(t, "why"),
-                        Some(s(t, "repo")),
-                    )
-                })
+                .then(|| sent_back_owner(i.cfg, t))
                 .flatten();
             if let Some(o) = &owner {
                 row["sent_back_to"] = json!(o);
@@ -2648,22 +2641,16 @@ fn no_meter_reason(cfg: &Config, name: &str) -> &'static str {
 mod tests;
 
 /// `sent back to app-bot (2), other-bot (1)` over the rows' `sent_back`
-/// owners, most first; `None` when there are none (#424).
+/// owners; `None` when there are none (#424).
 fn sent_back_line(rows: &[Value]) -> Option<String> {
-    let mut by: Vec<(String, usize)> = Vec::new();
-    for r in rows {
-        let Some(o) = r.get("sent_back").and_then(Value::as_str) else {
-            continue;
-        };
-        match by.iter_mut().find(|(n, _)| n == o) {
-            Some((_, c)) => *c += 1,
-            None => by.push((o.to_string(), 1)),
-        }
-    }
-    if by.is_empty() {
-        return None;
-    }
-    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let parts: Vec<String> = by.iter().map(|(o, n)| format!("{o} ({n})")).collect();
-    Some(format!("sent back to {}", parts.join(", ")))
+    crate::notify::sent_back_summary(
+        rows.iter()
+            .filter_map(|r| r.get("sent_back").and_then(Value::as_str)),
+    )
+}
+
+/// The owner a worker's needs_attention row went back to (#424); see
+/// [`crate::notify::row_sent_back_to`].
+fn sent_back_owner(cfg: &Config, t: &Value) -> Option<String> {
+    crate::notify::row_sent_back_to(Some(cfg), t)
 }

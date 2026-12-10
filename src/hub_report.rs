@@ -254,6 +254,15 @@ pub struct TaskEvent {
     /// outcome still comes from `/status`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verdict: String,
+    /// On the `fail` of a `needs_attention` task its repo owner has (#424):
+    /// the worker's `[[repo]] owner`. The worker posted nothing itself
+    /// ([`crate::notify::left_to_hub`]); the hub sends [`Self::note`] on.
+    /// Empty for everything else.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// One line for the owner: what happened and where the work is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// The verdict a `finish` report carries for `key` (#362), see
@@ -265,6 +274,83 @@ pub fn finish_verdict(cfg: &Config, task: &crate::db::Task) -> String {
     crate::lane_verdict::parse(&task.result_text)
         .map(|(v, _)| v.as_str().to_string())
         .unwrap_or_else(|| "none".into())
+}
+
+/// Longest owner note a report carries (#424). 100 kept events with a note
+/// each still fit in [`MAX_BODY`].
+const MAX_NOTE_BYTES: usize = 300;
+
+/// Fill `owner` and `note` of a `needs_attention` event when the task's repo
+/// owner has it (#424): the same test [`crate::notify::left_to_hub`] used to
+/// keep this worker quiet, so what the worker did not send, the hub sends.
+pub fn sent_back(cfg: &Config, db: &crate::db::Db, task: &crate::db::Task, e: &mut TaskEvent) {
+    let Some(owner) = crate::notify::task_sent_back_to(cfg, db, task) else {
+        return;
+    };
+    let note = crate::tincan::sent_back_note(cfg, task, &owner);
+    e.note = crate::util::truncate_utf8(&note, MAX_NOTE_BYTES).to_string();
+    e.owner = owner;
+}
+
+/// Recent `(worker, task, at)` the hub sent on to an owner: a report whose
+/// answer was lost comes again with the same events (#424).
+static SENT_BACK_SEEN: std::sync::Mutex<Vec<(String, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The hub's half of [`crate::notify::left_to_hub`] (#424): send each
+/// `needs_attention` event a worker left to the hub to the repo owner, once,
+/// over `[notify.tincan]`. The hub's own `[[repo]] owner` wins; else the
+/// worker's. A `local = true` worker notified in process and is skipped.
+fn send_back(cfg: &Config, worker: &crate::hub_config::WorkerEntry, events: &[&TaskEvent]) {
+    if worker.local {
+        return;
+    }
+    for e in events
+        .iter()
+        .filter(|e| e.status == "needs_attention" && !e.owner.trim().is_empty())
+    {
+        let task = clean(&e.task);
+        let owner = cfg.repo_owner(&e.repo).or_else(|| {
+            crate::tincan::validate_agent("owner", &clean(&e.owner))
+                .ok()
+                .filter(|a| !a.is_empty())
+        });
+        let Some(owner) = owner else {
+            continue;
+        };
+        {
+            let mut seen = crate::util::lock_or_recover(&SENT_BACK_SEEN);
+            let id = (worker.name.clone(), task.clone(), clean(&e.at));
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if seen.len() > 256 {
+                seen.remove(0);
+            }
+        }
+        let note: String = crate::util::truncate_utf8(e.note.trim(), MAX_NOTE_BYTES)
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        let note = if note.is_empty() {
+            format!("{task} sent back to {owner}")
+        } else {
+            note
+        };
+        let msg = format!(
+            "atr needs_attention {task}\nworker={} owner={owner}\n{note}",
+            worker.name
+        );
+        tracing::info!(worker = %worker.name, task = %task, owner = %owner, "hub: needs_attention sent back to the repo owner");
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let urgent = cfg.notify.tincan.urgent;
+            if let Err(e) = crate::tincan::send_message(&cfg, &owner, &msg, urgent) {
+                tracing::warn!(owner = %owner, "hub: needs_attention for the repo owner not sent: {e:#}");
+            }
+        });
+    }
 }
 
 // ------------------------------------------------- worker: what changed
@@ -351,6 +437,8 @@ pub fn diff(
                     issue: row.issue,
                     at: now.to_string(),
                     verdict: String::new(),
+                    owner: String::new(),
+                    note: String::new(),
                 });
             }
         }
@@ -436,6 +524,13 @@ impl Reporter {
         for e in events.iter_mut().filter(|e| e.kind == "finish") {
             if let Ok(Some(t)) = shared.db.get_task(&e.task) {
                 e.verdict = finish_verdict(cfg, &t);
+            }
+        }
+        if matches!(target, Target::Http { .. }) {
+            for e in events.iter_mut().filter(|e| e.status == "needs_attention") {
+                if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+                    sent_back(cfg, &shared.db, &t, e);
+                }
             }
         }
         self.queue.extend(events);
@@ -855,6 +950,7 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             );
         }
     }
+    send_back(&cfg, worker, &events);
     let poll = !events.is_empty() || report.boot;
     if poll {
         shared.hub_link.push();

@@ -223,7 +223,7 @@ pub fn build_task_alert(
         .and_then(nonempty)
         .unwrap_or(&task.key)
         .to_string();
-    let owner = crate::notify::needs_attention_owner(cfg, event, raw_body, task.repo.as_deref());
+    let owner = crate::notify::task_needs_attention_owner(cfg, event, raw_body, task);
     let ctx = AlertContext {
         owner,
         task_key: task.key.clone(),
