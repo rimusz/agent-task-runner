@@ -30,10 +30,20 @@ pub fn label(version: &str, hub: &str) -> String {
     }
 }
 
-/// The host runs the hub's release (release numbers equal).
+/// The host runs the hub's release: the same `major.minor.patch` by the
+/// parser behind/ahead uses (so `0.1.82+git`, `V0.1.82` and a build note all
+/// count); a release that does not parse must match the hub's word for word.
 pub fn on_hub(version: &str, hub: &str) -> bool {
-    let v = short(version);
-    !v.is_empty() && v.trim_start_matches('v') == short(hub).trim_start_matches('v')
+    match (
+        crate::hub::dash::parse_semver(version),
+        crate::hub::dash::parse_semver(hub),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => {
+            let v = short(version);
+            !v.is_empty() && v == short(hub)
+        }
+    }
 }
 
 /// The summary of every host against the hub's release: `all hosts on
@@ -102,9 +112,13 @@ pub fn off_list(v: &Value) -> Vec<String> {
 }
 
 /// `atr status`: `hub versions: all hosts on 0.1.82`, or
-/// `hub versions: 1 host not on 0.1.82: host-a atr 0.1.81 (behind the hub)`.
+/// `hub versions: 1 host not on 0.1.82: host-a atr 0.1.81 (behind the hub)`,
+/// or `hub versions: unknown (why)` when the running hub could not be read.
 /// Nothing for a summary that is missing.
 pub fn status_line(v: &Value) -> Option<String> {
+    if let Some(why) = v.get("unread").and_then(Value::as_str) {
+        return Some(format!("hub versions: unknown ({why})"));
+    }
     let text = v.get("text").and_then(Value::as_str)?;
     let off = off_list(v);
     Some(if off.is_empty() {

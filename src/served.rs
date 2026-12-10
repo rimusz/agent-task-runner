@@ -61,7 +61,9 @@ pub fn fetch(listen: &str, timeout: Duration) -> Result<Value, String> {
 /// Put the served [`KEYS`] into the command's own snapshot `v`. `served` is
 /// what [`fetch`] returned. When it failed, `hub_placement` is left empty and
 /// marked `unread` with why, so the text and `--json` both say that the lines
-/// are missing, not that nothing waits.
+/// are missing, not that nothing waits. `hub_versions` is marked `unread` too,
+/// and also when the serving hub did not send it (an older atr): this
+/// process's own view has no worker reads, so its summary would be wrong.
 pub fn overlay(v: &mut Value, served: Result<Value, String>, listen: &str) {
     match served {
         Ok(live) => {
@@ -70,13 +72,16 @@ pub fn overlay(v: &mut Value, served: Result<Value, String>, listen: &str) {
                     v[key] = x.clone();
                 }
             }
+            if live.get("hub_versions").is_none_or(Value::is_null) {
+                v["hub_versions"] = json!({
+                    "unread": "the running hub does not send them; it runs an older atr",
+                });
+            }
         }
         Err(e) => {
-            v["hub_placement"] = json!({
-                "workers": [],
-                "waiting": [],
-                "unread": format!("atr serve does not answer on {}: {e}", local_addr(listen)),
-            });
+            let why = format!("atr serve does not answer on {}: {e}", local_addr(listen));
+            v["hub_placement"] = json!({"workers": [], "waiting": [], "unread": why});
+            v["hub_versions"] = json!({"unread": why});
         }
     }
 }
@@ -214,6 +219,26 @@ mod tests {
         );
         assert_eq!(mine["hub_placement"], json!({"workers": [], "waiting": []}));
         assert!(hub_lines(&mine["hub_placement"]).is_empty());
+        // A hub that does not send `hub_versions` (an older atr): the
+        // release line says it is unknown, not this process's empty view.
+        let mut mine = json!({"hub_versions": {"text": "all hosts on 0.1.82 · 2 unknown"}});
+        overlay(
+            &mut mine,
+            Ok(json!({"hub_placement": {}})),
+            "127.0.0.1:7421",
+        );
+        assert_eq!(
+            crate::versions::status_line(&mine["hub_versions"]).unwrap(),
+            "hub versions: unknown (the running hub does not send them; it runs an older atr)"
+        );
+        // A hub that sends it: taken as it is.
+        let sent = crate::versions::summary("0.1.82", &[("w1".into(), "0.1.82".into())]);
+        overlay(
+            &mut mine,
+            Ok(json!({"hub_versions": sent})),
+            "127.0.0.1:7421",
+        );
+        assert_eq!(mine["hub_versions"], sent);
     }
 
     #[test]

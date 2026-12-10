@@ -12,6 +12,12 @@ fn a_host_is_on_the_hub_release_when_the_numbers_match() {
     assert!(on_hub("0.1.82 (abc1234)", "0.1.82"));
     assert!(on_hub("v0.1.82", "0.1.82 (def)"));
     assert!(!on_hub("0.1.81", "0.1.82"));
+    // The same parser as behind/ahead: these are the hub's release too.
+    assert!(on_hub("0.1.82+git", "0.1.82"));
+    assert!(on_hub("V0.1.82", "0.1.82"));
+    assert!(on_hub("0.1.82-rc1", "0.1.82"));
+    assert!(on_hub("dev", "dev"));
+    assert!(!on_hub("dev", "0.1.82"));
     assert!(!on_hub("", "0.1.82"));
     assert_eq!(label("0.1.82 (abc)", "0.1.82"), "atr 0.1.82");
     assert_eq!(label("0.1.81", "0.1.82"), "atr 0.1.81 (behind the hub)");

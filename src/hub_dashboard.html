@@ -474,14 +474,17 @@ function versionsLine(v) {
     ? '<details data-id="hub/versions"><summary>Which hosts</summary><ul>' +
       off.map(h => "<li>" + esc(h.name + " " + h.label) + "</li>").join("") + "</ul></details>"
     : "";
-  return '<p class="vers">' + mark(v.all_on ? "ok" : "warn") + "<span>" + esc(v.text) + "</span>" + list + "</p>";
+  return '<div class="vers">' + mark(v.all_on ? "ok" : "warn") + "<span>" + esc(v.text) + "</span>" + list + "</div>";
 }
 // "0.1.82" from "0.1.82 (abc1234)".
 function shortVersion(v) { return String(v || "").split(/\s+/)[0]; }
-// The expanded card's atr line: the release and how it stands to the hub.
+// The expanded card's atr line: the hub's own words for this machine's
+// release (`version_label`, as `atr status` and /hosts say it), without the
+// leading "atr" the line's label already has.
 function versionText(w) {
+  if (w.version_label) return String(w.version_label).replace(/^atr /, "");
   if (!w.version) return "version unknown";
-  return shortVersion(w.version) + (w.version_behind ? " · behind the hub" : w.version_ahead ? " · newer than the hub" : "");
+  return shortVersion(w.version) + (w.version_behind ? " (behind the hub)" : w.version_ahead ? " (ahead of the hub)" : "");
 }
 // END version helpers
 

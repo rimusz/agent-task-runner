@@ -1252,6 +1252,8 @@ fn worker_card(
         "disk": disk,
         "capabilities": cap_text,
         "version": version,
+        // The same words as `atr status` and /hosts: `atr 0.1.81 (behind the hub)`.
+        "version_label": crate::versions::label(&version, i.hub_version),
         "version_behind": behind,
         "version_ahead": skew == Some(Skew::Ahead),
         "window": window_str,
@@ -1290,7 +1292,7 @@ fn worker_card(
     })
 }
 
-fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     let s = v.trim();
     let s = s
         .strip_prefix('v')

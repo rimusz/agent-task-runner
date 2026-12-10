@@ -3349,6 +3349,13 @@ status_url = "http://127.0.0.1:1/status"
             text.contains(&format!("hub workers: unknown ({why})\n")),
             "{text}"
         );
+        // #418: no release summary from this process's own (empty) view.
+        assert_eq!(v["hub_versions"]["unread"], why);
+        assert!(
+            text.contains(&format!("hub versions: unknown ({why})\n")),
+            "{text}"
+        );
+        assert_eq!(text.matches("hub versions:").count(), 1, "{text}");
         assert!(!text.contains("hub waiting:"), "{text}");
         // The rest of the status is printed as before.
         assert!(text.contains("running: (none)"), "{text}");

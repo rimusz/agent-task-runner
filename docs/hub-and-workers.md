@@ -224,7 +224,7 @@ atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reas
 atr hub cycles        # which worker each lane is on
 ```
 
-`atr status` reads the `hub workers:`, `hub waiting:` and `hub versions:` lines from the running hub (they exist only in its memory). If the hub service is stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead.
+`atr status` reads the `hub workers:`, `hub waiting:` and `hub versions:` lines from the running hub (they exist only in its memory). If the hub service is stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` and `hub versions: unknown (…)` instead; a running hub on an older atr that does not send the release summary gives `hub versions: unknown (the running hub does not send them; it runs an older atr)`.
 
 What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
 
