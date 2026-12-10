@@ -319,7 +319,7 @@ default `03:00`), and at once when free space is below `[gc] min_free_gb`.
 
 Once `[log] path` is set, the LaunchAgent template must **not** capture
 stdout/stderr to unrotated `~/Library/Logs/atr*.log`. The shipped plist runs
-`~/.config/atr/atr-serve.sh` (sources `shadow.env`, then `exec atr serve`),
+`~/.config/atr/atr-serve.sh` (sources `shadow.env`, then the optional host file `serve-env.sh`, then `exec atr serve`),
 sends stdout to `/dev/null`, and keeps only a boot-error file for crashes
 before `init_tracing`.
 

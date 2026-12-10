@@ -153,7 +153,7 @@ fn the_hub_sends_failed_not_passed_for_a_coding_lane_with_nothing_delivered() {
     assert!(lane.detail.contains(NOTHING_DELIVERED), "{}", lane.detail);
     let wakes = r.act.wakes.lock().unwrap().clone();
     assert_eq!(wakes.len(), 1, "{wakes:?}");
-    assert!(wakes[0].1.contains("#381 failed"), "{}", wakes[0].1);
+    assert!(wakes[0].1.contains("#400 failed"), "{}", wakes[0].1);
     assert!(
         wakes[0]
             .1

@@ -718,7 +718,22 @@ fn write_launcher_at(path: &Path, bin: &Path) -> Result<PathBuf> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, render_serve_sh(bin))?;
+    let new = render_serve_sh(bin);
+    // A launcher someone edited by hand (host-local lines such as
+    // `. serve-env.sh`) is kept as `<file>.bak` before it is replaced; the
+    // template sources `~/.config/atr/serve-env.sh` for such lines.
+    if let Ok(old) = fs::read_to_string(path) {
+        if old != new {
+            let bak = path.with_extension("sh.bak");
+            fs::write(&bak, &old)?;
+            tracing::warn!(
+                launcher = %path.display(),
+                backup = %bak.display(),
+                "replacing the service launcher; the old one is kept (put host-local lines in ~/.config/atr/serve-env.sh)"
+            );
+        }
+    }
+    fs::write(path, new)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2010,6 +2025,33 @@ mod tests {
         assert!(SERVE_SH_TEMPLATE.contains("exec atr serve"));
         let rendered = render_serve_sh(Path::new("/opt/atr/bin/atr"));
         assert!(rendered.contains("/opt/atr/bin/atr"));
+    }
+
+    #[test]
+    fn launcher_keeps_a_host_env_hook_and_backs_up_hand_edits() {
+        // A regenerated launcher used to drop a hand-added `. serve-env.sh`
+        // line (host-local JAVA_HOME, ADB_LIBUSB, extra PATH, ...).
+        let rendered = render_serve_sh(Path::new("/opt/atr/bin/atr"));
+        let hook = rendered.find("serve-env.sh").expect("host env hook");
+        assert!(
+            hook < rendered.find("exec \"$ATR_BIN\"").unwrap(),
+            "sourced before exec"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atr-serve.sh");
+        let edited = format!("{rendered}\n. \"$HOME/.config/atr/serve-env.sh\" # host\n");
+        fs::write(&path, &edited).unwrap();
+        write_launcher_at(&path, Path::new("/opt/atr/bin/atr")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("atr-serve.sh.bak")).unwrap(),
+            edited,
+            "the hand-edited launcher is kept"
+        );
+        // Unchanged: no backup churn.
+        fs::remove_file(dir.path().join("atr-serve.sh.bak")).unwrap();
+        write_launcher_at(&path, Path::new("/opt/atr/bin/atr")).unwrap();
+        assert!(!dir.path().join("atr-serve.sh.bak").exists());
     }
 
     #[test]

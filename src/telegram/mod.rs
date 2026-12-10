@@ -126,7 +126,7 @@ pub(crate) enum Transport {
     Telegram,
     Slack {
         channel: String,
-        /// Channel @mention thread (#381); `None` in a DM.
+        /// Channel @mention thread (#400); `None` in a DM.
         thread: Option<String>,
         /// Slack user who wrote (for the owner mapping); empty when unknown.
         user: String,
@@ -722,7 +722,7 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
 }
 
 /// A `y:<id>` tap whose pending action pushes a branch and calls `gh`, or
-/// pulls and pushes the shared brain (#381 review): run off the poll thread.
+/// pulls and pushes the shared brain (#400 review): run off the poll thread.
 fn confirm_is_open_pr(update: &Value) -> bool {
     let Some(data) = update
         .pointer("/callback_query/data")
