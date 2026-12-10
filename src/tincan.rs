@@ -98,8 +98,9 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
     }
     // #424: a needs_attention task goes back to its repo's owner, once, on
     // the same path; human-only classes keep the usual route.
-    let owner = task
-        .and_then(|t| crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref()));
+    let owner = task.and_then(|t| {
+        crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
+    });
     let Some(agent) = owner.or_else(|| route_agent(cfg, task)) else {
         tracing::debug!("tincan: no agent; skip");
         return;
@@ -263,7 +264,7 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
             fields.push(format!("pr={pr}"));
         }
         if let Some(owner) =
-            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref())
+            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
         {
             fields.push(format!("owner={owner}"));
             fields.push(format!(
@@ -973,16 +974,26 @@ github = "example/other-repo"
             Some("app-bot")
         );
         assert_eq!(cfg.repo_owner("app").as_deref(), Some("app-bot"));
+        // A task row stores the checkout path: that is the key in production.
+        assert_eq!(cfg.repo_owner("/tmp/app").as_deref(), Some("app-bot"));
         assert_eq!(cfg.repo_owner("example/other-repo"), None);
-        let body = "passed with nothing delivered: 1 unpushed commit and no pull request";
-        let owned = Some("example/app-repo");
+        assert_eq!(cfg.repo_owner("/tmp/other"), None);
+        // No repo on the row: the key's `<name>-` prefix.
         assert_eq!(
-            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, owned).as_deref(),
+            cfg.repo_owner_for(None, "app-9").as_deref(),
+            Some("app-bot")
+        );
+        assert_eq!(cfg.repo_owner_for(None, "apple-9"), None);
+        let body = "needs_attention app-7 (passed with nothing delivered: 1 unpushed commit and no pull request)";
+        let path = Some("/tmp/app");
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, path, "app-7")
+                .as_deref(),
             Some("app-bot")
         );
         // Other events and repos without an owner keep today's route.
         assert_eq!(
-            notify::needs_attention_owner(&cfg, Event::Failed, body, owned),
+            notify::needs_attention_owner(&cfg, Event::Failed, body, path, "app-7"),
             None
         );
         assert_eq!(
@@ -990,74 +1001,173 @@ github = "example/other-repo"
                 &cfg,
                 Event::NeedsAttention,
                 body,
-                Some("example/other-repo")
+                Some("/tmp/other"),
+                "other-7"
             ),
             None
         );
         assert_eq!(
-            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, None),
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, None, "misc-7"),
             None
         );
+        // The ping itself: a task whose row holds the checkout path goes to
+        // the owner, not to `default_agent`, and says so.
         let task = TincanTask {
             key: "app-7".into(),
-            repo: Some("example/app-repo".into()),
+            repo: Some("/tmp/app".into()),
             issue: Some(7),
             ..Default::default()
         };
+        let owner = notify::needs_attention_owner(
+            &cfg,
+            Event::NeedsAttention,
+            body,
+            task.repo.as_deref(),
+            &task.key,
+        );
+        assert_eq!(
+            owner.or_else(|| route_agent(&cfg, Some(&task))).as_deref(),
+            Some("app-bot")
+        );
         let msg = format_message(&cfg, Event::NeedsAttention, body, Some(&task));
         assert!(msg.contains("owner=app-bot"), "{msg}");
         assert!(msg.contains("class=nothing_delivered"), "{msg}");
-        assert!(msg.contains("repo=example/app-repo"), "{msg}");
+        assert!(msg.contains("repo=/tmp/app"), "{msg}");
         assert!(msg.contains("nothing delivered"), "{msg}");
     }
 
     #[test]
     fn human_classes_stay_on_the_usual_route() {
-        let cfg = owner_cfg(r#""Tests_Modified", "spend""#);
-        assert_eq!(cfg.notify.human_classes, vec!["tests_modified", "spend"]);
-        let owned = Some("example/app-repo");
+        let cfg = owner_cfg(r#""Tests_Modified", "cap_exhausted""#);
+        assert_eq!(
+            cfg.notify.human_classes,
+            vec!["tests_modified", "cap_exhausted"]
+        );
+        let path = Some("/tmp/app");
         assert_eq!(
             notify::needs_attention_owner(
                 &cfg,
                 Event::NeedsAttention,
-                "tests_modified: the agent changed existing tests",
-                owned
+                "needs_attention app-7 (tests_modified)",
+                path,
+                "app-7"
             ),
             None
         );
+        // A human class word in the model text of a no-op report does not
+        // change its class: it still goes to the owner.
+        let t = crate::db::Task {
+            key: "app-7".into(),
+            ..Default::default()
+        };
+        let noop = crate::output::noop_report(
+            &t,
+            "no file changes in the worktree",
+            "tests_modified? verify failed (review) run wall-clock cap exceeded",
+        );
+        assert_eq!(notify::needs_attention_class(&noop), "no_op");
         assert_eq!(
-            notify::needs_attention_owner(
-                &cfg,
-                Event::NeedsAttention,
-                "NO-OP app-7: no file changes",
-                owned
-            )
-            .as_deref(),
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, &noop, path, "app-7")
+                .as_deref(),
             Some("app-bot")
         );
         let task = TincanTask {
-            repo: Some("example/app-repo".into()),
+            key: "app-7".into(),
+            repo: Some("/tmp/app".into()),
             ..Default::default()
         };
-        let msg = format_message(&cfg, Event::NeedsAttention, "tests_modified", Some(&task));
+        let msg = format_message(
+            &cfg,
+            Event::NeedsAttention,
+            "needs_attention app-7 (tests_modified)",
+            Some(&task),
+        );
         assert!(!msg.contains("owner="), "{msg}");
+    }
+
+    /// A wall-clock cap that parks the task sends `CapReached`, not
+    /// `NeedsAttention`; it takes the same owner / human decision. The
+    /// overflow to the next provider is not a park.
+    #[test]
+    fn a_cap_park_takes_the_same_owner_decision() {
+        let park = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            &crate::scheduler::cap_exhausted_next_action(false, false, "claude"),
+        );
+        let overflow = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            &crate::scheduler::cap_exhausted_next_action(true, false, "claude"),
+        );
+        let pinned = crate::scheduler::cap_exhausted_text(
+            "app-7",
+            2,
+            2,
+            &crate::scheduler::cap_exhausted_next_action(false, true, "claude"),
+        );
+        assert!(notify::is_attention(Event::CapReached, &park));
+        assert!(notify::is_attention(Event::CapReached, &pinned));
+        assert!(!notify::is_attention(Event::CapReached, &overflow));
+        assert_eq!(notify::needs_attention_class(&park), "cap_exhausted");
+        assert_eq!(
+            notify::needs_attention_class(
+                "run wall-clock cap exceeded after 30m (retries 2/2); not overflowing"
+            ),
+            "cap_exhausted"
+        );
+        let path = Some("/tmp/app");
+        let cfg = owner_cfg("");
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::CapReached, &park, path, "app-7").as_deref(),
+            Some("app-bot")
+        );
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::CapReached, &overflow, path, "app-7"),
+            None
+        );
+        let human = owner_cfg(r#""cap_exhausted""#);
+        assert_eq!(
+            notify::needs_attention_owner(&human, Event::CapReached, &park, path, "app-7"),
+            None
+        );
     }
 
     #[test]
     fn needs_attention_classes_and_bad_config() {
+        let class = notify::needs_attention_class;
         assert_eq!(
-            notify::needs_attention_class("NO-OP k: no file changes"),
+            class("NO-OP k: no file changes. Nothing was delivered."),
             "no_op"
         );
         assert_eq!(
-            notify::needs_attention_class("check-only run modified files"),
+            class("check-only task modified files: src/a.rs\nLast model text: NO-OP"),
             "check_only_modified"
         );
+        assert_eq!(class("needs_attention k (verify failed)"), "verify_failed");
+        assert_eq!(class("needs_attention k (review)"), "review");
         assert_eq!(
-            notify::needs_attention_class("verify failed: x"),
-            "verify_failed"
+            class("needs_attention k (tests_modified)"),
+            "tests_modified"
         );
-        assert_eq!(notify::needs_attention_class("something else"), "other");
+        assert_eq!(
+            class("passed with nothing delivered: 1 unpushed commit\nThe run ended green"),
+            "nothing_delivered"
+        );
+        // Markers only count on the reason line, never in later model text.
+        assert_eq!(
+            class(
+                "needs_attention k (compare: no arm passed verify)\n  tests_modified verify failed"
+            ),
+            "other"
+        );
+        assert_eq!(
+            class("the agent said verify failed and tests_modified"),
+            "other"
+        );
+        assert_eq!(class("something else"), "other");
         assert!(notify::parse_human_classes(&["a b".into()]).is_err());
         let bad = crate::config::parse_config_toml(
             r#"
