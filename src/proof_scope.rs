@@ -835,7 +835,7 @@ mod tests {
         assert!(s.suite.iter().any(|id| id == "customer.smoke"));
         assert!(s.suite.iter().any(|id| id == "provider.smoke"));
         assert!(s.suite.iter().any(|id| id == "negative.mobile"));
-        assert_eq!(s.repos, vec!["app-repo".to_string()]);
+        assert!(s.repos.is_empty(), "{:?}", s.repos);
     }
 
     #[test]
@@ -1162,10 +1162,16 @@ mod tests {
     }
 
     fn temp_cfg(dir: &Path) -> (crate::config::Config, PathBuf) {
+        temp_cfg_for(dir, "app-repo")
+    }
+
+    /// A config whose repo checkout is `<dir>/<name>` and whose
+    /// `[proof] app_repos` is `[name]`.
+    fn temp_cfg_for(dir: &Path, name: &str) -> (crate::config::Config, PathBuf) {
         let cfg_path = dir.join("config.toml");
         let prompt = dir.join("p.md");
         std::fs::write(&prompt, "p\n").unwrap();
-        let repo = dir.join("app-repo");
+        let repo = dir.join(name);
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(
             &cfg_path,
@@ -1179,9 +1185,9 @@ system_prompt_file = "{prompt}"
 display_timezone = "UTC"
 [github]
 cli = "/no/such/gh-proof-scope"
-repo = "acme/app-repo"
+repo = "acme/{name}"
 [proof]
-app_repos = ["app-repo"]
+app_repos = ["{name}"]
 [[provider]]
 name = "claude"
 kind = "claude"
@@ -1191,11 +1197,68 @@ cli = "/bin/true"
                 root = dir.display(),
                 repo = repo.display(),
                 prompt = prompt.display(),
+                name = name,
             ),
         )
         .unwrap();
         let cfg = crate::config::load_config(&cfg_path).unwrap();
         (cfg, cfg_path)
+    }
+
+    #[test]
+    fn any_app_repos_name_derives_flows_from_the_built_in_map() {
+        // The built-in map has no repo allow-list: `[proof] app_repos`
+        // already decided the lane, so `my-app` gets path-based flows.
+        assert!(embedded().repos.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = temp_cfg_for(dir.path(), "my-app");
+        let repo = cfg.repo_path.display().to_string();
+        let got = prepare(PrepareOpts {
+            key: "acme-8-ios",
+            repo: &repo,
+            labels: "proof",
+            body: "prove",
+            issue: Some(8),
+            explicit: None,
+            pr: Some(8),
+            changed_files: Some(vec!["mobile/src/browse-list.tsx".into()]),
+            cfg: &cfg,
+            config_path: &cfg_path,
+        })
+        .unwrap();
+        assert_eq!(got.flows, "customer.browse-list", "{}", got.note);
+        assert!(got.note.starts_with(NOTE_DERIVED_PREFIX), "{}", got.note);
+    }
+
+    #[test]
+    fn scope_file_replaces_the_built_in_map_and_a_repo_file_wins_over_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope_file = dir.path().join("scope.toml");
+        std::fs::write(
+            &scope_file,
+            "suite = [\"a.smoke\", \"b.smoke\", \"c.smoke\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_scope(Some(&scope_file)).suite,
+            ["a.smoke", "b.smoke", "c.smoke"]
+        );
+        let repo = dir.path().join("my-app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let r = repo.to_str().unwrap();
+        assert_eq!(load_scope(Some(r), Some(&scope_file)).suite.len(), 3);
+        std::fs::create_dir_all(repo.join(".atr")).unwrap();
+        std::fs::write(
+            repo.join(".atr/proof-scope.toml"),
+            "suite = [\"own.smoke\"]\n",
+        )
+        .unwrap();
+        assert_eq!(load_scope(Some(r), Some(&scope_file)).suite, ["own.smoke"]);
+        // A broken or empty scope_file falls back to the built-in map.
+        std::fs::write(&scope_file, "suite = []\n").unwrap();
+        assert_eq!(fallback_scope(Some(&scope_file)).suite, embedded().suite);
+        std::fs::write(&scope_file, "not toml [[[").unwrap();
+        assert_eq!(fallback_scope(Some(&scope_file)).suite, embedded().suite);
     }
 
     #[test]

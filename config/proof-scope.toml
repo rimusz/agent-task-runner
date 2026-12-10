@@ -5,9 +5,10 @@
 # `qa/e2e/proof-scope.toml` (used only when it parses and `suite` is non-empty).
 # `repos` is the basename allow-list. Empty means the caller already decided
 # the lane. A basename outside a non-empty list is the unknown-repo fallback.
+# The built-in map leaves it empty: `[proof] app_repos` makes that decision.
 
 loop_count = 5
-repos = ["app-repo"]
+repos = []
 
 suite = [
   "customer.smoke",
