@@ -29,13 +29,17 @@ suite = [
 [[rule]]
 flow = "customer.create-request-empty-field"
 globs = [
+  "**/*create-request-empty-field*",
+  "**/*createrequestemptyfield*",
+  "**/*empty-field*",
+  "**/*emptyfield*",
   "**/*create-request-field*",
   "**/*createrequestfield*",
   "**/*field-picker*",
   "**/*fieldpicker*",
   "**/*field-empty*",
   "**/*fieldempty*",
-  "qa/e2e/maestro/flows/customer/**/*field*",
+  "qa/e2e/maestro/flows/customer/create-request-empty-field.yaml",
 ]
 
 [[rule]]

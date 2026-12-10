@@ -189,7 +189,7 @@ pub fn load_scope(repo: Option<&str>, scope_file: Option<&Path>) -> Scope {
                 Ok(_) => {
                     tracing::info!(
                         path = %path.display(),
-                        "proof scope override has an empty suite; using the built-in map"
+                        "proof scope override has an empty suite; using [proof] scope_file or the built-in map"
                     );
                 }
                 Err(e) => {
@@ -548,7 +548,7 @@ pub struct PrepareOpts<'a> {
 pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
     let scope = load_scope(Some(opts.repo), opts.cfg.proof.scope_file.as_deref());
     let body_present = opts.explicit.is_none() && body_loop_flows(opts.body).is_some();
-    let app_repo = opts.cfg.proof.is_app_repo(opts.repo);
+    let app_repo = opts.cfg.is_app_checkout(opts.repo);
     let lane = app_proof_lane(
         app_repo,
         opts.labels,
@@ -942,6 +942,25 @@ mod tests {
             only_location,
             vec!["customer.create-request-empty-field".to_string()]
         );
+        // A path named after the flow stays off `customer.create-request`.
+        for path in [
+            "mobile/src/screens/create-request-empty-field.tsx",
+            "mobile/src/components/customer/CreateRequestEmptyField.js",
+            "qa/e2e/maestro/flows/customer/create-request-empty-field.yaml",
+        ] {
+            assert_eq!(
+                derive(&embedded(), &[path.into()]),
+                vec!["customer.create-request-empty-field".to_string()],
+                "{path}"
+            );
+        }
+        // Another customer flow file with `field` in its name is not claimed.
+        assert!(derive(
+            &embedded(),
+            &["qa/e2e/maestro/flows/customer/account-fields.yaml".into()]
+        )
+        .iter()
+        .all(|f| f != "customer.create-request-empty-field"));
     }
 
     #[test]
@@ -1168,10 +1187,15 @@ mod tests {
     /// A config whose repo checkout is `<dir>/<name>` and whose
     /// `[proof] app_repos` is `[name]`.
     fn temp_cfg_for(dir: &Path, name: &str) -> (crate::config::Config, PathBuf) {
+        temp_cfg_in(dir, name, name)
+    }
+
+    /// Like [`temp_cfg_for`], with the checkout in `<dir>/<folder>`.
+    fn temp_cfg_in(dir: &Path, folder: &str, name: &str) -> (crate::config::Config, PathBuf) {
         let cfg_path = dir.join("config.toml");
         let prompt = dir.join("p.md");
         std::fs::write(&prompt, "p\n").unwrap();
-        let repo = dir.join(name);
+        let repo = dir.join(folder);
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(
             &cfg_path,
@@ -1228,6 +1252,32 @@ cli = "/bin/true"
         .unwrap();
         assert_eq!(got.flows, "customer.browse-list", "{}", got.note);
         assert!(got.note.starts_with(NOTE_DERIVED_PREFIX), "{}", got.note);
+    }
+
+    #[test]
+    fn a_checkout_folder_named_differently_still_counts_through_its_github_slug() {
+        // `/…/mobile` checks out `acme/my-app`; `app_repos = ["my-app"]`.
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = temp_cfg_in(dir.path(), "mobile", "my-app");
+        let repo = cfg.repo_path.display().to_string();
+        assert!(!cfg.proof.is_app_repo(&repo));
+        assert!(cfg.is_app_checkout(&repo));
+        let got = prepare(PrepareOpts {
+            key: "acme-9-ios",
+            repo: &repo,
+            labels: "proof",
+            body: "prove",
+            issue: Some(9),
+            explicit: None,
+            pr: Some(9),
+            changed_files: Some(vec!["mobile/src/browse-list.tsx".into()]),
+            cfg: &cfg,
+            config_path: &cfg_path,
+        })
+        .unwrap();
+        assert_eq!(got.flows, "customer.browse-list", "{}", got.note);
+        // Another checkout that is not a configured repo is not an app repo.
+        assert!(!cfg.is_app_checkout(&dir.path().join("other").display().to_string()));
     }
 
     #[test]

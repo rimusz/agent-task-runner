@@ -1282,7 +1282,7 @@ scope_file`, else the built-in example `config/proof-scope.toml`.
 
 ```toml
 [proof]
-app_repos = []          # repo names (last part of the path or GitHub slug, any case); empty = none (doctor warns when proof lanes are set up)
+app_repos = []          # repo names, any case: the checkout folder name, or the GitHub slug or name of the [[repo]] at that path; empty = none (doctor warns when proof lanes are set up)
 standing_approval = ""  # text added to the pre-authorized block of a proof lane on such a repo
 scope_file = ""         # proof scope map used when the repo has none of its own; empty = built-in example
 ```

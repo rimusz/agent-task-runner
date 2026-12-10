@@ -698,10 +698,10 @@ pub(super) async fn run_claimed_with_proof_timings(
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
     let preauth = (!assistant && crate::slots::is_proof_lane(&cfg, &task)).then(|| {
-        let app = cfg.proof.is_app_repo(&repo.display().to_string())
-            || entry
-                .as_ref()
-                .is_some_and(|e| cfg.proof.is_app_repo(&e.github));
+        let app = cfg.is_app_checkout(&repo.display().to_string())
+            || entry.as_ref().is_some_and(|e| {
+                cfg.proof.is_app_repo(&e.github) || cfg.proof.is_app_repo(&e.name)
+            });
         prompt::proof_preauth(app.then_some(cfg.proof.standing_approval.as_str()))
     });
     if resume_delta {

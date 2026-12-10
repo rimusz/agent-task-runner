@@ -542,4 +542,4 @@ enabled = true
 # [proof]
 # app_repos = ["my-app"]
 # standing_approval = ""
-# scope_file = ""                     # empty = the repo's own file, else the built-in example
+# scope_file = ""                     # used when the repo has no file of its own; empty = the built-in example
