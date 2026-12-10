@@ -319,7 +319,7 @@ default `03:00`), and at once when free space is below `[gc] min_free_gb`.
 
 Once `[log] path` is set, the LaunchAgent template must **not** capture
 stdout/stderr to unrotated `~/Library/Logs/atr*.log`. The shipped plist runs
-`~/.config/atr/atr-serve.sh` (sources `shadow.env`, then `exec atr serve`),
+`~/.config/atr/atr-serve.sh` (sources `shadow.env`, then the optional host file `serve-env.sh`, then `exec atr serve`),
 sends stdout to `/dev/null`, and keeps only a boot-error file for crashes
 before `init_tracing`.
 
@@ -434,7 +434,9 @@ Two LaunchAgents in the **GUI (Aqua) session** so Cursor can use the unlocked
 login keychain: `dev.atr.serve` (`ATR_ROLE=worker`, runs tasks) and
 `dev.atr.hub` (`ATR_ROLE=hub`, assigns work, own config `hub.toml`, own state
 folder). Both plists exec `atr-serve.sh`, which sources
-`~/.config/atr/shadow.env` so tokens stay out of the unit. Linux: systemd
+`~/.config/atr/shadow.env` so tokens stay out of the unit, then the optional
+host file `~/.config/atr/serve-env.sh` (both with `set -a`, so plain
+`KEY=value` lines are exported). Linux: systemd
 `--user` units `atr.service` and `atr-hub.service`. `atr service install`
 writes and loads these names, on a single host too (`--role both` keeps one
 process). Restart and upgrade go worker first, hub last, and wait for an idle
