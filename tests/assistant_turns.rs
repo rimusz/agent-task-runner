@@ -1,4 +1,4 @@
-//! Chat assistant turn rules (#381): an empty answer is never reported as
+//! Chat assistant turn rules (#400): an empty answer is never reported as
 //! success (retry on a fresh session, then the next provider, else a plain
 //! "empty answer" line), a stale session starts fresh with a short chat
 //! summary, and with no `[telegram.assistant]` provider set Grok Build goes
@@ -277,7 +277,7 @@ async fn default_order_fails_over_when_grok_is_limited() {
 
 #[tokio::test]
 async fn empty_answer_waits_for_a_cooling_next_provider_instead_of_failing() {
-    // #381 review: grok answers nothing, claude is only cooling: the
+    // #400 review: grok answers nothing, claude is only cooling: the
     // question is kept and runs on claude once it is back.
     let h = harness(
         &[
@@ -327,7 +327,7 @@ async fn empty_answer_waits_for_a_cooling_next_provider_instead_of_failing() {
 
 #[tokio::test]
 async fn after_a_failed_turn_the_next_question_starts_with_grok_again() {
-    // #381 review: a failed turn must not leave `tried` behind.
+    // #400 review: a failed turn must not leave `tried` behind.
     let h = harness(
         &[
             ("grok", true, "empty_answer"),
@@ -368,5 +368,89 @@ async fn after_a_failed_turn_the_next_question_starts_with_grok_again() {
         "grok",
         "{:?}",
         run_summary(&h)
+    );
+}
+
+fn agent_on(h: &Harness) {
+    let mut cfg = h.shared.config.write().unwrap();
+    cfg.telegram.agent.enabled = true;
+    cfg.telegram.agent.memory.enabled = true;
+    cfg.telegram.agent.memory.dir = cfg
+        .worktree_root
+        .join("_src")
+        .join("assistant")
+        .join("memory");
+}
+
+#[tokio::test]
+async fn consecutive_turns_keep_one_prefix_and_a_memory_change_moves_it_once() {
+    // #400 prompt caching: same prefix hash turn after turn (the second
+    // resumes), a MEMORY.md change moves it once, then it is stable again.
+    let h = harness(&[("grok", true, "success")], &["grok"]).await;
+    agent_on(&h);
+    for (i, q) in ["one", "two"].iter().enumerate() {
+        ask(&h, q);
+        h.wait_until(KEY, 60_000, |h| runs(h).len() == i + 1).await;
+        settle(&h, &["waiting"]).await;
+    }
+    ask(&h, "/remember the hub runs on host-a");
+    for (i, q) in ["three", "four"].iter().enumerate() {
+        ask(&h, q);
+        h.wait_until(KEY, 60_000, |h| runs(h).len() == i + 3).await;
+        settle(&h, &["waiting"]).await;
+    }
+    let all = runs(&h);
+    let hash = |i: usize| {
+        h.shared
+            .db
+            .run_by_id(all[i].id)
+            .unwrap()
+            .unwrap()
+            .prefix_hash
+            .unwrap_or_default()
+    };
+    assert_eq!(hash(0), hash(1), "two turns, one prefix");
+    assert_ne!(hash(1), hash(2), "the memory change moves the prefix");
+    assert_eq!(hash(2), hash(3), "and only once");
+    let args = grok_args(&h);
+    assert!(resumes(&args[1]), "turn 2 resumes: {:?}", args[1]);
+    assert!(
+        !resumes(&args[2]),
+        "turn 3 starts fresh on the new prefix: {:?}",
+        args[2]
+    );
+    assert!(resumes(&args[3]), "turn 4 resumes again: {:?}", args[3]);
+    // The fresh turn carries the chat summary instead of the cold session.
+    assert!(all[2]
+        .handoff
+        .clone()
+        .unwrap_or_default()
+        .contains("Earlier in this chat"));
+}
+
+#[tokio::test]
+async fn a_session_older_than_the_provider_cache_window_starts_fresh() {
+    // session_max_idle is 1h, but the provider's prompt cache lasts less.
+    let h = harness(&[("grok", true, "success")], &["grok"]).await;
+    ask(&h, "one");
+    settle(&h, &["waiting"]).await;
+    {
+        let mut cfg = h.shared.config.write().unwrap();
+        assert_eq!(
+            cfg.telegram.assistant.session_max_idle,
+            Duration::from_secs(3600)
+        );
+        for p in &mut cfg.providers {
+            p.cache_window = Duration::from_millis(1);
+        }
+    }
+    ask(&h, "two");
+    h.wait_until(KEY, 60_000, |h| runs(h).len() == 2).await;
+    settle(&h, &["waiting"]).await;
+    let args = grok_args(&h);
+    assert!(
+        !resumes(&args[1]),
+        "cold session not resumed: {:?}",
+        args[1]
     );
 }
