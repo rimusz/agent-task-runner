@@ -498,7 +498,40 @@ fn clip(s: &str, n: usize) -> String {
 /// files, and optional compact context digest. Newest facts and log lines go
 /// first; context always goes last and never steals the facts budget. Empty
 /// when memory is off or all budgets are zero.
+/// Whole memory block (facts, topics, logs, context). Kept for callers and
+/// tests that want everything; a chat turn uses [`stable_block`] in the
+/// cached prefix and [`log_block`] after the marker (#400 prompt caching).
+#[cfg(test)]
 pub fn inject_block(cfg: &Config) -> String {
+    build_block(cfg, true)
+}
+
+/// The memory that changes only on a real edit (facts, topic notes,
+/// context files, digest): byte-stable between turns, so it can sit in the
+/// stable prompt prefix. No turn log, no clock.
+pub fn stable_block(cfg: &Config) -> String {
+    build_block(cfg, false)
+}
+
+/// The turn log only (changes every turn): goes after the variable marker.
+pub fn log_block(cfg: &Config) -> String {
+    let mem = &cfg.telegram.agent.memory;
+    if !mem.enabled || !dir_trusted(cfg) || mem.log_inject_chars == Some(0) {
+        return String::new();
+    }
+    let cap = mem
+        .log_inject_chars
+        .unwrap_or(mem.max_inject_chars / 2)
+        .max(1);
+    let lines = newest_log_lines(cfg);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let body = truncate_end(&redact_secrets(&lines.join("\n")), cap);
+    format!("## Recent turns (atr log)\n{body}\n")
+}
+
+fn build_block(cfg: &Config, with_logs: bool) -> String {
     let mem = &cfg.telegram.agent.memory;
     // A memory dir swapped for a link is not read at all (#400 review).
     if !mem.enabled || !dir_trusted(cfg) {
@@ -519,7 +552,11 @@ pub fn inject_block(cfg: &Config) -> String {
         redact_secrets(&facts_lines.join("\n"))
     };
 
-    let log_lines = newest_log_lines(cfg);
+    let log_lines = if with_logs {
+        newest_log_lines(cfg)
+    } else {
+        Vec::new()
+    };
     let logs_raw = if log_lines.is_empty() {
         "(none)".to_string()
     } else {
@@ -530,7 +567,7 @@ pub fn inject_block(cfg: &Config) -> String {
     let digest_docs = read_digest_docs(&mem.context_digest_files);
 
     let has_facts = mem.facts_inject_chars != Some(0);
-    let has_logs = mem.log_inject_chars != Some(0);
+    let has_logs = with_logs && mem.log_inject_chars != Some(0);
     let has_context = !ctx_raw.is_empty() && mem.context_inject_chars != Some(0);
     let has_digest = !digest_docs.is_empty() && mem.context_digest_chars != Some(0);
 

@@ -500,7 +500,10 @@ pub(super) async fn run_claimed_with_proof_timings(
             let prev_prefix = shared.db.last_prefix_hash(&sid, &provider.name, 0)?;
             if let Some(why) = crate::telegram::turn::stale_reason(
                 idle,
-                cfg.telegram.assistant.session_max_idle,
+                crate::telegram::turn::resume_window(
+                    cfg.telegram.assistant.session_max_idle,
+                    crate::cache_miss::effective_cache_lifetime(&provider),
+                ),
                 prev_prefix.as_deref(),
                 &prefix_hash,
             ) {

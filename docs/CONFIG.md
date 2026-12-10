@@ -717,9 +717,16 @@ context_files = []           # read-only extras (files, dirs, or *.md globs), ne
 context_digest_files = []    # read-only extras compacted into a digest (e.g. rulings/*.md)
 ```
 
-When it is on, the assistant has a name and persona in the stable prompt
-(so the prefix hash stays put) and, after the variable marker, a `## Memory
-(atr)` block plus a `## atr status (live)` block. Memory is `MEMORY.md`
+When it is on, the assistant has a name and persona in the stable prompt,
+followed there by the stable context: a `## Memory (atr)` block (facts,
+topic notes, `context_files`, digest) and the `## Shared brain` block. They
+are built the same way every turn (fixed order, no clock), so the prefix
+hash stays put and the provider caches them with the session; an edit
+(`/remember`, a brain pull with changes) moves the hash once and the next
+turn starts a fresh session with a short chat summary (#400 prompt
+caching). After the variable marker come only what changes every turn:
+`## Who you are talking to`, `## Recent turns (atr log)` and
+`## atr status (live)`. Memory is `MEMORY.md`
 (one UTC-dated bullet per fact) and `log/YYYY-MM-DD.md` on the host. The
 directory is mode 0700, files 0600, and a local git repo with no remote
 (committed after each write, never pushed). Facts, logs, `context_files`, and
@@ -762,7 +769,7 @@ inject_chars = 6000          # characters of the brain in a turn's context
 atr clones `source` into `<worktree_root>/_src/assistant-brain` and pulls it
 (fetch + hard reset to `branch`) every `interval` and when a chat turn starts
 a fresh session, always on a background thread. Every `*.md` under `subdir`
-goes into the turn after the variable marker as `## Shared brain`, redacted;
+goes into the stable prompt prefix as `## Shared brain`, redacted;
 a file that looks like a secret is left out. A pull that fails (offline, no
 access) logs `shared brain pull failed (the chat keeps its last copy)` and
 never delays a reply. A local folder that is not a git repo is read in place.
@@ -845,8 +852,10 @@ Session and answer rules for the chat (#400):
 
 ```toml
 [telegram.assistant]
-# A stored CLI session idle longer than this is not resumed: the turn starts
-# a fresh session with a short summary of the chat. "0" = never by age.
+# A stored CLI session idle longer than this, or longer than the provider's
+# prompt-cache window (`cache_window`, claude 5m, others 1h; or the keep-warm
+# ttl), is not resumed: the turn starts a fresh session with a short summary
+# of the chat instead of re-reading a cold session. "0" = never by age.
 # A session whose stable prompt prefix changed always starts fresh.
 session_max_idle = "1h"
 ```
