@@ -1,4 +1,4 @@
-//! Nixer proof-lane scope (E-ATR-PROOF-SCOPE).
+//! Nixer proof-lane scope.
 //!
 //! One full pass of the Dev Client suite, then [`DEFAULT_LOOP_COUNT`] loops of
 //! only the flows the pull request touches. The suite and path map live in
@@ -209,7 +209,7 @@ pub fn prompt_block(scope: &Scope, loop_flows_csv: &str) -> String {
     let suite = scope.suite.join(", ");
     let flaky_hi = n.saturating_sub(1);
     format!(
-        "## Proof scope (E-ATR-PROOF-SCOPE)\n\
+        "## Proof scope\n\
          Run these phases on this platform, in order. Do not rewrite the brief above.\n\
          - full: {suite}\n\
          - loop1..loop{n}: {loop_flows_csv} each\n\
@@ -1064,7 +1064,7 @@ mod tests {
         let custom = phase_plan(&suite, &touched, 0);
         assert_eq!(custom.len(), 1 + DEFAULT_LOOP_COUNT as usize);
         let block = prompt_block(&embedded(), "customer.smoke,provider.smoke");
-        assert!(block.contains("## Proof scope (E-ATR-PROOF-SCOPE)"));
+        assert!(block.contains("## Proof scope"));
         assert!(block.contains("1–4/5 is FLAKY (not PASS)"));
         assert!(block.contains("ATR_LOOP_FLOWS=customer.smoke,provider.smoke"));
         assert!(block.contains("Do not rewrite the brief above."));

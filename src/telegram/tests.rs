@@ -355,7 +355,7 @@ fn format_status_is_readable_on_phone() {
             {
                 "name": "nixer",
                 "enabled": true,
-                "github": "TaskrApps/nixer-app",
+                "github": "OtherOrg/nixer-app",
                 "label": "for:annie"
             },
         ],
@@ -1154,9 +1154,9 @@ cli = "/bin/true"
     let repo = parse_add_command(&cfg, "/add demo --provider grok ship it").unwrap();
     assert_eq!(repo.workspace, AddWorkspace::Repo("demo".into()));
     assert_eq!(repo.provider.as_deref(), Some("grok"));
-    let mini_prompt = parse_add_command(&cfg, "/add mini say hello").unwrap();
+    let mini_prompt = parse_add_command(&cfg, "/add mhost say hello").unwrap();
     assert_eq!(mini_prompt.workspace, AddWorkspace::None);
-    assert_eq!(mini_prompt.prompt, "mini say hello");
+    assert_eq!(mini_prompt.prompt, "mhost say hello");
     assert!(parse_add_command(&cfg, "/add --provider nope hi")
         .unwrap_err()
         .contains("unknown provider"));
@@ -1213,15 +1213,15 @@ fn parse_add_mini_selects_repo_when_configured() {
     let shared = harness_shared_with(
         r#"
 [[repo]]
-name = "mini"
+name = "mhost"
 path = "{root}"
-github = "o/mini"
+github = "o/mhost"
 enabled = true
 "#,
     );
     let cfg = shared.config.read().unwrap().clone();
-    let spec = parse_add_command(&cfg, "/add mini ship it").unwrap();
-    assert_eq!(spec.workspace, AddWorkspace::Repo("mini".into()));
+    let spec = parse_add_command(&cfg, "/add mhost ship it").unwrap();
+    assert_eq!(spec.workspace, AddWorkspace::Repo("mhost".into()));
     assert_eq!(spec.prompt, "ship it");
 }
 
@@ -1240,7 +1240,7 @@ host_dir = "{root}/ops"
     );
     assert!(body.contains("queued"), "{body}");
     assert!(body.contains("host"), "{body}");
-    assert!(!body.contains("mini"), "{body}");
+    assert!(!body.contains("mhost"), "{body}");
     let tasks = shared.db.list_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].workspace_kind, "dir");
@@ -1844,8 +1844,8 @@ mod send_retry {
             "/add repo fix user@example.com"
         );
         assert_eq!(
-            strip_bot_mention("/remember email is rimas@example.com"),
-            "/remember email is rimas@example.com"
+            strip_bot_mention("/remember email is owner@example.com"),
+            "/remember email is owner@example.com"
         );
         assert_eq!(strip_bot_mention("/status@mybot"), "/status");
     }
@@ -3043,7 +3043,7 @@ intake_labels = ["atr:go", "atr:test"]
 proof_labels = ["atr:test"]
 proof_class_label = "atr:test"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [labels."atr:test"]
 providers = ["claude"]
@@ -3166,7 +3166,7 @@ fn test_refuses_issue_trigger_cleanly_when_hub_or_allow_issue_labels_off() {
     assert!(out[0].markup.is_none());
     // Hub on, labels off.
     let shared = harness_shared_with(&format!(
-        "{CODE_REPO_CFG}\n[telegram.agent]\nenabled = true\nallow_issue_labels = false\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n"
+        "{CODE_REPO_CFG}\n[telegram.agent]\nenabled = true\nallow_issue_labels = false\n[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\n"
     ));
     let out = handle_update(&shared, &priv_msg("/test demo #345")).unwrap();
     assert!(
@@ -3579,7 +3579,7 @@ const HUB_EXTRA: &str = r#"
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -3660,8 +3660,8 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         lane: "ios".into(),
         intake: "atr:go".into(),
         kind: "proof".into(),
-        worker: "mini".into(),
-        label: "atr:mini:ios".into(),
+        worker: "mhost".into(),
+        label: "atr:mhost:ios".into(),
         state: "assigned".into(),
         tries: 0,
         misses: 0,
@@ -3678,7 +3678,7 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         .unwrap()
         .remove(0);
     assert!(
-        o.text.contains("acme/app#5 ios → mini: assigned"),
+        o.text.contains("acme/app#5 ios → mhost: assigned"),
         "{}",
         o.text
     );
@@ -3920,7 +3920,7 @@ github = "acme/app"
             })),
         },
         super::format::RemoteHostStatus {
-            name: "mini".into(),
+            name: "mhost".into(),
             draining: true,
             status: Err("connection refused".into()),
         },
@@ -3940,7 +3940,7 @@ github = "acme/app"
         !txt.contains("app-4"),
         "default hides done on remote hosts: {txt}"
     );
-    assert!(txt.contains("mini (draining) — unreachable"), "{txt}");
+    assert!(txt.contains("mhost (draining) — unreachable"), "{txt}");
 
     let done_only = super::format::format_other_hosts(
         &workers,
@@ -4027,7 +4027,7 @@ serve = true
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [labels."atr:code"]
 providers = ["claude"]
@@ -4035,7 +4035,7 @@ providers = ["claude"]
 name = "app"
 path = "{root}"
 github = "acme/app"
-label = "atr:mini"
+label = "atr:mhost"
 [[provider]]
 name = "grok"
 kind = "grok"
@@ -4060,7 +4060,7 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         );
         assert!(o.text.contains("class atr:code: claude"), "{}", o.text);
         assert!(o.text.contains("app  acme/app"), "{}", o.text);
-        assert!(o.text.contains("mini  local"), "{}", o.text);
+        assert!(o.text.contains("mhost  local"), "{}", o.text);
         assert!(o.markup.is_none(), "showing needs no confirm");
     }
 
@@ -4096,12 +4096,15 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         o.text
     );
 
-    let o = handle_update(&shared, &tg_msg("/config repo notify app termo"))
+    let o = handle_update(&shared, &tg_msg("/config repo notify app operator"))
         .unwrap()
         .remove(0);
     assert!(o.text.contains("Set repo.app.notify_agent?"), "{}", o.text);
     tap(&shared, &confirm_id(&o));
-    assert_eq!(shared.config.read().unwrap().repos[0].notify_agent, "termo");
+    assert_eq!(
+        shared.config.read().unwrap().repos[0].notify_agent,
+        "operator"
+    );
     assert_ne!(version(&shared), v2, "the repo list is versioned too");
 
     let o = handle_update(&shared, &tg_msg("/config class remove atr:code"))
@@ -4147,7 +4150,7 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
         "/config class remove atr:code",
         "/config repo add acme/app /tmp/app",
         "/config repo remove app",
-        "/config repo notify app termo",
+        "/config repo notify app operator",
     ] {
         let o = handle_update(&shared, &tg_msg(cmd)).unwrap().remove(0);
         assert!(

@@ -853,7 +853,7 @@ mod tests {
     fn poll_detects_new_lanes_txt_with_flow_log_excerpt() {
         let dir = tempfile::tempdir().unwrap();
         let qa = dir.path().join("nixer-qa");
-        let run_dir = qa.join("E-356-M1PRO-0bb1067b-android");
+        let run_dir = qa.join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
 
         let task = proof_task("nixer-app-356-android", Some(356));
@@ -890,7 +890,7 @@ mod tests {
     fn poll_ignores_baseline_and_detects_appended_stop_line() {
         let dir = tempfile::tempdir().unwrap();
         let qa = dir.path().join("nixer-qa");
-        let run_dir = qa.join("E-356-M1PRO-0bb1067b-android");
+        let run_dir = qa.join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
         let lanes = run_dir.join("lanes.txt");
         std::fs::write(
@@ -918,8 +918,8 @@ mod tests {
     fn poll_isolates_by_lane_and_issue() {
         let dir = tempfile::tempdir().unwrap();
         let qa = dir.path().join("nixer-qa");
-        let ios_dir = qa.join("E-356-MINI-0bb1067b-ios");
-        let other_issue_dir = qa.join("E-357-M1PRO-deadbeef-android");
+        let ios_dir = qa.join("E-356-HOSTA-0bb1067b-ios");
+        let other_issue_dir = qa.join("E-357-M1-deadbeef-android");
         std::fs::create_dir_all(&ios_dir).unwrap();
         std::fs::create_dir_all(&other_issue_dir).unwrap();
 
@@ -974,13 +974,13 @@ mod tests {
     fn extract_evidence_paths_rejects_home_and_root() {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/test".into());
         let prompt = format!(
-            "Check evidence at /\nCheck $HOME\nCheck ~\nCheck {home}\nCheck /tmp/nixer-qa/E-356-M1PRO-0bb1067b-android/lanes.txt\n"
+            "Check evidence at /\nCheck $HOME\nCheck ~\nCheck {home}\nCheck /tmp/nixer-qa/E-356-M1-0bb1067b-android/lanes.txt\n"
         );
         let paths = extract_evidence_paths(&prompt);
         assert!(!paths.contains(&PathBuf::from("/")));
         assert!(!paths.contains(&PathBuf::from(&home)));
         assert!(paths.contains(&PathBuf::from(
-            "/tmp/nixer-qa/E-356-M1PRO-0bb1067b-android/lanes.txt"
+            "/tmp/nixer-qa/E-356-M1-0bb1067b-android/lanes.txt"
         )));
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fake official agent CLIs for atr tests. Emits the JSON shapes seen on the Mini.
+# Fake official agent CLIs for atr tests. Emits the JSON shapes seen on the hub host.
 set -euo pipefail
 
 KIND=$(basename "$0")
@@ -20,7 +20,7 @@ if [[ "${1:-}" == "--version" || "${1:-}" == "-V" || "${1:-}" == "-v" ]]; then
 fi
 
 if [[ "${1:-}" == "models" ]]; then
-  # Live Rs-MBP shapes. Parser must take real ids and drop headers.
+  # Live host-b shapes. Parser must take real ids and drop headers.
   if [[ "$KIND" == "grok" ]]; then
     cat <<'EOF'
 You are logged in with grok.com.
@@ -394,7 +394,7 @@ EOF
     exit 1
     ;;
   quota_exit3)
-    # agy on the Mini and the M1 (2026-12-08, #361): one stderr line, nothing
+    # agy on the hub host and the M1 (2026-12-08, #361): one stderr line, nothing
     # on stdout, exit 3.
     echo "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s." >&2
     exit 3

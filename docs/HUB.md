@@ -108,7 +108,7 @@ Task-type slots come from that same `/status` (`host.slots`: testing, coding, re
 
 Research does not count against `max_total` (testing + coding only). A max of `0`, or a worker that does not report `host.slots`, means that cap is off. A lane already assigned by the hub but not yet running on the worker counts as used, so a second claim in the same poll cannot overfill. `atr worker list` shows `slots testing 0/1, coding 1/3, research 0/3, total 1/3` when any cap is set. The dashboard host line shows the same counts for this process.
 
-On the measured Mini (M4 Pro, 48 GiB) and M1 Pro (32 GiB) a safe worker config is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, `max_research = 3`. See [CONFIG.md](CONFIG.md#host-resource-gate).
+On a measured Mac mini (M4 Pro, 48 GiB) and an M1 Pro Mac (32 GiB) a safe worker config is `max_testing = 1`, `max_coding = 3`, `max_total = 3`, `max_research = 3`. See [CONFIG.md](CONFIG.md#host-resource-gate).
 
 The caps live in each worker's own `[host]` table; the hub only reads them. `atr doctor` on the hub prints `host slots` for the hub's own config (a warning with no caps only when the hub has a `local = true` worker, since a hub-only process runs no tasks) and one `hub slots <worker>` line per reachable remote worker (`testing 1, coding 3, research 3, total 3, heavy off`). A worker with no cap set is a warning there, and `atr worker list` prints `slots: no caps set` for it. Fix it on that worker with `atr config set host.max_coding <n>` (and `host.max_testing`, `host.max_total`, `host.max_research`, `host.max_heavy`); no restart is needed.
 
@@ -141,11 +141,11 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
    both lanes on one host only when that host has room for two.
 
 If nobody fits, the issue stays unclaimed (its intake label stays) and the
-hub records `no worker under limits (mini: projected load 1.10/core > 0.85;
+hub records `no worker under limits (mhost: projected load 1.10/core > 0.85;
 m1: outside its daytime window)`. Only the workers that may take the issue
 are named with their own reason: those are what it waits for. Workers that
 `[hub.allowed_workers]` keeps off the repo close the line together (`…; not
-allowed for owner/repo coding: m1, rsmbp`), whatever state they are in, so a
+allowed for owner/repo coding: m1, rhost`), whatever state they are in, so a
 draining or busy worker the repo never uses does not read as the cause.
 The hub's `/status` and `dashboard.json` carry
 `hub_placement` (`workers` with state, reason, load, coding headroom;
@@ -224,7 +224,7 @@ worker's `/status` and skips one that would never start it:
 | its `label` list lacks the label the hub would add (`atr:<name>` for coding and research, `atr:<name>:ios` / `:android` per proof lane) | `does not watch atr:<name> on owner/repo` |
 
 **The label must exist in the GitHub repo** (#369). GitHub refuses to put a
-label on an issue when the repo does not define it (`'atr:rsmbp' not
+label on an issue when the repo does not define it (`'atr:rhost' not
 found`), so the hub reads the repo's labels (`gh label list`, once a tick per
 repo) and skips a worker whose hand-over label is not there: `label
 atr:<name> does not exist on owner/repo` (per proof lane: `label
@@ -254,7 +254,7 @@ never take, not its passing state. A worker an operator took out (`draining`,
 the dashboard show for that machine, and the brackets say that ending the
 drain would not make it take the repo. The
 reason shows in `atr status` (`hub waiting: owner/repo#N — no worker under
-limits (rsmbp: GitHub intake off; …)`), in `hub_placement` on the hub's
+limits (rhost: GitHub intake off; …)`), in `hub_placement` on the hub's
 `/status`, on the hub dashboard and in the hub's log. Before this
 check such a lane was assigned, never acknowledged, and moved or released
 after `ack_timeout`.
@@ -289,7 +289,7 @@ at all is its own `[[repo]]` list.
 
 Source of truth: each worker's `/status`. The hub reads it every `status_poll_interval`, and at once when that worker pushes a task report (below). Tasks are listed newest first. The lane's task is the first match, not an older round later in the list.
 
-A claimed lane matches the watch repo's name and issue number and a key ending `-ios`/`-android` (whole-issue lane: no suffix). A dispatcher key also matches: `{worker}-{issue}-{sha}-{ios|android}` with an optional `-rN` round (`mini-347-3ea14be3-ios-r3`, `m1pro-347-3ea14be3-android-r2`). The sha is 7 or more hex characters and is not the issue number, even when it is all digits. The issue column may be null. The repo may be the `[[repo]]` name, `owner/name`, or a checkout path whose last component is that name or `{name}-atr`.
+A claimed lane matches the watch repo's name and issue number and a key ending `-ios`/`-android` (whole-issue lane: no suffix). A dispatcher key also matches: `{worker}-{issue}-{sha}-{ios|android}` with an optional `-rN` round (`mhost-347-3ea14be3-ios-r3`, `m1-347-3ea14be3-android-r2`). The sha is 7 or more hex characters and is not the issue number, even when it is all digits. The issue column may be null. The repo may be the `[[repo]]` name, `owner/name`, or a checkout path whose last component is that name or `{name}-atr`.
 
 | Worker state | Hub reads |
 |---|---|
@@ -307,7 +307,7 @@ A coding lane passes only on delivered work (#299). A proof or research lane is 
 - The worker checks its own `pr` and `branch` tasks. After a green run it commits, pushes and opens the pull request before the task shows `waiting`, so the hub never reads a pass while the delivery is still to come. When no pushed commit and no pull request exists for the task's branch, or files are still uncommitted, the task ends `needs_attention` and its `why` is `passed with nothing delivered: <what is missing>`. The hub reads that as failed, in the worker's words. The worktree stays on the worker.
 - The hub does not pass a coding lane whose work is still in the worktree (the row above). A task with another output keeps resting as `waiting`: `reply` posts nothing for a GitHub issue, so its edits stay in the worktree. When such a task finishes, the worker records what it left there (uncommitted files, commits that are on no remote) and shows it as `tasks[].undelivered`; the hub fails the coding lane with that text. A task with a `pr_url`, a check-only task, and a task whose tree is clean pass.
 
-A proof lane passes only on its own verdict (#362). A green run only means the agent answered: nixer-app #432's iOS lane ended "still NOT PROVEN" and the hub woke `passed`. Every proof/test lane is told to end its final message with `VERDICT: PASS|FAIL|FLAKY|NOT PROVEN`; the worker shows the last such line as `tasks[].verdict` (`PASS`, `FAIL`, `FLAKY`, `NOT PROVEN` or null) and `tasks[].verdict_line`. `PASS` passes the lane. `FAIL` ends it `failed`; `NOT PROVEN`, `FLAKY` and a missing verdict end it `not_proven`. Both are final: the lane ran, and a retry or a move would prove nothing new (to run it again, comment on the issue or `atr retry <key>` on the worker, then re-label). The log says `hub: proof lane did not pass: <reason>`. A worker older than #362 shows no `verdict`, so every proof lane on it ends `not_proven` with `no verdict: the worker reports none (…; upgrade it)`: upgrade the workers before the hub, as the upgrade order says. Coding and research lanes have no verdict rule.
+A proof lane passes only on its own verdict (#362). A green run only means the agent answered: one app repo's iOS lane ended "still NOT PROVEN" and the hub woke `passed`. Every proof/test lane is told to end its final message with `VERDICT: PASS|FAIL|FLAKY|NOT PROVEN`; the worker shows the last such line as `tasks[].verdict` (`PASS`, `FAIL`, `FLAKY`, `NOT PROVEN` or null) and `tasks[].verdict_line`. `PASS` passes the lane. `FAIL` ends it `failed`; `NOT PROVEN`, `FLAKY` and a missing verdict end it `not_proven`. Both are final: the lane ran, and a retry or a move would prove nothing new (to run it again, comment on the issue or `atr retry <key>` on the worker, then re-label). The log says `hub: proof lane did not pass: <reason>`. A worker older than #362 shows no `verdict`, so every proof lane on it ends `not_proven` with `no verdict: the worker reports none (…; upgrade it)`: upgrade the workers before the hub, as the upgrade order says. Coding and research lanes have no verdict rule.
 
 A worker older than this rule reports no `undelivered`, and still shows a `pr` task as `waiting` when its push or `gh pr create` failed; the hub cannot tell and passes both. Upgrade the workers with the hub: `atr doctor` on the hub warns (`hub version <worker>`) about a worker that reports a version older than v0.1.77, the first release with this rule.
 
@@ -332,7 +332,7 @@ On the worker:
 
 ```toml
 [hub_report]
-hub_url = "https://mini.example.ts.net"   # the hub's HTTP listener (base URL)
+hub_url = "https://mhost.example.ts.net"   # the hub's HTTP listener (base URL)
 worker = "m1"                             # this host's [[worker]] name on the hub
 heartbeat_interval = "30s"                # default; 5s to 10m
 ```
@@ -495,8 +495,8 @@ notify_agent = "nixer"
 # audit_comment = false
 
 [[worker]]
-name = "mini"
-label = "atr:mini"                # default atr:<name>
+name = "mhost"
+label = "atr:mhost"                # default atr:<name>
 local = true                      # at most one: this process. A hub-only service (`atr serve --role hub`) has none
 capabilities = ["ios", "android"] # default both
 
@@ -512,11 +512,11 @@ And on the worker `m1` (optional; without it the hub only polls):
 
 ```toml
 [hub_report]
-hub_url = "https://mini.example.ts.net"
+hub_url = "https://mhost.example.ts.net"
 worker = "m1"
 ```
 
-On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mini,atr:mini:ios,atr:mini:android`), never an intake label. Intake of a hub-routed repo is the hub's alone: when the config has `[hub] enabled = true` and the repo is one the hub watches, that host's GitHub poller leaves the intake labels alone even if the `[[repo]] label` lists them, so a task cannot start on the hub host behind the hub's back (or a second time, off a kept class label). `atr doctor` warns about the leftover label. A repo outside `[hub] repos` is polled as written. A separate worker service on the same host (what `atr service install` sets up) has its own config with the hub off, so that guard is not on it: the install removes the intake labels from its `[[repo]] label` when it writes `hub.toml` ([runbook](runbooks/HUB-MIGRATION.md)); in a config written by hand, remove them by hand.
+On the hub the `[[repo]] label` must list only that host's own worker labels (`atr:mhost,atr:mhost:ios,atr:mhost:android`), never an intake label. Intake of a hub-routed repo is the hub's alone: when the config has `[hub] enabled = true` and the repo is one the hub watches, that host's GitHub poller leaves the intake labels alone even if the `[[repo]] label` lists them, so a task cannot start on the hub host behind the hub's back (or a second time, off a kept class label). `atr doctor` warns about the leftover label. A repo outside `[hub] repos` is polled as written. A separate worker service on the same host (what `atr service install` sets up) has its own config with the hub off, so that guard is not on it: the install removes the intake labels from its `[[repo]] label` when it writes `hub.toml` ([runbook](runbooks/HUB-MIGRATION.md)); in a config written by hand, remove them by hand.
 
 ## Adding a worker
 

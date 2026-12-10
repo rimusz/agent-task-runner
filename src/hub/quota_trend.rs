@@ -86,7 +86,7 @@ mod tests {
     }
     fn sample(pct: f64, at: &str) -> QuotaSample {
         QuotaSample {
-            worker: "mini".into(),
+            worker: "mhost".into(),
             provider: "claude".into(),
             metric: "7d".into(),
             pct,
@@ -134,7 +134,7 @@ mod tests {
                 ..sample(50.0, "2026-12-03T00:00:00Z")
             },
         ];
-        let v = series(&rows, "mini", "claude", "7d", from, to).unwrap();
+        let v = series(&rows, "mhost", "claude", "7d", from, to).unwrap();
         assert_eq!(v["from"], from.as_second());
         assert_eq!(v["to"], to.as_second());
         assert_eq!(

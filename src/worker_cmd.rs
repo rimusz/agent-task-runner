@@ -583,7 +583,7 @@ cli = "/bin/true"
 enabled = true # keep me
 
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#;
 
@@ -706,7 +706,7 @@ local = true
         assert!(add(&p, o, &ok).is_err());
         assert!(format!(
             "{:#}",
-            add(&p, opts("mini", "https://x/s"), &ok).unwrap_err()
+            add(&p, opts("mhost", "https://x/s"), &ok).unwrap_err()
         )
         .contains("duplicate"));
         let mut o = opts("a", "");
@@ -721,18 +721,18 @@ local = true
     #[test]
     fn list_shows_the_allowed_worker_lists_and_what_is_wrong_with_them() {
         let cfg = crate::config::parse_config_toml(&format!(
-            "{BASE}\n[[repo]]\nname = \"atr\"\npath = \"/tmp/atr\"\ngithub = \"rimusz/agent-task-runner\"\nlabel = \"atr:mini\"\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n"
+            "{BASE}\n[[repo]]\nname = \"atr\"\npath = \"/tmp/atr\"\ngithub = \"rimusz/agent-task-runner\"\nlabel = \"atr:mhost\"\n[hub.allowed_workers]\natr = [\"rhost\"]\n"
         ))
         .unwrap();
         let text = list_text(&cfg, &list(&cfg, &|_| panic!("not checked"), false));
         assert!(
-            text.contains("allowed: rimusz/agent-task-runner -> rsmbp\n"),
+            text.contains("allowed: rimusz/agent-task-runner -> rhost\n"),
             "{text}"
         );
-        // rsmbp is not a [[worker]] here: the list would hold the repo for ever.
+        // rhost is not a [[worker]] here: the list would hold the repo for ever.
         assert!(
             text.contains(
-                "allowed: warning: rimusz/agent-task-runner: \"rsmbp\" is not a [[worker]] name"
+                "allowed: warning: rimusz/agent-task-runner: \"rhost\" is not a [[worker]] name"
             ),
             "{text}"
         );
@@ -744,32 +744,32 @@ local = true
     #[test]
     fn add_daytime_window_and_remove_round_trip() {
         let (_d, p) = cfg_file(BASE);
-        let mut o = opts("rsmbp", "https://rs/status");
+        let mut o = opts("rhost", "https://rs/status");
         o.daytime_only = true;
         o.window = Some("09:00-18:00");
         o.runner_lock = true;
         add(&p, o, &|_| Ok(good())).unwrap();
         let c = crate::config::load_config(&p).unwrap();
-        let w = c.workers.iter().find(|w| w.name == "rsmbp").unwrap();
+        let w = c.workers.iter().find(|w| w.name == "rhost").unwrap();
         assert!(w.daytime_only && w.runner_lock && w.in_window((10, 0)) && !w.in_window((19, 0)));
-        let msg = remove(&p, "rsmbp").unwrap();
-        assert!(msg.contains("removed worker rsmbp"));
+        let msg = remove(&p, "rhost").unwrap();
+        assert!(msg.contains("removed worker rhost"));
         let c = crate::config::load_config(&p).unwrap();
         assert_eq!(c.workers.len(), 1);
         assert!(std::fs::read_to_string(&p).unwrap().contains("# keep me"));
-        assert!(remove(&p, "rsmbp")
+        assert!(remove(&p, "rhost")
             .unwrap_err()
             .to_string()
             .contains("unknown worker"));
         // The hub's only local worker cannot be removed while the hub is on.
-        assert!(remove(&p, "mini").is_err());
+        assert!(remove(&p, "mhost").is_err());
     }
 
     #[test]
     fn local_add_needs_no_status_and_list_reports_state() {
         let (_d, p) =
             cfg_file("[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n");
-        let mut o = opts("mini", "");
+        let mut o = opts("mhost", "");
         o.status_url = None;
         o.local = true;
         add(&p, o, &|_| panic!("local worker is not fetched")).unwrap();
@@ -787,7 +787,7 @@ local = true
         let t = list_text(&c, &rows);
         assert!(t.contains("hub: off"), "{t}");
         assert!(
-            t.contains("mini") && t.contains("up, running 1, auth ok, lock held"),
+            t.contains("mhost") && t.contains("up, running 1, auth ok, lock held"),
             "{t}"
         );
         // That status had no `host.slots`: nothing is claimed about caps.
@@ -803,7 +803,7 @@ local = true
     fn list_shows_slot_caps_or_says_none_are_set() {
         let (_d, p) =
             cfg_file("[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n");
-        let mut o = opts("mini", "");
+        let mut o = opts("mhost", "");
         o.status_url = None;
         o.local = true;
         add(&p, o, &|_| panic!("local worker is not fetched")).unwrap();
@@ -849,7 +849,7 @@ local = true
         let rows = list(
             &cfg,
             &|w| match w.name.as_str() {
-                "mini" => Ok(good()),
+                "mhost" => Ok(good()),
                 "m1" => Ok(up(json!({"mode": "worker", "version": version}))),
                 "m2" => Ok(up(json!({"mode": "worker", "version": "0123456789ab",
                     "error": "GET https://hub/shared-config: timed out"}))),
@@ -875,7 +875,7 @@ local = true
                 .unwrap_or_else(|| panic!("no {name} line in {t}"))
                 .to_string()
         };
-        assert!(line("mini").ends_with(" config local"), "{t}");
+        assert!(line("mhost").ends_with(" config local"), "{t}");
         assert!(line("m1").ends_with(" config in sync"), "{t}");
         assert!(
             line("m2").ends_with(&format!(
