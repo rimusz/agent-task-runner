@@ -99,6 +99,26 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// The clone dir and every directory from `_src` down to it are real
+/// directories (no symlink anywhere from the worktree root), and an
+/// existing `.git` is a real directory inside it, not a link or a
+/// `gitdir:` file pointing at another repo (#381 review).
+fn clone_path_ok(dir: &Path) -> Result<()> {
+    // `<worktree_root>/_src/assistant-brain`: check from the worktree root.
+    let root = dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("/"));
+    crate::util::trusted_dir(root, dir)?;
+    let git_dir = dir.join(".git");
+    if let Ok(meta) = std::fs::symlink_metadata(&git_dir) {
+        if !meta.file_type().is_dir() {
+            bail!("the shared brain clone's .git is not a plain directory");
+        }
+    }
+    Ok(())
+}
+
 /// Clone or pull now (blocking). Returns the short commit.
 pub fn sync(b: &SharedBrain) -> Result<String> {
     if !b.enabled() {
@@ -111,9 +131,7 @@ pub fn sync(b: &SharedBrain) -> Result<String> {
     let dir = &b.dir;
     // Never run git in (or reset, clean) a checkout the clone dir was
     // swapped for (#381 review).
-    if crate::util::is_symlink(dir) {
-        bail!("the shared brain clone dir is a symlink: {}", dir.display());
-    }
+    clone_path_ok(dir)?;
     let source = crate::config::expand_path(&b.source)
         .to_string_lossy()
         .to_string();
@@ -244,7 +262,9 @@ fn start_sync(cfg: &Config, due: Due) -> bool {
 fn brain_files(b: &SharedBrain) -> Vec<PathBuf> {
     let base = plain_dir(b).unwrap_or_else(|| b.dir.clone());
     let root = root(b);
-    if crate::util::refuse_symlinks_below(&base, &root).is_err() {
+    if (plain_dir(b).is_none() && clone_path_ok(&b.dir).is_err())
+        || crate::util::refuse_symlinks_below(&base, &root).is_err()
+    {
         tracing::warn!("shared brain subdir is a symlink; not read");
         return Vec::new();
     }
@@ -320,8 +340,11 @@ pub fn status_text(cfg: &Config) -> String {
     let sha = if plain_dir(b).is_some() {
         "local folder".to_string()
     } else {
-        git(Some(&b.dir), &["rev-parse", "--short", "HEAD"])
-            .unwrap_or_else(|_| "not cloned yet".into())
+        match clone_path_ok(&b.dir) {
+            Ok(()) => git(Some(&b.dir), &["rev-parse", "--short", "HEAD"])
+                .unwrap_or_else(|_| "not cloned yet".into()),
+            Err(e) => format!("not used: {e:#}"),
+        }
     };
     let files = brain_files(b).len();
     let mut out = format!(
@@ -419,9 +442,11 @@ pub fn note(cfg: &Config, file: &str, text: &str) -> Result<String, String> {
             "noted in the shared brain ({rel}) and pushed: {text}"
         )),
         Err(e) => {
-            let _ = git(Some(&b.dir), &["fetch", "--quiet", "origin", &b.branch]);
-            let _ = git(Some(&b.dir), &["reset", "--quiet", "--hard", "FETCH_HEAD"]);
-            let _ = git(Some(&b.dir), &["clean", "-fdq"]);
+            if clone_path_ok(&b.dir).is_ok() {
+                let _ = git(Some(&b.dir), &["fetch", "--quiet", "origin", &b.branch]);
+                let _ = git(Some(&b.dir), &["reset", "--quiet", "--hard", "FETCH_HEAD"]);
+                let _ = git(Some(&b.dir), &["clean", "-fdq"]);
+            }
             Err(format!(
                 "not saved to the shared brain: {}",
                 clean_error(&b.source, &format!("{e:#}"))
