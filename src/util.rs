@@ -471,8 +471,28 @@ pub fn pid_path(cfg: &Config) -> PathBuf {
         .join("atr.pid")
 }
 
+/// The pid file of the daemon that owns the config at `config_path`. A hub
+/// config (`hub.toml`) has its own file, `atr-hub.pid`, so a host that runs a
+/// hub and a worker never signals the wrong one, whatever their `state_db`s
+/// are (#425).
+pub fn pid_path_for(cfg: &Config, config_path: &Path) -> PathBuf {
+    if crate::service::is_hub_config_path(config_path) {
+        pid_path(cfg).with_file_name("atr-hub.pid")
+    } else {
+        pid_path(cfg)
+    }
+}
+
 pub fn write_pid(cfg: &Config) -> Result<()> {
-    let path = pid_path(cfg);
+    write_pid_to(cfg, &pid_path(cfg))
+}
+
+/// `write_pid` for the daemon running on `config_path`.
+pub fn write_pid_for(cfg: &Config, config_path: &Path) -> Result<()> {
+    write_pid_to(cfg, &pid_path_for(cfg, config_path))
+}
+
+fn write_pid_to(_cfg: &Config, path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).ok();
     }
@@ -482,7 +502,7 @@ pub fn write_pid(cfg: &Config) -> Result<()> {
         "owner start token must be whitespace-free: {:?}",
         owner.started
     );
-    fs::write(&path, format!("{} {}\n", owner.pid, owner.started))
+    fs::write(path, format!("{} {}\n", owner.pid, owner.started))
         .with_context(|| format!("write {}", path.display()))
 }
 
@@ -517,7 +537,11 @@ pub fn parse_pidfile(text: &str) -> Option<(i64, Option<&str>)> {
 
 /// True when the serve pidfile names a still-live process (pid + start token).
 pub fn pidfile_owner_alive(cfg: &Config) -> bool {
-    let text = match fs::read_to_string(pid_path(cfg)) {
+    pid_file_owner_alive(&pid_path(cfg))
+}
+
+fn pid_file_owner_alive(path: &Path) -> bool {
+    let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return false,
     };
@@ -529,10 +553,24 @@ pub fn pidfile_owner_alive(cfg: &Config) -> bool {
 }
 
 pub fn sighup_daemon(cfg: &Config) -> Result<()> {
-    let Some(pid) = read_pid(cfg) else {
+    sighup_pid_file(&pid_path(cfg))
+}
+
+/// SIGHUP the daemon that owns the config at `config_path`: the hub for
+/// `hub.toml`, the worker otherwise (#425).
+pub fn sighup_daemon_for(cfg: &Config, config_path: &Path) -> Result<()> {
+    sighup_pid_file(&pid_path_for(cfg, config_path))
+}
+
+fn sighup_pid_file(path: &Path) -> Result<()> {
+    let pid = fs::read_to_string(path)
+        .ok()
+        .and_then(|t| parse_pidfile(&t).filter(|(p, _)| *p > 0).map(|(p, _)| p))
+        .and_then(|p| i32::try_from(p).ok());
+    let Some(pid) = pid else {
         bail!("daemon pid file not found; is atr serve running?");
     };
-    if !pidfile_owner_alive(cfg) {
+    if !pid_file_owner_alive(path) {
         bail!("daemon pid {pid} is not alive or start token mismatched");
     }
     send_sighup(pid)
@@ -884,6 +922,40 @@ mod tests {
                 .contains(&me),
             "the stub must have taken the signal"
         );
+    }
+
+    /// #425: a host that runs a hub and a worker: an edit of hub.toml signals
+    /// the hub's pid file, never the worker's, even with one shared state dir.
+    #[test]
+    fn sighup_for_hub_toml_goes_to_the_hub_pid_not_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            "repo_path = \"{root}\"\nstate_db = \"{root}/state.db\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            root = dir.path().display()
+        ))
+        .unwrap();
+        let hub_toml = dir.path().join("hub.toml");
+        let worker_toml = dir.path().join("config.toml");
+        assert_ne!(
+            pid_path_for(&cfg, &hub_toml),
+            pid_path_for(&cfg, &worker_toml)
+        );
+        // The worker's pid file exists and is live; the hub's does not.
+        write_pid_for(&cfg, &worker_toml).unwrap();
+        assert!(sighup_daemon_for(&cfg, &hub_toml).is_err());
+        write_pid_for(&cfg, &hub_toml).unwrap();
+        let me = std::process::id() as i32;
+        SIGHUPS_NOT_SENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        sighup_daemon_for(&cfg, &hub_toml).unwrap();
+        assert!(SIGHUPS_NOT_SENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&me));
+        assert!(dir.path().join("atr-hub.pid").exists());
+        assert!(dir.path().join("atr.pid").exists());
     }
 
     /// #229: with the real `HOME`, a test that leaves `state_db` (or any

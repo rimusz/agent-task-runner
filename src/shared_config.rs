@@ -1165,7 +1165,7 @@ pub fn pull_cli(path: &Path) -> Result<String> {
             from.as_deref().unwrap_or("nothing")
         ),
     };
-    match crate::util::sighup_daemon(&cfg) {
+    match crate::util::sighup_daemon_for(&cfg, path) {
         Ok(()) => out.push_str("sent SIGHUP to atr serve; the new lists are active\n"),
         Err(e) => out.push_str(&format!(
             "atr serve was not signalled ({e}); it applies the lists at its next start or poll\n"

@@ -261,7 +261,7 @@ pub fn validate(token: &str, repos: &[String]) -> (String, bool) {
 
 fn reload(config_path: &Path) -> String {
     match crate::config::load_config(config_path) {
-        Ok(cfg) => match crate::util::sighup_daemon(&cfg) {
+        Ok(cfg) => match crate::util::sighup_daemon_for(&cfg, config_path) {
             Ok(()) => "sent SIGHUP to atr serve (config reloaded)".into(),
             Err(e) => format!("serve not signalled ({e})"),
         },

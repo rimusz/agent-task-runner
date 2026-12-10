@@ -1,5 +1,5 @@
 use crate::config::default_atr_dir;
-use crate::util::sighup_daemon;
+use crate::util::sighup_daemon_for;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use std::fs;
@@ -253,7 +253,7 @@ pub fn apply_setup(
     write_telegram_table(config_path, true, &[chat_id])?;
     send_test_message(token, chat_id, &base)?;
     if let Ok(cfg) = crate::config::load_config(config_path) {
-        match sighup_daemon(&cfg) {
+        match sighup_daemon_for(&cfg, config_path) {
             Ok(()) => {
                 if announce {
                     println!("sent SIGHUP to atr serve");
