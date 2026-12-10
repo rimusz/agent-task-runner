@@ -384,6 +384,7 @@ impl Actions for RealActions {
     }
 
     fn wake(&self, agent: &str, message: &str, urgent: bool) -> Result<()> {
+        // An empty agent is an error here too (`no tincan agent to wake`).
         crate::tincan::send_message(&self.cfg, agent, message, urgent)
     }
 

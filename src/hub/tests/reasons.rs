@@ -86,7 +86,7 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
     r.st.set("m1", Some(idle("m1", true, false)));
     let mut rhost = idle("rhost", true, true);
     rhost["repos"] = json!([
-        {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": "atr:rhost"},
+        {"name": "app-repo", "enabled": true, "mode": "direct", "github": REPO, "label": "atr:rhost"},
     ]);
     r.st.set("rhost", Some(rhost));
     r.gh.issue(REPO, 399, &["atr:go"]);
@@ -97,10 +97,10 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
     // Nobody has Android, so waiting ends nothing: it starts "no worker can
     // take it", which is what puts the issue in the dashboard's top line.
     assert_eq!(
-        recorded(&r, "acme/nixer-app#399"),
+        recorded(&r, "acme/app-repo#399"),
         "no worker can take it (mhost: needs android, this worker has none; \
          m1: needs android, this worker has none; \
-         rhost: draining (does not watch atr:rhost:ios or atr:rhost:android on acme/nixer-app))"
+         rhost: draining (does not watch atr:rhost:ios or atr:rhost:android on acme/app-repo))"
     );
     // `atr status` prints the same line, beside workers it shows as free.
     let memo = r.memo.status_json();
@@ -111,7 +111,7 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
     );
     assert!(
         lines.iter().any(|l| l.starts_with(
-            "hub waiting: acme/nixer-app#399 — no worker can take it (mhost: needs android, this worker has none; "
+            "hub waiting: acme/app-repo#399 — no worker can take it (mhost: needs android, this worker has none; "
         )),
         "{lines:?}"
     );
@@ -149,10 +149,10 @@ fn a_worker_not_allowed_for_the_class_closes_the_line() {
     r.gh.issue(REPO, 7, &["atr:go"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert_eq!(
-        recorded(&r, "acme/nixer-app#7"),
+        recorded(&r, "acme/app-repo#7"),
         "no worker can take it (mhost: needs android, this worker has none; \
          m1: needs ios and android, this worker has neither; \
-         not allowed for acme/nixer-app proof: rhost)"
+         not allowed for acme/app-repo proof: rhost)"
     );
 }
 
@@ -166,7 +166,7 @@ fn a_lane_label_that_is_not_watched_is_named() {
         "mhost",
         Some(fleet_status(
             "mhost",
-            vec![cli_task("nixer-app-5-ios", "nixer-app", "running", "")],
+            vec![cli_task("app-repo-5-ios", "app-repo", "running", "")],
         )),
     );
     let mut m1 = idle("m1", true, true);
@@ -176,10 +176,10 @@ fn a_lane_label_that_is_not_watched_is_named() {
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     // It ends by itself: mhost has Android and is only busy.
     assert_eq!(
-        recorded(&r, "acme/nixer-app#8"),
+        recorded(&r, "acme/app-repo#8"),
         "no worker under limits (mhost: busy (proof lane); \
-         m1: does not watch atr:m1:android on acme/nixer-app; \
-         rhost: has no [[repo]] for acme/nixer-app)"
+         m1: does not watch atr:m1:android on acme/app-repo; \
+         rhost: has no [[repo]] for acme/app-repo)"
     );
     // A coding issue of a repo whose label the worker does not watch.
     r.gh.issue(ATR_REPO, 9, &["atr:code"]);
@@ -382,15 +382,15 @@ fn busy_is_the_reason_only_for_work_it_keeps_out() {
 /// anyway follows in brackets. A state that passes still gives way (#253).
 #[test]
 fn a_draining_worker_reads_draining_also_for_a_repo_it_does_not_watch() {
-    let gap = || "does not watch atr:rhost on acme/nixer-app".to_string();
+    let gap = || "does not watch atr:rhost on acme/app-repo".to_string();
     let blocked = |why: &str| Avail::Blocked(why.into());
     assert_eq!(
         placement::with_gap(&blocked("draining"), gap()),
-        "draining (does not watch atr:rhost on acme/nixer-app)"
+        "draining (does not watch atr:rhost on acme/app-repo)"
     );
     assert_eq!(
         placement::with_gap(&blocked("disabled"), gap()),
-        "disabled (does not watch atr:rhost on acme/nixer-app)"
+        "disabled (does not watch atr:rhost on acme/app-repo)"
     );
     for passing in ["GitHub intake off", "projected load 1.10/core > 0.85"] {
         assert_eq!(placement::with_gap(&blocked(passing), gap()), gap());

@@ -22,13 +22,41 @@ pub const DEFAULT_RULES: &[&str] = &[
     "git push --delete",
     "git branch -D main",
     "git branch -D develop",
-    "git branch -D rimas-develop",
     "sudo",
 ];
 
+/// Branches `git branch -D` never deletes, before `[telegram.deny]
+/// protected_branches`.
+pub const BASE_PROTECTED_BRANCHES: &[&str] = &["main", "develop"];
+
+/// Check `[telegram.deny] protected_branches`: trimmed, no empties, and only
+/// characters that are safe inside the shim's `case` pattern.
+pub fn protected_branches_of(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for b in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !b
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            anyhow::bail!(
+                "[telegram.deny] protected_branches: {b:?} may hold only letters, digits, '.', '_', '-' and '/'"
+            );
+        }
+        if !BASE_PROTECTED_BRANCHES.contains(&b) && !out.iter().any(|o| o == b) {
+            out.push(b.to_string());
+        }
+    }
+    Ok(out)
+}
+
 pub fn effective_rules(deny: &TelegramDeny) -> Vec<String> {
     if deny.rules.is_empty() {
-        DEFAULT_RULES.iter().map(|s| (*s).to_string()).collect()
+        let mut rules: Vec<String> = DEFAULT_RULES.iter().map(|s| (*s).to_string()).collect();
+        let at = rules.len() - 1;
+        for (i, b) in deny.protected_branches.iter().enumerate() {
+            rules.insert(at + i, format!("git branch -D {b}"));
+        }
+        rules
     } else {
         deny.rules.clone()
     }
@@ -129,17 +157,25 @@ pub fn wrapper_dir(state_db: &Path) -> PathBuf {
         .join("deny-bin")
 }
 
-pub fn ensure_wrapper_dir(state_db: &Path) -> Result<PathBuf> {
+pub fn ensure_wrapper_dir(state_db: &Path, protected: &[String]) -> Result<PathBuf> {
     let dir = wrapper_dir(state_db);
-    write_wrappers(&dir)?;
+    write_wrappers(&dir, protected)?;
     Ok(dir)
 }
 
 /// Write `git` / `rm` / `launchctl` / `sudo` shims that refuse the default
-/// patterns, then exec the real binary found later on PATH.
-pub fn write_wrappers(dir: &Path) -> Result<()> {
+/// patterns, then exec the real binary found later on PATH. `protected` are
+/// the extra branch names `git branch -D` refuses (already checked by
+/// `protected_branches_of`).
+pub fn write_wrappers(dir: &Path, protected: &[String]) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    write_shim(dir, "git", GIT_SHIM)?;
+    let branches: Vec<&str> = BASE_PROTECTED_BRANCHES
+        .iter()
+        .copied()
+        .chain(protected.iter().map(String::as_str))
+        .collect();
+    let git = GIT_SHIM.replace("__PROTECTED_BRANCHES__", &branches.join("|"));
+    write_shim(dir, "git", &git)?;
     write_shim(dir, "rm", RM_SHIM)?;
     write_shim(dir, "launchctl", LAUNCHCTL_SHIM)?;
     write_shim(dir, "sudo", SUDO_SHIM)?;
@@ -201,7 +237,7 @@ if [ "$delete" = 1 ]; then
 fi
 if [ "$branch_d" = 1 ]; then
   case "$branch" in
-    main|develop|rimas-develop)
+    __PROTECTED_BRANCHES__)
       echo "atr deny: git branch -D $branch is blocked (Telegram/host)." >&2
       exit 1
       ;;
@@ -356,7 +392,7 @@ mod tests {
     #[test]
     fn wrapper_scripts_refuse_patterns() {
         let dir = tempfile::tempdir().unwrap();
-        write_wrappers(dir.path()).unwrap();
+        write_wrappers(dir.path(), &["release-x".to_string()]).unwrap();
         for name in ["git", "rm", "launchctl", "sudo"] {
             let p = dir.path().join(name);
             assert!(p.exists(), "{name}");
@@ -365,7 +401,8 @@ mod tests {
         }
         let git = fs::read_to_string(dir.path().join("git")).unwrap();
         assert!(git.contains("git push --force"));
-        assert!(git.contains("rimas-develop"));
+        assert!(git.contains("main|develop|release-x)"), "{git}");
+        assert!(!git.contains("__PROTECTED_BRANCHES__"));
         let out = std::process::Command::new(dir.path().join("sudo"))
             .output()
             .unwrap();
@@ -440,8 +477,26 @@ cli = "/bin/true"
         let rules = effective_rules(&TelegramDeny {
             rules: Vec::new(),
             wrapper: false,
+            protected_branches: Vec::new(),
         });
         assert!(rules.iter().any(|r| r == "sudo"));
-        assert!(rules.iter().any(|r| r.contains("rimas-develop")));
+        assert!(rules.iter().any(|r| r == "git branch -D develop"));
+        let with = effective_rules(&TelegramDeny {
+            rules: Vec::new(),
+            wrapper: false,
+            protected_branches: vec!["release-x".into()],
+        });
+        assert!(with.iter().any(|r| r == "git branch -D release-x"));
+        assert_eq!(with.last().map(String::as_str), Some("sudo"));
+    }
+
+    #[test]
+    fn protected_branches_are_checked() {
+        assert_eq!(
+            protected_branches_of(&[" main ".into(), "team/dev".into(), "".into()]).unwrap(),
+            vec!["team/dev".to_string()]
+        );
+        assert!(protected_branches_of(&["a;b".into()]).is_err());
+        assert!(protected_branches_of(&["a b".into()]).is_err());
     }
 }

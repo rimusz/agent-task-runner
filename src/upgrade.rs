@@ -1409,11 +1409,11 @@ mod tests {
         let base = serve(routes);
         let mut env = env_in(dir.path(), base);
         env.gate = Some(Box::new(|| {
-            bail!("worker is not idle: 1 queued (nixer-app-12)")
+            bail!("worker is not idle: 1 queued (app-repo-12)")
         }));
         let err = upgrade_with(None, false, &write_cfg(dir.path()), &env).unwrap_err();
         assert!(
-            format!("{err:#}").contains("1 queued (nixer-app-12)"),
+            format!("{err:#}").contains("1 queued (app-repo-12)"),
             "{err:#}"
         );
         assert_eq!(fs::read(&env.bin).unwrap(), b"OLD-BINARY");

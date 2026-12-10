@@ -95,7 +95,7 @@ name = "app"
 path = "{{dir}}"
 github = "acme/app"
 label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
-notify_agent = "nixer"
+notify_agent = "app-team"
 "#
     )
 }
@@ -226,7 +226,7 @@ async fn a_worker_follows_the_hub_and_the_hub_flags_it_while_it_differs() {
         ]
     );
     let wc = cfg(&worker);
-    assert_eq!(wc.repos[0].notify_agent, "nixer");
+    assert_eq!(wc.repos[0].notify_agent, "app-team");
     assert_eq!(
         wc.repos[0].label, "atr:m1,atr:m1:ios,atr:m1:android",
         "this worker's labels come from the hub's [[worker]] m1"

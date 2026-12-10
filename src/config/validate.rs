@@ -185,6 +185,7 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawVerify>(),
         introspect::fields::<RawVerifyRepo>(),
         introspect::fields::<RawChecklist>(),
+        introspect::fields::<RawProof>(),
         introspect::fields::<RawLessons>(),
         introspect::fields::<RawSwarmAwareness>(),
         introspect::fields::<crate::shared_config::RawSharedConfig>(),

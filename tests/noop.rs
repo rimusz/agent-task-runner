@@ -243,7 +243,7 @@ async fn check_only_pr_tip_checkout_with_no_edits_is_checked() {
     let sha8 = &pr_sha[..8];
     assert!(git(&["checkout", "-q", "main"]).status.success());
 
-    let key = format!("nixer-app-400-{sha8}-android");
+    let key = format!("app-repo-400-{sha8}-android");
     let repo = h.repo.display().to_string();
     h.shared
         .submit_with(

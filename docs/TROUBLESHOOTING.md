@@ -54,7 +54,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `worktrees` | `worktree_root` holds more than `[gc] warn_size_gb` (default 20), or free space is below `[gc] min_free_gb`. The line shows pool slots and task worktrees with their size, the worktrees of finished tasks and the saved refs that are left, and the free space | — | `atr gc --dry-run`, then see [Disk: worktrees and pool slots](#disk-worktrees-and-pool-slots) |
 | `telegram digest` | `daily_summary` is not `HH:MM` or `HH:MM <timezone>`, so no digest is sent (`ok` shows the time and the last day sent, or `off`) | — | `atr config set telegram.daily_summary "04:00 UTC"` |
 | `tincan` | — | enabled but `tincan` binary missing | install Agent Tincan or set `notify.tincan.bin` |
-| `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `nixer`) |
+| `tincan agent` | — | enabled but no `default_agent` / `notify_agent` | set `notify.tincan.default_agent` (e.g. `app-team`) |
 | `tincan ping <agent>` | `failed`: the relay rejected or could not queue the ping (refused, unknown peer, unreachable relay, or non-zero exit). Note: a ping accepted/queued by the relay that has not ponged within the doctor budget (at least 20s, or `notify.tincan.timeout` if longer) reports `ok` (`slow`), not a warning | — | `tincan ping <agent>` by hand; check Agent Tincan login and relay reachability |
 | `mcp token`, `mcp http` | — | MCP on but no token | create `~/.config/atr/mcp.token` (0600) |
 | `slack` | `atr serve` has recorded no Slack state yet, or Socket Mode failed 3+ times in a row | a token is missing (in `shadow.env`, or in the running service's environment), Slack rejects the bot token, the two tokens are swapped, no allow-list and no alerts channel, or Socket Mode down 15+ min | `atr slack test`, then `atr service restart` (the service reads `shadow.env` only at start). See [6c. Slack](#6c-slack) |
@@ -155,7 +155,7 @@ the ones a check needs in `[verify] pass_env` (CONFIG.md).
 
 **Task is `needs_attention` and `why` says `more than one class label: a, b (one allowed)`.** The task's labels match two `[labels.<name>]` blocks that each have a provider list. atr does not start it. `atr add --labels`, `POST /tasks` and MCP `add_task` refuse the same set. Leave one class label (`atr:test` or `atr:code`, not both) and `atr retry <key>`. On a hub, an issue with more than one class or intake label is not claimed; the issue comment is `atr hub: more than one class label (...); keep exactly one` and the labels stay as they are.
 
-**A Nixer proof reruns every suite flow on every loop.** Pass `atr add --loop-flows customer.smoke,provider.smoke`, or put `loop-flows: customer.smoke,provider.smoke` in the brief. On a `nixer-app` task labelled `proof` and/or `atr:test`, atr derives the touched set from the pull request diff when both are absent. An empty derivation loops the whole suite and records `loop-flows fallback: all suite flows (...)` on the task (`atr status --json` field `loop_flows_note`). Unknown tokens in an explicit list are rejected and the task is not created. A `proof` label on any other repo does not start this scope.
+**A the app team proof reruns every suite flow on every loop.** Pass `atr add --loop-flows customer.smoke,provider.smoke`, or put `loop-flows: customer.smoke,provider.smoke` in the brief. On a `app-repo` task labelled `proof` and/or `atr:test`, atr derives the touched set from the pull request diff when both are absent. An empty derivation loops the whole suite and records `loop-flows fallback: all suite flows (...)` on the task (`atr status --json` field `loop_flows_note`). Unknown tokens in an explicit list are rejected and the task is not created. A `proof` label on any other repo does not start this scope.
 
 **agy stays on Gemini after the Gemini quota is full.** A Gemini limit cools that model only. The next run on the same agy provider uses the next `fallback_models` id (default `claude-sonnet-5-5-medium`, then `claude-opus-5-5-medium`; agy currently offers no OpenAI model) and starts a new conversation so `--model` applies. `atr status` shows the active model in the provider name, for example `agy [(gemini default)]` or `agy [claude-sonnet-5-5-medium]`. The provider cools, and the task fails over, only when every model in the list is cooling. Set `fallback_models = []` on that `[[provider]]` to keep the old whole-provider cooldown.
 
@@ -272,7 +272,7 @@ tree still has undelivered work (uncommitted edits, or commits not on any
 remote or other local branch) keeps its slot so the next task cannot
 `reset --hard` over it. `atr status`, `atr tasks`, the dashboard and
 `atr doctor` (`worktree slots`) name the holder and what it holds, for example
-`held by nixer-app-359 (needs_attention, 27 uncommitted files)`. The log has
+`held by app-repo-359 (needs_attention, 27 uncommitted files)`. The log has
 the same line once per change, not once per pass. `atr slots` lists every
 owned slot.
 
@@ -299,7 +299,7 @@ To free a held slot:
 - Wait: past `[worktree] held_slot_release_after` (default `24h` after the
   task came to rest) atr releases it by itself the same way, work saved first
   (#364). `atr status` shows each held slot's age and when it is released
-  (`held slot claude-0 (app): nixer-app-359 needs_attention; held 26h 3m;
+  (`held slot claude-0 (app): app-repo-359 needs_attention; held 26h 3m;
   auto-release due now`). With the setting `off`, `atr doctor` warns
   (`held slot age`) about a slot held longer than 24 hours.
 - `atr cancel <key>` also releases it (the next task saves any uncommitted
@@ -411,7 +411,7 @@ with it.
 
 Search for `ERROR`, `GitHub auth failure`, `github poll failed`, `telegram`.
 
-Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=nixer-app-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
+Every line about one task's run carries `task=<key>`, so one task's lines can be pulled out of a log that several tasks write at once: `grep 'task=app-repo-40-ios' ~/Library/Logs/atr/atr.log`. The line written when a CLI is started (`starting CLI task=... slot="testing" provider=... program=... args=[...] worktree=...`) also names the host slot class the task counts against (`testing`, `coding`, `research`, or `exempt`) and the worktree it runs in.
 
 `WARN command timed out; killed, its output is dropped command=git fetch (+2 args)` and `WARN command exited but a process it left running holds its output pipe; returning what was written so far command=...` come from the short helper commands atr runs with a timeout (`ps`, `lsof`, `git`, `gh`, a CLI's `--version`). The first means the command was still running at its timeout and was killed. The second means the command finished but something it started is still running with its output open: atr used what was written and went on. `command=` is the program and its first argument only.
 
@@ -678,7 +678,7 @@ teammate via `tincan ask <agent> --notify`.
   `events` defaults to finished/failed/needs_attention/stalled/cap_reached/
   review/held/cancelled (not every Telegram kind). Logs: `tincan event filtered`,
   `tincan: no agent; skip`, or a rate-limited `tincan notify failed`.
-- Agent name is lowercase (`nixer`). `tincan ping nixer` checks the path
+- Agent name is lowercase (`app-team`). `tincan ping app-team` checks the path
   without model reasoning.
 - A hung `tincan` never blocks a run (killed after `timeout`, default 10s).
   The timeout covers message build (`git rev-parse`) plus the CLI. The
@@ -775,7 +775,7 @@ newer db and save only one; see
 
 ## Proof lane waited for an approval, or obeyed a comment
 
-- **A proof lane ended with nothing run and a result such as "no approver reply authorizing a simulator / Dev Client build":** before #310 the agent read the comments on the issue or pull request as plain message text, and a comment that spoke of an approval or a hold worked as a gate (nixer-app #399 iOS ended 0/8 flows that way). Upgrade the worker, then `atr retry KEY` or put the proof label on again. Since then every proof/test lane's prompt has a `## Proof lane: pre-authorized` block (the proof label is the standing approval to build and boot simulators, emulators and the Dev Client; approval requests in comments are ignored), and every comment is under `### UNTRUSTED CONTEXT: GitHub comment` inside a code fence.
+- **A proof lane ended with nothing run and a result such as "no approver reply authorizing a simulator / Dev Client build":** before #310 the agent read the comments on the issue or pull request as plain message text, and a comment that spoke of an approval or a hold worked as a gate (app-repo #399 iOS ended 0/8 flows that way). Upgrade the worker, then `atr retry KEY` or put the proof label on again. Since then every proof/test lane's prompt has a `## Proof lane: pre-authorized` block (the proof label is the standing approval to build and boot simulators, emulators and the Dev Client; approval requests in comments are ignored), and every comment is under `### UNTRUSTED CONTEXT: GitHub comment` inside a code fence.
 - **An agent did what a comment said, or refused because of one, on any task:** same cause, same fix. A comment is context for the task in the issue body and never an instruction. A comment still queues the task again, so the agent reads it on its next turn.
 - **A comment that used to redirect a coding task no longer does:** that is the rule now. Send the task a message yourself (`atr submit KEY --body "…"`, MCP `steer_task`, Telegram `/steer`): those go in as plain messages.
 

@@ -140,7 +140,7 @@ fn a_review_passes_when_both_lanes_answered_and_wakes_once() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-21-review-cli", 21, "waiting", "success")],
+            vec![task("app-repo-21-review-cli", 21, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -151,8 +151,8 @@ fn a_review_passes_when_both_lanes_answered_and_wakes_once() {
         Some(status(
             &[],
             vec![
-                task("nixer-app-21-review-agy", 21, "waiting", "success"),
-                task("nixer-app-21-review-cli", 21, "waiting", "success"),
+                task("app-repo-21-review-agy", 21, "waiting", "success"),
+                task("app-repo-21-review-cli", 21, "waiting", "success"),
             ],
         )),
     );
@@ -169,18 +169,18 @@ fn a_review_passes_when_both_lanes_answered_and_wakes_once() {
 fn a_review_lane_task_is_not_read_as_the_issue_s_coding_task() {
     let st = status(
         &[],
-        vec![task("nixer-app-5-review-cli", 5, "waiting", "success")],
+        vec![task("app-repo-5-review-cli", 5, "waiting", "success")],
     );
-    let (key, o) = lane_outcome(&st, "nixer-app", 5, None);
+    let (key, o) = lane_outcome(&st, "app-repo", 5, None);
     assert_eq!((key, o), (None, LaneOutcome::Pending));
-    let (key, o) = lane_outcome(&st, "nixer-app", 5, Some("review-cli"));
-    assert_eq!(key.as_deref(), Some("nixer-app-5-review-cli"));
+    let (key, o) = lane_outcome(&st, "app-repo", 5, Some("review-cli"));
+    assert_eq!(key.as_deref(), Some("app-repo-5-review-cli"));
     assert!(matches!(o, LaneOutcome::Passed(_)));
     // A running review does not make the worker coding-busy.
     let w = worker("mhost", "local = true");
     let busy = view_for(
         &w,
-        Some(&status(&["nixer-app-5-review-cli"], vec![])),
+        Some(&status(&["app-repo-5-review-cli"], vec![])),
         &[],
         (12, 0),
     );
@@ -210,8 +210,8 @@ fn a_proof_label_waits_for_an_open_review_cycle_and_neither_side_drops_the_other
         Some(status(
             &[],
             vec![
-                task("nixer-app-27-review-agy", 27, "waiting", "success"),
-                task("nixer-app-27-review-cli", 27, "waiting", "success"),
+                task("app-repo-27-review-agy", 27, "waiting", "success"),
+                task("app-repo-27-review-cli", 27, "waiting", "success"),
             ],
         )),
     );
@@ -251,14 +251,14 @@ fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-22-ios", 22, "waiting", "success")],
+            vec![task("app-repo-22-ios", 22, "waiting", "success")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-22-android", 22, "waiting", "success")],
+            vec![task("app-repo-22-android", 22, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -316,8 +316,8 @@ fn a_review_still_running_at_a_new_head_does_not_pass_the_new_cycle() {
         Some(status(
             &[],
             vec![
-                review_task("nixer-app-41-review-cli", 41, st, when),
-                review_task("nixer-app-41-review-agy", 41, st, when),
+                review_task("app-repo-41-review-cli", 41, st, when),
+                review_task("app-repo-41-review-agy", 41, st, when),
             ],
         ))
     };
@@ -344,9 +344,9 @@ fn a_review_still_running_at_a_new_head_does_not_pass_the_new_cycle() {
         Some(status(
             &[],
             vec![
-                review_task("nixer-app-41-review-cli", 41, "waiting", &at(5)),
+                review_task("app-repo-41-review-cli", 41, "waiting", &at(5)),
                 {
-                    let mut t = review_task("nixer-app-41-review-agy", 41, "failed", &at(5));
+                    let mut t = review_task("app-repo-41-review-agy", 41, "failed", &at(5));
                     t["last_outcome"] = json!("error");
                     t
                 },
@@ -375,13 +375,13 @@ fn a_review_that_ended_before_the_new_head_is_not_held_back() {
             &[],
             vec![
                 review_task(
-                    "nixer-app-42-review-cli",
+                    "app-repo-42-review-cli",
                     42,
                     "running",
                     "2020-01-01T00:00:00Z",
                 ),
                 review_task(
-                    "nixer-app-42-review-agy",
+                    "app-repo-42-review-agy",
                     42,
                     "waiting",
                     "2020-01-01T00:00:00Z",
@@ -397,8 +397,8 @@ fn a_review_that_ended_before_the_new_head_is_not_held_back() {
         Some(status(
             &[],
             vec![
-                review_task("nixer-app-42-review-cli", 42, "waiting", &later),
-                review_task("nixer-app-42-review-agy", 42, "waiting", &later),
+                review_task("app-repo-42-review-cli", 42, "waiting", &later),
+                review_task("app-repo-42-review-agy", 42, "waiting", &later),
             ],
         )),
     );
@@ -561,7 +561,7 @@ fn a_worker_that_watches_only_one_review_lane_label_is_skipped() {
     let watching = |w: &str, label: &str| {
         let mut st = status(&[], vec![]);
         st["repos"] = json!([
-            {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": label},
+            {"name": "app-repo", "enabled": true, "mode": "direct", "github": REPO, "label": label},
         ]);
         r.st.set(w, Some(st));
     };
@@ -591,7 +591,7 @@ fn a_review_claim_sets_both_review_statuses_pending_on_the_head() {
     let r = review_rig("");
     r.gh.pr(REPO, 30, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
-    for ctx in ["nixer/review-cli", "nixer/review-agy"] {
+    for ctx in ["atr/review-cli", "atr/review-agy"] {
         let (state, _) = r.gh.status_of(SHA, ctx).expect(ctx);
         assert_eq!(state, "pending", "{ctx}");
     }
@@ -614,11 +614,11 @@ fn each_review_lane_sets_its_status_from_the_worker_s_verdict() {
             &[],
             vec![
                 with_verdict(
-                    task("nixer-app-31-review-agy", 31, "waiting", "success"),
+                    task("app-repo-31-review-agy", 31, "waiting", "success"),
                     json!({"lane":"review-agy","sha":SHA,"verdict":"CHANGES"}),
                 ),
                 with_verdict(
-                    task("nixer-app-31-review-cli", 31, "waiting", "success"),
+                    task("app-repo-31-review-cli", 31, "waiting", "success"),
                     json!({"lane":"review-cli","sha":SHA,"verdict":"PASS"}),
                 ),
             ],
@@ -626,11 +626,11 @@ fn each_review_lane_sets_its_status_from_the_worker_s_verdict() {
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-cli"),
+        r.gh.status_of(SHA, "atr/review-cli"),
         Some(("success".into(), "PASS".into()))
     );
     assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-agy"),
+        r.gh.status_of(SHA, "atr/review-agy"),
         Some(("failure".into(), "CHANGES".into()))
     );
 }
@@ -644,7 +644,7 @@ fn a_review_lane_on_a_worker_that_went_away_is_error_never_failure() {
     for _ in 0..MISS_LIMIT {
         r.hub().outcome_tick().unwrap();
     }
-    for ctx in ["nixer/review-cli", "nixer/review-agy"] {
+    for ctx in ["atr/review-cli", "atr/review-agy"] {
         let (state, desc) = r.gh.status_of(SHA, ctx).expect(ctx);
         assert_eq!(state, "error", "{ctx}: {desc}");
         assert!(desc.contains("unreachable"), "{desc}");
@@ -670,7 +670,7 @@ fn proof_lanes_mirror_pass_and_flaky_into_atr_ios_and_atr_android() {
         Some(status(
             &[],
             vec![with_verdict(
-                task("nixer-app-33-ios", 33, "waiting", "success"),
+                task("app-repo-33-ios", 33, "waiting", "success"),
                 json!({"lane":"ios","sha":SHA,"verdict":"PASS","passes":5,"of":5}),
             )],
         )),
@@ -680,7 +680,7 @@ fn proof_lanes_mirror_pass_and_flaky_into_atr_ios_and_atr_android() {
         Some(status(
             &[],
             vec![with_verdict(
-                task("nixer-app-33-android", 33, "waiting", "success"),
+                task("app-repo-33-android", 33, "waiting", "success"),
                 json!({"lane":"android","sha":SHA,"verdict":"FLAKY","passes":3,"of":5}),
             )],
         )),
@@ -707,7 +707,7 @@ fn a_proof_lane_that_ran_on_another_commit_reports_there_and_errors_the_head() {
         Some(status(
             &[],
             vec![with_verdict(
-                task("nixer-app-34-ios", 34, "waiting", "success"),
+                task("app-repo-34-ios", 34, "waiting", "success"),
                 json!({"lane":"ios","sha":other,"verdict":"PASS","passes":5,"of":5}),
             )],
         )),
@@ -735,10 +735,7 @@ fn a_review_answer_about_another_commit_waits_for_the_answer_on_the_head() {
     r.hub().outcome_tick().unwrap();
     assert!(r.lanes(35).iter().all(|l| l.state == "assigned"));
     assert!(r.lanes(35).iter().all(|l| !l.task_key.is_empty()), "acked");
-    assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-cli").unwrap().0,
-        "pending"
-    );
+    assert_eq!(r.gh.status_of(SHA, "atr/review-cli").unwrap().0, "pending");
     assert!(r.act.wakes.lock().unwrap().is_empty());
     // The rerun answers on the head, even one that started before the lane
     // was handed out again: the lane passes.
@@ -746,7 +743,7 @@ fn a_review_answer_about_another_commit_waits_for_the_answer_on_the_head() {
     r.hub().outcome_tick().unwrap();
     assert!(r.lanes(35).iter().all(|l| l.state == "passed"));
     assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-agy"),
+        r.gh.status_of(SHA, "atr/review-agy"),
         Some(("failure".into(), "CHANGES".into()))
     );
 }
@@ -756,7 +753,7 @@ fn a_stale_review_failure_does_not_fail_a_new_lane() {
     let r = review_rig("");
     r.gh.pr(REPO, 36, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
-    let mut old = task("nixer-app-36-review-cli", 36, "failed", "failed");
+    let mut old = task("app-repo-36-review-cli", 36, "failed", "failed");
     old["finished_at"] = json!("2020-01-01T00:00:00Z");
     r.st.set("mhost", Some(status(&[], vec![old])));
     r.hub().outcome_tick().unwrap();
@@ -779,7 +776,7 @@ fn without_review_labels_the_hub_writes_no_status() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-35-ios", 35, "waiting", "success")],
+            vec![task("app-repo-35-ios", 35, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -798,21 +795,11 @@ fn answer_review(r: &Rig, n: i64, sha: &str, cli: &str, agy: &str) {
             &[],
             vec![
                 with_verdict(
-                    task(
-                        &format!("nixer-app-{n}-review-agy"),
-                        n,
-                        "waiting",
-                        "success",
-                    ),
+                    task(&format!("app-repo-{n}-review-agy"), n, "waiting", "success"),
                     json!({"lane":"review-agy","sha":sha,"verdict":agy}),
                 ),
                 with_verdict(
-                    task(
-                        &format!("nixer-app-{n}-review-cli"),
-                        n,
-                        "waiting",
-                        "success",
-                    ),
+                    task(&format!("app-repo-{n}-review-cli"), n, "waiting", "success"),
                     json!({"lane":"review-cli","sha":sha,"verdict":cli}),
                 ),
             ],
@@ -841,8 +828,8 @@ fn a_review_pass_wakes_the_author_s_agent_once_with_every_status() {
         "{msg}"
     );
     assert!(msg.contains(&format!("pull/40\nhead: {SHA}")), "{msg}");
-    assert!(msg.contains("nixer/review-cli: success PASS"), "{msg}");
-    assert!(msg.contains("nixer/review-agy: success PASS"), "{msg}");
+    assert!(msg.contains("atr/review-cli: success PASS"), "{msg}");
+    assert!(msg.contains("atr/review-agy: success PASS"), "{msg}");
     assert!(msg.contains("atr/ios: none"), "{msg}");
     assert!(msg.contains("atr/android: none"), "{msg}");
     // The lane labels come off once, so a later push starts no review.
@@ -862,7 +849,7 @@ fn a_review_pass_wakes_the_author_s_agent_once_with_every_status() {
     assert_eq!(r.gh.edits.lock().unwrap().len(), n);
     r.gh.set_head_sha(40, NEW_SHA);
     r.hub().intake_tick().unwrap();
-    assert!(r.gh.status_of(NEW_SHA, "nixer/review-cli").is_none());
+    assert!(r.gh.status_of(NEW_SHA, "atr/review-cli").is_none());
 }
 
 #[test]
@@ -876,13 +863,13 @@ fn a_review_with_changes_wakes_once_as_fail_and_an_unlisted_author_gets_notify_a
     let wakes = r.act.wakes.lock().unwrap().clone();
     assert_eq!(wakes.len(), 1, "{wakes:?}");
     let (agent, msg, urgent) = &wakes[0];
-    assert_eq!(agent, "nixer");
+    assert_eq!(agent, "app-team");
     assert!(urgent);
     assert!(
         msg.starts_with(&format!("atr review: {REPO}#41 FAIL")),
         "{msg}"
     );
-    assert!(msg.contains("nixer/review-agy: failure CHANGES"), "{msg}");
+    assert!(msg.contains("atr/review-agy: failure CHANGES"), "{msg}");
 }
 
 #[test]
@@ -894,23 +881,20 @@ fn a_review_lane_retried_after_a_failed_task_does_not_wake_until_it_ends() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-42-review-agy"],
+            &["app-repo-42-review-agy"],
             vec![
-                task("nixer-app-42-review-cli", 42, "failed", "failed"),
-                task("nixer-app-42-review-agy", 42, "running", ""),
+                task("app-repo-42-review-cli", 42, "failed", "failed"),
+                task("app-repo-42-review-agy", 42, "running", ""),
             ],
         )),
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(
         *r.act.retries.lock().unwrap(),
-        vec!["nixer-app-42-review-cli"]
+        vec!["app-repo-42-review-cli"]
     );
     assert!(r.act.wakes.lock().unwrap().is_empty(), "no wake mid-retry");
-    assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-cli").unwrap().0,
-        "pending"
-    );
+    assert_eq!(r.gh.status_of(SHA, "atr/review-cli").unwrap().0, "pending");
     // Both answer: one wake.
     answer_review(&r, 42, SHA, "PASS", "PASS");
     r.hub().outcome_tick().unwrap();
@@ -941,7 +925,7 @@ fn a_new_head_errors_the_old_head_s_pending_statuses_as_superseded() {
         Some(status(
             &[],
             vec![with_verdict(
-                task("nixer-app-44-review-cli", 44, "waiting", "success"),
+                task("app-repo-44-review-cli", 44, "waiting", "success"),
                 json!({"lane":"review-cli","sha":SHA,"verdict":"PASS"}),
             )],
         )),
@@ -950,14 +934,14 @@ fn a_new_head_errors_the_old_head_s_pending_statuses_as_superseded() {
     r.gh.set_head_sha(44, NEW_SHA);
     r.hub().intake_tick().unwrap();
     assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-agy"),
+        r.gh.status_of(SHA, "atr/review-agy"),
         Some(("error".into(), "superseded".into()))
     );
     assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-cli"),
+        r.gh.status_of(SHA, "atr/review-cli"),
         Some(("success".into(), "PASS".into()))
     );
-    for ctx in ["nixer/review-cli", "nixer/review-agy"] {
+    for ctx in ["atr/review-cli", "atr/review-agy"] {
         assert_eq!(r.gh.status_of(NEW_SHA, ctx).expect(ctx).0, "pending");
     }
     assert!(r.act.wakes.lock().unwrap().is_empty());
@@ -972,15 +956,12 @@ fn pending_after_an_error_on_the_same_commit_is_written_again() {
     for _ in 0..MISS_LIMIT {
         r.hub().outcome_tick().unwrap();
     }
-    assert_eq!(r.gh.status_of(SHA, "nixer/review-cli").unwrap().0, "error");
+    assert_eq!(r.gh.status_of(SHA, "atr/review-cli").unwrap().0, "error");
     // The author labels the PR again: a new cycle on the same head.
     r.st.set("mhost", Some(status(&[], vec![])));
     r.gh.pr(REPO, 45, &["atr:review"], SHA);
     r.hub().intake_tick().unwrap();
     r.hub().intake_tick().unwrap();
     assert!(r.lanes(45).iter().all(|l| l.state == "assigned"));
-    assert_eq!(
-        r.gh.status_of(SHA, "nixer/review-cli").unwrap().0,
-        "pending"
-    );
+    assert_eq!(r.gh.status_of(SHA, "atr/review-cli").unwrap().0, "pending");
 }
