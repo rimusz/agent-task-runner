@@ -807,7 +807,9 @@ async fn http_submit_uses_exit_contract_codes() {
             .unwrap()
             .into_json()
             .unwrap();
-    assert_eq!(month["savings"]["period"], "month");
+    // `month` left the shared choices (#403): it reads as 30 days.
+    assert_eq!(month["savings"]["period"], "30d");
+    assert_eq!(month["savings"]["label"], "last 30 days");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
