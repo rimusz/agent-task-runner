@@ -112,6 +112,11 @@ pub struct State {
     /// What the last check decided, in words, for `atr status`.
     #[serde(default)]
     pub note: String,
+    /// RFC 3339 of the hub answer that first gave this worker the slot. The
+    /// worker goes only when a later answer gives it again: a remembered
+    /// grant is never enough (the hub's lease lives in its memory).
+    #[serde(default)]
+    pub slot_seen: String,
 }
 
 pub fn load(db: &Db) -> State {
@@ -122,12 +127,33 @@ pub fn load(db: &Db) -> State {
         .unwrap_or_default()
 }
 
-fn save(db: &Db, st: &State) {
-    if let Ok(text) = serde_json::to_string(st) {
-        if let Err(e) = db.meta_set(META, &text) {
-            tracing::warn!("follow hub: state not saved: {e:#}");
-        }
+/// Change the stored [`State`] in one transaction: `f` sees what is stored
+/// now (the upgrade process writes the same row), and the row is written
+/// only when `f` changed it. Returns what `f` returned; `None` when the db
+/// could not be read or written.
+fn update<R>(db: &Db, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    let mut out = None;
+    let res = db.meta_update(META, |old| {
+        let mut st: State = old
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_default();
+        let before = st.clone();
+        out = Some(f(&mut st));
+        (st != before)
+            .then(|| serde_json::to_string(&st).ok())
+            .flatten()
+    });
+    if let Err(e) = res {
+        tracing::warn!("follow hub: state not saved: {e:#}");
+        return None;
     }
+    out
+}
+
+#[cfg(test)]
+fn save(db: &Db, st: &State) {
+    let st = st.clone();
+    update(db, move |s| *s = st);
 }
 
 /// The version the next hub report asks the upgrade slot for (empty: none).
@@ -233,16 +259,29 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
         }
         let version = std::mem::take(&mut st.running);
         st.running_since.clear();
-        fail(
-            st,
-            &own,
-            &version,
-            &format!(
-                "the upgrade to {version} did not finish within {} min",
-                RUN_LIMIT.as_secs() / 60
-            ),
-            i.now,
-        );
+        if version_skew(i.own, &version).is_none() {
+            // This build is the target: the upgrade worked and only its own
+            // record is missing. Not a failure, and no 6 hour back-off.
+            st.last = Some(Outcome {
+                kind: "done".into(),
+                from: String::new(),
+                version: version.clone(),
+                at: stamp(i.now),
+                line: "this worker runs it (the upgrade left no record of its own)".into(),
+            });
+            st.reported = false;
+        } else {
+            fail(
+                st,
+                &own,
+                &version,
+                &format!(
+                    "the upgrade to {version} did not finish within {} min",
+                    RUN_LIMIT.as_secs() / 60
+                ),
+                i.now,
+            );
+        }
     }
     let Some(link) = i.link else {
         return Step::Off("on, but this host reports to no hub".into());
@@ -250,6 +289,14 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
     let hub = release(&link.hub_version);
     if hub.is_empty() {
         return Step::Wait("the hub has not said its version yet".into());
+    }
+    // A hold is for one release: once the hub runs another one, or this
+    // worker runs it (upgraded by hand), it is over.
+    if !st.held_version.is_empty()
+        && (st.held_version != hub || version_skew(i.own, &st.held_version) != Some(Skew::Behind))
+    {
+        st.held_version.clear();
+        st.held_reason.clear();
     }
     match version_skew(i.own, &link.hub_version) {
         None => {
@@ -303,12 +350,35 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
     }
     st.busy_tries = 0;
     st.next_try.clear();
-    if release(&link.upgrade_slot) == hub {
-        st.running = hub.clone();
-        st.running_since = stamp(i.now);
-        return Step::Go(hub);
+    if release(&link.upgrade_slot) != hub {
+        st.slot_seen.clear();
+        return Step::Ask(hub);
     }
-    Step::Ask(hub)
+    // The grant must be live: the last report got through and its answer is
+    // younger than the hub's lease. A grant remembered across failed
+    // reports (the hub may have restarted, or the lease run out and gone
+    // to another worker) is no grant.
+    let answered = crate::rfc3339::parse(&link.last_ok);
+    let live = link.failures == 0
+        && answered.is_some_and(|t| plus(t, crate::hub_report::UPGRADE_LEASE) > i.now);
+    let Some(answered) = answered.filter(|_| live) else {
+        return Step::Ask(hub);
+    };
+    // And confirmed: a second answer after the first grant still gives it,
+    // so a hub that restarted in between (empty lease) has had its say.
+    match crate::rfc3339::parse(&st.slot_seen) {
+        Some(first) if first < answered => {
+            st.slot_seen.clear();
+            st.running = hub.clone();
+            st.running_since = stamp(i.now);
+            Step::Go(hub)
+        }
+        Some(_) => Step::Ask(hub),
+        None => {
+            st.slot_seen = link.last_ok.clone();
+            Step::Ask(hub)
+        }
+    }
 }
 
 fn fail(st: &mut State, from: &str, version: &str, line: &str, now: Timestamp) {
@@ -326,11 +396,15 @@ fn fail(st: &mut State, from: &str, version: &str, line: &str, now: Timestamp) {
 /// Store how an upgrade ended. `failed` starts the [`FAIL_BACKOFF`], `held`
 /// keeps that version from being followed again, `deferred` waits [`DEFER`].
 pub fn record(db: &Db, from: &str, version: &str, kind: &str, line: &str, now: Timestamp) {
-    let mut st = load(db);
+    update(db, |st| record_in(st, from, version, kind, line, now));
+}
+
+fn record_in(st: &mut State, from: &str, version: &str, kind: &str, line: &str, now: Timestamp) {
     st.running.clear();
     st.running_since.clear();
+    st.slot_seen.clear();
     match kind {
-        "failed" => fail(&mut st, from, version, line, now),
+        "failed" => fail(st, from, version, line, now),
         _ => {
             if kind == "held" {
                 st.held_version = version.to_string();
@@ -349,7 +423,6 @@ pub fn record(db: &Db, from: &str, version: &str, kind: &str, line: &str, now: T
             st.reported = false;
         }
     }
-    save(db, &st);
 }
 
 /// The event an unreported outcome sends: `upgrade_done` or `upgrade_failed`
@@ -386,19 +459,36 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
         crate::hub_report::target(cfg),
         Some(crate::hub_report::Target::Http { .. })
     );
-    let mut st = load(&shared.db);
     // An outcome another process recorded (the upgrade, or the old binary
-    // before a rollback) goes out once, from here.
+    // before a rollback) goes out once, from here: marked sent in the same
+    // transaction that reads it.
     let name = if cfg.hub_report.worker.is_empty() {
         "this worker"
     } else {
         cfg.hub_report.worker.as_str()
     };
-    if let Some((event, body)) = event_of(&st, name) {
+    let sent = update(&shared.db, |st| {
+        let e = event_of(st, name);
+        if e.is_some() {
+            st.reported = true;
+        }
+        e.map(|e| (e, st.last.clone().unwrap_or_default()))
+    })
+    .flatten();
+    if let Some(((event, body), outcome)) = sent {
         tracing::info!(event = event.as_str(), "{body}");
         crate::notify::emit(cfg, event, &body, false, None);
-        st.reported = true;
-        save(&shared.db, &st);
+        // The `[notify] command` hook, like the other operator alerts.
+        crate::gh_token::run_hook(
+            &cfg.notify,
+            event.as_str(),
+            &body,
+            &[
+                ("ATR_UPGRADE_VERSION", outcome.version.clone()),
+                ("ATR_UPGRADE_FROM", outcome.from.clone()),
+                ("ATR_WORKER", name.to_string()),
+            ],
+        );
     }
     let busy = if cfg.upgrade.follow_hub && remote_hub {
         match crate::idle::busy_of(&shared.db, true) {
@@ -417,18 +507,18 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
         busy,
         now,
     };
-    let (step, next) = decide(&input, &st);
-    if next.note != st.note {
-        tracing::info!("follow hub: {}", next.note);
-    }
-    // The upgrade process writes this record too (its outcome): store the
-    // decision only when nobody wrote in between, else the next tick decides
-    // again on what is there.
-    if next != st && load(&shared.db) == st {
-        save(&shared.db, &next);
-    } else if next != st {
-        return Step::Wait("the record changed meanwhile; deciding again".into());
-    }
+    // Decided on what is stored at this moment, in one transaction with the
+    // write: an outcome the upgrade process records is never overwritten.
+    let Some(step) = update(&shared.db, |st| {
+        let (step, next) = decide(&input, st);
+        if next.note != st.note {
+            tracing::info!("follow hub: {}", next.note);
+        }
+        *st = next;
+        step
+    }) else {
+        return Step::Wait("the state db could not be read".into());
+    };
     if let Step::Go(version) = &step {
         if let Err(e) = spawn_upgrade(&shared.config_path, cfg, version) {
             tracing::warn!("follow hub: could not start the upgrade: {e:#}");
@@ -523,9 +613,13 @@ fn spawn_upgrade(config_path: &Path, cfg: &Config, version: &str) -> Result<()> 
         log = %log_path.display(),
         "follow hub: upgrade started"
     );
-    // Not waited for: it outlives this process. The service reaps nothing
-    // here; with `setsid` the child is re-parented when this process exits.
-    std::mem::forget(child);
+    // Reaped by a thread of its own, so an upgrade that ends before the
+    // service restarts (held, not idle, a failed swap) leaves no zombie. Its
+    // own session keeps it alive through the service stop either way.
+    let mut child = child;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -768,6 +862,14 @@ pub fn status_line(v: &Value) -> Option<String> {
     Some(line)
 }
 
+/// A stored hold that still matters: the release is the hub's version now
+/// and this worker is still behind it. Older holds are history.
+fn held_now(st: &State, link: Option<&Link>, own: &str) -> bool {
+    !st.held_version.is_empty()
+        && link.is_some_and(|l| release(&l.hub_version) == st.held_version)
+        && version_skew(own, &st.held_version) == Some(Skew::Behind)
+}
+
 /// The `atr doctor` line: `(ok, detail, hint)`, `None` while off and
 /// nothing was recorded. A failed upgrade inside its back-off warns.
 pub fn doctor_line(
@@ -794,7 +896,11 @@ pub fn doctor_line(
             ));
         }
     }
-    if !st.held_version.is_empty() {
+    if held_now(
+        &st,
+        crate::hub_report::delivery(cfg, db).as_ref(),
+        crate::VERSION,
+    ) {
         return Some((
             false,
             format!("{} held: {}", st.held_version, st.held_reason),

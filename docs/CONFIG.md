@@ -1960,7 +1960,9 @@ with `ATR_ALERT_KIND`, `ATR_ALERT_MESSAGE`, `ATR_ALERT_SOURCE`,
 `ATR_ALERT_DAYS_LEFT`, `ATR_ALERT_TOKEN_ENV`, `ATR_ALERT_OWNER`
 (`telegram_unreachable` / `telegram_recovered` for Telegram health;
 `selfheal_failed` / `selfheal_recovered` and `ATR_ALERT_SOURCE=selfheal`
-for `[selfheal] check`). Telegram still fires too for GitHub alerts. See
+for `[selfheal] check`; `upgrade_done` / `upgrade_failed` with
+`ATR_UPGRADE_VERSION`, `ATR_UPGRADE_FROM` and `ATR_WORKER` for a worker that
+follows the hub, `[upgrade] follow_hub`). Telegram still fires too for GitHub alerts. See
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#7-notify-hook).
 
 ### Tincan task pings (`[notify.tincan]`)

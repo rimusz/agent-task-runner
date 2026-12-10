@@ -16,6 +16,32 @@ fn link(hub: &str, hold: Option<bool>, slot: &str) -> Link {
     }
 }
 
+/// `l` as the answer to a report that got through at `at`.
+fn answered(mut l: Link, at: &str) -> Link {
+    l.last_ok = at.into();
+    l
+}
+
+/// Two live answers in a row that both give the slot for `hub`, the second
+/// at `at`: the first only marks the grant, the second goes.
+fn granted_twice(own: &str, hub: &str, at: Timestamp, st: &State) -> (Step, State) {
+    let first = answered(
+        link(hub, Some(false), hub),
+        &stamp(at.checked_sub(SignedDuration::from_secs(30)).unwrap()),
+    );
+    let mut i = input(own, &first, None);
+    i.now = at;
+    let (step, st) = decide(&i, st);
+    assert!(
+        matches!(step, Step::Ask(_)),
+        "first grant only marks: {step:?}"
+    );
+    let second = answered(link(hub, Some(false), hub), &stamp(at));
+    let mut i = input(own, &second, None);
+    i.now = at;
+    decide(&i, &st)
+}
+
 fn input<'a>(own: &'a str, l: &'a Link, busy: Option<&str>) -> Input<'a> {
     Input {
         follow: true,
@@ -92,10 +118,26 @@ fn a_newer_hub_is_asked_for_the_slot_then_followed_to_its_exact_version() {
     let l = link("0.1.90", Some(false), "0.1.89");
     let (step, _) = decide(&input("0.1.80", &l, None), &st);
     assert_eq!(step, Step::Ask("0.1.90".into()));
-    // The slot: go, to the hub's exact version, and keep asking while it runs.
-    let l = link("0.1.90", Some(false), "0.1.90");
+    // The slot: the first answer that gives it is only marked; the same
+    // answer read again changes nothing.
+    let l = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:59:30Z",
+    );
+    let (step, st) = decide(&input("0.1.80", &l, None), &st);
+    assert_eq!(step, Step::Ask("0.1.90".into()));
+    assert_eq!(st.slot_seen, "2026-12-10T11:59:30Z");
+    let (step, st) = decide(&input("0.1.80", &l, None), &st);
+    assert_eq!(step, Step::Ask("0.1.90".into()));
+    // A later answer gives it again: go, to the hub's exact version, and
+    // keep asking while it runs.
+    let l = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:59:59Z",
+    );
     let (step, st) = decide(&input("0.1.80", &l, None), &st);
     assert_eq!(step, Step::Go("0.1.90".into()));
+    assert!(st.slot_seen.is_empty());
     assert_eq!(st.running, "0.1.90");
     assert_eq!(st.ask, "0.1.90");
     // The next check while it runs starts nothing new.
@@ -142,9 +184,12 @@ fn a_busy_worker_defers_with_a_growing_back_off() {
         [60, 120, 240, 1800, 1800].map(Duration::from_secs)
     );
     // Idle at last: the tries start over and it goes.
-    let mut idle = input("0.1.80", &l, None);
-    idle.now = "2026-12-10T12:05:00Z".parse().unwrap();
-    let (step, st) = decide(&idle, &st);
+    let (step, st) = granted_twice(
+        "0.1.80",
+        "0.1.90",
+        "2026-12-10T12:05:00Z".parse().unwrap(),
+        &st,
+    );
     assert_eq!(step, Step::Go("0.1.90".into()));
     assert_eq!(st.busy_tries, 0);
     assert!(st.next_try.is_empty());
@@ -199,15 +244,123 @@ fn a_hold_marker_in_the_release_notes_blocks_that_version() {
         "{step:?}"
     );
     assert!(st.ask.is_empty());
-    // The doctor names it.
-    let cfg = cfg_for_tests(true);
-    save(&db, &st);
-    let (ok, detail, _) = doctor_line(&cfg, &db, now()).unwrap();
-    assert!(!ok && detail.contains("0.1.90 held"), "{detail}");
-    // The next release is followed again.
+    // The doctor names it while the hub runs that release and this worker
+    // is behind it.
+    let d = tempfile::tempdir().unwrap();
+    let s = shared(d.path(), true);
+    let cfg = s.config.read().unwrap().clone();
+    let store_link = |hub: &str| {
+        let l = Link {
+            target: "http://127.0.0.1:1/hub/report".into(),
+            worker: "host-a".into(),
+            hub_version: hub.into(),
+            ..Link::default()
+        };
+        s.db.meta_set("hub_report_state", &serde_json::to_string(&l).unwrap())
+            .unwrap();
+    };
+    let mut held = st.clone();
+    held.held_version = "999.0.0".into();
+    save(&s.db, &held);
+    store_link("999.0.0 (abc1234)");
+    let (ok, detail, _) = doctor_line(&cfg, &s.db, now()).unwrap();
+    assert!(!ok && detail.contains("999.0.0 held"), "{detail}");
+    // The hub moved on: the old hold is history, doctor is quiet about it.
+    store_link("999.0.1");
+    let (ok, detail, _) = doctor_line(&cfg, &s.db, now()).unwrap();
+    assert!(ok, "{detail}");
+    // And the next check drops it, and follows the next release.
     let l = link("0.1.91", Some(false), "");
-    let (step, _) = decide(&input("0.1.80", &l, None), &st);
+    let (step, st) = decide(&input("0.1.80", &l, None), &st);
     assert_eq!(step, Step::Ask("0.1.91".into()));
+    assert!(st.held_version.is_empty() && st.held_reason.is_empty());
+    // A worker that reached the held release by hand drops it too.
+    let mut by_hand = State {
+        held_version: "0.1.90".into(),
+        held_reason: "LOCKSTEP".into(),
+        ..State::default()
+    };
+    let l = link("0.1.90", Some(false), "");
+    (_, by_hand) = decide(&input("0.1.90", &l, None), &by_hand);
+    assert!(by_hand.held_version.is_empty());
+}
+
+/// Review of #423: a remembered grant is not a grant. The worker goes only
+/// on a live answer (the last report got through, younger than the hub's
+/// lease) confirmed by a later one; a hub that restarted in between and
+/// gave the slot to another worker wins.
+#[test]
+fn a_stale_or_unconfirmed_grant_never_starts_an_upgrade() {
+    let at: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+    let st = State {
+        slot_seen: "2026-12-10T11:40:00Z".into(),
+        ..State::default()
+    };
+    // The last good answer is older than the 15 minute lease.
+    let old = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:44:00Z",
+    );
+    let mut i = input("0.1.80", &old, None);
+    i.now = at;
+    let (step, st2) = decide(&i, &st);
+    assert_eq!(step, Step::Ask("0.1.90".into()));
+    assert!(st2.running.is_empty());
+    // Reports are failing: the stored grant is not used, however fresh.
+    let mut failing = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:59:50Z",
+    );
+    failing.failures = 2;
+    let mut i = input("0.1.80", &failing, None);
+    i.now = at;
+    let (step, st2) = decide(&i, &st);
+    assert_eq!(step, Step::Ask("0.1.90".into()));
+    assert!(st2.running.is_empty());
+    // The hub restarted after the first grant and gave the slot to another
+    // worker: its answer says no slot, the mark is dropped, and the next
+    // grant has to be confirmed again.
+    let first = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:59:00Z",
+    );
+    let (_, st2) = decide(&input("0.1.80", &first, None), &State::default());
+    assert_eq!(st2.slot_seen, "2026-12-10T11:59:00Z");
+    let lost = answered(link("0.1.90", Some(false), ""), "2026-12-10T11:59:30Z");
+    let (step, st2) = decide(&input("0.1.80", &lost, None), &st2);
+    assert_eq!(step, Step::Ask("0.1.90".into()));
+    assert!(st2.slot_seen.is_empty());
+    let again = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:59:55Z",
+    );
+    let (step, _) = decide(&input("0.1.80", &again, None), &st2);
+    assert_eq!(
+        step,
+        Step::Ask("0.1.90".into()),
+        "a new first grant only marks"
+    );
+}
+
+/// Review of #423: an upgrade whose own record was lost, on a worker that
+/// now runs the target, is done, not a failure with a 6 hour back-off.
+#[test]
+fn a_lost_record_on_the_target_version_is_done_not_failed() {
+    let st = State {
+        running: "0.1.90".into(),
+        running_since: "2026-12-10T11:30:00Z".into(),
+        ..State::default()
+    };
+    let l = link("0.1.90", Some(false), "");
+    let (step, st) = decide(&input("0.1.90 (abc1234)", &l, None), &st);
+    assert_eq!(step, Step::Wait("on the hub's version 0.1.90".into()));
+    let o = st.last.clone().unwrap();
+    assert_eq!(o.kind, "done");
+    assert!(st.backoff_until.is_empty());
+    assert_eq!(
+        event_of(&st, "host-a").unwrap().0,
+        crate::notify::Event::UpgradeDone
+    );
 }
 
 type Notes<'a> = &'a dyn Fn(&str) -> Result<String>;
@@ -338,8 +491,12 @@ fn a_failed_health_check_rolls_back_backs_off_six_hours_and_sends_one_event() {
     assert!(!ok && detail.contains("failed"), "{detail}");
     assert!(hint.unwrap().contains("2026-12-10T18:00:00Z"));
     // After it: tried again.
-    i.now = "2026-12-10T18:01:00Z".parse().unwrap();
-    let (step, _) = decide(&i, &st);
+    let (step, _) = granted_twice(
+        "0.1.80",
+        "0.1.90",
+        "2026-12-10T18:01:00Z".parse().unwrap(),
+        &st,
+    );
     assert_eq!(step, Step::Go("0.1.90".into()));
 }
 
@@ -439,6 +596,10 @@ fn status_shows_the_state_and_the_last_upgrade() {
 }
 
 fn shared(dir: &std::path::Path, follow: bool) -> std::sync::Arc<Shared> {
+    shared_with(dir, follow, "")
+}
+
+fn shared_with(dir: &std::path::Path, follow: bool, extra: &str) -> std::sync::Arc<Shared> {
     let cfg = crate::config::parse_config_toml(&format!(
         r#"
 listen = "127.0.0.1:0"
@@ -451,6 +612,7 @@ hub_url = "http://127.0.0.1:1"
 worker = "host-a"
 [upgrade]
 follow_hub = {follow}
+{extra}
 [[provider]]
 name = "claude"
 kind = "claude"
@@ -503,4 +665,27 @@ fn the_tick_reports_an_outcome_once_and_asks_for_the_slot() {
     let cfg = off.config.read().unwrap().clone();
     assert!(matches!(tick(&off, &cfg, now()), Step::Off(_)));
     assert_eq!(asking(&off.db), "");
+}
+
+/// Review of #423: the outcome also runs the `[notify] command` hook, once.
+#[test]
+fn the_outcome_runs_the_notify_hook_once() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("hook.out");
+    let s = shared_with(
+        d.path(),
+        true,
+        &format!(
+            "[notify]\ncommand = \"printf '%s %s %s;' \\\"$ATR_ALERT_KIND\\\" \\\"$ATR_UPGRADE_VERSION\\\" \\\"$ATR_WORKER\\\" >> {}\"\n",
+            out.display()
+        ),
+    );
+    let cfg = s.config.read().unwrap().clone();
+    record(&s.db, "0.1.80", "999.0.0", "done", "ok", now());
+    tick(&s, &cfg, now());
+    tick(&s, &cfg, now());
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "upgrade_done 999.0.0 host-a;"
+    );
 }
