@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Hub dashboard: the Work box keeps one height (#403). A long tab (200 failed tasks in 30 days) no longer pushes the rest of the page down: the box is about two thirds of the window high (at least 320 px; taller on a phone, where the tabs and filters wrap), the tabs and filters stay at its top, the rows scroll inside it under a sticky header row, and a wide table scrolls sideways only inside the box. The 10 s refresh keeps the place in the list; another tab or filter starts at the top. A headless Chrome test checks this at 360 and 1280 px.
+
 ## v0.1.82 (2026-12-10)
 
 ### Changed
