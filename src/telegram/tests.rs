@@ -594,43 +594,67 @@ fn doctor_problems_text_only_bad_lines() {
 }
 
 #[test]
-fn bot_commands_menu_has_12_concise_entries() {
-    let p = bot_commands_payload();
+fn bot_commands_menu_equals_the_command_table() {
+    // One command table (#381): the `/` menu is exactly the table.
+    let p = bot_commands_payload(false);
     let cmds = p["commands"].as_array().unwrap();
-    assert_eq!(cmds.len(), 12);
     let names: Vec<&str> = cmds
         .iter()
         .map(|c| c["command"].as_str().unwrap())
         .collect();
+    let table: Vec<&str> = command_table::TABLE
+        .iter()
+        .filter(|c| c.group != command_table::Group::Agent)
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, table);
     for c in [
+        "dashboard",
         "status",
-        "code",
-        "test",
-        "tasks",
-        "task",
-        "diff",
-        "new",
-        "assistant",
         "usage",
-        "hosts",
-        "doctor",
+        "diag",
+        "tasks",
+        "pause",
+        "resume",
+        "retry",
+        "cancel",
+        "new",
         "help",
     ] {
         assert!(names.contains(&c), "{c}");
     }
     for c in cmds {
         let d = c["description"].as_str().unwrap();
-        assert!(d.chars().count() <= 38, "{d}");
+        assert!(!d.is_empty() && d.chars().count() <= 38, "{d}");
     }
     assert!(!names.iter().any(|c| *c == "sh" || *c == "shell"));
     assert!(!is_driveable_command("/sh"));
-    assert!(!COMMANDS.contains("/sh"));
-    assert!(COMMANDS.contains("doctor") && COMMANDS.contains("tokens"));
-    assert!(COMMANDS.contains("status [done|failed|running|waiting|idle|all]"));
-    // Same list with the agent on.
+    let help = commands_text(false);
+    assert!(!help.contains("/sh "));
+    assert!(help.contains("/doctor") && help.contains("/tokens"));
+    assert!(help.contains("/status [done|failed|running|waiting|idle|all]"));
+    // With the agent on the menu adds exactly the agent commands.
     let mut cfg = TelegramConfig::default();
     cfg.agent.enabled = true;
-    assert_eq!(agent_commands_payload(&cfg), p);
+    let on = agent_commands_payload(&cfg);
+    assert_eq!(
+        on["commands"].as_array().unwrap().len(),
+        command_table::TABLE.len()
+    );
+    assert_eq!(agent_commands_payload(&TelegramConfig::default()), p);
+    // Every command the short /help card names exists in the table.
+    let card = commands::help_card(&harness_shared(), 42, false, None).text;
+    for word in card.split(|c: char| c.is_whitespace() || c == '|' || c == '·') {
+        if let Some(cmd) = word.strip_prefix('/') {
+            let cmd = cmd.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            if !cmd.is_empty() && cmd.chars().all(|c| c.is_ascii_lowercase()) {
+                assert!(
+                    command_table::lookup(cmd).is_some(),
+                    "/help card names /{cmd}"
+                );
+            }
+        }
+    }
     assert_eq!(
         doctor_markup()["inline_keyboard"][0][0]["callback_data"],
         "doctor"
@@ -879,8 +903,28 @@ fn ui_sends_public_url_as_html_link() {
     assert!(t.starts_with(HTML_MARK), "{t}");
     assert!(t.contains(r#"<a href="https://ai.t.ts.net/">"#), "{t}");
     assert!(!t.contains("Local only"), "{t}");
-    assert!(COMMANDS.contains("• ui — dashboard link"));
+    assert!(commands_text(false).contains("/dashboard — Dashboard link (also /ui)"));
     assert!(is_driveable_command("/ui"));
+}
+
+#[test]
+fn dashboard_and_ui_both_answer_with_the_url_and_a_button() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    for cmd in ["/dashboard", "/ui"] {
+        let upd =
+            json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":cmd}});
+        let out = handle_update(&shared, &upd).unwrap();
+        assert!(
+            out[0].text.contains("https://ai.t.ts.net/"),
+            "{cmd}: {}",
+            out[0].text
+        );
+        let btn = &out[0].markup.as_ref().unwrap()["inline_keyboard"][0][0];
+        assert_eq!(btn["url"], "https://ai.t.ts.net/", "{cmd}");
+        assert!(btn["text"].as_str().unwrap().contains("Open Dashboard"));
+    }
 }
 
 /// A `hub.toml` beside the harness config: the host runs a hub service.
@@ -989,7 +1033,9 @@ fn help_lists_commands() {
     assert!(admin[0].text.contains("Watch\n"), "{}", admin[0].text);
     assert!(admin[0].text.contains("Control\n"), "{}", admin[0].text);
     assert!(
-        admin[0].text.contains("config: get · set"),
+        admin[0]
+            .text
+            .contains("/config get|set &lt;key&gt; [value]"),
         "{}",
         admin[0].text
     );
@@ -998,17 +1044,22 @@ fn help_lists_commands() {
         "{}",
         admin[0].text
     );
-    let out = admin;
-    let slashed: Vec<&str> = out[0]
-        .text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '/'))
-        .filter(|t| t.starts_with('/') && t.len() > 1)
-        .collect();
-    assert_eq!(slashed, ["/status"], "{}", out[0].text);
+    // The full reference is generated from the command table (#381): every
+    // command is in it, and it still fits one Telegram message.
+    for c in command_table::TABLE
+        .iter()
+        .filter(|c| c.group != command_table::Group::Agent)
+    {
+        assert!(
+            admin[0].text.contains(&format!("• /{}", c.name)),
+            "{}",
+            c.name
+        );
+    }
     assert!(
-        out[0].text.lines().filter(|l| !l.trim().is_empty()).count() <= 20,
-        "help should stay short: {}",
-        out[0].text.lines().count()
+        admin[0].text.chars().count() < 4000,
+        "{}",
+        admin[0].text.len()
     );
 }
 

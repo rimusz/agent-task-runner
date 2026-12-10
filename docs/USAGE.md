@@ -223,12 +223,12 @@ atr slack test
 @claude how do I add kimi?
 /usage month
 /cancel my-task
-/ui
+/dashboard
 ```
 
 `/status [done|failed|running|waiting|idle|all] [repo]` uses the same failing → running → waiting → done grouping as `atr status` (phone layout: Title Case section names and bullets). Running and failing tasks are listed; a stored `waiting` row is under Done and labelled with the last outcome (`success`, `checked`, …) or `idle`, not `waiting`. `/status idle` is an alias for the done group. Caps are tighter than the CLI (10 / 8 / 5 / 3). If the default body would exceed the Telegram length cap, Done is dropped first, then Waiting is truncated; Failing and Running stay. `/status done` (and the other group names, plus `/status all`) lists that group in full and splits across messages at Telegram's 4096-character limit (a leftover that still overflows ends with `… truncated`). `/status` has no `--watch` / `--check` / `--json`. Times use `[ui] timezone` when set, else `display_timezone`, else the host local zone.
 
-`/ui` replies with a dashboard link: `[dashboard] public_url` if set, else a detected Tailscale Serve `https://…ts.net/` URL, else the local `atr ui --print` address (marked local-only). On a host with a hub service (`hub.toml` beside the config) the link is to the hub dashboard: `public_url` is read from `hub.toml` first, and the Serve and local addresses are those of the hub's port ([CONFIG.md](CONFIG.md#dashboard)).
+`/dashboard` (alias `/ui`; in Slack also the plain word `dashboard`) replies with a dashboard link and an **Open Dashboard** button for an `https` link: `[dashboard] public_url` if set, else a detected Tailscale Serve `https://…ts.net/` URL, else the local `atr ui --print` address (marked local-only). On a host with a hub service (`hub.toml` beside the config) the link is to the hub dashboard: `public_url` is read from `hub.toml` first, and the Serve and local addresses are those of the hub's port ([CONFIG.md](CONFIG.md#dashboard)).
 
 If you type a normal sentence (not a `/command`), the assistant answers. Prefix the sentence with `@claude` / `@codex` / `@grok` (any configured provider) to use that provider for that one message. `/assistant <provider>` sets this chat's default assistant provider (persisted); `/assistant` shows it. The config default stays grok / first available. The assistant can only propose the same commands; each write still needs Confirm. Every queued task (typed `/add` and an assistant-proposed `ATR: /add …`) posts a workspace / provider / model / agent / prompt summary with Confirm / Cancel and queues only after Confirm from an allowed private chat. Cancel or a stale button is a short no-op (pending proposals expire after two minutes or a restart). Plain Q&A does not need Confirm. There is no `/sh`. Outbound Telegram text is redacted for common token shapes (GitHub PATs, `sk-` keys, bot tokens, `KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=`, Bearer headers). If the assistant times out, that chat is told so; grok (or whichever provider ran it) is not marked degraded and other work is unaffected.
 
@@ -638,7 +638,53 @@ and `tincan ping <agent>` when the sink is on (`--wait` at least 20s, or
 `slow`, while unreachable/refused/unknown peers warn `failed`). Details:
 [CONFIG.md](CONFIG.md#tincan-task-pings-notifytincan).
 
-Commands (allowed private chats only; also registered in the `/` menu via setMyCommands):
+Every chat command, from the one command table (`src/telegram/command_table.rs`). The Telegram `/` menu (setMyCommands), the full `/help` reference and Slack (`/atr <command>`, `/<command>` in a DM, or the plain word such as `dashboard` in a DM or an @mention) use the same list:
+
+<!-- chat-commands:start (generated from src/telegram/command_table.rs) -->
+| Command | What it does | Group |
+|---|---|---|
+| `/dashboard` (also `/ui`) | Dashboard link | Watch |
+| `/status [done\|failed\|running\|waiting\|idle\|all]` | Today's summary & live tasks | Watch |
+| `/tasks` | Today's & recent tasks | Watch |
+| `/task <id>` | Inspect a task | Watch |
+| `/diff <id>` | View a task's diff | Watch |
+| `/usage [period] [repo]` | Spend, cache & plan quotas | Watch |
+| `/doctor` | Health checks (problems only) | Watch |
+| `/tokens` | GitHub token health | Watch |
+| `/diag <command>` | Read-only atr command output | Watch |
+| `/hosts` (also `/hub`, `/swarm`) | Workers, hub queue & host load | Watch |
+| `/workers` | Hub workers | Watch |
+| `/add [repo\|host] [flags] <prompt>` | Queue a task (Confirm) | Work |
+| `/code <repo> [--pr] <prompt>` | Code on a repo (diff & PR) | Work |
+| `/test <repo> #<n>\|<prompt>` | Run or trigger a proof | Work |
+| `/steer <id> <message>` | Message a running task | Work |
+| `/cancel <id> [force]` | Cancel a task (Confirm) | Work |
+| `/retry <id>` | Retry a task (Confirm) | Work |
+| `/approve <id>` | Keep test edits, re-run (Confirm) | Work |
+| `/pr <id>` | Open a PR for a task (Confirm) | Work |
+| `/pause` | Pause intake (Confirm) | Control |
+| `/resume` | Resume intake (Confirm) | Control |
+| `/providers [enable\|disable\|move\|model …]` | Providers & their order | Control |
+| `/enable <provider>` | Turn a provider on (temporary) | Control |
+| `/disable <provider>` | Turn a provider off (temporary) | Control |
+| `/repos` | Watched repos | Control |
+| `/config get\|set <key> [value]` | Read or change config | Control |
+| `/worker add\|drain\|undrain\|remove …` | Change a hub worker | Control |
+| `/shadow` | Shadow mode summary | Control |
+| `/new` | Start a fresh chat session | Chat |
+| `/assistant [provider\|auto]` | Switch chat provider | Chat |
+| `/help` (also `/start`) | Full command guide | Chat |
+| `/whoami` | Agent name, providers, memory | Agent (with [telegram.agent] on) |
+| `/memory` | Remembered facts | Agent (with [telegram.agent] on) |
+| `/remember <fact>` | Remember a fact | Agent (with [telegram.agent] on) |
+| `/forget <n>` | Forget fact n (Confirm) | Agent (with [telegram.agent] on) |
+| `/note <topic> <text>` | Note on a topic | Agent (with [telegram.agent] on) |
+| `/soul [add <line>\|set <text>]` | Show or change the persona | Agent (with [telegram.agent] on) |
+| `/brain [pull\|note <file.md> <text>]` | Shared brain | Agent (with [telegram.agent] on) |
+| `/label <repo> <issue> <label>` | Hub intake label (Confirm) | Agent (with [telegram.agent] on) |
+<!-- chat-commands:end -->
+
+Details (allowed private chats only):
 
 | Command | What it does |
 |---|---|
@@ -649,7 +695,7 @@ Commands (allowed private chats only; also registered in the `/` menu via setMyC
 | `/tokens` | GitHub tokens: owner, env var, ok/warn/fail, days left — never values |
 | `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] <prompt>` | answer-only, an enabled `[[repo]]` git worktree, or the `host` ops dir. Every `/add` waits for Confirm. `--labels` is optional and uses the same one-class rule as `atr add --labels` |
 | `/assistant [provider]` | show or set this chat's default assistant provider |
-| `/usage`, `/ui`, `/help` | spend, dashboard link, everything else |
+| `/usage`, `/dashboard` (`/ui`), `/diag <command>`, `/help` | spend, dashboard link, one read-only `atr` command's output, everything else |
 | whoami, memory, remember TEXT, forget N | only when telegram.agent is enabled. Name and memory; save a fact; forget fact N after Confirm |
 | hub, swarm | only when the agent is on. Queue and workers, no LLM turn |
 | label REPO ISSUE LABEL | only when the agent is on and allow_issue_labels is true. Confirm, then one hub intake label |

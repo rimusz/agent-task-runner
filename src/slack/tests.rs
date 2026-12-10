@@ -2102,3 +2102,63 @@ fn conversation_kind_reads_conversations_info() {
     assert!(client::conversation_kind(&cfg, "xoxb-test", "C1").is_err());
     let _ = handle.join();
 }
+
+#[test]
+fn dashboard_answers_in_slack_by_word_slash_and_mention() {
+    // One command table (#381): "dashboard", "/dashboard", "/ui", "/atr
+    // dashboard" and an @mention all answer with the public URL + button.
+    let (shared, _dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+[dashboard]
+public_url = "https://ai.t.ts.net/"
+"#,
+    );
+    let check = |outs: &Vec<SlackOutgoing>, what: &str| {
+        assert_eq!(outs.len(), 1, "{what}");
+        assert!(
+            outs[0].text.contains("https://ai.t.ts.net/"),
+            "{what}: {}",
+            outs[0].text
+        );
+        let blocks = outs[0].blocks.as_ref().expect("button block").to_string();
+        assert!(
+            blocks.contains("\"url\":\"https://ai.t.ts.net/\""),
+            "{what}: {blocks}"
+        );
+    };
+    for text in ["dashboard", "Dashboard", "/dashboard", "/ui", "ui"] {
+        check(
+            &handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", text)),
+            text,
+        );
+    }
+    let slash = json!({
+        "envelope_id": "e-s",
+        "type": "slash_commands",
+        "payload": {"command": "/atr", "text": "dashboard", "user_id": "U_OWNER", "channel_id": "D1"}
+    });
+    check(&handle_envelope(&shared, &slash), "/atr dashboard");
+    let mention = handle_envelope(
+        &shared,
+        &mention_envelope(
+            "U_OWNER",
+            "C42",
+            "1700000000.000100",
+            None,
+            "<@UBOT> dashboard",
+        ),
+    );
+    check(&mention, "mention");
+    assert_eq!(mention[0].thread_ts.as_deref(), Some("1700000000.000100"));
+    // A sentence is still chat, not a command.
+    let chat = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D1", "dashboard is slow today"),
+    );
+    assert!(chat
+        .iter()
+        .all(|o| !o.text.contains("https://ai.t.ts.net/")));
+}

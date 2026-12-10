@@ -34,6 +34,16 @@ pub(crate) fn handle_slack_message(
     if text.is_empty() {
         return Ok(Vec::new());
     }
+    // A plain command word in a DM or mention ("dashboard", "status") runs
+    // that command, like `/dashboard` (one command table).
+    let word_cmd;
+    let text = match super::command_table::lookup(text) {
+        Some(_) if !text.starts_with('/') && !text.contains(char::is_whitespace) => {
+            word_cmd = format!("/{}", text.to_ascii_lowercase());
+            word_cmd.as_str()
+        }
+        _ => text,
+    };
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
@@ -288,7 +298,33 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
-        "/ui" => {
+        "/diag" => {
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            let text = match super::diag::parse(&rest) {
+                Ok(cmd) => {
+                    let cfg = shared.config.read().unwrap().clone();
+                    let secrets = super::assistant::snapshot_secrets(&cfg);
+                    let out = super::diag::run(&cmd, &shared.config_path, &secrets);
+                    let out: String = out.chars().take(3300).collect();
+                    format!(
+                        "{HTML_MARK}<b>$ {}</b>\n<pre>{}</pre>",
+                        html_escape(&cmd.display()),
+                        html_escape(&out)
+                    )
+                }
+                Err(why) => why,
+            };
+            Outgoing {
+                chat_id: chat,
+                text,
+                markup: None,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            }
+        }
+        "/dashboard" | "/ui" => {
             let src = dashboard_link_source(shared);
             let (url, local) = src.shareable();
             Outgoing {
@@ -1081,11 +1117,11 @@ const HELP_CARD: &str = "\
 • Reply to any task card to steer or follow up
 
 📊 <b>Ops</b>
-• /status — today's overview · /tasks — task list
+• /status — today's overview · /tasks — task list · /dashboard — dashboard link
 • /usage — quotas &amp; spend · /hosts — hub &amp; workers
 • /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
-• /doctor — health checks";
+• /doctor — health checks · /diag &lt;command&gt; — read-only atr output";
 
 fn help_keyboard(public_url: &str, admin: bool) -> Value {
     let first = if admin {
@@ -1105,12 +1141,13 @@ fn help_keyboard(public_url: &str, admin: bool) -> Value {
 pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i64>) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let mut body = if admin {
-        html_escape(COMMANDS)
+        // Generated from the command table (agent commands included when on).
+        html_escape(&commands_text(cfg.telegram.agent.enabled))
     } else {
         HELP_CARD.to_string()
     };
-    // telegram agent: extra help lines only while the agent is on.
-    if cfg.telegram.agent.enabled {
+    // telegram agent: extra help lines on the short card while the agent is on.
+    if cfg.telegram.agent.enabled && !admin {
         body.push_str(&html_escape(crate::tgagent::help_extra()));
     }
     Outgoing {
