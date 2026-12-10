@@ -109,13 +109,15 @@ pub fn comment_head(lane: &str, sha: &str) -> String {
     )
 }
 
-/// The whole comment. Pure.
+/// The whole comment, the findings scrubbed of internal details such as
+/// host names and rule ids (#408). Pure apart from the host name
+/// [`crate::public_text::scrub`] reads.
 pub fn comment_body(lane: &str, sha: &str, verdict: Verdict, findings: &str) -> String {
-    let findings = findings.trim();
+    let findings = crate::public_text::scrub(findings.trim());
     let findings = if findings.is_empty() {
         "No findings."
     } else {
-        findings
+        &findings
     };
     format!(
         "{} {}\n\n{findings}",
@@ -236,7 +238,8 @@ fn post_or_edit(
     sha: &str,
     body: &str,
 ) -> Result<()> {
-    let body = crate::triage::sanitize_comment_max(body, crate::triage::GITHUB_COMMENT_MAX_CHARS);
+    // Sanitize, then scrub (#408): the edit path PATCHes this very string.
+    let body = crate::triage::public_comment_body(body, crate::triage::GITHUB_COMMENT_MAX_CHARS);
     let api = |args: &[String], input: Option<&str>| {
         crate::triage::run_gh_with_env(gh, Some(cfg), Some(config_path), Some(repo), args, input)
     };
