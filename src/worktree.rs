@@ -2193,7 +2193,7 @@ mod tests {
     fn none_workspace_is_the_scratch_folder() {
         assert!(is_none_workspace(Path::new("/tmp/work/_none/cli-default")));
         assert!(!is_none_workspace(Path::new(
-            "/tmp/work/nixer-app/cli-default"
+            "/tmp/work/app-repo/cli-default"
         )));
     }
 

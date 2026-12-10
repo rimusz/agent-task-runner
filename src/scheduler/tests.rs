@@ -2647,9 +2647,9 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
 async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("nixer-app");
+    let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
-    let qa = dir.path().join("nixer-qa");
+    let qa = dir.path().join("app-qa");
     let run_dir = qa.join("E-356-M1-0bb1067b-android");
     std::fs::create_dir_all(&run_dir).unwrap();
     let lanes = run_dir.join("lanes.txt");
@@ -2718,7 +2718,7 @@ run_timeout = "60s"
     .unwrap();
     let cfg = crate::config::load_config(&cfg_path).unwrap();
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
-    let key = "nixer-app-356-android";
+    let key = "app-repo-356-android";
     shared
         .db
         .upsert_task(key, &repo.display().to_string(), Some(356))
@@ -2771,7 +2771,7 @@ run_timeout = "60s"
 async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("nixer-app");
+    let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
     std::fs::create_dir_all(repo.join("tests")).unwrap();
     std::fs::write(repo.join("tests/check.sh"), "MAIN\n").unwrap();
@@ -2825,9 +2825,9 @@ enabled = true
 protect_tests = true
 commands = ["grep -q '^MAIN$' tests/check.sh"]
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{repo}"
-github = "ExampleOrg/nixer-app"
+github = "ExampleOrg/app-repo"
 base = "develop"
 [[provider]]
 name = "claude"
@@ -2847,7 +2847,7 @@ cli = "{cli}"
     .unwrap();
     let cfg = crate::config::load_config(&cfg_path).unwrap();
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
-    let key = "nixer-app-356-android";
+    let key = "app-repo-356-android";
     let wt = crate::worktree::ensure_worktree(
         &repo,
         &cfg.worktree_root,

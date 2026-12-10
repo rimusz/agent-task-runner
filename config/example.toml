@@ -209,7 +209,7 @@ host_dir = "~/atr-ops"
 # [notify.tincan]
 # enabled = false
 # bin = "tincan"
-# default_agent = "nixer"
+# default_agent = "app-team"
 # events = []
 # timeout = "10s"
 # urgent = false
@@ -281,7 +281,8 @@ bind = "127.0.0.1"
 # poll_interval = "60s"           # how often the hub looks for new issues
 # status_poll_interval = "2m"     # how often it reads each worker's /status
 # retry_once = true               # a failed run is tried once more, on another worker when there is one
-# notify_agent = "nixer"          # the Agent Tincan name told when an issue is finished
+# notify_agent = "app-team"          # the Agent Tincan name told when an issue is finished; empty (default) = no end-wake
+# review_status_prefix = "atr"        # review lane commit statuses: <prefix>/review-cli, <prefix>/review-agy
 # listen_agent = ""               # reserved, not used
 # audit_comment = false           # true: a short "assigned to ..." comment on the issue
 # ack_timeout = "3m"              # a worker must show the task by then, else it moves on; 0 = off
@@ -417,7 +418,7 @@ summary_names = ["summary.md"]
 # [labels.proof]
 # run_timeout = "3h"
 # stall_resumes = 4
-# notify_agent = "nixer"
+# notify_agent = "app-team"
 
 # Host CPU/memory gate before starting a new task. While over the limit,
 # work stays queued. Starts are one at a time with `settle` between them.
@@ -540,3 +541,10 @@ enabled = true
 # budget = 50
 # unit = "usd"
 # threshold = 0.85
+
+# App proof scope: the repo whose proof lanes get the Dev Client loop-flow
+# scope and a standing approval note. Empty = none.
+# [proof]
+# app_repos = ["my-app"]
+# standing_approval = ""
+# scope_file = ""                     # used when the repo has no file of its own; empty = the built-in example

@@ -253,9 +253,9 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "{}"
-github = "ExampleOrg/nixer-app"
+github = "ExampleOrg/app-repo"
 "#,
             dir.display()
         ))
@@ -269,25 +269,25 @@ github = "ExampleOrg/nixer-app"
         let db = Db::open(&dir.path().join("s.db")).unwrap();
 
         assert_eq!(
-            parse_target(&cfg, &db, "ExampleOrg/nixer-app#350", None).unwrap(),
-            ("ExampleOrg/nixer-app".into(), 350)
+            parse_target(&cfg, &db, "ExampleOrg/app-repo#350", None).unwrap(),
+            ("ExampleOrg/app-repo".into(), 350)
         );
         assert_eq!(
-            parse_target(&cfg, &db, "nixer-app#350", None).unwrap(),
-            ("ExampleOrg/nixer-app".into(), 350)
+            parse_target(&cfg, &db, "app-repo#350", None).unwrap(),
+            ("ExampleOrg/app-repo".into(), 350)
         );
         assert_eq!(
-            parse_target(&cfg, &db, "ExampleOrg/nixer-app", Some(350)).unwrap(),
-            ("ExampleOrg/nixer-app".into(), 350)
+            parse_target(&cfg, &db, "ExampleOrg/app-repo", Some(350)).unwrap(),
+            ("ExampleOrg/app-repo".into(), 350)
         );
         assert_eq!(
-            parse_target(&cfg, &db, "nixer-app", Some(350)).unwrap(),
-            ("ExampleOrg/nixer-app".into(), 350)
+            parse_target(&cfg, &db, "app-repo", Some(350)).unwrap(),
+            ("ExampleOrg/app-repo".into(), 350)
         );
-        assert!(parse_target(&cfg, &db, "nixer-app#350", Some(350)).is_err());
+        assert!(parse_target(&cfg, &db, "app-repo#350", Some(350)).is_err());
         assert!(parse_target(&cfg, &db, "unknown#350", None).is_err());
-        assert!(parse_target(&cfg, &db, "nixer-app#0", None).is_err());
-        assert!(parse_target(&cfg, &db, "nixer-app", None).is_err());
+        assert!(parse_target(&cfg, &db, "app-repo#0", None).is_err());
+        assert!(parse_target(&cfg, &db, "app-repo", None).is_err());
     }
 
     #[test]
@@ -302,7 +302,7 @@ github = "ExampleOrg/nixer-app"
         );
 
         let open_lane = HubLane {
-            repo: "ExampleOrg/nixer-app".into(),
+            repo: "ExampleOrg/app-repo".into(),
             issue: 350,
             lane: "ios".into(),
             intake: "atr:test".into(),
@@ -315,7 +315,7 @@ github = "ExampleOrg/nixer-app"
             ..HubLane::default()
         };
         let done_lane = HubLane {
-            repo: "ExampleOrg/nixer-app".into(),
+            repo: "ExampleOrg/app-repo".into(),
             issue: 349,
             lane: String::new(),
             intake: "atr:code".into(),
@@ -325,9 +325,9 @@ github = "ExampleOrg/nixer-app"
             state: "passed".into(),
             ..HubLane::default()
         };
-        db.hub_replace_issue("ExampleOrg/nixer-app", 350, &[open_lane])
+        db.hub_replace_issue("ExampleOrg/app-repo", 350, &[open_lane])
             .unwrap();
-        db.hub_replace_issue("ExampleOrg/nixer-app", 349, &[done_lane])
+        db.hub_replace_issue("ExampleOrg/app-repo", 349, &[done_lane])
             .unwrap();
 
         let open = cycles(&db, false).unwrap();
@@ -335,7 +335,7 @@ github = "ExampleOrg/nixer-app"
         assert_eq!(open[0]["issue"], 350);
         assert_eq!(open[0]["open"], true);
         let text = cycles_text(&open, false);
-        assert!(text.contains("ExampleOrg/nixer-app#350 [open]"), "{text}");
+        assert!(text.contains("ExampleOrg/app-repo#350 [open]"), "{text}");
         assert!(text.contains("sha=abcdef1"), "{text}");
         assert!(text.contains("ios -> m1: assigned"), "{text}");
         assert!(!text.contains("#349"), "{text}");
@@ -343,18 +343,18 @@ github = "ExampleOrg/nixer-app"
         let all = cycles(&db, true).unwrap();
         assert_eq!(all.len(), 2);
 
-        let out = reset(&cfg, &db, "nixer-app#350", None, Some("stuck on m1")).unwrap();
+        let out = reset(&cfg, &db, "app-repo#350", None, Some("stuck on m1")).unwrap();
         assert!(
-            out.contains("closed hub cycle ExampleOrg/nixer-app#350"),
+            out.contains("closed hub cycle ExampleOrg/app-repo#350"),
             "{out}"
         );
         assert!(cycles(&db, false).unwrap().is_empty());
-        let events = db.hub_events_for("ExampleOrg/nixer-app", 350).unwrap();
+        let events = db.hub_events_for("ExampleOrg/app-repo", 350).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "cycle_reset");
         assert_eq!(events[0].detail, "stuck on m1");
 
-        let again = reset(&cfg, &db, "ExampleOrg/nixer-app#350", None, None).unwrap();
+        let again = reset(&cfg, &db, "ExampleOrg/app-repo#350", None, None).unwrap();
         assert!(again.contains("no hub cycle found"), "{again}");
     }
 }

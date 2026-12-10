@@ -878,7 +878,7 @@ cli = "/bin/true"
 [notify.tincan]
 enabled = true
 bin = "{bin}"
-default_agent = "nixer"
+default_agent = "app-team"
 {extra}
 "#,
             bin = fixture_bin().display()
@@ -932,14 +932,14 @@ default_agent = "nixer"
             r#"
 [notify.tincan]
 enabled = true
-default_agent = "nixer"
+default_agent = "app-team"
 [labels.proof]
 notify_agent = "proofy"
 [labels.other]
 notify_agent = "other"
 "#,
         );
-        assert_eq!(route_agent(&cfg, None).as_deref(), Some("nixer"));
+        assert_eq!(route_agent(&cfg, None).as_deref(), Some("app-team"));
         let labeled = TincanTask {
             labels: "for:atr,PROOF".into(),
             ..Default::default()
@@ -967,7 +967,7 @@ notify_agent = "other"
         };
         assert_eq!(
             route_agent(&cfg, Some(&unlabeled)).as_deref(),
-            Some("nixer")
+            Some("app-team")
         );
     }
 
@@ -1042,13 +1042,16 @@ notify_agent = "other"
 
     #[test]
     fn ask_argv_notify_json_about_urgent() {
-        let args = ask_args("nixer", "hello", Some("req-1"), true);
+        let args = ask_args("app-team", "hello", Some("req-1"), true);
         assert_eq!(
             args,
-            vec!["ask", "nixer", "hello", "--notify", "--json", "--about", "req-1", "--urgent",]
+            vec!["ask", "app-team", "hello", "--notify", "--json", "--about", "req-1", "--urgent",]
         );
-        let quiet = ask_args("nixer", "hello", None, false);
-        assert_eq!(quiet, vec!["ask", "nixer", "hello", "--notify", "--json"]);
+        let quiet = ask_args("app-team", "hello", None, false);
+        assert_eq!(
+            quiet,
+            vec!["ask", "app-team", "hello", "--notify", "--json"]
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1116,7 +1119,7 @@ notify_agent = "other"
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 urgent = true
 "#,
             bin.display()
@@ -1139,7 +1142,7 @@ urgent = true
         assert!(scrub_keys(&cfg).iter().any(|k| k == "ATR_TINCAN_SECRET"));
         deliver(&ping).unwrap();
         let recorded = std::fs::read_to_string(format!("{}.log", bin.display())).unwrap();
-        assert!(recorded.contains("ask\nnixer\n"), "{recorded}");
+        assert!(recorded.contains("ask\napp-team\n"), "{recorded}");
         assert!(recorded.contains("--notify"), "{recorded}");
         assert!(recorded.contains("--json"), "{recorded}");
         assert!(recorded.contains("--about\nreq-9"), "{recorded}");
@@ -1161,7 +1164,7 @@ urgent = true
         let t0 = Instant::now();
         let err = run_tincan(
             bin.to_str().unwrap(),
-            &ask_args("nixer", "x", None, false),
+            &ask_args("app-team", "x", None, false),
             Duration::from_millis(200),
             &[],
         )
@@ -1179,7 +1182,7 @@ urgent = true
         std::fs::write(format!("{}.fail", bin.display()), "").unwrap();
         let err = run_tincan(
             bin.to_str().unwrap(),
-            &ping_args("nixer"),
+            &ping_args("app-team"),
             Duration::from_secs(2),
             &[],
         )
@@ -1200,7 +1203,7 @@ urgent = true
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 timeout = "2s"
 "#,
             bin.display()
@@ -1218,7 +1221,7 @@ timeout = "2s"
             "ask",
             Duration::from_secs(2),
         );
-        assert!(log.contains("ask\nnixer\n"), "{log}");
+        assert!(log.contains("ask\napp-team\n"), "{log}");
     }
 
     fn skip_cfg(bin: &Path, extra: &str) -> Config {
@@ -1227,7 +1230,7 @@ timeout = "2s"
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 {extra}
 "#,
             bin.display()
@@ -1286,31 +1289,31 @@ default_agent = "nixer"
     #[test]
     fn ping_args_with_wait_formats_go_durations() {
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_secs(20)),
-            vec!["ping", "nixer", "--wait", "20s"]
+            ping_args_with_wait("app-team", Duration::from_secs(20)),
+            vec!["ping", "app-team", "--wait", "20s"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_secs(60)),
-            vec!["ping", "nixer", "--wait", "60s"]
+            ping_args_with_wait("app-team", Duration::from_secs(60)),
+            vec!["ping", "app-team", "--wait", "60s"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_millis(200)),
-            vec!["ping", "nixer", "--wait", "200ms"]
+            ping_args_with_wait("app-team", Duration::from_millis(200)),
+            vec!["ping", "app-team", "--wait", "200ms"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_millis(50)),
-            vec!["ping", "nixer", "--wait", "100ms"]
+            ping_args_with_wait("app-team", Duration::from_millis(50)),
+            vec!["ping", "app-team", "--wait", "100ms"]
         );
         assert_eq!(
-            ping_args_with_wait("nixer", Duration::from_secs(86400)),
-            vec!["ping", "nixer", "--wait", "86400s"]
+            ping_args_with_wait("app-team", Duration::from_secs(86400)),
+            vec!["ping", "app-team", "--wait", "86400s"]
         );
     }
 
     #[test]
     fn classify_ping_failure_splits_queued_slow_from_errors() {
         let queued = classify_ping_failure(
-            r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
+            r#"tincan: ping app-team (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#,
             false,
             "tincan exited exit status: 1".into(),
         );
@@ -1318,12 +1321,12 @@ default_agent = "nixer"
             queued,
             PingOutcome::Slow {
                 request_id: Some("900722e81e91cdc4b714".into()),
-                detail: r#"tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
+                detail: r#"tincan: ping app-team (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded"#.into(),
             }
         );
 
         let atr_timeout = classify_ping_failure(
-            "request queued for nixer\n",
+            "request queued for app-team\n",
             true,
             "tincan timed out after 200ms".into(),
         );
@@ -1360,7 +1363,7 @@ default_agent = "nixer"
         );
 
         let hard_after_accept = classify_ping_failure(
-            "tincan: ping nixer (request req_abc): relay HTTP 500 peer refused",
+            "tincan: ping app-team (request req_abc): relay HTTP 500 peer refused",
             false,
             "tincan exited exit status: 1".into(),
         );

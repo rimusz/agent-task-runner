@@ -347,7 +347,7 @@ fn expand_home_token(raw: &str, home: Option<&str>) -> Option<PathBuf> {
 
 fn line_mentions_evidence(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("lanes.txt") || lower.contains("evidence") || lower.contains("nixer-qa") {
+    if lower.contains("lanes.txt") || lower.contains("evidence") || lower.contains("-qa") {
         return true;
     }
     // Match `E-<digits>-` (case-insensitive)
@@ -852,11 +852,11 @@ mod tests {
     #[test]
     fn poll_detects_new_lanes_txt_with_flow_log_excerpt() {
         let dir = tempfile::tempdir().unwrap();
-        let qa = dir.path().join("nixer-qa");
+        let qa = dir.path().join("app-qa");
         let run_dir = qa.join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
 
-        let task = proof_task("nixer-app-356-android", Some(356));
+        let task = proof_task("app-repo-356-android", Some(356));
         let watch = ProofEvidenceWatch::new(&task, dir.path(), std::slice::from_ref(&qa), "");
         assert!(watch.poll().is_none());
 
@@ -889,7 +889,7 @@ mod tests {
     #[test]
     fn poll_ignores_baseline_and_detects_appended_stop_line() {
         let dir = tempfile::tempdir().unwrap();
-        let qa = dir.path().join("nixer-qa");
+        let qa = dir.path().join("app-qa");
         let run_dir = qa.join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
         let lanes = run_dir.join("lanes.txt");
@@ -899,7 +899,7 @@ mod tests {
         )
         .unwrap();
 
-        let task = proof_task("nixer-app-356-android", Some(356));
+        let task = proof_task("app-repo-356-android", Some(356));
         let watch = ProofEvidenceWatch::new(&task, dir.path(), std::slice::from_ref(&qa), "");
         assert!(
             watch.poll().is_none(),
@@ -917,13 +917,13 @@ mod tests {
     #[test]
     fn poll_isolates_by_lane_and_issue() {
         let dir = tempfile::tempdir().unwrap();
-        let qa = dir.path().join("nixer-qa");
+        let qa = dir.path().join("app-qa");
         let ios_dir = qa.join("E-356-HOSTA-0bb1067b-ios");
         let other_issue_dir = qa.join("E-357-M1-deadbeef-android");
         std::fs::create_dir_all(&ios_dir).unwrap();
         std::fs::create_dir_all(&other_issue_dir).unwrap();
 
-        let task = proof_task("nixer-app-356-android", Some(356));
+        let task = proof_task("app-repo-356-android", Some(356));
         let watch = ProofEvidenceWatch::new(&task, dir.path(), std::slice::from_ref(&qa), "");
 
         std::fs::write(
@@ -950,7 +950,7 @@ mod tests {
         std::fs::create_dir_all(&external).unwrap();
         let lanes = external.join("lanes.txt");
 
-        let task = proof_task("nixer-app-356-android", Some(356));
+        let task = proof_task("app-repo-356-android", Some(356));
         let mut watch = ProofEvidenceWatch::new(&task, dir.path(), &[], "");
         assert!(watch.poll().is_none());
 
@@ -974,13 +974,13 @@ mod tests {
     fn extract_evidence_paths_rejects_home_and_root() {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/test".into());
         let prompt = format!(
-            "Check evidence at /\nCheck $HOME\nCheck ~\nCheck {home}\nCheck /tmp/nixer-qa/E-356-M1-0bb1067b-android/lanes.txt\n"
+            "Check evidence at /\nCheck $HOME\nCheck ~\nCheck {home}\nCheck /tmp/app-qa/E-356-M1-0bb1067b-android/lanes.txt\n"
         );
         let paths = extract_evidence_paths(&prompt);
         assert!(!paths.contains(&PathBuf::from("/")));
         assert!(!paths.contains(&PathBuf::from(&home)));
         assert!(paths.contains(&PathBuf::from(
-            "/tmp/nixer-qa/E-356-M1-0bb1067b-android/lanes.txt"
+            "/tmp/app-qa/E-356-M1-0bb1067b-android/lanes.txt"
         )));
     }
 }

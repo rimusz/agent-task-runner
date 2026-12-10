@@ -139,6 +139,7 @@ state_db = "{d}/hub/hub-state.db"
 enabled = false
 [hub]
 enabled = true
+notify_agent = "app-team"
 [[worker]]
 name = "here"
 status_url = "http://127.0.0.1:{worker_port}/status"

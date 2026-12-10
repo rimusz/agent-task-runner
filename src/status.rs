@@ -1161,7 +1161,7 @@ mod tests {
             GroupFilter::from_flags(true, false, false, false)
         );
         assert_eq!(GroupFilter::from_name("all").unwrap(), GroupFilter::all());
-        assert!(GroupFilter::from_name("nixer").is_none());
+        assert!(GroupFilter::from_name("app-team").is_none());
         let parts = split_telegram_text("aa\nbb\ncc\n", 5);
         assert!(parts.len() >= 2, "{parts:?}");
         assert!(parts.iter().all(|p| p.len() <= 5), "{parts:?}");
