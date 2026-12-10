@@ -133,6 +133,25 @@ A change under `.github/workflows/` needs a token with the `workflow` scope to p
 - No hardcoded policy: provider order, models, driver, repos all come from config.
 - **TUI surface (host only):** `/provider` `/model` `/effort` `/context` `/repo` never become chat. Bare `/context` always opens the shared size catalog; apply is claude `--autocompact` / cursor model brackets only (grok/codex honesty note — no invented argv). Empty `/effort` opens the list only when that kind has real effort flags. Busy Enter is FIFO (park locally; host slashes still run; oldest parked line sends after idle). `/repo` binds spawn cwd or answer-only. Keep USAGE / HOW-IT-WORKS / TROUBLESHOOTING / operator skill honest on picker vs apply.
 
+## No internal information in this public repo
+
+This repository is public. Everything written to it counts: issues, pull requests, comments, commits, code, tests, docs and release notes. Never write:
+
+- Lab host names or tailnet DNS names (anything under `*.ts.net`).
+- Tailnet addresses (IPv4 in `100.64.0.0/10`).
+- Local account names or home folders such as `/Users/<name>` or `/home/<name>`.
+- Internal rule ids of the form `E-<WORDS>-<digits>`.
+- Internal relay or messaging-bus details: addresses, ports, membership.
+- Private repository names, or content copied from their issues and pull requests.
+- Database project refs, URLs or hashes.
+- Internal dashboards and their ports.
+- Email addresses, tokens and keys.
+- Anything about the owner's employer.
+
+Use generic terms instead: "worker host A", "the lab", `host-a`, `example/app-repo`, `<chat-id>`, `/home/user`. Bot and crew names are not internal, and labels named after them (`bot:*`, `merged-by:*`) stay as they are.
+
+`sh tests/public-hygiene.sh` checks tracked files (CI runs it) and `--stdin` checks a commit message or pull request body; real names to catch go one regex per line in the untracked `.public-hygiene.local`, never in the repo. Text atr itself posts or commits (pull request titles and bodies, commit messages, issue and review-lane comments, hub comments and commit statuses) goes through `public_text::scrub` (`src/public_text.rs`); new public output must too, and its test runs the generated bodies through the same check.
+
 ## PR flow
 
 1. Branch from `main` (`git checkout -b <topic>`); small focused PRs.

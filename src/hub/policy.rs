@@ -910,7 +910,9 @@ pub fn lane_outcome_kind(
         } else {
             fallback
         };
-        t.chars().take(200).collect::<String>()
+        // Sanitized and scrubbed before the cut: this line can reach a
+        // public commit status (#408).
+        crate::public_text::public_line(t, &[], 200)
     };
     let res = match status_s {
         _ if retrying => LaneOutcome::Pending,

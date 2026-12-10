@@ -59,6 +59,7 @@ pub mod proof_scope;
 pub mod proof_target;
 pub mod providers;
 pub mod providers_edit;
+pub mod public_text;
 pub mod quota;
 pub mod repair;
 pub mod reported;

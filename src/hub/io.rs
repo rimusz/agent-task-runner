@@ -261,6 +261,7 @@ impl GhApi for RealGh<'_> {
     }
 
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()> {
+        let body = &crate::public_text::scrub(body);
         let args: Vec<String> = [
             "issue",
             "comment",
@@ -293,7 +294,8 @@ impl GhApi for RealGh<'_> {
 }
 
 /// `gh api repos/<repo>/statuses/<sha>` with the state, context and a
-/// description cut to GitHub's 140 characters.
+/// description scrubbed of internal details (#408) and cut to GitHub's 140
+/// characters.
 pub(super) fn gh_status_args(
     repo: &str,
     sha: &str,
@@ -301,7 +303,7 @@ pub(super) fn gh_status_args(
     state: &str,
     description: &str,
 ) -> Vec<String> {
-    let description: String = description.chars().take(140).collect();
+    let description = crate::public_text::public_line(description, &[], 140);
     vec![
         "api".into(),
         "-X".into(),
