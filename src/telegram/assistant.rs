@@ -80,7 +80,7 @@ pub fn ensure_host_dir(cfg: &Config) -> Result<PathBuf> {
 }
 
 /// Per-chat provider pin. A Slack channel thread pins only itself (its
-/// session key), not every thread of the channel (#400 review).
+/// session key), not every thread of the channel (#381 review).
 pub(super) fn assistant_pref_key(chat: i64) -> String {
     if current_slack_thread().is_some() {
         return format!("telegram.assistant.{}", assistant_task_key(chat));
@@ -454,7 +454,7 @@ pub(super) fn handle_assistant(
         },
     ) {
         Ok(outcome) => {
-            // #400: who wrote, for `## Who you are talking to`.
+            // #381: who wrote, for `## Who you are talking to`.
             let speaker = match current_slack_user() {
                 Some(u) => format!("slack:{u}"),
                 None if is_slack_transport() => String::new(),
@@ -607,7 +607,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
-    // chat (#400). The scheduler already turns a run with no answer text
+    // chat (#381). The scheduler already turns a run with no answer text
     // into `empty_reply`, so this is only a guard.
     let raw = crate::handoff::last_assistant_text(&events)
         .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
@@ -675,7 +675,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     let cfg = shared.config.read().unwrap().telegram.clone();
     let footer = if let Some(chat) = chat_from_assistant_key(key) {
         // The scheduler drops the in-flight entry before delivering, so the
-        // run row names the provider (the footer said "assistant", #400).
+        // run row names the provider (the footer said "assistant", #381).
         let provider = inflight_provider(shared, key).or_else(|| {
             shared
                 .db
@@ -733,7 +733,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     }
 }
 
-/// After an answered turn: run its `ATR: /diag …` requests (#400). Returns a
+/// After an answered turn: run its `ATR: /diag …` requests (#381). Returns a
 /// line for the chat (refused, or the round limit) and whether a follow-up
 /// turn with the output was queued.
 pub fn run_diag_followup(
@@ -766,7 +766,7 @@ pub fn run_diag_followup(
 }
 
 /// The turn was queued again (next provider, fresh session, or a wait for a
-/// provider): one short line, and the "thinking" message stays up (#400).
+/// provider): one short line, and the "thinking" message stays up (#381).
 pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &str) {
     let text = super::turn::retrying_text(provider, outcome);
     if let Some(channel) = crate::slack::channel_from_assistant_key(key) {

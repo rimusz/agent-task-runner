@@ -729,7 +729,7 @@ save a fact with no Confirm. `/forget <n>` asks Confirm. Text that still
 looks like a token, key, or password is refused and not stored. Turn-log
 lines are redacted the same way.
 
-With memory on, the memory dir also holds (#400):
+With memory on, the memory dir also holds (#381):
 
 - `SOUL.md`: the persona (name, role, tone, how it works). It is created
   from `personality` (or the built-in persona) the first time and is the
@@ -743,7 +743,7 @@ With memory on, the memory dir also holds (#400):
   topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
   memory block under `### Topics` (at most 1500 characters).
 
-Optional shared brain (#400): team rulings and notes from a git repo that
+Optional shared brain (#381): team rulings and notes from a git repo that
 every chat turn reads, with the agent on. Off by default.
 
 ```toml
@@ -815,7 +815,7 @@ enabled = true
 intake_labels = ["atr:go", "atr:test", "atr:code"]
 ```
 
-Every chat turn also gets, with the agent on or off (#400):
+Every chat turn also gets, with the agent on or off (#381):
 
 - **Knowledge pack**: the atr docs (`README.md`, `CONFIG.md`,
   `HOW-IT-WORKS.md`, `TROUBLESHOOTING.md`, `USAGE.md`, `HUB.md`,
@@ -837,7 +837,7 @@ Every chat turn also gets, with the agent on or off (#400):
   `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
   cards.
 
-Session and answer rules for the chat (#400):
+Session and answer rules for the chat (#381):
 
 ```toml
 [telegram.assistant]
@@ -900,7 +900,7 @@ Setup:
    ATR_SLACK_APP_TOKEN=xapp-...
    ```
    Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
-9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#400); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
+9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#381); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
 10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, alerts channel, and what the running service sees (`socket ok`, or `service ok` in alerts-only mode), without printing either token.
 
 Go live on a running host (one host only, normally the hub):
@@ -921,7 +921,7 @@ atr doctor
 
 `atr slack test` calls `auth.test` with the bot token, posts one test message to `[slack.alerts] channel` (`atr: test alert from `atr slack test` on <host>…`), and, when `allowed_user_ids` is set, checks the app-level token with `apps.connections.open`. It prints one `ok` / `FAIL` line per step with a `fix:` line for the usual errors (`not_in_channel`: invite the bot to the channel; `channel_not_found`: use the channel ID; `not_allowed_token_type`: the two tokens are swapped), and exits 1 on any failure. It reads the tokens from the shell or `shadow.env`, so it works before the restart and before `enabled = true`. It never prints a token.
 
-`atr serve` gets the tokens from its environment, which `atr-serve.sh` fills from `shadow.env` once, at start. Host-local environment that is not a secret and not atr's (`JAVA_HOME`, `ADB_LIBUSB`, `TINCAN_CONFIG`, an extra `PATH` for maestro, …) goes in `~/.config/atr/serve-env.sh`, which the launcher sources after `shadow.env` when it exists. `atr service install` and `atr upgrade` rewrite `atr-serve.sh` from the template, so lines added to it by hand are lost; a rewrite of a launcher that differs keeps it as `atr-serve.sh.bak` and logs `replacing the service launcher`. `atr config set` reloads the config but not the environment, so **a token added to `shadow.env` needs `atr service restart`**. Until then the `slack` doctor line is not `ok`:
+`atr serve` gets the tokens from its environment, which `atr-serve.sh` fills from `shadow.env` once, at start. Host-local environment that is not a secret and not atr's (`JAVA_HOME`, `ADB_LIBUSB`, `TINCAN_CONFIG`, an extra `PATH` for maestro, …) goes in `~/.config/atr/serve-env.sh`, which the launcher sources after `shadow.env` when it exists, with `set -a` like `shadow.env`, so plain `KEY=value` lines are exported to `atr serve`. `atr service install` and `atr upgrade` rewrite `atr-serve.sh` from the template, so lines added to it by hand are lost; a rewrite of a launcher that differs keeps it as `atr-serve.sh.bak` and logs `replacing the service launcher`. `atr config set` reloads the config but not the environment, so **a token added to `shadow.env` needs `atr service restart`**. Until then the `slack` doctor line is not `ok`:
 
 ```text
 FAIL  slack   ATR_SLACK_BOT_TOKEN in shadow.env, ATR_SLACK_APP_TOKEN in shadow.env, reachable (Acme/atrbot), allow-list=1 user(s), alerts=C01234567, service: ATR_SLACK_APP_TOKEN is not set in the atr serve environment; restart atr serve after editing shadow.env
@@ -935,8 +935,8 @@ After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, 
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
-- **Channel @mentions and threads (#400):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
-- **One person across Telegram and Slack (#400):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
+- **Channel @mentions and threads (#381):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
+- **One person across Telegram and Slack (#381):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
   ```toml
   [[telegram.agent.owner]]
   name = "the owner"

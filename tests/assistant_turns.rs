@@ -1,4 +1,4 @@
-//! Chat assistant turn rules (#400): an empty answer is never reported as
+//! Chat assistant turn rules (#381): an empty answer is never reported as
 //! success (retry on a fresh session, then the next provider, else a plain
 //! "empty answer" line), a stale session starts fresh with a short chat
 //! summary, and with no `[telegram.assistant]` provider set Grok Build goes
@@ -277,7 +277,7 @@ async fn default_order_fails_over_when_grok_is_limited() {
 
 #[tokio::test]
 async fn empty_answer_waits_for_a_cooling_next_provider_instead_of_failing() {
-    // #400 review: grok answers nothing, claude is only cooling: the
+    // #381 review: grok answers nothing, claude is only cooling: the
     // question is kept and runs on claude once it is back.
     let h = harness(
         &[
@@ -327,7 +327,7 @@ async fn empty_answer_waits_for_a_cooling_next_provider_instead_of_failing() {
 
 #[tokio::test]
 async fn after_a_failed_turn_the_next_question_starts_with_grok_again() {
-    // #400 review: a failed turn must not leave `tried` behind.
+    // #381 review: a failed turn must not leave `tried` behind.
     let h = harness(
         &[
             ("grok", true, "empty_answer"),

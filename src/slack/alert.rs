@@ -131,7 +131,7 @@ pub fn send_unfiltered_alert(cfg: &Config, body: &str) {
 }
 
 /// Deliver a non-assistant task reply back to where it was queued: a DM
-/// channel (`<channel>`) or a channel thread (`<channel>/<thread ts>`, #400).
+/// channel (`<channel>`) or a channel thread (`<channel>/<thread ts>`, #381).
 pub fn deliver_task_reply(cfg: &Config, channel: &str, body: &str) {
     if !cfg.slack.enabled || channel.trim().is_empty() {
         return;

@@ -2032,7 +2032,13 @@ mod tests {
         // A regenerated launcher used to drop a hand-added `. serve-env.sh`
         // line (host-local JAVA_HOME, ADB_LIBUSB, extra PATH, ...).
         let rendered = render_serve_sh(Path::new("/opt/atr/bin/atr"));
-        let hook = rendered.find("serve-env.sh").expect("host env hook");
+        let shadow_end = rendered
+            .find(". \"$env_file\"\n  set +a")
+            .expect("shadow.env block");
+        let hook = rendered
+            .find("set -a\n  # shellcheck disable=SC1090\n  . \"$host_env\"\n  set +a")
+            .expect("serve-env.sh is sourced inside its own set -a block");
+        assert!(shadow_end < hook, "after shadow.env");
         assert!(
             hook < rendered.find("exec \"$ATR_BIN\"").unwrap(),
             "sourced before exec"
@@ -2052,6 +2058,40 @@ mod tests {
         fs::remove_file(dir.path().join("atr-serve.sh.bak")).unwrap();
         write_launcher_at(&path, Path::new("/opt/atr/bin/atr")).unwrap();
         assert!(!dir.path().join("atr-serve.sh.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_exports_plain_serve_env_lines_to_atr() {
+        // `JAVA_HOME=...` without `export` in serve-env.sh must reach atr serve.
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join(".config/atr");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("serve-env.sh"),
+            "ATR_TEST_HOST_VAR=from-host\n",
+        )
+        .unwrap();
+        let out = home.path().join("env.txt");
+        let fake = home.path().join("fake-atr");
+        fs::write(&fake, format!("#!/bin/sh\nenv > \"{}\"\n", out.display())).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = home.path().join("atr-serve.sh");
+        fs::write(&launcher, render_serve_sh(&fake)).unwrap();
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&launcher)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let env = fs::read_to_string(&out).unwrap();
+        assert!(
+            env.lines().any(|l| l == "ATR_TEST_HOST_VAR=from-host"),
+            "{env}"
+        );
     }
 
     #[test]

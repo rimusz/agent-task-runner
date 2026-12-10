@@ -740,9 +740,9 @@ pub(crate) fn write_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLoc
 }
 
 /// Error when any existing component of `path` below `base` is a symlink
-/// (#400: atr never writes through a link an agent could have planted).
+/// (#381: atr never writes through a link an agent could have planted).
 pub fn refuse_symlinks_below(base: &std::path::Path, path: &std::path::Path) -> anyhow::Result<()> {
-    // `base` itself too: a directory an agent replaced with a link (#400 review).
+    // `base` itself too: a directory an agent replaced with a link (#381 review).
     if std::fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_symlink()) {
         anyhow::bail!("refusing to use a symlinked directory: {}", base.display());
     }
@@ -759,7 +759,7 @@ pub fn refuse_symlinks_below(base: &std::path::Path, path: &std::path::Path) -> 
 
 /// A directory atr owns is usable only when no component of it from below
 /// `root` down is a symlink (an agent could have swapped any of them,
-/// #400 review). A directory outside `root` (user-configured) is checked
+/// #381 review). A directory outside `root` (user-configured) is checked
 /// itself and its parent.
 pub fn trusted_dir(root: &std::path::Path, dir: &std::path::Path) -> anyhow::Result<()> {
     match dir.strip_prefix(root) {

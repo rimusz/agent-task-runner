@@ -615,7 +615,7 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     true
 }
 
-/// #400: a task started from a chat (Telegram, or a Slack DM or thread)
+/// #381: a task started from a chat (Telegram, or a Slack DM or thread)
 /// reports a failure or a needs-attention stop back where it was started.
 /// Slack alerts go to the alerts channel, so the starting DM/thread always
 /// gets this line; a Telegram chat gets it only when the `[telegram] events`

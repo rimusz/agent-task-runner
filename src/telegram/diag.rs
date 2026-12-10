@@ -1,4 +1,4 @@
-//! Read-only atr commands for the chat assistant (#400).
+//! Read-only atr commands for the chat assistant (#381).
 //!
 //! The assistant asks with `ATR: /diag <command>` (one per line). atr runs
 //! each allow-listed command as `atr --config <this config> …` (for `hub` and

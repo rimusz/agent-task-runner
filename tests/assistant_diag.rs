@@ -1,4 +1,4 @@
-//! The chat assistant's read-only diagnosis loop and knowledge pack (#400):
+//! The chat assistant's read-only diagnosis loop and knowledge pack (#381):
 //! `ATR: /diag <command>` runs the real `atr` binary against this config,
 //! the output comes back as the next turn, rounds are capped, and the atr
 //! docs and skills are in the turn's worktree.

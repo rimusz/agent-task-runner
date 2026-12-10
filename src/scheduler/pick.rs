@@ -245,7 +245,7 @@ pub(super) fn pick_detail_excluding(
 
     // Telegram assistant with `[telegram.assistant] providers` (or, with
     // neither `providers` nor `provider` set, every provider with Grok Build
-    // first, #400): the first listed provider that is usable right now; wait
+    // first, #381): the first listed provider that is usable right now; wait
     // while a listed one is only busy/cooling; fall through when none of
     // them can ever run. A per-chat `/assistant` pin or `@provider` hint
     // wins over the list. This list is unchanged by class labels.
@@ -631,7 +631,7 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
 
 /// The provider a new Telegram assistant turn would use right now (for the
 /// "working…" message): `providers` list, else the single `provider` pin,
-/// else the default order (Grok Build first, #400).
+/// else the default order (Grok Build first, #381).
 pub fn assistant_provider_now(shared: &Shared) -> Option<String> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let ast = &cfg.telegram.assistant;

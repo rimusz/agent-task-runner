@@ -139,7 +139,7 @@ fn grok_stream_text(events: &[EventRow]) -> Option<String> {
             "thought" | "usage" | "end" => continue,
             // Only a tool step ends the answer; any other line a newer grok
             // prints after its text (a status, a compaction note) is skipped
-            // instead of losing the answer (#400).
+            // instead of losing the answer (#381).
             t if !is_tool_step(t) => continue,
             _ => {
                 if !parts.is_empty() {

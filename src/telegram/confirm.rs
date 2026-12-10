@@ -426,7 +426,7 @@ pub(super) fn handle_callback(
             thread_id: None,
         };
     }
-    // #400 review: with owners listed, only an owner may press a button that
+    // #381 review: with owners listed, only an owner may press a button that
     // changes something: Confirm / Cancel, the provider picker and "New
     // chat" (`as:`), interrupt (`ix:`) and cancel-run (`cx:`). A guest's
     // press changes nothing and is answered only to the clicker.

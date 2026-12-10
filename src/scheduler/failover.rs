@@ -110,7 +110,7 @@ pub(super) fn settle_no_provider(
         Ok("queued")
     } else {
         // A chat turn that ends here starts the next question from the top
-        // of the provider order (#400); cleared before `failed` is visible.
+        // of the provider order (#381); cleared before `failed` is visible.
         if crate::telegram::is_assistant_key(key) {
             db.set_tried(key, None)?;
         }

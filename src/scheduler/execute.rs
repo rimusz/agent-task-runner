@@ -461,7 +461,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
     if assistant {
-        // #400: atr docs and skills the chat reads with its file tools.
+        // #381: atr docs and skills the chat reads with its file tools.
         if let Err(e) = crate::telegram::knowledge::sync(&wt) {
             tracing::warn!(task = %key, "assistant knowledge pack: {e:#}");
         }
@@ -484,7 +484,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
     }
     let prefix_hash = prompt::hash_prefix(&prefix);
-    // #400: a chat session idle past `session_max_idle`, or one whose stable
+    // #381: a chat session idle past `session_max_idle`, or one whose stable
     // prefix changed, is not resumed. The turn starts a fresh session and
     // gets a short summary of the chat (below) instead.
     let mut assistant_fresh = false;
@@ -652,7 +652,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     let handoff_text = if assistant {
         // A chat starting a fresh CLI session (stale session, provider
         // switch, lost session) gets a short summary of the chat, not a
-        // worktree handoff brief (#400).
+        // worktree handoff brief (#381).
         if switching || cannot_resume || assistant_fresh {
             crate::telegram::turn::context_summary(&shared.db, &key, run_id)
         } else {
@@ -767,7 +767,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
     }
     if assistant && !resume_delta {
-        // #400: a fresh chat session pulls the shared brain (background).
+        // #381: a fresh chat session pulls the shared brain (background).
         crate::tgagent::on_session_start(&cfg);
     }
     // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
@@ -1067,7 +1067,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
     };
 
-    // #400: a chat turn that exited cleanly with no answer text is not a
+    // #381: a chat turn that exited cleanly with no answer text is not a
     // success (the chat once got the bare word "success").
     if assistant
         && result.outcome == "success"
@@ -1739,7 +1739,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer on a fresh session; failing over");
                 handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
             } else if assistant_other_provider_later(&shared, &cfg, &task_now, &provider) {
-                // #400 review: the next provider is only busy, cooling or
+                // #381 review: the next provider is only busy, cooling or
                 // limited. Keep the question, skip this provider, and wait
                 // (no `settle_no_provider`: it would clear `tried`).
                 shared.db.unconsume_run(run_id)?;
@@ -1833,7 +1833,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         let _ = crate::output::capture(&shared, &key);
     }
     if assistant {
-        // #400 review: a chat turn that ended for good starts the next
+        // #381 review: a chat turn that ended for good starts the next
         // question from the top of the provider order again.
         if shared
             .db

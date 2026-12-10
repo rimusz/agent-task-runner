@@ -146,7 +146,7 @@ async fn interrupt_without_message_leaves_task_waiting() {
     );
     // Nothing live any more: a second interrupt is a no-op. The task shows
     // `waiting` a moment before the run's in-flight slot drops; wait for
-    // that (macos-integration saw `Interrupted` here, #400 PR C run).
+    // that (macos-integration saw `Interrupted` here, #381 PR C run).
     h.wait_until(KEY, 8000, |h| {
         !h.shared.inflight.lock().unwrap().contains_key(KEY)
     })

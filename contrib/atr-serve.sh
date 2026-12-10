@@ -30,8 +30,10 @@ fi
 # launcher is rewritten by `atr service install` and `atr upgrade`.
 host_env="${HOME}/.config/atr/serve-env.sh"
 if [ -f "$host_env" ]; then
+  set -a
   # shellcheck disable=SC1090
   . "$host_env"
+  set +a
 fi
 if [ -n "${ATR_BIN:-}" ] && [ -x "${ATR_BIN}" ]; then
   exec "$ATR_BIN" serve "$@"

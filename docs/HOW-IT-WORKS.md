@@ -415,9 +415,9 @@ db; `/assistant` shows it. When the hint is set, `pick_provider` skips
 `telegram.assistant.provider` and `providers` stay empty by default: then
 the chat uses every `[[provider]]` with Grok Build (`kind = "grok"`) first and
 the rest in file order, skipping a provider that is busy, cooling or limited
-(`Config::assistant_order`, #400).
+(`Config::assistant_order`, #381).
 
-Assistant turn rules (#400, `src/telegram/turn.rs`):
+Assistant turn rules (#381, `src/telegram/turn.rs`):
 
 - **No empty success.** A chat run whose CLI exits 0 without answer text
   (no grok `text` delta after its last tool step, no `result` text) ends
@@ -452,7 +452,7 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   (one at a time, at most once a minute for session starts); the turn reads
   whatever copy is there as `## Shared brain`. `/brain note` is the only
   write: after Confirm, one commit pushed to `branch`.
-- **Slack threads and one identity** (#400). `app_mention` events from
+- **Slack threads and one identity** (#381). `app_mention` events from
   allow-listed users become `sl_<channel>_t<ts>` sessions; the thread rides
   along in the Slack transport, so replies, Confirm cards, the `/add`
   `output_spec` (`<channel>/<ts>`) and the end-of-task reply all go into the
