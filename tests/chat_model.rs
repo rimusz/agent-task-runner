@@ -393,3 +393,63 @@ async fn a_soft_model_never_pins_a_task_to_a_cooling_provider() {
         assert!(!has_model(&args, "claude-opus-5-5"), "{args:?}");
     }
 }
+
+#[tokio::test]
+async fn a_soft_model_at_its_limit_cools_and_the_provider_runs_its_own_model() {
+    // #402: claude has no fallback_models. The soft model hits its quota:
+    // that model cools, the task stays on claude, and the next run has no
+    // `--model` for it.
+    let h = harness().await;
+    std::fs::write(
+        h.fake_dir.join("claude.behavior.claude-opus-5-5"),
+        "rate_limit",
+    )
+    .unwrap();
+    say(&h, "/task_model claude claude-opus-5-5");
+    let card = say(&h, "/add host check the disk");
+    press_first(&h, &card[0]);
+    let key = h
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.key.starts_with("host-"))
+        .unwrap()
+        .key;
+    h.wait_until(&key, 60_000, |h| {
+        h.shared
+            .db
+            .list_runs(Some(&key))
+            .unwrap()
+            .iter()
+            .any(|r| r.outcome.as_deref() == Some("success"))
+    })
+    .await;
+    let runs = h.shared.db.list_runs(Some(&key)).unwrap();
+    assert!(
+        runs.iter().all(|r| r.provider == "claude"),
+        "stays on claude: {:?}",
+        runs.iter()
+            .map(|r| (&r.provider, &r.outcome))
+            .collect::<Vec<_>>()
+    );
+    assert!(h
+        .shared
+        .db
+        .cooled_models("claude")
+        .unwrap()
+        .iter()
+        .any(|m| m == "claude-opus-5-5"));
+    let args = claude_args(&h);
+    assert!(has_model(&args[0], "claude-opus-5-5"), "{:?}", args[0]);
+    assert!(
+        !has_model(args.last().unwrap(), "claude-opus-5-5"),
+        "{:?}",
+        args.last()
+    );
+    assert!(
+        !h.shared.db.provider_blocked("claude").unwrap().0,
+        "the provider itself is not cooled"
+    );
+}
