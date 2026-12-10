@@ -238,7 +238,8 @@ fn post_or_edit(
     sha: &str,
     body: &str,
 ) -> Result<()> {
-    let body = crate::triage::sanitize_comment_max(body, crate::triage::GITHUB_COMMENT_MAX_CHARS);
+    // Sanitize, then scrub (#408): the edit path PATCHes this very string.
+    let body = crate::triage::public_comment_body(body, crate::triage::GITHUB_COMMENT_MAX_CHARS);
     let api = |args: &[String], input: Option<&str>| {
         crate::triage::run_gh_with_env(gh, Some(cfg), Some(config_path), Some(repo), args, input)
     };

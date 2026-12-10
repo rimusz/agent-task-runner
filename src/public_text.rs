@@ -3,8 +3,9 @@
 //! and commit status descriptions. Repositories can be public, so before any
 //! of it leaves the machine [`scrub`] swaps internal details for neutral
 //! words: tailnet DNS names, Tailscale addresses, home folders with an
-//! account name, internal rule ids, task keys holding a chat id, and this
-//! machine's own host name. The shapes match `tests/public-hygiene.patterns`
+//! account name, internal rule ids, task keys holding a chat id, personal
+//! mail addresses, chat tokens and webhooks, and this machine's own host
+//! name. The shapes match `tests/public-hygiene.patterns`
 //! (a test runs scrubbed bodies through `tests/public-hygiene.sh --stdin`).
 //! Pure apart from reading the host name once.
 
@@ -20,6 +21,23 @@ pub const RULE_ID: &str = "<rule-id>";
 pub const CHAT_KEY: &str = "tg<chat-id>";
 /// What `/Users/<name>` or `/home/<name>` becomes.
 pub const HOME: &str = "~";
+/// What a personal mail address becomes.
+pub const EMAIL: &str = "<email>";
+/// What a Telegram bot token or a Slack token becomes.
+pub const TOKEN: &str = "<token>";
+/// What a Slack webhook (`hooks.slack.com/services/…`) becomes.
+pub const WEBHOOK: &str = "<webhook>";
+/// Mail domains whose addresses are personal (as in the hygiene patterns).
+const MAIL_DOMAINS: [&str; 8] = [
+    "gmail",
+    "googlemail",
+    "icloud",
+    "outlook",
+    "hotmail",
+    "yahoo",
+    "proton",
+    "protonmail",
+];
 
 /// [`scrub_with`] this machine's host name.
 pub fn scrub(text: &str) -> String {
@@ -28,19 +46,21 @@ pub fn scrub(text: &str) -> String {
 
 /// `text` with every internal detail above replaced, and each of `names`
 /// (host names, matched as whole words, any case) replaced by [`HOST`].
-/// Names shorter than three characters are ignored so a short worker name
-/// does not eat ordinary words. Idempotent.
+/// Names shorter than two characters are ignored; longer names are tried
+/// first, so `host-a-2` is not cut to `<host>-2` by `host-a`. Idempotent: a
+/// name is not matched inside a placeholder such as `<host>`.
 pub fn scrub_with(text: &str, names: &[String]) -> String {
     scrub_names_as(text, names, HOST)
 }
 
 /// [`scrub_with`], writing `word` for each of `names`.
 pub fn scrub_names_as(text: &str, names: &[String], word: &str) -> String {
-    let names: Vec<&str> = names
+    let mut names: Vec<&str> = names
         .iter()
         .map(|n| n.trim())
-        .filter(|n| n.len() >= 3 && n.is_ascii())
+        .filter(|n| n.len() >= 2 && n.is_ascii())
         .collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut i, mut copied) = (0, 0);
@@ -85,6 +105,17 @@ fn match_at<'w>(b: &[u8], i: usize, names: &[&str], word: &'w str) -> Option<(us
     if after_word {
         return None;
     }
+    if !prev.is_some_and(is_mail_char) {
+        if let Some(end) = email(b, i) {
+            return Some((end, EMAIL));
+        }
+    }
+    if let Some(end) = bot_token(b, i).or_else(|| slack_token(b, i)) {
+        return Some((end, TOKEN));
+    }
+    if let Some(end) = slack_webhook(b, i) {
+        return Some((end, WEBHOOK));
+    }
     if let Some(end) = tailnet_ip(b, i) {
         return Some((end, TAILNET_IP));
     }
@@ -101,11 +132,87 @@ fn match_at<'w>(b: &[u8], i: usize, names: &[&str], word: &'w str) -> Option<(us
     }
     for n in names {
         let end = i + n.len();
-        if b.len() >= end && b[i..end].eq_ignore_ascii_case(n.as_bytes()) && word_ends(b, end) {
+        let placeholder = prev == Some(b'<') && b.get(end) == Some(&b'>');
+        if b.len() >= end
+            && b[i..end].eq_ignore_ascii_case(n.as_bytes())
+            && word_ends(b, end)
+            && !placeholder
+        {
             return Some((end, word));
         }
     }
     None
+}
+
+fn is_mail_char(c: u8) -> bool {
+    is_host_char(c) || c == b'%' || c == b'+'
+}
+
+/// The end of the run from `i` of bytes `ok` accepts.
+fn run_end(b: &[u8], i: usize, ok: impl Fn(u8) -> bool) -> usize {
+    let mut j = i;
+    while j < b.len() && ok(b[j]) {
+        j += 1;
+    }
+    j
+}
+
+/// `<local>@<personal mail domain>.com|.me` from `i`.
+fn email(b: &[u8], i: usize) -> Option<usize> {
+    let at = run_end(b, i, is_mail_char);
+    if at == i || b.get(at) != Some(&b'@') {
+        return None;
+    }
+    let d = at + 1;
+    let dot = run_end(b, d, |c| c.is_ascii_alphabetic());
+    let domain = std::str::from_utf8(&b[d..dot]).ok()?.to_ascii_lowercase();
+    if !MAIL_DOMAINS.contains(&domain.as_str()) || b.get(dot) != Some(&b'.') {
+        return None;
+    }
+    let end = run_end(b, dot + 1, |c| c.is_ascii_alphabetic());
+    let tld = std::str::from_utf8(&b[dot + 1..end]).ok()?;
+    (["com", "me"].contains(&tld) && word_ends(b, end)).then_some(end)
+}
+
+fn is_token_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// A Telegram bot token, `<8-10 digits>:AA<30 or more>`, from `i`. The
+/// sample token from the Telegram docs is not one.
+fn bot_token(b: &[u8], i: usize) -> Option<usize> {
+    const SAMPLE: &[u8] = b"AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
+    let colon = digits(b, i, 10)?;
+    if colon - i < 8 || !b[colon..].starts_with(b":AA") || b[colon + 1..].starts_with(SAMPLE) {
+        return None;
+    }
+    let end = run_end(b, colon + 3, is_token_char);
+    (end - (colon + 3) >= 30).then_some(end)
+}
+
+/// A Slack token, `xox[abpr]-<6 or more digits>-…`, from `i`.
+fn slack_token(b: &[u8], i: usize) -> Option<usize> {
+    let rest = &b[i..];
+    if rest.len() < 5 || !rest.starts_with(b"xox") || !b"abpr".contains(&rest[3]) || rest[4] != b'-'
+    {
+        return None;
+    }
+    let dash = digits(b, i + 5, usize::MAX)?;
+    (dash - (i + 5) >= 6 && b.get(dash) == Some(&b'-')).then(|| run_end(b, dash, is_token_char))
+}
+
+/// `hooks.slack.com/services/…` or `…/workflows/…` from `i`, to the end of
+/// the URL path.
+fn slack_webhook(b: &[u8], i: usize) -> Option<usize> {
+    let rest = &b[i..];
+    let base = [
+        b"hooks.slack.com/services/".as_slice(),
+        b"hooks.slack.com/workflows/".as_slice(),
+    ]
+    .into_iter()
+    .find(|p| rest.starts_with(p))?
+    .len();
+    Some(run_end(b, i + base, |c| is_token_char(c) || c == b'/'))
 }
 
 /// A run of host characters from `i` holding `.ts.net` as a whole label:
@@ -183,7 +290,8 @@ fn rule_id(b: &[u8], i: usize) -> Option<usize> {
     best
 }
 
-/// `tg`, an optional `-`, six or more digits, from `i`.
+/// `tg`, an optional `-`, six or more digits, and a topic's `_t<digits>`
+/// if there is one (`tg<chat>_t<thread>`), from `i`.
 fn chat_key(b: &[u8], i: usize) -> Option<usize> {
     if !b[i..].starts_with(b"tg") {
         return None;
@@ -192,8 +300,16 @@ fn chat_key(b: &[u8], i: usize) -> Option<usize> {
     if b.get(j) == Some(&b'-') {
         j += 1;
     }
-    let end = digits(b, j, usize::MAX)?;
-    (end - j >= 6 && word_ends(b, end)).then_some(end)
+    let mut end = digits(b, j, usize::MAX)?;
+    if end - j < 6 {
+        return None;
+    }
+    if b[end..].starts_with(b"_t") {
+        if let Some(t) = digits(b, end + 2, usize::MAX) {
+            end = t;
+        }
+    }
+    word_ends(b, end).then_some(end)
 }
 
 /// `/Users/<name>` or `/home/<name>` from `i`.

@@ -19,16 +19,37 @@ fn rule_id() -> String {
 fn chat_key() -> String {
     format!("tg{}-17", 987_654_321)
 }
+fn topic_key() -> String {
+    format!("tg-{}_t42", 1_009_876_543_210u64)
+}
+fn mail() -> String {
+    format!("someone.x@{}.com", "gmail")
+}
+fn bot_token() -> String {
+    format!("{}:AA{}", 123_456_789, "b".repeat(33))
+}
+fn slack_token() -> String {
+    format!("xox{}-{}-abc", "b", 123_456_789)
+}
+fn webhook() -> String {
+    format!("https://hooks.slack.com/{}/T000/B000/xyz", "services")
+}
 
 /// Text with one of each internal detail atr must not publish.
 fn leaky() -> String {
     format!(
-        "Ran on {} ({}) in {}; see {} for task {}. Host host-q said hi.",
+        "Ran on {} ({}) in {}; see {} for task {} and {}. Host host-q said hi. \
+         Mail {}, token {} or {}, hook {}.",
         tailnet_name(),
         tailnet_ip(),
         home_dir(),
         rule_id(),
-        chat_key()
+        chat_key(),
+        topic_key(),
+        mail(),
+        bot_token(),
+        slack_token(),
+        webhook()
     )
 }
 
@@ -63,7 +84,9 @@ fn every_internal_detail_is_replaced() {
     let out = scrub_with(&leaky(), &names());
     assert_eq!(
         out,
-        "Ran on <host> (<tailnet-ip>) in ~/src/app; see <rule-id> for task tg<chat-id>-17. Host <host> said hi."
+        "Ran on <host> (<tailnet-ip>) in ~/src/app; see <rule-id> for task tg<chat-id>-17 \
+         and tg<chat-id>. Host <host> said hi. Mail <email>, token <token> or <token>, \
+         hook https://<webhook>."
     );
     assert_eq!(scrub_with(&out, &names()), out, "idempotent");
 }
@@ -78,6 +101,7 @@ fn ordinary_text_is_left_alone() {
         "/home and /Users/ alone; ~/x; a/Users/bob is not a home folder",
         "host-quick and ghost-q are other words",
         "café 100.64.1.2x ünïcode",
+        "a@example.com, 12345678:AAshort, xoxb-12, hooks.slack.com/api",
     ] {
         assert_eq!(scrub_with(s, &names()), s, "{s}");
     }
@@ -91,11 +115,25 @@ fn host_names_are_whole_words_in_any_case() {
         scrub_with("HOST-Q, host-q.lan and (host-q)", &n),
         "<host>, <host> and (<host>)"
     );
+    // Placeholders are not names, so a host called `host` stays `<host>`.
+    let host = vec!["host".to_string()];
+    assert_eq!(scrub_with("on host", &host), "on <host>");
+    assert_eq!(scrub_with("on <host>", &host), "on <host>");
     assert!(names_of("localhost").is_empty());
     assert!(names_of("ab").is_empty());
     assert_eq!(
         scrub_names_as("retried on host-q: down", &n, "<worker>"),
         "retried on <worker>: down"
+    );
+    // Longest first, whatever the config order; two-letter workers count.
+    let workers = vec!["spark".to_string(), "spark-2".to_string(), "m1".to_string()];
+    assert_eq!(
+        scrub_names_as(
+            "worker spark-2 unreachable; spark and m1 busy",
+            &workers,
+            "<worker>"
+        ),
+        "worker <worker> unreachable; <worker> and <worker> busy"
     );
 }
 
@@ -143,4 +181,16 @@ fn generated_public_bodies_pass_the_public_hygiene_check() {
     ] {
         assert_eq!(hygiene(&body), 0, "{what} leaks:\n{body}");
     }
+}
+
+/// Sanitizing can join a token the scrubber missed (an escape sequence in
+/// the middle): the posted and the edited review comment both go through
+/// `triage::public_comment_body`, which scrubs after sanitizing.
+#[test]
+fn a_detail_split_by_an_escape_is_caught_after_sanitizing() {
+    let split = format!("see E-{}\u{1b}[0m{}-{} now", "OPS", "GATE", 1234);
+    assert_eq!(
+        crate::triage::public_comment_body(&split, 4000),
+        "see <rule-id> now"
+    );
 }
