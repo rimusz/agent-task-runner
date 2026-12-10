@@ -54,6 +54,34 @@ fn call_slack_json(
     Ok(val)
 }
 
+/// What kind of conversation `channel` is (`conversations.info`): `channel`,
+/// `group` (private channel), `mpim` or `im`. Needs `channels:read` /
+/// `groups:read`; an mpim or a channel the app cannot read is an error.
+pub fn conversation_kind(
+    cfg: &SlackConfig,
+    bot_token: &str,
+    channel: &str,
+) -> std::result::Result<&'static str, String> {
+    if !channel.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("bad channel id".into());
+    }
+    let url = format!("{}/conversations.info?channel={channel}", api_base(cfg));
+    let val = call_slack_json(&url, bot_token, None, HTTP_TIMEOUT)?;
+    let c = val.get("channel").cloned().unwrap_or_default();
+    let flag = |k: &str| c.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(if flag("is_im") {
+        "im"
+    } else if flag("is_mpim") {
+        "mpim"
+    } else if flag("is_private") || flag("is_group") {
+        "group"
+    } else if flag("is_channel") {
+        "channel"
+    } else {
+        "unknown"
+    })
+}
+
 /// Request a fresh Socket Mode WebSocket URL (`wss://...`) using the app-level token (`xapp-...`).
 pub fn apps_connections_open(
     cfg: &SlackConfig,

@@ -392,14 +392,20 @@ fn parse_mention(cfg: &SlackConfig, event: &Value) -> Option<Inbound> {
     {
         return None;
     }
-    // Channels only: a group DM (`mpim`) has members who are not on the
-    // allow-list, and a DM is already its own session (#381 review).
+    // Channels only, fail closed: a group DM (`mpim`) has members who are
+    // not on the allow-list, and a DM is already its own session (#381
+    // review). Slack may leave `channel_type` out of `app_mention`.
     let channel_type = event
         .get("channel_type")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if matches!(channel_type, "im" | "mpim") {
-        tracing::debug!(channel_type, "slack: drop mention outside a channel");
+    let channel_id = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    if !mention_channel_ok(cfg, channel_id, channel_type) {
+        tracing::debug!(
+            channel_type,
+            channel = channel_id,
+            "slack: drop mention outside a channel"
+        );
         return None;
     }
     let user = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
@@ -428,6 +434,56 @@ fn parse_mention(cfg: &SlackConfig, event: &Value) -> Option<Inbound> {
         text,
         thread: Some(thread),
     })
+}
+
+static CONVERSATION_KINDS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+/// Test seam: what `conversations.info` would say about `channel`.
+pub fn set_conversation_kind_for_test(channel: &str, kind: &str) {
+    CONVERSATION_KINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(channel.to_string(), kind.to_string());
+}
+
+/// A mention may open a thread session only in a public or private channel.
+/// A `D…` id never; a missing `channel_type` is looked up (cached), and an
+/// unknown answer is a no.
+fn mention_channel_ok(cfg: &SlackConfig, channel: &str, channel_type: &str) -> bool {
+    if channel.starts_with('D') {
+        return false;
+    }
+    match channel_type {
+        "channel" | "group" => return true,
+        "" => {}
+        _ => return false,
+    }
+    let cached = CONVERSATION_KINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(channel).cloned());
+    let kind = match cached {
+        Some(k) => k,
+        None => {
+            let Some(token) = bot_token(cfg) else {
+                return false;
+            };
+            match client::conversation_kind(cfg, &token, channel) {
+                Ok(k) => {
+                    set_conversation_kind_for_test(channel, k);
+                    k.to_string()
+                }
+                Err(e) => {
+                    tracing::warn!(channel, "slack: cannot tell what kind of conversation a mention came from ({e}); ignoring it");
+                    return false;
+                }
+            }
+        }
+    };
+    matches!(kind.as_str(), "channel" | "group")
 }
 
 /// Drop leading `<@U…>` mentions of the bot (and any others before the text).

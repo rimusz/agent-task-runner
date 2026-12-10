@@ -1490,6 +1490,7 @@ fn mention_envelope(
     let mut ev = json!({
         "type": "app_mention",
         "channel": channel,
+        "channel_type": "channel",
         "user": user,
         "text": text,
         "ts": ts,
@@ -2024,4 +2025,80 @@ slack = "U_OWNER"
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn mention_channel_kind_fails_closed() {
+    // #381 review: a DM id is never a thread session, and a mention whose
+    // conversation kind is unknown is ignored.
+    let cfg = SlackConfig {
+        enabled: true,
+        allowed_user_ids: vec!["U_OWNER".into()],
+        ..SlackConfig::default()
+    };
+    let no_type = |ch: &str| {
+        let mut env = mention_envelope("U_OWNER", ch, "1.2", None, "<@UBOT> hi");
+        env["payload"]["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("channel_type");
+        env
+    };
+    // A DM id, with or without a type.
+    assert!(parse_inbound(&cfg, &no_type("D777")).is_none());
+    let mut dm = mention_envelope("U_OWNER", "D777", "1.2", None, "<@UBOT> hi");
+    dm["payload"]["event"]["channel_type"] = json!("channel");
+    assert!(parse_inbound(&cfg, &dm).is_none());
+    // No type and no way to ask Slack (no token): ignored.
+    assert!(parse_inbound(&cfg, &no_type("C_UNKNOWN1")).is_none());
+    // No type, Slack says mpim: ignored; says channel: served.
+    set_conversation_kind_for_test("GMPIM1", "mpim");
+    assert!(parse_inbound(&cfg, &no_type("GMPIM1")).is_none());
+    set_conversation_kind_for_test("CPUB1", "channel");
+    assert!(parse_inbound(&cfg, &no_type("CPUB1")).is_some());
+    set_conversation_kind_for_test("GPRIV1", "group");
+    assert!(parse_inbound(&cfg, &no_type("GPRIV1")).is_some());
+}
+
+#[test]
+fn conversation_kind_reads_conversations_info() {
+    for (body, want) in [
+        (
+            r#"{"ok":true,"channel":{"id":"G1","is_mpim":true}}"#,
+            "mpim",
+        ),
+        (
+            r#"{"ok":true,"channel":{"id":"C1","is_channel":true}}"#,
+            "channel",
+        ),
+        (
+            r#"{"ok":true,"channel":{"id":"C2","is_channel":true,"is_private":true}}"#,
+            "group",
+        ),
+    ] {
+        let (base, received, handle) = start_mock_slack_http(200, body.to_string(), 1);
+        let cfg = SlackConfig {
+            api_base: base,
+            ..SlackConfig::default()
+        };
+        assert_eq!(
+            client::conversation_kind(&cfg, "xoxb-test", "C1").unwrap(),
+            want
+        );
+        let _ = handle.join();
+        assert!(received.lock().unwrap()[0]
+            .0
+            .contains("/conversations.info?channel=C1"));
+    }
+    let (base, _r, handle) = start_mock_slack_http(
+        200,
+        r#"{"ok":false,"error":"missing_scope"}"#.to_string(),
+        1,
+    );
+    let cfg = SlackConfig {
+        api_base: base,
+        ..SlackConfig::default()
+    };
+    assert!(client::conversation_kind(&cfg, "xoxb-test", "C1").is_err());
+    let _ = handle.join();
 }

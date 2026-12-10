@@ -889,6 +889,7 @@ Setup:
    - `im:read` — read DM metadata
    - `im:write` — open/reply in DMs
    - `app_mentions:read` — optional: receive @mentions in channels (thread sessions, below)
+   - `channels:read`, `groups:read` — with mentions: when Slack leaves `channel_type` out of a mention, atr asks `conversations.info` whether it is a channel; if it cannot tell (no scope, a group DM), the mention is ignored
 4. **Event Subscriptions** (*Features → Event Subscriptions* → turn on): under *Subscribe to bot events*, add `message.im` (and `app_mention` for channel @mentions).
 5. **Interactivity & Shortcuts** (*Features → Interactivity & Shortcuts* → turn on) so Block Kit **Confirm / Cancel** buttons deliver `block_actions` over Socket Mode.
 6. **App Home** (*Features → App Home*): enable *Messages Tab* and *Allow users to send Slash commands and messages from the messages tab* so you can DM the bot.
