@@ -1,6 +1,7 @@
 pub(crate) mod alert;
 mod assistant;
 mod client;
+pub mod command_table;
 mod commands;
 mod confirm;
 pub mod diag;
@@ -93,29 +94,10 @@ pub(crate) use task_card::deliver_task_reply;
 pub(crate) use task_card::report_back;
 
 pub(super) const MAX_TEXT: usize = 3500;
-pub(super) const COMMANDS: &str = "\
-atr Telegram · all commands
-
-Watch
-• status [done|failed|running|waiting|idle|all] · tasks / task <id> / diff <id>
-• doctor · tokens — health, GitHub tokens
-• usage [period] — spend & cache
-• ui — dashboard link
-• hosts (hub, swarm) — workers, hub queue, host load
-
-Work
-• add [repo|host] [flags] <prompt> — queue (Confirm) · cancel / retry / approve / pr <id>
-• code <repo> [--pr] <prompt> · test <repo> #<n>|<prompt>
-
-Control
-• pause · resume · providers · repos · assistant · new
-• enable / disable · config · shadow
-• providers: enable · disable · move · model (config edits, Confirm)
-• enable / disable are temporary overrides; providers enable/disable persist
-• config: get · set
-
-Prefix with / (e.g. /status).
-Plain text or @provider talks to the assistant; reply to a task card to steer. Queued tasks need Confirm.";
+/// Full `/help` guide, generated from [`command_table::TABLE`].
+pub(super) fn commands_text(agent_on: bool) -> String {
+    command_table::help_text(agent_on)
+}
 
 /// Marks an `Outgoing` text as Telegram HTML; stripped before sending.
 pub(crate) const HTML_MARK: &str = "\u{2063}html\u{2063}";
@@ -717,7 +699,7 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
     let cmd = strip_bot_mention(text);
     matches!(
         cmd.split_whitespace().next().unwrap_or(""),
-        "/doctor" | "/label"
+        "/doctor" | "/label" | "/diag"
     )
 }
 
@@ -975,31 +957,17 @@ pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str, toast
         .send_json(body);
 }
 
-/// Commands registered with BotFather via setMyCommands (shown in the `/` menu).
-/// Daily commands only; everything else stays typeable and is listed in /help.
-pub const BOT_COMMANDS: &[(&str, &str)] = &[
-    ("status", "Last 24 hours & live tasks"),
-    ("code", "Code on a repo (diff & PR)"),
-    ("test", "Run or trigger a proof"),
-    ("tasks", "Tasks: 24 hours, 7 days, 30 days"),
-    ("task", "Inspect a task: /task <id>"),
-    ("diff", "View diff for a task"),
-    ("new", "Start a fresh chat session"),
-    ("assistant", "Switch chat provider"),
-    ("usage", "Spend & plan quotas"),
-    ("hosts", "Workers, hub queue & host load"),
-    ("doctor", "Health checks (problems only)"),
-    ("help", "Full command guide"),
-];
-
-pub fn bot_commands_payload() -> Value {
-    json!({"commands": BOT_COMMANDS.iter().map(|(c, d)| json!({"command": c, "description": d})).collect::<Vec<_>>()})
+/// `setMyCommands` payload (the `/` menu): every command in
+/// [`command_table::TABLE`], the agent ones only while the agent is on.
+pub fn bot_commands_payload(agent_on: bool) -> Value {
+    json!({"commands": command_table::menu(agent_on)
+        .into_iter()
+        .map(|(c, d)| json!({"command": c, "description": d}))
+        .collect::<Vec<_>>()})
 }
 
-/// The `/` menu is the same tight list with the agent on or off; the agent
-/// commands (`/memory`, `/hub`, ...) stay typeable and are listed in /help.
-pub(super) fn agent_commands_payload(_cfg: &TelegramConfig) -> Value {
-    bot_commands_payload()
+pub(super) fn agent_commands_payload(cfg: &TelegramConfig) -> Value {
+    bot_commands_payload(cfg.agent.enabled)
 }
 
 pub(super) static COMMANDS_SET: OnceLock<()> = OnceLock::new();
