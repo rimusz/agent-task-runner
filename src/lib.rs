@@ -16,6 +16,7 @@ pub mod desktop;
 pub mod detect;
 pub mod doctor;
 pub mod duration;
+pub mod follow_hub;
 pub mod gc;
 pub mod gh_token;
 pub mod gh_token_cli;

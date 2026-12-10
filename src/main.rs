@@ -457,6 +457,10 @@ enum Cmd {
         /// services keep running the old version until `atr service restart`.
         #[arg(long)]
         no_restart: bool,
+        /// The worker's own follow-the-hub upgrade (#418): started by the
+        /// service with `[upgrade] follow_hub`, not by hand.
+        #[arg(long, hide = true, requires = "version", conflicts_with_all = ["force", "no_restart"])]
+        follow_hub: bool,
     },
     /// Restore the previous binary, config, and database; refresh the atr
     /// skill; restart the worker and then the hub. Refuses while the worker
@@ -2190,7 +2194,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             version,
             force,
             no_restart,
+            follow_hub,
         } => {
+            if follow_hub {
+                let v = version.as_deref().unwrap_or_default();
+                println!("{}", atr::follow_hub::upgrade_cmd(&path, v)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             let msg = atr::upgrade::upgrade(version.as_deref(), force, no_restart, &path)?;
             println!("{msg}");
             Ok(ExitCode::SUCCESS)

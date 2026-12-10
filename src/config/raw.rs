@@ -66,6 +66,9 @@ pub struct RawConfig {
     pub gc: RawGc,
     #[serde(default)]
     pub update: RawUpdate,
+    /// `[upgrade]`: follow the hub's atr version (#418). Off by default.
+    #[serde(default)]
+    pub upgrade: RawUpgrade,
     #[serde(default)]
     pub notify: RawNotify,
     /// Optional custom name → kind + model. Built-ins live in `presets.rs`.
@@ -341,6 +344,15 @@ pub struct RawPreset {
     pub model: String,
     #[serde(default)]
     pub cli: String,
+}
+
+/// `[upgrade]` (#418).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawUpgrade {
+    /// A worker that reports to a hub upgrades itself to the hub's exact
+    /// version when it is idle. Default off.
+    #[serde(default)]
+    pub follow_hub: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

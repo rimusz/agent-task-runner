@@ -341,6 +341,25 @@ pub(crate) fn upgrade_with(
     Ok(Outcome::Upgraded(msg))
 }
 
+/// The swap of `atr upgrade <version> --follow-hub` (#418): download, check
+/// and install `version` with the backup `atr rollback` reads, while the
+/// worker is idle. Restarts nothing: `follow_hub::run_upgrade` restarts and
+/// checks health itself.
+pub(crate) fn swap_for_follow(version: &str, config_path: &Path) -> Result<String> {
+    let mut env = Env::real()?;
+    let path = config_path.to_path_buf();
+    env.gate = Some(Box::new(move || {
+        crate::service::restart_gate(
+            &path,
+            "upgrading",
+            "the follow-hub upgrade tries again later",
+        )
+    }));
+    match upgrade_with_resync(Some(version), false, config_path, &env)? {
+        Outcome::Upgraded(msg) | Outcome::UpToDate(msg) => Ok(msg),
+    }
+}
+
 pub fn rollback(config_path: &Path) -> Result<String> {
     crate::service::restart_gate(
         config_path,

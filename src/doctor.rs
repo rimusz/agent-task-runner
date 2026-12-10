@@ -888,6 +888,13 @@ pub async fn run_with_listen(
                 let status = if ok { Status::Ok } else { Status::Warn };
                 push(&mut checks, &name, status, detail, hint);
             }
+            // #418: `[upgrade] follow_hub` on this worker.
+            if let Some((ok, detail, hint)) =
+                crate::follow_hub::doctor_line(cfg, &db, jiff::Timestamp::now())
+            {
+                let status = if ok { Status::Ok } else { Status::Warn };
+                push(&mut checks, "follow hub", status, detail, hint);
+            }
         }
     }
 
@@ -5385,7 +5392,7 @@ allowed_chat_ids = []
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, held, cap_reached (no resumes left), waiting_for_input"
+            "failures only: failed, needs_attention, held, cap_reached (no resumes left), waiting_for_input, upgrade_failed"
         );
         assert_eq!(digest.status, Status::Ok);
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent 2026-12-03");
@@ -5406,7 +5413,7 @@ daily_summary = "04:00 UTC"
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held, waiting_for_input"
+            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held, waiting_for_input, upgrade_failed"
         );
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent never");
     }

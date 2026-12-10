@@ -1118,3 +1118,119 @@ fn a_proof_lane_finish_carries_its_verdict() {
     // The hub takes it.
     assert_eq!(receive(&s, r).code, 200);
 }
+
+/// #418: one worker at a time holds the upgrade slot; it is given back when
+/// the worker stops asking or reports the version it asked for, and ends by
+/// itself when the worker goes quiet.
+#[test]
+fn the_upgrade_slot_is_one_worker_at_a_time() {
+    let rt = Runtime::default();
+    let t0 = Instant::now();
+    assert!(rt.upgrade_slot("a", "0.1.90", "0.1.80", t0));
+    assert!(!rt.upgrade_slot("b", "0.1.90", "0.1.80", t0), "a holds it");
+    // Asking again renews a's lease.
+    assert!(rt.upgrade_slot("a", "0.1.90", "0.1.80", t0));
+    // b reporting without an ask changes nothing for a.
+    assert!(!rt.upgrade_slot("b", "", "0.1.80", t0));
+    assert_eq!(rt.upgrade_holder(t0).unwrap().0, "a");
+    // a comes back on 0.1.90 and asks no more: the slot is free for b.
+    assert!(!rt.upgrade_slot("a", "", "0.1.90 (abc1234)", t0));
+    assert!(rt.upgrade_holder(t0).is_none());
+    assert!(rt.upgrade_slot("b", "0.1.90", "0.1.80", t0));
+    // b goes quiet: after the lease, c gets it.
+    assert!(!rt.upgrade_slot("c", "0.1.90", "0.1.80", t0));
+    let later = t0 + UPGRADE_LEASE + Duration::from_secs(1);
+    assert!(rt.upgrade_slot("c", "0.1.90", "0.1.80", later));
+    // A worker that reports the version it asked for gives the slot back
+    // even while it still asks (an old record).
+    assert!(!rt.upgrade_slot("c", "0.1.90", "0.1.90", later));
+    assert!(rt.upgrade_holder(later).is_none());
+}
+
+/// #418 over the hub's own receive: the answer carries `upgrade_slot` and
+/// `upgrade_hold`, `[hub] upgrade_hold` gives no slot, and a report without
+/// `upgrade_to` (every worker before #418) is answered as before.
+#[test]
+fn the_hub_answers_upgrade_asks_and_holds() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let ask = |worker: &str, to: &str| Report {
+        worker: worker.into(),
+        version: "0.1.80".into(),
+        interval_secs: 30,
+        upgrade_to: to.into(),
+        ..Report::default()
+    };
+    let plain = receive(&hub, ask("m1", ""));
+    assert_eq!(plain.body["upgrade_slot"], false);
+    assert_eq!(plain.body["upgrade_hold"], false);
+    assert_eq!(
+        receive(&hub, ask("m1", "0.1.90")).body["upgrade_slot"],
+        true
+    );
+    assert_eq!(
+        receive(&hub, ask("mhost", "0.1.90")).body["upgrade_slot"],
+        false
+    );
+    // An old worker's report has no field at all.
+    let old: Report = serde_json::from_str(r#"{"worker": "m1", "version": "0.1.80"}"#).unwrap();
+    assert_eq!(old.upgrade_to, "");
+    assert!(!serde_json::to_string(&old).unwrap().contains("upgrade_to"));
+
+    let held = HUB.replace(
+        "[hub]\nenabled = true",
+        "[hub]\nenabled = true\nupgrade_hold = true",
+    );
+    let hd = tempfile::tempdir().unwrap();
+    let hub = shared_with(hd.path(), &held);
+    let r = receive(&hub, ask("m1", "0.1.90"));
+    assert_eq!(r.body["upgrade_slot"], false);
+    assert_eq!(r.body["upgrade_hold"], true);
+}
+
+/// #418 on the worker: the report asks for the version `follow_hub` wants,
+/// and the slot the hub gives is kept for that version only.
+#[test]
+fn the_reporter_carries_the_ask_and_keeps_the_slot_for_it() {
+    let d = tempfile::tempdir().unwrap();
+    let w = shared_with(
+        d.path(),
+        "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+    );
+    let cfg = w.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let link = || delivery(&cfg, &w.db).unwrap();
+    let mut rep = Reporter::default();
+    let r = rep.step(&w, &cfg, &tgt).unwrap();
+    assert_eq!(r.upgrade_to, "");
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "upgrade_slot": true, "upgrade_hold": false})),
+    );
+    assert_eq!(
+        link().upgrade_slot,
+        "",
+        "a slot nobody asked for is no slot"
+    );
+    assert_eq!(link().upgrade_hold, Some(false));
+
+    crate::follow_hub::record(&w.db, "", "", "deferred", "", Timestamp::now());
+    let mut st = crate::follow_hub::load(&w.db);
+    st.ask = "0.1.90".into();
+    w.db.meta_set("follow_hub_state", &serde_json::to_string(&st).unwrap())
+        .unwrap();
+    // A new ask goes out at once, not at the next heartbeat.
+    let r = rep.step(&w, &cfg, &tgt).unwrap();
+    assert_eq!(r.upgrade_to, "0.1.90");
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "upgrade_slot": true, "upgrade_hold": false})),
+    );
+    assert_eq!(link().upgrade_slot, "0.1.90");
+    // An older hub says nothing: no slot, and no hold word.
+    rep.settle(&w, 0, &Ok(json!({"ok": true})));
+    assert_eq!(link().upgrade_slot, "");
+    assert_eq!(link().upgrade_hold, None);
+}

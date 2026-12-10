@@ -129,6 +129,11 @@ pub struct RawHub {
     /// and host load.
     #[serde(default)]
     pub router: RawHubRouter,
+    /// Hold workers that follow the hub's version (`[upgrade] follow_hub`):
+    /// while true the hub hands out no upgrade slot (#418). For a release
+    /// that must be rolled out by hand.
+    #[serde(default)]
+    pub upgrade_hold: bool,
 }
 
 /// `[hub.router]`.
@@ -337,6 +342,7 @@ impl Default for RawHub {
             allowed_workers: BTreeMap::new(),
             cost: BTreeMap::new(),
             router: RawHubRouter::default(),
+            upgrade_hold: false,
         }
     }
 }
@@ -425,6 +431,8 @@ pub struct HubConfig {
     pub costs: TaskCosts,
     /// Smart router config (`[hub.router]`).
     pub router: HubRouterConfig,
+    /// `[hub] upgrade_hold`: no upgrade slot for following workers (#418).
+    pub upgrade_hold: bool,
 }
 
 impl Default for HubConfig {
@@ -455,6 +463,7 @@ impl Default for HubConfig {
             allowed_workers: BTreeMap::new(),
             costs: TaskCosts::default(),
             router: HubRouterConfig::default(),
+            upgrade_hold: false,
         }
     }
 }
@@ -973,6 +982,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         allowed_workers,
         costs,
         router,
+        upgrade_hold: raw.upgrade_hold,
     })
 }
 

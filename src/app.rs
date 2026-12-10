@@ -1198,6 +1198,7 @@ impl Shared {
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "hub_heartbeats": crate::hub_report::hub_status_json(&cfg, &self.db),
             "hub_report": crate::hub_report::worker_status_json(&cfg, &self.db),
+            "follow_hub": crate::follow_hub::status_json(&cfg, &self.db),
             "retry": {
                 "enabled": cfg.retry.enabled,
                 "max_attempts": cfg.retry.max_attempts,
@@ -1408,6 +1409,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
             crate::hub_report::report_loop(report, role.runs_hub()),
         ) => {}
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
+        _ = gated(role.runs_tasks(), crate::follow_hub::follow_loop(shared.clone())) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
         _ = crate::shared_config::pull_loop(shared.clone()) => {}
@@ -2190,6 +2192,10 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         out.push('\n');
     }
     for line in crate::hub_report::status_lines(v) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if let Some(line) = crate::follow_hub::status_line(v) {
         out.push_str(&line);
         out.push('\n');
     }
