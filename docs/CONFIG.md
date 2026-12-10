@@ -1002,7 +1002,9 @@ A `[[repo]]` with no `label` inherits `[github] label`; if both are empty it use
 Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`,
 `lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
 `notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
-issues of this repo; empty = `[hub] notify_agent`).
+issues of this repo; empty = `[hub] notify_agent`), `owner` (the Tincan agent
+a `needs_attention` task of this repo is sent back to; empty = off, see
+[Tincan task pings](#tincan-task-pings-notifytincan)).
 
 ```bash
 atr repos list
@@ -1974,7 +1976,25 @@ notify_agent = "nixer"         # first matching task label wins (case-insensitiv
 
 Owner for one event: a task-level owner if the task carries one, else the
 first `[labels.<name>] notify_agent` in the task's label list, else
-`default_agent`. One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
+`default_agent`. A `needs_attention` event of a repo with `[[repo]] owner`
+goes to that owner instead (once, on this same sink), and its message adds
+`owner=<agent>` and `class=<class>`. Classes: `tests_modified`,
+`cap_exhausted`, `verify_failed`, `review`, `no_op`, `check_only_modified`,
+`nothing_delivered`, `other`. A class listed in `[notify] human_classes`
+keeps the usual route above. Both keys are empty by default, so nothing
+changes until you set them:
+
+```toml
+[notify]
+human_classes = []             # e.g. ["tests_modified"]; any class name
+
+[[repo]]
+name = "app"
+github = "example/app-repo"
+owner = "app-bot"              # one Tincan agent name
+```
+
+One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
 `--about <request-id>` is added when the task came from a Tincan request
 (not stored on the task row yet, so omitted until intake sets one).
 The ping is fire-and-forget (about 10s timeout covering message build +
