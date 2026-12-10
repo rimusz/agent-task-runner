@@ -437,6 +437,9 @@ struct Groups {
     done: Vec<Value>,
     /// Failed tasks older than `RECENT_HOURS`, left out of the main view.
     older_failed: usize,
+    /// Needs-attention tasks listed under Stuck, by who has them (empty
+    /// name = a person).
+    sent_back: std::collections::BTreeMap<String, usize>,
 }
 
 struct Problem {
@@ -544,8 +547,29 @@ pub fn build(i: &Input<'_>) -> Value {
             text: "New work is paused on the hub (resume with `atr resume` or /resume)".into(),
         });
     }
-    if !groups.stuck.is_empty() {
-        let n = groups.stuck.len();
+    // Tasks that went back to an owner bot are not a warning for a person.
+    let with_owner: usize = groups
+        .sent_back
+        .iter()
+        .filter(|(to, _)| !to.is_empty())
+        .map(|(_, n)| *n)
+        .sum();
+    let sent_back_note = {
+        let parts: Vec<String> = groups
+            .sent_back
+            .iter()
+            .filter(|(to, _)| !to.is_empty())
+            .map(|(to, n)| format!("{to} ({n})"))
+            .collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(", sent back to {}", parts.join(", "))
+        }
+    };
+    let needs_person = groups.stuck.len().saturating_sub(with_owner);
+    if needs_person > 0 {
+        let n = needs_person;
         problems.push(Problem {
             fail: false,
             text: if n == 1 {
@@ -595,7 +619,7 @@ pub fn build(i: &Input<'_>) -> Value {
         count(groups.running.len(), "task running", "tasks running"),
         format_args!("{} waiting", groups.waiting.len() + groups.held.len()),
         extra(untaken.len(), "cannot be taken"),
-        format_args!("{} stuck", groups.stuck.len()),
+        format_args!("{} stuck{sent_back_note}", groups.stuck.len()),
     );
     let sub = if all_down && !none {
         "No machine is answering the hub.".to_string()
@@ -650,6 +674,15 @@ pub fn build(i: &Input<'_>) -> Value {
             "stuck": cap(groups.stuck),
             "done": cap(groups.done),
             "older_failed": groups.older_failed,
+            "sent_back": groups.sent_back.iter().map(|(to, n)| json!({
+                "to": to,
+                "count": n,
+                "text": if to.is_empty() {
+                    format!("waiting on a person ({n})")
+                } else {
+                    format!("sent back to {to} ({n})")
+                },
+            })).collect::<Vec<_>>(),
         },
         "usage": usage(i, &when),
         "hub": {
@@ -1024,15 +1057,18 @@ fn worker_rows(
                         out.older_failed += 1;
                         continue;
                     }
-                    let lead = if status == "needs_attention" {
-                        "needs you"
+                    let reason = if status == "needs_attention" {
+                        let repo = s(t, "repo");
+                        let to = match crate::attention::route(i.cfg, repo, &why) {
+                            crate::attention::Route::Owner(o) => o,
+                            crate::attention::Route::Human => String::new(),
+                        };
+                        *out.sent_back.entry(to).or_default() += 1;
+                        crate::attention::sent_back_text(i.cfg, repo, &why)
+                    } else if why.is_empty() {
+                        "failed".to_string()
                     } else {
-                        "failed"
-                    };
-                    let reason = if why.is_empty() {
-                        lead.to_string()
-                    } else {
-                        format!("{lead}: {why}")
+                        format!("failed: {why}")
                     };
                     (
                         &mut out.stuck,

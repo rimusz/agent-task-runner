@@ -399,6 +399,37 @@ The hub works only on issues and pull requests that are open on GitHub. For one 
 
 A reopened issue is claimed again when someone puts an intake label on it.
 
+## Tasks that need attention
+
+A task that ends in `needs_attention` (passed with nothing delivered, an
+unpushed commit, a check-only run that modified files, tests edited, needs
+input) goes back to the repo's owner, not to a person.
+
+```toml
+[[repo]]
+name = "app"
+owner = "nixer"          # a Tincan agent name; empty = [notify.tincan] default_agent
+
+[notify]
+human_classes = []       # classes that really need a person; empty by default
+```
+
+- The owner gets one `[notify.tincan]` message with the task key, the reason,
+  the repo, the issue or PR, and the `worktree=` / `branch=` / `sha=` that hold
+  any commit. Telegram and Slack stay quiet for it. With no owner (or no
+  `[notify.tincan]`) the old path is unchanged.
+- `human_classes` names built-in classes (`tests_modified`, `verify_failed`,
+  `review_limit`, `check_only_modified`, `no_op`, `cap_exhausted`,
+  `nothing_delivered`, `needs_input`) or words of the reason (`spend`,
+  `device`). A match goes to a person, who is told "waiting on a person".
+- The hub dashboard shows `sent back to nixer: <reason>` on each row and
+  `sent back to nixer (3)` above the Stuck rows. A separate
+  `waiting on a person (n)` count appears only for human classes.
+- The owner resolves a task with `atr retry <key>`, `atr cancel <key>` or
+  `atr tasks rm <key>`. A resolved task leaves the Stuck list and the count.
+- Adding `owner` or `human_classes` is a config change: apply the host config
+  (owner per repo on every worker) before releasing the build that reads it.
+
 ## Fail path
 
 When `retry_once = true` (default) and the lane has not been retried or moved:

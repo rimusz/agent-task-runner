@@ -3928,7 +3928,9 @@ github = "acme/app"
     let txt = super::format::format_other_hosts(&workers, status::GroupFilter::all(), None, false);
     assert!(txt.contains("Other hosts"), "{txt}");
     assert!(
-        txt.contains("app-1 — needs you, tests_modified https://github.com/acme/app/issues/1"),
+        txt.contains(
+            "app-1 — sent back to its owner, tests_modified https://github.com/acme/app/issues/1"
+        ),
         "{txt}"
     );
     assert!(
@@ -4002,9 +4004,11 @@ github = "acme/app"
         .unwrap();
 
     let text = daily_summary_text(&shared);
-    assert!(text.contains("Needs you (1)"), "{text}");
+    assert!(text.contains("Sent back or failed (1)"), "{text}");
     assert!(
-        text.contains("app-need — needs you, tests_modified https://github.com/acme/app/issues/10"),
+        text.contains(
+            "app-need — waiting on a person, tests_modified https://github.com/acme/app/issues/10"
+        ),
         "{text}"
     );
     assert!(text.contains("Still open (1)"), "{text}");

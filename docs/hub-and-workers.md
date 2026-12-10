@@ -225,7 +225,7 @@ What is on it, top to bottom:
    - **Running**: the latest progress line and for how long.
    - **Waiting**: queued on a machine ("waiting for nixer-app #371 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mini: busy (coding); m1: outside its daytime window"). An issue that waiting will not place reads without "yet" ("no machine can take it: m1: GitHub intake off") and puts the page on `Needs attention` (`1 issue cannot be taken by any machine: acme/app #11`): every machine is out for a reason that needs a person (draining, turned off, not answering, GitHub intake off or sign-in failing, paused, not allowed for the repo, or without the repo or its label). A draining machine alone is still not a problem.
    - **Held**: on hold, with the hold reason.
-   - **Stuck**: needs you or failed in the last 24 hours, or handed to a machine that stopped answering. Older failures are counted, not listed.
+   - **Stuck**: sent back to an owner or failed in the last 24 hours, or handed to a machine that stopped answering. Older failures are counted, not listed.
    - **Done today**: finished today in the display timezone.
    A row that the hub moved says so ("Earlier: the machine did not start it in time, so the hub moved it").
 4. **Provider usage**: one bar per plan limit with the percent used and the reset time. Machines that report the same number (one account) share a bar; machines that differ get a bar each. Above 70% the bar says `getting full`, above 90% `almost used up`.

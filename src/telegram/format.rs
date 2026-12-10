@@ -191,7 +191,7 @@ fn remote_task_detail(
                 return None;
             }
             let label = if st == "needs_attention" {
-                "needs you"
+                "sent back to its owner"
             } else {
                 "failed"
             };
@@ -1473,12 +1473,12 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         .iter()
         .filter(|t| matches!(t.status.as_str(), "needs_attention" | "failed") && is_today(t))
         .map(|t| {
-            let state = if t.status == "needs_attention" {
-                "needs you"
-            } else {
-                "failed"
-            };
             let reason = digest_task_reason(t);
+            let state = if t.status == "needs_attention" {
+                crate::attention::lead(&cfg, t.repo.as_deref().unwrap_or(""), &reason)
+            } else {
+                "failed".to_string()
+            };
             let link = digest_task_link(&cfg, t);
             let mut s = format!("• {} — {state}", t.key);
             if !reason.is_empty() {
@@ -1490,7 +1490,7 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
             s
         })
         .collect();
-    append_digest_list(&mut out, "Needs you", needs_you);
+    append_digest_list(&mut out, "Sent back or failed", needs_you);
 
     let still_open: Vec<String> = visible
         .iter()

@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod app;
+pub mod attention;
 pub mod auth_probe;
 pub mod bootlog;
 pub mod cache_miss;

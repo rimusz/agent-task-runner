@@ -527,6 +527,9 @@ pub struct NotifyConfig {
     pub command: String,
     pub timeout: Duration,
     pub tincan: TincanConfig,
+    /// Needs-attention classes (see [`crate::attention`]) that go to a person
+    /// instead of the repo owner. Empty by default.
+    pub human_classes: Vec<String>,
 }
 
 /// `[notify.tincan]`. Empty `events` after parse is the built-in default set.
@@ -1678,6 +1681,13 @@ impl Config {
                     parse_duration(&raw.notify.timeout)?
                 },
                 tincan: parse_tincan(raw.notify.tincan)?,
+                human_classes: raw
+                    .notify
+                    .human_classes
+                    .iter()
+                    .map(|c| crate::attention::norm_class(c))
+                    .filter(|c| !c.is_empty())
+                    .collect(),
             },
             retry: parse_retry(raw.retry)?,
             restart: RestartConfig {
@@ -1728,6 +1738,14 @@ impl Config {
                                 crate::tincan::validate_agent(
                                     &format!("[[repo]] {name} notify_agent"),
                                     &r.notify_agent,
+                                )?
+                            },
+                            owner: if r.owner.trim().is_empty() {
+                                String::new()
+                            } else {
+                                crate::tincan::validate_agent(
+                                    &format!("[[repo]] {name} owner"),
+                                    &r.owner,
                                 )?
                             },
                             shorthand: false,

@@ -550,7 +550,7 @@ host_dir = "~/atr-ops"
 run-time cap alerts with no resumes left (`all` is the default). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
 never stall / CLI hang / heartbeat). `daily_summary = "04:00 UTC"` sends a daily
-digest once a day at that time (lists Needs you, Still open, Done with links,
+digest once a day at that time (lists Sent back or failed, Still open, Done with links,
 plus provider usage). GitHub token-expiry
 alerts, Telegram health alerts, the daily summary, and replies to
 interactive commands are never filtered.

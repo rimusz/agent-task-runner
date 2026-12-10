@@ -96,7 +96,19 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         tracing::debug!(event = event.as_str(), "tincan event filtered");
         return;
     }
-    let Some(agent) = route_agent(cfg, task) else {
+    let owner = if event == Event::NeedsAttention {
+        match crate::attention::route(
+            cfg,
+            task.and_then(|t| t.repo.as_deref()).unwrap_or(""),
+            body,
+        ) {
+            crate::attention::Route::Owner(o) => Some(o),
+            crate::attention::Route::Human => None,
+        }
+    } else {
+        None
+    };
+    let Some(agent) = owner.clone().or_else(|| route_agent(cfg, task)) else {
         tracing::debug!("tincan: no agent; skip");
         return;
     };
@@ -264,6 +276,10 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if event == Event::NeedsAttention {
+                // The commit nobody pushed lives here.
+                fields.push(format!("worktree={wt}"));
+            }
             let (branch, sha) = git_head(wt);
             if let Some(b) = branch {
                 fields.push(format!("branch={b}"));
@@ -281,7 +297,11 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     }
     fields.push(format!("time={}", crate::db::now_rfc3339()));
     lines.push(fields.join(" "));
-    let note = first_line(body);
+    let mut note = first_line(body);
+    if event == Event::NeedsAttention {
+        let repo = task.and_then(|t| t.repo.as_deref()).unwrap_or("");
+        note = crate::attention::sent_back_text(cfg, repo, &note);
+    }
     if !note.is_empty() {
         let head = lines[0].as_str();
         if note != head && !note.starts_with(head) {

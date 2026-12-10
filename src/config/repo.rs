@@ -24,6 +24,9 @@ pub struct RepoEntry {
     pub lessons: Option<bool>,
     /// `[[repo]] notify_agent`: hub end-wake agent; empty = `[hub] notify_agent`.
     pub notify_agent: String,
+    /// `[[repo]] owner`: who a needs-attention task goes back to; empty =
+    /// `[notify.tincan] default_agent`.
+    pub owner: String,
     /// True when synthesized from top-level `repo_path` + `[github]` (no `[[repo]]`).
     pub shorthand: bool,
 }
@@ -408,6 +411,7 @@ impl Config {
             max_parallel: 0,
             lessons: None,
             notify_agent: String::new(),
+            owner: String::new(),
             shorthand: true,
         }
     }

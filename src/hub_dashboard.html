@@ -297,6 +297,9 @@ function tasks(t) {
       extra += '<div class="more">' + t.older_failed + " older failed task" + (t.older_failed === 1 ? " is" : "s are") +
         " not listed (more than a day old).</div>";
     }
+    if (key === "stuck" && (t.sent_back || []).length) {
+      extra = '<div class="more">' + t.sent_back.map(s => esc(s.text)).join(" · ") + "</div>" + extra;
+    }
     return '<h2 id="' + key + '">' + esc(title) + '<span class="count">' + (g.total || 0) + "</span></h2>" +
       '<section class="card group' + (key === "stuck" && rows.length ? " stuck-on" : "") + '">' +
       (rows.length ? rows.map(task).join("") : '<div class="empty">' + esc(none) + "</div>") + extra + "</section>";

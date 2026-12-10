@@ -220,9 +220,25 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
 /// Telegram plus Slack plus `[notify.tincan]`. One call site so a task event
 /// cannot reach Telegram and skip Slack or Tincan.
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
-    notify_event(&cfg.telegram, event, body, shadow);
-    crate::slack::notify_event(cfg, event, body, shadow);
+    if !sent_back_to_owner(cfg, event, body, task) {
+        notify_event(&cfg.telegram, event, body, shadow);
+        crate::slack::notify_event(cfg, event, body, shadow);
+    }
     crate::tincan::notify(cfg, event, body, shadow, task);
+}
+
+/// True when a needs-attention task goes to its repo's owner agent over
+/// Tincan, so Telegram and Slack (the person's channels) stay quiet. Needs
+/// `[notify.tincan]` on and an owner; a human class still reaches the person.
+fn sent_back_to_owner(cfg: &Config, event: Event, body: &str, task: Option<&Task>) -> bool {
+    event == Event::NeedsAttention
+        && cfg.notify.tincan.enabled
+        && task.is_some_and(|t| {
+            matches!(
+                crate::attention::route(cfg, t.repo.as_deref().unwrap_or(""), body),
+                crate::attention::Route::Owner(_)
+            )
+        })
 }
 
 /// Telegram plain-words card plus Slack alert plus `[notify.tincan]` short one-line ping.
@@ -234,7 +250,9 @@ pub fn emit_alert(
     shadow: bool,
     task: Option<&Task>,
 ) {
+    let to_owner = sent_back_to_owner(cfg, event, body, task);
     if !shadow
+        && !to_owner
         && allows_event(&cfg.telegram, event)
         && alerts_allow(cfg.telegram.alerts, event, card.is_terminal_failure)
     {
@@ -248,7 +266,9 @@ pub fn emit_alert(
     } else if !shadow {
         tracing::debug!(event = event.as_str(), "telegram event filtered");
     }
-    crate::slack::notify_alert(cfg, event, card, shadow);
+    if !to_owner {
+        crate::slack::notify_alert(cfg, event, card, shadow);
+    }
     crate::tincan::notify(cfg, event, body, shadow, task);
 }
 
@@ -453,6 +473,76 @@ mod tests {
             TelegramAlerts::Failures,
             Event::Stalled,
             false
+        ));
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    fn cfg(tincan: bool, human: &str) -> Config {
+        crate::config::parse_config_toml(&format!(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app"
+path = "/tmp"
+github = "acme/app"
+owner = "nixer"
+[notify]
+human_classes = [{human}]
+[notify.tincan]
+enabled = {tincan}
+"#
+        ))
+        .unwrap()
+    }
+
+    fn task() -> Task {
+        Task {
+            repo: Some("acme/app".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn needs_attention_skips_the_person_channels_only_with_an_owner_and_tincan() {
+        let t = task();
+        let b = "needs_attention app-1 (1 unpushed commit)";
+        assert!(sent_back_to_owner(
+            &cfg(true, ""),
+            Event::NeedsAttention,
+            b,
+            Some(&t)
+        ));
+        assert!(!sent_back_to_owner(
+            &cfg(false, ""),
+            Event::NeedsAttention,
+            b,
+            Some(&t)
+        ));
+        assert!(!sent_back_to_owner(
+            &cfg(true, ""),
+            Event::Failed,
+            b,
+            Some(&t)
+        ));
+        assert!(!sent_back_to_owner(
+            &cfg(true, ""),
+            Event::NeedsAttention,
+            b,
+            None
+        ));
+        let human = cfg(true, "\"unpushed\"");
+        assert!(!sent_back_to_owner(
+            &human,
+            Event::NeedsAttention,
+            b,
+            Some(&t)
         ));
     }
 }

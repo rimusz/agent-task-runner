@@ -271,7 +271,7 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
     let (state_key, header) = match ctx.event {
         Event::NeedsAttention if tests_mod => (
             "needs_attention:tests_modified".to_string(),
-            format!("✋ {key}: Waiting for your OK: the agent changed existing tests"),
+            format!("✋ {key}: Sent back: the agent changed existing tests"),
         ),
         Event::NeedsAttention if cap_exhausted => (
             "needs_attention:cap_exhausted".to_string(),
@@ -279,23 +279,23 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         ),
         Event::NeedsAttention if ctx.raw_body.contains("verify failed") => (
             "needs_attention:verify_failed".to_string(),
-            format!("✋ {key}: Needs your attention: checks failed"),
+            format!("✋ {key}: Sent back: checks failed"),
         ),
         Event::NeedsAttention if ctx.raw_body.contains("(review)") => (
             "needs_attention:review".to_string(),
-            format!("✋ {key}: Needs your attention: review hit the round limit"),
+            format!("✋ {key}: Sent back: review hit the round limit"),
         ),
         Event::NeedsAttention if ctx.raw_body.starts_with("NO-OP") => (
             "needs_attention:no_op".to_string(),
-            format!("✋ {key}: Needs your attention: agent made no changes"),
+            format!("✋ {key}: Sent back: agent made no changes"),
         ),
         Event::NeedsAttention if ctx.raw_body.contains("check-only") => (
             "needs_attention:check_only_modified".to_string(),
-            format!("✋ {key}: Needs your attention: check-only run modified files"),
+            format!("✋ {key}: Sent back: check-only run modified files"),
         ),
         Event::NeedsAttention => (
             "needs_attention".to_string(),
-            format!("✋ {key}: Needs your attention"),
+            format!("✋ {key}: Sent back, not finished"),
         ),
         Event::Failed => {
             let tries = ctx.attempt.unwrap_or(0);
@@ -620,7 +620,7 @@ mod tests {
         assert!(card.is_terminal_failure);
         assert!(card
             .text
-            .contains("Waiting for your OK: the agent changed existing tests"));
+            .contains("Sent back: the agent changed existing tests"));
         assert!(card
             .text
             .contains("Fix flaky login test · issue #170 https://github.com/acme/app/issues/170"));

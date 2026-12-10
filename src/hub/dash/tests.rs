@@ -562,7 +562,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     assert_eq!(s.len(), 2, "{s:?}");
     assert_eq!(
         s.iter().find(|r| r["what"] == "nixer-app #403").unwrap()["reason"],
-        "needs you: tests edited; approve to continue"
+        "waiting on a person: tests edited; approve to continue"
     );
     assert_eq!(
         s.iter().find(|r| r["what"] == "nixer-app #404").unwrap()["reason"],
@@ -1161,4 +1161,43 @@ providers = ["claude"]
         .build();
     assert!(card(&v, "m1")["lists"].is_null());
     assert_eq!(v["overall"]["level"], "ok");
+}
+
+#[test]
+fn needs_attention_goes_to_the_owner_and_is_counted_by_who_has_it() {
+    let mk = |key: &str, n: i64, why: &str| {
+        let mut t = task(key, n, "needs_attention", "2026-12-03T09:05:00Z");
+        t["why"] = json!(why);
+        t
+    };
+    let nothing = "passed with nothing delivered: 1 unpushed commit and no pull request";
+    let items = vec![
+        mk("nixer-app-400", 400, nothing),
+        mk("nixer-app-381", 381, nothing),
+        mk("nixer-app-410", 410, "needs input: which account?"),
+    ];
+    let extra = "[notify]\nhuman_classes = [\"needs input\"]\n[notify.tincan]\nenabled = true\ndefault_agent = \"orcy\"\n";
+    let f = Fix::new(extra)
+        .snap("mini", up(status(items), 2))
+        .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    let s = rows(&v, "stuck");
+    assert_eq!(s.len(), 3, "{s:?}");
+    let r400 = s.iter().find(|r| r["what"] == "nixer-app #400").unwrap();
+    assert_eq!(r400["reason"], format!("sent back to orcy: {nothing}"));
+    let r410 = s.iter().find(|r| r["what"] == "nixer-app #410").unwrap();
+    assert!(r410["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("waiting on a person: "));
+    let sb = v["tasks"]["sent_back"].as_array().unwrap();
+    let text: Vec<&str> = sb.iter().map(|x| x["text"].as_str().unwrap()).collect();
+    assert_eq!(text, ["waiting on a person (1)", "sent back to orcy (2)"]);
+    assert!(!v.to_string().contains("needs you"));
+    // Two of three went to an owner bot: only the person's one is a warning.
+    assert_eq!(v["overall"]["problems"][0]["text"], "1 task is stuck");
+    assert!(v["overall"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("3 stuck, sent back to orcy (2)"));
 }
