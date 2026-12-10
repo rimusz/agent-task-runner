@@ -8,7 +8,7 @@ How to run atr's hub and its workers as separate services, and keep them healthy
 flowchart LR
   GH[GitHub issues and PRs] -->|intake label| Hub
   Hub -->|one gh issue edit: worker label| GH
-  GH -->|worker label| W1[Worker mini]
+  GH -->|worker label| W1[Worker mhost]
   GH -->|worker label| W2[Worker m1]
   Hub -->|GET /status| W1
   Hub -->|GET /status| W2
@@ -80,7 +80,7 @@ worker = "<name>"                                 # this host's [[worker]] name 
 
 On the always-on host, run `atr service install`. With no `hub.toml` yet it writes `~/.config/atr/hub.toml` from `config.toml` (its own `listen`, for example `127.0.0.1:7421`, its own state folder, `[hub]`, and this host's worker as a `[[worker]]`), turns the hub off in `config.toml`, and installs both services, the worker first. What it writes, the backup, the stored pause and the undo (`atr service unsplit`) are in the [runbook](runbooks/HUB-MIGRATION.md). A hub on a host that never ran one starts paused: `ATR_CONFIG=~/.config/atr/hub.toml atr resume` starts it claiming.
 
-Then edit the hub tables in `hub.toml` (or `ATR_CONFIG=~/.config/atr/hub.toml atr worker add …`). On the same Mini the worker service is a normal remote worker reached by its loopback or tailnet `/status`:
+Then edit the hub tables in `hub.toml` (or `ATR_CONFIG=~/.config/atr/hub.toml atr worker add …`). On the hub's own host the worker service is a normal remote worker reached by its loopback or tailnet `/status`:
 
 ```toml
 [hub]
@@ -93,7 +93,7 @@ ack_timeout = "3m"
 notify_agent = "nixer"
 
 [[worker]]
-name = "mini"
+name = "mhost"
 status_url = "http://127.0.0.1:7420/status"   # the worker service on this host
 
 [[worker]]
@@ -168,7 +168,7 @@ m1         atr:m1       remote ios+android [up, running 1, auth ok] · heartbeat
 Off until the hub sets it (#356). Rules: [HUB.md](HUB.md#review-lanes).
 
 1. GitHub repo: create `atr:review` and, per worker that may review, `atr:<name>:review-cli` and `atr:<name>:review-agy`.
-2. Hub (`hub.toml`): add `atr:review` to `[hub] intake_labels` and set `review_labels = ["atr:review"]`. Optional: `review_class_label`, and `[hub.allowed_workers] review = ["mini"]`.
+2. Hub (`hub.toml`): add `atr:review` to `[hub] intake_labels` and set `review_labels = ["atr:review"]`. Optional: `review_class_label`, and `[hub.allowed_workers] review = ["mhost"]`.
 3. Each reviewing worker (`config.toml`): add `atr:<name>:review-cli,atr:<name>:review-agy` to the repo's `[[repo]] label`, and pick each lane's agent:
 
    ```
@@ -193,8 +193,8 @@ Off until the hub sets it (#356). Rules: [HUB.md](HUB.md#review-lanes).
 
 ## Keep a repo on named workers
 
-Example: all code work on the atr repo runs on the MacBook (`rsmbp`), and the
-Mini and M1 stay free for nixer-app.
+Example: all code work on the atr repo runs on the MacBook (`rhost`), and the
+the other workers stay free for the app repo.
 
 On the hub:
 
@@ -203,12 +203,12 @@ On the hub:
 repos = ["nixer-app", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
 
 [hub.allowed_workers]
-atr = ["rsmbp"]                     # [[repo]] name or GitHub slug
-nixer-app = ["mini", "m1"]
+atr = ["rhost"]                     # [[repo]] name or GitHub slug
+nixer-app = ["mhost", "m1"]
 ```
 
 On each worker, the `[[repo]] label` of a repo it should work on lists that
-worker's own labels (`atr:rsmbp` for coding; add `atr:<name>:ios,atr:<name>:android`
+worker's own labels (`atr:rhost` for coding; add `atr:<name>:ios,atr:<name>:android`
 for proof lanes), and GitHub intake is on. A worker that should not work on a
 repo simply has no `[[repo]]` for it, or no worker label on it. The worker
 never watches an intake label, so polling its own label does not bypass the
@@ -218,7 +218,7 @@ Then check:
 
 ```sh
 atr doctor            # no `hub allowed_workers` or `hub repo …` warning
-atr worker list       # allowed: rimusz/agent-task-runner -> rsmbp
+atr worker list       # allowed: rimusz/agent-task-runner -> rhost
 atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reason per worker>
 atr hub cycles        # which worker each lane is on
 ```
@@ -253,7 +253,7 @@ What is on it, top to bottom:
 2. **Machines**: one compact card each (#403), down and troubled machines first. The card is one or two lines: the name, one state, the atr version, what it is doing now (`working on <repo> #<n>: <title>`, `idle`, or why it is not working), one capacity line (`load 16% · 21.0 GB free · slots 1/2`), and a badge only when something is off (`atr behind the hub`, `heartbeat late`, `lists differ from the hub`, `heavy load`, `low memory`). A click (or Enter/Space on the focused card) opens it in place: the hardware, heartbeat and last `/status` read, what it can test, free disk, the 24 hour load chart, the load and memory gauges, the slots per class, what it runs now and its recent tasks. The page keeps which cards are open on that device, across refreshes and reloads. On a wide screen the closed cards sit side by side; an open card takes the whole row. When the hub publishes shared lists (`[shared_config] serve = true`), the open card also says whether that machine has them (`same as the hub`, `older than the hub's`, `its own (does not follow the hub)`); the last two put the page on `Needs attention`. States: `Up`, `Down` (not answering), `Draining`, `Resting` (outside its `daytime_only` window; not a problem, even when the laptop is asleep), `Paused`, `Busy` (runner lock held or the host is under load), `Needs attention` (GitHub sign-in failing), `Limited` (the hub cannot hand it work, with the reason: for example GitHub intake is off on that machine), `Off` (`enabled = false`).
 3. **Work** across all machines (shown below the top line, above the machine cards; rows the top line counts as stuck come first; below 600 px each row is a small block of `label: value` lines), as tabs with machine, provider and repo filters; each row with the machine, a reason in plain words and links to the issue and pull request:
    - **Running**: the latest progress line and for how long.
-   - **Waiting**: queued on a machine ("waiting for nixer-app #371 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mini: busy (coding); m1: outside its daytime window"). An issue that waiting will not place reads without "yet" ("no machine can take it: m1: GitHub intake off") and puts the page on `Needs attention` (`1 issue cannot be taken by any machine: acme/app #11`): every machine is out for a reason that needs a person (draining, turned off, not answering, GitHub intake off or sign-in failing, paused, not allowed for the repo, or without the repo or its label). A draining machine alone is still not a problem.
+   - **Waiting**: queued on a machine ("waiting for app #12 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mhost: busy (coding); m1: outside its daytime window"). An issue that waiting will not place reads without "yet" ("no machine can take it: m1: GitHub intake off") and puts the page on `Needs attention` (`1 issue cannot be taken by any machine: acme/app #11`): every machine is out for a reason that needs a person (draining, turned off, not answering, GitHub intake off or sign-in failing, paused, not allowed for the repo, or without the repo or its label). A draining machine alone is still not a problem.
    - **Held**: on hold, with the hold reason.
    - **Failed**: needs you, failed, or handed to a machine that stopped answering. The tab follows the range picker in the top bar, like Done: **24 hours** shows the last 24 hours, **7 days** the last 7, and **30 days** and **Custom** the last 30 days (`failed_1d` / `failed_7d` / `failed_30d` in `/hub.json`, capped); the tab says which (`Failed · 24 h`). The rows the top line counts as stuck come first in every window, with a `stuck` badge (`stuck` on the row in `/hub.json`, with the reason).
    - **Done**: what finished in the range picked in the top bar (24 hours, 7 days, 30 days or custom; UTC days), newest first; the tab says the range (`Done · 7 d`). The hub picks the rows by finish time from each worker's `/status` (`tasks.done` in `/hub.json?period=…`, at most 100 rows with the full count in `total`), and the machine, provider and repo filters apply to them. A worker lists only the tasks it still keeps, so a long custom range shows no more than that.
@@ -394,13 +394,13 @@ To try a version that is not released yet with the whole chain (a hub, workers o
 
 | Symptom | Cause and fix |
 |---|---|
-| A proof issue stays unclaimed with idle workers: `hub waiting: … no worker can take it (mini: needs android, this worker has none; m1: needs android, this worker has none)` | No worker has that platform, so the Android (or iOS) lane has nowhere to go; the free slots do not help. The worker's own `/status` says `capabilities.android = false` (`curl <status_url> \| jq .capabilities`): it finds no `adb` on its `PATH` or under its `ANDROID_HOME` / `ANDROID_SDK_ROOT`, and a service has no shell profile. For `ios`, `xcrun simctl help` fails there. `needs android, which is not in this worker's capabilities` is the hub's own `[[worker]] capabilities` instead. Every reason is in [HUB.md](HUB.md#what-a-waiting-reason-says-per-worker). |
+| A proof issue stays unclaimed with idle workers: `hub waiting: … no worker can take it (mhost: needs android, this worker has none; m1: needs android, this worker has none)` | No worker has that platform, so the Android (or iOS) lane has nowhere to go; the free slots do not help. The worker's own `/status` says `capabilities.android = false` (`curl <status_url> \| jq .capabilities`): it finds no `adb` on its `PATH` or under its `ANDROID_HOME` / `ANDROID_SDK_ROOT`, and a service has no shell profile. For `ios`, `xcrun simctl help` fails there. `needs android, which is not in this worker's capabilities` is the hub's own `[[worker]] capabilities` instead. Every reason is in [HUB.md](HUB.md#what-a-waiting-reason-says-per-worker). |
 | Issue stays unclaimed, `… no free testing slot (0 of 2 free)` / `no free slot (0 of 2 free in total)` / `room for one proof lane only (…)` | A task cap of that worker is full (`[host] max_testing`, `max_coding`, `max_research`, `max_total`): the numbers are free and cap. It ends when a task there finishes; raise the cap on the worker when it is too small for the work (`atr config set host.max_testing <n>`). |
 | Lane stays `assigned`, no task on the worker | Worker never saw the label. Wait for `ack_timeout`: the hub moves it. Else check the worker's `[[repo]] label` lists `atr:<name>,atr:<name>:ios,atr:<name>:android`, the label exists on GitHub, and `atr worker list` shows it reachable. |
-| Issue stays unclaimed, `hub waiting: … (rsmbp: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding: <names>` | No allowed worker can take it. The reason names each worker that may take the issue with why it cannot right now; the workers `[hub.allowed_workers]` keeps off the repo come last, in one `not allowed for … : <names>` part, and are never the cause. `atr status` on the hub prints the line; the hub dashboard (**Waiting**), `hub_placement` in the hub's `/status` and `hub: waiting` in its log have the same reason. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
+| Issue stays unclaimed, `hub waiting: … (rhost: GitHub intake off)` / `does not watch atr:<name> on owner/repo` / `has no [[repo]] for owner/repo` / `not allowed for owner/repo coding: <names>` | No allowed worker can take it. The reason names each worker that may take the issue with why it cannot right now; the workers `[hub.allowed_workers]` keeps off the repo come last, in one `not allowed for … : <names>` part, and are never the cause. `atr status` on the hub prints the line; the hub dashboard (**Waiting**), `hub_placement` in the hub's `/status` and `hub: waiting` in its log have the same reason. Turn GitHub intake on on that worker, give its `[[repo]]` for that repo the label `atr:<name>` (plus `:ios`, `:android` for proofs), or fix `[hub.allowed_workers]`. The issue is claimed on the next poll. |
 | A worker reports `android: false` (`atr worker list`, `curl <status_url> \| jq .capabilities`) on a host where `adb` works in a terminal | The service does not find `adb`: it has no shell profile, so no `ANDROID_HOME` and a short `PATH`. Run `atr doctor` on that worker and read the `android` and `android (service)` lines. An SDK at the default place (`~/Library/Android/sdk`, on Linux `~/Android/Sdk`) is found with nothing set (it was not up to 0.1.77); for another place put `ANDROID_HOME` into the worker's service file and run `atr service install` there ([CONFIG.md](CONFIG.md#android-sdk-android_home)). A running worker probes again every ten minutes, a restarted one at its first `/status`. |
 | Lane keeps moving between workers | Both fail the ack: label missing in the repo or both workers' pollers are off. `/hub cycles` shows `no ack`. |
-| Hub log `hub: skipping worker: its label does not exist in the GitHub repo`, or `hub waiting: … (rsmbp: label atr:rsmbp does not exist on owner/repo)`; `atr doctor` warns `hub labels <repo>` (hub) or `labels <repo>` (worker) | The worker's label is not defined in that GitHub repo, so the hub cannot hand it work there and skips it (an ack-timeout move goes to the next worker). Create the labels with the commands the doctor hint prints (`gh label create atr:rsmbp --repo owner/repo`, and `:ios` / `:android` for proofs); atr never creates labels. The next poll uses them. |
+| Hub log `hub: skipping worker: its label does not exist in the GitHub repo`, or `hub waiting: … (rhost: label atr:rhost does not exist on owner/repo)`; `atr doctor` warns `hub labels <repo>` (hub) or `labels <repo>` (worker) | The worker's label is not defined in that GitHub repo, so the hub cannot hand it work there and skips it (an ack-timeout move goes to the next worker). Create the labels with the commands the doctor hint prints (`gh label create atr:rhost --repo owner/repo`, and `:ios` / `:android` for proofs); atr never creates labels. The next poll uses them. |
 | A coding lane is `failed` with `passed with nothing delivered: …` | The task's run ended green and no work reached GitHub ([HUB.md](HUB.md#outcomes)). `… uncommitted files in the worktree`, `… unpushed commit and no pull request` or `no commit past <base> …`: the worker could not commit, push or open the pull request; on that worker the task is `needs_attention` and its worktree is kept. Fix the cause there (`gh` login for that repo, the remote, a commit that is refused; the worker's log has it) and `atr retry <key>`, or push and open the pull request by hand from that worktree. `… in the worktree (the task's output is reply)`: the worker's task only replies; it is `waiting` there with its edits uncommitted. `atr repair output <key>` on the worker (its `atr doctor` names such tasks as `coding output`), and check that the issue's class label is in the worker's `[github] coding_labels` (default `atr:code`) with `coding_output = "pr"`. Then put the intake label back for a new cycle. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |

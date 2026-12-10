@@ -110,14 +110,14 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
     // The #343..#347 shape: both lanes finished (one failed) inside the
     // freshness window, and the PR has merged since.
     let r = rig("");
-    r.gh.pr(REPO, 345, &["atr:mini:ios"], "abc1234");
+    r.gh.pr(REPO, 345, &["atr:mhost:ios"], "abc1234");
     r.gh.close(345, GhState::Merged);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![fresh(cli_task(
-                "mini-345-abc1234-ios",
+                "mhost-345-abc1234-ios",
                 "nixer-app",
                 "failed",
                 "failed",
@@ -129,7 +129,7 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
         Some(status(
             &[],
             vec![fresh(cli_task(
-                "m1pro-345-abc1234-android",
+                "m1-345-abc1234-android",
                 "nixer-app",
                 "waiting",
                 "success",
@@ -145,13 +145,13 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
 
     // The same two tasks on an open PR are adopted and wake once.
     let r = rig("");
-    r.gh.pr(REPO, 345, &["atr:mini:ios"], "abc1234");
+    r.gh.pr(REPO, 345, &["atr:mhost:ios"], "abc1234");
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![fresh(cli_task(
-                "mini-345-abc1234-ios",
+                "mhost-345-abc1234-ios",
                 "nixer-app",
                 "failed",
                 "failed",
@@ -172,9 +172,9 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
 fn an_open_cycle_whose_pr_merges_is_dropped_without_retry_move_or_wake() {
     let r = rig("");
     two_lane_issue(&r, 11);
-    // ios on mini (local), android on m1 (remote), both running.
+    // ios on mhost (local), android on m1 (remote), both running.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &["nixer-app-11-ios"],
             vec![task("nixer-app-11-ios", 11, "running", "")],
@@ -197,7 +197,7 @@ fn an_open_cycle_whose_pr_merges_is_dropped_without_retry_move_or_wake() {
     // a move off m1 would be due, and after them the end-wake.
     r.gh.close(11, GhState::Merged);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-11-ios", 11, "failed", "failed")],
@@ -234,7 +234,7 @@ fn an_open_cycle_whose_pr_merges_is_dropped_without_retry_move_or_wake() {
     assert_eq!(r.gh.state_calls(11), asked + 1);
     // The workers are free for the next issue.
     r.gh.issue(REPO, 12, &["atr:code"]);
-    r.st.set("mini", Some(status(&[], vec![])));
+    r.st.set("mhost", Some(status(&[], vec![])));
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
 }
 
@@ -245,7 +245,7 @@ fn a_closed_issue_is_not_retried_or_moved_between_scheduled_polls() {
     let r = rig("");
     two_lane_issue(&r, 13);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-13-ios", 13, "failed", "failed")],
@@ -275,14 +275,14 @@ fn an_unacked_lane_of_a_closed_issue_is_not_reassigned_and_nobody_is_told() {
     let r = rig("");
     two_lane_issue(&r, 21);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-21-ios", 21, "waiting", "success")],
         )),
     );
     // m1 never shows a task for android; past the ack timeout the lane would
-    // move to mini and the notify agent would be told.
+    // move to mhost and the notify agent would be told.
     backdate(&r, 21, "android", 400);
     let edits = r.gh.edits.lock().unwrap().len();
     r.gh.close(21, GhState::Closed);
@@ -296,7 +296,7 @@ fn a_stale_cycle_of_a_merged_pr_is_dropped_not_expired() {
     let r = rig("cycle_max_age = \"1h\"");
     two_lane_issue(&r, 353);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &["nixer-app-353-ios"],
             vec![task("nixer-app-353-ios", 353, "running", "")],
@@ -329,7 +329,7 @@ fn a_wake_still_owed_when_the_pr_merges_is_never_sent() {
     r.gh.issue(REPO, 15, &["atr:code"]);
     r.hub().intake_tick().unwrap();
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-15", 15, "needs_attention", "")],
@@ -364,7 +364,7 @@ fn a_finished_cycle_stays_as_history_when_its_issue_closes_afterwards() {
     r.gh.issue(REPO, 16, &["atr:code"]);
     r.hub().intake_tick().unwrap();
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-16", 16, "waiting", "success")],
@@ -417,7 +417,7 @@ fn when_github_does_not_answer_nothing_is_adopted_and_no_claimed_wake_is_lost() 
     r.gh.issue(REPO, 15, &["atr:code"]);
     r.hub().intake_tick().unwrap();
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-15", 15, "failed", "failed")],
@@ -539,12 +539,12 @@ fn a_closed_issue_with_only_a_passed_lane_loses_its_cycle() {
             lane: "ios".into(),
             intake: String::new(),
             kind: "proof".into(),
-            worker: "mini".into(),
+            worker: "mhost".into(),
             label: String::new(),
             state: "passed".into(),
             tries: 0,
             misses: 0,
-            task_key: "mini-295-abc1234-ios".into(),
+            task_key: "mhost-295-abc1234-ios".into(),
             detail: String::new(),
             created: crate::rfc3339::millis(jiff::Timestamp::now()),
             head_sha: "abc1234".into(),

@@ -1,7 +1,7 @@
 //! #254: the hub dashboard's top line with a `Limited` machine and with
 //! issues no machine can take. The real `atr serve` in each role, a fake
 //! `gh`, and the fleet of the rehearsal that found it: `reh-alpha` may run on
-//! `m1` only, whose GitHub intake is off, and `reh-beta` on `mini` only,
+//! `m1` only, whose GitHub intake is off, and `reh-beta` on `mhost` only,
 //! which the operator drains.
 
 mod serve_child;
@@ -213,7 +213,7 @@ fn the_top_line_is_not_all_good_with_a_limited_machine_or_issues_nobody_can_take
     let gh: PathBuf = root.path().join("gh");
     install("fake-gh-hub.sh", &gh);
     let (mdir, m1dir, hdir) = (
-        root.path().join("mini"),
+        root.path().join("mhost"),
         root.path().join("m1"),
         root.path().join("hub"),
     );
@@ -225,7 +225,7 @@ fn the_top_line_is_not_all_good_with_a_limited_machine_or_issues_nobody_can_take
         mport,
         &gh,
         true,
-        &repos(&mdir, "atr:mini", "atr:mini"),
+        &repos(&mdir, "atr:mhost", "atr:mhost"),
     );
     // m1 has GitHub intake off: it answers, but would never pick up a label.
     let _m1 = serve(
@@ -255,9 +255,9 @@ placement = false
 enabled = false
 [hub.allowed_workers]
 "{ALPHA}" = ["m1"]
-"{BETA}" = ["mini"]
+"{BETA}" = ["mhost"]
 [[worker]]
-name = "mini"
+name = "mhost"
 status_url = "http://127.0.0.1:{mport}/status"
 [[worker]]
 name = "m1"
@@ -287,7 +287,7 @@ status_url = "http://127.0.0.1:{m1port}/status"
     // Both machines answer; one of them cannot be given work. Not "All good".
     wait("the hub to read both machines", &hdir, || {
         let v = hub_json();
-        card_word(&v, "mini") == "Up" && card_word(&v, "m1") == "Limited"
+        card_word(&v, "mhost") == "Up" && card_word(&v, "m1") == "Limited"
     });
     let v = hub_json();
     assert_eq!(
@@ -328,14 +328,14 @@ status_url = "http://127.0.0.1:{m1port}/status"
         "2 of 2 machines up, 1 limited · 0 tasks running · 1 waiting, 1 cannot be taken · 0 stuck"
     );
 
-    // The operator drains mini, the only machine beta may run on.
-    atr(&hdir, &["worker", "drain", "--name", "mini"]);
+    // The operator drains mhost, the only machine beta may run on.
+    atr(&hdir, &["worker", "drain", "--name", "mhost"]);
     seed(&gh, BETA, 11, "Beta thing");
     wait("beta #11 to be held by the hub", &hdir, || {
         waiting_reason(&hub_json(), "acme/reh-beta #11").is_some()
     });
     let v = hub_json();
-    assert_eq!(card_word(&v, "mini"), "Draining");
+    assert_eq!(card_word(&v, "mhost"), "Draining");
     assert_eq!(v["overall"]["headline"], "Needs attention");
     assert_eq!(
         problems(&v)[1],
@@ -352,9 +352,9 @@ status_url = "http://127.0.0.1:{m1port}/status"
         v["overall"]
     );
 
-    // Undrained, mini takes beta #11: one issue is left that nobody can take.
-    atr(&hdir, &["worker", "undrain", "--name", "mini"]);
-    wait("mini to take beta #11", &hdir, || {
+    // Undrained, mhost takes beta #11: one issue is left that nobody can take.
+    atr(&hdir, &["worker", "undrain", "--name", "mhost"]);
+    wait("mhost to take beta #11", &hdir, || {
         let v = hub_json();
         waiting_reason(&v, "acme/reh-beta #11").is_none()
             && problems(&v)

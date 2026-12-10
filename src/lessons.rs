@@ -880,7 +880,7 @@ mod tests {
         let ok = [
             "Run `npm ci` before `npm run test:region-config`; a fresh checkout fails without node_modules.",
             "Set ATR_GH_TOKEN in shadow.env, not in config.toml.",
-            "Matrix checks need the Mini's iOS simulators; report BLOCKED early.",
+            "Matrix checks need the hub host's iOS simulators; report BLOCKED early.",
             "Commit 3f2a9c1d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a39 broke the build (hex sha is fine).",
             "Tests live in src/components/RegionConfig.test.tsx.",
         ];
@@ -1099,7 +1099,7 @@ mod tests {
         let a = "Run npm ci before the region-config check; a fresh checkout has no node_modules.";
         let b = "Run npm ci before the region-config check: a fresh checkout has no node_modules!";
         assert!(jaccard(a, b) >= DEDUP_JACCARD);
-        assert!(jaccard(a, "Simulator checks need the Mini's iOS simulators.") < DEDUP_JACCARD);
+        assert!(jaccard(a, "Simulator checks need the hub host's iOS simulators.") < DEDUP_JACCARD);
     }
 
     #[test]

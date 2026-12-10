@@ -58,7 +58,7 @@ fn at<'a>(lines: &'a [String], level: &str, msg: &str) -> Vec<&'a str> {
 
 /// Both workers over their load limit: a coding issue has nowhere to go.
 fn overload(r: &Rig) {
-    r.st.set("mini", Some(status_compute(31.0, 14, 20_000)));
+    r.st.set("mhost", Some(status_compute(31.0, 14, 20_000)));
     r.st.set("m1", Some(status_compute(9.0, 10, 20_000)));
 }
 

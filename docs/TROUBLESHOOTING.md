@@ -540,7 +540,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   Plain Q&A and `@provider` questions do not need Confirm.
 - `/add host` folder missing: atr creates `telegram.host_dir` (default
   `~/atr-ops`; `mini_dir` still works as an alias). It is a plain
-  directory, not a git worktree. `/add mini …` is a repo named `mini` if
+  directory, not a git worktree. `/add mhost …` is a repo named `mhost` if
   you have one, otherwise prompt text.
 - `/add —provider …` from iPhone: Smart Punctuation em/en dashes are
   treated as `--`. If the prompt still contains a dash, the flags were
@@ -780,7 +780,8 @@ newer db and save only one; see
 ## Proof lane was not started
 
 - **Task is `cancelled`, reason `Not started: pull request <owner/repo>#<n> is already merged.` (or `issue ... is already closed.`):** a proof lane (key ending `-ios` / `-android`, or a proof label) asks GitHub about its issue or pull request before every start. This one was merged or closed while the task waited, so there was nothing left to prove. atr made no worktree, ran no agent and sent no notify. Nothing to do; `atr gc --tasks` removes it with the other finished tasks. To prove it anyway, reopen the pull request or issue and `atr retry KEY`.
-- **A proof lane ran on the base branch, not the pull request head:** the log has `proof lane: could not ask GitHub about ...` or `... head ... is not available, starting at the base branch`. `gh` could not answer (token, network) or `git fetch <remote> refs/pull/<n>/head` failed in the repo checkout. Fix that (`atr doctor`, section 5), then `atr retry KEY`. An issue has no head commit, so a lane on an issue always starts at the base branch.
+- **A proof lane ran on the base branch, not the pull request head:** the log has `proof lane: could not ask GitHub about ...` or `... head ... is not available, starting at the base branch`. `gh` could not answer (token, network) or `git fetch <remote> refs/pull/<n>/head` failed in the repo checkout. Fix that (`atr doctor`, section 5), then `atr retry KEY`. An issue has no head commit, so a lane on an issue always starts at the base branch. Other reasons are logged at WARN too: `... is an open issue, not a pull request ...`, `proof lane: cannot ask GitHub for the pull request head ...` (no number in the task, or its `[[repo]]` has no `github` slug) and `proof lane: kept tree has no start commit ...`.
+- **A proof lane fails verify with `tests_modified` for test files the pull request itself changed:** `protect_tests` compared with the base branch because the lane had no start note. `git for-each-ref 'refs/atr/proof-start/*'` in the repo checkout lists the notes. Since #404 every start on an open pull request writes the note, also on a kept tree (pool slot, follow-up turn); the log says `proof lane starts at the pull request head` (`(kept tree)` on a kept tree) or the WARN line with the reason. Fix the reason, then `atr retry KEY`.
 - **`tests_modified` listed test files the agent never touched:** before v0.1.76 a run that fast-forwarded or merged the base branch was blamed for every test file the base branch had changed, and the check left those files staged (`MM` in `git status`, empty `git diff HEAD`). Both are fixed: base branch changes are not counted, the check stages nothing, and a tree left in that state is put right the next time its task runs. A tree you want to clean by hand: `git -C <worktree> read-tree HEAD`.
 
 ## Disk: worktrees and pool slots

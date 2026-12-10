@@ -1617,19 +1617,37 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         }
     }
 
-    let usage = shared.db.usage_by_day_tz(1, tz).unwrap_or_default();
-    let runs = shared.db.runs_on_day(tz, &day).unwrap_or_default();
+    // The provider lines cover the same window as the task line above: the
+    // rows recorded (and runs started) since `since`, not the calendar day.
+    let usage = shared
+        .db
+        .usage_by_day_range_since(&tz.day(since), &day, tz, None, Some(since))
+        .unwrap_or_default();
+    let mut runs = shared
+        .db
+        .runs_on_day(tz, &tz.day(since))
+        .unwrap_or_default();
+    if tz.day(since) != day {
+        runs.extend(shared.db.runs_on_day(tz, &day).unwrap_or_default());
+    }
+    runs.retain(|r| crate::tz::DisplayTz::parse_utc(&r.started).is_some_and(|t| t >= since));
     let now = crate::clock::Clock::system().now();
     if !cfg.providers.is_empty() {
         out.push_str("\nProviders\n");
     }
     for p in &cfg.providers {
-        let u = usage.iter().find(|r| r.provider == p.name && r.day == day);
-        let hit = u
-            .and_then(|u| hit_ratio_from_sums(&p.kind, u.input, u.cache_read, u.cache_write))
+        let rows = usage.iter().filter(|r| r.provider == p.name);
+        let (input, cache_read, cache_write, cost) = rows.fold((0, 0, 0, 0.0), |a, r| {
+            (
+                a.0 + r.input,
+                a.1 + r.cache_read,
+                a.2 + r.cache_write,
+                a.3 + r.cost_usd,
+            )
+        });
+        let hit = hit_ratio_from_sums(&p.kind, input, cache_read, cache_write)
             .map(|h| format!("{:.0}%", h * 100.0))
             .unwrap_or_else(|| "-".into());
-        let cost = u.map(|u| u.cost_usd).unwrap_or(0.0);
         let ok = runs
             .iter()
             .filter(|r| r.provider == p.name && r.outcome.as_deref() == Some("success"))

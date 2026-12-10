@@ -68,7 +68,7 @@ pub const KINDS: [&str; 4] = ["queue", "start", "finish", "fail"];
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawHubReport {
     /// Base URL of the hub's HTTP listener, for example
-    /// `https://mini.example.ts.net` or `http://127.0.0.1:7421`.
+    /// `https://mhost.example.ts.net` or `http://127.0.0.1:7421`.
     #[serde(default)]
     pub hub_url: String,
     /// This host's `[[worker]]` name in the hub's config.

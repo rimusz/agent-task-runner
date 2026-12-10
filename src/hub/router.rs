@@ -1549,7 +1549,7 @@ mod tests {
         claude.windows = vec![WindowSnapshot::known("5h", 0.99, 0.90).with_reset(future)];
         let spark = ProviderState::ready("spark", "opencode");
         let host = HostSummary {
-            name: Some("mini".into()),
+            name: Some("mhost".into()),
             load_per_core: Some(0.25),
             max_load: Some(0.85),
             available_mb: Some(16384),
@@ -1579,6 +1579,6 @@ mod tests {
         assert_eq!(d.model.as_deref(), Some("claude-opus-5-5"));
         assert!(d.reason.contains("strict pin"), "{}", d.reason);
         assert!(d.reason.contains("router bypassed"), "{}", d.reason);
-        assert!(d.reason.contains("mini"), "{}", d.reason);
+        assert!(d.reason.contains("mhost"), "{}", d.reason);
     }
 }

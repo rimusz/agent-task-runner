@@ -3470,8 +3470,8 @@ mod tests {
                 ))
                 .unwrap()
             };
-            let plain = cfg_of("atr:mini");
-            let mobile = cfg_of("atr:mini,atr:mini:ios,atr:mini:android");
+            let plain = cfg_of("atr:mhost");
+            let mobile = cfg_of("atr:mhost,atr:mhost:ios,atr:mhost:android");
             let probe = |path: &str, sdk: Option<&Path>| {
                 android_probe_in(
                     OsStr::new(path),
@@ -3505,7 +3505,7 @@ mod tests {
             assert_eq!(c[0].status, Status::Warn);
             assert!(
                 c[0].detail.starts_with("no adb on PATH or in ")
-                    && c[0].detail.contains("this host watches atr:mini:android")
+                    && c[0].detail.contains("this host watches atr:mhost:android")
                     && c[0].detail.contains("android: false"),
                 "{}",
                 c[0].detail
@@ -4067,9 +4067,9 @@ mod tests {
         }
 
         /// The `desktop login` lines of doctor with `defaults` as the
-        /// program, for the user `tom`.
+        /// program, for the user `alice`.
         fn lines(&self, defaults: &Path) -> Vec<Check> {
-            self.lines_for(defaults, Some("tom"))
+            self.lines_for(defaults, Some("alice"))
         }
 
         fn lines_for(&self, defaults: &Path, user: Option<&str>) -> Vec<Check> {
@@ -4103,7 +4103,7 @@ mod tests {
     fn desktop_login_is_ok_when_automatic_login_is_on_for_this_user() {
         use crate::service::Kind;
         let mac = LoginMac::with_worker();
-        let on = mac.defaults("defaults-on", "echo tom");
+        let on = mac.defaults("defaults-on", "echo alice");
         let c = mac.lines(&on);
         assert_eq!(asked(&on), 1);
         assert_eq!(c.len(), 1);
@@ -4113,7 +4113,7 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "automatic login is on for tom: dev.atr.serve starts after a reboot by itself"
+            "automatic login is on for alice: dev.atr.serve starts after a reboot by itself"
         );
         assert_eq!(c[0].hint, None);
 
@@ -4124,7 +4124,7 @@ mod tests {
         assert_eq!(c[0].status, Status::Ok);
         assert_eq!(
             c[0].detail,
-            "automatic login is on for tom: dev.atr.serve and dev.atr.hub start after a reboot by themselves"
+            "automatic login is on for alice: dev.atr.serve and dev.atr.hub start after a reboot by themselves"
         );
 
         // This user's own name is not on record: an automatic login is not
@@ -4139,7 +4139,7 @@ mod tests {
     fn desktop_login_warns_when_automatic_login_is_on_for_another_user() {
         use crate::service::AUTO_LOGIN_CHECK;
         let mac = LoginMac::with_worker();
-        let other = mac.defaults("defaults-other", "echo jerry");
+        let other = mac.defaults("defaults-other", "echo bob");
         let c = mac.lines(&other);
         assert_eq!(asked(&other), 1);
         assert_eq!(c.len(), 1);
@@ -4149,10 +4149,10 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "automatic login is on for jerry, not for tom: dev.atr.serve loads only in the desktop (Aqua) session of tom, so after a reboot nothing of atr runs until tom logs in at the desktop"
+            "automatic login is on for bob, not for alice: dev.atr.serve loads only in the desktop (Aqua) session of alice, so after a reboot nothing of atr runs until alice logs in at the desktop"
         );
         let hint = c[0].hint.as_deref().unwrap();
-        assert!(hint.contains("automatic login for tom"), "{hint}");
+        assert!(hint.contains("automatic login for alice"), "{hint}");
         assert!(hint.contains(AUTO_LOGIN_CHECK), "{hint}");
     }
 
@@ -4178,7 +4178,7 @@ mod tests {
             );
             assert_eq!(
                 c[0].detail,
-                "dev.atr.serve loads only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until tom logs in at the desktop (an SSH login does not count)",
+                "dev.atr.serve loads only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until alice logs in at the desktop (an SSH login does not count)",
                 "{name}"
             );
             let hint = c[0].hint.as_deref().unwrap();
@@ -4189,7 +4189,7 @@ mod tests {
                 ),
                 "{hint}"
             );
-            assert!(hint.contains("automatic login for tom"), "{hint}");
+            assert!(hint.contains("automatic login for alice"), "{hint}");
             assert!(hint.contains("docs/INSTALL.md, Headless Mac"), "{hint}");
         }
 
@@ -4226,7 +4226,7 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "dev.atr.serve loads only in the desktop (Aqua) session, and whether automatic login is on could not be read (defaults: permission denied): without it nothing of atr runs after a reboot until tom logs in at the desktop"
+            "dev.atr.serve loads only in the desktop (Aqua) session, and whether automatic login is on could not be read (defaults: permission denied): without it nothing of atr runs after a reboot until alice logs in at the desktop"
         );
         assert!(c[0].hint.as_deref().unwrap().contains(AUTO_LOGIN_CHECK));
 
@@ -4272,7 +4272,7 @@ mod tests {
         use crate::service::{Kind, Pair};
         // No service installed.
         let mac = LoginMac::new();
-        let on = mac.defaults("defaults-on", "echo tom");
+        let on = mac.defaults("defaults-on", "echo alice");
         assert!(mac.lines(&on).is_empty());
 
         // A plist without the limit loads without a desktop login.
@@ -4307,7 +4307,7 @@ mod tests {
             &mut checks,
             &linux,
             || crate::service::auto_login_with(&on),
-            Some("tom"),
+            Some("alice"),
         );
         assert!(checks.is_empty());
         assert_eq!(asked(&on), 0, "`defaults` was run for nothing");
@@ -4522,18 +4522,18 @@ cli = "/bin/true"
 name = "nixer-app"
 path = "/tmp/nixer-app"
 github = "acme/nixer-app"
-label = "atr:mini"
+label = "atr:mhost"
 [hub]
 enabled = true
 {extra}
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
 status_url = "https://m1.example/status"
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 status_url = "https://rs.example/status"
 daytime_only = true
 window = "00:00-00:01"
@@ -4580,11 +4580,11 @@ window = "00:00-00:01"
         });
         let get = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
         assert_eq!(get("hub").status, Status::Ok);
-        assert_eq!(get("hub worker mini").status, Status::Ok);
+        assert_eq!(get("hub worker mhost").status, Status::Ok);
         assert_eq!(get("hub worker m1").status, Status::Ok);
         // The window is a minute at midnight, so this worker is "off" now
         // (unless the suite runs in that minute).
-        let rs = get("hub worker rsmbp");
+        let rs = get("hub worker rhost");
         assert!(matches!(rs.status, Status::Warn | Status::Fail), "{rs:?}");
         // Tincan is off in this config: the end-wake warns.
         assert_eq!(get("hub end-wake").status, Status::Warn);
@@ -4693,8 +4693,8 @@ window = "00:00-00:01"
             Status::Ok
         );
         // The hub's own (local) worker and an unreachable worker get no slots line.
-        assert!(checks.iter().all(|c| c.name != "hub slots mini"));
-        assert!(checks.iter().all(|c| c.name != "hub slots rsmbp"));
+        assert!(checks.iter().all(|c| c.name != "hub slots mhost"));
+        assert!(checks.iter().all(|c| c.name != "hub slots rhost"));
 
         // Caps set on the worker: ok, with the caps.
         let checks = run(serde_json::json!({
@@ -4857,7 +4857,7 @@ window = "00:00-00:01"
     #[test]
     fn hub_check_warns_when_the_repo_label_holds_an_intake_label_and_is_quiet_when_off() {
         let mut cfg = hub_cfg("");
-        cfg.repos[0].label = "atr:mini,atr:go".into();
+        cfg.repos[0].label = "atr:mhost,atr:go".into();
         let mut checks = Vec::new();
         hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
         assert!(checks
@@ -5102,7 +5102,7 @@ default_agent = "nixer"
             tmp.path(),
             "queued-slow",
             r#"#!/bin/sh
-echo 'tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
+echo 'tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
 exit 1
 "#,
         );
@@ -5193,7 +5193,7 @@ exit 1
             tmp.path(),
             "refused-tincan",
             r#"#!/bin/sh
-echo 'tincan: Post "http://100.117.255.7:8077/v1/send": dial tcp 100.117.255.7:8077: connect: connection refused' >&2
+echo 'tincan: Post "http://100.64.0.20:8080/v1/send": dial tcp 100.64.0.20:8080: connect: connection refused' >&2
 exit 1
 "#,
         );
@@ -5211,7 +5211,7 @@ exit 1
             tmp.path(),
             "send-timeout",
             r#"#!/bin/sh
-echo 'tincan: Post "http://100.117.255.7:8077/v1/send": context deadline exceeded' >&2
+echo 'tincan: Post "http://100.64.0.20:8080/v1/send": context deadline exceeded' >&2
 exit 1
 "#,
         );
@@ -5344,7 +5344,7 @@ allowed_chat_ids = []
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent 2026-12-03");
     }
 
-    /// The live Mini filter: `events` has no `held`, so failure mode loses it.
+    /// A live host's filter: `events` has no `held`, so failure mode loses it.
     #[test]
     fn telegram_failures_mode_names_what_the_events_filter_drops() {
         let (alerts, digest) = tg_lines(
@@ -6025,13 +6025,13 @@ enabled = true
 name = "nixer-app"
 path = "/tmp/a"
 github = "o/nixer-app"
-label = "atr:mini"
+label = "atr:mhost"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 capabilities = ["ios", "android"]
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 status_url = "http://127.0.0.1:9/status"
 capabilities = ["ios"]
 [[provider]]
@@ -6044,11 +6044,14 @@ kind = "claude"
         )
         .unwrap();
         let have = |_: &str| -> anyhow::Result<Vec<String>> {
-            Ok(
-                ["atr:mini", "atr:mini:ios", "atr:mini:android", "atr:rsmbp"]
-                    .map(String::from)
-                    .to_vec(),
-            )
+            Ok([
+                "atr:mhost",
+                "atr:mhost:ios",
+                "atr:mhost:android",
+                "atr:rhost",
+            ]
+            .map(String::from)
+            .to_vec())
         };
         let mut checks = Vec::new();
         hub_worker_labels_check(&mut checks, &cfg, &have);
@@ -6058,22 +6061,22 @@ kind = "claude"
         assert_eq!(c.status, Status::Warn);
         assert!(
             c.detail
-                .contains("not in the GitHub repo: worker rsmbp: atr:rsmbp:ios;"),
+                .contains("not in the GitHub repo: worker rhost: atr:rhost:ios;"),
             "{}",
             c.detail
         );
         assert_eq!(
             c.hint.as_deref(),
-            Some("create them (atr never does): gh label create atr:rsmbp:ios --repo o/nixer-app")
+            Some("create them (atr never does): gh label create atr:rhost:ios --repo o/nixer-app")
         );
 
         let all = |_: &str| -> anyhow::Result<Vec<String>> {
             Ok([
-                "atr:mini",
-                "atr:mini:ios",
-                "atr:mini:android",
-                "atr:rsmbp",
-                "atr:rsmbp:ios",
+                "atr:mhost",
+                "atr:mhost:ios",
+                "atr:mhost:android",
+                "atr:rhost",
+                "atr:rhost:ios",
             ]
             .map(String::from)
             .to_vec())
@@ -6087,8 +6090,8 @@ kind = "claude"
     #[test]
     fn gh_label_create_cmd_quotes_only_when_needed() {
         assert_eq!(
-            gh_label_create_cmd("o/r", "atr:rsmbp"),
-            "gh label create atr:rsmbp --repo o/r"
+            gh_label_create_cmd("o/r", "atr:rhost"),
+            "gh label create atr:rhost --repo o/r"
         );
         assert_eq!(
             gh_label_create_cmd("o/r", "needs review"),
@@ -6408,7 +6411,7 @@ kind = "cursor"
         assert_eq!(checks[1].status, Status::Warn);
         assert!(checks[1].detail.contains("[hub] is off"));
         let on = run(&cfg(
-            "[shared_config]\nserve = true\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n",
+            "[shared_config]\nserve = true\n[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\n",
         ));
         assert_eq!(on.len(), 1);
 

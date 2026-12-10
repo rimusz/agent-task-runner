@@ -49,7 +49,7 @@ fn status() -> Value {
 fn link(last_ok: &str) -> Link {
     Link {
         target: "http://127.0.0.1:7421/hub/report".into(),
-        worker: "mini".into(),
+        worker: "mhost".into(),
         last_ok: last_ok.into(),
         ..Link::default()
     }
@@ -75,7 +75,7 @@ impl Case {
         build(&Input {
             now: at("2026-12-04T11:05:00Z"),
             tz: &tz,
-            host: "Mac-mini.local",
+            host: "host-a.local",
             status: &self.status,
             link: self.link.as_ref(),
             interval_secs: 30,
@@ -96,7 +96,7 @@ fn fact(v: &View, label: &str) -> String {
 #[test]
 fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
     let v = Case::new().view();
-    assert_eq!(v.name, "mini", "the name the hub knows it by");
+    assert_eq!(v.name, "mhost", "the name the hub knows it by");
     assert_eq!((v.word, v.level, v.note.as_str()), ("Up", "ok", "working"));
     assert_eq!(v.as_of, "11:05 UTC (15:05 Dubai)");
     assert_eq!(
@@ -111,7 +111,7 @@ fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
             "Its hub"
         ]
     );
-    assert_eq!(fact(&v, "Computer"), "Mac-mini.local");
+    assert_eq!(fact(&v, "Computer"), "host-a.local");
     assert_eq!(fact(&v, "atr version"), "0.1.76");
     assert_eq!(
         fact(&v, "Running since"),
@@ -149,8 +149,8 @@ fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
 fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
     let page = render(&Case::new().view());
     for want in [
-        "<title>atr worker mini</title>",
-        "<h1>mini</h1>",
+        "<title>atr worker mhost</title>",
+        "<h1>mhost</h1>",
         "<span class=\"pill ok\">Up</span>",
         "As of 11:05 UTC (15:05 Dubai). This page reloads every 10 seconds.",
         "<dt>Slots</dt><dd>1 of 4 in use (coding 0 of 2, testing 1 of 1)</dd>",
@@ -320,7 +320,7 @@ fn the_heartbeat_line_says_never_late_failing_and_no_hub() {
     // No hub set: the machine goes by its own name and says so.
     c.link = None;
     let v = c.view();
-    assert_eq!(v.name, "Mac-mini.local");
+    assert_eq!(v.name, "host-a.local");
     assert_eq!(
         (v.heartbeat.text.as_str(), v.heartbeat.level),
         ("this machine does not report to a hub", "muted")
@@ -445,12 +445,12 @@ fn every_value_is_escaped_and_the_full_page_link_shows_only_when_kept() {
     c.status["groups"]["running"][0]["title"] = json!("<script>alert('x')</script> & \"more\"");
     c.status["groups"]["running"][0]["issue_url"] =
         json!("https://example.com/?a=1&b=\"><img src=x>");
-    c.link.as_mut().unwrap().worker = "<b>mini</b>".into();
+    c.link.as_mut().unwrap().worker = "<b>mhost</b>".into();
     let page = render(&c.view());
     assert!(!page.contains("<script") && !page.contains("<img") && !page.contains("<b>"));
     assert!(page.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;more&quot;"));
     assert!(page.contains("href=\"https://example.com/?a=1&amp;b=&quot;&gt;&lt;img src=x&gt;\""));
-    assert!(page.contains("<h1>&lt;b&gt;mini&lt;/b&gt;</h1>"));
+    assert!(page.contains("<h1>&lt;b&gt;mhost&lt;/b&gt;</h1>"));
     assert!(!page.contains("href=\"/machine\""));
 
     c.full_page = true;

@@ -48,7 +48,7 @@ tailscale serve --bg 7420
 
 On macOS with the Tailscale app, the CLI is `/Applications/Tailscale.app/Contents/MacOS/Tailscale` (use it in place of `tailscale`). `--bg` keeps the setting after the command exits and across reboots.
 
-The dashboard is then at `https://<host>.<tailnet>.ts.net/` (for example `https://ai-stack.tailxxxx.ts.net/`). The very first request can take a few seconds while Tailscale issues the certificate. To open it from an iPhone or another Mac, the Tailscale app must be on and signed in to the same tailnet.
+The dashboard is then at `https://<host>.<tailnet>.ts.net/` (for example `https://host-a.tailxxxx.ts.net/`). The very first request can take a few seconds while Tailscale issues the certificate. To open it from an iPhone or another Mac, the Tailscale app must be on and signed in to the same tailnet.
 
 **A host with two services** (what `atr service install` sets up: a worker on `7420` and a hub on `7421`). Port `7420` is the worker: through Serve its `/` answers 404, and it keeps `/status`, `/mcp` and the write routes. The dashboard is the hub's port, so serve that one too, on a second HTTPS port:
 
