@@ -1195,7 +1195,8 @@ fn worker_card(
         .filter(|v| !v.is_empty())
         .or_else(|| hb.map(|h| h.version.clone()).filter(|v| !v.is_empty()))
         .unwrap_or_default();
-    let behind = version_behind(&version, i.hub_version);
+    let skew = version_skew(&version, i.hub_version);
+    let behind = skew == Some(Skew::Behind);
     let lanes_here = active.iter().filter(|l| l.worker == w.name).count();
     let push_heartbeat = push_at.map(|t| {
         json!({
@@ -1243,6 +1244,7 @@ fn worker_card(
         "capabilities": cap_text,
         "version": version,
         "version_behind": behind,
+        "version_ahead": skew == Some(Skew::Ahead),
         "window": window_str,
         "drain": w.drain,
         "error": error,
@@ -1298,9 +1300,43 @@ fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
 
 /// True when `worker` parses as a lower `major.minor.patch` version than `hub`.
 pub fn version_behind(worker: &str, hub: &str) -> bool {
+    version_skew(worker, hub) == Some(Skew::Behind)
+}
+
+/// How a worker's atr version stands against its hub's (#418).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skew {
+    /// The worker runs an older release than the hub.
+    Behind,
+    /// The worker runs a newer release than the hub.
+    Ahead,
+}
+
+impl Skew {
+    pub fn word(self) -> &'static str {
+        match self {
+            Skew::Behind => "behind",
+            Skew::Ahead => "ahead",
+        }
+    }
+
+    /// `behind the hub` / `ahead of the hub`.
+    pub fn of_hub(self) -> &'static str {
+        match self {
+            Skew::Behind => "behind the hub",
+            Skew::Ahead => "ahead of the hub",
+        }
+    }
+}
+
+/// `Some` when both versions parse as `major.minor.patch` and differ. The git
+/// sha in brackets is not compared: two builds of one release are the same
+/// version. `None` when they match or either one does not parse.
+pub fn version_skew(worker: &str, hub: &str) -> Option<Skew> {
     match (parse_semver(worker), parse_semver(hub)) {
-        (Some(w), Some(h)) => w < h,
-        _ => false,
+        (Some(w), Some(h)) if w < h => Some(Skew::Behind),
+        (Some(w), Some(h)) if w > h => Some(Skew::Ahead),
+        _ => None,
     }
 }
 
