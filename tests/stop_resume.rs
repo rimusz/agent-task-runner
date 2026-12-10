@@ -454,8 +454,10 @@ fn a_task_stopped_mid_turn_20_times_is_queued_and_resumed_every_time() {
 }
 
 /// SIGKILL cannot be handled: `atr serve` is gone at once and its agent CLI
-/// lives on. The next start kills that CLI and resumes the task; a stop
-/// after that is no failure either.
+/// is left behind. This CLI dies of the broken pipe at its next line of
+/// output, so the next start finds it alive, exiting (found by `kill -0`,
+/// not named by `ps`, #379) or gone; it kills it if needed and resumes the
+/// task in each case. A stop after that is no failure either.
 #[test]
 fn a_task_of_a_killed_atr_serve_is_resumed_by_the_next_start() {
     let tmp = tempfile::tempdir().unwrap();

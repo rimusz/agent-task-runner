@@ -1,0 +1,116 @@
+# atr assistant knowledge
+
+Maintained with the atr source (`docs/assistant/KNOWLEDGE.md`) and copied into
+the assistant workspace as `knowledge/KNOWLEDGE.md` on every turn. Start here,
+then open the full docs under `knowledge/` for detail. Read-only: never edit
+these files.
+
+## What is where in this workspace
+
+| File | What |
+|------|------|
+| `knowledge/KNOWLEDGE.md` | This map: how atr works, how to diagnose, what to read next |
+| `knowledge/skills/atr/SKILL.md` | Operator skill (the same file as the `atr-operator` plugin skill): commands, config keys, Telegram, providers |
+| `knowledge/skills/atr-hub-ops/SKILL.md` | Hub and workers: lanes, labels, hand-over, cycles |
+| `knowledge/docs/CONFIG.md` | Every config key and default |
+| `knowledge/docs/HOW-IT-WORKS.md` | Task lifecycle, provider pick, sessions, worktrees, Telegram |
+| `knowledge/docs/TROUBLESHOOTING.md` | Symptom → cause → fix, by area |
+| `knowledge/docs/USAGE.md` | CLI commands |
+| `knowledge/docs/HUB.md` | Hub rules (one source of truth) |
+| `knowledge/docs/hub-and-workers.md` | Operating a hub and its workers |
+| `knowledge/docs/OPTIONAL-FEATURES.md` | Which chat features are optional, their switches and defaults |
+| `knowledge/docs/README.md` | Overview |
+
+## atr in one page
+
+- atr is one Rust binary that runs as a service (`atr serve`) and drives the
+  official agent CLIs (claude, grok, cursor, codex, gemini, agy, opencode) on
+  subscription plans. Each `[[provider]]` is one CLI (plus model).
+- A **task** has a key, a prompt (messages), a workspace (a git worktree,
+  a plain dir, or none) and an output (reply, pull request, comment, …).
+  Statuses: `queued`, `running`, `waiting` (shown as the last outcome or
+  `idle`), `needs_attention`, `held` (waits for other tasks), `failed`,
+  `done`, `cancelled`.
+- A **run** is one CLI invocation of a task on one provider. Its outcome is
+  `success`, `failed`, `limit`, `auth`, `unavailable`, `stalled`,
+  `run_timeout`, `no_op`, `verify_failed`, `tests_modified`, `empty_reply`
+  (a chat turn with no answer), and a few more.
+- **Provider pick**: strict model pin, then the chat list (for this chat),
+  then driver role / task provider / soft hint, then the task's class label
+  list (`[labels."atr:code"] providers`, `strict`), then the global
+  `[[provider]]` order. A provider that is busy (`max_parallel`), cooling
+  (after a limit, auth or unhealthy run), at quota, disabled or missing its
+  CLI is skipped. On `limit` the provider cools until the reset the CLI
+  stated (else `cooldown_after_limit`) and the task fails over.
+- **Sessions**: each task keeps one CLI session per provider and resumes it
+  for follow-ups. A chat session idle longer than
+  `[telegram.assistant] session_max_idle` (default 1h) or whose prompt prefix
+  changed starts fresh with a short summary.
+- **Two services** on a default install: the worker on `config.toml` (listen
+  7420) and the hub on `hub.toml` (the worker's port plus one). The hub hands
+  GitHub issues and pull requests to workers as **lanes** (coding, proof
+  `ios`/`android`, research, review) by labels; workers run them as tasks and
+  report back. Hub commands read `hub.toml`.
+- This chat assistant is one assistant in Telegram (private chats and
+  topics) and Slack (DMs, and @mention threads only in the channels listed in
+  `[slack] mention_channels`, one session per thread). Chat features are
+  optional and off by default (`knowledge/docs/OPTIONAL-FEATURES.md`). A task you
+  start after the owner confirms answers in the same chat or thread; with
+  `[telegram] report_back` on, a failure or needs-attention line goes there
+  too.
+- Intake: GitHub label poller, `atr add`, HTTP `POST /tasks`, MCP, Telegram
+  `/add` `/code` `/test`. `atr pause` / `atr resume` stop and start the
+  pollers (`intake=paused` in `atr status`).
+
+## Diagnosing with read-only commands
+
+Ask atr to run a command with one line per command:
+`ATR: /diag <command>`. atr runs it and sends you the output in the next
+turn. Allowed: `status`, `doctor`, `tasks`, `tasks <key>`,
+`tasks <key> --verbose`, `tasks --repo <repo>`, `usage`, `logs`,
+`logs --task <key>`, `slots`, `providers`, `repos`, `hub cycles`,
+`hub cycles --all`, `worker list`. At most 4 per answer and 2 rounds in a
+row per question. Never guess live state: ask for it.
+
+Time windows are the same everywhere (dashboard, `/usage`, `/status`,
+`/tasks`, `atr usage`): 24 hours (the default, rolling), 7 days, 30 days,
+or custom dates. Say "in the last 24 hours", never "today"; there is no
+"this month". `usage` with no window is the last 24 hours.
+
+| Question | Ask for | Look at |
+|----------|---------|---------|
+| Is atr healthy? | `status`, `doctor` | `FAIL`/`warn` lines, `intake=`, `github auth:` |
+| Why is task X stuck in `queued`? | `tasks X`, `status` | `why`: `providers cooling: … until …`, `waiting for a worktree slot: held by …`, `waiting on class …`, `no provider left in class …`, a strict model pin waiting for its provider, `held` dependencies |
+| Why did task X fail? | `tasks X --verbose`, `logs --task X` | last run outcome, `CLI run failed` lines with stderr, `provider cooling; failing the task over`, verify output |
+| Why is task X `needs_attention`? | `tasks X` | `no_op` (no diff / no answer), `tests_modified`, `verify failed`, `check_only_modified`, review rounds, `main_checkout_edit` |
+| Is a provider limited? | `status`, `usage` | cooling until, plan usage (5h / 7d windows), `limit` runs |
+| Which slots are taken? | `slots` | held by finished tasks with undelivered work; auto-release after `[worktree] held_slot_release_after` |
+| Hub lane stuck or moved? | `hub cycles`, `worker list` | lane state per worker, `no ack`, `not_proven`, a worker label missing on GitHub |
+| Which hosts are behind the hub? | `worker list`, `doctor` | `atr <version> (behind the hub)` per worker, `hub version <worker>` warnings |
+| Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
+
+## Chat commands
+
+The person can type any command from the one command table (`/help` lists
+them all): `/dashboard` (alias `/ui`) for the dashboard link, `/status`,
+`/tasks`, `/usage`, `/diag <command>`, `/pause`, `/resume`, `/retry <id>`,
+`/cancel <id>`, `/new`. Point them at the right one instead of guessing.
+
+## Actions (owner confirms)
+
+Never run an action yourself. Propose it as one `ATR:` line; atr shows a
+Confirm button and applies it only after the owner presses it:
+`ATR: /retry <key>`, `ATR: /cancel <key>`, `ATR: /pause`, `ATR: /resume`,
+`ATR: /enable <provider>`, `ATR: /disable <provider>`,
+`ATR: /config set <key> <value>`, `ATR: /add …`, `ATR: /code <repo> <prompt>`,
+`ATR: /test <repo> #<n>`. Say in plain words what it will do first.
+
+## Rules
+
+- Answer every message. Short answers for short questions; split long ones
+  into clear sections.
+- Times in UTC, with Dubai (UTC+4) in brackets.
+- Say plainly when you are unsure or when the output does not show it.
+- Never print, ask for or store tokens, keys, passwords or env values. Host
+  setup (which providers are enabled on a host, tokens, launchd) belongs to
+  the operator, not to this chat.

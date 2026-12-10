@@ -347,6 +347,16 @@ pub fn build(i: &Input<'_>) -> View {
     {
         facts.push(("Its hub", hub.to_string()));
     }
+    if let Some(l) = i.link.filter(|l| !l.hub_version.trim().is_empty()) {
+        let release = l.hub_version.split_whitespace().next().unwrap_or("");
+        facts.push((
+            "Hub's atr version",
+            match crate::hub::dash::version_skew(s(st, "version"), &l.hub_version) {
+                Some(k) => format!("{release} (this one is {})", k.word()),
+                None => release.to_string(),
+            },
+        ));
+    }
     View {
         name,
         word,

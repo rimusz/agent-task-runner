@@ -1389,7 +1389,7 @@ fn pool_slots_concurrent_dispatch_gets_distinct_slots() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("s.db");
     let db = Db::open(&db_path).unwrap();
-    for key in ["mini-299-fa2180dd-ios", "mini-282-05f5f64e-ios"] {
+    for key in ["mhost-299-fa2180dd-ios", "mhost-282-05f5f64e-ios"] {
         db.upsert_task(key, "/repo", None).unwrap();
         db.set_status(key, "running").unwrap();
     }
@@ -1397,7 +1397,7 @@ fn pool_slots_concurrent_dispatch_gets_distinct_slots() {
     let (s0, s1) = claude_slots(dir.path());
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let mut handles = Vec::new();
-    for key in ["mini-299-fa2180dd-ios", "mini-282-05f5f64e-ios"] {
+    for key in ["mhost-299-fa2180dd-ios", "mhost-282-05f5f64e-ios"] {
         let db_path = db_path.clone();
         let barrier = barrier.clone();
         let s0 = s0.clone();
@@ -1424,56 +1424,56 @@ fn pool_slot_lingering_finished_task_does_not_steal_a_live_slot() {
     let (s0, s1) = claude_slots(dir.path());
     let candidates = [(0u32, s0.as_path()), (1u32, s1.as_path())];
 
-    db.upsert_task("mini-29839d8b-ios-c", "/repo", None)
+    db.upsert_task("mhost-29839d8b-ios-c", "/repo", None)
         .unwrap();
-    db.set_worktree("mini-29839d8b-ios-c", &s0.display().to_string())
+    db.set_worktree("mhost-29839d8b-ios-c", &s0.display().to_string())
         .unwrap();
-    db.set_status("mini-29839d8b-ios-c", "waiting").unwrap();
+    db.set_status("mhost-29839d8b-ios-c", "waiting").unwrap();
     assert!(db
-        .hold_pool_slot("mini-29839d8b-ios-c", 0, &s0, &[])
+        .hold_pool_slot("mhost-29839d8b-ios-c", 0, &s0, &[])
         .unwrap());
 
-    db.upsert_task("mini-299-fa2180dd-ios", "/repo", None)
+    db.upsert_task("mhost-299-fa2180dd-ios", "/repo", None)
         .unwrap();
-    db.set_status("mini-299-fa2180dd-ios", "running").unwrap();
+    db.set_status("mhost-299-fa2180dd-ios", "running").unwrap();
     assert_eq!(
-        db.allocate_pool_slot("mini-299-fa2180dd-ios", &candidates, Some(&s0), &[])
+        db.allocate_pool_slot("mhost-299-fa2180dd-ios", &candidates, Some(&s0), &[])
             .unwrap(),
         Some(0),
         "a waiting task must not keep the slot"
     );
-    db.set_worktree("mini-299-fa2180dd-ios", &s0.display().to_string())
+    db.set_worktree("mhost-299-fa2180dd-ios", &s0.display().to_string())
         .unwrap();
     assert_eq!(
-        db.worktree_blocked_by(&s0, "mini-282-05f5f64e-ios", &[])
+        db.worktree_blocked_by(&s0, "mhost-282-05f5f64e-ios", &[])
             .unwrap()
             .as_deref(),
-        Some("mini-299-fa2180dd-ios")
+        Some("mhost-299-fa2180dd-ios")
     );
 
     // Retry / -c style reuse: B's stored path is still claude-0.
-    db.upsert_task("mini-282-05f5f64e-ios", "/repo", None)
+    db.upsert_task("mhost-282-05f5f64e-ios", "/repo", None)
         .unwrap();
-    db.set_worktree("mini-282-05f5f64e-ios", &s0.display().to_string())
+    db.set_worktree("mhost-282-05f5f64e-ios", &s0.display().to_string())
         .unwrap();
-    db.set_status("mini-282-05f5f64e-ios", "running").unwrap();
+    db.set_status("mhost-282-05f5f64e-ios", "running").unwrap();
     assert_eq!(
-        db.allocate_pool_slot("mini-282-05f5f64e-ios", &candidates, Some(&s0), &[])
+        db.allocate_pool_slot("mhost-282-05f5f64e-ios", &candidates, Some(&s0), &[])
             .unwrap(),
         Some(1)
     );
 
-    db.upsert_task("mini-300", "/repo", None).unwrap();
-    db.set_status("mini-300", "running").unwrap();
+    db.upsert_task("mhost-300", "/repo", None).unwrap();
+    db.set_status("mhost-300", "running").unwrap();
     assert_eq!(
-        db.allocate_pool_slot("mini-300", &candidates, None, &[])
+        db.allocate_pool_slot("mhost-300", &candidates, None, &[])
             .unwrap(),
         None,
         "a full pool waits; it must not fall back to slot 0"
     );
 
     assert_eq!(
-        db.allocate_pool_slot("mini-299-fa2180dd-ios", &candidates, Some(&s0), &[])
+        db.allocate_pool_slot("mhost-299-fa2180dd-ios", &candidates, Some(&s0), &[])
             .unwrap(),
         Some(0),
         "the same task keeps its slot across retry"
@@ -1628,8 +1628,8 @@ fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
         lane: "ios".into(),
         intake: "atr:go".into(),
         kind: "proof".into(),
-        worker: "mini".into(),
-        label: "atr:mini:ios".into(),
+        worker: "mhost".into(),
+        label: "atr:mhost:ios".into(),
         state: "assigned".into(),
         ..crate::db::HubLane::default()
     };
@@ -1653,7 +1653,7 @@ fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
     assert!(cols.iter().any(|c| c == "labels_sig"));
     let lanes = db.hub_lanes_for("acme/app", 42).unwrap();
     assert_eq!(lanes.len(), 1);
-    assert_eq!(lanes[0].worker, "mini");
+    assert_eq!(lanes[0].worker, "mhost");
     assert_eq!(lanes[0].head_sha, "");
     assert_eq!(lanes[0].labels_sig, "");
 
@@ -1662,13 +1662,13 @@ fn migrate_v5_adds_hub_columns_and_events_to_v4_db() {
         42,
         "ios",
         "ack_timeout_reassigned",
-        "mini -> m1",
+        "mhost -> m1",
     )
     .unwrap();
     let events = db.hub_events_for("acme/app", 42).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, "ack_timeout_reassigned");
-    assert_eq!(events[0].detail, "mini -> m1");
+    assert_eq!(events[0].detail, "mhost -> m1");
     assert_eq!(db.hub_recent_events(10).unwrap().len(), 1);
     drop(db);
     // Idempotent on reopen.
@@ -1927,8 +1927,8 @@ fn migrate_v7_from_v5_and_v6_ends_at_v7_with_both_column_sets() {
         lane: "".into(),
         intake: "atr:code".into(),
         kind: "coding".into(),
-        worker: "mini".into(),
-        label: "atr:mini".into(),
+        worker: "mhost".into(),
+        label: "atr:mhost".into(),
         state: "assigned".into(),
         ..crate::db::HubLane::default()
     };
@@ -2237,7 +2237,7 @@ fn migrate_v10_adds_finished_at_and_fills_it_from_the_newest_finished_run() {
         .lock()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 10);
+    assert!(ver >= 10);
     assert_eq!(ver, CURRENT_SCHEMA_VERSION);
     let get = |key: &str| db.get_task(key).unwrap().unwrap();
     let last_run = "2026-12-03T10:00:00.000Z";
@@ -2387,7 +2387,8 @@ fn newer_db_opens_read_only_when_allowed() {
 fn migration_copies_the_db_first_and_keeps_one_copy() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    // Schema 9: the last one before `tasks.finished_at` (step 10).
+    let from = 9;
     db_at_schema(&path, from);
     assert_eq!(user_version_at(&path), from);
     assert!(!sqlite_columns(&path, "tasks")
@@ -2466,7 +2467,8 @@ fn a_new_db_is_not_copied() {
 fn migration_does_not_start_when_the_copy_cannot_be_made() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    // Schema 9: the last one before `tasks.finished_at` (step 10).
+    let from = 9;
     db_at_schema(&path, from);
     // The copy is written to `<copy>.tmp` first; a folder with a file in it
     // cannot be replaced by one.
@@ -2505,7 +2507,8 @@ fn migration_does_not_start_when_the_copy_cannot_be_made() {
 fn openers_that_start_together_migrate_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 1;
+    // Schema 9: the last one before `tasks.finished_at` (step 10).
+    let from = 9;
     db_at_schema(&path, from);
     let start = std::sync::Arc::new(std::sync::Barrier::new(6));
     let handles: Vec<_> = (0..6)
@@ -2534,7 +2537,7 @@ fn openers_that_start_together_migrate_once() {
 fn a_failed_step_leaves_the_schema_it_found() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let from = CURRENT_SCHEMA_VERSION - 2;
+    let from = 8;
     db_at_schema(&path, from);
     {
         // Step 10 reads `runs.ended`; without `runs` it fails after step 9
@@ -2552,4 +2555,222 @@ fn a_failed_step_leaves_the_schema_it_found() {
     assert!(!sqlite_columns(&path, "tasks")
         .iter()
         .any(|c| c == "finished_at"));
+}
+
+#[test]
+fn provider_run_stats_and_usage_by_day_range_preserve_cost_and_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("d-1", "/repo", None).unwrap();
+
+    // 2026-10-14 02:00 UTC is 2026-10-13 in America/New_York.
+    let ts_boundary = crate::clock::utc(2026, 10, 14, 2, 0, 0);
+    let ts_same = crate::clock::utc(2026, 10, 14, 15, 0, 0);
+    let ts_out = crate::clock::utc(2026, 10, 10, 12, 0, 0);
+
+    let r1 = db.start_run("d-1", "claude", "m").unwrap();
+    db.finish_run(r1, "success", Some(0)).unwrap();
+    db.set_run_times(
+        r1,
+        &crate::rfc3339::secs(ts_boundary),
+        &crate::rfc3339::secs(ts_boundary),
+    )
+    .unwrap();
+    db.insert_usage_at(
+        r1,
+        None,
+        "claude",
+        100,
+        20,
+        500,
+        10,
+        Some(1.25),
+        Some("est"),
+        "{}",
+        &crate::rfc3339::secs(ts_boundary),
+    )
+    .unwrap();
+
+    let r2 = db.start_run("d-1", "claude", "m").unwrap();
+    db.finish_run(r2, "failed", Some(1)).unwrap();
+    db.set_run_times(
+        r2,
+        &crate::rfc3339::secs(ts_same),
+        &crate::rfc3339::secs(ts_same),
+    )
+    .unwrap();
+
+    // Open run with no outcome yet counts toward runs but not successes.
+    let r3 = db.start_run("d-1", "agy", "m").unwrap();
+    db.set_run_times(r3, &crate::rfc3339::secs(ts_same), "")
+        .unwrap();
+    db.insert_usage_at(
+        r3,
+        None,
+        "agy",
+        40,
+        5,
+        0,
+        0,
+        None,
+        Some("plan"),
+        "{}",
+        &crate::rfc3339::secs(ts_same),
+    )
+    .unwrap();
+
+    // Out-of-range run must be excluded.
+    let r_old = db.start_run("d-1", "claude", "m").unwrap();
+    db.finish_run(r_old, "success", Some(0)).unwrap();
+    db.set_run_times(
+        r_old,
+        &crate::rfc3339::secs(ts_out),
+        &crate::rfc3339::secs(ts_out),
+    )
+    .unwrap();
+    db.insert_usage_at(
+        r_old,
+        None,
+        "claude",
+        999,
+        99,
+        0,
+        0,
+        Some(9.99),
+        Some("est"),
+        "{}",
+        &crate::rfc3339::secs(ts_out),
+    )
+    .unwrap();
+
+    let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let ny = crate::tz::DisplayTz::parse("America/New_York").unwrap();
+
+    let run_stats = db
+        .provider_run_stats_by_day_range("2026-10-13", "2026-10-14", &utc)
+        .unwrap();
+    assert_eq!(
+        run_stats,
+        vec![
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "agy".into(),
+                runs: 1,
+                successes: 0,
+            },
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "claude".into(),
+                runs: 2,
+                successes: 1,
+            },
+        ]
+    );
+
+    let ny_stats = db
+        .provider_run_stats_by_day_range("2026-10-13", "2026-10-14", &ny)
+        .unwrap();
+    assert_eq!(
+        ny_stats,
+        vec![
+            ProviderDayRunStats {
+                day: "2026-10-13".into(),
+                provider: "claude".into(),
+                runs: 1,
+                successes: 1,
+            },
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "agy".into(),
+                runs: 1,
+                successes: 0,
+            },
+            ProviderDayRunStats {
+                day: "2026-10-14".into(),
+                provider: "claude".into(),
+                runs: 1,
+                successes: 0,
+            },
+        ]
+    );
+
+    let usage_cost = db
+        .usage_by_day_range_with_cost("2026-10-13", "2026-10-14", &utc)
+        .unwrap();
+    let claude = usage_cost
+        .iter()
+        .find(|(u, _)| u.provider == "claude")
+        .unwrap();
+    assert_eq!(claude.0.day, "2026-10-14");
+    assert_eq!(claude.0.input, 100);
+    assert_eq!(claude.1, Some(1.25));
+    let agy = usage_cost
+        .iter()
+        .find(|(u, _)| u.provider == "agy")
+        .unwrap();
+    assert_eq!(agy.0.day, "2026-10-14");
+    assert_eq!(agy.0.input, 40);
+    assert_eq!(agy.1, None);
+}
+
+#[test]
+fn migrate_v11_adds_hub_usage_daily_and_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 10);
+    assert!(!sqlite_has_table(&path, "hub_usage_daily"));
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+    assert!(db.hub_usage_daily_since("2000-01-01").unwrap().is_empty());
+}
+
+#[test]
+fn migrate_v12_adds_hub_quota_samples_and_keeps_usage_daily() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 11);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert!(!sqlite_has_table(&path, "hub_quota_samples"));
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert!(sqlite_has_table(&path, "hub_quota_samples"));
+    assert!(db.hub_quota_samples_since("").unwrap().is_empty());
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+}
+
+#[test]
+fn migrate_v13_adds_hub_worker_samples_and_keeps_quota_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 12);
+    assert!(sqlite_has_table(&path, "hub_quota_samples"));
+    assert!(!sqlite_has_table(&path, "hub_worker_samples"));
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_has_table(&path, "hub_usage_daily"));
+    assert!(sqlite_has_table(&path, "hub_quota_samples"));
+    assert!(sqlite_has_table(&path, "hub_worker_samples"));
+    assert!(db.hub_worker_samples_since("").unwrap().is_empty());
+    assert_eq!(db.get_task("old-1").unwrap().unwrap().status, "done");
+}
+
+#[test]
+fn assistant_usage_counts_only_chat_runs_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    for key in ["tg42", "sl_C1_t1-2", "tgbot-task", "demo-1"] {
+        db.upsert_task(key, "/r", None).unwrap();
+        let run = db.start_run(key, "grok", "").unwrap();
+        db.insert_usage(run, None, "grok", 100, 20, 30, 0, None, None, "{}")
+            .unwrap();
+    }
+    let (runs, tokens) = db.assistant_usage_since("2000-01-01T00:00:00").unwrap();
+    assert_eq!((runs, tokens), (2, 300), "tg42 and sl_… only");
+    assert_eq!(
+        db.assistant_usage_since("2999-01-01T00:00:00").unwrap(),
+        (0, 0)
+    );
 }

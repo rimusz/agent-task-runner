@@ -3,8 +3,8 @@
 //! serves its real `/status` and runs its real GitHub poller; only the hub and
 //! poller ticks are driven by hand, so nothing waits on a timer.
 //!
-//! The fleet is the one from the issue: the hub host (`mini`) and `m1` work on
-//! nixer-app; `rsmbp` works on the atr repo, which it calls
+//! The fleet is the one from the issue: the hub host (`mhost`) and `m1` work on
+//! nixer-app; `rhost` works on the atr repo, which it calls
 //! `agent-task-runner` while the hub calls it `atr`; `laptop` is allowed for
 //! the atr repo too but has GitHub intake off. The hub host's own
 //! `[[repo]] atr` still lists the intake label `atr:code`.
@@ -199,13 +199,13 @@ async fn atr_code_goes_to_rsmbp_and_nixer_lanes_stay_on_mini_and_m1() {
         ),
     )
     .await;
-    let rsmbp = node(
+    let rhost = node(
         root.path(),
-        "rsmbp",
+        "rhost",
         &gh,
         true,
         &format!(
-            "[[repo]]\nname = \"agent-task-runner\"\npath = \"{{dir}}/atr\"\ngithub = \"{ATR}\"\nlabel = \"atr:rsmbp\"\n"
+            "[[repo]]\nname = \"agent-task-runner\"\npath = \"{{dir}}/atr\"\ngithub = \"{ATR}\"\nlabel = \"atr:rhost\"\n"
         ),
     )
     .await;
@@ -222,7 +222,7 @@ async fn atr_code_goes_to_rsmbp_and_nixer_lanes_stay_on_mini_and_m1() {
     .await;
     let hub = node(
         root.path(),
-        "mini",
+        "mhost",
         &gh,
         true,
         &format!(
@@ -230,7 +230,7 @@ async fn atr_code_goes_to_rsmbp_and_nixer_lanes_stay_on_mini_and_m1() {
 name = "nixer-app"
 path = "{{dir}}/nixer-app"
 github = "{NIXER}"
-label = "atr:mini,atr:mini:ios,atr:mini:android"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
 [[repo]]
 name = "atr"
 path = "{{dir}}/atr"
@@ -246,10 +246,10 @@ placement = false
 [hub.router]
 enabled = false
 [hub.allowed_workers]
-atr = ["laptop", "rsmbp"]
-nixer-app = ["mini", "m1"]
+atr = ["laptop", "rhost"]
+nixer-app = ["mhost", "m1"]
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -258,12 +258,12 @@ status_url = "{m1}"
 name = "laptop"
 status_url = "{laptop}"
 [[worker]]
-name = "rsmbp"
-status_url = "{rsmbp}"
+name = "rhost"
+status_url = "{rhost}"
 "#,
             m1 = m1.status_url,
             laptop = laptop.status_url,
-            rsmbp = rsmbp.status_url,
+            rhost = rhost.status_url,
         ),
     )
     .await;
@@ -279,16 +279,16 @@ status_url = "{rsmbp}"
     gh.seed(NIXER, 22, "atr:code");
     hub_tick(&hub, &memos, &gh, true).await;
 
-    // The atr issue is on rsmbp. Not on laptop (GitHub intake off, read from
+    // The atr issue is on rhost. Not on laptop (GitHub intake off, read from
     // its real /status), and not on the hub host or m1 (not allowed).
-    assert_eq!(gh.labels(ATR, 9), vec!["atr:code", "atr:rsmbp"]);
+    assert_eq!(gh.labels(ATR, 9), vec!["atr:code", "atr:rhost"]);
     let atr_lanes = hub.shared.db.hub_lanes_for(ATR, 9).unwrap();
     assert_eq!(atr_lanes.len(), 1);
-    assert_eq!(atr_lanes[0].worker, "rsmbp");
+    assert_eq!(atr_lanes[0].worker, "rhost");
     let placed = memos.placement.status_json().to_string();
     assert!(placed.contains("GitHub intake off"), "{placed}");
 
-    // The two nixer issues take mini and m1, one each; rsmbp and laptop are
+    // The two nixer issues take mhost and m1, one each; rhost and laptop are
     // idle and stay unused.
     let nixer_worker = |n: i64| -> String {
         let lanes = hub.shared.db.hub_lanes_for(NIXER, n).unwrap();
@@ -298,7 +298,7 @@ status_url = "{rsmbp}"
     let (w21, w22) = (nixer_worker(21), nixer_worker(22));
     let mut on = vec![w21.clone(), w22.clone()];
     on.sort();
-    assert_eq!(on, vec!["m1", "mini"]);
+    assert_eq!(on, vec!["m1", "mhost"]);
     let labels21 = gh.labels(NIXER, 21);
     assert_eq!(labels21, vec!["atr:code".to_string(), format!("atr:{w21}")]);
     assert_eq!(
@@ -306,13 +306,13 @@ status_url = "{rsmbp}"
         vec!["atr:code".to_string(), format!("atr:{w22}")]
     );
 
-    // A third nixer issue waits for a nixer worker instead of going to rsmbp.
+    // A third nixer issue waits for a nixer worker instead of going to rhost.
     gh.seed(NIXER, 23, "atr:code");
     hub_tick(&hub, &memos, &gh, true).await;
     assert!(hub.shared.db.hub_lanes_for(NIXER, 23).unwrap().is_empty());
     assert_eq!(gh.labels(NIXER, 23), vec!["atr:code"]);
-    // #253: the reason names mini and m1, which it waits for. laptop and
-    // rsmbp may never take nixer-app; laptop's GitHub intake being off is not
+    // #253: the reason names mhost and m1, which it waits for. laptop and
+    // rhost may never take nixer-app; laptop's GitHub intake being off is not
     // why this issue waits, so it is not named with it.
     let placed = memos.placement.status_json();
     let why = placed["waiting"]
@@ -323,17 +323,17 @@ status_url = "{rsmbp}"
         .and_then(|w| w["reason"].as_str())
         .unwrap_or_else(|| panic!("no wait for #23 in {placed}"));
     assert!(
-        why.contains("mini: busy (coding); m1: busy (coding); ")
-            && why.ends_with("not allowed for acme/nixer-app coding: laptop, rsmbp)"),
+        why.contains("mhost: busy (coding); m1: busy (coding); ")
+            && why.ends_with("not allowed for acme/nixer-app coding: laptop, rhost)"),
         "{why}"
     );
     assert!(!why.contains("GitHub intake off"), "{why}");
 
     // Every host polls GitHub with its own label list.
-    for n in [&hub, &m1, &laptop, &rsmbp] {
+    for n in [&hub, &m1, &laptop, &rhost] {
         atr::github::poll_once(&n.shared).await.unwrap();
     }
-    assert_eq!(task_keys(&rsmbp, 9), vec!["agent-task-runner-9"]);
+    assert_eq!(task_keys(&rhost, 9), vec!["agent-task-runner-9"]);
     assert!(task_keys(&laptop, 9).is_empty());
     // The hub host's `[[repo]] atr` lists `atr:code`, which is still on the
     // issue as the kept class label. The hub routes that repo, so the local
@@ -343,17 +343,17 @@ status_url = "{rsmbp}"
         "hub host started the atr task itself: {:?}",
         task_keys(&hub, 9)
     );
-    let node_of = |w: &str| if w == "mini" { &hub } else { &m1 };
+    let node_of = |w: &str| if w == "mhost" { &hub } else { &m1 };
     assert_eq!(task_keys(node_of(&w21), 21), vec!["nixer-app-21"]);
     assert_eq!(task_keys(node_of(&w22), 22), vec!["nixer-app-22"]);
     for n in [21, 22, 23] {
-        assert!(task_keys(&rsmbp, n).is_empty());
+        assert!(task_keys(&rhost, n).is_empty());
         assert!(task_keys(&laptop, n).is_empty());
     }
     // Nobody started the waiting issue behind the hub's back either.
     assert!(task_keys(&hub, 23).is_empty() && task_keys(&m1, 23).is_empty());
 
-    // The ack: rsmbp lists the task under its own repo name
+    // The ack: rhost lists the task under its own repo name
     // (`agent-task-runner`), the hub knows the repo as `atr`.
     hub_tick(&hub, &memos, &gh, false).await;
     let lane = &hub.shared.db.hub_lanes_for(ATR, 9).unwrap()[0];
@@ -366,7 +366,7 @@ status_url = "{rsmbp}"
         assert_eq!(l.task_key, format!("nixer-app-{n}"), "{l:?}");
     }
 
-    // A label for rsmbp put on a nixer issue by hand is taken off again and
+    // A label for rhost put on a nixer issue by hand is taken off again and
     // the cycle stays where it is.
     gh.run(&[
         "issue",
@@ -375,7 +375,7 @@ status_url = "{rsmbp}"
         "--repo",
         NIXER,
         "--add-label",
-        "atr:rsmbp",
+        "atr:rhost",
     ]);
     hub_tick(&hub, &memos, &gh, true).await;
     assert_eq!(gh.labels(NIXER, 21), labels21);
@@ -385,8 +385,8 @@ status_url = "{rsmbp}"
         "{events:?}"
     );
     assert_eq!(nixer_worker(21), w21);
-    atr::github::poll_once(&rsmbp.shared).await.unwrap();
-    assert!(task_keys(&rsmbp, 21).is_empty());
+    atr::github::poll_once(&rhost.shared).await.unwrap();
+    assert!(task_keys(&rhost, 21).is_empty());
 }
 
 /// Wakes the fake tincan recorded (one `ask` argv line per call) and its log.
@@ -429,7 +429,7 @@ async fn merged_and_closed_issues_get_no_claim_no_adoption_and_no_wake() {
     .await;
     let hub = node(
         root.path(),
-        "mini",
+        "mhost",
         &gh,
         true,
         &format!(
@@ -437,7 +437,7 @@ async fn merged_and_closed_issues_get_no_claim_no_adoption_and_no_wake() {
 name = "nixer-app"
 path = "{{dir}}/nixer-app"
 github = "{NIXER}"
-label = "atr:mini,atr:mini:ios,atr:mini:android"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
 [hub]
 enabled = true
 repos = ["nixer-app"]
@@ -452,7 +452,7 @@ nixer-app = ["m1"]
 enabled = true
 bin = "{tincan}"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -615,7 +615,7 @@ async fn a_finished_task_keeps_its_finish_time_while_the_polls_go_on() {
     .await;
     let hub = node(
         root.path(),
-        "mini",
+        "mhost",
         &gh,
         true,
         &format!(
@@ -623,7 +623,7 @@ async fn a_finished_task_keeps_its_finish_time_while_the_polls_go_on() {
 name = "nixer-app"
 path = "{{dir}}/nixer-app"
 github = "{NIXER}"
-label = "atr:mini,atr:mini:ios,atr:mini:android"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
 [hub]
 enabled = true
 repos = ["nixer-app"]
@@ -635,7 +635,7 @@ enabled = false
 [hub.allowed_workers]
 nixer-app = ["m1"]
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"

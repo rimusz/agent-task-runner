@@ -127,43 +127,87 @@ pub(super) async fn run_claimed_with_proof_timings(
     // open pull request gives the head the tree is reset to (#235).
     let mut pr_head: Option<String> = None;
     if ws_kind == crate::task::WorkspaceKind::Git && !assistant && !cfg.dry_run {
-        if let Some((slug, number)) = crate::proof_target::item_for(&cfg, &task) {
-            let (c2, p2, r2, k2) = (
-                cfg.clone(),
-                shared.config_path.clone(),
-                repo.clone(),
-                key.clone(),
-            );
-            let start = tokio::task::spawn_blocking(move || {
-                crate::proof_target::decide(&c2, &p2, &r2, &k2, &slug, number)
-            })
-            .await
-            .unwrap_or(crate::proof_target::Start::Base);
-            match start {
-                crate::proof_target::Start::Refuse(why) => {
-                    refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
-                    return Ok(());
+        // A sha in the key that is in the repo is the baseline already.
+        let key_sha = crate::hub::proof_lane_sha_token(&task.key)
+            .and_then(|t| worktree::resolve_commit(&repo, t));
+        match crate::proof_target::item_for(&cfg, &task) {
+            None => {}
+            Some(Err(why)) => {
+                if key_sha.is_none() {
+                    tracing::warn!(
+                        task = %key,
+                        "proof lane: cannot ask GitHub for the pull request head, starting at the base branch: {why}"
+                    );
                 }
-                crate::proof_target::Start::At(head) => {
-                    if crate::hub::proof_lane_sha_token(&task.key)
-                        .and_then(|t| worktree::resolve_commit(&repo, t))
-                        .is_none()
-                    {
-                        start_rev = head.clone();
-                        pr_head = Some(head);
+            }
+            Some(Ok((slug, number))) => {
+                let (c2, p2, r2, k2) = (
+                    cfg.clone(),
+                    shared.config_path.clone(),
+                    repo.clone(),
+                    key.clone(),
+                );
+                let start = tokio::task::spawn_blocking(move || {
+                    crate::proof_target::decide(&c2, &p2, &r2, &k2, &slug, number)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        task = %key,
+                        "proof lane: the GitHub lookup did not finish, starting at the base branch: {e}"
+                    );
+                    crate::proof_target::Start::Base
+                });
+                match start {
+                    crate::proof_target::Start::Refuse(why) => {
+                        refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
+                        return Ok(());
                     }
+                    crate::proof_target::Start::At(head) => {
+                        if key_sha.is_none() {
+                            start_rev = head.clone();
+                            pr_head = Some(head);
+                        }
+                    }
+                    crate::proof_target::Start::Base => {}
                 }
-                crate::proof_target::Start::Base => {}
             }
         }
     }
+    // `atr add --branch` (#302): the tree starts at the tip of that branch
+    // on origin, and a branch that is gone fails the task here.
+    // A dry run leaves the named branch alone (no fetch, no ref moved).
+    let target =
+        (ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow && !cfg.dry_run)
+            .then(|| crate::target_branch::get(&shared.db, &key))
+            .flatten();
+    let mut branch_tip: Option<String> = None;
+    if let Some(t) = target.as_ref() {
+        let (r2, b2) = (repo.clone(), t.branch.clone());
+        let tip = tokio::task::spawn_blocking(move || crate::target_branch::fetch(&r2, &b2))
+            .await
+            .map_err(|e| anyhow::anyhow!("fetch task: {e}"))??;
+        start_rev = tip.clone();
+        branch_tip = Some(tip);
+    }
+    let branch = target
+        .as_ref()
+        .map(|t| t.branch.clone())
+        .unwrap_or_else(|| worktree::branch_name(&branch_prefix, &key));
     // True when the tree was created or reset for this run, false when the
     // task got its own earlier tree back as it was.
     let mut fresh_tree = false;
     // gc removes a tree only under the exclusive side of this gate, after it
     // read the task again (#282). This task is already `running`, so gc
     // leaves its tree alone from here on. No `.await` while it is held.
-    let tree_gate = worktree::tree_gate_shared();
+    // A task on a named branch holds the gate alone from its check of the
+    // other trees on the branch until its own tree is on it: two tasks on
+    // the same branch cannot both pass the check (#302).
+    let tree_gate = if target.is_some() {
+        (None, Some(worktree::tree_gate_exclusive()))
+    } else {
+        (Some(worktree::tree_gate_shared()), None)
+    };
     let wt = match ws_kind {
         crate::task::WorkspaceKind::None => {
             worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
@@ -192,14 +236,10 @@ pub(super) async fn run_claimed_with_proof_timings(
                 std::path::PathBuf::from(w)
             } else if task.role == crate::compare::ARM_ROLE {
                 fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
-                worktree::ensure_worktree(
-                    &repo,
-                    &cfg.worktree_root,
-                    &key,
-                    &branch_prefix,
-                    &start_rev,
-                )?
-            } else if cfg.cache.worktree_pool {
+                worktree::ensure_worktree_on(&repo, &cfg.worktree_root, &key, &branch, &start_rev)?
+            } else if cfg.cache.worktree_pool && target.is_none() {
+                // A task on a named branch (#302) never takes a pool slot: the
+                // branch is only ever checked out in that task's own tree.
                 let existing_wt = task.worktree.as_deref().filter(|w| {
                     !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
                 });
@@ -239,7 +279,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 // Same task/session (stall retry, resume, fork, follow-up):
                 // reuse the tree as-is, including detached HEAD. Reset only
                 // when this slot is going to a different task.
-                let keep = worktree::keep_pool_worktree(&dest, &key, &branch_prefix, existing_wt);
+                let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
                 // The task comes back to its own slot and gc removed the
                 // idle tree meanwhile: continue on the task's branch.
                 let own_slot_gone = !keep
@@ -259,13 +299,13 @@ pub(super) async fn run_claimed_with_proof_timings(
                     })
                     .flatten();
                 fresh_tree = !keep && resume.is_none();
-                worktree::acquire_pool_worktree(
+                worktree::acquire_pool_worktree_on(
                     &repo,
                     &cfg.worktree_root,
                     &provider.name,
                     slot,
                     &key,
-                    &branch_prefix,
+                    &branch,
                     resume.as_deref().unwrap_or(&start_rev),
                     !keep,
                     false,
@@ -273,8 +313,9 @@ pub(super) async fn run_claimed_with_proof_timings(
             } else {
                 let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
                 // gc removes the tree of a finished task (#282). The branch
-                // stays, and a follow-up continues there.
-                let resume = (!exists)
+                // stays, and a follow-up continues there. A task on a named
+                // branch starts again at that branch's tip on origin.
+                let resume = (!exists && target.is_none())
                     .then(|| {
                         resume_branch(
                             &shared.db,
@@ -287,42 +328,126 @@ pub(super) async fn run_claimed_with_proof_timings(
                     })
                     .flatten();
                 fresh_tree = !exists && resume.is_none();
-                worktree::ensure_worktree(
+                if target.is_some() {
+                    let own = worktree::task_tree_path(&repo, &cfg.worktree_root, &key);
+                    claim_named_branch(&shared.db, &cfg, &repo, &key, &branch, &own)?;
+                }
+                worktree::ensure_worktree_on(
                     &repo,
                     &cfg.worktree_root,
                     &key,
-                    &branch_prefix,
+                    &branch,
                     resume.as_deref().unwrap_or(&start_rev),
                 )?
             }
         }
     };
+    if let Some(t) = target.as_ref() {
+        // On record before the gate opens: the next task's check of the
+        // branch must see this tree as a running task's, not an idle one.
+        shared.db.set_worktree(&key, &wt.display().to_string())?;
+        worktree::record_task_branch(&wt, &key, &t.branch)?;
+        // A kept tree may have been detached by another task on the branch,
+        // or be behind what was pushed since: back on the branch at the tip.
+        if let Some(tip) = branch_tip.as_deref() {
+            if !fresh_tree && worktree::align_named_branch(&wt, &t.branch, tip)? {
+                tracing::info!(task = %key, branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
+            }
+            // Every run starts at the tip it fetched: what earlier turns
+            // pushed is on origin and not this run's work (no-op, delivery,
+            // protect_tests). Without the note they would count, so a
+            // failure here fails the run.
+            worktree::record_proof_start(&repo, &key, tip)
+                .map_err(|e| e.context("record the start commit of the named branch"))?;
+        }
+    }
+    // A review lane (#356) got its kept tree back for a follow-up after a
+    // new push: it reviews the new pull request head, not the old one.
+    if let Some(head) = pr_head.as_deref() {
+        if !fresh_tree
+            && crate::slots::is_review_lane(&task)
+            && worktree::resolve_commit(&wt, "HEAD").as_deref() != Some(head)
+        {
+            worktree::reset_read_only_tree(&wt, head)
+                .map_err(|e| e.context("reset the review tree to the pull request head"))?;
+            fresh_tree = true;
+            tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
+        }
+    }
     drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
         if fresh_tree {
             // `protect_tests` compares with the commit the tree started at.
             // For a pull request head that is not the base branch, so it is
             // written down; a tree reset to anything else drops the old note.
-            match pr_head.as_deref() {
+            // A task on a named branch starts at that branch's tip: the
+            // same note, so verify and the no-op check see only its commits.
+            // The named branch wins: its tip is where the tree was made.
+            match branch_tip.as_deref().or(pr_head.as_deref()) {
                 Some(head) => {
                     if let Err(e) = worktree::record_proof_start(&repo, &key, head) {
-                        tracing::warn!(task = %key, "could not record the proof start: {e:#}");
+                        tracing::warn!(task = %key, "could not record the start commit: {e:#}");
                     }
-                    tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                    if branch_tip.is_some() {
+                        tracing::info!(task = %key, branch = %branch, head = %head, "task starts at the tip of its branch on origin");
+                    } else {
+                        tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                    }
                 }
                 None => worktree::clear_proof_start(&repo, &key),
             }
-        } else if worktree::refresh_stale_index(&wt) {
-            tracing::info!(
+        } else {
+            // A kept tree (the task's pool slot or its own tree from an
+            // earlier turn) is not reset, but it needs the note as much as a
+            // fresh one: without it `protect_tests` diffs against the base
+            // branch and blames the pull request's own test edits (#404).
+            // A named branch wrote its note above.
+            if let (Some(head), None) = (pr_head.as_deref(), branch_tip.as_deref()) {
+                match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
+                    worktree::KeptStart::Noted(_) => {}
+                    worktree::KeptStart::Recorded { sha, at_head: true } => {
+                        tracing::info!(task = %key, head = %sha, "proof lane starts at the pull request head (kept tree)");
+                    }
+                    worktree::KeptStart::Recorded {
+                        sha,
+                        at_head: false,
+                    } => {
+                        tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
+                    }
+                    worktree::KeptStart::Base(why) => {
+                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
+                    }
+                }
+            }
+            if worktree::refresh_stale_index(&wt) {
+                tracing::info!(
                 task = %key,
                 worktree = %wt.display(),
                 "index only held stale blobs of files equal to HEAD; refreshed it"
-            );
+                );
+            }
         }
     }
+    let check_only_baseline = if task.check_only
+        && ws_kind == crate::task::WorkspaceKind::Git
+        && crate::worktree::is_git_repo(&wt)
+    {
+        let check_start_rev = worktree::baseline_rev(&wt, &key, &start_rev);
+        Some(crate::output::CheckOnlyBaseline::capture(
+            &wt,
+            &check_start_rev,
+        ))
+    } else {
+        None
+    };
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
-    // in their own worktree config: they share the user's repo.
-    let hardened = task.shadow || task.role == crate::compare::ARM_ROLE;
+    // in their own worktree config: they share the user's repo. A hub review
+    // lane (#356) is read-only: no push from its tree either.
+    let hardened =
+        task.shadow || task.role == crate::compare::ARM_ROLE || crate::slots::is_review_lane(&task);
+    // Shadow runs and compare arms are compared afterwards; a review lane is
+    // not, so it leaves no `shadow_results` row.
+    let records_shadow = task.shadow || task.role == crate::compare::ARM_ROLE;
     if task.shadow {
         worktree::ensure_shadow_no_push(&wt)?;
     } else if hardened {
@@ -335,9 +460,66 @@ pub(super) async fn run_claimed_with_proof_timings(
             .set_provider_session(&key, Some(&provider.name), None);
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
+    if assistant {
+        // #400: atr docs and skills the chat reads with its file tools.
+        if let Err(e) = crate::telegram::knowledge::sync(&wt) {
+            tracing::warn!(task = %key, "assistant knowledge pack: {e:#}");
+        }
+    }
 
     if task.role == "plan" {
         crate::plan::apply_plan_args(&mut provider, cfg.planner.max_turns);
+    }
+
+    let prompt_override = entry.as_ref().and_then(|e| {
+        if e.system_prompt_file.as_os_str().is_empty() {
+            None
+        } else {
+            Some(e.system_prompt_file.as_path())
+        }
+    });
+    let mut prefix = prompt::assemble_stable_with(&cfg, &provider, &repo, prompt_override);
+    if assistant {
+        // telegram agent: name and persona stay in the stable prefix (no-op when off).
+        crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
+    }
+    let prefix_hash = prompt::hash_prefix(&prefix);
+    // #400: a chat session idle past `session_max_idle`, or one whose stable
+    // prefix changed, is not resumed. The turn starts a fresh session and
+    // gets a short summary of the chat (below) instead.
+    let mut assistant_fresh = false;
+    if assistant {
+        if let Some(sid) = shared.db.task_session(&key, &provider.name)? {
+            let idle = crate::telegram::turn::session_idle(
+                &shared.db,
+                &key,
+                &provider.name,
+                &sid,
+                jiff::Timestamp::now(),
+            );
+            let prev_prefix = shared.db.last_prefix_hash(&sid, &provider.name, 0)?;
+            if let Some(why) = crate::telegram::turn::stale_reason(
+                idle,
+                crate::telegram::turn::resume_window(
+                    cfg.telegram.assistant.session_max_idle,
+                    crate::cache_miss::effective_cache_lifetime(&provider),
+                ),
+                prev_prefix.as_deref(),
+                &prefix_hash,
+            ) {
+                tracing::info!(
+                    task = %key,
+                    provider = %provider.name,
+                    session = %sid,
+                    reason = %why,
+                    "assistant session is stale; starting a fresh one with a short chat summary"
+                );
+                shared
+                    .db
+                    .set_provider_session(&key, Some(&provider.name), None)?;
+                assistant_fresh = true;
+            }
+        }
     }
 
     let run_id = match shared.db.try_start_run(
@@ -389,19 +571,6 @@ pub(super) async fn run_claimed_with_proof_timings(
     let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
     shared.db.mark_consumed(&ids, run_id)?;
 
-    let prompt_override = entry.as_ref().and_then(|e| {
-        if e.system_prompt_file.as_os_str().is_empty() {
-            None
-        } else {
-            Some(e.system_prompt_file.as_path())
-        }
-    });
-    let mut prefix = prompt::assemble_stable_with(&cfg, &provider, &repo, prompt_override);
-    if assistant {
-        // telegram agent: name and persona stay in the stable prefix (no-op when off).
-        crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
-    }
-    let prefix_hash = prompt::hash_prefix(&prefix);
     if let Some(sid) = session.as_deref() {
         if let Ok(Some(prev)) = shared.db.last_prefix_hash(sid, &provider.name, run_id) {
             if prev != prefix_hash {
@@ -483,7 +652,16 @@ pub(super) async fn run_claimed_with_proof_timings(
         .unwrap_or(false);
     let cannot_resume = !prior.is_empty() && (new_session || session.is_none());
     let pending_h = task.handoff.as_deref().filter(|s| !s.is_empty());
-    let handoff_text = if crate::handoff::needs_handoff(pending_h, switching, cannot_resume) {
+    let handoff_text = if assistant {
+        // A chat starting a fresh CLI session (stale session, provider
+        // switch, lost session) gets a short summary of the chat, not a
+        // worktree handoff brief (#400).
+        if switching || cannot_resume || assistant_fresh {
+            crate::telegram::turn::context_summary(&shared.db, &key, run_id)
+        } else {
+            None
+        }
+    } else if crate::handoff::needs_handoff(pending_h, switching, cannot_resume) {
         if let Some(existing) = pending_h {
             Some(existing.to_string())
         } else {
@@ -591,9 +769,13 @@ pub(super) async fn run_claimed_with_proof_timings(
             let _ = shared.db.record_lessons_injected(run_id, &ids);
         }
     }
+    if assistant && !resume_delta {
+        // #400: a fresh chat session pulls the shared brain (background).
+        crate::tgagent::on_session_start(&cfg);
+    }
     // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
     if assistant && cfg.telegram.agent.enabled {
-        let tail = crate::tgagent::variable_tail(&shared);
+        let tail = crate::tgagent::variable_tail(&shared, &key);
         if !tail.is_empty() {
             if resume_delta {
                 if !rendered.ends_with('\n') {
@@ -815,7 +997,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         return Ok(());
     }
 
-    let result = match result {
+    let mut result = match result {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(task = %key, "cli: {e:#}");
@@ -833,7 +1015,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &format!("fallback {key} {} (spawn)", provider.name),
                 &task,
             );
-            if hardened {
+            if records_shadow {
                 let _ = crate::shadow::record_after_run(
                     &cfg,
                     &shared.db,
@@ -857,16 +1039,29 @@ pub(super) async fn run_claimed_with_proof_timings(
             };
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
             if assistant {
-                shared
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
+                let requeued = shared
+                    .db
+                    .get_task(&key)?
+                    .is_some_and(|t| t.status == "queued");
+                // See the end of this function: a requeued turn keeps its
+                // in-flight entry until its slot drops.
+                if !requeued {
+                    shared
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                }
                 shared.kick.notify_waiters();
                 let sh = Arc::clone(&shared);
                 let k = key.clone();
+                let pname = provider.name.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    crate::telegram::deliver_assistant_result(&sh, &k, run_id, "unavailable");
+                    if requeued {
+                        crate::telegram::assistant_retrying(&sh, &k, &pname, "unavailable");
+                    } else {
+                        crate::telegram::deliver_assistant_result(&sh, &k, run_id, "unavailable");
+                    }
                 })
                 .await;
             }
@@ -874,6 +1069,24 @@ pub(super) async fn run_claimed_with_proof_timings(
             return Ok(());
         }
     };
+
+    // #400: a chat turn that exited cleanly with no answer text is not a
+    // success (the chat once got the bare word "success").
+    if assistant
+        && result.outcome == "success"
+        && !crate::telegram::turn::run_has_answer(
+            &shared.db.events_for_run(run_id).unwrap_or_default(),
+        )
+    {
+        tracing::warn!(
+            task = %key,
+            provider = %provider.name,
+            run = run_id,
+            resumed = resume_delta,
+            "assistant run ended without an answer; not reporting it as success"
+        );
+        result.outcome = crate::telegram::turn::EMPTY_REPLY_OUTCOME.into();
+    }
 
     if let Some(sid) = &result.session_id {
         shared
@@ -1073,10 +1286,18 @@ pub(super) async fn run_claimed_with_proof_timings(
         && result.outcome == "success"
         && escaped.is_none()
         && !assistant;
-    let git_changed = check_only_ok
-        && crate::worktree::is_git_repo(&wt)
-        && (crate::output::has_uncommitted(&wt)
-            || crate::output::commits_ahead(&wt, &base_branch) > 0);
+    let check_only_changes = if check_only_ok && crate::worktree::is_git_repo(&wt) {
+        let attachments = crate::intake::list_attachment_names(&cfg.state_db, &key);
+        match &check_only_baseline {
+            Some(baseline) => {
+                crate::output::check_only_changes_with_baseline(&wt, baseline, &attachments)
+            }
+            None => crate::output::check_only_changes_ignoring(&wt, &start_rev, &attachments),
+        }
+    } else {
+        crate::output::CheckOnlyChanges::default()
+    };
+    let git_changed = !check_only_changes.is_empty();
     let noop = escaped.or(no_deliver);
     if noop.is_some() && !check_only_ok {
         shared.db.set_run_outcome(run_id, halt_outcome)?;
@@ -1154,7 +1375,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         );
     }
 
-    if hardened {
+    if records_shadow {
         let _ = crate::shadow::record_after_run(
             &cfg,
             &shared.db,
@@ -1200,7 +1421,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
             let text = crate::output::last_text(&shared, &key);
-            let report = crate::output::check_only_modified_report(&text);
+            let report = crate::output::check_only_modified_report(&check_only_changes, &text);
             let diff = shared
                 .db
                 .get_task(&key)?
@@ -1208,7 +1429,13 @@ pub(super) async fn run_claimed_with_proof_timings(
                 .unwrap_or_default();
             shared.db.set_task_result(&key, &report, &diff, None)?;
             shared.db.set_status(&key, "needs_attention")?;
-            tracing::warn!(task = %key, "{report}");
+            tracing::warn!(
+                task = %key,
+                paths = ?check_only_changes.paths,
+                commits_ahead = check_only_changes.commits_ahead,
+                start_rev = %check_only_changes.start_rev,
+                "{report}"
+            );
             notify_run(&shared, &cfg, notify::Event::NeedsAttention, &report, &task);
         }
         "no_op" => {
@@ -1371,6 +1598,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             let quota_text = format!("{}\n{}", result.snippet, result.stderr);
             let switched = result.outcome == "limit"
                 && task.model_override.is_empty()
+                && !crate::model_fallback::is_account_quota(&quota_text)
                 && crate::model_fallback::has_fallback(&provider)
                 && crate::model_fallback::is_family_quota(
                     &provider.model,
@@ -1379,7 +1607,14 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &quota_text,
                 );
             if switched {
-                let until = cooldown_rfc3339(provider.cooldown_after_limit);
+                // The model cools until the reset the CLI stated, else for
+                // `cooldown_after_limit` (and so does the provider when the
+                // chain is exhausted).
+                let until = crate::quota::limit_cooldown_until(
+                    &result,
+                    provider.cooldown_after_limit,
+                    &Clock::system(),
+                );
                 let next = crate::model_fallback::note_limit(
                     &shared.db,
                     &provider,
@@ -1387,6 +1622,10 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &until,
                 )?;
                 if let Some(next) = next {
+                    // The limit was this model's: the provider-level reset
+                    // `record_limit_for_run` stored would hold the task back
+                    // from its next model (`unavailable`), so drop it.
+                    shared.db.clear_quota_reset(&provider.name)?;
                     shared.db.unconsume_run(run_id)?;
                     shared
                         .db
@@ -1433,10 +1672,26 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &cooldown_rfc3339(provider.cooldown_after_limit),
                 )?;
             } else {
-                shared.db.set_cooldown(
-                    &provider.name,
-                    &cooldown_rfc3339(provider.cooldown_after_limit),
-                )?;
+                // A limit cools the provider until the reset the CLI stated
+                // (#361: agy `Resets in 1h27m34s`), else for
+                // `cooldown_after_limit`; then the task fails over.
+                let until = if result.outcome == "limit" {
+                    crate::quota::limit_cooldown_until(
+                        &result,
+                        provider.cooldown_after_limit,
+                        &Clock::system(),
+                    )
+                } else {
+                    cooldown_rfc3339(provider.cooldown_after_limit)
+                };
+                tracing::info!(
+                    provider = %provider.name,
+                    task = %key,
+                    outcome = %result.outcome,
+                    until = %until,
+                    "provider cooling; failing the task over"
+                );
+                shared.db.set_cooldown(&provider.name, &until)?;
                 shared.db.unconsume_run(run_id)?;
                 notify_run(
                     &shared,
@@ -1469,6 +1724,42 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &task,
             );
             handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+        }
+        o if o == crate::telegram::turn::EMPTY_REPLY_OUTCOME => {
+            // Never resume the session that answered nothing.
+            shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), None)?;
+            let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
+            if resume_delta {
+                // A resumed session gave nothing: once more on a fresh
+                // session of the same provider, with the chat summary.
+                shared.db.unconsume_run(run_id)?;
+                shared.db.set_status(&key, "queued")?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: retrying on a fresh session");
+            } else if failover::failover_has_next(&shared, &cfg, &task_now, &provider)? {
+                shared.db.unconsume_run(run_id)?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer on a fresh session; failing over");
+                handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
+            } else if assistant_other_provider_later(&shared, &cfg, &task_now, &provider) {
+                // #400 review: the next provider is only busy, cooling or
+                // limited. Keep the question, skip this provider, and wait
+                // (no `settle_no_provider`: it would clear `tried`).
+                shared.db.unconsume_run(run_id)?;
+                let mut tried = task_now.tried.clone().unwrap_or_default();
+                if !tried.split(',').any(|t| t.trim() == provider.name) {
+                    if !tried.is_empty() {
+                        tried.push(',');
+                    }
+                    tried.push_str(&provider.name);
+                }
+                shared.db.set_tried(&key, Some(&tried))?;
+                shared.db.set_status(&key, "queued")?;
+                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer; waiting for the next provider");
+            } else {
+                shared.db.set_tried(&key, None)?;
+                shared.db.set_status(&key, "failed")?;
+            }
         }
         o if o == crate::config::PROOF_HARD_FAIL_OUTCOME => {
             shared.db.set_stall_retries(&key, 0)?;
@@ -1545,17 +1836,44 @@ pub(super) async fn run_claimed_with_proof_timings(
         let _ = crate::output::capture(&shared, &key);
     }
     if assistant {
-        shared
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        // #400 review: a chat turn that ended for good starts the next
+        // question from the top of the provider order again.
+        if shared
+            .db
+            .get_task(&key)?
+            .is_some_and(|t| t.status == "failed")
+        {
+            shared.db.set_tried(&key, None)?;
+        }
+        // A turn that failed over or retries is queued again: say so and
+        // keep the "thinking" message; the next run delivers the answer.
+        let requeued = final_outcome != "success"
+            && shared
+                .db
+                .get_task(&key)?
+                .is_some_and(|t| t.status == "queued");
+        // Free the chat for its next message at once, except when this
+        // turn was queued again: then the next run may be claimed before
+        // this one's in-flight slot drops, and that drop would remove the
+        // new run's entry (the reconciler then failed it as orphaned).
+        if !requeued {
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
         shared.kick.notify_waiters();
         let sh = Arc::clone(&shared);
         let k = key.clone();
         let out = final_outcome.clone();
+        let pname = provider.name.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::telegram::deliver_assistant_result(&sh, &k, run_id, &out);
+            if requeued {
+                crate::telegram::assistant_retrying(&sh, &k, &pname, &out);
+            } else {
+                crate::telegram::deliver_assistant_result(&sh, &k, run_id, &out);
+            }
         })
         .await;
     }
@@ -1587,6 +1905,50 @@ pub(super) async fn run_claimed_with_proof_timings(
 /// closed (#235): no worktree, no run, no agent. The task ends `cancelled`
 /// with `why` as its reason, its messages stay unread, and nobody is pinged
 /// about work GitHub already closed. Tasks waiting on it are held as usual.
+/// Before a task on a named branch (#302) makes or reuses its own tree
+/// `own`: git lets a branch be checked out in one worktree only, and atr
+/// never takes it from another one. Any other tree on the branch (a checkout
+/// atr did not make, or another task's tree, whatever its state) fails the
+/// task; nothing is detached or reset.
+fn claim_named_branch(
+    db: &crate::db::Db,
+    cfg: &Config,
+    repo: &std::path::Path,
+    key: &str,
+    branch: &str,
+    own: &std::path::Path,
+) -> Result<()> {
+    let roots = [
+        cfg.worktree_root.clone(),
+        cfg.worktree_root
+            .canonicalize()
+            .unwrap_or_else(|_| cfg.worktree_root.clone()),
+    ];
+    for other in worktree::trees_on_branch(repo, branch) {
+        if crate::config::paths_eq(&other, own) {
+            continue;
+        }
+        let at = other.display();
+        let real = other.canonicalize().unwrap_or_else(|_| other.clone());
+        if !roots
+            .iter()
+            .any(|r| other.starts_with(r) || real.starts_with(r))
+        {
+            anyhow::bail!(
+                "branch `{branch}` is checked out at {at}; atr does not take a branch from a checkout it did not make"
+            );
+        }
+        let whose = db
+            .task_on_worktree(&other, key)?
+            .map(|k| format!(", the tree of task {k}"))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "branch `{branch}` is checked out at {at}{whose}; atr does not take a branch from another tree"
+        );
+    }
+    Ok(())
+}
+
 fn refuse_finished_proof(
     shared: &Arc<Shared>,
     cfg: &Config,
@@ -1671,6 +2033,43 @@ pub(super) fn grok_fork_from(
 /// same name is reset, as before), when the branch has no commit the base
 /// lacks, and when the start commit is pinned (a proof lane starts at the
 /// pull request head, not where the task left off).
+/// A chat turn could still run on another provider later: one that is not
+/// `current`, not tried, enabled and has its CLI (it may be busy, cooling or
+/// limited right now).
+fn assistant_other_provider_later(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    current: &Provider,
+) -> bool {
+    let tried: Vec<&str> = task
+        .tried
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let order = cfg.assistant_order();
+    let names: Vec<&str> = if order.is_empty() {
+        cfg.providers.iter().map(|p| p.name.as_str()).collect()
+    } else {
+        order.iter().map(String::as_str).collect()
+    };
+    names.into_iter().any(|n| {
+        n != current.name
+            && !tried.contains(&n)
+            && cfg.provider(n).is_some_and(|p| {
+                p.cli.exists()
+                    && shared
+                        .db
+                        .enabled_override(&p.name)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(p.enabled)
+            })
+    })
+}
+
 pub(super) fn resume_branch(
     db: &Db,
     repo: &std::path::Path,
@@ -1743,6 +2142,7 @@ pub(super) fn ensure_session(
 /// it is never used while another live task owns that directory. `None` also
 /// means the directory we would have checked out belongs to someone else; the
 /// claim is dropped so the next pass can take a different slot.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_pool_slot(
     db: &Db,
     root: &std::path::Path,

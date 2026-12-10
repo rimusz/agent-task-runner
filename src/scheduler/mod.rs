@@ -40,8 +40,8 @@ pub use dispatch::{
 };
 pub(crate) use pick::pick_driver_fallback;
 pub use pick::{
-    apply_task_model, assistant_provider_now, listed_provider_now, pick_provider, provider_has,
-    provider_skip_reason, slot_wait_reason, strict_wait_reason,
+    apply_task_model, assistant_provider_now, cooldown_wait_reason, listed_provider_now,
+    pick_provider, provider_has, provider_skip_reason, slot_wait_reason, strict_wait_reason,
 };
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
@@ -50,7 +50,8 @@ pub use reconcile::{
 };
 pub use stop::{stop_runs, stop_runs_begin, stop_runs_finish, StoppedRun};
 
-use dispatch::{fail_strict, live_ollama_same_model, live_provider_count};
+pub(crate) use dispatch::live_provider_count;
+use dispatch::{fail_strict, live_ollama_same_model};
 use execute::{git_diff, run_claimed};
 use failover::{handle_failover, try_transient_retry};
 use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_for_desktop};
@@ -95,6 +96,7 @@ pub(super) fn notify_run(
     snap.shadow = task.shadow;
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
     notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
+    crate::telegram::report_back(shared, cfg, event, &card, &snap);
 }
 
 pub(super) fn notify_run_key(
@@ -391,13 +393,15 @@ pub(super) fn finish_waiting(
             .get_task(key)?
             .is_some_and(|t| crate::output::delivery_checked(&t));
     if checked {
-        if let Err(e) = crate::output::finalize(shared, key) {
+        let delivery_error = crate::output::finalize(shared, key).err().map(|e| {
             tracing::warn!(task = %key, "output delivery: {e:#}");
-        }
+            format!("{e:#}")
+        });
         let task = shared.db.get_task(key)?.unwrap_or_default();
         if let Some(gap) = crate::output::delivery_gap(cfg, &task) {
             let text = crate::output::last_text(shared, key);
-            let report = crate::output::undelivered_report(&task, &gap, &text);
+            let report =
+                crate::output::undelivered_report(&task, &gap, delivery_error.as_deref(), &text);
             shared
                 .db
                 .set_task_result(key, &report, &task.result_diff, None)?;
@@ -431,6 +435,11 @@ pub(super) fn finish_waiting(
         // see a resting coding task with nothing said about its tree.
         if !more {
             crate::output::note_undelivered(shared, key);
+            // The turn's final message too (#362): a proof lane's verdict is
+            // read from it the moment the task shows `waiting`, and
+            // `finalize` below stores it only after a `git diff`. The diff
+            // stays the previous one until `finalize` replaces it.
+            store_final_text(shared, key)?;
         }
         shared
             .db
@@ -452,6 +461,18 @@ pub(super) fn finish_waiting(
     );
     maybe_finish_parent(shared, key)?;
     Ok(())
+}
+
+/// Store the task's last agent message as its result, keeping its diff and
+/// pull request as they are (#362).
+fn store_final_text(shared: &Shared, key: &str) -> Result<()> {
+    let Some(task) = shared.db.get_task(key)? else {
+        return Ok(());
+    };
+    let text = crate::output::last_text(shared, key);
+    shared
+        .db
+        .set_task_result(key, &text, &task.result_diff, None)
 }
 
 pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()> {

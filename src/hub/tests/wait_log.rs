@@ -7,7 +7,7 @@ use placement::{WaitSay, WAIT_REMIND};
 
 /// Run `f` and return what it logged, DEBUG and up, one `LEVEL message
 /// fields` line per event.
-fn logged(f: impl FnOnce()) -> Vec<String> {
+pub(super) fn logged(f: impl FnOnce()) -> Vec<String> {
     use std::io::Write;
     use tracing_subscriber::fmt::MakeWriter;
 
@@ -58,7 +58,7 @@ fn at<'a>(lines: &'a [String], level: &str, msg: &str) -> Vec<&'a str> {
 
 /// Both workers over their load limit: a coding issue has nowhere to go.
 fn overload(r: &Rig) {
-    r.st.set("mini", Some(status_compute(31.0, 14, 20_000)));
+    r.st.set("mhost", Some(status_compute(31.0, 14, 20_000)));
     r.st.set("m1", Some(status_compute(9.0, 10, 20_000)));
 }
 

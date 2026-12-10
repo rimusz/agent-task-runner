@@ -1,4 +1,4 @@
-//! Slack Socket Mode transport and alert sink for Atr Bot.
+//! Slack Socket Mode transport and alert sink for atr assistant.
 //!
 //! Uses the same agent, commands, host-local memory, and Confirm gates as
 //! Telegram (`src/telegram/`, `src/tgagent/`). Default off (`[slack] enabled = false`).
@@ -38,6 +38,10 @@ pub struct SlackOutgoing {
     pub blocks: Option<Value>,
     /// When set, `chat.update` edits this message in place instead of posting a new one.
     pub update_ts: Option<String>,
+    /// Post as a reply in this thread (a channel @mention session, #400).
+    pub thread_ts: Option<String>,
+    /// Show only to this user (`chat.postEphemeral`): a refused guest press.
+    pub ephemeral_user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,23 +50,51 @@ pub enum Inbound {
         channel: String,
         user: String,
         text: String,
+        /// Thread of a channel @mention (its root `ts`); `None` in a DM.
+        thread: Option<String>,
     },
     Action {
         channel: String,
         user: String,
         data: String,
         message_ts: Option<String>,
+        /// Thread the clicked card sits in; `None` in a DM.
+        thread: Option<String>,
     },
 }
 
-/// Assistant session task key for a Slack DM channel (`sl_<channel>`).
-pub fn assistant_task_key(channel: &str) -> String {
-    format!("{ASSISTANT_PREFIX}{channel}")
+/// Assistant session task key: `sl_<channel>` for a DM, and for a channel
+/// thread `sl_<channel>_t<thread ts, '.' as '-'>` (one session per thread, #400).
+pub fn assistant_task_key(channel: &str, thread: Option<&str>) -> String {
+    match thread.filter(|t| !t.is_empty()) {
+        Some(t) => format!("{ASSISTANT_PREFIX}{channel}_t{}", t.replace('.', "-")),
+        None => format!("{ASSISTANT_PREFIX}{channel}"),
+    }
 }
 
-/// Extract Slack DM channel ID from a `sl_<channel>` assistant task key.
+/// Thread `ts` of a `sl_<channel>_t<ts>` key.
+pub fn thread_from_assistant_key(key: &str) -> Option<String> {
+    channel_from_assistant_key(key)?;
+    let (_, t) = key.strip_prefix(ASSISTANT_PREFIX)?.split_once("_t")?;
+    (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .then(|| t.replace('-', "."))
+}
+
+/// `output_spec` of a task started from Slack: `<channel>` or `<channel>/<thread ts>`.
+pub fn output_spec(channel: &str, thread: Option<&str>) -> String {
+    match thread.filter(|t| !t.is_empty()) {
+        Some(t) => format!("{channel}/{t}"),
+        None => channel.to_string(),
+    }
+}
+
+/// Extract the Slack channel ID from a `sl_<channel>[_t<ts>]` assistant task key.
 pub fn channel_from_assistant_key(key: &str) -> Option<String> {
     let rest = key.strip_prefix(ASSISTANT_PREFIX)?;
+    let rest = match rest.split_once("_t") {
+        Some((ch, t)) if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '-') => ch,
+        _ => rest,
+    };
     if rest.is_empty()
         || !rest
             .chars()
@@ -180,7 +212,11 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
     match kind {
         "events_api" => {
             let event = payload.get("event")?;
-            if event.get("type").and_then(|v| v.as_str()) != Some("message") {
+            let ev_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ev_type == "app_mention" {
+                return parse_mention(cfg, event);
+            }
+            if ev_type != "message" {
                 return None;
             }
             // Ignore bot messages, edits, deletes, joins, etc.
@@ -221,6 +257,7 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                 channel: channel.to_string(),
                 user: user.to_string(),
                 text,
+                thread: None,
             })
         }
         "interactive" => {
@@ -248,7 +285,20 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                 Some(b) => b,
                 None => channel.starts_with('D'),
             };
-            if !dm_ok {
+            // A card atr posted in a channel @mention thread (#400).
+            let thread = (!dm_ok)
+                .then(|| {
+                    payload
+                        .pointer("/message/thread_ts")
+                        .or_else(|| payload.pointer("/container/thread_ts"))
+                        .and_then(|v| v.as_str())
+                        .filter(|t| {
+                            !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+                        })
+                        .map(str::to_string)
+                })
+                .flatten();
+            if !dm_ok && thread.is_none() {
                 tracing::debug!(channel, "slack: drop non-DM interactive action");
                 return None;
             }
@@ -271,6 +321,7 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                 user: user.to_string(),
                 data: data.to_string(),
                 message_ts,
+                thread,
             })
         }
         "slash_commands" => {
@@ -322,10 +373,133 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                 channel: channel.to_string(),
                 user: user.to_string(),
                 text,
+                thread: None,
             })
         }
         _ => None,
     }
+}
+
+/// `app_mention` (#400): an allow-listed user @mentions the bot in a channel
+/// or thread. The session is the thread (its root `ts`, or this message's
+/// `ts` when it starts one) and replies go into that thread.
+fn parse_mention(cfg: &SlackConfig, event: &Value) -> Option<Inbound> {
+    if event.get("bot_id").is_some()
+        || event
+            .get("subtype")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    // Channels only, fail closed: a group DM (`mpim`) has members who are
+    // not on the allow-list, and a DM is already its own session (#400
+    // review). Slack may leave `channel_type` out of `app_mention`.
+    let channel_type = event
+        .get("channel_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let channel_id = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    if !mention_channel_ok(cfg, channel_id, channel_type) {
+        tracing::debug!(
+            channel_type,
+            channel = channel_id,
+            "slack: drop mention outside a channel"
+        );
+        return None;
+    }
+    let user = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
+    if !user_allowed(cfg, user) {
+        tracing::debug!(user, "slack: drop mention from non-allowed user");
+        return None;
+    }
+    let channel = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+    if channel.is_empty() || !channel.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let thread = event
+        .get("thread_ts")
+        .or_else(|| event.get("ts"))
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.'))?
+        .to_string();
+    let raw_text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let text = strip_mentions(&format::unescape_slack_text(raw_text));
+    if text.is_empty() {
+        return None;
+    }
+    Some(Inbound::Message {
+        channel: channel.to_string(),
+        user: user.to_string(),
+        text,
+        thread: Some(thread),
+    })
+}
+
+static CONVERSATION_KINDS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+/// Test seam: what `conversations.info` would say about `channel`.
+pub fn set_conversation_kind_for_test(channel: &str, kind: &str) {
+    CONVERSATION_KINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(channel.to_string(), kind.to_string());
+}
+
+/// A mention may open a thread session only in a public or private channel.
+/// A `D…` id never; a missing `channel_type` is looked up (cached), and an
+/// unknown answer is a no.
+fn mention_channel_ok(cfg: &SlackConfig, channel: &str, channel_type: &str) -> bool {
+    if channel.starts_with('D') {
+        return false;
+    }
+    // Team channels are opt-in, one by one (#400).
+    if !cfg.mention_channels.iter().any(|c| c == channel) {
+        return false;
+    }
+    match channel_type {
+        "channel" | "group" => return true,
+        "" => {}
+        _ => return false,
+    }
+    let cached = CONVERSATION_KINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(channel).cloned());
+    let kind = match cached {
+        Some(k) => k,
+        None => {
+            let Some(token) = bot_token(cfg) else {
+                return false;
+            };
+            match client::conversation_kind(cfg, &token, channel) {
+                Ok(k) => {
+                    set_conversation_kind_for_test(channel, k);
+                    k.to_string()
+                }
+                Err(e) => {
+                    tracing::warn!(channel, "slack: cannot tell what kind of conversation a mention came from ({e}); ignoring it");
+                    return false;
+                }
+            }
+        }
+    };
+    matches!(kind.as_str(), "channel" | "group")
+}
+
+/// Drop leading `<@U…>` mentions of the bot (and any others before the text).
+fn strip_mentions(text: &str) -> String {
+    let mut rest = text.trim();
+    while let Some(after) = rest.strip_prefix("<@") {
+        match after.find('>') {
+            Some(end) => rest = after[end + 1..].trim_start(),
+            None => break,
+        }
+    }
+    rest.trim().to_string()
 }
 
 /// Process one Socket Mode envelope through the shared Telegram/tgagent core.
@@ -338,31 +512,59 @@ pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> 
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     match inbound {
-        Inbound::Message { channel, text, .. } => {
-            let outs =
-                crate::telegram::handle_slack_message(shared, &channel, &text).unwrap_or_default();
+        Inbound::Message {
+            channel,
+            text,
+            user,
+            thread,
+        } => {
+            let outs = crate::telegram::handle_slack_message(
+                shared,
+                &channel,
+                thread.as_deref(),
+                &user,
+                &text,
+            )
+            .unwrap_or_default();
             outs.iter()
-                .map(|o| format::outgoing_to_slack(o, &channel, None, &refs))
+                .map(|o| in_thread(format::outgoing_to_slack(o, &channel, None, &refs), &thread))
                 .collect()
         }
         Inbound::Action {
             channel,
             data,
             message_ts,
-            ..
+            user,
+            thread,
         } => {
             let outs = crate::telegram::handle_slack_callback(
                 shared,
                 &channel,
+                thread.as_deref(),
+                &user,
                 &data,
                 message_ts.is_some(),
             )
             .unwrap_or_default();
             outs.iter()
-                .map(|o| format::outgoing_to_slack(o, &channel, message_ts.clone(), &refs))
+                .map(|o| {
+                    let mut so = in_thread(
+                        format::outgoing_to_slack(o, &channel, message_ts.clone(), &refs),
+                        &thread,
+                    );
+                    if o.callback_toast.as_deref() == Some(crate::telegram::OWNER_ONLY_TOAST) {
+                        so.ephemeral_user = Some(user.clone());
+                    }
+                    so
+                })
                 .collect()
         }
     }
+}
+
+fn in_thread(mut out: SlackOutgoing, thread: &Option<String>) -> SlackOutgoing {
+    out.thread_ts = thread.clone();
+    out
 }
 
 /// Deliver a completed assistant turn (`sl_<channel>`) back to Slack,
@@ -379,13 +581,32 @@ pub fn deliver_assistant_result(
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let outs = crate::telegram::assistant_reply_for_slack(shared, channel, key, run_id, outcome);
+    let thread = thread_from_assistant_key(key);
     if let Some(token) = bot_token(&cfg) {
         for o in &outs {
-            let slack_out = format::outgoing_to_slack(o, channel, None, &refs);
+            let slack_out = in_thread(format::outgoing_to_slack(o, channel, None, &refs), &thread);
             client::send_outgoing(&cfg, &token, &slack_out);
         }
     }
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    // `ATR: /diag …` (#400): run the read-only commands, queue their output.
+    let (line, _queued) = crate::telegram::run_diag_followup(shared, key, run_id, outcome);
+    if let (Some(line), Some(token)) = (line, bot_token(&cfg)) {
+        let o = crate::telegram::Outgoing {
+            chat_id: slack_chat_id(channel),
+            text: line,
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        };
+        client::send_outgoing(
+            &cfg,
+            &token,
+            &in_thread(format::outgoing_to_slack(&o, channel, None, &refs), &thread),
+        );
+    }
 }
 
 fn backoff_delay(err_streak: u32) -> Duration {

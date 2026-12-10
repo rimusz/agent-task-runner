@@ -306,17 +306,19 @@ fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String
         .iter()
         .find(|w| w.name == wname)
         .is_some_and(|w| w.local);
+    // Mark first: the next outcome pass then moves each lane, started or
+    // not, whatever its retry budget, when the cancelled run shows up.
+    if let Err(e) = shared.db.hub_mark_reassign_worker(&wname) {
+        out.push_str(&format!("reassign: {e:#}\n"));
+    }
     if local {
         for k in &keys {
-            if let Err(e) = shared.cancel(k, true) {
-                out.push_str(&format!("cancel {k}: {e:#}\n"));
+            if !crate::hub_report::cancel_for_hub(shared, k) {
+                out.push_str(&format!("cancel {k}: failed (see the log)\n"));
             }
         }
     } else if !keys.is_empty() {
-        crate::hub_report::queue_worker_cancels(&wname, &keys);
-    }
-    if let Err(e) = shared.db.hub_mark_reassign_worker(&wname) {
-        out.push_str(&format!("reassign: {e:#}\n"));
+        crate::hub_report::queue_worker_cancels(&shared.db, &wname, &keys);
     }
     shared.hub_link.push();
     out.push_str(

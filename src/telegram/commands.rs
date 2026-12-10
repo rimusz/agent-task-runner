@@ -21,40 +21,51 @@ pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
         .filter(|t| *t > 0)
 }
 
-/// With `[slack] word_commands`, a DM that starts with `drain`, `undrain`
-/// or `workers` is the same command as the slash form.
-fn slack_word_command(shared: &Shared, text: &str) -> String {
-    if text.starts_with('/') || !shared.config.read().unwrap().slack.word_commands {
-        return text.to_string();
+/// With `[slack] word_commands`, a command word in a DM or mention runs that
+/// command, like the slash form: "dashboard" is `/dashboard`. Only `drain`
+/// and `undrain` take arguments this way ("drain macbook --cancel"); any
+/// other word followed by more text stays chat. The command word matches in
+/// any case ("Drain" is `/drain`); arguments keep theirs.
+pub(super) fn slack_word_command(words_on: bool, text: &str) -> Option<String> {
+    if !words_on || text.starts_with('/') {
+        return None;
     }
-    let cmd = text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(cmd.as_str(), "drain" | "undrain" | "workers") {
-        format!("/{text}")
-    } else {
-        text.to_string()
+    let (first, rest) = match text.find(char::is_whitespace) {
+        Some(i) => (&text[..i], &text[i..]),
+        None => (text, ""),
+    };
+    let cmd = super::command_table::lookup(first)?;
+    if !rest.trim().is_empty() && !matches!(cmd.name, "drain" | "undrain") {
+        return None;
     }
+    Some(format!("/{}{}", first.to_ascii_lowercase(), rest))
 }
 
 /// Handle one Slack DM message through the shared Telegram/agent core.
 pub(crate) fn handle_slack_message(
     shared: &Shared,
     channel: &str,
+    thread: Option<&str>,
+    user: &str,
     text: &str,
 ) -> Result<Vec<Outgoing>> {
     let chat = crate::slack::slack_chat_id(channel);
-    let text = slack_word_command(shared, text.trim());
+    let text = text.trim();
     if text.is_empty() {
         return Ok(Vec::new());
     }
+    // A command word in a DM or mention ("dashboard", "drain macbook") runs
+    // that command, like `/dashboard` (one command table).
+    let words_on = shared.config.read().unwrap().slack.word_commands;
+    let word_cmd = slack_word_command(words_on, text);
+    let text = word_cmd.as_deref().unwrap_or(text);
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
+            thread: thread.map(str::to_string),
+            user: user.to_string(),
         },
-        || dispatch_message(shared, chat, &text, None),
+        || dispatch_message(shared, chat, text, None),
     ))
 }
 
@@ -62,6 +73,8 @@ pub(crate) fn handle_slack_message(
 pub(crate) fn handle_slack_callback(
     shared: &Shared,
     channel: &str,
+    thread: Option<&str>,
+    user: &str,
     data: &str,
     has_message: bool,
 ) -> Result<Vec<Outgoing>> {
@@ -69,6 +82,8 @@ pub(crate) fn handle_slack_callback(
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
+            thread: thread.map(str::to_string),
+            user: user.to_string(),
         },
         || dispatch_callback(shared, chat, data, has_message.then_some(1)),
     ))
@@ -292,13 +307,68 @@ pub(crate) fn strip_bot_mention(raw: &str) -> String {
     format!("{head}{rest}")
 }
 
+/// Typed `/diag` reply: one HTML message under [`super::MAX_TEXT`]. The output
+/// is escaped first and then cut, so `&lt;` and friends never push it over
+/// Telegram's limit or split an entity; `logs` keeps its newest lines.
+pub(super) fn diag_html(cmd: &str, out: &str, tail: bool) -> String {
+    const CUT: &str = "…(cut to fit one message)";
+    let head = format!("<b>$ {}</b>\n<pre>", html_escape(cmd));
+    let budget = super::MAX_TEXT.saturating_sub(head.chars().count() + "</pre>".len());
+    let pieces: Vec<String> = out.chars().map(|c| html_escape(&c.to_string())).collect();
+    let total: usize = pieces.iter().map(|p| p.chars().count()).sum();
+    let body = if total <= budget {
+        pieces.concat()
+    } else {
+        let room = budget.saturating_sub(CUT.chars().count() + 1);
+        let mut used = 0;
+        let fit = |p: &&String| {
+            used += p.chars().count();
+            used <= room
+        };
+        if tail {
+            let mut kept: Vec<&String> = pieces.iter().rev().take_while(fit).collect();
+            kept.reverse();
+            format!(
+                "{CUT}\n{}",
+                kept.into_iter().map(String::as_str).collect::<String>()
+            )
+        } else {
+            let kept: String = pieces.iter().take_while(fit).map(String::as_str).collect();
+            format!("{kept}\n{CUT}")
+        }
+    };
+    format!("{HTML_MARK}{head}{body}</pre>")
+}
+
 pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let text = strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
-        "/ui" => {
+        "/diag" => {
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            let text = match super::diag::parse(&rest) {
+                Ok(cmd) => {
+                    let cfg = shared.config.read().unwrap().clone();
+                    let secrets = super::assistant::snapshot_secrets(&cfg);
+                    let out = super::diag::run(&cmd, &shared.config_path, &secrets);
+                    let tail = cmd.argv.first().map(String::as_str) == Some("logs");
+                    diag_html(&cmd.display(), &out, tail)
+                }
+                Err(why) => why,
+            };
+            Outgoing {
+                chat_id: chat,
+                text,
+                markup: None,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            }
+        }
+        "/dashboard" | "/ui" => {
             let src = dashboard_link_source(shared);
             let (url, local) = src.shareable();
             Outgoing {
@@ -393,8 +463,28 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             }
         }
         "/diff" => super::task_card::handle_diff(shared, chat, parts.next().unwrap_or("")),
+        "/new" | "/assistant" if owner_refusal(&shared.config.read().unwrap().clone(), chat).is_some() => Outgoing {
+            chat_id: chat,
+            text: "only an owner ([[telegram.agent.owner]]) can reset this chat or change its provider".into(),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        },
         "/new" => handle_new(shared, chat),
         "/steer" => {
+            if let Some(why) = owner_refusal(&shared.config.read().unwrap().clone(), chat) {
+                return Outgoing {
+                    chat_id: chat,
+                    text: why.replace("start tasks", "steer tasks"),
+                    markup: None,
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                    thread_id: None,
+                };
+            }
             let key = parts.next().unwrap_or("").to_string();
             let msg = parts.collect::<Vec<_>>().join(" ");
             if key.is_empty() || msg.trim().is_empty() {
@@ -416,20 +506,9 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         "/pr" => propose_pr(shared, chat, parts.next().unwrap_or("")),
         "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
         "/usage" => {
-            let a = parts.next();
-            let b = parts.next();
-            let (spec, repo) = match (a, b) {
-                (None, _) => ("today", None),
-                (Some(x), None) => {
-                    if crate::usage::parse_period(x).is_ok() {
-                        (x, None)
-                    } else {
-                        ("today", Some(x))
-                    }
-                }
-                (Some(x), Some(y)) => (x, Some(y)),
-            };
-            usage_outgoing(shared, chat, spec, repo, None)
+            let args: Vec<&str> = parts.collect();
+            let (spec, repo) = usage_args(&args);
+            usage_outgoing(shared, chat, &spec, repo, None)
         }
         "/shadow" => Outgoing {
             chat_id: chat,
@@ -553,13 +632,27 @@ pub(super) fn hosts_outgoing(shared: &Shared, chat: i64, edit: Option<i64>) -> O
         ),
         markup: Some(json!({"inline_keyboard": [[
             {"text": "↻ Refresh", "callback_data": "ho:refresh"},
-            {"text": "📊 Status", "callback_data": "st:today"},
+            {"text": "📊 Status", "callback_data": "st:24h"},
             {"text": "🩺 Doctor", "callback_data": "doctor"},
         ]]})),
         edit_message_id: edit,
         callback_toast: None,
         task_key: None,
         thread_id: None,
+    }
+}
+
+/// `/usage [window | from to | from..to] [repo]`: the window is one of the
+/// shared choices (#403, default 24 hours), or two dates for a custom range.
+pub(super) fn usage_args<'a>(args: &[&'a str]) -> (String, Option<&'a str>) {
+    let is_day = |s: &str| crate::usage::parse_ymd(s).is_ok();
+    match args {
+        [] => (crate::period::DEFAULT.token().to_string(), None),
+        [a, b, rest @ ..] if is_day(a) && is_day(b) => (format!("{a}..{b}"), rest.first().copied()),
+        [a, rest @ ..] if crate::usage::parse_period(a).is_ok() => {
+            (a.to_string(), rest.first().copied())
+        }
+        [a, ..] => (crate::period::DEFAULT.token().to_string(), Some(*a)),
     }
 }
 
@@ -851,6 +944,22 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     }
 }
 
+/// #400: with `[[telegram.agent.owner]]` set (and the agent on), only a
+/// listed owner may start a task from chat; everyone else on the allow-list
+/// can still ask questions.
+pub(super) fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
+    let owners = &cfg.telegram.agent.owners;
+    if !cfg.telegram.agent.enabled || owners.is_empty() {
+        return None;
+    }
+    let ok = match current_slack_user() {
+        Some(u) => owners.iter().any(|o| o.slack == u),
+        None if is_slack_transport() => false,
+        None => owners.iter().any(|o| o.telegram != 0 && o.telegram == chat),
+    };
+    (!ok).then(|| "only an owner ([[telegram.agent.owner]]) can start tasks from chat".into())
+}
+
 pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let slack_channel = current_slack_channel();
@@ -863,6 +972,17 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         return Outgoing {
             chat_id: chat,
             text: format!("{} intake is disabled", source_kind.as_str()),
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        };
+    }
+    if let Some(why) = owner_refusal(&cfg, chat) {
+        return Outgoing {
+            chat_id: chat,
+            text: why,
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -961,8 +1081,13 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let model = spec.model.clone();
     let provider_hint = spec.provider.clone();
     let agent = spec.agent.clone();
+    let report_back = cfg.telegram.report_back;
     drop(cfg);
-    let output_spec = slack_channel.unwrap_or_else(|| chat.to_string());
+    // A task started from a Slack thread reports back into that thread (#400).
+    let output_spec = match slack_channel {
+        Some(ch) => crate::slack::output_spec(&ch, current_slack_thread().as_deref()),
+        None => chat.to_string(),
+    };
     let source_name = source_kind.as_str();
     match shared.submit_with_model(
         &key,
@@ -994,7 +1119,13 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!("queued {key} ({kind_label})"),
+                text: if report_back {
+                    format!(
+                        "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
+                    )
+                } else {
+                    format!("queued {key} ({kind_label})")
+                },
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
@@ -1040,11 +1171,11 @@ const HELP_CARD: &str = "\
 • Reply to any task card to steer or follow up
 
 📊 <b>Ops</b>
-• /status — today's overview · /tasks — task list
-• /usage — quotas &amp; spend · /hosts — hub &amp; workers
+• /status — last 24 hours · /tasks — task list · /dashboard — dashboard link
+• /usage [24h|7d|30d|from to] — quotas &amp; spend · /hosts — hub &amp; workers
 • /workers · /drain &lt;worker&gt; [--cancel] · /undrain &lt;worker&gt; · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
-• /doctor — health checks";
+• /doctor — health checks · /diag &lt;command&gt; — read-only atr output";
 
 fn help_keyboard(public_url: &str, admin: bool) -> Value {
     let first = if admin {
@@ -1052,7 +1183,7 @@ fn help_keyboard(public_url: &str, admin: bool) -> Value {
     } else {
         json!({"text": "⚙️ Admin Commands", "callback_data": "hp:admin"})
     };
-    let mut rows = vec![json!([first, {"text": "📊 Status", "callback_data": "st:today"}])];
+    let mut rows = vec![json!([first, {"text": "📊 Status", "callback_data": "st:24h"}])];
     let url = public_url.trim();
     if url.starts_with("https://") {
         rows.push(json!([{"text": "🔗 Dashboard ↗", "url": url}]));
@@ -1064,12 +1195,13 @@ fn help_keyboard(public_url: &str, admin: bool) -> Value {
 pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i64>) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
     let mut body = if admin {
-        html_escape(COMMANDS)
+        // Generated from the command table (agent commands included when on).
+        html_escape(&commands_text(cfg.telegram.agent.enabled))
     } else {
         HELP_CARD.to_string()
     };
-    // telegram agent: extra help lines only while the agent is on.
-    if cfg.telegram.agent.enabled {
+    // telegram agent: extra help lines on the short card while the agent is on.
+    if cfg.telegram.agent.enabled && !admin {
         body.push_str(&html_escape(crate::tgagent::help_extra()));
     }
     Outgoing {

@@ -1,6 +1,27 @@
 use super::*;
 
+/// The UTC hour `t` falls in, as RFC 3339 (`2026-12-07T09:00:00Z`).
+pub fn hour_of(t: Timestamp) -> String {
+    let h = t.as_second().div_euclid(3600) * 3600;
+    crate::rfc3339::secs(Timestamp::from_second(h).unwrap_or(t))
+}
+
+fn day_range_bounds(from_day: &str, to_day: &str) -> (String, String) {
+    let since = format!("{from_day}T00:00:00Z");
+    let until = format!("{to_day}T00:00:00Z");
+    let since = crate::tz::DisplayTz::parse_utc(&since)
+        .map(|t| t - SignedDuration::from_hours(24))
+        .map(crate::rfc3339::secs)
+        .unwrap_or(since);
+    let until = crate::tz::DisplayTz::parse_utc(&until)
+        .map(|t| t + SignedDuration::from_hours(48))
+        .map(crate::rfc3339::secs)
+        .unwrap_or(until);
+    (since, until)
+}
+
 impl Db {
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_usage(
         &self,
         run_id: i64,
@@ -29,6 +50,7 @@ impl Db {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_usage_at(
         &self,
         run_id: i64,
@@ -158,6 +180,32 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// Chat assistant runs started at or after `since` and their tokens
+    /// (input + output + cache read) for the `bot features` doctor line (#400).
+    pub fn assistant_usage_since(&self, since: &str) -> Result<(u64, u64)> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT r.task_key,
+                      COALESCE(SUM(u.input + u.output + u.cache_read), 0)
+               FROM runs r LEFT JOIN usage u ON u.run_id = r.id
+               WHERE r.started >= ?1
+                 AND (r.task_key LIKE 'tg%' OR r.task_key LIKE 'sl!_%' ESCAPE '!')
+               GROUP BY r.id"#,
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let (mut runs, mut tokens) = (0u64, 0u64);
+        for row in rows {
+            let (key, t) = row?;
+            if crate::telegram::is_assistant_key(&key) {
+                runs += 1;
+                tokens += t.max(0) as u64;
+            }
+        }
+        Ok((runs, tokens))
+    }
+
     pub fn list_usage_for_run(&self, run_id: i64) -> Result<Vec<UsageRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -237,6 +285,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_provider_usage(
         &self,
         provider: &str,
@@ -307,6 +356,18 @@ impl Db {
             .optional()?
             .flatten();
         Ok(v)
+    }
+
+    /// Forget the provider-level reset `record_limit` stored. For a limit of
+    /// one model when the provider walks on to its next model (#361 review):
+    /// a provider-level reset would hold the whole provider.
+    pub fn clear_quota_reset(&self, name: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE provider_state SET quota_reset_at = NULL WHERE name = ?1",
+            params![name],
+        )?;
+        Ok(())
     }
 
     pub fn quota_reset_at(&self, name: &str) -> Result<Option<String>> {
@@ -503,20 +564,51 @@ impl Db {
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
     ) -> Result<Vec<UsageDay>> {
-        let since = format!("{from_day}T00:00:00Z");
-        let until = format!("{to_day}T00:00:00Z");
-        let since = crate::tz::DisplayTz::parse_utc(&since)
-            .map(|t| t - SignedDuration::from_hours(24))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(since);
-        let until = crate::tz::DisplayTz::parse_utc(&until)
-            .map(|t| t + SignedDuration::from_hours(48))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(until);
+        self.usage_by_day_range_since(from_day, to_day, tz, repo_paths, None)
+    }
+
+    /// Same as [`Self::usage_by_day_range_filtered`], and with `since` only
+    /// rows recorded at or after it (a rolling window such as the last 24
+    /// hours, #403).
+    pub fn usage_by_day_range_since(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+        repo_paths: Option<&[String]>,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<UsageDay>> {
+        Ok(self
+            .usage_by_day_range_inner(from_day, to_day, tz, repo_paths, since)?
+            .into_iter()
+            .map(|(day, _)| day)
+            .collect())
+    }
+
+    /// Calendar-day aggregates in `tz` for `from_day`..=`to_day`, keeping
+    /// `None` when no row in a `(day, provider)` bucket reported `cost_usd`.
+    pub fn usage_by_day_range_with_cost(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+    ) -> Result<Vec<(UsageDay, Option<f64>)>> {
+        self.usage_by_day_range_inner(from_day, to_day, tz, None, None)
+    }
+
+    fn usage_by_day_range_inner(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+        repo_paths: Option<&[String]>,
+        cutoff: Option<Timestamp>,
+    ) -> Result<Vec<(UsageDay, Option<f64>)>> {
+        let (since, until) = day_range_bounds(from_day, to_day);
         let conn = self.lock();
         let mut stmt = conn.prepare(
             r#"SELECT u.provider, u.recorded, u.input, u.output, u.cache_read, u.cache_write,
-                      COALESCE(u.cost_usd, 0), t.repo
+                      u.cost_usd, t.repo
                FROM usage u
                LEFT JOIN runs r ON r.id = u.run_id
                LEFT JOIN tasks t ON t.key = r.task_key
@@ -530,12 +622,14 @@ impl Db {
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, f64>(6)?,
+                r.get::<_, Option<f64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
             ))
         })?;
-        let mut acc: std::collections::BTreeMap<(std::cmp::Reverse<String>, String), UsageDay> =
-            std::collections::BTreeMap::new();
+        let mut acc: std::collections::BTreeMap<
+            (std::cmp::Reverse<String>, String),
+            (UsageDay, Option<f64>),
+        > = std::collections::BTreeMap::new();
         for row in rows {
             let (provider, recorded, input, output, cr, cw, cost, task_repo) = row?;
             if let Some(want) = repo_paths {
@@ -550,7 +644,11 @@ impl Db {
                     continue;
                 }
             }
-            let day = crate::tz::DisplayTz::parse_utc(&recorded)
+            let at = crate::tz::DisplayTz::parse_utc(&recorded);
+            if cutoff.is_some_and(|s| at.is_some_and(|t| t < s)) {
+                continue;
+            }
+            let day = at
                 .map(|t| tz.day(t))
                 .unwrap_or_else(|| recorded.chars().take(10).collect());
             if day.as_str() < from_day || day.as_str() > to_day {
@@ -558,43 +656,198 @@ impl Db {
             }
             let e = acc
                 .entry((std::cmp::Reverse(day.clone()), provider.clone()))
-                .or_insert(UsageDay {
-                    provider: provider.clone(),
-                    day,
-                    input: 0,
-                    output: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cost_usd: 0.0,
-                    runs: 0,
+                .or_insert_with(|| {
+                    (
+                        UsageDay {
+                            provider: provider.clone(),
+                            day,
+                            input: 0,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            cost_usd: 0.0,
+                            runs: 0,
+                        },
+                        None,
+                    )
                 });
-            e.input += input;
-            e.output += output;
-            e.cache_read += cr;
-            e.cache_write += cw;
-            e.cost_usd += cost;
-            e.runs += 1;
+            e.0.input += input;
+            e.0.output += output;
+            e.0.cache_read += cr;
+            e.0.cache_write += cw;
+            if let Some(c) = cost {
+                e.0.cost_usd += c;
+                e.1 = Some(e.1.unwrap_or(0.0) + c);
+            }
+            e.0.runs += 1;
         }
         Ok(acc.into_values().collect())
     }
 
+    /// Per-provider usage at or after `since`, bucketed by UTC hour (#338).
+    /// `day` holds the hour (`2026-12-07T09:00:00Z`); newest hour first.
+    pub fn usage_by_hour_since(&self, since: Timestamp) -> Result<Vec<(UsageDay, Option<f64>)>> {
+        // `recorded` is RFC 3339 text: read from an hour early, keep by the parsed time.
+        let from = crate::rfc3339::secs(since - SignedDuration::from_hours(1));
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT provider, recorded, input, output, cache_read, cache_write, cost_usd
+               FROM usage WHERE recorded >= ?1",
+        )?;
+        let rows = stmt.query_map(params![from], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<
+            (std::cmp::Reverse<String>, String),
+            (UsageDay, Option<f64>),
+        > = std::collections::BTreeMap::new();
+        for row in rows {
+            let (provider, recorded, input, output, cr, cw, cost) = row?;
+            let Some(at) = crate::tz::DisplayTz::parse_utc(&recorded) else {
+                continue;
+            };
+            if at < since {
+                continue;
+            }
+            let hour = hour_of(at);
+            let e = acc
+                .entry((std::cmp::Reverse(hour.clone()), provider.clone()))
+                .or_insert_with(|| {
+                    (
+                        UsageDay {
+                            provider,
+                            day: hour,
+                            input: 0,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            cost_usd: 0.0,
+                            runs: 0,
+                        },
+                        None,
+                    )
+                });
+            e.0.input += input;
+            e.0.output += output;
+            e.0.cache_read += cr;
+            e.0.cache_write += cw;
+            if let Some(c) = cost {
+                e.0.cost_usd += c;
+                e.1 = Some(e.1.unwrap_or(0.0) + c);
+            }
+            e.0.runs += 1;
+        }
+        Ok(acc.into_values().collect())
+    }
+
+    /// Per-provider run counts and successes started at or after `since`,
+    /// bucketed by UTC hour (#338). `day` holds the hour.
+    pub fn provider_run_stats_by_hour_since(
+        &self,
+        since: Timestamp,
+    ) -> Result<Vec<ProviderDayRunStats>> {
+        let from = crate::rfc3339::secs(since - SignedDuration::from_hours(1));
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT provider, started, outcome FROM runs WHERE started >= ?1")?;
+        let rows = stmt.query_map(params![from], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<(String, String), ProviderDayRunStats> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (provider, started, outcome) = row?;
+            let Some(at) = crate::tz::DisplayTz::parse_utc(&started) else {
+                continue;
+            };
+            if at < since {
+                continue;
+            }
+            let hour = hour_of(at);
+            let e = acc
+                .entry((hour.clone(), provider.clone()))
+                .or_insert_with(|| ProviderDayRunStats {
+                    day: hour,
+                    provider,
+                    runs: 0,
+                    successes: 0,
+                });
+            e.runs += 1;
+            if outcome.as_deref() == Some("success") {
+                e.successes += 1;
+            }
+        }
+        Ok(acc.into_values().collect())
+    }
+
+    /// Per-provider run counts and successes bucketed by `started` day in `tz`.
+    pub fn provider_run_stats_by_day_range(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+    ) -> Result<Vec<ProviderDayRunStats>> {
+        let (since, until) = day_range_bounds(from_day, to_day);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT provider, started, outcome FROM runs WHERE started >= ?1 AND started < ?2",
+        )?;
+        let rows = stmt.query_map(params![since, until], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut acc: std::collections::BTreeMap<(String, String), ProviderDayRunStats> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (provider, started, outcome) = row?;
+            let day = crate::tz::DisplayTz::parse_utc(&started)
+                .map(|t| tz.day(t))
+                .unwrap_or_else(|| started.chars().take(10).collect());
+            if day.as_str() < from_day || day.as_str() > to_day {
+                continue;
+            }
+            let e = acc
+                .entry((day.clone(), provider.clone()))
+                .or_insert_with(|| ProviderDayRunStats {
+                    day,
+                    provider,
+                    runs: 0,
+                    successes: 0,
+                });
+            e.runs += 1;
+            if outcome.as_deref() == Some("success") {
+                e.successes += 1;
+            }
+        }
+        Ok(acc.into_values().collect())
+    }
+
+    /// Per-row usage for `from_day`..=`to_day` in `tz`; with `since`, only
+    /// rows recorded at or after it.
     pub fn usage_detail_range(
         &self,
         from_day: &str,
         to_day: &str,
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
+        cutoff: Option<Timestamp>,
     ) -> Result<Vec<UsageDetail>> {
-        let since = format!("{from_day}T00:00:00Z");
-        let until = format!("{to_day}T00:00:00Z");
-        let since = crate::tz::DisplayTz::parse_utc(&since)
-            .map(|t| t - SignedDuration::from_hours(24))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(since);
-        let until = crate::tz::DisplayTz::parse_utc(&until)
-            .map(|t| t + SignedDuration::from_hours(48))
-            .map(crate::rfc3339::secs)
-            .unwrap_or(until);
+        let (since, until) = day_range_bounds(from_day, to_day);
         let conn = self.lock();
         let mut stmt = conn.prepare(
             r#"SELECT u.provider, u.recorded, u.input, u.output, u.cache_read, u.cache_write,
@@ -632,7 +885,11 @@ impl Db {
                     continue;
                 }
             }
-            let day = crate::tz::DisplayTz::parse_utc(&recorded)
+            let at = crate::tz::DisplayTz::parse_utc(&recorded);
+            if cutoff.is_some_and(|s| at.is_some_and(|t| t < s)) {
+                continue;
+            }
+            let day = at
                 .map(|t| tz.day(t))
                 .unwrap_or_else(|| recorded.chars().take(10).collect());
             if day.as_str() < from_day || day.as_str() > to_day {

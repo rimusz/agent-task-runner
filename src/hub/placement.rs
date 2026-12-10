@@ -47,7 +47,8 @@ impl Pending {
     pub fn add_kind(&mut self, kind: &str) {
         match kind {
             "proof" => self.proof += 1,
-            "research" => self.research += 1,
+            // A review lane is as light as research (#356).
+            "research" | "review" => self.research += 1,
             _ => self.coding += 1,
         }
     }
@@ -244,7 +245,8 @@ pub fn constrain(
             Err(r) => v.avail = Avail::Blocked(r),
             Ok(p) => {
                 v.headroom = bucket(p.headroom);
-                if matches!(kind, IntakeKind::Proof) {
+                // Proof and review put both lanes on one worker when it fits two.
+                if matches!(kind, IntakeKind::Proof | IntakeKind::Review) {
                     let two = project(
                         &c,
                         cost,
@@ -267,6 +269,7 @@ pub fn kind_str(kind: &IntakeKind) -> &'static str {
         IntakeKind::Coding => "coding",
         IntakeKind::Proof => "proof",
         IntakeKind::Research => "research",
+        IntakeKind::Review => "review",
     }
 }
 
@@ -274,6 +277,7 @@ pub fn kind_from_lane(kind: &str) -> IntakeKind {
     match kind {
         "proof" => IntakeKind::Proof,
         "research" => IntakeKind::Research,
+        "review" => IntakeKind::Review,
         _ => IntakeKind::Coding,
     }
 }
@@ -298,7 +302,7 @@ const OPERATOR_STATES: [&str; 2] = ["disabled", "draining"];
 /// A state that passes (over a limit, GitHub intake off, outside its hours)
 /// gives way to `gap`, so a line never reads as if waiting ended it (#253).
 /// A worker the operator took out keeps its state in front, `draining (does
-/// not watch atr:rsmbp:ios on owner/repo)`: `draining` is what the worker
+/// not watch atr:rhost:ios on owner/repo)`: `draining` is what the worker
 /// list and the dashboard show for that machine, and the reason must not
 /// contradict them (#306).
 pub fn with_gap(avail: &Avail, gap: String) -> String {
@@ -313,20 +317,31 @@ pub fn with_gap(avail: &Avail, gap: String) -> String {
 /// One reason for a worker that watches neither proof lane label:
 /// `does not watch atr:m1:ios or atr:m1:android on owner/repo` when the two
 /// gaps differ only in the label, else the first (`has no [[repo]] for …`
-/// is the same text for both).
+/// is the same text for both). Two missing GitHub labels (#369) read
+/// `labels atr:m1:ios and atr:m1:android do not exist on owner/repo`.
 pub fn both_gaps(ios: &str, android: &str) -> String {
     const LEAD: &str = "does not watch ";
-    let parts = |s: &str| {
+    let watch = |s: &str| {
         s.strip_prefix(LEAD)
             .and_then(|r| r.split_once(" on "))
             .map(|(label, repo)| (label.to_string(), repo.to_string()))
     };
-    match (parts(ios), parts(android)) {
-        (Some((a, repo)), Some((b, repo_b))) if repo == repo_b && a != b => {
-            format!("{LEAD}{a} or {b} on {repo}")
+    let missing = |s: &str| {
+        s.strip_prefix("label ")
+            .and_then(|r| r.split_once(" does not exist on "))
+            .map(|(label, repo)| (label.to_string(), repo.to_string()))
+    };
+    if let (Some((a, repo)), Some((b, repo_b))) = (watch(ios), watch(android)) {
+        if repo == repo_b && a != b {
+            return format!("{LEAD}{a} or {b} on {repo}");
         }
-        _ => ios.to_string(),
     }
+    if let (Some((a, repo)), Some((b, repo_b))) = (missing(ios), missing(android)) {
+        if repo == repo_b && a != b {
+            return format!("labels {a} and {b} do not exist on {repo}");
+        }
+    }
+    ios.to_string()
 }
 
 /// `0 of 2 free`, with the lanes the hub handed over that the worker has not
@@ -469,11 +484,34 @@ fn worker_why(v: &WorkerView, kind: &IntakeKind) -> String {
         (_, IntakeKind::Research) => {
             slot_why(v, SlotNeed::Research, 1).unwrap_or_else(|| NOT_CHOSEN.into())
         }
+        // A review takes two lanes: on this worker alone, or with another.
+        (_, IntakeKind::Review) => slot_why(v, SlotNeed::Research, 1)
+            .or_else(|| {
+                slot_why(v, SlotNeed::Research, 2).map(|why| {
+                    format!(
+                        "{}; needs a second worker",
+                        why.replace("one proof lane only", "one review lane only")
+                    )
+                })
+            })
+            .or_else(|| {
+                (!v.fits_two).then(|| {
+                    format!(
+                        "room for one review lane only ({}); needs a second worker",
+                        if v.two_why.is_empty() {
+                            "load"
+                        } else {
+                            v.two_why.as_str()
+                        }
+                    )
+                })
+            })
+            .unwrap_or_else(|| NOT_CHOSEN.into()),
         (_, IntakeKind::Proof) => proof_why(v),
     }
 }
 
-/// `no worker under limits (mini: projected load 1.10/core > 0.85; mbp: …)`
+/// `no worker under limits (mhost: projected load 1.10/core > 0.85; mbp: …)`
 /// for a task of `kind`.
 ///
 /// Only the workers that may take the task are listed, each with its own
@@ -563,11 +601,16 @@ fn needs_a_person(reason: &str) -> bool {
         "GitHub intake off",
         "intake paused",
     ];
-    const STARTS: [&str; 4] = [
+    const STARTS: [&str; 6] = [
         "not allowed for ",
         "has no [[repo]] for ",
         "its [[repo]] for ",
         "does not watch ",
+        // `label atr:<name> does not exist on owner/repo` and the proof form
+        // `labels … and … do not exist on …` (#369): only `gh label create`
+        // ends it.
+        "label ",
+        "labels ",
     ];
     // `draining (does not watch …)`: see [`with_gap`].
     let operator = |r: &str| {

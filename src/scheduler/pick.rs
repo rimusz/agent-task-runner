@@ -44,6 +44,63 @@ pub fn strict_wait_reason(
     pick.strict_reason
 }
 
+/// Why a queued task has no provider when some of the providers it may use
+/// are cooling down or past a stated quota (#361): `providers cooling: agy
+/// until Dec 8 17:09 UTC, grok until Dec 8 16:55 UTC`. `None` when a provider can take
+/// it now or none of its providers is cooling.
+pub fn cooldown_wait_reason(
+    cfg: &Config,
+    db: &Db,
+    inflight: &HashMap<String, InFlight>,
+    task: &crate::db::Task,
+    clock: &Clock,
+) -> Option<String> {
+    if task.status != "queued" {
+        return None;
+    }
+    let pick = pick_detail(cfg, db, inflight, task, clock).ok()?;
+    if pick.provider.is_some() {
+        return None;
+    }
+    let class = cfg.label_policy(&task.labels);
+    let names: Vec<String> = match class.providers.as_ref().filter(|n| !n.is_empty()) {
+        Some(names) => names.clone(),
+        None => cfg.providers.iter().map(|p| p.name.clone()).collect(),
+    };
+    let now = clock.now();
+    let mut cooling = Vec::new();
+    for name in &names {
+        let Some(p) = cfg.provider(name) else {
+            continue;
+        };
+        let enabled = db
+            .enabled_override(&p.name)
+            .ok()
+            .flatten()
+            .unwrap_or(p.enabled);
+        if !enabled || !p.cli.exists() {
+            continue;
+        }
+        let until = [
+            db.cooldown_until(&p.name).ok().flatten(),
+            db.quota_reset_at(&p.name).ok().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| crate::rfc3339::parse(&s))
+        .filter(|t| *t > now)
+        .max();
+        if let Some(t) = until {
+            cooling.push(format!(
+                "{} until {}",
+                p.name,
+                cfg.display_timezone.format_short(t)
+            ));
+        }
+    }
+    (!cooling.is_empty()).then(|| format!("providers cooling: {}", cooling.join(", ")))
+}
+
 /// A provider pick that also knows about worktree pool slots (#212).
 pub(super) struct SlotPick {
     pub(super) pick: Pick,
@@ -186,24 +243,20 @@ pub(super) fn pick_detail_excluding(
         });
     }
 
-    // Telegram assistant with `[telegram.assistant] providers`: the first
-    // listed provider that is usable right now; wait while a listed one is
-    // only busy/cooling; fall through when none of them can ever run.
-    // A per-chat `/assistant` pin or `@provider` hint wins over the list.
-    // This list is unchanged by class labels.
-    if crate::telegram::is_assistant_key(&task.key)
-        && task.provider_hint.is_empty()
-        && !cfg.telegram.assistant.providers.is_empty()
-    {
-        match list_pick(
-            cfg,
-            db,
-            inflight,
-            &tried,
-            clock,
-            &cfg.telegram.assistant.providers,
-            |_| true,
-        )? {
+    // Telegram assistant with `[telegram.assistant] providers` (or, with
+    // neither `providers` nor `provider` set, every provider with Grok Build
+    // first, #400): the first listed provider that is usable right now; wait
+    // while a listed one is only busy/cooling; fall through when none of
+    // them can ever run. A per-chat `/assistant` pin or `@provider` hint
+    // wins over the list. This list is unchanged by class labels.
+    let assistant_order =
+        if crate::telegram::is_assistant_key(&task.key) && task.provider_hint.is_empty() {
+            cfg.assistant_order()
+        } else {
+            Vec::new()
+        };
+    if !assistant_order.is_empty() {
+        match list_pick(cfg, db, inflight, &tried, clock, &assistant_order, |_| true)? {
             ListPick::Use(p) => return Ok(Pick::use_provider(*p)),
             ListPick::Wait => return Ok(Pick::none()),
             ListPick::NoneUsable => {}
@@ -578,12 +631,13 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
 
 /// The provider a new Telegram assistant turn would use right now (for the
 /// "working…" message): `providers` list, else the single `provider` pin,
-/// else `None` (first available, decided at dispatch).
+/// else the default order (Grok Build first, #400).
 pub fn assistant_provider_now(shared: &Shared) -> Option<String> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let ast = &cfg.telegram.assistant;
-    if !ast.providers.is_empty() {
-        return listed_provider_now(shared, &ast.providers);
+    let order = cfg.assistant_order();
+    if !order.is_empty() {
+        return listed_provider_now(shared, &order);
     }
     let pin = ast.provider.trim();
     (!pin.is_empty()).then(|| pin.to_string())
@@ -686,11 +740,15 @@ pub(super) fn unavailable(
             return Ok(Some("full"));
         }
     }
-    if existing {
+    // A quota reset the CLI stated holds even the task whose session is on
+    // this provider: resuming it (`--conversation <id>`) would only hit the
+    // same quota again (#361). A plain cooldown or a degraded mark does not.
+    let stated_reset = crate::quota::limit_reset_active(db, &p.name, clock)?;
+    if existing && !stated_reset {
         return Ok(None);
     }
     let (cooling, degraded) = db.provider_blocked(&p.name)?;
-    if cooling || crate::quota::limit_reset_active(db, &p.name, clock)? {
+    if cooling || stated_reset {
         return Ok(Some("limit"));
     }
     if degraded {

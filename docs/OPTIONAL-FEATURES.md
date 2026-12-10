@@ -1,0 +1,39 @@
+# Optional chat ("bot") features
+
+atr's core job (intake, scheduling, providers, hub and workers, reviews, the
+pull request flow) does not depend on any of these. Each one is off unless its
+switch is set, so an upgrade changes nothing for a host that does not turn it
+on. With all of them off atr runs exactly as before: no extra background work,
+network calls or tokens. `atr doctor` shows them on one line
+(`bot features: assistant off, agent off, …`, plus `chat, last 24 hours:
+N runs, M tokens` while the assistant is on) and warns about a setting that has no
+effect (for example a shared brain while the agent is off). Secrets stay in
+the environment or `shadow.env`: they are never stored in the database, and
+`/diag` output and the knowledge pack are redacted.
+
+| Feature | Switch (default) | What it adds |
+|---|---|---|
+| Chat assistant | `[telegram.assistant] enabled` (false) | Free text in an allowed chat is answered by a provider CLI; knowledge pack, read-only `ATR: /diag`, empty-answer and stale-session rules |
+| Agent | `[telegram.agent] enabled` (false) | Name and persona, `/whoami`, `/hosts` details, owner identity |
+| Memory | `[telegram.agent.memory] enabled` (false, needs the agent) | `MEMORY.md`, `SOUL.md`, topic notes, turn log |
+| Shared brain | `[telegram.agent.shared_brain] source` (empty, needs the agent) | Read-only rulings and notes pulled from git in the background |
+| Owners | `[[telegram.agent.owner]]` (none, needs the agent) | One person across Telegram and Slack; only owners start tasks and press cards |
+| Report back | `[telegram] report_back` (false) | A task started from a chat reports failed / needs attention and a check-only result back to that chat or Slack thread |
+| Slack | `[slack] enabled` (false) | Slack DMs and the alerts channel |
+| Slack channel mentions | `[slack] mention_channels` (empty) | @mention thread sessions, only in the channels listed (team channels are opt-in, one by one) |
+| Slack word commands | `[slack] word_commands` (false) | A single command word in a DM or mention ("dashboard") runs that command instead of going to the chat; `drain <worker>` and `undrain <worker>` take their argument |
+
+Isolation: chat work never takes a worktree pool slot (chat sessions are
+slot-exempt) and never counts toward a provider's `max_parallel` (a chat turn
+waits when real work fills the provider; real work never waits for chat), a
+chat turn's provider limit or failure does not degrade the provider for other
+tasks, and the shared brain pulls on its own thread with
+time limits. A broken outside service (Telegram or Slack unreachable, a shared
+brain that cannot be cloned) is logged and never delays a task;
+`tests/bot_optional.rs` runs the same task with every feature off and with all
+of them on but broken, and expects the same result.
+
+No feature adds a database table or migration: settings live in the existing
+`meta` table and only when a feature is used, so `atr rollback` is unaffected.
+
+Settings for each: [CONFIG.md](CONFIG.md#telegram).

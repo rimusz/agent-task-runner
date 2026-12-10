@@ -13,7 +13,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -41,6 +41,13 @@ pub struct Shared {
     /// run that ends because of the stop is not a failed run (#292).
     pub stopping: AtomicBool,
     pub kick: Notify,
+    /// Dispatch passes [`scheduler::scheduler_loop`] has finished. A test
+    /// that checks nothing was started waits for a pass instead of a fixed
+    /// sleep (#348).
+    pub scheduler_passes: AtomicU64,
+    /// Self-heal ticks [`crate::selfheal::selfheal_loop`] has finished
+    /// (reaper, settle, cleanup), for the same reason.
+    pub selfheal_ticks: AtomicU64,
     pub intake_paused: AtomicBool,
     /// Wakes the GitHub poller when the config was reloaded or intake was
     /// paused or resumed, so it logs a start or stop at once (#245).
@@ -193,6 +200,9 @@ pub struct SubmitOpts {
     pub changed_files: Option<Vec<String>>,
     /// Per-task extra heartbeat liveness directories. `None` = inherit.
     pub liveness_paths: Option<Vec<String>>,
+    /// Work on this existing branch of origin instead of `<prefix>/<key>`
+    /// (`atr add --branch`, #302). `None` keeps what the task had.
+    pub target_branch: Option<crate::target_branch::Target>,
 }
 
 impl Shared {
@@ -214,6 +224,8 @@ impl Shared {
             run_tasks: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             kick: Notify::new(),
+            scheduler_passes: AtomicU64::new(0),
+            selfheal_ticks: AtomicU64::new(0),
             intake_paused: AtomicBool::new(paused),
             github_wake: Notify::new(),
             last_host_start: Mutex::new(None),
@@ -249,6 +261,7 @@ impl Shared {
         Ok(cfg)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &self,
         key: &str,
@@ -407,7 +420,13 @@ impl Shared {
         )?;
         // A named model is one run on one provider: the planning turn would pin
         // the task to the driver and its subtasks would lose the override.
-        if existing.is_none() && model.is_none() && crate::plan::should_plan(&cfg, body) {
+        // A task on a named branch is one change on that branch: subtasks
+        // would each get a branch of their own.
+        if existing.is_none()
+            && model.is_none()
+            && opts.target_branch.is_none()
+            && crate::plan::should_plan(&cfg, body)
+        {
             let _ = self.db.set_task_role(key, "plan");
         }
         if let Some(title) = opts.title.as_deref().filter(|s| !s.is_empty()) {
@@ -442,6 +461,9 @@ impl Shared {
         }
         if let Some(paths) = opts.liveness_paths.as_deref() {
             self.db.set_liveness_paths(key, Some(paths))?;
+        }
+        if let Some(t) = opts.target_branch.as_ref() {
+            crate::target_branch::set(&self.db, key, t)?;
         }
         if let Some(h) = opts
             .provider_hint
@@ -756,20 +778,9 @@ impl Shared {
                 let order = idx + 1;
                 let (cooling, degraded) =
                     self.db.provider_blocked(&p.name).unwrap_or((false, false));
-                let n = {
-                    let mut keys = std::collections::HashSet::new();
-                    for (k, i) in &inflight {
-                        if i.provider == p.name {
-                            keys.insert(k.clone());
-                        }
-                    }
-                    if let Ok(runs) = self.db.live_open_runs(Some(&p.name)) {
-                        for r in runs {
-                            keys.insert(r.task_key);
-                        }
-                    }
-                    keys.len()
-                };
+                // The same count the slot gate uses: chat runs are not in it.
+                let n =
+                    crate::scheduler::live_provider_count(&self.db, &inflight, &p.name) as usize;
                 let usage = totals.iter().find(|u| u.provider == p.name);
                 let hit = usage.and_then(|u| {
                     hit_ratio_from_sums(&p.kind, u.input, u.cache_read, u.cache_write)
@@ -900,6 +911,8 @@ impl Shared {
         // What a resting task left undelivered in its worktree, recorded
         // when it finished (#299). One read; no git here.
         let undelivered = crate::output::undelivered_notes(&self.db);
+        // A hub lane's result (#356), recorded when its turn ended.
+        let verdicts = crate::lane_result::all(&self.db);
         let mut hidden_older_failing = 0usize;
         let mut hidden_older_done = 0usize;
         for t in &tasks {
@@ -964,10 +977,26 @@ impl Shared {
             if pr.starts_with("http://") || pr.starts_with("https://") {
                 val["pr_url"] = json!(pr);
             }
+            // #363: when the task's latest run started, null when it never
+            // ran. Unlike `updated` (a label poll rewrites it) this never
+            // moves, so the hub can tell a run of its own cycle from one that
+            // began before the lane was handed over.
+            val["run_started_at"] = json!(latest_by_key.get(&t.key).map(|r| r.started.as_str()));
             if matches!(t.status.as_str(), "waiting" | "done") {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
                 }
+                // #362: a proof lane says whether it proved anything on its
+                // last `VERDICT:` line. Null when it wrote none; the hub
+                // passes a proof lane only on `PASS`.
+                if crate::slots::is_proof_lane(&cfg, t) {
+                    let found = crate::lane_verdict::parse(&t.result_text);
+                    val["verdict"] = json!(found.as_ref().map(|(v, _)| v.as_str()));
+                    val["verdict_line"] = json!(found.map(|(_, line)| line));
+                }
+            }
+            if let Some(v) = verdicts.get(&t.key) {
+                val["lane_result"] = v.clone();
             }
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);
@@ -1006,6 +1035,19 @@ impl Shared {
                     why = reason;
                 }
             }
+            // A queued task whose providers are cooling (a quota with a stated
+            // reset, #361) says which and until when, also behind a class list.
+            if why.is_empty() || why.starts_with("waiting on ") {
+                if let Some(reason) =
+                    crate::scheduler::cooldown_wait_reason(&cfg, &self.db, &inflight, t, &clock)
+                {
+                    why = if why.is_empty() {
+                        reason
+                    } else {
+                        format!("{why}; {reason}")
+                    };
+                }
+            }
             if why.is_empty() {
                 if let Some(reason) =
                     crate::scheduler::slot_wait_reason(&cfg, &self.db, &inflight, t, &clock)
@@ -1016,12 +1058,33 @@ impl Shared {
             if why.is_empty() && !t.loop_flows_note.is_empty() {
                 why = t.loop_flows_note.clone();
             }
-            let (elapsed, elapsed_s) = match open {
-                Some(r) => (
+            let finished = matches!(bucket, status::Bucket::Done | status::Bucket::Failing);
+            let (elapsed, elapsed_s) = if let Some(r) = open {
+                (
                     Some(crate::dashboard::format_elapsed(&r.started)),
                     status::elapsed_secs(&r.started),
-                ),
-                None => (None, None),
+                )
+            } else if finished {
+                match last.and_then(|r| {
+                    let ended = r.ended.as_deref()?;
+                    status::run_elapsed_secs(&r.started, ended)
+                }) {
+                    Some(secs) => (Some(crate::dashboard::secs_human(secs as u64)), Some(secs)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            let (tokens, cost_usd) = if finished {
+                match last {
+                    Some(r) => match self.db.run_totals(r.id) {
+                        Ok((tok, cost)) => ((tok > 0).then_some(tok), cost),
+                        Err(_) => (None, None),
+                    },
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
             };
             let progress = open
                 .map(|r| {
@@ -1050,6 +1113,8 @@ impl Shared {
                     last_outcome: last.and_then(|r| r.outcome.clone()),
                     elapsed,
                     elapsed_s,
+                    tokens,
+                    cost_usd,
                     progress: if progress.is_empty() {
                         None
                     } else {
@@ -1062,6 +1127,20 @@ impl Shared {
                     stall_retries: t.stall_retries,
                 },
             );
+            let mut item = item;
+            if let Value::Object(extra) = crate::live_state::fields(
+                &self.db,
+                &cfg,
+                &t.status,
+                open.filter(|_| bucket == status::Bucket::Running),
+            ) {
+                for (k, v) in extra {
+                    item[k.as_str()] = v.clone();
+                    if let Some(row) = task_vals.last_mut() {
+                        row[k.as_str()] = v;
+                    }
+                }
+            }
             grouped.push(GroupRow {
                 bucket,
                 // Finished rows sort by when they finished.
@@ -1130,6 +1209,11 @@ impl Shared {
             "selfheal": crate::selfheal::status_json(self),
             "driver": cfg.driver_name(),
             "class_lists": cfg.class_lists_value(),
+            "held_slots": if cfg.cache.worktree_pool {
+                crate::poolslots::held_json(&cfg, &self.db, Timestamp::now())
+            } else {
+                json!([])
+            },
             "planner": cfg.planner.mode.as_str(),
             "review": cfg.review.enabled,
             "cache": cache,
@@ -1167,7 +1251,7 @@ async fn prepare_serve(
         }
     }
     crate::opencode_cfg::apply_ollama_keep_alive(&cfg);
-    crate::util::write_pid(&cfg)?;
+    crate::util::write_pid_for(&cfg, &shared.config_path)?;
     let _ = shared.db.register_owner(crate::owner::KIND_SERVE);
     if cfg.shadow.enabled {
         crate::shadow::validate_github_cli(&cfg.github.cli)?;
@@ -1472,18 +1556,50 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+/// Reload on SIGHUP, and also when the config file changes on disk (checked
+/// every few seconds), so an edit whose SIGHUP missed this daemon still lands (#425).
 async fn sighup_loop(shared: Arc<Shared>) {
-    let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
-        tracing::warn!("SIGHUP handler unavailable; continuing without SIGHUP reload");
-        std::future::pending::<()>().await;
-        return;
+    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(h) => Some(h),
+        Err(_) => {
+            tracing::warn!("SIGHUP handler unavailable; continuing without SIGHUP reload");
+            None
+        }
     };
-    while hup.recv().await.is_some() {
+    let mut seen = config_stamp(&shared.config_path);
+    let mut tick = tokio::time::interval(CONFIG_WATCH_EVERY);
+    loop {
+        let signalled = tokio::select! {
+            r = async {
+                match hup.as_mut() {
+                    Some(h) => h.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => r.is_some(),
+            _ = tick.tick() => false,
+        };
+        let now = config_stamp(&shared.config_path);
+        if !signalled && (now == seen || now.is_none()) {
+            continue;
+        }
+        seen = now;
+        let why = if signalled {
+            "SIGHUP"
+        } else {
+            "config file changed"
+        };
         match shared.reload() {
-            Ok(_) => tracing::info!("SIGHUP: config reloaded"),
-            Err(e) => tracing::error!("SIGHUP reload failed: {e:#}"),
+            Ok(_) => tracing::info!("{why}: config reloaded"),
+            Err(e) => tracing::error!("{why}: reload failed: {e:#}"),
         }
     }
+}
+
+const CONFIG_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn config_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 pub async fn doctor(config: &Config) -> (bool, Vec<VersionCheck>) {
@@ -2091,6 +2207,12 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         out.push('\n');
     }
     out.push_str(&format!("running: {running}\n"));
+    if let Some(held) = v.get("held_slots") {
+        for line in crate::poolslots::held_status_lines(held) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
     if let Some(line) = v
         .get("host")
         .and_then(|h| h.get("line"))
@@ -3805,5 +3927,196 @@ status_url = "http://127.0.0.1:1/status"
             verbose.contains(&format!("run_cache\t{r2}\tavoidable\tidle 1h5m > 1h")),
             "{verbose}"
         );
+    }
+
+    #[test]
+    fn status_finished_groups_include_elapsed_tokens_and_cost_with_null_for_missing() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let db = &shared.db;
+
+        // 1. Done task with two runs; latest run has 930s, 1150 tokens, $0.0123.
+        db.upsert_task("done-full", "/repo", None).unwrap();
+        let old_run = db.start_run("done-full", "claude", "sonnet").unwrap();
+        db.finish_run(old_run, "error", Some(1)).unwrap();
+        db.set_run_times(old_run, "2026-12-03T08:00:00Z", "2026-12-03T08:02:00Z")
+            .unwrap();
+        db.insert_usage(
+            old_run,
+            None,
+            "claude",
+            50,
+            10,
+            0,
+            0,
+            Some(0.50),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+
+        let latest_run = db.start_run("done-full", "claude", "opus").unwrap();
+        db.finish_run(latest_run, "success", Some(0)).unwrap();
+        db.set_run_times(latest_run, "2026-12-03T09:00:00Z", "2026-12-03T09:15:30Z")
+            .unwrap();
+        db.insert_usage(
+            latest_run,
+            None,
+            "claude",
+            100,
+            50,
+            900,
+            100,
+            Some(0.0123),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+        db.set_status("done-full", "done").unwrap();
+
+        // 2. Idle task (stored `waiting`) with tokens reported and no cost_usd.
+        db.upsert_task("idle-nocost", "/repo", None).unwrap();
+        let r_idle = db.start_run("idle-nocost", "agy", "gemini").unwrap();
+        db.finish_run(r_idle, "success", Some(0)).unwrap();
+        db.set_run_times(r_idle, "2026-12-03T10:00:00Z", "2026-12-03T10:01:00Z")
+            .unwrap();
+        db.insert_usage(r_idle, None, "agy", 200, 30, 500, 0, None, None, "{}")
+            .unwrap();
+        db.set_status("idle-nocost", "waiting").unwrap();
+
+        // 3. Failing task with usage.
+        db.upsert_task("fail-metrics", "/repo", None).unwrap();
+        let r_fail = db.start_run("fail-metrics", "claude", "opus").unwrap();
+        db.finish_run(r_fail, "error", Some(1)).unwrap();
+        db.set_run_times(r_fail, "2026-12-03T10:05:00Z", "2026-12-03T10:05:45Z")
+            .unwrap();
+        db.insert_usage(
+            r_fail,
+            None,
+            "claude",
+            40,
+            10,
+            0,
+            0,
+            Some(0.004),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+        db.set_status("fail-metrics", "failed").unwrap();
+
+        // 4. Finished task with a finished run but NO usage row: tokens/cost must be null, not 0.
+        db.upsert_task("needs-nousage", "/repo", None).unwrap();
+        let r_no_usage = db.start_run("needs-nousage", "claude", "opus").unwrap();
+        db.finish_run(r_no_usage, "stalled", None).unwrap();
+        db.set_run_times(r_no_usage, "2026-12-03T10:10:00Z", "2026-12-03T10:12:00Z")
+            .unwrap();
+        db.set_status("needs-nousage", "needs_attention").unwrap();
+
+        // 5. Finished task with no run at all: all metric fields are null.
+        db.upsert_task("done-norun", "/repo", None).unwrap();
+        db.set_status("done-norun", "done").unwrap();
+
+        // 6. Running and queued tasks (even with an earlier finished run): tokens/cost stay null.
+        db.upsert_task("running-1", "/repo", None).unwrap();
+        db.set_status("running-1", "running").unwrap();
+        db.start_run("running-1", "claude", "opus").unwrap();
+
+        db.upsert_task("queued-1", "/repo", None).unwrap();
+        let r_prev = db.start_run("queued-1", "claude", "opus").unwrap();
+        db.finish_run(r_prev, "error", Some(1)).unwrap();
+        db.set_run_times(r_prev, "2026-12-03T07:00:00Z", "2026-12-03T07:01:00Z")
+            .unwrap();
+        db.insert_usage(
+            r_prev,
+            None,
+            "claude",
+            10,
+            5,
+            0,
+            0,
+            Some(0.001),
+            Some("reported"),
+            "{}",
+        )
+        .unwrap();
+        db.set_status("queued-1", "queued").unwrap();
+
+        let v = shared.status_json();
+        let find_group = |bucket: &str, key: &str| {
+            v["groups"][bucket]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == key)
+                .unwrap_or_else(|| panic!("missing {key} in {bucket}: {v}"))
+                .clone()
+        };
+
+        let df = find_group("done", "done-full");
+        assert_eq!(df["elapsed_s"], 930);
+        assert_eq!(df["elapsed"], "15m 30s");
+        assert_eq!(df["tokens"], 1150);
+        assert!((df["cost_usd"].as_f64().unwrap() - 0.0123).abs() < 1e-9);
+
+        let idle = find_group("done", "idle-nocost");
+        assert_eq!(idle["elapsed_s"], 60);
+        assert_eq!(idle["elapsed"], "1m");
+        assert_eq!(idle["tokens"], 730);
+        assert!(idle["cost_usd"].is_null(), "{idle}");
+
+        let dnr = find_group("done", "done-norun");
+        assert!(dnr["elapsed"].is_null(), "{dnr}");
+        assert!(dnr["elapsed_s"].is_null(), "{dnr}");
+        assert!(dnr["tokens"].is_null(), "{dnr}");
+        assert!(dnr["cost_usd"].is_null(), "{dnr}");
+
+        let fm = find_group("failing", "fail-metrics");
+        assert_eq!(fm["elapsed_s"], 45);
+        assert_eq!(fm["elapsed"], "45s");
+        assert_eq!(fm["tokens"], 50);
+        assert!((fm["cost_usd"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+
+        let nnu = find_group("failing", "needs-nousage");
+        assert_eq!(nnu["elapsed_s"], 120);
+        assert_eq!(nnu["elapsed"], "2m");
+        assert!(nnu["tokens"].is_null(), "{nnu}");
+        assert!(nnu["cost_usd"].is_null(), "{nnu}");
+
+        let run = find_group("running", "running-1");
+        assert!(run["elapsed_s"].is_number(), "{run}");
+        assert!(run["tokens"].is_null(), "{run}");
+        assert!(run["cost_usd"].is_null(), "{run}");
+
+        let q = find_group("waiting", "queued-1");
+        assert!(q["elapsed"].is_null(), "{q}");
+        assert!(q["elapsed_s"].is_null(), "{q}");
+        assert!(q["tokens"].is_null(), "{q}");
+        assert!(q["cost_usd"].is_null(), "{q}");
+
+        // `/status` keeps `tasks[]` slim (no tokens/cost_usd/elapsed_s added there).
+        for t in v["tasks"].as_array().unwrap() {
+            assert!(t.get("tokens").is_none(), "{t}");
+            assert!(t.get("cost_usd").is_none(), "{t}");
+            assert!(t.get("elapsed_s").is_none(), "{t}");
+        }
+        // #363: `tasks[].run_started_at` is the start of the latest run (not
+        // an earlier one), null for a task that never ran.
+        let row = |key: &str| {
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["key"] == key)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row("done-full")["run_started_at"], "2026-12-03T09:00:00Z");
+        assert!(row("done-norun")["run_started_at"].is_null());
+        // Queued again after a run: that run's start, which the hub reads as
+        // older than any lane handed over since.
+        assert!(row("queued-1")["run_started_at"].is_string());
+        std::mem::forget(dir);
     }
 }

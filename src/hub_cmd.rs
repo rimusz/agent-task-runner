@@ -255,7 +255,7 @@ cli = "/bin/true"
 [[repo]]
 name = "nixer-app"
 path = "{}"
-github = "NixerTechnologies/nixer-app"
+github = "ExampleOrg/nixer-app"
 "#,
             dir.display()
         ))
@@ -269,20 +269,20 @@ github = "NixerTechnologies/nixer-app"
         let db = Db::open(&dir.path().join("s.db")).unwrap();
 
         assert_eq!(
-            parse_target(&cfg, &db, "NixerTechnologies/nixer-app#350", None).unwrap(),
-            ("NixerTechnologies/nixer-app".into(), 350)
+            parse_target(&cfg, &db, "ExampleOrg/nixer-app#350", None).unwrap(),
+            ("ExampleOrg/nixer-app".into(), 350)
         );
         assert_eq!(
             parse_target(&cfg, &db, "nixer-app#350", None).unwrap(),
-            ("NixerTechnologies/nixer-app".into(), 350)
+            ("ExampleOrg/nixer-app".into(), 350)
         );
         assert_eq!(
-            parse_target(&cfg, &db, "NixerTechnologies/nixer-app", Some(350)).unwrap(),
-            ("NixerTechnologies/nixer-app".into(), 350)
+            parse_target(&cfg, &db, "ExampleOrg/nixer-app", Some(350)).unwrap(),
+            ("ExampleOrg/nixer-app".into(), 350)
         );
         assert_eq!(
             parse_target(&cfg, &db, "nixer-app", Some(350)).unwrap(),
-            ("NixerTechnologies/nixer-app".into(), 350)
+            ("ExampleOrg/nixer-app".into(), 350)
         );
         assert!(parse_target(&cfg, &db, "nixer-app#350", Some(350)).is_err());
         assert!(parse_target(&cfg, &db, "unknown#350", None).is_err());
@@ -302,7 +302,7 @@ github = "NixerTechnologies/nixer-app"
         );
 
         let open_lane = HubLane {
-            repo: "NixerTechnologies/nixer-app".into(),
+            repo: "ExampleOrg/nixer-app".into(),
             issue: 350,
             lane: "ios".into(),
             intake: "atr:test".into(),
@@ -315,19 +315,19 @@ github = "NixerTechnologies/nixer-app"
             ..HubLane::default()
         };
         let done_lane = HubLane {
-            repo: "NixerTechnologies/nixer-app".into(),
+            repo: "ExampleOrg/nixer-app".into(),
             issue: 349,
             lane: String::new(),
             intake: "atr:code".into(),
             kind: "coding".into(),
-            worker: "mini".into(),
-            label: "atr:mini".into(),
+            worker: "mhost".into(),
+            label: "atr:mhost".into(),
             state: "passed".into(),
             ..HubLane::default()
         };
-        db.hub_replace_issue("NixerTechnologies/nixer-app", 350, &[open_lane])
+        db.hub_replace_issue("ExampleOrg/nixer-app", 350, &[open_lane])
             .unwrap();
-        db.hub_replace_issue("NixerTechnologies/nixer-app", 349, &[done_lane])
+        db.hub_replace_issue("ExampleOrg/nixer-app", 349, &[done_lane])
             .unwrap();
 
         let open = cycles(&db, false).unwrap();
@@ -335,10 +335,7 @@ github = "NixerTechnologies/nixer-app"
         assert_eq!(open[0]["issue"], 350);
         assert_eq!(open[0]["open"], true);
         let text = cycles_text(&open, false);
-        assert!(
-            text.contains("NixerTechnologies/nixer-app#350 [open]"),
-            "{text}"
-        );
+        assert!(text.contains("ExampleOrg/nixer-app#350 [open]"), "{text}");
         assert!(text.contains("sha=abcdef1"), "{text}");
         assert!(text.contains("ios -> m1: assigned"), "{text}");
         assert!(!text.contains("#349"), "{text}");
@@ -348,18 +345,16 @@ github = "NixerTechnologies/nixer-app"
 
         let out = reset(&cfg, &db, "nixer-app#350", None, Some("stuck on m1")).unwrap();
         assert!(
-            out.contains("closed hub cycle NixerTechnologies/nixer-app#350"),
+            out.contains("closed hub cycle ExampleOrg/nixer-app#350"),
             "{out}"
         );
         assert!(cycles(&db, false).unwrap().is_empty());
-        let events = db
-            .hub_events_for("NixerTechnologies/nixer-app", 350)
-            .unwrap();
+        let events = db.hub_events_for("ExampleOrg/nixer-app", 350).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "cycle_reset");
         assert_eq!(events[0].detail, "stuck on m1");
 
-        let again = reset(&cfg, &db, "NixerTechnologies/nixer-app#350", None, None).unwrap();
+        let again = reset(&cfg, &db, "ExampleOrg/nixer-app#350", None, None).unwrap();
         assert!(again.contains("no hub cycle found"), "{again}");
     }
 }

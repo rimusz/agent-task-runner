@@ -27,8 +27,8 @@ async fn harness(grok: &str, claude_on: bool, list: &[&str]) -> Harness {
         cfg.telegram.assistant.enabled = true;
         cfg.telegram.assistant.timeout = Duration::from_secs(60);
         cfg.telegram.assistant.providers = list.iter().map(|s| s.to_string()).collect();
-        // Harness defaults are a 2s heartbeat and an 8s run cap. Under a full
-        // verify those fire while the fake CLI is still the running task, so
+        // The harness heartbeat is 2s. Under a full verify it fires while
+        // the fake CLI is still the running task, so
         // the 12s wait panics with last=running (or the provider is degraded
         // and the next pick finds nobody).
         for p in &mut cfg.providers {
@@ -108,7 +108,7 @@ async fn waits_while_listed_providers_are_only_cooling() {
     let h = harness("success", true, &["grok"]).await;
     cool(&h, "grok");
     ask(&h);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.wait_scheduler_pass("tg42").await;
     let task = h.shared.db.get_task("tg42").unwrap().unwrap();
     assert_eq!(task.status, "queued");
     assert!(run_providers(&h).is_empty());

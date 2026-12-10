@@ -834,8 +834,8 @@ mod tests {
 
     #[test]
     fn home_path_uses_tilde() {
-        let home = Path::new("/Users/rimas");
-        let home_os = OsStr::new("/Users/rimas");
+        let home = Path::new("/Users/me");
+        let home_os = OsStr::new("/Users/me");
         assert_eq!(shorten_home_path(home, Some(home_os)), "~");
         assert_eq!(
             shorten_home_path(&home.join("Projects/github/rimusz"), Some(home_os)),
@@ -846,8 +846,8 @@ mod tests {
             "/opt/src"
         );
         assert_eq!(
-            shorten_home_path(Path::new("/Users/rimas/x"), None),
-            "/Users/rimas/x"
+            shorten_home_path(Path::new("/Users/me/x"), None),
+            "/Users/me/x"
         );
         assert_eq!(truncate_middle_end("abcdefghij", 6), "…fghij");
         assert_eq!(truncate_middle_end("short", 12), "short");

@@ -24,68 +24,86 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
 
-/// Task keys a chat `/drain --cancel` asked this worker to stop.
-struct CancelItem {
-    worker: String,
-    key: String,
-    /// Included in a reply at least once. Dropped once it is no longer running.
-    sent: bool,
-}
+/// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that
+/// worker to stop. The row is `(worker, 0, CANCEL_NOTE, task key)`, so the
+/// request survives a hub restart and needs no schema change.
+const CANCEL_NOTE: &str = "worker_cancel";
 
-static CANCEL_QUEUE: Mutex<Vec<CancelItem>> = Mutex::new(Vec::new());
-
-/// Remember task keys to cancel on `worker`. The next report reply lists them
-/// until a later heartbeat no longer has them in `running`.
-pub(crate) fn queue_worker_cancels(worker: &str, keys: &[String]) {
-    let mut q = CANCEL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    for key in keys {
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
+/// Remember task keys to cancel on `worker`. Every report reply to that
+/// worker lists them until the worker acks the cancel (`Report::cancelled`)
+/// or reports the task over (a `finish` or `fail` event).
+pub(crate) fn queue_worker_cancels(db: &crate::db::Db, worker: &str, keys: &[String]) {
+    for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+        if let Err(e) = db.hub_note(worker, 0, CANCEL_NOTE, key) {
+            tracing::warn!(worker, task = key, "hub: cancel not queued: {e:#}");
         }
-        if q.iter().any(|i| i.worker == worker && i.key == key) {
-            continue;
-        }
-        q.push(CancelItem {
-            worker: worker.to_string(),
-            key: key.to_string(),
-            sent: false,
-        });
     }
 }
 
-/// Keys to put on this worker's report reply. A key already sent leaves the
-/// queue when `running` no longer names it.
-fn cancels_for_reply(worker: &str, running: &[String]) -> Vec<String> {
-    let mut q = CANCEL_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.retain(|i| !(i.worker == worker && i.sent && !running.iter().any(|r| r == &i.key)));
-    let mut out = Vec::new();
-    for i in q.iter_mut().filter(|i| i.worker == worker) {
-        out.push(i.key.clone());
-        i.sent = true;
-    }
-    out
+/// Keys still waiting for `worker` to stop them, oldest first.
+pub(crate) fn pending_worker_cancels(db: &crate::db::Db, worker: &str) -> Vec<String> {
+    let mut keys = db.hub_notes_of(worker, 0, CANCEL_NOTE).unwrap_or_default();
+    keys.reverse();
+    keys
 }
 
-fn apply_hub_cancel(shared: &Shared, reply: &Value) {
+/// Forget the cancels this report settles: the keys the worker acked, and
+/// tasks it reports over. Then list what is still to cancel.
+fn cancels_for_reply(db: &crate::db::Db, worker: &str, report: &Report) -> Vec<String> {
+    let done = report.cancelled.iter().map(String::as_str).chain(
+        report
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind.as_str(), "finish" | "fail"))
+            .map(|e| e.task.as_str()),
+    );
+    for key in done.map(str::trim).filter(|k| !k.is_empty()) {
+        let _ = db.hub_note_forget(worker, 0, CANCEL_NOTE, key);
+    }
+    pending_worker_cancels(db, worker)
+}
+
+/// Stop one task the hub asked this host to cancel. True when nothing is
+/// left to do: the task was stopped, is not known here, or already rests (a
+/// task that finished meanwhile keeps its result). False on an error, so
+/// the cancel is not acked and the hub asks again.
+pub(crate) fn cancel_for_hub(shared: &Shared, key: &str) -> bool {
+    match shared.db.get_task(key) {
+        Ok(None) => true,
+        Ok(Some(t)) if crate::db::is_resting_status(&t.status) => true,
+        Ok(Some(_)) => match shared.cancel(key, true) {
+            Ok(()) => {
+                tracing::info!(task = key, "hub asked this worker to cancel the task");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(task = key, "hub cancel: {e:#}");
+                false
+            }
+        },
+        Err(e) => {
+            tracing::warn!(task = key, "hub cancel: {e:#}");
+            false
+        }
+    }
+}
+
+/// Apply the `cancel` list of a hub reply. Returns the keys to ack.
+fn apply_hub_cancel(shared: &Shared, reply: &Value) -> Vec<String> {
     let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
-        return;
+        return Vec::new();
     };
-    for key in keys {
-        let Some(key) = key.as_str().map(str::trim).filter(|k| !k.is_empty()) else {
-            continue;
-        };
-        match shared.cancel(key, true) {
-            Ok(()) => tracing::info!(task = key, "hub asked this worker to cancel the task"),
-            Err(e) => tracing::warn!(task = key, "hub cancel: {e:#}"),
-        }
-    }
+    keys.iter()
+        .filter_map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
+        .filter(|k| cancel_for_hub(shared, k))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The hub route workers POST to.
@@ -104,6 +122,8 @@ const MAX_QUEUED_EVENTS: usize = 100;
 /// Running task keys carried by one heartbeat.
 const MAX_RUNNING_KEYS: usize = 50;
 const MAX_KEY_BYTES: usize = 200;
+/// Longest atr version text kept from another host.
+const MAX_VERSION_BYTES: usize = 40;
 /// `meta` key: the worker's last delivery state, for `atr doctor`.
 const META_STATE: &str = "hub_report_state";
 
@@ -126,7 +146,7 @@ pub const KINDS: [&str; 4] = ["queue", "start", "finish", "fail"];
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawHubReport {
     /// Base URL of the hub's HTTP listener, for example
-    /// `https://mini.example.ts.net` or `http://127.0.0.1:7421`.
+    /// `https://mhost.example.ts.net` or `http://127.0.0.1:7421`.
     #[serde(default)]
     pub hub_url: String,
     /// This host's `[[worker]]` name in the hub's config.
@@ -259,6 +279,10 @@ pub struct Report {
     pub heartbeat: Beat,
     #[serde(default)]
     pub events: Vec<TaskEvent>,
+    /// Task keys from the hub's `cancel` list this worker has dealt with
+    /// (stopped, unknown or already over). The hub stops asking for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<String>,
 }
 
 /// What the worker says about itself in every report.
@@ -267,6 +291,9 @@ pub struct Beat {
     /// Task keys with a live run.
     #[serde(default)]
     pub running: Vec<String>,
+    /// `live_state` and `last_output_age_secs` of each running task (#331).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<LiveRun>,
     #[serde(default)]
     pub queued: u64,
     #[serde(default)]
@@ -276,6 +303,14 @@ pub struct Beat {
     /// The worker's `/status` `host.slots` object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRun {
+    pub task: String,
+    pub live_state: String,
+    #[serde(default)]
+    pub last_output_age_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +328,23 @@ pub struct TaskEvent {
     /// Worker clock, RFC 3339.
     #[serde(default)]
     pub at: String,
+    /// On the `finish` of a proof lane (#362): its `VERDICT:` word (`PASS`,
+    /// `FAIL`, `FLAKY`, `NOT PROVEN`), or `none` when it wrote no verdict
+    /// line. Empty for everything else. For the hub's log only: the lane's
+    /// outcome still comes from `/status`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verdict: String,
+}
+
+/// The verdict a `finish` report carries for `key` (#362), see
+/// [`TaskEvent::verdict`].
+pub fn finish_verdict(cfg: &Config, task: &crate::db::Task) -> String {
+    if !crate::slots::is_proof_lane(cfg, task) {
+        return String::new();
+    }
+    crate::lane_verdict::parse(&task.result_text)
+        .map(|(v, _)| v.as_str().to_string())
+        .unwrap_or_else(|| "none".into())
 }
 
 // ------------------------------------------------- worker: what changed
@@ -378,6 +430,7 @@ pub fn diff(
                     repo: clip(&row.repo),
                     issue: row.issue,
                     at: now.to_string(),
+                    verdict: String::new(),
                 });
             }
         }
@@ -407,6 +460,11 @@ pub struct Reporter {
     /// What the hub last said about draining this worker; `None` = it never
     /// said (no answer yet, or a hub older than #242).
     drain: Option<bool>,
+    /// The atr version the hub last answered with (#418); empty = none yet.
+    hub_version: String,
+    /// Hub cancels dealt with and not yet acked (`Report::cancelled`). They
+    /// stay until a report carrying them is delivered.
+    cancel_acks: Vec<String>,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -457,6 +515,12 @@ impl Reporter {
             &now,
         );
         self.prev = Some(next);
+        let mut events = events;
+        for e in events.iter_mut().filter(|e| e.kind == "finish") {
+            if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+                e.verdict = finish_verdict(cfg, &t);
+            }
+        }
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
@@ -489,6 +553,7 @@ impl Reporter {
             boot: !self.booted,
             heartbeat: beat(shared, cfg, &rows),
             events: self.queue.clone(),
+            cancelled: self.cancel_acks.clone(),
         })
     }
 
@@ -502,7 +567,10 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
-                apply_hub_cancel(shared, reply);
+                // The acks went out with this report; the hub forgot them
+                // before it answered, so new ones only come from this reply.
+                self.cancel_acks = apply_hub_cancel(shared, reply);
+                self.hub_version = hub_version_of(reply);
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -538,6 +606,7 @@ impl Reporter {
             failures: self.failures,
             pending_events: self.queue.len(),
             drain: self.drain,
+            hub_version: self.hub_version.clone(),
         };
         // In the state db, not in memory: `atr status` and `atr doctor` are
         // other processes and must see the same delivery state as `/status`.
@@ -545,6 +614,16 @@ impl Reporter {
             let _ = shared.db.meta_set(META_STATE, &text);
         }
     }
+}
+
+/// The hub's `hub_version` from a report reply, cleaned like any text from
+/// another host. Empty when the hub does not send one.
+fn hub_version_of(reply: &Value) -> String {
+    let v = reply
+        .get("hub_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    crate::util::truncate_utf8(&clean(v), MAX_VERSION_BYTES).to_string()
 }
 
 fn describe(t: &Target) -> String {
@@ -576,9 +655,27 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
     let slots = crate::slots::live_counts(cfg, &shared.db, running.iter().map(String::as_str))
         .to_json(&cfg.host);
     running.truncate(MAX_RUNNING_KEYS);
+    let live = running
+        .iter()
+        .filter_map(|k| {
+            let run = shared
+                .db
+                .open_run_for_task(k)
+                .ok()
+                .flatten()
+                .and_then(|id| shared.db.run_by_id(id).ok().flatten())?;
+            let f = crate::live_state::fields(&shared.db, cfg, "running", Some(&run));
+            Some(LiveRun {
+                task: k.clone(),
+                live_state: f["live_state"].as_str()?.to_string(),
+                last_output_age_secs: f["last_output_age_secs"].as_u64(),
+            })
+        })
+        .collect();
     let count = |s: &str| rows.iter().filter(|r| r.status == s).count() as u64;
     Beat {
         running,
+        live,
         queued: count("queued"),
         held: count("held"),
         intake_paused: shared.intake_paused.load(Ordering::Relaxed),
@@ -690,6 +787,17 @@ pub struct Link {
     /// hub's config). `None` = the hub never said.
     #[serde(default)]
     pub drain: Option<bool>,
+    /// The atr version the hub last answered with (#418). Empty = the hub
+    /// has not answered yet, or it sends no version.
+    #[serde(default)]
+    pub hub_version: String,
+}
+
+impl Link {
+    /// How this atr stands against the hub's version, when both are known.
+    pub fn skew(&self) -> Option<crate::hub::dash::Skew> {
+        crate::hub::dash::version_skew(crate::VERSION, &self.hub_version)
+    }
 }
 
 /// How this host's reports to its hub are going, from the state db (the
@@ -782,6 +890,11 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     for k in &mut beat.running {
         *k = clean(k);
     }
+    beat.live.truncate(MAX_RUNNING_KEYS);
+    for l in &mut beat.live {
+        l.task = clean(&l.task);
+        l.live_state = clean(&l.live_state);
+    }
     // `slots` is the worker's own JSON: keep it only when it is small.
     if beat
         .slots
@@ -795,7 +908,7 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     let row = HubHeartbeat {
         worker: worker.name.clone(),
         at: now.clone(),
-        version: crate::util::truncate_utf8(&clean(&report.version), 40).to_string(),
+        version: crate::util::truncate_utf8(&clean(&report.version), MAX_VERSION_BYTES).to_string(),
         interval_secs: report.interval_secs.min(MAX_INTERVAL.as_secs()) as i64,
         running: beat.running.len() as i64,
         queued: beat.queued.min(1_000_000) as i64,
@@ -811,12 +924,23 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
         return refuse(500, "the hub could not store the report");
     }
     for e in &events {
-        tracing::info!(
-            worker = %worker.name,
-            kind = %e.kind,
-            task = %clean(&e.task),
-            "hub: worker report"
-        );
+        let verdict = crate::util::truncate_utf8(&clean(&e.verdict), 20).to_string();
+        if verdict.is_empty() {
+            tracing::info!(
+                worker = %worker.name,
+                kind = %e.kind,
+                task = %clean(&e.task),
+                "hub: worker report"
+            );
+        } else {
+            tracing::info!(
+                worker = %worker.name,
+                kind = %e.kind,
+                task = %clean(&e.task),
+                verdict = %verdict,
+                "hub: worker report"
+            );
+        }
     }
     let poll = !events.is_empty() || report.boot;
     if poll {
@@ -841,7 +965,7 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             // So the worker's own page can say it is draining (#242).
             // `hold` is the operator hold; a window does not clear it.
             "drain": worker.held(),
-            "cancel": cancels_for_reply(&worker.name, &beat.running),
+            "cancel": cancels_for_reply(&shared.db, &worker.name, &report),
         }),
     }
 }
@@ -955,6 +1079,8 @@ pub fn worker_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
         "failures": link.failures,
         "pending_events": link.pending_events,
         "drain": link.drain,
+        "hub_version": link.hub_version,
+        "version_skew": link.skew().map(|k| k.word()),
     }))
 }
 
@@ -971,19 +1097,35 @@ pub fn status_lines(v: &Value) -> Vec<String> {
                 None => "nothing sent yet".to_string(),
             }
         };
+        let mut hub = String::new();
+        if !s("hub_version").is_empty() {
+            hub = format!("; hub atr {}", short_version(s("hub_version")));
+            if !s("version_skew").is_empty() {
+                hub.push_str(&format!(" (this atr is {})", s("version_skew")));
+            }
+        }
         out.push(format!(
-            "hub report: as {} to {} — {state}",
+            "hub report: as {} to {} — {state}{hub}",
             s("worker"),
             s("target")
         ));
     }
     if let Some(list) = v.get("hub_heartbeats").and_then(|x| x.as_array()) {
         if !list.is_empty() {
+            let own = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
             let parts: Vec<String> = list
                 .iter()
                 .map(|h| {
+                    let version = h.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                    let mut atr = String::new();
+                    if !version.is_empty() {
+                        atr = format!(", atr {}", short_version(version));
+                        if let Some(k) = crate::hub::dash::version_skew(version, own) {
+                            atr.push_str(&format!(" ({})", k.of_hub()));
+                        }
+                    }
                     format!(
-                        "{} {}",
+                        "{} {}{atr}",
                         h.get("worker").and_then(|x| x.as_str()).unwrap_or("?"),
                         heartbeat_text(Some(h))
                     )
@@ -995,10 +1137,46 @@ pub fn status_lines(v: &Value) -> Vec<String> {
     out
 }
 
+/// `0.1.80` from `0.1.80 (abc1234)`: the release, without the git sha.
+fn short_version(v: &str) -> &str {
+    v.split_whitespace().next().unwrap_or("")
+}
+
 // --------------------------------------------------------------- doctor
 
 /// One `atr doctor` finding: `(name, ok, detail, hint)`.
 pub type Finding = (String, bool, String, Option<String>);
+
+/// Worker side (#418): does this atr run the hub's version? `None` until the
+/// hub has answered with one (a hub older than the field sends none).
+fn hub_version_finding(link: &Link, own: &str) -> Option<Finding> {
+    let hub = link.hub_version.trim();
+    if hub.is_empty() {
+        return None;
+    }
+    let (own_s, hub_s) = (short_version(own), short_version(hub));
+    Some(match crate::hub::dash::version_skew(own, hub) {
+        None => (
+            "hub version".to_string(),
+            true,
+            format!("this atr {own_s}, hub atr {hub_s}"),
+            None,
+        ),
+        Some(k) => (
+            "hub version".to_string(),
+            false,
+            format!("this atr {own_s} is {} (atr {hub_s})", k.of_hub()),
+            Some(match k {
+                crate::hub::dash::Skew::Behind => {
+                    format!("run `atr upgrade {hub_s}` on this host when it is idle")
+                }
+                crate::hub::dash::Skew::Ahead => {
+                    format!("upgrade the hub's host to atr {own_s}, or run the hub's version here")
+                }
+            }),
+        ),
+    })
+}
 
 /// Worker side: is the last report through? Hub side: is a worker that has
 /// reported before now late? Reads only the config and the state db.
@@ -1034,10 +1212,12 @@ pub fn doctor_findings(cfg: &Config, db: &crate::db::Db, now: Timestamp) -> Vec<
                 Some("reports are sent by a running `atr serve` (role worker or both); is the service up?".into()),
             ));
         }
+        if let Some(f) = hub_version_finding(&link, crate::VERSION) {
+            out.push(f);
+        }
     }
     if cfg.hub.enabled {
         let beats = db.hub_heartbeats().unwrap_or_default();
-        let hm = cfg.display_timezone.now_local_hm();
         for w in cfg.workers.iter().filter(|w| w.enabled) {
             let Some(h) = beats.iter().find(|h| h.worker == w.name) else {
                 continue;
@@ -1051,7 +1231,9 @@ pub fn doctor_findings(cfg: &Config, db: &crate::db::Db, now: Timestamp) -> Vec<
             // purpose; a worker silent for a day has had reporting turned off.
             let (ok, detail) = if !late {
                 (true, text)
-            } else if !w.in_window(hm) {
+            } else if w.weekend_off(now) {
+                (true, format!("{text} (weekend off)"))
+            } else if !w.in_window(w.zone_hm(now, &cfg.display_timezone)) {
                 (true, format!("{text} (outside its daytime window)"))
             } else if age > QUIET_AFTER_SECS {
                 (true, format!("{text} (no longer reporting)"))

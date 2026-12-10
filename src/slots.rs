@@ -18,8 +18,12 @@
 //!    writes a tree), even when it also has a research label.
 //! 4. **Research** — label `research` or `atr:research`, a check-only scratch
 //!    task, output `text` / `triage` / `issue_comment`, or workspace `none`.
-//! 5. **Coding** — label `atr:code`, or any other git/dir task (reviews and
-//!    unlabelled coding work).
+//! 5. **Coding** — label `atr:code`, or any other git/dir task (unlabelled
+//!    coding work).
+//!
+//! A hub review lane (`<key>-review-cli|agy` with its `atr:review-*` label,
+//! #356) is research before any of these: it reads and answers, whatever
+//! class label the pull request carries.
 //!
 //! A research task that builds (step 3) or runs tests (step 2) is coding or
 //! testing. Research does not count against `max_total`. `max_total` is only
@@ -102,6 +106,11 @@ pub fn classify(cfg: &Config, task: &Task) -> TaskSlot {
     if exempt(task) {
         return TaskSlot::Exempt;
     }
+    // A review lane is a read-only answer (#356), whatever class label the
+    // pull request carries.
+    if is_review_lane(task) {
+        return TaskSlot::Research;
+    }
     if is_testing(cfg, task) {
         return TaskSlot::Testing;
     }
@@ -122,7 +131,14 @@ fn exempt(task: &Task) -> bool {
 }
 
 pub(crate) fn is_proof_lane(cfg: &Config, task: &Task) -> bool {
-    !exempt(task) && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
+    !exempt(task)
+        && !is_review_lane(task)
+        && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
+}
+
+/// A hub review lane task (`<key>-review-cli` / `-review-agy`, #356).
+pub(crate) fn is_review_lane(task: &Task) -> bool {
+    crate::hub_config::review_lane_of_task(&task.key, &task.labels).is_some()
 }
 
 fn is_testing(cfg: &Config, task: &Task) -> bool {
@@ -466,7 +482,7 @@ pub fn reserve_kind(room: &mut SlotRoom, kind: &str) {
             sub(&mut room.testing);
             sub(&mut room.total);
         }
-        "research" => sub(&mut room.research),
+        "research" | "review" => sub(&mut room.research),
         _ => {
             sub(&mut room.coding);
             sub(&mut room.total);
@@ -569,6 +585,27 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    #[test]
+    fn a_review_lane_is_research_even_on_a_pull_request_labelled_for_proof() {
+        let cfg = cfg();
+        let t = Task {
+            key: "nixer-app-5-review-agy".into(),
+            labels: "atr:review-agy,atr:test".into(),
+            output_kind: "text".into(),
+            ..Task::default()
+        };
+        assert!(is_review_lane(&t));
+        assert!(!is_proof_lane(&cfg, &t));
+        assert_eq!(classify(&cfg, &t), TaskSlot::Research);
+        // Without the lane label it is what its labels say, as before.
+        let plain = Task {
+            labels: "atr:test".into(),
+            ..t
+        };
+        assert!(!is_review_lane(&plain));
+        assert_eq!(classify(&cfg, &plain), TaskSlot::Testing);
+    }
+
     fn host(total: u32, testing: u32, coding: u32, research: u32) -> HostConfig {
         HostConfig {
             max_total: total,
@@ -610,7 +647,7 @@ kind = "claude"
             TaskSlot::Testing
         );
         assert_eq!(
-            classify(&cfg, &task("mini-ab12cd34-ios", "", "reply", "git", false)),
+            classify(&cfg, &task("mhost-ab12cd34-ios", "", "reply", "git", false)),
             TaskSlot::Testing
         );
         assert_eq!(

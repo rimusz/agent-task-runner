@@ -10,7 +10,10 @@ use std::time::Duration;
 
 pub const LANES: [&str; 2] = ["ios", "android"];
 /// Task classes; also the non-repo keys of `[hub.allowed_workers]`.
-pub const CLASSES: [&str; 3] = ["coding", "proof", "research"];
+pub const CLASSES: [&str; 4] = ["coding", "proof", "research", "review"];
+/// The two lanes of a review cycle (#356): a read-only CLI review and a
+/// read-only agy review of the same pull request head.
+pub const REVIEW_LANES: [&str; 2] = ["review-cli", "review-agy"];
 pub const DEFAULT_INTAKE_LABEL: &str = "atr:go";
 const DEFAULT_WINDOW: &str = "08:00-20:00";
 
@@ -65,6 +68,18 @@ pub struct RawHub {
     /// Added on a research claim. Empty = do not add one.
     #[serde(default)]
     pub research_class_label: String,
+    /// Intake labels whose pull requests get a read-only CLI review and a
+    /// read-only agy review (#356). Empty (the default) = no review kind.
+    #[serde(default)]
+    pub review_labels: Vec<String>,
+    /// Added on a review claim. Empty = do not add one.
+    #[serde(default)]
+    pub review_class_label: String,
+    /// GitHub login of a pull request author -> the Tincan agent that gets
+    /// the end-wake of a review cycle on that author's pull request (#356).
+    /// An author not listed gets `notify_agent`.
+    #[serde(default)]
+    pub author_agents: BTreeMap<String, String>,
     /// `[[repo]]` names the hub watches for intake. Empty = every enabled
     /// `[[repo]]` that has a GitHub slug.
     #[serde(default)]
@@ -270,15 +285,17 @@ impl TaskCosts {
         match kind {
             IntakeKind::Coding => self.coding,
             IntakeKind::Proof => self.proof,
-            IntakeKind::Research => self.research,
+            // A review is a read-only agent turn: as light as research.
+            IntakeKind::Research | IntakeKind::Review => self.research,
         }
     }
 
-    /// Cost of a hub lane kind string (`coding`, `proof`, `research`).
+    /// Cost of a hub lane kind string (`coding`, `proof`, `research`,
+    /// `review`).
     pub fn for_lane_kind(&self, kind: &str) -> TaskCost {
         match kind {
             "proof" => self.proof,
-            "research" => self.research,
+            "research" | "review" => self.research,
             _ => self.coding,
         }
     }
@@ -303,6 +320,9 @@ impl Default for RawHub {
             proof_class_label: String::new(),
             coding_class_label: String::new(),
             research_class_label: String::new(),
+            review_labels: Vec::new(),
+            review_class_label: String::new(),
+            author_agents: BTreeMap::new(),
             repos: Vec::new(),
             poll_interval: default_poll(),
             status_poll_interval: default_status_poll(),
@@ -371,6 +391,9 @@ pub enum IntakeKind {
     Proof,
     Coding,
     Research,
+    /// A pull request review: one read-only CLI lane and one read-only agy
+    /// lane (`REVIEW_LANES`), light slots (#356).
+    Review,
 }
 
 #[derive(Debug, Clone)]
@@ -388,6 +411,12 @@ pub struct HubConfig {
     pub coding_class_label: String,
     /// Class label added when claiming a research issue. Empty = off.
     pub research_class_label: String,
+    /// Intake labels of the review kind (#356). Empty = off.
+    pub review_labels: Vec<String>,
+    /// Class label added when claiming a review. Empty = off.
+    pub review_class_label: String,
+    /// Lowercase GitHub login -> Tincan agent for a review's end-wake.
+    pub author_agents: BTreeMap<String, String>,
     pub repos: Vec<String>,
     pub poll_interval: Duration,
     pub status_poll_interval: Duration,
@@ -423,6 +452,9 @@ impl Default for HubConfig {
             proof_class_label: String::new(),
             coding_class_label: String::new(),
             research_class_label: String::new(),
+            review_labels: Vec::new(),
+            review_class_label: String::new(),
+            author_agents: BTreeMap::new(),
             repos: Vec::new(),
             poll_interval: Duration::from_secs(60),
             status_poll_interval: Duration::from_secs(120),
@@ -442,10 +474,12 @@ impl Default for HubConfig {
 }
 
 impl HubConfig {
-    /// Research, then coding, when the label is listed there. Every other
-    /// intake label is proof.
+    /// Review, research, then coding, when the label is listed there. Every
+    /// other intake label is proof.
     pub fn kind_of(&self, label: &str) -> IntakeKind {
-        if self.research_labels.iter().any(|l| l == label) {
+        if self.review_labels.iter().any(|l| l == label) {
+            IntakeKind::Review
+        } else if self.research_labels.iter().any(|l| l == label) {
             IntakeKind::Research
         } else if self.coding_labels.iter().any(|l| l == label) {
             IntakeKind::Coding
@@ -461,7 +495,7 @@ impl HubConfig {
     }
 
     /// Worker names allowed for `repo` (GitHub slug) and class `kind`
-    /// (`coding`/`proof`/`research`). `None` = every worker. A worker must be
+    /// (`coding`/`proof`/`research`/`review`). `None` = every worker. A worker must be
     /// in both lists when both are set.
     pub fn allowed_for(&self, repo: &str, kind: &str) -> Option<Vec<String>> {
         let by_repo = self.allowed_workers.get(&repo.trim().to_ascii_lowercase());
@@ -732,8 +766,10 @@ pub fn parse_window(raw: &str) -> Result<(u32, u32)> {
     Ok((s, e))
 }
 
-/// `atr:<name>:ios` / `atr:<name>:android` -> the lane. Anything else (a plain
-/// `atr:<name>`, or a label outside the `atr:` scheme) is not a lane label.
+/// `atr:<name>:ios` / `atr:<name>:android` (and the review lanes
+/// `atr:<name>:review-cli` / `atr:<name>:review-agy`, #356) -> the lane.
+/// Anything else (a plain `atr:<name>`, or a label outside the `atr:` scheme)
+/// is not a lane label.
 pub fn lane_of_label(label: &str) -> Option<&'static str> {
     let l = label.trim().to_ascii_lowercase();
     let rest = l.strip_prefix("atr:")?;
@@ -741,7 +777,48 @@ pub fn lane_of_label(label: &str) -> Option<&'static str> {
     if name.is_empty() {
         return None;
     }
-    LANES.iter().copied().find(|x| *x == lane)
+    LANES
+        .iter()
+        .chain(REVIEW_LANES.iter())
+        .copied()
+        .find(|x| *x == lane)
+}
+
+/// True for `review-cli` / `review-agy`.
+pub fn is_review_lane(lane: &str) -> bool {
+    REVIEW_LANES.contains(&lane)
+}
+
+/// The review lane a task key ends with (`nixer-app-5-review-cli`).
+pub fn review_lane_of_key(key: &str) -> Option<&'static str> {
+    REVIEW_LANES
+        .iter()
+        .copied()
+        .find(|l| key.len() > l.len() + 1 && key.ends_with(&format!("-{l}")))
+}
+
+/// The review lane of a worker task (#356): its key ends with the lane and
+/// it carries that lane's [`review_lane_task_label`]. Only a task the worker
+/// made from an `atr:<worker>:review-cli|review-agy` label has both.
+pub fn review_lane_of_task(key: &str, labels: &str) -> Option<&'static str> {
+    let lane = review_lane_of_key(key)?;
+    let want = review_lane_task_label(lane);
+    labels
+        .split(',')
+        .any(|l| l.trim().eq_ignore_ascii_case(&want))
+        .then_some(lane)
+}
+
+/// The short name of a review lane in comments and statuses: `cli`, `agy`.
+pub fn review_lane_short(lane: &str) -> &str {
+    lane.strip_prefix("review-").unwrap_or(lane)
+}
+
+/// The label a review lane task carries on the worker beside the issue's own
+/// labels, so `[labels."atr:review-cli"]` / `[labels."atr:review-agy"]` pick
+/// each lane's provider (#356). It is never put on GitHub.
+pub fn review_lane_task_label(lane: &str) -> String {
+    format!("atr:{lane}")
 }
 
 /// Task key for one lane of an issue: `<base>-ios` / `<base>-android`.
@@ -778,10 +855,31 @@ pub fn lanes_for_issue(watched: &[String], issue_labels: &[&str]) -> Vec<Option<
     out
 }
 
-/// The one prompt line a lane task gets.
+/// The one prompt line a lane task gets. A review lane gets the read-only
+/// review brief instead.
 pub fn lane_prompt(lane: &str) -> String {
+    if is_review_lane(lane) {
+        return review_lane_prompt(lane);
+    }
     format!(
         "Lane: run only the {lane} proof lane for this issue. Another worker may be running the other lane; do not run it."
+    )
+}
+
+/// The first line a review lane's answer must start with.
+pub const REVIEW_VERDICT_PREFIX: &str = "VERDICT:";
+
+/// The brief of a review lane (#356): read-only, one verdict line, findings.
+pub fn review_lane_prompt(lane: &str) -> String {
+    let short = review_lane_short(lane);
+    format!(
+        "Lane: review only ({short} review lane). This worktree is checked out at the pull request head. \
+         Review the pull request's changes against its base branch for correctness bugs, regressions and missing tests. \
+         This lane is read-only: do not edit files, commit, push, create branches, open or edit pull requests, \
+         change labels, or post comments; atr posts your answer as the review comment.\n\
+         Start your answer with exactly one line `{REVIEW_VERDICT_PREFIX} PASS` (nothing that must change) or \
+         `{REVIEW_VERDICT_PREFIX} CHANGES` (something must change), then list the findings, one per line, \
+         each with the file and line it is about."
     )
 }
 
@@ -817,12 +915,19 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     let proof = norm_labels(&raw.proof_labels);
     let coding = norm_labels(&raw.coding_labels);
     let research = norm_labels(&raw.research_labels);
-    for l in proof.iter().chain(&coding).chain(&research) {
+    let review = norm_labels(&raw.review_labels);
+    for l in proof.iter().chain(&coding).chain(&research).chain(&review) {
         if !intake.contains(l) {
             bail!(
-                "[hub] {l:?} is in proof_labels/coding_labels/research_labels but not in intake_labels"
+                "[hub] {l:?} is in proof_labels/coding_labels/research_labels/review_labels but not in intake_labels"
             );
         }
+    }
+    if let Some(l) = review
+        .iter()
+        .find(|l| coding.contains(l) || proof.contains(l) || research.contains(l))
+    {
+        bail!("[hub] {l:?} is in review_labels and also a proof, coding or research label");
     }
     if let Some(l) = proof.iter().find(|l| coding.contains(l)) {
         bail!("[hub] {l:?} is both a proof label and a coding label");
@@ -836,6 +941,16 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     let proof_class = raw.proof_class_label.trim().to_string();
     let coding_class = raw.coding_class_label.trim().to_string();
     let research_class = raw.research_class_label.trim().to_string();
+    let review_class = raw.review_class_label.trim().to_string();
+    let mut author_agents = BTreeMap::new();
+    for (login, agent) in &raw.author_agents {
+        let login = login.trim().to_ascii_lowercase();
+        if login.is_empty() {
+            bail!("[hub] author_agents has an empty GitHub login");
+        }
+        let agent = crate::tincan::validate_agent(&format!("hub.author_agents.{login}"), agent)?;
+        author_agents.insert(login, agent);
+    }
     let poll = parse_duration(if raw.poll_interval.trim().is_empty() {
         "60s"
     } else {
@@ -907,6 +1022,9 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         proof_class_label: proof_class,
         coding_class_label: coding_class,
         research_class_label: research_class,
+        review_labels: review,
+        review_class_label: review_class,
+        author_agents,
         repos: raw
             .repos
             .iter()
@@ -1176,6 +1294,37 @@ cli = "/bin/true"
 "#;
 
     #[test]
+    fn review_lane_labels_are_lanes_and_their_tasks_are_known_by_key_and_label() {
+        assert_eq!(lane_of_label("atr:m1:review-cli"), Some("review-cli"));
+        assert_eq!(lane_of_label("atr:m1:Review-AGY"), Some("review-agy"));
+        assert_eq!(lane_of_label("atr:review-cli"), None);
+        assert_eq!(
+            review_lane_of_key("nixer-app-5-review-agy"),
+            Some("review-agy")
+        );
+        assert_eq!(review_lane_of_key("review-agy"), None);
+        assert_eq!(
+            review_lane_of_task("nixer-app-5-review-cli", "atr:review-cli,atr:test"),
+            Some("review-cli")
+        );
+        // The key alone is not enough: the worker put the lane label on it.
+        assert_eq!(
+            review_lane_of_task("nixer-app-5-review-cli", "atr:test"),
+            None
+        );
+        assert_eq!(review_lane_short("review-cli"), "cli");
+        assert!(lane_prompt("review-agy").contains("agy review lane"));
+        assert!(lane_prompt("ios").contains("ios proof lane"));
+        assert_eq!(
+            lanes_for_issue(
+                &["atr:m1:review-cli".into(), "atr:m1:review-agy".into()],
+                &["atr:m1:review-agy", "atr:m1:review-cli"]
+            ),
+            vec![Some("review-cli"), Some("review-agy")]
+        );
+    }
+
+    #[test]
     fn lane_labels_give_lane_keys_and_plain_labels_keep_todays_key() {
         assert_eq!(lane_of_label("atr:m1:ios"), Some("ios"));
         assert_eq!(lane_of_label("atr:m1:Android"), Some("android"));
@@ -1203,7 +1352,7 @@ cli = "/bin/true"
         );
         // Another worker's lane label is not watched here.
         assert_eq!(
-            lanes_for_issue(&w(&["atr:m1"]), &["atr:mini:ios"]),
+            lanes_for_issue(&w(&["atr:m1"]), &["atr:mhost:ios"]),
             vec![None]
         );
         assert!(lane_prompt("ios").contains("only the ios proof lane"));
@@ -1236,8 +1385,8 @@ audit_comment = true
 [host]
 runner_lock_path = "/tmp/x.lock"
 [[worker]]
-name = "mini"
-label = "atr:mini"
+name = "mhost"
+label = "atr:mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -1279,7 +1428,7 @@ window = "22:00-06:00"
         let c = cfg(&format!(
             r#"{BASE}
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 daytime_only = true
 "#
         ))
@@ -1353,8 +1502,8 @@ daytime_only = true
 [[repo]]
 name = "nixer-app"
 path = "/tmp/nixer-app"
-github = "NixerTechnologies/nixer-app"
-label = "atr:mini,atr:mini:ios,atr:mini:android,atr:go"
+github = "ExampleOrg/nixer-app"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android,atr:go"
 [[repo]]
 name = "atr"
 path = "/tmp/atr"
@@ -1366,14 +1515,14 @@ path = "/tmp/notes"
 github = "rimusz/notes"
 label = "atr:code"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
 status_url = "https://m1.example.ts.net/status"
 [[worker]]
-name = "rsmbp"
-status_url = "https://rsmbp.example.ts.net/status"
+name = "rhost"
+status_url = "https://rhost.example.ts.net/status"
 [hub]
 enabled = true
 intake_labels = ["atr:go", "atr:code"]
@@ -1383,21 +1532,21 @@ coding_labels = ["atr:code"]
     #[test]
     fn allowed_workers_take_repo_names_and_slugs() {
         let c = cfg(&format!(
-            "{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n\"NixerTechnologies/nixer-app\" = [\"mini\", \"m1\"]\ncoding = [\"rsmbp\", \"m1\"]\n"
+            "{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\n\"ExampleOrg/nixer-app\" = [\"mhost\", \"m1\"]\ncoding = [\"rhost\", \"m1\"]\n"
         ))
         .unwrap();
         // The `[[repo]]` name is re-keyed to the slug the hub looks up.
         assert_eq!(
             c.hub.allowed_for("rimusz/agent-task-runner", "coding"),
-            Some(vec!["rsmbp".to_string()])
+            Some(vec!["rhost".to_string()])
         );
         assert_eq!(
-            c.hub.allowed_for("NixerTechnologies/nixer-app", "proof"),
-            Some(vec!["mini".to_string(), "m1".to_string()])
+            c.hub.allowed_for("ExampleOrg/nixer-app", "proof"),
+            Some(vec!["mhost".to_string(), "m1".to_string()])
         );
         // Repo and class lists combine: both must allow.
         assert_eq!(
-            c.hub.allowed_for("nixertechnologies/nixer-app", "coding"),
+            c.hub.allowed_for("exampleorg/nixer-app", "coding"),
             Some(vec!["m1".to_string()])
         );
         assert!(c.hub_allowed_problems().is_empty());
@@ -1406,33 +1555,33 @@ coding_labels = ["atr:code"]
             vec![
                 (
                     "coding".to_string(),
-                    vec!["rsmbp".to_string(), "m1".to_string()]
+                    vec!["rhost".to_string(), "m1".to_string()]
                 ),
                 (
-                    "NixerTechnologies/nixer-app".to_string(),
-                    vec!["mini".to_string(), "m1".to_string()]
+                    "ExampleOrg/nixer-app".to_string(),
+                    vec!["mhost".to_string(), "m1".to_string()]
                 ),
                 (
                     "rimusz/agent-task-runner".to_string(),
-                    vec!["rsmbp".to_string()]
+                    vec!["rhost".to_string()]
                 ),
             ]
         );
         // A name key and a slug key for one repo: a worker must be in both.
         let both = cfg(&format!(
-            "{BASE}{FLEET}[hub.allowed_workers]\natr = [\"rsmbp\", \"m1\"]\n\"rimusz/agent-task-runner\" = [\"rsmbp\"]\n"
+            "{BASE}{FLEET}[hub.allowed_workers]\natr = [\"rhost\", \"m1\"]\n\"rimusz/agent-task-runner\" = [\"rhost\"]\n"
         ))
         .unwrap();
         assert_eq!(
             both.hub.allowed_for("rimusz/agent-task-runner", "coding"),
-            Some(vec!["rsmbp".to_string()])
+            Some(vec!["rhost".to_string()])
         );
     }
 
     #[test]
     fn allowed_workers_problems_name_what_cannot_work() {
         let c = cfg(&format!(
-            "{BASE}{FLEET}repos = [\"nixer-app\"]\n[hub.allowed_workers]\natr = [\"rsmbp\"]\nnixerapp = [\"mini\"]\nnixer-app = [\"mini\", \"m2\"]\nresearch = []\n"
+            "{BASE}{FLEET}repos = [\"nixer-app\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\nnixerapp = [\"mhost\"]\nnixer-app = [\"mhost\", \"m2\"]\nresearch = []\n"
         ))
         .unwrap();
         let p = c.hub_allowed_problems();
@@ -1472,9 +1621,9 @@ coding_labels = ["atr:code"]
         // Hub-routed: only this host's worker labels are polled.
         assert_eq!(
             c.poll_labels(&repo("nixer-app")),
-            vec!["atr:mini", "atr:mini:ios", "atr:mini:android"]
+            vec!["atr:mhost", "atr:mhost:ios", "atr:mhost:android"]
         );
-        // The Mini's direct `atr:code` poll of the atr repo is off once the
+        // The hub host's direct `atr:code` poll of the atr repo is off once the
         // hub routes that repo.
         assert!(c.poll_labels(&repo("atr")).is_empty());
         // Not in [hub] repos: polled as before.
@@ -1522,7 +1671,7 @@ easy = ["spark", "grok"]
 normal = ["claude", "grok", "agy", "spark"]
 hard = ["claude", "agy", "grok", "spark"]
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#
         ))
@@ -1542,7 +1691,7 @@ enabled = true
 [hub.router]
 enabled = false
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#
         ))

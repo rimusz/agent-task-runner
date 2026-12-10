@@ -65,10 +65,18 @@ enum Cmd {
     /// MCP server on stdio (local agents). HTTP is POST /mcp on `atr serve`.
     Mcp,
     /// Enqueue a message for a task key (queued if the task is already running).
+    /// The message is the second argument, `--body`, `--body-file`, or stdin.
+    #[command(after_help = SUBMIT_EXAMPLES)]
     Submit {
         key: String,
-        #[arg(long)]
+        /// The message text (`-` reads stdin). Same as `--body`.
+        #[arg(conflicts_with_all = ["body", "body_file"])]
+        message: Option<String>,
+        /// The message text. Give exactly one of MESSAGE, `--body` or
+        /// `--body-file`; with none, atr reads piped stdin.
+        #[arg(long, conflicts_with = "body_file")]
         body: Option<String>,
+        /// Read the message text from this file (UTF-8).
         #[arg(long)]
         body_file: Option<PathBuf>,
         /// Who submitted this message (cli, github, telegram, …).
@@ -141,7 +149,8 @@ enum Cmd {
         /// Git repository workspace (worktree / branch). Name, owner/name, or path.
         #[arg(long)]
         repo: Option<String>,
-        /// reply (default), pr, issue-comment, branch, patch, text, webhook, triage
+        /// reply (default), pr, issue-comment, branch, patch, text, webhook, triage.
+        /// An existing --key keeps its own output unless this is given.
         #[arg(long)]
         output: Option<String>,
         #[arg(long)]
@@ -199,6 +208,20 @@ enum Cmd {
         /// Extra directory whose recent file writes count as heartbeat liveness (repeatable).
         #[arg(long = "liveness-path", value_name = "PATH")]
         liveness_paths: Vec<String>,
+        /// Commit on this existing branch of origin and push to it (an open
+        /// pull request of the branch is updated), instead of a new
+        /// `<prefix>/<key>` branch. Needs --repo; output defaults to `branch`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "repo",
+            conflicts_with = "compare"
+        )]
+        branch: Option<String>,
+        /// With --branch and --output pr: open a pull request against this
+        /// base when the branch has none.
+        #[arg(long, value_name = "BRANCH", requires = "branch")]
+        base: Option<String>,
     },
     /// One-shot in-process turn for CI and scripts (`atr serve` is not required).
     /// Never opens the interactive TUI.
@@ -304,11 +327,10 @@ enum Cmd {
     },
     /// Per-provider and per-day usage, including cache-hit ratio and token savings.
     Usage {
-        /// Rolling-style day count when `--period` is omitted (calendar days, default 7).
-        #[arg(long, default_value_t = 7)]
-        days: u32,
-        /// `today`, `7d`, `30d`, `month`, or `YYYY-MM-DD..YYYY-MM-DD`.
-        #[arg(long)]
+        /// Another number of days, ending today (`--period` is the usual way).
+        #[arg(long, hide = true)]
+        days: Option<u32>,
+        #[arg(long, help = atr::period::cli_help())]
         period: Option<String>,
         /// Inclusive start date (`YYYY-MM-DD`); requires `--to`.
         #[arg(long)]
@@ -322,7 +344,7 @@ enum Cmd {
         /// Limit usage to this watch repo (name, owner/name, or path).
         #[arg(long)]
         repo: Option<String>,
-        /// Vendor plan meters (read-only). Ignores --days/--by/--period.
+        /// Vendor plan meters (read-only). Ignores --by/--period.
         #[arg(long)]
         plan: bool,
         /// With --plan, print JSON.
@@ -398,6 +420,11 @@ enum Cmd {
     /// Telegram /retry): last prompt is unconsumed, wall clock restarts,
     /// provider re-picked from config.
     Retry { key: String },
+    /// Repair a stored task (`atr repair output <key>`).
+    Repair {
+        #[command(subcommand)]
+        cmd: RepairCmd,
+    },
     /// Pause intake: GitHub, shadow and inbox pollers stop picking up work (same as Telegram /pause).
     Pause,
     /// Resume intake (same as Telegram /resume).
@@ -835,6 +862,19 @@ enum TasksCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum RepairCmd {
+    /// Give a task the output it should have (default: what its labels give,
+    /// else pr). A task resting in waiting, needs_attention, failed or held
+    /// also gets a turn that delivers the work left in its worktree (#301).
+    Output {
+        key: String,
+        /// pr, branch, reply, issue-comment, patch, text, webhook, triage
+        #[arg(long)]
+        output: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum DriverCmd {
     /// Use this [[provider]] as driver; `--model` also sets its model.
     Set {
@@ -1104,6 +1144,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Submit {
             key,
+            message,
             body,
             body_file,
             source,
@@ -1120,7 +1161,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             liveness_paths,
         } => {
             let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
-            let text = read_body(body, body_file)?;
+            let text = match message.as_deref() {
+                Some("-") => read_stdin_body()?,
+                Some(m) => m.to_string(),
+                None => read_body(body, body_file)?,
+            };
             let cfg = load_config(&path)?;
             let auth = atr::mcp::auth_header(&cfg.mcp);
             if let Ok(status) = http_submit(HttpSubmitReq {
@@ -1221,6 +1266,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             loop_flows,
             pr,
             liveness_paths,
+            branch,
+            base,
         } => {
             let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
             let needs = atr::task::parse_needs(&needs)?;
@@ -1244,38 +1291,103 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let title = title
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| atr::task::title_from_prompt(&text));
-            let (workspace_kind, repo_path, allow_empty) = if let Some(d) = dir {
-                let p = atr::task::resolve_dir(&d.display().to_string())?;
-                (
-                    atr::task::WorkspaceKind::Dir,
-                    Some(p.display().to_string()),
-                    false,
-                )
-            } else if let Some(r) = repo.as_deref() {
-                if let Some(entry) = cfg.resolve_repo_filter(r) {
+            let mut gh_repo: Option<String> = None;
+            // A key that names a stored task makes this a follow-up (#337):
+            // without --output / --dir / --repo it keeps the task's own.
+            let existing = match key.as_deref() {
+                Some(k) => shared.db.get_task(k)?,
+                None => None,
+            };
+            let output = output.filter(|s| !s.trim().is_empty());
+            // --compare judges arms on a git diff: it still needs --repo.
+            let keeps_workspace =
+                existing.is_some() && dir.is_none() && repo.is_none() && compare.is_none();
+            let keeps_output = existing.is_some() && output.is_none();
+            let (workspace_kind, repo_path, allow_empty) =
+                if let Some(t) = existing.as_ref().filter(|_| keeps_workspace) {
                     (
-                        atr::task::WorkspaceKind::Git,
-                        Some(entry.path.display().to_string()),
+                        atr::task::WorkspaceKind::parse(&t.workspace_kind)
+                            .unwrap_or(atr::task::WorkspaceKind::None),
+                        None,
                         false,
                     )
-                } else {
-                    let p = atr::task::resolve_git_repo(r)?;
+                } else if let Some(d) = dir {
+                    let p = atr::task::resolve_dir(&d.display().to_string())?;
                     (
-                        atr::task::WorkspaceKind::Git,
+                        atr::task::WorkspaceKind::Dir,
                         Some(p.display().to_string()),
                         false,
                     )
-                }
-            } else {
-                (atr::task::WorkspaceKind::None, None, true)
+                } else if let Some(r) = repo.as_deref() {
+                    if let Some(entry) = cfg.resolve_repo_filter(r) {
+                        gh_repo = Some(entry.github.clone()).filter(|g| !g.is_empty());
+                        (
+                            atr::task::WorkspaceKind::Git,
+                            Some(entry.path.display().to_string()),
+                            false,
+                        )
+                    } else {
+                        let p = atr::task::resolve_git_repo(r)?;
+                        (
+                            atr::task::WorkspaceKind::Git,
+                            Some(p.display().to_string()),
+                            false,
+                        )
+                    }
+                } else {
+                    (atr::task::WorkspaceKind::None, None, true)
+                };
+            let output_kind = match (output.as_deref(), existing.as_ref()) {
+                (Some(o), _) => atr::task::OutputKind::parse(o)?,
+                (None, Some(t)) => atr::task::OutputKind::parse(&t.output_kind)
+                    .unwrap_or(atr::task::OutputKind::Reply),
+                (None, None) if branch.is_some() => atr::task::OutputKind::Branch,
+                (None, None) => atr::task::OutputKind::Reply,
             };
-            let output_kind = match output.as_deref() {
-                Some(o) => atr::task::OutputKind::parse(o)?,
-                None => atr::task::OutputKind::Reply,
-            };
+            // Checked on the pair the task ends up with, a kept output too:
+            // a `pr` task moved to --dir must not push from that folder.
             if output_kind.needs_git() && workspace_kind != atr::task::WorkspaceKind::Git {
+                if keeps_output {
+                    anyhow::bail!(
+                        "this task's output {} needs --repo; pass --output to change it",
+                        output_kind.as_str()
+                    );
+                }
                 anyhow::bail!("output {} needs --repo", output_kind.as_str());
             }
+            let target_branch = match branch.as_deref() {
+                Some(b) => {
+                    if !matches!(
+                        output_kind,
+                        atr::task::OutputKind::Branch | atr::task::OutputKind::PullRequest
+                    ) {
+                        anyhow::bail!(
+                            "--branch needs --output branch or --output pr, not {}",
+                            output_kind.as_str()
+                        );
+                    }
+                    let repo_dir = PathBuf::from(repo_path.as_deref().unwrap_or_default());
+                    let (target, open) = atr::target_branch::check_for_add(
+                        &cfg,
+                        &shared.config_path,
+                        &repo_dir,
+                        gh_repo.as_deref(),
+                        b,
+                        base.as_deref(),
+                        output_kind == atr::task::OutputKind::PullRequest,
+                    )?;
+                    match open {
+                        Some(pr) => eprintln!("branch {}: updates {}", target.branch, pr.url),
+                        None if output_kind == atr::task::OutputKind::PullRequest => eprintln!(
+                            "branch {}: no open pull request; opens one against {}",
+                            target.branch, target.base
+                        ),
+                        None => eprintln!("branch {}: pushes to origin", target.branch),
+                    }
+                    Some(target)
+                }
+                None => None,
+            };
             let output_spec = webhook.or_else(|| patch.map(|p| p.display().to_string()));
             let key = match key {
                 Some(k) => k,
@@ -1313,8 +1425,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 key: &key,
                 body: &text,
                 repo: repo_path.as_deref(),
-                workspace: workspace_kind.as_str(),
-                output: output_kind.as_str(),
+                workspace: (!keeps_workspace).then_some(workspace_kind.as_str()),
+                output: (!keeps_output).then_some(output_kind.as_str()),
                 output_spec: output_spec.as_deref(),
                 title: title.as_str(),
                 provider: provider.as_deref(),
@@ -1330,6 +1442,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 loop_flows: loop_flows.as_deref(),
                 pr,
                 liveness_paths: liveness_paths.as_deref(),
+                target_branch: target_branch.as_ref(),
             }) {
                 println!("{key}");
                 return Ok(match status {
@@ -1348,8 +1461,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 false,
                 false,
                 atr::SubmitOpts {
-                    workspace_kind: Some(workspace_kind.as_str().into()),
-                    output_kind: Some(output_kind.as_str().into()),
+                    workspace_kind: (!keeps_workspace).then(|| workspace_kind.as_str().into()),
+                    output_kind: (!keeps_output).then(|| output_kind.as_str().into()),
                     output_spec,
                     source_kind: Some("cli".into()),
                     title: Some(title),
@@ -1367,6 +1480,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     pr,
                     changed_files: None,
                     liveness_paths,
+                    target_branch,
                 },
                 model.as_deref(),
             )?;
@@ -2026,6 +2140,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("retried {key}");
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Repair {
+            cmd: RepairCmd::Output { key, output },
+        } => {
+            let shared = Shared::open(path)?;
+            let done = atr::repair::output(&shared, &key, output.as_deref())?;
+            println!("{}", done.note);
+            Ok(ExitCode::SUCCESS)
+        }
         c @ (Cmd::Pause | Cmd::Resume) => {
             let pause = matches!(c, Cmd::Pause);
             let cfg = load_config(&path)?;
@@ -2203,6 +2325,23 @@ fn read_body(body: Option<String>, file: Option<PathBuf>) -> Result<String> {
     bail!("provide --body, --body-file, or pipe stdin")
 }
 
+/// `atr submit KEY -`: the message is all of stdin, which must not be empty.
+fn read_stdin_body() -> Result<String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    if s.trim().is_empty() {
+        bail!("`atr submit KEY -` read an empty message from stdin");
+    }
+    Ok(s)
+}
+
+const SUBMIT_EXAMPLES: &str = "\
+Examples:
+  atr submit my-task \"also fix the footer\"
+  atr submit my-task --body \"also fix the footer\"
+  atr submit my-task --body-file note.md
+  echo \"also fix the footer\" | atr submit my-task -";
+
 async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCode> {
     use atr::triage;
     match cmd {
@@ -2244,8 +2383,8 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 key: &key,
                 body: &text,
                 repo: Some(&repo_path),
-                workspace: atr::task::WorkspaceKind::Git.as_str(),
-                output: atr::task::OutputKind::Triage.as_str(),
+                workspace: Some(atr::task::WorkspaceKind::Git.as_str()),
+                output: Some(atr::task::OutputKind::Triage.as_str()),
                 output_spec: Some(&spec),
                 title: title.as_str(),
                 provider: provider.as_deref(),
@@ -2261,6 +2400,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 loop_flows: None,
                 pr: None,
                 liveness_paths: None,
+                target_branch: None,
             }) {
                 println!("{key}");
                 return Ok(match status {
@@ -2353,7 +2493,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn bare_session_flags_parse_as_tui() {
@@ -2421,6 +2561,57 @@ mod tests {
         let err = Cli::try_parse_from(["atr", "status", "--watch", "--json"]).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("--watch") && msg.contains("--json"), "{msg}");
+    }
+
+    #[test]
+    fn submit_takes_the_message_as_second_argument() {
+        let cli = Cli::try_parse_from(["atr", "submit", "k-1", "fix the footer"]).expect("submit");
+        match cli.cmd {
+            Some(Cmd::Submit {
+                key,
+                message,
+                body,
+                body_file,
+                ..
+            }) => {
+                assert_eq!(key, "k-1");
+                assert_eq!(message.as_deref(), Some("fix the footer"));
+                assert!(body.is_none() && body_file.is_none());
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submit_refuses_two_message_sources() {
+        for args in [
+            &["atr", "submit", "k-1", "msg", "--body", "b"][..],
+            &["atr", "submit", "k-1", "msg", "--body-file", "f.md"][..],
+            &["atr", "submit", "k-1", "--body", "b", "--body-file", "f.md"][..],
+        ] {
+            let msg = Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(msg.contains("cannot be used with"), "{args:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn submit_help_says_where_the_message_goes() {
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("submit")
+            .expect("submit")
+            .render_long_help()
+            .to_string();
+        for want in [
+            "[MESSAGE]",
+            "--body <BODY>",
+            "Give exactly one of MESSAGE",
+            "--body-file <BODY_FILE>",
+            "Read the message text from this file",
+            "atr submit my-task \"also fix the footer\"",
+        ] {
+            assert!(help.contains(want), "missing {want:?} in:\n{help}");
+        }
     }
 
     #[test]

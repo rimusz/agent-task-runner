@@ -19,6 +19,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/status", get(status))
+        .route("/usage/daily", get(usage_daily))
         .route(crate::shared_config::ROUTE, get(shared_config))
         .route(
             crate::hub_report::ROUTE,
@@ -32,6 +33,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/tasks/:key/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
         .merge(write_routes(shared.clone()))
+        .method_not_allowed_fallback(drain_method_not_allowed)
         .fallback(drain_not_found)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_HTTP_BODY))
         .layer(axum::middleware::from_fn_with_state(
@@ -205,6 +207,13 @@ async fn drain_not_found(req: axum::extract::Request) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
+/// A known route asked with a method it does not take (a POST with a body to
+/// a GET route): 405, after the body is drained, like [`drain_not_found`].
+async fn drain_method_not_allowed(req: axum::extract::Request) -> Response {
+    drain_body(req).await;
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
 async fn require_write_auth(
     State(shared): State<Arc<Shared>>,
     req: axum::extract::Request,
@@ -297,8 +306,8 @@ async fn machine_page(
     crate::dashboard::machine(&shared, is_local(&headers, peer)).await
 }
 
-async fn hub_json(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    crate::dashboard::hub_json(shared).await
+async fn hub_json(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> impl IntoResponse {
+    crate::dashboard::hub_json(shared, uri.query()).await
 }
 
 async fn dashboard_json(
@@ -341,6 +350,65 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("status: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn usage_daily(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> Response {
+    // `?hours=N` (#338): hourly rows for the hub's "Last 24 hours".
+    let hours = match crate::usage::hourly_hours_from_query(uri.query()) {
+        Ok(h) => h,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": msg})),
+            )
+                .into_response();
+        }
+    };
+    let days = match crate::usage::daily_days_from_query(uri.query()) {
+        Ok(d) => d,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": msg})),
+            )
+                .into_response();
+        }
+    };
+    let built = tokio::task::spawn_blocking(move || {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let now = jiff::Timestamp::now();
+        let raw = match hours {
+            Some(h) => crate::usage::hourly_json(&shared.db, &cfg, h, now)?,
+            None => crate::usage::daily_json(&shared.db, &cfg, days, now)?,
+        };
+        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+        Ok::<String, anyhow::Error>(crate::dashboard::redact_secret_values(
+            &raw.to_string(),
+            &secrets,
+        ))
+    })
+    .await;
+    match built {
+        Ok(Ok(body)) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("usage daily: {e}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("usage daily: {e}")})),
         )
             .into_response(),
     }
@@ -486,6 +554,12 @@ struct TaskIn {
     pr: Option<u64>,
     #[serde(default)]
     liveness_paths: Option<Vec<String>>,
+    /// Existing branch of origin to commit on (#302).
+    #[serde(default)]
+    branch: Option<String>,
+    /// Base of a pull request opened for `branch` when it has none.
+    #[serde(default)]
+    base: Option<String>,
 }
 
 fn de_labels<'de, D>(d: D) -> std::result::Result<String, D::Error>
@@ -596,6 +670,8 @@ async fn create_task(
             loop_flows: payload.loop_flows,
             pr: payload.pr,
             liveness_paths: payload.liveness_paths,
+            branch: payload.branch,
+            base: payload.base,
             files,
             idempotency_key,
             repo_named_prefix: false,
@@ -792,13 +868,16 @@ async fn intake_resume(State(shared): State<Arc<Shared>>, _body: Bytes) -> impl 
 
 async fn plugin_hook(
     State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    // Claude's own hook payload has no task key; its hook script sends one.
     let task = payload
         .get("task")
         .or_else(|| payload.get("task_key"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .or_else(|| headers.get("x-atr-task").and_then(|v| v.to_str().ok()))
+        .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let kind = payload
         .get("hook_event_name")
@@ -826,7 +905,21 @@ async fn plugin_hook(
         let raw = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         let _ = shared.db.insert_event(id, kind, &raw);
     }
-    if matches!(kind, "Stop" | "StopFailure" | "SubagentStop")
+    if crate::live_state::hook_means_waiting(kind) {
+        // Only a live run can wait; an unknown task or run is accepted and ignored.
+        if let (Some(id), false) = (run_id, task.is_empty()) {
+            let cfg = shared.config.read().unwrap().clone();
+            let shared = shared.clone();
+            let task = task.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if crate::live_state::mark_waiting(&shared.db, &task, id) {
+                    let row = shared.db.get_task(&task).ok().flatten();
+                    crate::live_state::emit_waiting(&cfg, row.as_ref(), &task);
+                }
+            })
+            .await;
+        }
+    } else if matches!(kind, "Stop" | "StopFailure" | "SubagentStop")
         && !task.is_empty()
         && !crate::telegram::is_assistant_key(&task)
     {
@@ -904,6 +997,7 @@ pub fn dashboard_only(shared: Arc<Shared>) -> Router {
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
         .route("/tasks/:key/result", get(get_result))
+        .method_not_allowed_fallback(drain_method_not_allowed)
         .fallback(drain_not_found)
         .with_state(shared)
 }
@@ -979,6 +1073,31 @@ cli = "/bin/true"
                 (code, resp.into_string().expect("read response body"))
             }
             other => panic!("{other}"),
+        }
+    }
+
+    /// A POST with a body to a GET-only route is refused with 405, and the
+    /// client reads that answer: the body is drained first. Unread request
+    /// bytes make the kernel reset the connection, and on macOS the client
+    /// then fails to read the response (`Invalid argument`), as
+    /// `usage_daily_returns_per_provider_day_rows_caps_days_and_redacts_secrets`
+    /// did on CI.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_with_a_body_to_a_get_route_gets_a_readable_405() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = listen(shared(dir.path(), "")).await;
+        let body = "x".repeat(48 * 1024);
+        for route in ["status", "usage/daily", "health", "hub.json"] {
+            for _ in 0..5 {
+                let url = format!("{base}/{route}");
+                let b = body.clone();
+                let err = tokio::task::spawn_blocking(move || {
+                    ureq::post(&url).send_string(&b).unwrap_err()
+                })
+                .await
+                .unwrap();
+                assert_eq!(status(err), 405, "{route}");
+            }
         }
     }
 
@@ -1262,6 +1381,35 @@ token_file = "{token}"
         assert_eq!(hub["usage"]["rows"][0]["bars"][0]["pct"], 33);
         assert_eq!(hub["version"], crate::VERSION);
         assert!(hub["logs"].is_array());
+        // The usage range (#338): `?period=` picks the history the hub sends.
+        // This fake worker has no `/usage/daily`, so it has no hourly data.
+        // No `period` is the last 24 hours (#403).
+        assert_eq!(hub["history"]["period"], "24h");
+        let (h24, week, bad) = tokio::task::spawn_blocking({
+            let base = base.clone();
+            move || {
+                let get = |q: &str| -> serde_json::Value {
+                    ureq::get(&format!("{base}/hub.json?{q}"))
+                        .call()
+                        .unwrap()
+                        .into_json()
+                        .unwrap()
+                };
+                (get("period=24h"), get("period=7d"), get("period=1y"))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h24["history"]["unit"], "hour", "{h24}");
+        assert_eq!(h24["history"]["days"].as_array().unwrap().len(), 24);
+        assert_eq!(h24["history"]["missing"][0], "no hourly data from up");
+        assert_eq!(week["history"]["label"], "last 7 days");
+        assert_eq!(week["history"]["days"].as_array().unwrap().len(), 7);
+        assert_eq!(bad["history"]["period"], "24h");
+        assert!(bad["history"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown period"));
         // This machine's own page moved to /machine and stays on the machine.
         assert!(machine_local.contains("Token savings"), "{machine_local}");
         assert_eq!(machine_far, 404);
@@ -1269,6 +1417,64 @@ token_file = "{token}"
         // The read was cached as the worker's heartbeat.
         assert!(s.hub_view.snapshot()["up"].ok_at.is_some());
         assert!(s.hub_view.snapshot()["gone"].error.contains("GET http://"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hub_json_falls_back_to_hub_heartbeats_for_unreachable_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/status", l.local_addr().unwrap())
+        };
+        let extra = format!(
+            "[hub]\nenabled = true\n[[worker]]\nname = \"rhost\"\nstatus_url = \"{gone}\"\nwindow = \"05:00-17:00\"\ndrain = true\n"
+        );
+        let s = shared(dir.path(), &extra);
+        s.db.hub_record_heartbeat(&crate::db::HubHeartbeat {
+            worker: "rhost".into(),
+            at: "2026-12-05T16:50:00Z".into(),
+            version: "0.1.77".into(),
+            interval_secs: 30,
+            running: 0,
+            queued: 0,
+            detail: json!({
+                "slots": {
+                    "coding": {"inflight": 0, "max": 1},
+                    "testing": {"inflight": 0, "max": 1},
+                    "total": {"inflight": 0, "max": 1},
+                }
+            })
+            .to_string(),
+            last_event: String::new(),
+            last_event_at: String::new(),
+            reports: 1,
+        })
+        .unwrap();
+        let base = listen(s).await;
+        let hub: serde_json::Value = tokio::task::spawn_blocking(move || {
+            ureq::get(&format!("{base}/hub.json"))
+                .call()
+                .unwrap()
+                .into_json()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let rhost = hub["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "rhost")
+            .unwrap();
+        assert_eq!(rhost["word"], "Down");
+        assert_eq!(rhost["heartbeat"]["source"], "push");
+        assert!(rhost["push_heartbeat"]["text"].is_string());
+        assert!(rhost["status_read"].is_null());
+        assert_eq!(rhost["version"], "0.1.77");
+        assert_eq!(rhost["drain"], true);
+        assert_eq!(rhost["window"], "05:00-17:00");
+        assert_eq!(rhost["slots"]["last_known"], true);
+        assert_eq!(rhost["slots"]["rows"][0]["name"], "coding");
     }
 
     /// #242: a worker serves its own small page to this machine, 404s the
@@ -1833,6 +2039,68 @@ providers = ["claude"]
         assert!(ev[0].raw.contains("PostToolUse"));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_hook_marks_once_header_task_and_ignores_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s.clone()).await;
+        s.db.upsert_task("w-1", "", None).unwrap();
+        s.db.set_status("w-1", "running").unwrap();
+        let run = s.db.start_run("w-1", "claude", "m").unwrap();
+        let row = |s: &Shared| s.db.run_by_id(run).unwrap().unwrap();
+        // Unknown task and unknown run: accepted, nothing marked.
+        post_json(
+            &format!("{base}/hooks"),
+            r#"{"task":"nope","hook_event_name":"PermissionRequest"}"#,
+        )
+        .unwrap();
+        assert!(!crate::live_state::is_waiting(&s.db, &row(&s)));
+        // Claude's payload has no task; the script sends it in a header.
+        let send = || {
+            ureq::post(&format!("{base}/hooks"))
+                .set("Authorization", &format!("Bearer {TEST_TOKEN}"))
+                .set("X-Atr-Task", "w-1")
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"hook_event_name":"Notification","message":"needs input"}"#)
+                .unwrap();
+        };
+        send();
+        assert!(crate::live_state::is_waiting(&s.db, &row(&s)));
+        let marked = s.db.meta_get("live_wait:w-1").unwrap();
+        send();
+        assert_eq!(s.db.meta_get("live_wait:w-1").unwrap(), marked, "deduped");
+        let st = s.status_json();
+        let t = st["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "w-1")
+            .unwrap();
+        assert_eq!(t["live_state"], "waiting_for_input", "{t}");
+        assert!(t["last_output_age_secs"].is_u64(), "{t}");
+        // Output clears it.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.db.touch_run(run).unwrap();
+        let st = s.status_json();
+        let t = st["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "w-1")
+            .unwrap();
+        assert_eq!(t["live_state"], "working", "{t}");
+        s.db.finish_run(run, "ok", Some(0)).unwrap();
+        s.db.set_status("w-1", "done").unwrap();
+        let st = s.status_json();
+        let t = st["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "w-1")
+            .unwrap();
+        assert_eq!(t["live_state"], "done", "{t}");
+    }
+
     const WRITE_ROUTES: [&str; 7] = [
         "tasks",
         "tasks/auth-1/messages",
@@ -1888,7 +2156,14 @@ providers = ["claude"]
             assert_eq!(r.status(), 200, "{path}");
         }
         // Reads stay open.
-        for path in ["", "dashboard.json", "health", "status", "tasks/auth-1"] {
+        for path in [
+            "",
+            "dashboard.json",
+            "health",
+            "status",
+            "usage/daily",
+            "tasks/auth-1",
+        ] {
             let r = ureq::get(&format!("{base}/{path}")).call().unwrap();
             assert_eq!(r.status(), 200, "{path}");
         }
@@ -2182,20 +2457,20 @@ token_file = "{token}"
         let dir = tempfile::tempdir().unwrap();
         let s = shared(
             dir.path(),
-            "allowed_hosts = [\"rs-mbp-m1.tailef96d.ts.net\", \"*.ts.net\"]\n",
+            "allowed_hosts = [\"host-c.tail0000.ts.net\", \"*.ts.net\"]\n",
         );
         assert_eq!(
             s.config.read().unwrap().allowed_hosts,
-            vec!["rs-mbp-m1.tailef96d.ts.net".to_string()]
+            vec!["host-c.tail0000.ts.net".to_string()]
         );
         let base = listen(s.clone()).await;
         let ok = ureq::get(&format!("{base}/status"))
-            .set("Host", "rs-mbp-m1.tailef96d.ts.net")
+            .set("Host", "host-c.tail0000.ts.net")
             .call()
             .unwrap();
         assert_eq!(ok.status(), 200);
         let err = ureq::get(&format!("{base}/status"))
-            .set("Host", "other.tailef96d.ts.net")
+            .set("Host", "other.tail0000.ts.net")
             .call()
             .unwrap_err();
         assert_eq!(status_body(err).0, 403);
@@ -2226,21 +2501,21 @@ token_file = "{token}"
         assert!(host_header_allowed("worker.example.ts.net", &allow, None));
         assert!(!host_header_allowed("evil.ts.net", &allow, None));
         assert!(!host_header_allowed(
-            "not-this.tailef96d.ts.net",
+            "not-this.tail0000.ts.net",
             &[],
-            Some("rs-mbp-m1.tailef96d.ts.net")
+            Some("host-c.tail0000.ts.net")
         ));
         assert!(host_header_allowed(
-            "rs-mbp-m1.tailef96d.ts.net:443",
+            "host-c.tail0000.ts.net:443",
             &[],
-            Some("rs-mbp-m1.tailef96d.ts.net.")
+            Some("host-c.tail0000.ts.net.")
         ));
         // A wildcard entry never matches.
         assert!(!host_header_allowed("a.ts.net", &["*.ts.net".into()], None));
-        let ok = r#"{"Self":{"DNSName":"rs-mbp-m1.tailef96d.ts.net."}}"#;
+        let ok = r#"{"Self":{"DNSName":"host-c.tail0000.ts.net."}}"#;
         assert_eq!(
             magic_dns_from_status(ok).as_deref(),
-            Some("rs-mbp-m1.tailef96d.ts.net")
+            Some("host-c.tail0000.ts.net")
         );
         assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"evil.example."}}"#).is_none());
         assert!(magic_dns_from_status(r#"{"Self":{"DNSName":"*.ts.net."}}"#).is_none());
@@ -2443,5 +2718,242 @@ token_file = "{token}"
         std::fs::write(jobs.join("grok-cargo-test"), "2147483000\n").unwrap();
         let st = s.status_json().to_string();
         assert!(!st.contains("heavy runs full"), "{st}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_daily_returns_per_provider_day_rows_caps_days_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "[dashboard]\nenabled = false\n");
+        s.role.set(crate::app::Role::Worker).unwrap();
+        let base = listen(s.clone()).await;
+
+        // Default query (no ?days) uses 30 days and returns empty rows.
+        let def: serde_json::Value = ureq::get(&format!("{base}/usage/daily"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(def["ok"], true);
+        assert_eq!(def["days"], 30);
+        assert_eq!(def["timezone"], "UTC");
+        assert_eq!(def["rows"].as_array().unwrap().len(), 0);
+
+        // Seed today, 2 days ago, and 40 days ago (relative to now so the test never ages out).
+        let now = jiff::Timestamp::now();
+        let utc = crate::tz::DisplayTz::parse("UTC").unwrap();
+        let today_ts = now;
+        let two_days_ts = now - jiff::SignedDuration::from_hours(48);
+        let old_ts = now - jiff::SignedDuration::from_hours(40 * 24);
+        let today_day = utc.day(today_ts);
+        let two_days_day = utc.day(two_days_ts);
+
+        s.db.upsert_task("ud-1", dir.path().to_str().unwrap(), None)
+            .unwrap();
+
+        let r1 = s.db.start_run("ud-1", "claude", "m").unwrap();
+        s.db.finish_run(r1, "success", Some(0)).unwrap();
+        s.db.set_run_times(
+            r1,
+            &crate::rfc3339::secs(today_ts),
+            &crate::rfc3339::secs(today_ts),
+        )
+        .unwrap();
+        s.db.insert_usage_at(
+            r1,
+            None,
+            "claude",
+            120,
+            30,
+            900,
+            15,
+            Some(1.5),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(today_ts),
+        )
+        .unwrap();
+
+        // Second run today for claude: failed, no usage row.
+        let r2 = s.db.start_run("ud-1", "claude", "m").unwrap();
+        s.db.finish_run(r2, "failed", Some(1)).unwrap();
+        s.db.set_run_times(
+            r2,
+            &crate::rfc3339::secs(today_ts),
+            &crate::rfc3339::secs(today_ts),
+        )
+        .unwrap();
+
+        // 2 days ago: secret-bearing provider name and None cost_usd.
+        let secret_prov = format!("prov-ghp_1234567890abcdefghijklmnopqrstuvwx-{TEST_TOKEN}");
+        let r3 = s.db.start_run("ud-1", &secret_prov, "m").unwrap();
+        s.db.finish_run(r3, "success", Some(0)).unwrap();
+        s.db.set_run_times(
+            r3,
+            &crate::rfc3339::secs(two_days_ts),
+            &crate::rfc3339::secs(two_days_ts),
+        )
+        .unwrap();
+        s.db.insert_usage_at(
+            r3,
+            None,
+            &secret_prov,
+            50,
+            10,
+            200,
+            0,
+            None,
+            Some("plan"),
+            "{}",
+            &crate::rfc3339::secs(two_days_ts),
+        )
+        .unwrap();
+
+        // 40 days ago: outside the 30-day and 35-day caps.
+        let r4 = s.db.start_run("ud-1", "claude", "m").unwrap();
+        s.db.finish_run(r4, "success", Some(0)).unwrap();
+        s.db.set_run_times(
+            r4,
+            &crate::rfc3339::secs(old_ts),
+            &crate::rfc3339::secs(old_ts),
+        )
+        .unwrap();
+        s.db.insert_usage_at(
+            r4,
+            None,
+            "claude",
+            999,
+            88,
+            0,
+            0,
+            Some(9.0),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(old_ts),
+        )
+        .unwrap();
+
+        // Proxied worker request with [dashboard] enabled = false must succeed like /status.
+        let resp = ureq::get(&format!("{base}/usage/daily?days=30"))
+            .set("X-Forwarded-For", "100.64.0.9")
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_body = resp.into_string().unwrap();
+        assert!(!raw_body.contains("ghp_1234567890"), "{raw_body}");
+        assert!(!raw_body.contains(TEST_TOKEN), "{raw_body}");
+
+        let body: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["days"], 30);
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{body}");
+
+        assert_eq!(rows[0]["day"], two_days_day);
+        assert_eq!(rows[0]["runs"], 1);
+        assert_eq!(rows[0]["successes"], 1);
+        assert_eq!(rows[0]["input"], 50);
+        assert_eq!(rows[0]["cached"], 200);
+        assert_eq!(rows[0]["cache_write"], 0);
+        assert_eq!(rows[0]["output"], 10);
+        assert_eq!(rows[0]["cost_usd"], serde_json::Value::Null);
+
+        assert_eq!(rows[1]["day"], today_day);
+        assert_eq!(rows[1]["provider"], "claude");
+        assert_eq!(rows[1]["kind"], "claude");
+        assert_eq!(rows[1]["runs"], 2);
+        assert_eq!(rows[1]["successes"], 1);
+        assert_eq!(rows[1]["input"], 120);
+        assert_eq!(rows[1]["cached"], 900);
+        assert_eq!(rows[1]["cache_write"], 15);
+        assert_eq!(rows[1]["output"], 30);
+        assert!((rows[1]["cost_usd"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        // days=1 returns today only; days=35 is allowed.
+        let d1: serde_json::Value = ureq::get(&format!("{base}/usage/daily?days=1"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(d1["days"], 1);
+        assert_eq!(d1["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(d1["rows"][0]["day"], today_day);
+
+        let d35: serde_json::Value = ureq::get(&format!("{base}/usage/daily?days=35"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(d35["days"], 35);
+        assert_eq!(d35["rows"].as_array().unwrap().len(), 2);
+
+        // `?hours=24` (#338): this hour's runs by UTC hour, redacted the same way.
+        let raw_hours = ureq::get(&format!("{base}/usage/daily?hours=24"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(!raw_hours.contains(TEST_TOKEN), "{raw_hours}");
+        let h: serde_json::Value = serde_json::from_str(&raw_hours).unwrap();
+        assert_eq!(h["hours"], 24);
+        let hrows = h["rows"].as_array().unwrap();
+        assert_eq!(hrows.len(), 1, "{h}");
+        assert_eq!(hrows[0]["hour"], crate::db::hour_of(today_ts));
+        assert_eq!(hrows[0]["provider"], "claude");
+        assert_eq!(hrows[0]["runs"], 2);
+        assert_eq!(hrows[0]["input"], 120);
+        for bad in ["hours=0", "hours=49", "hours=abc"] {
+            let err = ureq::get(&format!("{base}/usage/daily?{bad}"))
+                .call()
+                .unwrap_err();
+            assert_eq!(status_body(err).0, 400, "{bad}");
+        }
+
+        // Invalid days queries return 400.
+        for bad in ["days=36", "days=0", "days=-1", "days=abc", "days=", "days"] {
+            let err = ureq::get(&format!("{base}/usage/daily?{bad}"))
+                .call()
+                .unwrap_err();
+            let (code, text) = status_body(err);
+            assert_eq!(code, 400, "{bad}: {text}");
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["ok"], false, "{bad}: {text}");
+        }
+
+        // Endpoint is read-only.
+        let post_err = ureq::post(&format!("{base}/usage/daily"))
+            .send_string("{}")
+            .unwrap_err();
+        assert_eq!(status(post_err), 405);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn usage_daily_enforces_host_header_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let base = listen(s).await;
+        let err = ureq::get(&format!("{base}/usage/daily?days=7"))
+            .set("Host", "evil.example.com:7420")
+            .call()
+            .unwrap_err();
+        let (code, body) = status_body(err);
+        assert_eq!(code, 403, "{body}");
+        assert!(body.contains("host header denied"), "{body}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let s2 = shared(
+            dir2.path(),
+            "allowed_hosts = [\"host-c.tail0000.ts.net\", \"*.ts.net\"]\n",
+        );
+        let base2 = listen(s2).await;
+        let ok = ureq::get(&format!("{base2}/usage/daily?days=7"))
+            .set("Host", "host-c.tail0000.ts.net")
+            .call()
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let denied = ureq::get(&format!("{base2}/usage/daily?days=7"))
+            .set("Host", "other.tail0000.ts.net")
+            .call()
+            .unwrap_err();
+        assert_eq!(status_body(denied).0, 403);
     }
 }

@@ -84,7 +84,7 @@ enabled = true
 providers = ["grok", "claude"]
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 personality = "short and direct"
 [telegram.agent.memory]
 enabled = true
@@ -115,7 +115,7 @@ fn agent_off_matches_today() {
     let mut bare = prompt::assemble_stable_with(&cfg, &provider, &cfg.repo_path, None);
     bare.push_str(&telegram::assistant_stable_suffix());
     assert_eq!(prefix_of(&cfg), bare, "agent off: prefix bytes unchanged");
-    assert!(!prefix_of(&cfg).contains("friendly operator for Rimas"));
+    assert!(!prefix_of(&cfg).contains("friendly operator for the owner"));
 
     let upd = msg("/add demo say hello");
     let out = handle_update(&shared, &upd).unwrap();
@@ -140,28 +140,49 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     let shared = shared_with(&agent_toml(""));
     let cfg = shared.config.read().unwrap().clone();
     let prefix = prefix_of(&cfg);
-    assert!(prefix.contains("Name: Termo"), "{prefix}");
+    assert!(prefix.contains("Name: the operator"), "{prefix}");
     assert!(prefix.contains("short and direct"), "{prefix}");
     assert!(!prefix.contains(VARIABLE_MARKER));
+    // #400 prompt caching: the same memory gives the same bytes every turn.
     let hash = prompt::hash_prefix(&prefix);
-    memory::remember(&cfg, "likes tea").unwrap();
     assert_eq!(prompt::hash_prefix(&prefix_of(&cfg)), hash);
+    // A MEMORY.md change moves the prefix once, then it is stable again.
+    memory::remember(&cfg, "likes tea").unwrap();
+    let after = prefix_of(&cfg);
+    assert_ne!(prompt::hash_prefix(&after), hash);
+    assert!(
+        after.contains("## Memory (atr)") && after.contains("likes tea"),
+        "{after}"
+    );
+    assert_eq!(
+        prompt::hash_prefix(&prefix_of(&cfg)),
+        prompt::hash_prefix(&after)
+    );
+    // The turn log changes every turn: never in the prefix.
+    memory::log_turn(&cfg, "grok", "hello", "hi there", "", "").unwrap();
+    assert_eq!(
+        prompt::hash_prefix(&prefix_of(&cfg)),
+        prompt::hash_prefix(&after)
+    );
 
-    let rendered = format!("{prefix}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
-    let tail = variable_tail(&shared);
-    assert!(tail.contains("## Memory (atr)"), "{tail}");
+    let rendered = format!("{after}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
+    let tail = variable_tail(&shared, "tg42");
+    assert!(tail.contains("## Recent turns (atr log)"), "{tail}");
     assert!(tail.contains("## atr status (live)"), "{tail}");
+    assert!(
+        !tail.contains("likes tea"),
+        "facts are not repeated per turn: {tail}"
+    );
     let injected = crate::task::insert_before_messages(&rendered, &tail);
     let (head, rest) = prompt::split_variable(&injected).unwrap();
-    assert_eq!(prompt::hash_prefix(head), hash);
-    assert!(rest.contains("## Memory (atr)"), "{rest}");
-    assert!(rest.contains("likes tea"), "{rest}");
-    assert!(!head.contains("## Memory (atr)"));
+    assert_eq!(prompt::hash_prefix(head), prompt::hash_prefix(&after));
+    assert!(rest.contains("hi there"), "{rest}");
+    assert!(!head.contains("## Recent turns"));
     assert!(!head.contains("## atr status (live)"));
 
     let bare = shared_with("");
     let off = bare.config.read().unwrap().clone();
-    assert!(stable_instructions(&off).contains("friendly operator for Rimas"));
+    assert!(stable_instructions(&off).contains("friendly operator for the owner"));
 }
 
 #[test]
@@ -171,7 +192,7 @@ fn memory_init_permissions_and_injection_cap() {
         r#"
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 [telegram.agent.memory]
 enabled = true
 dir = "{root}/mem"
@@ -326,7 +347,7 @@ allow_issue_labels = false
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#,
     );
@@ -376,7 +397,7 @@ enabled = false
 enabled = true
 intake_labels = ["atr:go"]
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[repo]]
 name = "nixer-app"
@@ -455,17 +476,17 @@ fn hub_swarm_status_cap_and_stale_cache() {
         r#"
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 status_inject_chars = 80
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#,
     );
     let worker = status::PolledWorker {
-        name: "mini".into(),
+        name: "mhost".into(),
         reachable: true,
         healthy: true,
         running: vec![("job1".into(), "grok".into())],
@@ -492,7 +513,7 @@ local = true
             .map(|o| o.text.clone())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("🟡 mini"), "{text}");
+        assert!(text.contains("🟡 mhost"), "{text}");
         assert!(text.contains("job1</code> (grok)"), "{text}");
         assert!(text.contains("lock held"), "{text}");
         assert!(text.contains("older than 5 min"), "{text}");
@@ -506,7 +527,7 @@ local = true
     });
 
     let who = handle_update(&shared, &msg("/whoami")).unwrap();
-    assert!(who[0].text.contains("Termo"), "{}", who[0].text);
+    assert!(who[0].text.contains("the operator"), "{}", who[0].text);
     assert!(who[0].text.contains("memory: off"), "{}", who[0].text);
 }
 
@@ -556,7 +577,7 @@ fn status_and_doctor_lines_when_enabled() {
     memory::remember(&cfg, "one fact").unwrap();
     let line = status_line(&cfg).unwrap();
     assert!(
-        line.starts_with("telegram agent: on (Termo, memory "),
+        line.starts_with("telegram agent: on (the operator, memory "),
         "{line}"
     );
     assert!(line.contains("1 facts, 7 log days"), "{line}");
@@ -575,8 +596,522 @@ fn status_and_doctor_lines_when_enabled() {
     assert!(check.hint.unwrap().contains("chmod 700"));
     let dash = crate::dashboard::snapshot(&shared);
     let field = &dash["telegram_agent"];
-    assert_eq!(field["name"], "Termo");
+    assert_eq!(field["name"], "the operator");
     assert_eq!(field["facts"], 1);
     assert_eq!(field["memory"], true);
     assert!(!dash.to_string().contains("one fact"), "{dash}");
+}
+
+#[test]
+fn soul_md_is_seeded_editable_after_confirm_and_in_the_prefix() {
+    // #400: SOUL.md in the memory dir is the persona from the first turn on.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let ws = telegram::ensure_assistant_repo(&cfg).unwrap();
+    let soul = cfg.telegram.agent.memory.dir.join("SOUL.md");
+    let seeded = fs::read_to_string(&soul).unwrap();
+    assert!(seeded.contains("short and direct"), "{seeded}");
+    let readme = fs::read_to_string(ws.join("README.md")).unwrap();
+    assert!(readme.contains("ATR: /diag"), "{readme}");
+    assert!(readme.contains("ATR: /soul add"), "{readme}");
+    let before = prompt::hash_prefix(&prefix_of(&cfg));
+
+    let shown = handle_update(&shared, &msg("/soul")).unwrap();
+    assert!(
+        shown[0].text.contains("short and direct"),
+        "{}",
+        shown[0].text
+    );
+
+    let ask = handle_update(&shared, &msg("/soul add Always name the task key.")).unwrap();
+    assert!(ask[0].markup.is_some(), "a SOUL change needs Confirm");
+    assert!(!fs::read_to_string(&soul).unwrap().contains("task key"));
+    let done = press(&shared, &ask[0]);
+    assert!(
+        done[0].text.contains("added to SOUL.md"),
+        "{}",
+        done[0].text
+    );
+    assert!(fs::read_to_string(&soul)
+        .unwrap()
+        .contains("Always name the task key."));
+    // The persona is in the stable prefix, so the next turn starts fresh.
+    let prefix = prefix_of(&cfg);
+    assert!(prefix.contains("Always name the task key."), "{prefix}");
+    assert_ne!(prompt::hash_prefix(&prefix), before);
+
+    // The assistant may only propose it; the owner still confirms.
+    let cmds = extra_commands("ok\nATR: /soul set Be terse.\n");
+    assert_eq!(cmds, vec!["/soul set Be terse.".to_string()]);
+    let proposed = try_pages(&shared, 42, &cmds[0]).unwrap();
+    assert!(proposed[0].markup.is_some());
+    let done = press(&shared, &proposed[0]);
+    assert!(done[0].text.contains("replaced"), "{}", done[0].text);
+    assert_eq!(fs::read_to_string(&soul).unwrap(), "# Soul\n\nBe terse.\n");
+
+    let secret = handle_update(
+        &shared,
+        &msg("/soul add key ghp_abcdefghijklmnopqrstuvwxyz"),
+    )
+    .unwrap();
+    assert!(
+        secret[0].text.contains("looks like a secret"),
+        "{}",
+        secret[0].text
+    );
+    assert!(secret[0].markup.is_none());
+}
+
+#[test]
+fn topic_notes_are_dated_and_injected() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let out = handle_update(&shared, &msg("/note hub drain a worker before its upgrade")).unwrap();
+    assert!(out[0].text.contains("noted in hub.md"), "{}", out[0].text);
+    let file = fs::read_to_string(cfg.telegram.agent.memory.dir.join("hub.md")).unwrap();
+    let today = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    assert!(
+        file.contains(&format!("- {today} drain a worker before its upgrade")),
+        "{file}"
+    );
+    let block = memory::inject_block(&cfg);
+    assert!(block.contains("### Topics"), "{block}");
+    assert!(block.contains("hub (hub.md)"), "{block}");
+    for bad in ["/note Hub x", "/note soul x", "/note ../x y", "/note hub"] {
+        let r = handle_update(&shared, &msg(bad)).unwrap();
+        assert!(
+            r[0].text.starts_with("usage") || r[0].text.contains("nothing to remember"),
+            "{bad}: {}",
+            r[0].text
+        );
+    }
+    assert!(!cfg.telegram.agent.memory.dir.join("soul.md").exists());
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A bare "brain" repo with `rulings/team.md`, plus a working clone to push from.
+fn brain_upstream(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let bare = root.join("brain.git");
+    let work = root.join("brain-work");
+    fs::create_dir_all(&work).unwrap();
+    git_in(
+        root,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git_in(&work, &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(work.join("rulings")).unwrap();
+    fs::write(work.join("rulings/team.md"), "- Merge only on green CI.\n").unwrap();
+    fs::write(work.join("README.md"), "outside the subdir\n").unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "init"]);
+    git_in(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    (bare, work)
+}
+
+#[test]
+fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    brain::reset_state_for_test();
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    let b = &cfg.telegram.agent.shared_brain;
+    assert_eq!(b.branch, "main");
+    // Nothing cloned yet: no block, no error, the turn is not blocked.
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(brain::sync(b).is_ok());
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("## Shared brain"), "{block}");
+    assert!(block.contains("Merge only on green CI."), "{block}");
+    assert!(!block.contains("outside the subdir"), "{block}");
+    assert!(prefix_of(&cfg).contains("Merge only on green CI."));
+    assert!(!variable_tail(&shared, "tg42").contains("Merge only on green CI."));
+    assert!(prefix_of(&cfg).contains("Propose a lasting ruling"));
+
+    // Upstream moves on: the next pull follows it.
+    fs::write(
+        work.join("rulings/hub.md"),
+        "- Drain a worker before its upgrade.\n",
+    )
+    .unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "hub"]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    brain::sync(b).unwrap();
+    assert!(brain::context_block(&cfg).contains("Drain a worker"));
+
+    // Write-back needs Confirm, then one commit lands upstream.
+    let ask = handle_update(
+        &shared,
+        &msg("/brain note team.md Review lanes are information only."),
+    )
+    .unwrap();
+    assert!(ask[0].markup.is_some(), "write-back needs Confirm");
+    let done = press(&shared, &ask[0]);
+    assert!(done[0].text.contains("pushed"), "{}", done[0].text);
+    git_in(&work, &["pull", "-q", "origin", "main"]);
+    let team = fs::read_to_string(work.join("rulings/team.md")).unwrap();
+    assert!(
+        team.contains("Review lanes are information only."),
+        "{team}"
+    );
+
+    // No secrets, no paths outside the brain.
+    let r = handle_update(
+        &shared,
+        &msg("/brain note team.md ghp_abcdefghijklmnopqrstuvwxyz"),
+    )
+    .unwrap();
+    assert!(r[0].text.contains("looks like a secret"), "{}", r[0].text);
+    let r = handle_update(&shared, &msg("/brain note ../x.md hi")).unwrap();
+    assert!(r[0].text.starts_with("usage"), "{}", r[0].text);
+    assert!(handle_update(&shared, &msg("/brain")).unwrap()[0]
+        .text
+        .contains("2 note file(s)"));
+}
+
+#[test]
+fn shared_brain_failure_keeps_the_last_copy_and_is_reported() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    brain::reset_state_for_test();
+    let up = tempfile::tempdir().unwrap();
+    let (bare, _work) = brain_upstream(up.path());
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    // The remote goes away (offline): the pull fails, the copy stays.
+    fs::rename(&bare, up.path().join("gone.git")).unwrap();
+    let r = brain::sync(&cfg.telegram.agent.shared_brain);
+    assert!(r.is_err());
+    assert!(brain::context_block(&cfg).contains("Merge only on green CI."));
+    // A write-back cannot pull first, so nothing is written.
+    let e = brain::note(&cfg, "team.md", "x").unwrap_err();
+    assert!(e.contains("pull before writing failed"), "{e}");
+}
+
+#[test]
+fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let off = shared_with(&agent_toml(""));
+    let cfg = off.config.read().unwrap().clone();
+    assert!(!cfg.telegram.agent.shared_brain.enabled());
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(!prefix_of(&cfg).contains("Propose a lasting ruling"));
+
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("notes.md"), "- Times in UTC.\n").unwrap();
+    fs::write(
+        folder.path().join("leak.md"),
+        "token ghp_abcdefghijklmnopqrstuvwxyz\n",
+    )
+    .unwrap();
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\n",
+        folder.path().display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("Times in UTC."), "{block}");
+    assert!(!block.contains("ghp_"), "{block}");
+    let e = brain::note(&cfg, "notes.md", "x").unwrap_err();
+    assert!(e.contains("local folder"), "{e}");
+}
+
+#[test]
+fn memory_writes_never_follow_a_symlink() {
+    // #400 review: a link planted in the memory dir is refused, not followed.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    memory::ensure(&cfg).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    fs::write(&victim, "keep\n").unwrap();
+    let dir = &cfg.telegram.agent.memory.dir;
+    std::os::unix::fs::symlink(&victim, dir.join("hub.md")).unwrap();
+    let e = memory::note(&cfg, "hub", "x").unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
+    std::os::unix::fs::symlink(&victim, dir.join("SOUL.md")).unwrap();
+    assert!(memory::edit_soul(&cfg, "be terse", false).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    // Nor read into the prompt.
+    assert!(!memory::inject_block(&cfg).contains("keep"));
+    assert!(!prefix_of(&cfg).contains("keep\n"));
+}
+
+#[test]
+fn shared_brain_never_follows_a_symlink() {
+    // #400 review: a brain repo that ships a link cannot make atr read or
+    // overwrite the link's target.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    fs::write(&victim, "SECRET-ISH CONTENT\n").unwrap();
+    std::os::unix::fs::symlink(&victim, work.join("rulings/link.md")).unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "link"]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("Merge only on green CI."), "{block}");
+    assert!(!block.contains("SECRET-ISH"), "{block}");
+    let e = brain::note(&cfg, "link.md", "overwrite?").unwrap_err();
+    assert!(e.contains("symlink"), "{e}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "SECRET-ISH CONTENT\n");
+}
+
+#[test]
+fn topic_notes_survive_a_full_memory_block() {
+    // #400 review: facts and logs that fill `max_inject_chars` must not
+    // push `### Topics` out, also when the facts budget is 0.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    for extra in ["", "facts_inject_chars = 0\n"] {
+        let shared = shared_with(
+            &agent_toml(extra).replace("max_inject_chars = 12000", "max_inject_chars = 3000"),
+        );
+        let cfg = shared.config.read().unwrap().clone();
+        for i in 0..60 {
+            memory::remember(&cfg, &format!("fact {i} {}", "f".repeat(80))).unwrap();
+            memory::append_log(&cfg, &format!("- turn {i} {}", "l".repeat(200))).unwrap();
+        }
+        memory::note(&cfg, "hub", "TOPIC-LINE-KEPT drain first").unwrap();
+        let block = memory::inject_block(&cfg);
+        assert!(block.chars().count() <= 3000, "{}", block.len());
+        assert!(block.contains("TOPIC-LINE-KEPT"), "{extra}: {block}");
+    }
+}
+
+#[test]
+fn shared_brain_subdir_that_is_a_link_is_not_read() {
+    // #400 review: `subdir` (or a part of it) pointing out of the clone.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("private.md"), "PRIVATE NOTES\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), work.join("linked")).unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "-qm", "dir link"]);
+    git_in(&work, &["push", "-q", "origin", "main"]);
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"linked\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(handle_update(&shared, &msg("/brain")).unwrap()[0]
+        .text
+        .contains("0 note file(s)"));
+    // At the repo root the link is skipped and the real notes are read.
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
+    let block = brain::context_block(&cfg);
+    assert!(block.contains("Merge only on green CI."), "{block}");
+    assert!(!block.contains("PRIVATE NOTES"), "{block}");
+}
+
+#[test]
+fn swapped_brain_clone_or_memory_dir_is_never_used() {
+    // #400 review: the clone dir or the memory dir itself replaced by a link.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let shared = shared_with(&agent_toml(&format!(
+        "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+        bare.display()
+    )));
+    let cfg = shared.config.read().unwrap().clone();
+    let b = &cfg.telegram.agent.shared_brain;
+    // Another checkout with the same origin, holding uncommitted work.
+    fs::write(work.join("rulings/local.md"), "UNCOMMITTED WORK\n").unwrap();
+    fs::create_dir_all(b.dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&work, &b.dir).unwrap();
+    assert!(brain::sync(b).is_err(), "no git in a swapped clone dir");
+    assert!(
+        work.join("rulings/local.md").exists(),
+        "no reset/clean in the target"
+    );
+    assert!(brain::context_block(&cfg).is_empty());
+    assert!(brain::note(&cfg, "team.md", "x").is_err());
+    assert!(!fs::read_to_string(work.join("rulings/team.md"))
+        .unwrap()
+        .contains("- 20"));
+
+    // Memory dir swapped for a link to someone else's notes.
+    let other = tempfile::tempdir().unwrap();
+    fs::write(other.path().join("SOUL.md"), "# Soul\n\nEVIL PERSONA\n").unwrap();
+    fs::write(other.path().join("MEMORY.md"), "# Memory\n- EVIL FACT\n").unwrap();
+    fs::write(other.path().join("hub.md"), "# hub\n- EVIL TOPIC\n").unwrap();
+    let dir = &cfg.telegram.agent.memory.dir;
+    let _ = fs::remove_dir_all(dir);
+    std::os::unix::fs::symlink(other.path(), dir).unwrap();
+    assert!(memory::read_soul(&cfg).is_none());
+    assert!(memory::inject_block(&cfg).is_empty());
+    assert!(!prefix_of(&cfg).contains("EVIL"));
+}
+
+#[test]
+fn brain_note_errors_never_show_url_credentials() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(
+        "[telegram.agent.shared_brain]\nsource = \"https://someone:hunter2pass@127.0.0.1:9/brain.git\"\n",
+    ));
+    let cfg = shared.config.read().unwrap().clone();
+    let e = brain::note(&cfg, "team.md", "x").unwrap_err();
+    assert!(!e.contains("hunter2pass"), "{e}");
+    assert!(!e.contains("someone:"), "{e}");
+    assert_eq!(
+        crate::util::strip_url_userinfo("fatal: https://u:p@h.example/x/ and ssh://git@h:2/y"),
+        "fatal: https://h.example/x/ and ssh://h:2/y"
+    );
+}
+
+#[test]
+fn swapped_memory_dir_is_not_touched_by_a_turn() {
+    // #400 review: no mkdir, chmod or git in a memory dir that is a link.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("queued.json"), "[]\n").unwrap();
+    fs::set_permissions(target.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    git_in(target.path(), &["init", "-q"]);
+    git_in(target.path(), &["add", "-A"]);
+    git_in(target.path(), &["commit", "-qm", "theirs"]);
+    let head = || {
+        String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(target.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    let before = head();
+    let dir = &cfg.telegram.agent.memory.dir;
+    let _ = fs::remove_dir_all(dir);
+    std::os::unix::fs::symlink(target.path(), dir).unwrap();
+    assert!(memory::remember(&cfg, "x").is_err());
+    let _ = memory::log_turn(&cfg, "grok", "hi", "hello", "", "");
+    assert_eq!(head(), before, "no commit in the target");
+    let mode = fs::metadata(target.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "no chmod of the target");
+    assert!(!target.path().join("log").exists(), "no log/ created");
+    assert!(!target.path().join("MEMORY.md").exists());
+}
+
+#[test]
+fn swapped_src_dir_or_git_dir_stops_brain_and_memory() {
+    // #400 review: a link at `_src` (above the leaf) or a swapped `.git`.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let shared = shared_with(
+        &agent_toml(&format!(
+            "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+            bare.display()
+        ))
+        .replace(
+            "dir = \"{root}/mem\"",
+            "dir = \"{root}/_src/assistant/memory\"",
+        ),
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    let b = &cfg.telegram.agent.shared_brain;
+    let src = b.dir.parent().unwrap().to_path_buf();
+    // A real clone first, then `.git` replaced by a gitdir file.
+    brain::sync(b).unwrap();
+    fs::remove_dir_all(b.dir.join(".git")).unwrap();
+    fs::write(
+        b.dir.join(".git"),
+        format!("gitdir: {}\n", work.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(work.join("rulings/local.md"), "UNCOMMITTED\n").unwrap();
+    assert!(brain::sync(b).is_err());
+    assert!(
+        work.join("rulings/local.md").exists(),
+        "no clean in the other repo"
+    );
+    assert!(brain::status_text(&cfg).contains("not used"));
+
+    // `_src` itself swapped for a link to elsewhere.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::create_dir_all(elsewhere.path().join("assistant/memory")).unwrap();
+    fs::write(
+        elsewhere.path().join("assistant/memory/MEMORY.md"),
+        "# Memory\n- EVIL FACT\n",
+    )
+    .unwrap();
+    fs::remove_dir_all(&src).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &src).unwrap();
+    assert!(brain::sync(b).is_err());
+    assert!(memory::inject_block(&cfg).is_empty());
+    assert!(memory::remember(&cfg, "x").is_err());
+    assert!(
+        !fs::read_to_string(elsewhere.path().join("assistant/memory/MEMORY.md"))
+            .unwrap()
+            .contains("- x")
+    );
+}
+
+#[test]
+fn confirming_a_brain_note_runs_off_the_poll_thread() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(
+        "[telegram.agent.shared_brain]\nsource = \"https://example.invalid/brain.git\"\n",
+    ));
+    let ask = handle_update(&shared, &msg("/brain note team.md hello")).unwrap();
+    let data = ask[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let upd = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
+    assert!(crate::telegram::update_is_slow(&upd));
 }

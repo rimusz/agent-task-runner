@@ -18,6 +18,18 @@ pub(super) struct RawIssue {
     head_sha: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    author: Option<Author>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(super) struct Author {
+    #[serde(default)]
+    login: String,
+}
+
+fn login(a: Option<Author>) -> String {
+    a.map(|a| a.login).unwrap_or_default()
 }
 
 // ------------------------------------------------------------ real world
@@ -30,11 +42,14 @@ pub struct RealGh<'a> {
 
 impl RealGh<'_> {
     fn run(&self, repo: &str, args: &[String]) -> Result<Vec<u8>> {
+        self.run_for(repo, args, Duration::from_secs(60))
+    }
+
+    fn run_for(&self, repo: &str, args: &[String], limit: Duration) -> Result<Vec<u8>> {
         let mut cmd = std::process::Command::new(&self.gh);
         crate::gh_token::apply_std(&mut cmd, self.cfg, Some(self.config_path), Some(repo));
         cmd.args(args).stdin(std::process::Stdio::null());
-        let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(60))
-            .context("run gh")?;
+        let out = crate::util::output_with_timeout(&mut cmd, limit).context("run gh")?;
         crate::gh_token::observe_gh(
             self.cfg,
             Some(self.config_path),
@@ -57,7 +72,7 @@ impl RealGh<'_> {
 /// not return pull requests (gh 2.103), so intake must ask both and union.
 pub(super) fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
     let fields = if kind == "pr" {
-        "number,title,labels,headRefOid"
+        "number,title,labels,headRefOid,author"
     } else {
         "number,title,labels"
     };
@@ -79,6 +94,7 @@ pub(super) fn parse_hub_issues(raw: &[u8]) -> Result<Vec<HubIssue>> {
             title: r.title,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             head_sha: r.head_sha,
+            author: login(r.author),
         })
         .collect())
 }
@@ -96,6 +112,7 @@ pub(super) fn parse_hub_issue_view(raw: &[u8]) -> Result<Option<HubIssue>> {
         title: r.title,
         labels: r.labels.into_iter().map(|l| l.name).collect(),
         head_sha: r.head_sha,
+        author: login(r.author),
     }))
 }
 
@@ -127,6 +144,21 @@ pub(super) fn parse_gh_state(raw: &[u8]) -> Result<GhState> {
     }
 }
 
+/// `gh label list` for every label of `repo` (GitHub's default page is 30).
+pub(super) fn gh_label_list_args(repo: &str) -> Vec<String> {
+    [
+        "label", "list", "--repo", repo, "--limit", "1000", "--json", "name",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub(super) fn parse_label_names(raw: &[u8]) -> Result<Vec<String>> {
+    let names: Vec<LabelName> = serde_json::from_slice(raw)?;
+    Ok(names.into_iter().map(|l| l.name).collect())
+}
+
 /// Issues first, then PRs. Same number (shared GitHub number space) keeps
 /// the first title and the union of labels.
 pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec<HubIssue> {
@@ -149,6 +181,15 @@ pub(super) fn merge_hub_issues(issues: Vec<HubIssue>, prs: Vec<HubIssue>) -> Vec
     out
 }
 
+impl RealGh<'_> {
+    /// Every label defined in `repo`, within `limit` (`atr doctor` uses a
+    /// shorter one than the hub).
+    pub fn repo_labels(&self, repo: &str, limit: Duration) -> Result<Vec<String>> {
+        let out = self.run_for(repo, &gh_label_list_args(repo), limit)?;
+        parse_label_names(&out).context("parse gh label list")
+    }
+}
+
 impl GhApi for RealGh<'_> {
     fn list(&self, repo: &str, label: &str) -> Result<Vec<HubIssue>> {
         let issues =
@@ -167,7 +208,7 @@ impl GhApi for RealGh<'_> {
             "--repo",
             repo,
             "--json",
-            "number,title,labels,headRefOid,state",
+            "number,title,labels,headRefOid,state,author",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -215,6 +256,10 @@ impl GhApi for RealGh<'_> {
         self.run(repo, &args).map(|_| ())
     }
 
+    fn labels(&self, repo: &str) -> Result<Vec<String>> {
+        self.repo_labels(repo, Duration::from_secs(60))
+    }
+
     fn comment(&self, repo: &str, issue: i64, body: &str) -> Result<()> {
         let args: Vec<String> = [
             "issue",
@@ -230,6 +275,45 @@ impl GhApi for RealGh<'_> {
         .collect();
         self.run(repo, &args).map(|_| ())
     }
+
+    fn set_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<()> {
+        self.run(
+            repo,
+            &gh_status_args(repo, sha, context, state, description),
+        )
+        .map(|_| ())
+    }
+}
+
+/// `gh api repos/<repo>/statuses/<sha>` with the state, context and a
+/// description cut to GitHub's 140 characters.
+pub(super) fn gh_status_args(
+    repo: &str,
+    sha: &str,
+    context: &str,
+    state: &str,
+    description: &str,
+) -> Vec<String> {
+    let description: String = description.chars().take(140).collect();
+    vec![
+        "api".into(),
+        "-X".into(),
+        "POST".into(),
+        format!("repos/{repo}/statuses/{sha}"),
+        "-f".into(),
+        format!("state={state}"),
+        "-f".into(),
+        format!("context={context}"),
+        "-f".into(),
+        format!("description={description}"),
+    ]
 }
 
 pub struct RealStatus {
@@ -268,12 +352,24 @@ pub fn fetch_worker(
         noted.as_ref().map(|v| *v).map_err(String::as_str),
         jiff::Timestamp::now(),
     );
+    if let Ok(st) = &res {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        super::quota_trend::record(&shared.db, &cfg, &w.name, st, jiff::Timestamp::now());
+    }
     res
 }
 
 impl StatusApi for RealStatus {
     fn fetch(&self, w: &WorkerEntry) -> Result<Value> {
-        fetch_worker(&self.shared, w, Duration::from_secs(10))
+        let st = fetch_worker(&self.shared, w, Duration::from_secs(10))?;
+        // Every status poll of the hub loop leaves one load/memory sample.
+        if let Some(sample) = super::dash::worker_sample(&w.name, &st, jiff::Timestamp::now()) {
+            let _ = self
+                .shared
+                .db
+                .hub_record_worker_sample(&sample, super::dash::SAMPLE_KEEP);
+        }
+        Ok(st)
     }
 }
 

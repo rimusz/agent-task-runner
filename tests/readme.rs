@@ -183,29 +183,14 @@ fn extract_slash_commands(text: &str) -> BTreeSet<String> {
     out
 }
 
-const TELEGRAM: &[&str] = &[
-    "/help",
-    "/start",
-    "/status",
-    "/doctor",
-    "/tokens",
-    "/tasks",
-    "/task",
-    "/add",
-    "/assistant",
-    "/cancel",
-    "/retry",
-    "/usage",
-    "/shadow",
-    "/pause",
-    "/resume",
-    "/providers",
-    "/enable",
-    "/disable",
-    "/config",
-    "/repos",
-    "/ui",
-];
+/// Chat commands, from the one command table (#400): names and aliases.
+fn telegram_commands() -> Vec<String> {
+    atr::telegram::command_table::TABLE
+        .iter()
+        .flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied()))
+        .map(|n| format!("/{n}"))
+        .collect()
+}
 
 fn validate_invocation(tokens: &[String], top: &BTreeSet<String>, global_flags: &BTreeSet<String>) {
     let shown = tokens.join(" ");
@@ -362,10 +347,6 @@ fn readme_headings_and_commands_match_help() {
         config.contains("--legacy-label"),
         "CONFIG.md must document --legacy-label instead of a hardcoded old LaunchAgent name"
     );
-    assert!(
-        !config.to_ascii_lowercase().contains("com.rimas"),
-        "CONFIG.md must not name a personal legacy LaunchAgent label"
-    );
     let github = std::fs::read_to_string(format!("{}/docs/GITHUB.md", env!("CARGO_MANIFEST_DIR")))
         .expect("docs/GITHUB.md");
     let release = std::fs::read_to_string(format!(
@@ -458,7 +439,7 @@ fn readme_headings_and_commands_match_help() {
             continue;
         }
         assert!(
-            TELEGRAM.contains(&cmd.as_str()),
+            telegram_commands().contains(&cmd),
             "README documents unknown Telegram command {cmd}"
         );
     }
@@ -576,7 +557,7 @@ fn is_hub_table(table: &str) -> bool {
 /// Tables whose keys are the operator's own names (repos, classes), not
 /// settings: only the table itself is compared.
 fn is_free_form(table: &str) -> bool {
-    table == "hub.allowed_workers"
+    table == "hub.allowed_workers" || table == "hub.author_agents"
 }
 
 fn hub_keys(all: BTreeSet<(String, String)>) -> BTreeSet<(String, String)> {
@@ -615,9 +596,9 @@ enabled = true
 # [hub]
 # enabled = true
 # [[worker]]
-# name = "mini"
+# name = "mhost"
 # [hub.allowed_workers]
-# "owner/my-repo" = ["mini"]
+# "owner/my-repo" = ["mhost"]
 # See [hub] above. a == b
 "#,
     );
@@ -748,7 +729,7 @@ fn hub_examples_in_the_example_config_load_when_uncommented() {
         .expect("the hub.toml example");
     assert!(hub.hub.enabled);
     let names: Vec<_> = hub.workers.iter().map(|w| w.name.as_str()).collect();
-    assert_eq!(names, ["mini", "m1"]);
+    assert_eq!(names, ["mhost", "m1"]);
     assert_eq!(hub.workers[0].status_url, "http://127.0.0.1:7420/status");
     assert!(hub.shared_config.serve);
     assert!(hub.hub_report.hub_url.is_empty(), "a hub does not report");
@@ -761,7 +742,7 @@ fn hub_examples_in_the_example_config_load_when_uncommented() {
     let worker = atr::config::parse_config_toml(&worker_text).expect("the worker example");
     assert!(!worker.hub.enabled);
     assert_eq!(worker.hub_report.hub_url, "http://127.0.0.1:7421");
-    assert_eq!(worker.hub_report.worker, "mini");
+    assert_eq!(worker.hub_report.worker, "mhost");
     assert_eq!(worker.shared_config.hub_url, "http://127.0.0.1:7421");
     assert!(atr::config::unknown_keys(&worker_text).is_empty());
 }

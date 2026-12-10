@@ -11,7 +11,7 @@ use super::policy::Avail;
 use super::view_for_at;
 use crate::app::Shared;
 use crate::config::Config;
-use crate::db::{HubEvent, HubLane};
+use crate::db::{HubEvent, HubHeartbeat, HubLane, HubWorkerSample, QuotaSample};
 use crate::hub_config::WorkerEntry;
 use crate::status::Bucket;
 use crate::tz::DisplayTz;
@@ -31,8 +31,15 @@ pub const REFRESH: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// Failed tasks and hub events older than this leave the main view.
 const RECENT_HOURS: i64 = 24;
+/// The Failed tab reaches back this many days: the page picks the window by
+/// its range (#366: Last 24 hours 1, Last 7 days 7, anything longer 30).
+const FAILED_DAYS: [i64; 3] = [1, 7, 30];
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
+/// Rows the Done tab sends at most (#345): enough for the filters to work
+/// over a long range, newest first; the rest is a count.
+const DONE_CAP: usize = 100;
+const RECENT_CAP: usize = 5;
 const LOG_LINES: usize = 40;
 /// Issues named in the "cannot be taken" problem line; the rest are counted.
 const UNTAKEN_NAMED: usize = 3;
@@ -46,6 +53,9 @@ pub struct Snap {
     pub ok_at: Option<Timestamp>,
     pub tried_at: Option<Timestamp>,
     pub error: String,
+    /// Last known `/host/slots` and `/host/heavy` from a successful `/status` read.
+    pub last_slots: Option<Value>,
+    pub last_heavy: Option<Value>,
 }
 
 /// Last read per worker name. One per process (`Shared::hub_view`).
@@ -54,16 +64,24 @@ pub struct Cache {
     snaps: Mutex<HashMap<String, Snap>>,
     /// One page-driven refresh at a time; others use what is cached.
     refreshing: Mutex<()>,
+    /// Usage history reads, one cache per worker (#316).
+    pub history: super::history::HistoryCache,
 }
 
 impl Cache {
-    /// Record a read. A failure keeps the last heartbeat time.
+    /// Record a read. A failure keeps the last heartbeat time and slot sizes.
     pub fn note(&self, worker: &str, res: Result<&Value, &str>, at: Timestamp) {
         let mut m = crate::util::lock_or_recover(&self.snaps);
         let s = m.entry(worker.to_string()).or_default();
         s.tried_at = Some(at);
         match res {
             Ok(v) => {
+                if let Some(slots) = v.pointer("/host/slots").filter(|x| x.is_object()) {
+                    s.last_slots = Some(slots.clone());
+                }
+                if let Some(heavy) = v.pointer("/host/heavy").filter(|x| x.is_object()) {
+                    s.last_heavy = Some(heavy.clone());
+                }
                 s.status = Some(v.clone());
                 s.ok_at = Some(at);
                 s.error.clear();
@@ -98,6 +116,8 @@ pub fn refresh(shared: &Arc<Shared>, cfg: &Config, max_age: Duration) {
                 .is_none_or(|t| (now - t).as_secs() >= max_age.as_secs() as i64)
         })
         .collect();
+    // Usage history: its own 5 min cache per worker, so this is mostly a no-op.
+    super::history::refresh(&shared.db, &shared.hub_view.history, cfg);
     std::thread::scope(|scope| {
         for w in due {
             scope.spawn(move || {
@@ -125,13 +145,28 @@ pub async fn page() -> Response {
         .into_response()
 }
 
-pub async fn json_response(shared: Arc<Shared>) -> Response {
+/// `/hub.json`. `query` picks the usage range (`?period=`, #338).
+pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Response {
     // The local worker's meters (remote workers refresh theirs on `/status`).
     crate::plan_usage::refresh_in_background(shared.clone());
     let built = tokio::task::spawn_blocking(move || {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         refresh(&shared, &cfg, REFRESH);
-        let v = snapshot(&shared, &cfg);
+        let now = Timestamp::now();
+        let (range, range_error) = match super::history::Range::from_query(query.as_deref(), now) {
+            Ok(r) => (r, None),
+            Err(e) => (
+                super::history::Range::from_query(None, now).expect("the default range is valid"),
+                Some(format!("{e:#}")),
+            ),
+        };
+        if matches!(range, super::history::Range::Hours(_)) {
+            super::history::refresh_hourly(&shared.db, &shared.hub_view.history, &cfg);
+        }
+        let mut v = snapshot(&shared, &cfg, &range);
+        if let Some(e) = range_error {
+            v["history"]["error"] = json!(e);
+        }
         // Remote workers redact their own `/status`; the local worker's is raw.
         let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
         crate::dashboard::redact_secret_values(&v.to_string(), &secrets)
@@ -155,11 +190,27 @@ pub async fn json_response(shared: Arc<Shared>) -> Response {
     }
 }
 
-/// The model for this process: cached worker reads plus the hub's own rows.
-pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
+/// The model for this process: cached worker reads plus the hub's own rows,
+/// with usage history over `range`.
+pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) -> Value {
     let snaps = shared.hub_view.snapshot();
     let lanes = shared.db.hub_all_lanes().unwrap_or_default();
     let events = shared.db.hub_recent_events(50).unwrap_or_default();
+    let now = Timestamp::now();
+    let samples = shared
+        .db
+        .hub_quota_samples_since(&crate::rfc3339::millis(now - TREND_SPAN))
+        .unwrap_or_default();
+    let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
+    let mut worker_samples: HashMap<String, Vec<HubWorkerSample>> = HashMap::new();
+    let since = crate::rfc3339::secs(now - jiff::SignedDuration::from_secs(SERIES_HOURS * 3600));
+    for x in shared
+        .db
+        .hub_worker_samples_since(&since)
+        .unwrap_or_default()
+    {
+        worker_samples.entry(x.worker.clone()).or_default().push(x);
+    }
     let placement = super::placement::status_json();
     let waiting: Vec<(String, String)> = placement
         .get("waiting")
@@ -175,16 +226,23 @@ pub fn snapshot(shared: &Shared, cfg: &Config) -> Value {
         .collect();
     let mut v = build(&Input {
         cfg,
-        now: Timestamp::now(),
+        now,
         snaps: &snaps,
         lanes: &lanes,
         events: &events,
+        samples: &samples,
         waiting: &waiting,
+        heartbeats: &heartbeats,
+        worker_samples: &worker_samples,
+        range,
+        hub_version: crate::VERSION,
         intake_paused: shared
             .intake_paused
             .load(std::sync::atomic::Ordering::Relaxed),
     });
     v["version"] = json!(crate::VERSION);
+    v["history"] =
+        super::history::build_range(&shared.db, cfg, &shared.hub_view.history, now, range);
     let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {
@@ -200,9 +258,119 @@ pub struct Input<'a> {
     pub snaps: &'a HashMap<String, Snap>,
     pub lanes: &'a [HubLane],
     pub events: &'a [HubEvent],
+    /// Quota readings of the last 7 days (`hub_quota_samples`).
+    pub samples: &'a [QuotaSample],
     /// Issues the hub could not place: (`owner/repo#N`, reason).
     pub waiting: &'a [(String, String)],
+    pub heartbeats: &'a [HubHeartbeat],
+    pub hub_version: &'a str,
     pub intake_paused: bool,
+    /// Load/memory samples of the last 24 h, per worker, oldest first.
+    pub worker_samples: &'a HashMap<String, Vec<HubWorkerSample>>,
+    /// The range the page picked (`?period=`): the Done tab lists what
+    /// finished in it (#345).
+    pub range: &'a super::history::Range,
+}
+
+/// How long `hub_worker_samples` rows are kept.
+pub const SAMPLE_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The window the cards draw.
+const SERIES_HOURS: i64 = 24;
+/// Points drawn per card at most.
+const SERIES_POINTS: usize = 144;
+
+/// One load/memory reading from a worker `/status`; `None` when it reports
+/// no load.
+pub fn worker_sample(worker: &str, st: &Value, at: Timestamp) -> Option<HubWorkerSample> {
+    let c = compute_from_status(st)?;
+    let cores = c.cores.max(1) as f64;
+    let load = (c.load_milli as f64 / 1000.0 / cores * 1000.0).round() / 1000.0;
+    let mem_free_pct = match (c.available_mb, c.total_mb) {
+        (Some(a), Some(t)) if t > 0 => Some((a as f64 / t as f64 * 1000.0).round() / 10.0),
+        _ => None,
+    };
+    let slots: serde_json::Map<String, Value> = ["coding", "testing", "research", "total"]
+        .iter()
+        .filter_map(|k| {
+            let o = st.pointer(&format!("/host/slots/{k}"))?;
+            Some((
+                k.to_string(),
+                json!([o.get("inflight")?.as_u64()?, o.get("max")?.as_u64()?]),
+            ))
+        })
+        .collect();
+    Some(HubWorkerSample {
+        worker: worker.to_string(),
+        at: crate::rfc3339::secs(at),
+        load_per_core: load,
+        mem_avail_mb: c.available_mb.map(|m| m as i64),
+        mem_free_pct,
+        slots_json: if slots.is_empty() {
+            String::new()
+        } else {
+            Value::Object(slots).to_string()
+        },
+    })
+}
+
+/// What a card draws: the last 24 h of load per core and memory free, at
+/// most `SERIES_POINTS` points (bucket averages), with the `max_load` gate.
+/// `Null` with fewer than two samples.
+pub fn card_series(samples: &[HubWorkerSample], now: Timestamp, max_load: Option<f64>) -> Value {
+    let from = now.as_second() - SERIES_HOURS * 3600;
+    let pts: Vec<(i64, &HubWorkerSample)> = samples
+        .iter()
+        .filter_map(|s| Some((crate::rfc3339::parse(&s.at)?.as_second(), s)))
+        .filter(|(t, _)| *t >= from && *t <= now.as_second())
+        .collect();
+    if pts.len() < 2 {
+        return Value::Null;
+    }
+    let bucket = (SERIES_HOURS * 3600) / SERIES_POINTS as i64;
+    let mut out: Vec<(i64, f64)> = Vec::new(); // (bucket, load sum)
+    let mut counts: Vec<(usize, usize, f64)> = Vec::new(); // (n, mem n, mem sum)
+    for (t, s) in &pts {
+        let b = (t - from) / bucket;
+        if out.last().map(|o| o.0) != Some(b) {
+            out.push((b, 0.0));
+            counts.push((0, 0, 0.0));
+        }
+        let (o, c) = (out.last_mut().unwrap(), counts.last_mut().unwrap());
+        o.1 += s.load_per_core;
+        c.0 += 1;
+        if let Some(m) = s.mem_free_pct {
+            c.1 += 1;
+            c.2 += m;
+        }
+    }
+    let load: Vec<Value> = out
+        .iter()
+        .zip(&counts)
+        .map(|(o, c)| {
+            json!([
+                from + o.0 * bucket,
+                (o.1 / c.0 as f64 * 100.0).round() / 100.0
+            ])
+        })
+        .collect();
+    let memory: Vec<Value> = out
+        .iter()
+        .zip(&counts)
+        .filter(|(_, c)| c.1 > 0)
+        .map(|(o, c)| {
+            json!([
+                from + o.0 * bucket,
+                (c.2 / c.1 as f64 * 10.0).round() / 10.0
+            ])
+        })
+        .collect();
+    json!({
+        "from": from,
+        "to": now.as_second(),
+        "load": load,
+        "memory": memory,
+        "max_load": max_load,
+    })
 }
 
 // ------------------------------------------------------------------ time
@@ -247,6 +415,59 @@ pub fn span_text(secs: i64) -> String {
     }
 }
 
+/// Plain-word token count for hub dashboard summaries (`1.4 M tokens`, `970 tokens`).
+pub fn tokens_text(tokens: i64) -> String {
+    let n = tokens.max(0);
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if m >= 100.0 {
+            format!("{m:.0} M tokens")
+        } else {
+            format!("{m:.1} M tokens")
+        }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{k:.0} k tokens")
+        } else {
+            format!("{k:.1} k tokens")
+        }
+    } else if n == 1 {
+        "1 token".into()
+    } else {
+        format!("{n} tokens")
+    }
+}
+
+/// Plain-word USD cost for hub dashboard summaries (`$1.10`, `$0.0040`).
+pub fn cost_text(usd: f64) -> String {
+    if !usd.is_finite() || usd < 0.0 {
+        return String::new();
+    }
+    if usd > 0.0 && usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+fn metrics_summary(elapsed_s: Option<i64>, tokens: Option<i64>, cost_usd: Option<f64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(secs) = elapsed_s.filter(|&s| s >= 0) {
+        parts.push(span_text(secs));
+    }
+    if let Some(tok) = tokens.filter(|&n| n > 0) {
+        parts.push(tokens_text(tok));
+    }
+    if let Some(cost) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+        let text = cost_text(cost);
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join(" · ")
+}
+
 impl When<'_> {
     /// `11:05 UTC (15:05 Dubai)`; the UTC date goes in front when it is not today.
     pub(crate) fn stamp(&self, t: Timestamp) -> String {
@@ -276,10 +497,6 @@ impl When<'_> {
         } else {
             format!("{} ago", span_text(s))
         }
-    }
-
-    fn is_today(&self, t: Timestamp) -> bool {
-        self.tz.day(t) == self.tz.day(self.now)
     }
 
     fn recent(&self, t: Timestamp) -> bool {
@@ -373,6 +590,9 @@ pub fn event_text(kind: &str, detail: &str) -> String {
             with("the machine did not start it in time, so the hub moved it")
         }
         "ack_timeout_released" => with("no machine started it in time; the hub gave it back"),
+        "ack_prior_outcome" => with(
+            "the machine ran it before this hand-over and has not run it since, so the hub ended it",
+        ),
         "lane_moved" => with("it failed and the hub moved it to another machine"),
         "lane_reassigned" => with("moved to another machine on request"),
         "cycle_expired" => with("open too long; the hub closed it"),
@@ -388,6 +608,8 @@ fn lane_word(lane: &str) -> &'static str {
     match lane {
         "ios" => "iOS",
         "android" => "Android",
+        "review-cli" => "CLI review",
+        "review-agy" => "agy review",
         _ => "",
     }
 }
@@ -397,6 +619,10 @@ pub(crate) fn key_lane(key: &str) -> &'static str {
         "iOS"
     } else if key.ends_with("-android") || key.contains("-android-r") {
         "Android"
+    } else if key.ends_with("-review-cli") {
+        "CLI review"
+    } else if key.ends_with("-review-agy") {
+        "agy review"
     } else {
         ""
     }
@@ -434,14 +660,83 @@ struct Groups {
     running: Vec<Value>,
     waiting: Vec<Value>,
     held: Vec<Value>,
+    /// What the headline counts as stuck: failed in the last `RECENT_HOURS`,
+    /// or handed to a machine that is not answering. Each row is also in
+    /// `failed` and carries `stuck` (why, in words) for the page's badge.
     stuck: Vec<Value>,
+    /// Every failed task of the last 30 days; each row has `age_s` (or null).
+    failed: Vec<Value>,
     done: Vec<Value>,
-    /// Failed tasks older than `RECENT_HOURS`, left out of the main view.
-    older_failed: usize,
+}
+
+/// Failed rows no older than `days`, newest first, capped like the other groups.
+/// A stuck row is always kept and comes first, so the headline's "stuck"
+/// line always leads to its rows (#365).
+fn failed_window(rows: &[Value], days: i64) -> Value {
+    let mut keep: Vec<&Value> = rows
+        .iter()
+        .filter(|r| is_stuck(r) || r["age_s"].as_i64().is_none_or(|a| a <= days * 86_400))
+        .collect();
+    keep.sort_by_key(|r| (!is_stuck(r), r["age_s"].as_i64().unwrap_or(0)));
+    json!({
+        "total": keep.len(),
+        "rows": keep.into_iter().take(GROUP_CAP).cloned().collect::<Vec<_>>(),
+    })
+}
+
+fn is_stuck(row: &Value) -> bool {
+    row.get("stuck").is_some_and(|v| v.is_string())
+}
+
+/// Why a row counts as stuck, as its badge says it (#365). Each kind has its
+/// own line under the headline, in this order: (row reason, one, many with
+/// `{n}`).
+const STUCK_FAILED: &str = "failed in the last 24 hours";
+const STUCK_NEEDS: &str = "asked for you in the last 24 hours";
+const STUCK_SILENT: &str = "its machine stopped answering";
+const STUCK_CLOSED: &str = "the hub closed it: open too long";
+const STUCK_LINES: [(&str, &str, &str); 4] = [
+    (
+        STUCK_FAILED,
+        "1 task failed in the last 24 hours",
+        "{n} tasks failed in the last 24 hours",
+    ),
+    (
+        STUCK_NEEDS,
+        "1 task asked for you in the last 24 hours",
+        "{n} tasks asked for you in the last 24 hours",
+    ),
+    (
+        STUCK_SILENT,
+        "1 task is stuck on a machine that stopped answering",
+        "{n} tasks are stuck on machines that stopped answering",
+    ),
+    (
+        STUCK_CLOSED,
+        "1 task was closed by the hub (open too long)",
+        "{n} tasks were closed by the hub (open too long)",
+    ),
+];
+
+/// What finished in the picked range (#345), newest first, capped at
+/// [`DONE_CAP`], with the range in words for the tab.
+fn done_window(mut rows: Vec<Value>, range: &super::history::Range) -> Value {
+    rows.sort_by_key(|r| r["age_s"].as_i64().unwrap_or(i64::MAX));
+    let total = rows.len();
+    rows.truncate(DONE_CAP);
+    json!({
+        "total": total,
+        "rows": rows,
+        "range": range.label(),
+        "short": range.short(),
+    })
 }
 
 struct Problem {
     fail: bool,
+    /// The Work tab that holds the rows behind this line (#365): the page
+    /// turns the line into a button that opens that tab.
+    tab: Option<&'static str>,
     text: String,
 }
 
@@ -452,6 +747,9 @@ fn pairs(rows: Vec<(&str, String)>) -> Value {
         .map(|(k, v)| json!([k, v]))
         .collect::<Vec<_>>())
 }
+
+/// How far back the quota trend lines reach.
+const TREND_SPAN: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 7);
 
 pub fn build(i: &Input<'_>) -> Value {
     let when = When {
@@ -479,17 +777,21 @@ pub fn build(i: &Input<'_>) -> Value {
 
     for w in &i.cfg.workers {
         let snap = i.snaps.get(&w.name).cloned().unwrap_or_default();
-        let first = groups.running.len();
+        let hb = i.heartbeats.iter().find(|h| h.worker == w.name);
         if let Some(st) = snap.status.as_ref().filter(|_| w.enabled) {
             worker_rows(i, &when, &w.name, st, &mut groups, &mut seen);
         }
-        let mine = &groups.running[first..];
         let card = worker_card(
+            i,
             &when,
             w,
             &snap,
+            hb,
             &active,
-            mine,
+            i.worker_samples
+                .get(&w.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
             lists_version.as_deref(),
             &mut problems,
         );
@@ -526,6 +828,7 @@ pub fn build(i: &Input<'_>) -> Value {
             names.push_str(&format!(" and {} more", n - UNTAKEN_NAMED));
         }
         problems.push(Problem {
+            tab: None,
             fail: false,
             text: if n == 1 {
                 format!("1 issue cannot be taken by any machine: {names}")
@@ -541,20 +844,26 @@ pub fn build(i: &Input<'_>) -> Value {
 
     if i.intake_paused {
         problems.push(Problem {
+            tab: None,
             fail: false,
             text: "New work is paused on the hub (resume with `atr resume` or /resume)".into(),
         });
     }
-    if !groups.stuck.is_empty() {
-        let n = groups.stuck.len();
-        problems.push(Problem {
-            fail: false,
-            text: if n == 1 {
-                "1 task is stuck".into()
-            } else {
-                format!("{n} tasks are stuck")
-            },
-        });
+    // The stuck count, split by why, each line leading to the Failed tab
+    // where those rows carry a "stuck" badge (#365).
+    for (kind, one, many) in STUCK_LINES {
+        let n = groups.stuck.iter().filter(|r| r["stuck"] == kind).count();
+        if n > 0 {
+            problems.push(Problem {
+                tab: Some("failed"),
+                fail: false,
+                text: if n == 1 {
+                    one.to_string()
+                } else {
+                    many.replace("{n}", &n.to_string())
+                },
+            });
+        }
     }
     let all_down = expected > 0 && up == 0;
     let none = i.cfg.workers.iter().filter(|w| w.enabled).count() == 0;
@@ -562,6 +871,7 @@ pub fn build(i: &Input<'_>) -> Value {
         problems.insert(
             0,
             Problem {
+                tab: None,
                 fail: true,
                 text: "No machine is set up to run tasks (add one with `atr worker add`)".into(),
             },
@@ -638,19 +948,26 @@ pub fn build(i: &Input<'_>) -> Value {
             "level": level,
             "headline": headline,
             "summary": sub,
-            "problems": problems.iter().map(|p| json!({
-                "level": if p.fail { "fail" } else { "warn" },
-                "text": p.text,
-            })).collect::<Vec<_>>(),
+            "problems": problems.iter().map(|p| {
+                let mut v = json!({
+                    "level": if p.fail { "fail" } else { "warn" },
+                    "text": p.text,
+                });
+                if let Some(tab) = p.tab {
+                    v["tab"] = json!(tab);
+                }
+                v
+            }).collect::<Vec<_>>(),
         },
         "workers": cards,
         "tasks": {
             "running": cap(groups.running),
             "waiting": cap(groups.waiting),
             "held": cap(groups.held),
-            "stuck": cap(groups.stuck),
-            "done": cap(groups.done),
-            "older_failed": groups.older_failed,
+            "failed_1d": failed_window(&groups.failed, FAILED_DAYS[0]),
+            "failed_7d": failed_window(&groups.failed, FAILED_DAYS[1]),
+            "failed_30d": failed_window(&groups.failed, FAILED_DAYS[2]),
+            "done": done_window(groups.done, i.range),
         },
         "usage": usage(i, &when),
         "hub": {
@@ -671,47 +988,73 @@ pub fn build(i: &Input<'_>) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_card(
+    i: &Input<'_>,
     when: &When<'_>,
     w: &WorkerEntry,
     snap: &Snap,
+    hb: Option<&HubHeartbeat>,
     active: &[HubLane],
-    running: &[Value],
+    samples: &[HubWorkerSample],
     lists_version: Option<&str>,
     problems: &mut Vec<Problem>,
 ) -> Value {
     let hm = w.zone_hm(when.now, when.tz);
     let st = snap.status.as_ref();
     let view = view_for_at(w, st, active, hm, Some(when.now));
-    let last = snap.ok_at.map(|t| when.ago(t));
+    let push_at = hb.and_then(|h| crate::rfc3339::parse(&h.at));
+    let pull_at = snap.ok_at;
+    let hb_stale = hb.zip(push_at).is_some_and(|(h, t)| {
+        when.secs_since(t) as u64 > crate::hub_report::stale_after(h.interval_secs)
+    });
+    let window_str = (w.daytime_only || !w.window_raw.is_empty()).then(|| {
+        if w.window_raw.is_empty() {
+            "08:00-20:00".to_string()
+        } else {
+            w.window_raw.clone()
+        }
+    });
+    let off_hours = || -> Option<String> {
+        if w.weekend_off(when.now) {
+            Some("weekend off (Saturday and Sunday, UTC)".into())
+        } else if !w.in_window(hm) {
+            Some(format!(
+                "outside its working hours ({})",
+                window_str.as_deref().unwrap_or("08:00-20:00")
+            ))
+        } else {
+            None
+        }
+    };
     // (state, word, level, note)
     let (state, word, level, note): (&str, &str, &str, String) = if !w.enabled {
         ("off", "Off", "muted", "turned off in the hub's list".into())
-    } else if st.is_none() && (w.weekend_off(when.now) || !w.in_window(hm)) {
-        (
-            "resting",
-            "Resting",
-            "muted",
-            format!(
-                "outside its working hours ({})",
-                if w.window_raw.is_empty() {
-                    "08:00-20:00"
-                } else {
-                    w.window_raw.as_str()
-                }
-            ),
-        )
+    } else if let Some(note) = off_hours().filter(|_| st.is_none()) {
+        ("resting", "Off hours", "muted", note)
     } else if st.is_none() {
-        let note = match &last {
-            Some(a) => format!("not answering; last answered {a}"),
-            None => "has not answered the hub yet".into(),
+        let (note, prob) = if let Some(t) = pull_at {
+            let a = when.ago(t);
+            (
+                format!("not answering; last answered {a}"),
+                format!("{} is not answering (last answered {a})", w.name),
+            )
+        } else if let Some(t) = push_at {
+            let a = when.ago(t);
+            (
+                format!("not answering; last heartbeat {a}"),
+                format!("{} is not answering (last heartbeat {a})", w.name),
+            )
+        } else {
+            (
+                "has not answered the hub yet".into(),
+                format!("{} has not answered the hub yet", w.name),
+            )
         };
         problems.push(Problem {
+            tab: None,
             fail: true,
-            text: match &last {
-                Some(a) => format!("{} is not answering (last answered {a})", w.name),
-                None => format!("{} has not answered the hub yet", w.name),
-            },
+            text: prob,
         });
         ("down", "Down", "fail", note)
     } else if w.held() {
@@ -721,27 +1064,8 @@ fn worker_card(
             "info",
             "finishing its work; gets nothing new".into(),
         )
-    } else if w.weekend_off(when.now) {
-        (
-            "resting",
-            "Resting",
-            "muted",
-            "weekend off (Saturday and Sunday, UTC)".into(),
-        )
-    } else if !w.in_window(hm) {
-        (
-            "resting",
-            "Resting",
-            "muted",
-            format!(
-                "outside its working hours ({})",
-                if w.window_raw.is_empty() {
-                    "08:00-20:00"
-                } else {
-                    w.window_raw.as_str()
-                }
-            ),
-        )
+    } else if let Some(note) = off_hours() {
+        ("resting", "Off hours", "muted", note)
     } else {
         match &view.avail {
             Avail::Free => ("up", "Up", "ok", "idle".into()),
@@ -749,6 +1073,7 @@ fn worker_card(
             Avail::Blocked(r) => match r.as_str() {
                 "GitHub auth failing" => {
                     problems.push(Problem {
+                        tab: None,
                         fail: false,
                         text: format!("GitHub sign-in is failing on {}", w.name),
                     });
@@ -781,6 +1106,7 @@ fn worker_card(
                 // that: not "All good" (#254).
                 "GitHub intake off" => {
                     problems.push(Problem {
+                        tab: None,
                         fail: false,
                         text: format!(
                             "GitHub intake is off on {}, so the hub cannot hand it work",
@@ -797,6 +1123,7 @@ fn worker_card(
                 }
                 other => {
                     problems.push(Problem {
+                        tab: None,
                         fail: false,
                         text: format!("{} cannot take work: {other}", w.name),
                     });
@@ -819,6 +1146,7 @@ fn worker_card(
         };
         if warn {
             problems.push(Problem {
+                tab: None,
                 fail: false,
                 text: match d.state {
                     DriftState::Drift => format!(
@@ -835,20 +1163,29 @@ fn worker_card(
         }
         lists = json!({"text": text, "level": if warn { "warn" } else { "ok" }});
     }
-    let slots = st.map(slots_json).unwrap_or(Value::Null);
+    let hb_detail = hb.and_then(|h| serde_json::from_str::<Value>(&h.detail).ok());
+    let slots = if let Some(st) = st {
+        slots_from_parts(st.pointer("/host/slots"), st.pointer("/host/heavy"), false)
+    } else {
+        let last_slots = snap
+            .last_slots
+            .as_ref()
+            .or_else(|| hb_detail.as_ref().and_then(|d| d.get("slots")));
+        slots_from_parts(last_slots, snap.last_heavy.as_ref(), true)
+    };
     let (cpu, memory) = st.map(compute_texts).unwrap_or((None, None));
-    let now_running: Vec<Value> = running
-        .iter()
-        .take(3)
-        .map(|r| {
-            json!({
-                "title": r.get("title").cloned().unwrap_or_default(),
-                "since": r.get("since").cloned().unwrap_or_default(),
-                "url": r.pointer("/links/0/url").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
+    let compute = st.and_then(|v| compute_json(v, i.cfg.hub.placement_max_load));
+    let hardware = st.and_then(hardware_text);
+    let disk = st
+        .and_then(|v| v.pointer("/host/compute/free_disk_mb"))
+        .and_then(Value::as_u64)
+        .map(format_disk_free);
+    let (now_running, running_total) = st
+        .map(|v| worker_running_rows(i, &w.name, v))
+        .unwrap_or_default();
+    let recent = st.map(|v| worker_recent_rows(when, v)).unwrap_or_default();
     let caps = w.capabilities.join(", ");
+    let cap_text = capabilities_text(&w.capabilities, st);
     let live_caps = st
         .and_then(|v| v.get("capabilities"))
         .and_then(Value::as_object)
@@ -860,24 +1197,83 @@ fn worker_card(
                 .join(", ")
         })
         .unwrap_or_default();
-    let version = st.map(|v| s(v, "version").to_string()).unwrap_or_default();
+    let version = st
+        .map(|v| s(v, "version").to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| hb.map(|h| h.version.clone()).filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+    let skew = version_skew(&version, i.hub_version);
+    let behind = skew == Some(Skew::Behind);
     let lanes_here = active.iter().filter(|l| l.worker == w.name).count();
+    let push_heartbeat = push_at.map(|t| {
+        json!({
+            "text": when.ago(t),
+            "at": when.stamp(t),
+            "utc": crate::rfc3339::secs(t),
+            "stale": hb_stale,
+        })
+    });
+    let status_read = pull_at.map(|t| {
+        json!({
+            "text": when.ago(t),
+            "at": when.stamp(t),
+            "utc": crate::rfc3339::secs(t),
+        })
+    });
+    let heartbeat = match (push_at, pull_at) {
+        (Some(pu), Some(pl)) => {
+            if pu >= pl {
+                json!({"text": when.ago(pu), "at": when.stamp(pu), "utc": crate::rfc3339::secs(pu), "source": "push"})
+            } else {
+                json!({"text": when.ago(pl), "at": when.stamp(pl), "utc": crate::rfc3339::secs(pl), "source": "status"})
+            }
+        }
+        (Some(pu), None) => {
+            json!({"text": when.ago(pu), "at": when.stamp(pu), "utc": crate::rfc3339::secs(pu), "source": "push"})
+        }
+        (None, Some(pl)) => {
+            json!({"text": when.ago(pl), "at": when.stamp(pl), "utc": crate::rfc3339::secs(pl), "source": "status"})
+        }
+        (None, None) => Value::Null,
+    };
+    let error = (st.is_none() && !snap.error.trim().is_empty()).then(|| clip(&snap.error, 160));
     json!({
         "name": w.name,
         "state": state,
         "word": word,
         "level": level,
         "note": note,
-        "heartbeat": match snap.ok_at {
-            Some(t) => json!({"text": when.ago(t), "at": when.stamp(t), "utc": crate::rfc3339::secs(t)}),
-            None => Value::Null,
-        },
+        "heartbeat": heartbeat,
+        "push_heartbeat": push_heartbeat,
+        "status_read": status_read,
+        "hardware": hardware,
+        "disk": disk,
+        "capabilities": cap_text,
+        "version": version,
+        "version_behind": behind,
+        "version_ahead": skew == Some(Skew::Ahead),
+        "window": window_str,
+        "drain": w.drain,
+        "error": error,
+        "compute": compute,
         "slots": slots,
         "lists": lists,
         "running": now_running,
-        "running_total": running.len(),
+        "running_total": running_total,
+        "recent": recent,
         "cpu": cpu,
         "memory": memory,
+        "history": if state == "down" || state == "off" || state == "resting" {
+            Value::Null
+        } else {
+            card_series(
+                samples,
+                when.now,
+                st.and_then(compute_from_status)
+                    .and_then(|c| c.max_load_milli)
+                    .map(|m| m as f64 / 1000.0),
+            )
+        },
         "details": pairs(vec![
             ("atr version", version),
             ("Where it runs", if w.local { "in the hub's own process".into() } else { "its own service".to_string() }),
@@ -892,27 +1288,263 @@ fn worker_card(
     })
 }
 
-fn slots_json(st: &Value) -> Value {
-    let pair = |key: &str| -> Option<(u64, u64)> {
-        let o = st.pointer(&format!("/host/slots/{key}"))?;
+fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let s = v.trim();
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    let core = s.split([' ', '-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// True when `worker` parses as a lower `major.minor.patch` version than `hub`.
+pub fn version_behind(worker: &str, hub: &str) -> bool {
+    version_skew(worker, hub) == Some(Skew::Behind)
+}
+
+/// How a worker's atr version stands against its hub's (#418).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skew {
+    /// The worker runs an older release than the hub.
+    Behind,
+    /// The worker runs a newer release than the hub.
+    Ahead,
+}
+
+impl Skew {
+    pub fn word(self) -> &'static str {
+        match self {
+            Skew::Behind => "behind",
+            Skew::Ahead => "ahead",
+        }
+    }
+
+    /// `behind the hub` / `ahead of the hub`.
+    pub fn of_hub(self) -> &'static str {
+        match self {
+            Skew::Behind => "behind the hub",
+            Skew::Ahead => "ahead of the hub",
+        }
+    }
+}
+
+/// `Some` when both versions parse as `major.minor.patch` and differ. The git
+/// sha in brackets is not compared: two builds of one release are the same
+/// version. `None` when they match or either one does not parse.
+pub fn version_skew(worker: &str, hub: &str) -> Option<Skew> {
+    match (parse_semver(worker), parse_semver(hub)) {
+        (Some(w), Some(h)) if w < h => Some(Skew::Behind),
+        (Some(w), Some(h)) if w > h => Some(Skew::Ahead),
+        _ => None,
+    }
+}
+
+fn format_disk_free(mb: u64) -> String {
+    if mb < 1024 {
+        format!("{mb} MB free")
+    } else if mb < 10 * 1024 {
+        format!("{:.1} GB free", mb as f64 / 1024.0)
+    } else {
+        format!("{:.0} GB free", mb as f64 / 1024.0)
+    }
+}
+
+fn hardware_text(st: &Value) -> Option<String> {
+    let c = compute_from_status(st)?;
+    let mut parts = vec![if c.cores == 1 {
+        "1 core".to_string()
+    } else {
+        format!("{} cores", c.cores)
+    }];
+    if let Some(total) = c.total_mb.filter(|t| *t > 0) {
+        parts.push(format!("{:.0} GB", total as f64 / 1024.0));
+    }
+    Some(parts.join(" · "))
+}
+
+fn capabilities_text(configured: &[String], st: Option<&Value>) -> String {
+    if configured.is_empty() {
+        return String::new();
+    }
+    let Some(obj) = st
+        .and_then(|v| v.get("capabilities"))
+        .and_then(Value::as_object)
+    else {
+        return configured.join(", ");
+    };
+    let states: Vec<Option<bool>> = configured
+        .iter()
+        .map(|c| obj.get(c.as_str()).and_then(Value::as_bool))
+        .collect();
+    if states.iter().all(|s| *s == Some(true)) {
+        let joined = configured.join(", ");
+        return match configured.len() {
+            1 => format!("{joined} (ready)"),
+            2 => format!("{joined} (both ready)"),
+            _ => format!("{joined} (all ready)"),
+        };
+    }
+    if states.iter().any(|s| s.is_some()) {
+        return configured
+            .iter()
+            .zip(states)
+            .map(|(c, ready)| match ready {
+                Some(true) => format!("{c} (ready)"),
+                Some(false) => format!("{c} (not ready)"),
+                None => c.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    configured.join(", ")
+}
+
+fn compute_json(st: &Value, fallback_max_load: f64) -> Option<Value> {
+    let c = compute_from_status(st)?;
+    let cores = c.cores.max(1);
+    let load1 = c.load_milli as f64 / 1000.0;
+    let load_per_core = load1 / cores as f64;
+    let load_pct = (load_per_core * 100.0).round() as i64;
+    let max_load = c
+        .max_load_milli
+        .map(|m| m as f64 / 1000.0)
+        .unwrap_or(fallback_max_load);
+    let load_level = if max_load > 0.0 && load_per_core >= max_load {
+        "fail"
+    } else if max_load > 0.0 && load_per_core >= max_load * 0.75 {
+        "warn"
+    } else {
+        "ok"
+    };
+    let load_text = format!("{load1:.2} · {load_pct}%");
+    let pressure = st
+        .pointer("/host/memory_pressure")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "unknown");
+    let swap_used_mb = st.pointer("/host/swap_used_mb").and_then(Value::as_u64);
+    let (mem_used_pct, mem_text, mem_level) = match (c.available_mb, c.total_mb.filter(|t| *t > 0))
+    {
+        (Some(avail), Some(total)) => {
+            let used_mb = total.saturating_sub(avail);
+            let pct = ((used_mb as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u64;
+            let text = format!(
+                "{:.1} of {:.0} GB free",
+                avail as f64 / 1024.0,
+                total as f64 / 1024.0
+            );
+            let lvl = if pressure == Some("critical") || pct >= 90 {
+                "fail"
+            } else if pressure == Some("warn") || pct >= 80 {
+                "warn"
+            } else {
+                "ok"
+            };
+            (Some(pct), Some(text), Some(lvl))
+        }
+        _ => (None, None, None),
+    };
+    let mut mem_parts = Vec::new();
+    if let Some(p) = pressure {
+        mem_parts.push(format!("pressure {p}"));
+    }
+    if let Some(swap) = swap_used_mb {
+        let swap_s = if swap == 0 {
+            "swap 0".to_string()
+        } else if swap >= 1024 {
+            format!("swap {:.1} GB", swap as f64 / 1024.0)
+        } else {
+            format!("swap {swap} MB")
+        };
+        mem_parts.push(swap_s);
+    }
+    let mem_note = (!mem_parts.is_empty()).then(|| mem_parts.join(" · "));
+    Some(json!({
+        "cores": cores,
+        "load1": load1,
+        "load_per_core": load_per_core,
+        "load_pct": load_pct,
+        "load_text": load_text,
+        "max_load": max_load,
+        "load_level": load_level,
+        "mem_avail_mb": c.available_mb,
+        "mem_total_mb": c.total_mb,
+        "mem_used_pct": mem_used_pct,
+        "mem_text": mem_text,
+        "mem_level": mem_level,
+        "mem_pressure": pressure,
+        "swap_used_mb": swap_used_mb,
+        "mem_note": mem_note,
+        "free_disk_mb": st.pointer("/host/compute/free_disk_mb").and_then(Value::as_u64),
+    }))
+}
+
+fn slots_from_parts(slots: Option<&Value>, heavy: Option<&Value>, last_known: bool) -> Value {
+    let pair = |root: Option<&Value>, key: &str| -> Option<(u64, u64)> {
+        let o = root?.get(key)?;
         Some((o.get("inflight")?.as_u64()?, o.get("max")?.as_u64()?))
     };
-    let rows: Vec<Value> = ["coding", "testing", "research"]
+    let mut rows: Vec<Value> = ["coding", "testing", "research", "total"]
         .iter()
         .filter_map(|k| {
-            let (used, max) = pair(k)?;
-            (max > 0).then(
-                || json!({"name": k, "used": used, "max": max, "free": max.saturating_sub(used)}),
-            )
+            let (used, max) = pair(slots, k)?;
+            (max > 0).then(|| {
+                let shown_used = if last_known { 0 } else { used };
+                json!({
+                    "name": k,
+                    "used": shown_used,
+                    "max": max,
+                    "free": max.saturating_sub(shown_used),
+                })
+            })
         })
         .collect();
-    let text = match pair("total") {
+    if let Some(h) = heavy {
+        let max = h.get("max").and_then(Value::as_u64).unwrap_or(0);
+        if max > 0 {
+            let atr = h.get("atr").and_then(Value::as_u64).unwrap_or(0);
+            let ext = h.get("external").and_then(Value::as_u64).unwrap_or(0);
+            let used = if last_known {
+                0
+            } else {
+                atr.saturating_add(ext)
+            };
+            rows.push(json!({
+                "name": "heavy",
+                "used": used,
+                "max": max,
+                "free": max.saturating_sub(used),
+            }));
+        }
+    }
+    if last_known {
+        if rows.is_empty() {
+            return Value::Null;
+        }
+        return json!({
+            "text": "last known slots",
+            "rows": rows,
+            "last_known": true,
+        });
+    }
+    let text = match pair(slots, "total") {
         Some((used, max)) if max > 0 => {
             let free = max.saturating_sub(used);
             format!("{free} of {max} slots free")
         }
         _ if !rows.is_empty() => rows
             .iter()
+            .filter(|r| r["name"] != "total" && r["name"] != "heavy")
             .map(|r| {
                 format!(
                     "{} {} of {} free",
@@ -925,7 +1557,188 @@ fn slots_json(st: &Value) -> Value {
             .join(" · "),
         _ => "no slot limit set".to_string(),
     };
+    let text = if text.is_empty() {
+        "no slot limit set".to_string()
+    } else {
+        text
+    };
     json!({"text": text, "rows": rows})
+}
+
+fn pr_label(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some((_, num)) = trimmed.rsplit_once("/pull/") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return format!("PR #{num}");
+        }
+    }
+    "PR".to_string()
+}
+
+fn task_class(t: &Value, lane_kind: Option<&str>) -> &'static str {
+    match lane_kind {
+        Some("proof") => return "testing",
+        Some("research" | "review") => return "research",
+        Some("coding") => return "coding",
+        _ => {}
+    }
+    let key = s(t, "key");
+    if crate::telegram::is_assistant_key(key) || key.starts_with("cli-") {
+        return "";
+    }
+    if crate::hub::is_proof_key(key) {
+        return "testing";
+    }
+    let output = s(t, "output");
+    if matches!(output, "pr" | "branch" | "patch") {
+        return "coding";
+    }
+    let workspace = s(t, "workspace");
+    if matches!(output, "text" | "triage" | "issue_comment") || workspace == "none" {
+        return "research";
+    }
+    "coding"
+}
+
+fn task_display(t: &Value) -> (String, String) {
+    let key = s(t, "key");
+    let issue = t.get("issue").and_then(Value::as_i64).filter(|n| *n > 0);
+    let repo = s(t, "repo");
+    let lane = key_lane(key);
+    let mut what = match issue {
+        Some(n) if !repo.is_empty() => format!("{repo} #{n}"),
+        Some(n) => format!("#{n}"),
+        None => repo.to_string(),
+    };
+    if !lane.is_empty() {
+        what = format!("{what} · {lane}")
+            .trim_start_matches(" · ")
+            .to_string();
+    }
+    let title = clip(s(t, "title"), 110);
+    if !title.is_empty() {
+        (title, what)
+    } else if issue.is_some() {
+        (what, String::new())
+    } else {
+        (key.to_string(), what)
+    }
+}
+
+fn worker_running_rows(i: &Input<'_>, machine: &str, st: &Value) -> (Vec<Value>, usize) {
+    let groups = crate::status::groups_view(st);
+    let Some(items) = groups.get("running").and_then(Value::as_array) else {
+        return (Vec::new(), 0);
+    };
+    let mut out = Vec::new();
+    for t in items {
+        let key = s(t, "key");
+        if key.is_empty() {
+            continue;
+        }
+        let lane_kind = i
+            .lanes
+            .iter()
+            .find(|l| l.worker == machine && l.task_key == key)
+            .map(|l| l.kind.as_str());
+        let (title, what) = task_display(t);
+        let since = t
+            .get("elapsed_s")
+            .and_then(Value::as_i64)
+            .map(span_text)
+            .unwrap_or_default();
+        let url = http_url(s(t, "pr_url")).or_else(|| http_url(s(t, "issue_url")));
+        out.push(json!({
+            "title": title,
+            "what": what,
+            "since": since,
+            "url": url,
+            "provider": s(t, "provider"),
+            "class": task_class(t, lane_kind),
+            "progress": clip(s(t, "progress"), 160),
+        }));
+    }
+    let total = out.len();
+    out.truncate(RECENT_CAP);
+    (out, total)
+}
+
+fn worker_recent_rows(when: &When<'_>, st: &Value) -> Vec<Value> {
+    let updated: HashMap<&str, Timestamp> = st
+        .get("tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t.get("key")?.as_str()?, super::policy::task_time(t)?)))
+        .collect();
+    let groups = crate::status::groups_view(st);
+    struct RecentRow {
+        at: Option<Timestamp>,
+        val: Value,
+    }
+    let mut rows = Vec::new();
+    for (bucket_key, is_fail) in [("done", false), ("failing", true)] {
+        let Some(items) = groups.get(bucket_key).and_then(Value::as_array) else {
+            continue;
+        };
+        for t in items {
+            let key = s(t, "key");
+            if key.is_empty() || crate::telegram::is_assistant_key(key) || key.starts_with("cli-") {
+                continue;
+            }
+            let status = s(t, "status");
+            if is_fail && status == "cancelled" {
+                continue;
+            }
+            let at = updated
+                .get(key)
+                .copied()
+                .or_else(|| super::policy::task_time(t));
+            let (title, what) = task_display(t);
+            let pr_url = http_url(s(t, "pr_url"));
+            let issue_url = http_url(s(t, "issue_url"));
+            let url = pr_url.or(issue_url);
+            let pr_text = pr_url.map(pr_label);
+            let level = if !is_fail {
+                "ok"
+            } else if status == "needs_attention" {
+                "warn"
+            } else {
+                "fail"
+            };
+            let why = if is_fail {
+                let w = clip(s(t, "why"), 160);
+                if w.is_empty() {
+                    if status == "needs_attention" {
+                        "needs you".to_string()
+                    } else {
+                        "failed".to_string()
+                    }
+                } else {
+                    w
+                }
+            } else {
+                String::new()
+            };
+            rows.push(RecentRow {
+                at,
+                val: json!({
+                    "level": level,
+                    "title": title,
+                    "what": what,
+                    "provider": s(t, "provider"),
+                    "when": at.map(|a| when.stamp(a)),
+                    "ago": at.map(|a| when.ago(a)),
+                    "url": url,
+                    "pr_url": pr_url,
+                    "pr_text": pr_text,
+                    "why": why,
+                }),
+            });
+        }
+    }
+    rows.sort_by_key(|a| std::cmp::Reverse(a.at));
+    rows.into_iter().take(RECENT_CAP).map(|r| r.val).collect()
 }
 
 /// (`45%`, `22 of 48 GB free`) from the compute a worker reports.
@@ -975,6 +1788,34 @@ fn worker_rows(
             ))
         })
         .collect();
+    // #362: a proof lane that ended green without `VERDICT: PASS` did not
+    // pass. Only a row with a `verdict` field (a proof lane on a worker that
+    // reads verdicts) is judged.
+    let proof_miss: HashMap<&str, String> = st
+        .get("tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let verdict = t.get("verdict")?;
+            let key = t.get("key")?.as_str()?;
+            use crate::lane_verdict::Verdict;
+            let word = verdict.as_str().unwrap_or("").trim();
+            let parsed = Verdict::from_word(word);
+            if parsed == Some(Verdict::Pass) {
+                return None;
+            }
+            let line = clip(s(t, "verdict_line"), 160);
+            let reason = match (parsed, line.is_empty()) {
+                _ if word.is_empty() => "not proven: its last message has no verdict".to_string(),
+                (Some(Verdict::Fail), true) => "proof failed".to_string(),
+                (Some(Verdict::Fail), false) => format!("proof failed: {line}"),
+                (_, true) => format!("not proven: {}", word.to_lowercase()),
+                (_, false) => format!("not proven: {line}"),
+            };
+            Some((key, reason))
+        })
+        .collect();
     let name_of = |key: &str| {
         issue_names
             .get(key)
@@ -1009,7 +1850,23 @@ fn worker_rows(
                 .or_else(|| super::policy::task_time(t));
             let status = s(t, "status");
             let why = clip(s(t, "why"), 160);
+            let mut recent_failure = false;
+            let missed = (bucket == Bucket::Done)
+                .then(|| proof_miss.get(key))
+                .flatten();
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {
+                // A proof lane that did not pass is listed with the failures.
+                Bucket::Done if missed.is_some() => {
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[2] * 86_400) {
+                        continue;
+                    }
+                    recent_failure = at.is_none_or(|a| when.recent(a));
+                    (
+                        &mut out.failed,
+                        missed.cloned().unwrap_or_default(),
+                        at.map(|a| when.ago(a)).unwrap_or_default(),
+                    )
+                }
                 Bucket::Running => {
                     let since = t
                         .get("elapsed_s")
@@ -1042,10 +1899,10 @@ fn worker_rows(
                     if status == "cancelled" {
                         continue;
                     }
-                    if at.is_some_and(|a| !when.recent(a)) {
-                        out.older_failed += 1;
+                    if at.is_some_and(|a| when.secs_since(a) > FAILED_DAYS[2] * 86_400) {
                         continue;
                     }
+                    recent_failure = at.is_none_or(|a| when.recent(a));
                     let lead = if status == "needs_attention" {
                         "needs you"
                     } else {
@@ -1057,13 +1914,13 @@ fn worker_rows(
                         format!("{lead}: {why}")
                     };
                     (
-                        &mut out.stuck,
+                        &mut out.failed,
                         reason,
                         at.map(|a| when.ago(a)).unwrap_or_default(),
                     )
                 }
                 Bucket::Done => {
-                    if !at.is_some_and(|a| when.is_today(a)) {
+                    if !at.is_some_and(|a| i.range.holds(i.now, a)) {
                         continue;
                     }
                     let outcome = s(t, "last_outcome");
@@ -1106,6 +1963,30 @@ fn worker_rows(
                 (p, m) => format!("{p} / {m}"),
             };
             let hub_note = hub_note_for(i, when, machine, key);
+            let finished = matches!(bucket, Bucket::Done | Bucket::Failing);
+            let elapsed_s = finished
+                .then(|| {
+                    t.get("elapsed_s")
+                        .and_then(Value::as_i64)
+                        .filter(|&s| s >= 0)
+                })
+                .flatten();
+            let tokens = finished
+                .then(|| t.get("tokens").and_then(Value::as_i64).filter(|&n| n > 0))
+                .flatten();
+            let cost_usd = finished
+                .then(|| {
+                    t.get("cost_usd")
+                        .and_then(Value::as_f64)
+                        .filter(|c| c.is_finite() && *c >= 0.0)
+                })
+                .flatten();
+            let metrics = metrics_summary(elapsed_s, tokens, cost_usd);
+            let note = match (metrics.is_empty(), hub_note.is_empty()) {
+                (true, _) => hub_note,
+                (false, true) => metrics,
+                (false, false) => format!("{metrics} · {hub_note}"),
+            };
             // No title: an issue reads as `repo #N`; anything else has only its name.
             let (shown_title, shown_what) = if !title.is_empty() {
                 (title, what)
@@ -1114,23 +1995,49 @@ fn worker_rows(
             } else {
                 (key.to_string(), what)
             };
-            group.push(json!({
+            let class = match (lane, s(t, "role")) {
+                ("", "" | "worker") => "coding".to_string(),
+                ("", role) => role.to_string(),
+                _ => "testing".to_string(),
+            };
+            let mut row = json!({
                 "id": format!("{machine}/{key}"),
                 "title": shown_title,
                 "what": shown_what,
                 "machine": machine,
+                "provider": s(t, "provider"),
+                "repo": repo,
+                "class": class,
+                "age_s": at.map(|a| when.secs_since(a)),
                 "reason": reason,
                 "since": since,
-                "note": hub_note,
+                "note": note,
                 "links": links,
                 "details": pairs(vec![
                     ("Task name on the machine", key.to_string()),
                     ("State on the machine", crate::status::display_status(status).to_string()),
                     ("Provider", provider),
                     ("Why this provider", s(t, "route_reason").to_string()),
+                    ("Duration", elapsed_s.map(span_text).unwrap_or_default()),
+                    ("Tokens", tokens.map(tokens_text).unwrap_or_default()),
+                    ("Cost", cost_usd.map(cost_text).unwrap_or_default()),
                     ("Last change", at.map(|a| when.stamp(a)).unwrap_or_default()),
                 ]),
-            }));
+            });
+            if finished {
+                row["elapsed_s"] = json!(elapsed_s);
+                row["tokens"] = json!(tokens);
+                row["cost_usd"] = json!(cost_usd);
+            }
+            if recent_failure {
+                row["stuck"] = json!(if status == "needs_attention" {
+                    STUCK_NEEDS
+                } else {
+                    STUCK_FAILED
+                });
+                out.stuck.push(row.clone());
+            }
+            group.push(row);
         }
     }
 }
@@ -1159,6 +2066,7 @@ fn last_event(i: &Input<'_>, when: &When<'_>, repo: &str, issue: i64) -> Option<
                 e.kind.as_str(),
                 "ack_timeout_reassigned"
                     | "ack_timeout_released"
+                    | "ack_prior_outcome"
                     | "lane_moved"
                     | "lane_reassigned"
             )
@@ -1180,6 +2088,7 @@ fn lane_what(l: &HubLane) -> String {
         "proof" => "test",
         "coding" => "code",
         "research" => "research",
+        "review" => "",
         other => other,
     };
     let mut parts = vec![format!("{} #{}", l.repo, l.issue)];
@@ -1236,6 +2145,10 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 "title": lane_what(l),
                 "what": "",
                 "machine": l.worker,
+                "provider": "",
+                "repo": l.repo,
+                "class": "",
+                "age_s": created.map(|c| when.secs_since(c)),
                 "reason": reason,
                 "since": since,
                 "note": earlier,
@@ -1256,19 +2169,30 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 "a move was asked for; the hub moves it at its next check".into(),
                 since,
             )),
-            "assigned" if st.is_none() => out.stuck.push(row(
-                format!(
-                    "{} is not answering ({} of {} checks missed); the hub moves or fails it after that",
-                    l.worker,
-                    l.misses.clamp(0, super::MISS_LIMIT),
-                    super::MISS_LIMIT
-                ),
-                since,
-            )),
+            "assigned" if st.is_none() => {
+                let mut r = row(
+                    format!(
+                        "{} is not answering ({} of {} checks missed); the hub moves or fails it after that",
+                        l.worker,
+                        l.misses.clamp(0, super::MISS_LIMIT),
+                        super::MISS_LIMIT
+                    ),
+                    since,
+                );
+                r["stuck"] = json!(STUCK_SILENT);
+                out.stuck.push(r.clone());
+                out.failed.push(r);
+            }
             "assigned" => {
                 let limit = i.cfg.hub.ack_timeout;
                 let mut reason = format!("handed to {}, not started yet", l.worker);
-                if !limit.is_zero() && !l.intake.is_empty() {
+                // #363: the machine still has a run from before the hand-over.
+                if l.detail.starts_with("waiting: ") {
+                    reason = format!(
+                        "handed to {}, which is still busy with a run of it from before; only a new run counts",
+                        l.worker
+                    );
+                } else if !limit.is_zero() && !l.intake.is_empty() {
                     reason.push_str(&format!(
                         "; the hub moves it if it has not started within {}",
                         span_text(limit.as_secs() as i64)
@@ -1276,20 +2200,36 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
                 }
                 out.waiting.push(row(reason, since));
             }
-            "failed" | "expired" if created.is_some_and(|c| when.recent(c)) => {
+            "failed" | "expired" | "not_proven" if created.is_some_and(|c| when.recent(c)) => {
                 let d = l.detail.trim();
-                let reason = if d.contains("no ack") {
-                    "no machine started it in time; the hub gave it back".to_string()
+                let (reason, kind) = if l.state == super::policy::NOT_PROVEN {
+                    let r = if d.is_empty() {
+                        "not proven".to_string()
+                    } else {
+                        format!("not proven: {}", clip(d, 160))
+                    };
+                    (r, STUCK_FAILED)
+                } else if d.contains("no ack") {
+                    (
+                        "no machine started it in time; the hub gave it back".to_string(),
+                        STUCK_FAILED,
+                    )
                 } else if d.contains("unreachable") {
-                    format!("{} stopped answering while it had this task", l.worker)
+                    (
+                        format!("{} stopped answering while it had this task", l.worker),
+                        STUCK_SILENT,
+                    )
                 } else if l.state == "expired" {
-                    "open too long; the hub closed it".to_string()
+                    ("open too long; the hub closed it".to_string(), STUCK_CLOSED)
                 } else if d.is_empty() {
-                    "failed".to_string()
+                    ("failed".to_string(), STUCK_FAILED)
                 } else {
-                    format!("failed: {}", clip(d, 160))
+                    (format!("failed: {}", clip(d, 160)), STUCK_FAILED)
                 };
-                out.stuck.push(row(reason, since));
+                let mut r = row(reason, since);
+                r["stuck"] = json!(kind);
+                out.stuck.push(r.clone());
+                out.failed.push(r);
             }
             _ => {}
         }
@@ -1307,6 +2247,10 @@ fn unplaced_row(issue: &str, reason: &str) -> Value {
         "title": format!("{repo} #{n}"),
         "what": "",
         "machine": "",
+        "provider": "",
+        "repo": repo,
+        "class": "",
+        "age_s": Value::Null,
         "reason": unplaced_reason(reason),
         "since": "",
         "note": "",
@@ -1322,6 +2266,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
         machine: String,
         pct: f64,
         resets: Option<Timestamp>,
+        /// The reset time has passed: the number is an old read.
+        stale: bool,
     }
     // provider -> window -> reads, in first-seen order.
     let mut order: Vec<String> = i.cfg.providers.iter().map(|p| p.name.clone()).collect();
@@ -1366,14 +2312,13 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
                 let Some(ratio) = win.used_ratio.filter(|_| !win.unknown) else {
                     continue;
                 };
-                // A window whose reset time has passed holds an old number.
-                if win.resets_at.is_some_and(|t| t <= i.now) {
-                    continue;
-                }
+                // A window whose reset time has passed holds an old number:
+                // kept, but flagged "stale read", never shown as current.
                 let read = Read {
                     machine: w.name.clone(),
                     pct: (ratio * 100.0).clamp(0.0, 100.0),
                     resets: win.resets_at,
+                    stale: win.resets_at.is_some_and(|t| t <= i.now),
                 };
                 match wins.iter_mut().find(|(n, _)| n == &win.name) {
                     Some((_, v)) => v.push(read),
@@ -1382,7 +2327,23 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             }
         }
     }
-    let bar = |label: String, pct: f64, resets: Option<Timestamp>, machines: Vec<String>| {
+    let stale_bar = |label: String, r: &Read| {
+        json!({
+            "label": label,
+            "pct": r.pct.round() as i64,
+            "level": "warn",
+            "word": "stale read",
+            "stale": true,
+            "resets": r.resets.map(|t| format!("reset time passed ({}); last read {}%", when.stamp(t), r.pct.round() as i64)),
+            "machines": [r.machine.clone()],
+        })
+    };
+    let bar = |provider: &str,
+               window: &str,
+               label: String,
+               pct: f64,
+               resets: Option<Timestamp>,
+               machines: Vec<String>| {
         let level = if pct >= 90.0 {
             "fail"
         } else if pct >= 70.0 {
@@ -1395,20 +2356,31 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             "pct": pct.round() as i64,
             "level": level,
             "word": match level { "fail" => "almost used up", "warn" => "getting full", _ => "" },
+            "stale": false,
             "resets": resets.map(|t| format!("resets {} ({})", when.stamp(t), format_args!("in {}", span_text((t - i.now).as_secs())))),
+            "trend": machines.first().and_then(|m| {
+                super::quota_trend::series(i.samples, m, provider, window, i.now - TREND_SPAN, i.now)
+            }),
             "machines": machines,
         })
     };
     let mut rows = Vec::new();
     let mut silent = Vec::new();
+    let mut why: BTreeMap<String, &'static str> = BTreeMap::new();
     for name in order.into_iter().filter(|n| owned.contains(n)) {
         let wins = by.remove(&name).unwrap_or_default();
         let mut bars = Vec::new();
-        for (win, reads) in wins {
+        let mut stale_bars = Vec::new();
+        for (win, all_reads) in wins {
+            let label = window_label(&win);
+            let (stale, reads): (Vec<Read>, Vec<Read>) =
+                all_reads.into_iter().partition(|r| r.stale);
+            for r in &stale {
+                stale_bars.push(stale_bar(format!("{label} · {}", r.machine), r));
+            }
             if reads.is_empty() {
                 continue;
             }
-            let label = window_label(&win);
             let (lo, hi) = reads.iter().fold((f64::MAX, f64::MIN), |(lo, hi), r| {
                 (lo.min(r.pct), hi.max(r.pct))
             });
@@ -1416,6 +2388,8 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             if hi - lo <= 1.0 {
                 let all: Vec<&Read> = reads.iter().collect();
                 bars.push(bar(
+                    &name,
+                    &win,
                     label,
                     hi,
                     soonest(&all),
@@ -1424,7 +2398,9 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
             } else {
                 for r in &reads {
                     bars.push(bar(
-                        format!("{label} on {}", r.machine),
+                        &name,
+                        &win,
+                        format!("{label} · {}", r.machine),
                         r.pct,
                         r.resets,
                         vec![r.machine.clone()],
@@ -1432,8 +2408,10 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
                 }
             }
         }
+        bars.extend(stale_bars);
         let note = notes.remove(&name).unwrap_or_default().join("; ");
         if bars.is_empty() && note.is_empty() {
+            why.insert(name.clone(), no_meter_reason(i.cfg, &name));
             silent.push(name);
             continue;
         }
@@ -1442,8 +2420,200 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
     json!({
         "rows": rows,
         "no_numbers": silent,
+        "no_numbers_why": why,
         "machines_reporting": reporting,
+        "providers": provider_summary(i, when),
     })
+}
+
+/// `1st`, `2nd`, `3rd`, `4th`, `11th`, `21st`, `112th`.
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// One provider on one machine, from its `/status` `providers[]`.
+struct ProvOn {
+    machine: String,
+    state: &'static str,
+    inflight: u64,
+    max: u64,
+    model: String,
+    reset: Option<Timestamp>,
+}
+
+/// How bad a provider state is: lower needs attention first (#403).
+fn prov_rank(state: &str) -> u8 {
+    match state {
+        "cooling" => 0,
+        "limited" => 1,
+        "degraded" => 2,
+        "ready" => 3,
+        _ => 4,
+    }
+}
+
+/// One compact row per provider for the Providers section (#403): one state
+/// across the machines (the worst one that is not off, and where when only
+/// some machines have it), running n/max, the models, the class lists that
+/// name it, and the reset time only while it is limited or cooling down.
+/// Sorted by what needs attention, then config order.
+fn provider_summary(i: &Input<'_>, when: &When<'_>) -> Value {
+    let mut order: Vec<String> = i.cfg.providers.iter().map(|p| p.name.clone()).collect();
+    let mut on: BTreeMap<String, Vec<ProvOn>> = BTreeMap::new();
+    for w in i.cfg.workers.iter().filter(|w| w.enabled) {
+        let Some(st) = i.snaps.get(&w.name).and_then(|x| x.status.as_ref()) else {
+            continue;
+        };
+        let states = super::router::states_from_status(i.cfg, st, &[]);
+        for p in st
+            .get("providers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let flag = |k: &str| p.get(k).and_then(Value::as_bool) == Some(true);
+            let state = if p.get("enabled").and_then(Value::as_bool) == Some(false) {
+                "off"
+            } else if flag("cooling") {
+                "cooling"
+            } else if flag("skip_new") {
+                "limited"
+            } else if flag("degraded") {
+                "degraded"
+            } else {
+                "ready"
+            };
+            // The window that holds it back resets first.
+            let reset = states.iter().find(|s| s.name == name).and_then(|s| {
+                s.windows
+                    .iter()
+                    .filter(|w| w.rejected || w.used_ratio.is_some_and(|r| r >= w.threshold))
+                    .filter_map(|w| w.resets_at)
+                    .filter(|t| *t > i.now)
+                    .min()
+            });
+            if !order.iter().any(|n| n == name) {
+                order.push(name.to_string());
+            }
+            on.entry(name.to_string()).or_default().push(ProvOn {
+                machine: w.name.clone(),
+                state,
+                inflight: p.get("inflight").and_then(Value::as_u64).unwrap_or(0),
+                max: p.get("max_parallel").and_then(Value::as_u64).unwrap_or(0),
+                model: p
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                reset,
+            });
+        }
+    }
+    let classes = i.cfg.class_lists();
+    let mut rows: Vec<(u8, usize, Value)> = Vec::new();
+    for (idx, name) in order.iter().enumerate() {
+        let Some(list) = on.get(name) else {
+            continue;
+        };
+        let live: Vec<&ProvOn> = list.iter().filter(|p| p.state != "off").collect();
+        let state = live
+            .iter()
+            .map(|p| p.state)
+            .min_by_key(|s| prov_rank(s))
+            .unwrap_or("off");
+        let with: Vec<&str> = list
+            .iter()
+            .filter(|p| p.state == state)
+            .map(|p| p.machine.as_str())
+            .collect();
+        let shared_by_all = with.len()
+            == if state == "off" {
+                list.len()
+            } else {
+                live.len()
+            };
+        let (word, level) = match state {
+            "cooling" => ("Cooling down", "warn"),
+            "limited" => ("Limited", "warn"),
+            "degraded" => ("Degraded", "warn"),
+            "ready" => ("Ready", "ok"),
+            _ => ("Off", "muted"),
+        };
+        let reset = list
+            .iter()
+            .filter(|p| p.state == state)
+            .filter_map(|p| p.reset)
+            .min();
+        let mut models: Vec<String> = Vec::new();
+        for p in list {
+            if !p.model.is_empty() && !models.contains(&p.model) {
+                models.push(p.model.clone());
+            }
+        }
+        let max = (!live.is_empty() && live.iter().all(|p| p.max > 0))
+            .then(|| live.iter().map(|p| p.max).sum::<u64>());
+        let class_order: Vec<String> = classes
+            .iter()
+            .filter_map(|c| {
+                let at = c.providers.iter().position(|p| p == name)?;
+                Some(format!("{} {}", c.name, ordinal(at + 1)))
+            })
+            .collect();
+        let attention = matches!(state, "cooling" | "limited");
+        rows.push((
+            prov_rank(state),
+            idx,
+            json!({
+                "name": name,
+                "state": state,
+                "word": word,
+                "level": level,
+                "where": if shared_by_all || list.len() < 2 { Value::Null } else { json!(with) },
+                "inflight": live.iter().map(|p| p.inflight).sum::<u64>(),
+                "max": max,
+                "models": models,
+                "classes": class_order,
+                "resets": if attention {
+                    reset.map(|t| format!(
+                        "resets {} (in {})",
+                        when.stamp(t),
+                        span_text((t - i.now).as_secs())
+                    ))
+                } else {
+                    None
+                },
+                "machines": list.iter().map(|p| json!({
+                    "name": p.machine,
+                    "state": p.state,
+                    "inflight": p.inflight,
+                    "max": p.max,
+                    "model": p.model,
+                })).collect::<Vec<_>>(),
+            }),
+        ));
+    }
+    rows.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    Value::Array(rows.into_iter().map(|(_, _, v)| v).collect())
+}
+
+/// Why a provider has no quota meter, in a few words.
+fn no_meter_reason(cfg: &Config, name: &str) -> &'static str {
+    match cfg.providers.iter().find(|p| p.name == name) {
+        Some(p) if p.kind == "agy" => "usage output not recognised",
+        Some(p) if p.is_ollama() => "local model, no plan quota",
+        _ => "this provider reports no usage numbers",
+    }
 }
 
 #[cfg(test)]

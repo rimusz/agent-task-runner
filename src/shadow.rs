@@ -592,6 +592,7 @@ async fn ingest_comments(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_after_run(
     cfg: &Config,
     db: &Db,

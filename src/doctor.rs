@@ -356,6 +356,64 @@ fn held_slots_check(checks: &mut Vec<Check>, cfg: &Config) {
         return;
     };
     held_slots_check_with_db(checks, cfg, &db);
+    held_slot_age_check_with_db(checks, cfg, &db, jiff::Timestamp::now());
+}
+
+/// Slots finished tasks have held too long (#364): with `[worktree]
+/// held_slot_release_after` off, any held past its 24h default; with it on,
+/// any already due (atr serve releases those within a minute, so one that
+/// stays means serve is not running or the release keeps failing).
+pub(crate) fn held_slot_age_check_with_db(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    db: &crate::db::Db,
+    now: jiff::Timestamp,
+) {
+    let Ok(held) = crate::poolslots::held(cfg, db, now) else {
+        return;
+    };
+    let limit = cfg
+        .worktree
+        .held_slot_release_after
+        .unwrap_or(crate::config::HELD_SLOT_RELEASE_AFTER_DEFAULT);
+    let over: Vec<String> = held
+        .iter()
+        .filter(|h| match h.release {
+            crate::poolslots::AutoRelease::Off => h.held_for(now).is_some_and(|d| d > limit),
+            // atr serve releases a due slot within a minute: only one left
+            // well past its time is news.
+            crate::poolslots::AutoRelease::Due => h
+                .held_for(now)
+                .is_some_and(|d| d > limit + std::time::Duration::from_secs(600)),
+            _ => false,
+        })
+        .map(|h| {
+            format!(
+                "{} ({}) held by {} for {}",
+                h.name,
+                h.repo,
+                h.holder.task,
+                h.held_for(now)
+                    .map(crate::poolslots::human_age)
+                    .unwrap_or_else(|| "?".into())
+            )
+        })
+        .collect();
+    if over.is_empty() {
+        return;
+    }
+    let hint = if cfg.worktree.held_slot_release_after.is_none() {
+        "auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)"
+    } else {
+        "past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"
+    };
+    push(
+        checks,
+        "held slot age",
+        Status::Warn,
+        over.join("; "),
+        Some(hint.into()),
+    );
 }
 
 pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db: &crate::db::Db) {
@@ -386,6 +444,47 @@ pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db
     );
 }
 
+/// GitHub tasks whose labels say coding but whose stored output is `reply`
+/// (#301): created before #299, when a comment follow-up reset the output.
+fn coding_output_check(checks: &mut Vec<Check>, cfg: &Config) {
+    if !cfg.state_db.exists() {
+        return;
+    }
+    let Ok(db) = crate::db::Db::open(&cfg.state_db) else {
+        return;
+    };
+    coding_output_check_with_db(checks, cfg, &db);
+}
+
+pub(crate) fn coding_output_check_with_db(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    db: &crate::db::Db,
+) {
+    let tasks = db.list_tasks().unwrap_or_default();
+    let found = crate::github::coding_tasks_stored_as_reply(cfg, &tasks);
+    if found.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = found
+        .iter()
+        .map(|(key, out)| format!("{key} (labels give {out})"))
+        .collect();
+    let first = &found[0].0;
+    push(
+        checks,
+        "coding output",
+        Status::Warn,
+        format!(
+            "stored output is reply for a coding-labelled task: {}; a reply task leaves its edits in the worktree and opens no pull request",
+            keys.join(", ")
+        ),
+        Some(format!(
+            "atr repair output {first} (once per task): stores the output its labels give and queues a turn that delivers the work"
+        )),
+    );
+}
+
 /// `gc` (when automatic gc runs) and `worktrees` (what `worktree_root`
 /// holds) (#282).
 fn gc_checks(checks: &mut Vec<Check>, cfg: &Config) {
@@ -402,6 +501,45 @@ fn gc_checks(checks: &mut Vec<Check>, cfg: &Config) {
         let usage = crate::gc::usage(cfg, db);
         worktrees_check(checks, cfg, &usage, crate::gc::free_mb(cfg));
     }
+    broken_worktrees_check(checks, cfg);
+}
+
+pub(crate) fn broken_worktrees_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let entries = crate::worktree::broken_quarantine_entries(&cfg.worktree_root);
+    if entries.is_empty() {
+        return;
+    }
+    let n = entries.len();
+    let sample: Vec<String> = entries
+        .iter()
+        .take(3)
+        .map(|(p, _)| {
+            p.strip_prefix(&cfg.worktree_root)
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        })
+        .collect();
+    let more = if n > 3 {
+        format!(", +{} more", n - 3)
+    } else {
+        String::new()
+    };
+    push(
+        checks,
+        "broken worktrees",
+        Status::Warn,
+        format!(
+            "{n} quarantined broken worktree{} under {} ({}{more})",
+            if n == 1 { "" } else { "s" },
+            cfg.worktree_root.display(),
+            sample.join(", "),
+        ),
+        Some(
+            "inspect for uncommitted work or remove; `atr gc` deletes quarantines older than worktree_retention"
+                .into(),
+        ),
+    );
 }
 
 pub(crate) fn gc_schedule_check(checks: &mut Vec<Check>, cfg: &Config, last_day: Option<&str>) {
@@ -580,12 +718,25 @@ pub async fn run_with_listen(
     github_auth_checks(&mut checks, cfg, config_path);
     github_token_api_check(&mut checks, cfg, config_path).await;
     repo_path_check(&mut checks, cfg);
-    intake_labels_check(&mut checks, cfg);
+    {
+        // `gh label list` per repo: off the async threads.
+        let c2 = cfg.clone();
+        let p2 = config_path.to_path_buf();
+        let found = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            intake_labels_check(&mut out, &c2, &|repo| real_repo_labels(&c2, &p2, repo));
+            out
+        })
+        .await
+        .unwrap_or_default();
+        checks.extend(found);
+    }
     shadow_overlap_check(&mut checks, cfg);
     listen_check(&mut checks, cfg, listen);
     reported_usage_check(&mut checks, cfg);
     provider_model_checks(&mut checks, cfg);
     held_slots_check(&mut checks, cfg);
+    coding_output_check(&mut checks, cfg);
     {
         // Counts files under worktree_root at most once a day: off the
         // async threads.
@@ -601,6 +752,8 @@ pub async fn run_with_listen(
     }
     skip_at_check(&mut checks, cfg);
     telegram_check(&mut checks, cfg, config_path);
+    // #400: the optional chat features, on or off (off = atr as before).
+    checks.push(crate::telegram::features::doctor_check(cfg));
     // telegram agent: one check only while the agent is on.
     if let Some(c) = crate::tgagent::doctor_check(cfg) {
         checks.push(c);
@@ -676,11 +829,15 @@ pub async fn run_with_listen(
     );
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let hub_cfg = cfg.clone();
+        let hub_path = config_path.to_path_buf();
         // Workers are read over HTTP; keep that wait off the runtime worker.
         match tokio::task::spawn_blocking(move || {
             let mut extra = Vec::new();
             hub_check(&mut extra, &hub_cfg, &|w| {
                 crate::hub::http_status(&w.status_url, std::time::Duration::from_secs(6))
+            });
+            hub_worker_labels_check(&mut extra, &hub_cfg, &|repo| {
+                real_repo_labels(&hub_cfg, &hub_path, repo)
             });
             extra
         })
@@ -690,6 +847,29 @@ pub async fn run_with_listen(
             Err(_) => push(
                 &mut checks,
                 "hub",
+                Status::Warn,
+                "check task failed".into(),
+                None,
+            ),
+        }
+    }
+
+    // Commit statuses (#356): the hub's token must be allowed to write them.
+    if cfg.hub.enabled && !cfg.hub.review_labels.is_empty() {
+        let (c2, p2) = (cfg.clone(), config_path.to_path_buf());
+        match tokio::task::spawn_blocking(move || {
+            let mut extra = Vec::new();
+            hub_status_check(&mut extra, &c2, &|repo| {
+                crate::hub::statuses::probe_status_write(&c2, &p2, repo)
+            });
+            extra
+        })
+        .await
+        {
+            Ok(extra) => checks.extend(extra),
+            Err(_) => push(
+                &mut checks,
+                "hub commit statuses",
                 Status::Warn,
                 "check task failed".into(),
                 None,
@@ -1620,22 +1800,190 @@ fn push_env_mode(checks: &mut Vec<Check>, snap: &crate::github_auth::Snapshot) {
     }
 }
 
-/// The label set each watched repo takes issues from (any of them).
-fn intake_labels_check(checks: &mut Vec<Check>, cfg: &Config) {
+/// Reads the labels defined in a GitHub repo (`owner/name`). Injected so
+/// tests run without `gh`.
+type RepoLabels<'a> = &'a dyn Fn(&str) -> anyhow::Result<Vec<String>>;
+
+/// How long doctor waits for one `gh label list`.
+const LABEL_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `gh label list` through the same `gh` and token the hub and poller use.
+fn real_repo_labels(cfg: &Config, config_path: &Path, repo: &str) -> anyhow::Result<Vec<String>> {
+    let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| cfg.github.cli.clone());
+    crate::hub::RealGh {
+        cfg,
+        config_path,
+        gh,
+    }
+    .repo_labels(repo, LABEL_LIST_LIMIT)
+}
+
+/// The command that creates `label` in `repo`. atr never runs it itself.
+pub fn gh_label_create_cmd(repo: &str, label: &str) -> String {
+    let plain = label
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '/'));
+    let label = if plain {
+        label.to_string()
+    } else {
+        format!("'{}'", label.replace('\'', "'\\''"))
+    };
+    format!("gh label create {label} --repo {repo}")
+}
+
+/// `want` minus the labels `have` (GitHub label names ignore case).
+fn missing_labels(want: &[String], have: &[String]) -> Vec<String> {
+    want.iter()
+        .filter(|w| !have.iter().any(|h| h.trim().eq_ignore_ascii_case(w.trim())))
+        .cloned()
+        .collect()
+}
+
+/// The hint for labels missing in `repo`: one `gh label create` each.
+fn label_create_hint(repo: &str, missing: &[String]) -> String {
+    let cmds: Vec<String> = missing
+        .iter()
+        .map(|l| gh_label_create_cmd(repo, l))
+        .collect();
+    format!("create them (atr never does): {}", cmds.join(" && "))
+}
+
+/// The label set each watched repo takes issues from (any of them), looked
+/// up in the GitHub repo (#369): a label that does not exist there can never
+/// be put on an issue, so nothing reaches this host through it.
+fn intake_labels_check(checks: &mut Vec<Check>, cfg: &Config, list: RepoLabels) {
     if !cfg.intake_allows(crate::task::SourceKind::Github) {
         return;
     }
     for r in cfg.enabled_watch_repos() {
-        if !r.github.is_empty() && !r.label.is_empty() {
-            let detail = format!("{}: {}", r.github, r.labels().join(", "));
+        if r.github.is_empty() || r.label.is_empty() {
+            continue;
+        }
+        let want = r.labels();
+        let name = format!("labels {}", r.name);
+        match list(&r.github) {
+            Ok(have) => {
+                let missing = missing_labels(&want, &have);
+                if missing.is_empty() {
+                    push(
+                        checks,
+                        &name,
+                        Status::Ok,
+                        format!("{}: {}", r.github, want.join(", ")),
+                        None,
+                    );
+                } else {
+                    push(
+                        checks,
+                        &name,
+                        Status::Warn,
+                        format!(
+                            "{}: {} not in the GitHub repo (configured: {}); no issue can carry it, so nothing reaches this host through it",
+                            r.github,
+                            missing.join(", "),
+                            want.join(", ")
+                        ),
+                        Some(label_create_hint(&r.github, &missing)),
+                    );
+                }
+            }
+            Err(e) => push(
+                checks,
+                &name,
+                Status::Ok,
+                format!(
+                    "{}: {} (not looked up: {})",
+                    r.github,
+                    want.join(", "),
+                    format!("{e:#}").lines().next().unwrap_or("")
+                ),
+                None,
+            ),
+        }
+    }
+}
+
+/// Hub: every `[[worker]]` hand-over label of each hub repo must exist in
+/// the GitHub repo (#369). The hub skips a worker whose label is missing
+/// there, so such a worker never gets a lane of that repo.
+fn hub_worker_labels_check(checks: &mut Vec<Check>, cfg: &Config, list: RepoLabels) {
+    if !cfg.hub.enabled {
+        return;
+    }
+    for r in cfg.enabled_watch_repos() {
+        if !cfg.hub_watches(&r) {
+            continue;
+        }
+        let allowed = cfg.hub.allowed_for(&r.github, "");
+        let mut want: Vec<(String, String)> = Vec::new();
+        for w in cfg.workers.iter().filter(|w| w.enabled) {
+            if allowed.as_ref().is_some_and(|a| !a.contains(&w.name)) {
+                continue;
+            }
+            want.push((w.name.clone(), w.label.clone()));
+            for lane in crate::hub_config::LANES {
+                if w.can(lane) {
+                    want.push((w.name.clone(), w.lane_label(lane)));
+                }
+            }
+        }
+        if want.is_empty() {
+            continue;
+        }
+        let name = format!("hub labels {}", r.name);
+        let have = match list(&r.github) {
+            Ok(h) => h,
+            Err(e) => {
+                push(
+                    checks,
+                    &name,
+                    Status::Ok,
+                    format!(
+                        "{}: worker labels not looked up: {}",
+                        r.github,
+                        format!("{e:#}").lines().next().unwrap_or("")
+                    ),
+                    None,
+                );
+                continue;
+            }
+        };
+        let labels: Vec<String> = want.iter().map(|(_, l)| l.clone()).collect();
+        let missing = missing_labels(&labels, &have);
+        if missing.is_empty() {
             push(
                 checks,
-                &format!("labels {}", r.name),
+                &name,
                 Status::Ok,
-                detail,
+                format!("{}: {} worker label(s) exist", r.github, labels.len()),
                 None,
             );
+            continue;
         }
+        let mut by_worker: Vec<(String, Vec<String>)> = Vec::new();
+        for (w, l) in want.iter().filter(|(_, l)| missing.contains(l)) {
+            match by_worker.iter_mut().find(|(n, _)| n == w) {
+                Some((_, ls)) => ls.push(l.clone()),
+                None => by_worker.push((w.clone(), vec![l.clone()])),
+            }
+        }
+        let detail = by_worker
+            .iter()
+            .map(|(w, ls)| format!("worker {w}: {}", ls.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        push(
+            checks,
+            &name,
+            Status::Warn,
+            format!(
+                "{}: not in the GitHub repo: {detail}; the hub gives no work that needs a missing label to that worker",
+                r.github
+            ),
+            Some(label_create_hint(&r.github, &missing)),
+        );
     }
 }
 
@@ -2003,6 +2351,60 @@ fn host_slots_check(
             host_size(Some(cores as u64), total_memory_mb)
         ),
         Some(SLOT_CAPS_HINT.into()),
+    );
+}
+
+/// The first release whose worker checks that a `pr` or `branch` task
+/// delivered its work before it says `waiting` (#299, in v0.1.77).
+pub(crate) const MIN_DELIVERY_CHECK_VERSION: &str = "0.1.77";
+
+/// A `hub version <worker>` warning when a remote worker does not run the
+/// hub's atr release (#418: older or newer; the git sha is not compared), or,
+/// worded for what it breaks, an atr older than [`MIN_DELIVERY_CHECK_VERSION`]
+/// (#301): such a worker still shows a `pr` task whose push or `gh pr create`
+/// failed as `waiting`, and the hub passes it. Quiet when the worker reports
+/// no version it can read, or the same release as the hub.
+fn hub_worker_version_check(
+    checks: &mut Vec<Check>,
+    worker: &str,
+    status: &serde_json::Value,
+    hub_version: &str,
+) {
+    let version = status
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let behind = |v: &str| crate::hub::dash::version_behind(v, MIN_DELIVERY_CHECK_VERSION);
+    if version.is_empty() {
+        return;
+    }
+    if !behind(version) || behind(hub_version) {
+        if let Some(k) = crate::hub::dash::version_skew(version, hub_version) {
+            let release = |v: &str| v.split_whitespace().next().unwrap_or("").to_string();
+            push(
+                checks,
+                &format!("hub version {worker}"),
+                Status::Warn,
+                format!(
+                    "worker runs atr {}, {} (atr {})",
+                    release(version),
+                    k.of_hub(),
+                    release(hub_version)
+                ),
+                Some("run one atr release on the hub and every worker (`atr upgrade <version>` on the host that differs)".into()),
+            );
+        }
+        return;
+    }
+    push(
+        checks,
+        &format!("hub version {worker}"),
+        Status::Warn,
+        format!(
+            "worker runs atr {version}, older than {MIN_DELIVERY_CHECK_VERSION}: a pr task whose push or gh pr create failed still shows waiting there, and the hub passes it"
+        ),
+        Some("upgrade workers with the hub (`atr upgrade` on that host)".into()),
     );
 }
 
@@ -2395,7 +2797,11 @@ fn service_android_probe(
         return None;
     }
     let shadow = pair.home.join(".config/atr/shadow.env");
-    if read_shadow_env_var(&shadow, "PATH").is_some() {
+    // The launcher may set PATH or the SDK vars from either file; atr cannot
+    // tell what the shell makes of serve-env.sh, so it does not guess.
+    if read_shadow_env_var(&shadow, "PATH").is_some()
+        || pair.home.join(".config/atr/serve-env.sh").exists()
+    {
         return None;
     }
     let home = pair.home.display().to_string();
@@ -2602,6 +3008,54 @@ fn shared_config_check(checks: &mut Vec<Check>, cfg: &Config) {
 /// `[hub]` / `[[worker]]` health. Remote workers are read from their
 /// `/status` through `fetch` (injected for tests). A `daytime_only` worker
 /// that is off outside its window is a warning, never a failure.
+/// With `[hub] review_labels` set, the hub writes commit statuses on each
+/// repo it watches (#356). One line per repo: a token that GitHub refuses
+/// is a failure, no answer is a warning.
+fn hub_status_check(
+    checks: &mut Vec<Check>,
+    cfg: &Config,
+    probe: &dyn Fn(&str) -> crate::hub::statuses::StatusWrite,
+) {
+    use crate::hub::statuses::StatusWrite;
+    if !cfg.hub.enabled || cfg.hub.review_labels.is_empty() {
+        return;
+    }
+    let repos: Vec<String> = cfg
+        .enabled_watch_repos()
+        .into_iter()
+        .filter(|r| cfg.hub_watches(r))
+        .map(|r| r.github.trim().to_string())
+        .collect();
+    for repo in repos {
+        let name = format!("hub commit statuses {repo}");
+        match probe(&repo) {
+            StatusWrite::Yes => push(
+                checks,
+                &name,
+                Status::Ok,
+                "token can write commit statuses".into(),
+                None,
+            ),
+            StatusWrite::No(why) => push(
+                checks,
+                &name,
+                Status::Fail,
+                format!("token cannot write commit statuses: {why}"),
+                Some(
+                    "give the hub's GitHub token Commit statuses: Read and write on this repo (fine-grained PAT), or repo:status (classic)".into(),
+                ),
+            ),
+            StatusWrite::Unknown(why) => push(
+                checks,
+                &name,
+                Status::Warn,
+                format!("could not check: {why}"),
+                None,
+            ),
+        }
+    }
+}
+
 fn hub_check(
     checks: &mut Vec<Check>,
     cfg: &Config,
@@ -2661,7 +3115,7 @@ fn hub_check(
             "hub allowed_workers",
             Status::Warn,
             problems.join("; "),
-            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research; values are [[worker]] names".into()),
+            Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research/review; values are [[worker]] names".into()),
         );
     }
     let now = jiff::Timestamp::now();
@@ -2721,6 +3175,7 @@ fn hub_check(
                     );
                 }
                 hub_worker_slots_check(checks, &w.name, &st);
+                hub_worker_version_check(checks, &w.name, &st, crate::VERSION);
             }
             Err(e)
                 if w.weekend_off(now)
@@ -3045,8 +3500,8 @@ mod tests {
                 ))
                 .unwrap()
             };
-            let plain = cfg_of("atr:mini");
-            let mobile = cfg_of("atr:mini,atr:mini:ios,atr:mini:android");
+            let plain = cfg_of("atr:mhost");
+            let mobile = cfg_of("atr:mhost,atr:mhost:ios,atr:mhost:android");
             let probe = |path: &str, sdk: Option<&Path>| {
                 android_probe_in(
                     OsStr::new(path),
@@ -3080,7 +3535,7 @@ mod tests {
             assert_eq!(c[0].status, Status::Warn);
             assert!(
                 c[0].detail.starts_with("no adb on PATH or in ")
-                    && c[0].detail.contains("this host watches atr:mini:android")
+                    && c[0].detail.contains("this host watches atr:mhost:android")
                     && c[0].detail.contains("android: false"),
                 "{}",
                 c[0].detail
@@ -3195,6 +3650,12 @@ mod tests {
             std::fs::write(&shadow, "PATH=\"$HOME/tools:$PATH\"\n").unwrap();
             assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
             std::fs::remove_file(&shadow).unwrap();
+            // The same for the launcher's host file serve-env.sh.
+            let host_env = home.path().join(".config/atr/serve-env.sh");
+            std::fs::write(&host_env, "PATH=\"$HOME/tools:$PATH\"\n").unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
+            std::fs::remove_file(&host_env).unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 2);
 
             // A hub runs no tasks: its service file is not looked at.
             std::fs::remove_file(&file).unwrap();
@@ -3642,9 +4103,9 @@ mod tests {
         }
 
         /// The `desktop login` lines of doctor with `defaults` as the
-        /// program, for the user `tom`.
+        /// program, for the user `alice`.
         fn lines(&self, defaults: &Path) -> Vec<Check> {
-            self.lines_for(defaults, Some("tom"))
+            self.lines_for(defaults, Some("alice"))
         }
 
         fn lines_for(&self, defaults: &Path, user: Option<&str>) -> Vec<Check> {
@@ -3678,7 +4139,7 @@ mod tests {
     fn desktop_login_is_ok_when_automatic_login_is_on_for_this_user() {
         use crate::service::Kind;
         let mac = LoginMac::with_worker();
-        let on = mac.defaults("defaults-on", "echo tom");
+        let on = mac.defaults("defaults-on", "echo alice");
         let c = mac.lines(&on);
         assert_eq!(asked(&on), 1);
         assert_eq!(c.len(), 1);
@@ -3688,7 +4149,7 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "automatic login is on for tom: dev.atr.serve starts after a reboot by itself"
+            "automatic login is on for alice: dev.atr.serve starts after a reboot by itself"
         );
         assert_eq!(c[0].hint, None);
 
@@ -3699,7 +4160,7 @@ mod tests {
         assert_eq!(c[0].status, Status::Ok);
         assert_eq!(
             c[0].detail,
-            "automatic login is on for tom: dev.atr.serve and dev.atr.hub start after a reboot by themselves"
+            "automatic login is on for alice: dev.atr.serve and dev.atr.hub start after a reboot by themselves"
         );
 
         // This user's own name is not on record: an automatic login is not
@@ -3714,7 +4175,7 @@ mod tests {
     fn desktop_login_warns_when_automatic_login_is_on_for_another_user() {
         use crate::service::AUTO_LOGIN_CHECK;
         let mac = LoginMac::with_worker();
-        let other = mac.defaults("defaults-other", "echo jerry");
+        let other = mac.defaults("defaults-other", "echo bob");
         let c = mac.lines(&other);
         assert_eq!(asked(&other), 1);
         assert_eq!(c.len(), 1);
@@ -3724,10 +4185,10 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "automatic login is on for jerry, not for tom: dev.atr.serve loads only in the desktop (Aqua) session of tom, so after a reboot nothing of atr runs until tom logs in at the desktop"
+            "automatic login is on for bob, not for alice: dev.atr.serve loads only in the desktop (Aqua) session of alice, so after a reboot nothing of atr runs until alice logs in at the desktop"
         );
         let hint = c[0].hint.as_deref().unwrap();
-        assert!(hint.contains("automatic login for tom"), "{hint}");
+        assert!(hint.contains("automatic login for alice"), "{hint}");
         assert!(hint.contains(AUTO_LOGIN_CHECK), "{hint}");
     }
 
@@ -3753,7 +4214,7 @@ mod tests {
             );
             assert_eq!(
                 c[0].detail,
-                "dev.atr.serve loads only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until tom logs in at the desktop (an SSH login does not count)",
+                "dev.atr.serve loads only in the desktop (Aqua) session and automatic login is off: after a reboot nothing of atr runs until alice logs in at the desktop (an SSH login does not count)",
                 "{name}"
             );
             let hint = c[0].hint.as_deref().unwrap();
@@ -3764,7 +4225,7 @@ mod tests {
                 ),
                 "{hint}"
             );
-            assert!(hint.contains("automatic login for tom"), "{hint}");
+            assert!(hint.contains("automatic login for alice"), "{hint}");
             assert!(hint.contains("docs/INSTALL.md, Headless Mac"), "{hint}");
         }
 
@@ -3801,7 +4262,7 @@ mod tests {
         );
         assert_eq!(
             c[0].detail,
-            "dev.atr.serve loads only in the desktop (Aqua) session, and whether automatic login is on could not be read (defaults: permission denied): without it nothing of atr runs after a reboot until tom logs in at the desktop"
+            "dev.atr.serve loads only in the desktop (Aqua) session, and whether automatic login is on could not be read (defaults: permission denied): without it nothing of atr runs after a reboot until alice logs in at the desktop"
         );
         assert!(c[0].hint.as_deref().unwrap().contains(AUTO_LOGIN_CHECK));
 
@@ -3847,7 +4308,7 @@ mod tests {
         use crate::service::{Kind, Pair};
         // No service installed.
         let mac = LoginMac::new();
-        let on = mac.defaults("defaults-on", "echo tom");
+        let on = mac.defaults("defaults-on", "echo alice");
         assert!(mac.lines(&on).is_empty());
 
         // A plist without the limit loads without a desktop login.
@@ -3882,7 +4343,7 @@ mod tests {
             &mut checks,
             &linux,
             || crate::service::auto_login_with(&on),
-            Some("tom"),
+            Some("alice"),
         );
         assert!(checks.is_empty());
         assert_eq!(asked(&on), 0, "`defaults` was run for nothing");
@@ -4097,24 +4558,48 @@ cli = "/bin/true"
 name = "nixer-app"
 path = "/tmp/nixer-app"
 github = "acme/nixer-app"
-label = "atr:mini"
+label = "atr:mhost"
 [hub]
 enabled = true
 {extra}
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
 status_url = "https://m1.example/status"
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 status_url = "https://rs.example/status"
 daytime_only = true
 window = "00:00-00:01"
 "#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn hub_status_check_fails_a_token_that_cannot_write_statuses() {
+        use crate::hub::statuses::StatusWrite;
+        let cfg = hub_cfg("");
+        let mut checks = Vec::new();
+        hub_status_check(&mut checks, &cfg, &|_| panic!("review off: no probe"));
+        assert!(checks.is_empty());
+        let mut cfg = cfg;
+        cfg.hub.review_labels = vec!["atr:review".into()];
+        let mut checks = Vec::new();
+        hub_status_check(&mut checks, &cfg, &|_| {
+            StatusWrite::No("Resource not accessible by personal access token (HTTP 403)".into())
+        });
+        assert!(!checks.is_empty());
+        assert!(
+            checks.iter().all(|c| matches!(c.status, Status::Fail)),
+            "{checks:?}"
+        );
+        assert!(checks[0].name.starts_with("hub commit statuses "));
+        let mut checks = Vec::new();
+        hub_status_check(&mut checks, &cfg, &|_| StatusWrite::Yes);
+        assert!(checks.iter().all(|c| matches!(c.status, Status::Ok)));
     }
 
     #[test]
@@ -4131,11 +4616,11 @@ window = "00:00-00:01"
         });
         let get = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
         assert_eq!(get("hub").status, Status::Ok);
-        assert_eq!(get("hub worker mini").status, Status::Ok);
+        assert_eq!(get("hub worker mhost").status, Status::Ok);
         assert_eq!(get("hub worker m1").status, Status::Ok);
         // The window is a minute at midnight, so this worker is "off" now
         // (unless the suite runs in that minute).
-        let rs = get("hub worker rsmbp");
+        let rs = get("hub worker rhost");
         assert!(matches!(rs.status, Status::Warn | Status::Fail), "{rs:?}");
         // Tincan is off in this config: the end-wake warns.
         assert_eq!(get("hub end-wake").status, Status::Warn);
@@ -4244,8 +4729,8 @@ window = "00:00-00:01"
             Status::Ok
         );
         // The hub's own (local) worker and an unreachable worker get no slots line.
-        assert!(checks.iter().all(|c| c.name != "hub slots mini"));
-        assert!(checks.iter().all(|c| c.name != "hub slots rsmbp"));
+        assert!(checks.iter().all(|c| c.name != "hub slots mhost"));
+        assert!(checks.iter().all(|c| c.name != "hub slots rhost"));
 
         // Caps set on the worker: ok, with the caps.
         let checks = run(serde_json::json!({
@@ -4292,9 +4777,139 @@ window = "00:00-00:01"
     }
 
     #[test]
+    fn hub_check_warns_about_a_worker_older_than_the_delivery_check() {
+        let line = |worker: serde_json::Value, hub: &str| {
+            let mut checks = Vec::new();
+            hub_worker_version_check(&mut checks, "m1", &worker, hub);
+            checks
+        };
+        let old = line(
+            serde_json::json!({"version": "0.1.76 (abc1234)"}),
+            "0.1.78 (def5678)",
+        );
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].name, "hub version m1");
+        assert_eq!(old[0].status, Status::Warn);
+        assert!(old[0].detail.contains("0.1.76"), "{}", old[0].detail);
+        assert!(old[0].detail.contains(MIN_DELIVERY_CHECK_VERSION));
+        assert!(old[0]
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("upgrade workers with the hub"));
+        // The hub's release (another build of it), no version, a version
+        // that does not parse: quiet.
+        for (worker, hub) in [
+            (
+                serde_json::json!({"version": "0.1.78 (abc1234)"}),
+                "0.1.78 (def5678)",
+            ),
+            (serde_json::json!({"waiting": false}), "0.1.78"),
+            (serde_json::json!({"version": "garbage"}), "0.1.78"),
+        ] {
+            assert!(
+                line(worker.clone(), hub).is_empty(),
+                "{worker} on hub {hub}"
+            );
+        }
+        // #418: any other release is a mismatch, older or newer; a worker
+        // past the delivery check gets the plain mismatch wording, and so
+        // does one behind a dev-build hub (Cargo.toml version).
+        for (worker, hub, word) in [
+            ("0.1.77 (abc1234)", "0.1.78", "behind the hub"),
+            ("0.2.0", "0.1.78", "ahead of the hub"),
+            ("0.1.70", "0.1.1 (abc1234)", "ahead of the hub"),
+        ] {
+            let got = line(serde_json::json!({ "version": worker }), hub);
+            assert_eq!(got.len(), 1, "{worker} on hub {hub}");
+            assert_eq!(got[0].name, "hub version m1");
+            assert_eq!(got[0].status, Status::Warn);
+            assert!(got[0].detail.contains(word), "{}", got[0].detail);
+            assert!(!got[0].detail.contains("gh pr create"), "{}", got[0].detail);
+        }
+    }
+
+    #[test]
+    fn coding_output_warns_about_a_coding_task_stored_as_reply() {
+        let (dir, cfg, _path) = mini_cfg("");
+        let db = crate::db::Db::open(&dir.path().join("state.db")).unwrap();
+        let task = |key: &str, labels: &str, output: &str, status: &str, source: &str| {
+            db.upsert_task_spec(
+                key,
+                "/r",
+                Some(381),
+                Some("git"),
+                Some(output),
+                None,
+                Some(source),
+            )
+            .unwrap();
+            db.set_task_labels(key, labels).unwrap();
+            db.set_status(key, status).unwrap();
+        };
+        let run = |db: &crate::db::Db| {
+            let mut checks = Vec::new();
+            coding_output_check_with_db(&mut checks, &cfg, db);
+            checks
+        };
+        // Nothing to say: no line.
+        task("ok-1", "atr:code", "pr", "waiting", "github");
+        task("ok-2", "for:atr", "reply", "waiting", "github");
+        task("ok-3", "atr:code", "reply", "done", "github");
+        task("ok-4", "atr:code", "reply", "waiting", "cli");
+        task(
+            "ok-5-ios",
+            "atr:code,atr:m1:ios",
+            "reply",
+            "waiting",
+            "github",
+        );
+        assert!(run(&db).is_empty());
+        // The #381 state: an atr:code issue whose task replies.
+        task("stage-381", "atr:code", "reply", "waiting", "github");
+        task(
+            "stage-382",
+            "atr:code",
+            "reply",
+            "needs_attention",
+            "github",
+        );
+        let checks = run(&db);
+        assert_eq!(checks.len(), 1);
+        let c = &checks[0];
+        assert_eq!(c.name, "coding output");
+        assert_eq!(c.status, Status::Warn);
+        assert!(
+            c.detail.contains("stage-381 (labels give pr)"),
+            "{}",
+            c.detail
+        );
+        assert!(
+            c.detail.contains("stage-382 (labels give pr)"),
+            "{}",
+            c.detail
+        );
+        assert!(!c.detail.contains("ok-"), "{}", c.detail);
+        assert!(
+            c.hint
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("atr repair output stage-381"),
+            "{:?}",
+            c.hint
+        );
+        // `coding_output = "reply"` (the pre-release rehearsal): reply is right.
+        let mut rehearsal = cfg.clone();
+        rehearsal.github.coding_output = "reply".into();
+        let mut checks = Vec::new();
+        coding_output_check_with_db(&mut checks, &rehearsal, &db);
+        assert!(checks.is_empty(), "{checks:?}");
+    }
+
+    #[test]
     fn hub_check_warns_when_the_repo_label_holds_an_intake_label_and_is_quiet_when_off() {
         let mut cfg = hub_cfg("");
-        cfg.repos[0].label = "atr:mini,atr:go".into();
+        cfg.repos[0].label = "atr:mhost,atr:go".into();
         let mut checks = Vec::new();
         hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
         assert!(checks
@@ -4539,7 +5154,7 @@ default_agent = "nixer"
             tmp.path(),
             "queued-slow",
             r#"#!/bin/sh
-echo 'tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.117.255.7:8077/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
+echo 'tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
 exit 1
 "#,
         );
@@ -4630,7 +5245,7 @@ exit 1
             tmp.path(),
             "refused-tincan",
             r#"#!/bin/sh
-echo 'tincan: Post "http://100.117.255.7:8077/v1/send": dial tcp 100.117.255.7:8077: connect: connection refused' >&2
+echo 'tincan: Post "http://100.64.0.20:8080/v1/send": dial tcp 100.64.0.20:8080: connect: connection refused' >&2
 exit 1
 "#,
         );
@@ -4648,7 +5263,7 @@ exit 1
             tmp.path(),
             "send-timeout",
             r#"#!/bin/sh
-echo 'tincan: Post "http://100.117.255.7:8077/v1/send": context deadline exceeded' >&2
+echo 'tincan: Post "http://100.64.0.20:8080/v1/send": context deadline exceeded' >&2
 exit 1
 "#,
         );
@@ -4775,13 +5390,13 @@ allowed_chat_ids = []
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, held, cap_reached (no resumes left)"
+            "failures only: failed, needs_attention, held, cap_reached (no resumes left), waiting_for_input"
         );
         assert_eq!(digest.status, Status::Ok);
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent 2026-12-03");
     }
 
-    /// The live Mini filter: `events` has no `held`, so failure mode loses it.
+    /// A live host's filter: `events` has no `held`, so failure mode loses it.
     #[test]
     fn telegram_failures_mode_names_what_the_events_filter_drops() {
         let (alerts, digest) = tg_lines(
@@ -4796,7 +5411,7 @@ daily_summary = "04:00 UTC"
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held"
+            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held, waiting_for_input"
         );
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent never");
     }
@@ -5416,11 +6031,124 @@ cli = "/bin/true"
         )
         .unwrap();
         let mut checks = Vec::new();
-        intake_labels_check(&mut checks, &cfg);
+        intake_labels_check(&mut checks, &cfg, &|_| {
+            Ok(vec!["For:Atr".into(), "for:agnt".into(), "bug".into()])
+        });
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].name, "labels a");
         assert_eq!(checks[0].detail, "o/a: for:atr, for:agnt");
         assert_eq!(checks[0].status, Status::Ok);
+
+        // #369: a configured label the GitHub repo does not have is a warning
+        // with the command that creates it.
+        let mut checks = Vec::new();
+        intake_labels_check(&mut checks, &cfg, &|_| Ok(vec!["for:atr".into()]));
+        assert_eq!(checks[0].status, Status::Warn, "{:?}", checks[0]);
+        assert!(
+            checks[0]
+                .detail
+                .starts_with("o/a: for:agnt not in the GitHub repo"),
+            "{}",
+            checks[0].detail
+        );
+        assert_eq!(
+            checks[0].hint.as_deref(),
+            Some("create them (atr never does): gh label create for:agnt --repo o/a")
+        );
+
+        // A lookup that fails is not a finding: the labels are listed as before.
+        let mut checks = Vec::new();
+        intake_labels_check(&mut checks, &cfg, &|_| anyhow::bail!("gh: offline"));
+        assert_eq!(checks[0].status, Status::Ok);
+        assert!(checks[0].detail.contains("not looked up: gh: offline"));
+    }
+
+    #[test]
+    fn hub_doctor_warns_about_worker_labels_missing_in_the_repo() {
+        let (dir, _, _) = mini_cfg("");
+        let cfg = crate::config::Config::from_raw(
+            toml::from_str(&format!(
+                r#"repo_path = "{}"
+[github]
+enabled = true
+[hub]
+enabled = true
+[[repo]]
+name = "nixer-app"
+path = "/tmp/a"
+github = "o/nixer-app"
+label = "atr:mhost"
+[[worker]]
+name = "mhost"
+local = true
+capabilities = ["ios", "android"]
+[[worker]]
+name = "rhost"
+status_url = "http://127.0.0.1:9/status"
+capabilities = ["ios"]
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+                dir.path().display()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let have = |_: &str| -> anyhow::Result<Vec<String>> {
+            Ok([
+                "atr:mhost",
+                "atr:mhost:ios",
+                "atr:mhost:android",
+                "atr:rhost",
+            ]
+            .map(String::from)
+            .to_vec())
+        };
+        let mut checks = Vec::new();
+        hub_worker_labels_check(&mut checks, &cfg, &have);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        let c = &checks[0];
+        assert_eq!(c.name, "hub labels nixer-app");
+        assert_eq!(c.status, Status::Warn);
+        assert!(
+            c.detail
+                .contains("not in the GitHub repo: worker rhost: atr:rhost:ios;"),
+            "{}",
+            c.detail
+        );
+        assert_eq!(
+            c.hint.as_deref(),
+            Some("create them (atr never does): gh label create atr:rhost:ios --repo o/nixer-app")
+        );
+
+        let all = |_: &str| -> anyhow::Result<Vec<String>> {
+            Ok([
+                "atr:mhost",
+                "atr:mhost:ios",
+                "atr:mhost:android",
+                "atr:rhost",
+                "atr:rhost:ios",
+            ]
+            .map(String::from)
+            .to_vec())
+        };
+        let mut checks = Vec::new();
+        hub_worker_labels_check(&mut checks, &cfg, &all);
+        assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
+        assert_eq!(checks[0].detail, "o/nixer-app: 5 worker label(s) exist");
+    }
+
+    #[test]
+    fn gh_label_create_cmd_quotes_only_when_needed() {
+        assert_eq!(
+            gh_label_create_cmd("o/r", "atr:rhost"),
+            "gh label create atr:rhost --repo o/r"
+        );
+        assert_eq!(
+            gh_label_create_cmd("o/r", "needs review"),
+            "gh label create 'needs review' --repo o/r"
+        );
     }
 
     /// #245: doctor names the poller state in the words `atr status` uses.
@@ -5735,7 +6463,7 @@ kind = "cursor"
         assert_eq!(checks[1].status, Status::Warn);
         assert!(checks[1].detail.contains("[hub] is off"));
         let on = run(&cfg(
-            "[shared_config]\nserve = true\n[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n",
+            "[shared_config]\nserve = true\n[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\n",
         ));
         assert_eq!(on.len(), 1);
 

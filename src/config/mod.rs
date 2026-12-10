@@ -15,20 +15,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use defaults::{
-    default_agent_name, default_assistant_timeout, default_at, default_avoidable_miss_warn_rate,
-    default_branch, default_branch_prefix, default_cache_warn, default_checklist_bytes,
-    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_daily,
-    default_gc_events, default_gc_on_task_end, default_gc_pool_clean, default_gc_pool_idle_days,
-    default_gc_runs, default_gc_shadow, default_gc_warn_size_gb, default_gc_worktree, default_gh,
-    default_gh_coding_labels, default_gh_coding_output, default_gh_label, default_handoff_bytes,
-    default_headline_min_input, default_heartbeat, default_host_build_jobs_load,
-    default_host_cooldown, default_host_dir, default_host_external_ttl, default_host_load,
-    default_host_mem, default_host_pressure, default_host_settle, default_host_verify_wait,
-    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
-    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
-    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
-    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
-    default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_agent_name, default_assistant_session_max_idle, default_assistant_timeout, default_at,
+    default_avoidable_miss_warn_rate, default_branch, default_branch_prefix, default_cache_warn,
+    default_checklist_bytes, default_cooldown, default_dashboard_bind, default_degraded_stall,
+    default_gc_daily, default_gc_events, default_gc_on_task_end, default_gc_pool_clean,
+    default_gc_pool_idle_days, default_gc_runs, default_gc_shadow, default_gc_warn_size_gb,
+    default_gc_worktree, default_gh, default_gh_coding_labels, default_gh_coding_output,
+    default_gh_label, default_handoff_bytes, default_headline_min_input, default_heartbeat,
+    default_host_build_jobs_load, default_host_cooldown, default_host_dir,
+    default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
+    default_host_settle, default_host_verify_wait, default_kill_grace, default_lessons_bytes,
+    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
+    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
+    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
+    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
     default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
@@ -67,7 +67,7 @@ pub use raw::{
     RawPreset, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview, RawScratch,
     RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource, RawSwarmAwareness,
     RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny,
-    RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo,
+    RawTincan, RawTui, RawUi, RawUpdate, RawVerify, RawVerifyRepo, RawWorktree,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -167,6 +167,9 @@ pub struct TelegramAssistant {
     /// Ordered provider list (deduplicated, validated against `[[provider]]`).
     pub providers: Vec<String>,
     pub timeout: Duration,
+    /// A chat session idle longer than this starts fresh with a short
+    /// summary (#400). Zero = never by age (a changed prompt prefix still does).
+    pub session_max_idle: Duration,
 }
 
 impl Default for TelegramAssistant {
@@ -176,6 +179,7 @@ impl Default for TelegramAssistant {
             provider: String::new(),
             providers: Vec::new(),
             timeout: Duration::from_secs(600),
+            session_max_idle: Duration::from_secs(3600),
         }
     }
 }
@@ -226,6 +230,38 @@ pub struct TelegramAgent {
     pub allow_issue_labels: bool,
     pub status_inject_chars: usize,
     pub memory: TelegramAgentMemory,
+    pub shared_brain: SharedBrain,
+    /// `[[telegram.agent.owner]]`: the same person on Telegram and Slack (#400).
+    pub owners: Vec<Owner>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub name: String,
+    /// Telegram chat id; 0 = none.
+    pub telegram: i64,
+    /// Slack user id; empty = none.
+    pub slack: String,
+}
+
+/// `[telegram.agent.shared_brain]`: read-only rulings and notes from git (#400).
+#[derive(Debug, Clone, Default)]
+pub struct SharedBrain {
+    /// Git URL or local path; empty = off.
+    pub source: String,
+    pub branch: String,
+    /// Folder of the repo whose `*.md` files are read; empty = root.
+    pub subdir: String,
+    pub interval: Duration,
+    pub inject_chars: usize,
+    /// Local clone: `<worktree_root>/_src/assistant-brain`.
+    pub dir: PathBuf,
+}
+
+impl SharedBrain {
+    pub fn enabled(&self) -> bool {
+        !self.source.is_empty()
+    }
 }
 
 impl Default for TelegramAgent {
@@ -238,6 +274,8 @@ impl Default for TelegramAgent {
             allow_issue_labels: false,
             status_inject_chars: default_status_inject_chars(),
             memory: TelegramAgentMemory::default(),
+            shared_brain: SharedBrain::default(),
+            owners: Vec::new(),
         }
     }
 }
@@ -282,14 +320,16 @@ pub struct SlackConfig {
     pub bot_token_env: String,
     pub app_token_env: String,
     pub allowed_user_ids: Vec<String>,
+    /// Channels where @mentions are served (#400); empty = none.
+    pub mention_channels: Vec<String>,
+    /// `[slack] word_commands` (#400, default off): "dashboard" runs /dashboard.
+    pub word_commands: bool,
     /// Canonical event names. Empty = send every task event.
     pub events: Vec<String>,
     pub prefix: String,
     pub daily_summary: String,
     pub api_base: String,
     pub alerts: SlackAlertsConfig,
-    /// Treat a DM that starts with `drain`, `undrain` or `workers` as that command.
-    pub word_commands: bool,
 }
 
 impl Default for SlackConfig {
@@ -299,12 +339,13 @@ impl Default for SlackConfig {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            mention_channels: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),
             api_base: String::new(),
             alerts: SlackAlertsConfig::default(),
-            word_commands: false,
         }
     }
 }
@@ -326,6 +367,9 @@ pub struct TelegramConfig {
     pub api_base: String,
     /// `[telegram] stream_drafts`: live `sendMessageDraft` while the assistant works.
     pub stream_drafts: bool,
+    /// `[telegram] report_back` (#400, default off): chat-started tasks report
+    /// failures and check-only results back to their chat / Slack thread.
+    pub report_back: bool,
     pub assistant: TelegramAssistant,
     pub host_dir: String,
     pub deny: TelegramDeny,
@@ -349,6 +393,7 @@ impl Default for TelegramConfig {
             daily_summary: String::new(),
             api_base: String::new(),
             stream_drafts: false,
+            report_back: false,
             assistant: TelegramAssistant::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
@@ -407,6 +452,7 @@ pub struct Config {
     pub plugin: PluginConfig,
     pub mcp: McpConfig,
     pub cache: CacheConfig,
+    pub worktree: WorktreeConfig,
     pub tui: TuiConfig,
     /// Explicit `[[source]]` entries. Empty means built-in defaults.
     pub sources: Vec<SourceEntry>,
@@ -469,6 +515,45 @@ pub struct CacheConfig {
     /// Untracked paths (relative to the worktree root) that never count as
     /// undelivered work in a pool slot. Default `.boost`, `.boostgraph`.
     pub slot_ignore_untracked: Vec<String>,
+}
+
+/// `[worktree]` (#364).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeConfig {
+    /// How long a finished task may hold a pool slot with undelivered work
+    /// before atr releases it like `atr slots release`. `None` = never.
+    pub held_slot_release_after: Option<Duration>,
+}
+
+/// The default of `[worktree] held_slot_release_after`, and the age past
+/// which `atr doctor` warns about a held slot while auto-release is off.
+pub const HELD_SLOT_RELEASE_AFTER_DEFAULT: Duration = Duration::from_secs(24 * 3600);
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            held_slot_release_after: Some(HELD_SLOT_RELEASE_AFTER_DEFAULT),
+        }
+    }
+}
+
+/// `held_slot_release_after`: absent = 24h; `off`, `never`, `none`, `0`,
+/// `0s` or empty = never.
+pub(crate) fn parse_held_slot_release_after(raw: Option<&str>) -> Result<Option<Duration>> {
+    let Some(raw) = raw else {
+        return Ok(Some(HELD_SLOT_RELEASE_AFTER_DEFAULT));
+    };
+    let t = raw.trim();
+    if t.is_empty()
+        || matches!(
+            t.to_ascii_lowercase().as_str(),
+            "off" | "never" | "none" | "0"
+        )
+    {
+        return Ok(None);
+    }
+    let d = parse_duration(t).context("[worktree] held_slot_release_after")?;
+    Ok((!d.is_zero()).then_some(d))
 }
 
 #[derive(Debug, Clone)]
@@ -1115,18 +1200,37 @@ impl TelegramAssistant {
     }
 
     /// Human form of the configured choice: `grok > codex > claude`, the
-    /// single pin, or `first available`.
+    /// single pin, or `first available (grok first)` (the default order, #400).
     pub fn display(&self) -> String {
         if !self.providers.is_empty() {
             self.providers.join(" > ")
         } else if !self.provider.trim().is_empty() {
             self.provider.trim().to_string()
         } else {
-            "first available".into()
+            "first available (grok first)".into()
         }
     }
 }
 impl Config {
+    /// Ordered provider list for a Telegram/Slack assistant turn (#400):
+    /// `[telegram.assistant] providers` when set; empty when only the single
+    /// `provider` pin is set (that keeps its own path); otherwise every
+    /// `[[provider]]` with the Grok Build (`kind = "grok"`) ones first, then
+    /// the rest in file order. A limited or cooling provider is skipped, so
+    /// the turn fails over down this list.
+    pub fn assistant_order(&self) -> Vec<String> {
+        let ast = &self.telegram.assistant;
+        if !ast.providers.is_empty() {
+            return ast.providers.clone();
+        }
+        if !ast.provider.trim().is_empty() {
+            return Vec::new();
+        }
+        let grok = self.providers.iter().filter(|p| p.kind == "grok");
+        let rest = self.providers.iter().filter(|p| p.kind != "grok");
+        grok.chain(rest).map(|p| p.name.clone()).collect()
+    }
+
     pub fn from_raw(raw: RawConfig) -> Result<Self> {
         if raw.providers.is_empty() {
             bail!("config has no [[provider]] entries; order must be set in TOML");
@@ -1456,6 +1560,7 @@ impl Config {
                     daily_summary: t.daily_summary,
                     api_base: t.api_base,
                     stream_drafts: t.stream_drafts,
+                    report_back: t.report_back,
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
                         provider: t.assistant.provider,
@@ -1471,6 +1576,10 @@ impl Config {
                         },
                         timeout: parse_duration(&t.assistant.timeout)
                             .unwrap_or(Duration::from_secs(600)),
+                        session_max_idle: match t.assistant.session_max_idle.trim() {
+                            "0" => Duration::ZERO,
+                            v => parse_duration(v).unwrap_or(Duration::from_secs(3600)),
+                        },
                     },
                     host_dir: resolve_host_dir(&t.host_dir, &t.mini_dir),
                     deny: TelegramDeny {
@@ -1508,6 +1617,13 @@ impl Config {
                         s.app_token_env.trim().to_string()
                     },
                     allowed_user_ids,
+                    mention_channels: s
+                        .mention_channels
+                        .iter()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                        .collect(),
+                    word_commands: s.word_commands,
                     events: crate::notify::parse_event_names_in(&s.events, "slack.events")?,
                     prefix: if s.prefix.is_empty() {
                         default_tg_prefix()
@@ -1520,7 +1636,6 @@ impl Config {
                         channel: s.alerts.channel.trim().to_string(),
                         mode: TelegramAlerts::parse_in(&s.alerts.mode, "slack.alerts.mode")?,
                     },
-                    word_commands: s.word_commands,
                 }
             },
             handoff: HandoffConfig {
@@ -1850,6 +1965,11 @@ impl Config {
                         })
                         .collect(),
                 },
+            },
+            worktree: WorktreeConfig {
+                held_slot_release_after: parse_held_slot_release_after(
+                    raw.worktree.held_slot_release_after.as_deref(),
+                )?,
             },
             tui: TuiConfig {
                 providers: {

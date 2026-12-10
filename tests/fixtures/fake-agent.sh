@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fake official agent CLIs for atr tests. Emits the JSON shapes seen on the Mini.
+# Fake official agent CLIs for atr tests. Emits the JSON shapes seen on the hub host.
 set -euo pipefail
 
 KIND=$(basename "$0")
@@ -20,7 +20,7 @@ if [[ "${1:-}" == "--version" || "${1:-}" == "-V" || "${1:-}" == "-v" ]]; then
 fi
 
 if [[ "${1:-}" == "models" ]]; then
-  # Live Rs-MBP shapes. Parser must take real ids and drop headers.
+  # Live host-b shapes. Parser must take real ids and drop headers.
   if [[ "$KIND" == "grok" ]]; then
     cat <<'EOF'
 You are logged in with grok.com.
@@ -240,6 +240,8 @@ emit_success() {
 EOF
       ;;
     grok)
+      # Real grok streaming-json sends the answer as text deltas (#400).
+      echo '{"type":"text","data":"done"}'
       # Real grok repeats running totals; atr must store one row (last wins).
       echo '{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":12,"reasoning_tokens":3,"total_tokens":120}}'
       echo '{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":12,"reasoning_tokens":3,"total_tokens":120}}'
@@ -391,6 +393,23 @@ EOF
     fi
     exit 1
     ;;
+  quota_exit3)
+    # agy on the hub host and the M1 (2026-12-08, #361): one stderr line, nothing
+    # on stdout, exit 3.
+    echo "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s." >&2
+    exit 3
+    ;;
+  model_quota_once)
+    # A quota of one model family with a stated reset, on the first run
+    # only; later runs succeed (#361 review: the model chain must still walk).
+    if [[ ! -f "$DIR/${KIND}.quota_once" ]]; then
+      : > "$DIR/${KIND}.quota_once"
+      echo "error: Gemini quota exceeded for this model. Resets in 1h." >&2
+      exit 1
+    fi
+    emit_success
+    exit 0
+    ;;
   unavailable)
     echo '{"type":"result","is_error":true,"result":"connection reset by peer"}'
     exit 1
@@ -515,9 +534,47 @@ PY
     emit_success
     exit 0
     ;;
+  check_only_artifacts)
+    in_harness_worktree || { emit_success; exit 0; }
+    mkdir -p ios android .expo .metro-cache .maestro/tests/run-1 maestro-output
+    printf 'pod\n' > ios/Podfile.lock
+    printf 'build\n' > android/build.log
+    printf '{}\n' > .expo/devices.json
+    printf 'cache\n' > .metro-cache/entry
+    printf '[]\n' > .maestro/tests/run-1/commands.json
+    printf 'ok\n' > maestro-output/flow.log
+    emit_success
+    exit 0
+    ;;
+  commit_success)
+    in_harness_worktree || { emit_success; exit 0; }
+    printf '\nagent-commit\n' >> README.md
+    git add README.md >/dev/null 2>&1
+    git -c user.name=fake -c user.email=fake@example.invalid commit -qm "agent commit" >/dev/null 2>&1 || true
+    emit_success
+    exit 0
+    ;;
+  empty_answer)
+    # Exit 0 with no answer text (#400: grok resumed a stale session and
+    # printed only usage and end).
+    case "$KIND" in
+      grok)
+        echo '{"type":"thought","data":"hmm"}'
+        echo "{\"type\":\"end\",\"stopReason\":\"end_turn\",\"sessionId\":\"${sid}\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"output_tokens\":1}}"
+        ;;
+      *)
+        echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"session_id\":\"${sid}\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}"
+        ;;
+    esac
+    exit 0
+    ;;
   assistant)
     TEXT="${ATR_FAKE_ASSISTANT_TEXT:-Add Kimi with the built-in preset (key → shadow.env).
 ATR: /providers disable grok}"
+    # A test's own final message (#362), kept beside its other fake state.
+    if [[ -f "$DIR/assistant.txt" ]]; then
+      TEXT=$(cat "$DIR/assistant.txt")
+    fi
     python3 - "$TEXT" "$sid" <<'PY'
 import json, sys
 text, sid = sys.argv[1], sys.argv[2]

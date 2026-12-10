@@ -1,14 +1,19 @@
 pub(crate) mod alert;
 mod assistant;
 mod client;
+pub mod command_table;
 mod commands;
 mod confirm;
+pub mod diag;
+pub mod features;
 mod format;
 mod hub_cmds;
+pub mod knowledge;
 mod markdown;
 mod notify_batch;
 mod shared_cmds;
 mod task_card;
+pub mod turn;
 
 #[cfg(test)]
 mod tests;
@@ -34,10 +39,10 @@ pub(crate) use assistant::assistant_reply_for_slack;
 #[cfg(test)]
 use assistant::is_driveable_command;
 pub use assistant::{
-    apply_assistant_timeout, assistant_reply, assistant_snapshot, assistant_stable_suffix,
-    assistant_task_key, chat_from_assistant_key, deliver_assistant_result, ensure_assistant_repo,
-    ensure_host_dir, extend_assistant_prefix, is_assistant_key, parse_atr_commands,
-    thread_from_assistant_key,
+    apply_assistant_timeout, assistant_reply, assistant_retrying, assistant_snapshot,
+    assistant_stable_suffix, assistant_task_key, chat_from_assistant_key, deliver_assistant_result,
+    ensure_assistant_repo, ensure_host_dir, extend_assistant_prefix, is_assistant_key,
+    parse_atr_commands, run_diag_followup, thread_from_assistant_key,
 };
 use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
@@ -65,6 +70,7 @@ use commands::{parse_add_command, AddWorkspace};
 pub(crate) use confirm::confirm_agent;
 #[cfg(test)]
 pub(crate) use confirm::expire_pending_for_test;
+pub use confirm::OWNER_ONLY_TOAST;
 use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 #[cfg(test)]
 use confirm::{insert_pending, next_id, pending, take_pending};
@@ -86,31 +92,13 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
+pub(crate) use task_card::report_back;
 
 pub(super) const MAX_TEXT: usize = 3500;
-pub(super) const COMMANDS: &str = "\
-atr Telegram · all commands
-
-Watch
-• status [done|failed|running|waiting|idle|all] · tasks / task <id> / diff <id>
-• doctor · tokens — health, GitHub tokens
-• usage [period] — spend & cache
-• ui — dashboard link
-• hosts (hub, swarm) — workers, hub queue, host load
-
-Work
-• add [repo|host] [flags] <prompt> — queue (Confirm) · cancel / retry / approve / pr <id>
-• code <repo> [--pr] <prompt> · test <repo> #<n>|<prompt>
-
-Control
-• pause · resume · providers · repos · assistant · new
-• enable / disable · config · shadow
-• providers: enable · disable · move · model (config edits, Confirm)
-• enable / disable are temporary overrides; providers enable/disable persist
-• config: get · set
-
-Prefix with / (e.g. /status).
-Plain text or @provider talks to the assistant; reply to a task card to steer. Queued tasks need Confirm.";
+/// Full `/help` guide, generated from [`command_table::TABLE`].
+pub(super) fn commands_text(agent_on: bool) -> String {
+    command_table::help_text(agent_on)
+}
 
 /// Marks an `Outgoing` text as Telegram HTML; stripped before sending.
 pub(crate) const HTML_MARK: &str = "\u{2063}html\u{2063}";
@@ -121,6 +109,10 @@ pub(crate) enum Transport {
     Telegram,
     Slack {
         channel: String,
+        /// Channel @mention thread (#400); `None` in a DM.
+        thread: Option<String>,
+        /// Slack user who wrote (for the owner mapping); empty when unknown.
+        user: String,
     },
 }
 
@@ -145,7 +137,21 @@ pub(crate) fn is_slack_transport() -> bool {
 
 pub(crate) fn current_slack_channel() -> Option<String> {
     match current_transport() {
-        Transport::Slack { channel } => Some(channel),
+        Transport::Slack { channel, .. } => Some(channel),
+        Transport::Telegram => None,
+    }
+}
+
+pub(crate) fn current_slack_thread() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { thread, .. } => thread,
+        Transport::Telegram => None,
+    }
+}
+
+pub(crate) fn current_slack_user() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { user, .. } => Some(user).filter(|u| !u.is_empty()),
         Transport::Telegram => None,
     }
 }
@@ -670,7 +676,7 @@ fn ensure_typing_ticker(shared: Arc<Shared>) {
 
 /// `/doctor` and `/label` shell out (`atr doctor`, `gh`). `/pr` and `/diff` join
 /// this list when those commands exist. Callback `doctor` is the alert button.
-pub(super) fn update_is_slow(update: &Value) -> bool {
+pub(crate) fn update_is_slow(update: &Value) -> bool {
     if update
         .pointer("/callback_query/data")
         .and_then(|v| v.as_str())
@@ -694,11 +700,12 @@ pub(super) fn update_is_slow(update: &Value) -> bool {
     let cmd = strip_bot_mention(text);
     matches!(
         cmd.split_whitespace().next().unwrap_or(""),
-        "/doctor" | "/label"
+        "/doctor" | "/label" | "/diag"
     )
 }
 
-/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`.
+/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`, or
+/// pulls and pushes the shared brain (#400 review): run off the poll thread.
 fn confirm_is_open_pr(update: &Value) -> bool {
     let Some(data) = update
         .pointer("/callback_query/data")
@@ -719,7 +726,14 @@ fn confirm_is_open_pr(update: &Value) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(|p| p.chat_id == chat && matches!(p.action, Action::OpenPr { .. }))
+        .is_some_and(|p| {
+            p.chat_id == chat
+                && matches!(
+                    p.action,
+                    Action::OpenPr { .. }
+                        | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. })
+                )
+        })
 }
 
 pub(super) fn update_chat_id(update: &Value) -> Option<i64> {
@@ -944,31 +958,17 @@ pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str, toast
         .send_json(body);
 }
 
-/// Commands registered with BotFather via setMyCommands (shown in the `/` menu).
-/// Daily commands only; everything else stays typeable and is listed in /help.
-pub const BOT_COMMANDS: &[(&str, &str)] = &[
-    ("status", "Today's summary & live tasks"),
-    ("code", "Code on a repo (diff & PR)"),
-    ("test", "Run or trigger a proof"),
-    ("tasks", "Today's & recent tasks"),
-    ("task", "Inspect a task: /task <id>"),
-    ("diff", "View diff for a task"),
-    ("new", "Start a fresh chat session"),
-    ("assistant", "Switch chat provider"),
-    ("usage", "Spend & plan quotas"),
-    ("hosts", "Workers, hub queue & host load"),
-    ("doctor", "Health checks (problems only)"),
-    ("help", "Full command guide"),
-];
-
-pub fn bot_commands_payload() -> Value {
-    json!({"commands": BOT_COMMANDS.iter().map(|(c, d)| json!({"command": c, "description": d})).collect::<Vec<_>>()})
+/// `setMyCommands` payload (the `/` menu): every command in
+/// [`command_table::TABLE`], the agent ones only while the agent is on.
+pub fn bot_commands_payload(agent_on: bool) -> Value {
+    json!({"commands": command_table::menu(agent_on)
+        .into_iter()
+        .map(|(c, d)| json!({"command": c, "description": d}))
+        .collect::<Vec<_>>()})
 }
 
-/// The `/` menu is the same tight list with the agent on or off; the agent
-/// commands (`/memory`, `/hub`, ...) stay typeable and are listed in /help.
-pub(super) fn agent_commands_payload(_cfg: &TelegramConfig) -> Value {
-    bot_commands_payload()
+pub(super) fn agent_commands_payload(cfg: &TelegramConfig) -> Value {
+    bot_commands_payload(cfg.agent.enabled)
 }
 
 pub(super) static COMMANDS_SET: OnceLock<()> = OnceLock::new();

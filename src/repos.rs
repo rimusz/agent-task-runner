@@ -1,13 +1,13 @@
 //! `[[repo]]` watch targets: list / add / enable / disable / rm / migrate.
 //!
-//! Existing Mini configs stay on `repo_path` + `[github].repo` until the user
+//! Existing single-repo configs stay on `repo_path` + `[github].repo` until the user
 //! runs `atr config migrate` or `atr repos add` (which migrates first).
 //! `atr init` and `atr serve` never rewrite that shorthand.
 
 use crate::config::{
     expand_path, parse_github_slug, repo_short_name, valid_repo_name, Config, DEFAULT_GITHUB_LABEL,
 };
-use crate::util::sighup_daemon;
+use crate::util::sighup_daemon_for;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -195,7 +195,7 @@ pub enum MigrateOutcome {
 }
 
 /// Convert `repo_path` + `[github].repo` into a `[[repo]]` block.
-/// Never deletes the shorthand keys (Mini keeps its values).
+/// Never deletes the shorthand keys (an existing host keeps its values).
 pub fn migrate(config_path: &Path) -> Result<MigrateOutcome> {
     if has_explicit_repos(config_path)? {
         return Ok(MigrateOutcome::Already);
@@ -380,7 +380,7 @@ fn clone_repo(github: &str, dest: &Path) -> Result<()> {
 
 fn sighup_ok(path: &Path) {
     if let Ok(cfg) = crate::config::load_config(path) {
-        match sighup_daemon(&cfg) {
+        match sighup_daemon_for(&cfg, path) {
             Ok(()) => eprintln!("sent SIGHUP to atr serve"),
             Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
         }
