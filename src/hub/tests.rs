@@ -4797,3 +4797,56 @@ fn a_run_that_starts_on_a_drained_worker_while_the_move_waits_is_stopped() {
         );
     }
 }
+
+/// `/drain m1 --cancel` lands while a hub pass holds m1's lane from before
+/// the command: that pass's final write (here a failure with automatic
+/// retries off) does not clear the mark, and the next pass moves the lane.
+#[test]
+fn a_pass_that_read_the_lane_before_the_drain_cancel_keeps_the_mark() {
+    let mut r = rig("retry_once = false");
+    two_lane_issue(&r, 46);
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-46-ios", 46, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 46 && l.lane == "android")
+            .unwrap();
+    assert_eq!(stale.worker, "m1");
+    // The command commits between that read and the pass's write.
+    hold(&mut r, "m1");
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(
+            stale,
+            "worker m1 unreachable",
+            FailKind::TaskOrWorker,
+            &statuses,
+        )
+        .unwrap();
+    let a = |r: &Rig| {
+        r.lanes(46)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+    };
+    assert_eq!(
+        (a(&r).state.as_str(), a(&r).detail.as_str(), a(&r).tries),
+        ("assigned", crate::db::HUB_REASSIGN_MARK, 0)
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        (a(&r).worker.as_str(), a(&r).state.as_str()),
+        ("mhost", "assigned"),
+        "{}",
+        a(&r).detail
+    );
+}

@@ -390,6 +390,10 @@ pub struct HubLane {
     pub labels_sig: String,
     /// One-line smart-router decision reason (tier, windows checked, host load).
     pub route_reason: String,
+    /// `detail` as it was read from the db (empty for a lane built in code).
+    /// [`Db::hub_update_lane`] uses it so a write from an older read never
+    /// clears an owner's reassign mark it did not see.
+    pub seen_detail: String,
 }
 
 /// One lifecycle event recorded by the hub (ack timeout, expiry, supersede, reset).

@@ -2774,3 +2774,48 @@ fn assistant_usage_counts_only_chat_runs_since() {
         (0, 0)
     );
 }
+
+/// A lane write from a read older than an owner's reassign mark keeps the
+/// mark; a write that saw it, sets it, or moves the lane goes through.
+#[test]
+fn a_stale_lane_write_does_not_clear_a_reassign_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 7,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "m1".into(),
+        label: "atr:m1:ios".into(),
+        state: "assigned".into(),
+        tries: 1,
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 7, std::slice::from_ref(&lane))
+        .unwrap();
+    let read = || db.hub_lanes_for("acme/app", 7).unwrap().remove(0);
+    let mut stale = read();
+    assert_eq!(db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    stale.state = "failed".into();
+    stale.detail = "boom".into();
+    db.hub_update_lane(&stale).unwrap();
+    let now = read();
+    assert_eq!(
+        (now.state.as_str(), now.detail.as_str(), now.tries),
+        ("assigned", HUB_REASSIGN_MARK, 0)
+    );
+    // A write that read the mark may end it.
+    let mut seen = read();
+    seen.misses = 1;
+    seen.detail = "waiting".into();
+    db.hub_update_lane(&seen).unwrap();
+    assert_eq!(read().detail, "waiting");
+    // A stale move to another worker goes through.
+    db.hub_mark_reassign_worker("m1").unwrap();
+    stale.worker = "m2".into();
+    stale.state = "assigned".into();
+    db.hub_update_lane(&stale).unwrap();
+    assert_eq!(read().worker, "m2");
+}

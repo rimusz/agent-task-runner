@@ -2203,7 +2203,7 @@ impl Hub<'_> {
         };
         if w.local {
             if !self.env.act.cancel_local(&lane.task_key) {
-                tracing::warn!(task = %lane.task_key, "hub: drained run not stopped yet; trying again next pass");
+                tracing::warn!(task = %lane.task_key, "hub: drained run not stopped; it may keep running there");
             }
         } else {
             crate::hub_report::queue_worker_cancels(

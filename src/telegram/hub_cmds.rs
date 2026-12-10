@@ -287,6 +287,13 @@ fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String
         }
     }
     if !drain {
+        // Back in service: lanes a `--cancel` left waiting for a free worker
+        // stay here and follow the usual retry.
+        match shared.db.hub_clear_reassign_worker(&wname) {
+            Ok(0) => {}
+            Ok(n) => out.push_str(&format!("{n} lane(s) no longer waiting to move\n")),
+            Err(e) => out.push_str(&format!("clear reassign: {e:#}\n")),
+        }
         return out;
     }
     if !cancel {

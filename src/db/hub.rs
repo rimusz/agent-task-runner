@@ -201,6 +201,7 @@ impl Db {
             head_sha: r.get(13)?,
             labels_sig: r.get(14)?,
             route_reason: r.get(15)?,
+            seen_detail: r.get(11)?,
         })
     }
 
@@ -312,6 +313,17 @@ impl Db {
         )?)
     }
 
+    /// Drop the reassign mark from this worker's still-assigned lanes (an
+    /// undrain). Returns the rows changed.
+    pub fn hub_clear_reassign_worker(&self, worker: &str) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE hub_lanes SET detail = '', updated = ?3
+             WHERE worker = ?1 AND state = 'assigned' AND detail = ?2",
+            params![worker, HUB_REASSIGN_MARK, now_rfc3339()],
+        )?)
+    }
+
     /// Ask the hub to move every still-assigned lane of an issue to another
     /// worker on its next outcome poll (`/hub reassign`). Returns the rows marked.
     pub fn hub_request_reassign(&self, repo: &str, issue: i64) -> Result<usize> {
@@ -340,13 +352,19 @@ impl Db {
     }
 
     /// Update one lane after a status poll, retry, or move.
+    ///
+    /// An owner's reassign mark (`/hub reassign`, `/drain --cancel`) written
+    /// after this lane was read is kept: the write is skipped unless it sets
+    /// the mark itself, was read with the mark, or moves the lane to another
+    /// worker. The next hub pass reads the mark and acts on it.
     pub fn hub_update_lane(&self, l: &HubLane) -> Result<()> {
         let conn = self.lock();
-        conn.execute(
+        let n = conn.execute(
             "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
                  task_key = ?9, detail = ?10, updated = ?11, created = ?12,
                  head_sha = ?13, labels_sig = ?14, route_reason = ?15
-             WHERE repo = ?1 AND issue = ?2 AND lane = ?3",
+             WHERE repo = ?1 AND issue = ?2 AND lane = ?3
+               AND (detail != ?17 OR ?10 = ?17 OR ?16 = ?17 OR worker != ?4)",
             params![
                 l.repo,
                 l.issue,
@@ -363,8 +381,18 @@ impl Db {
                 l.head_sha,
                 l.labels_sig,
                 l.route_reason,
+                l.seen_detail,
+                HUB_REASSIGN_MARK,
             ],
         )?;
+        if n == 0 {
+            tracing::debug!(
+                repo = %l.repo,
+                issue = l.issue,
+                lane = %l.lane,
+                "hub: lane write skipped: a reassign mark arrived after it was read"
+            );
+        }
         Ok(())
     }
 

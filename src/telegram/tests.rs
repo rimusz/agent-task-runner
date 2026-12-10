@@ -4683,4 +4683,15 @@ local = true
         "failed"
     );
     assert!(crate::hub_report::pending_worker_cancels(&shared.db, "mini").is_empty());
+    // Undrain: the lane waiting to move stays on m1 with the usual retry.
+    let o = handle_update(&shared, &tg_msg("/undrain m1"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("2 lane(s) no longer waiting to move"),
+        "{}",
+        o.text
+    );
+    assert!(!marked(12).0);
+    assert!(marked(14).0, "another worker keeps its mark");
 }
