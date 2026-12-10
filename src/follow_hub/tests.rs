@@ -854,3 +854,24 @@ fn every_step_of_the_upgrade_moves_the_watchdog_start() {
     run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
     assert_eq!(*seen.borrow(), vec!["2026-12-10T12:00:00Z".to_string()]);
 }
+
+/// Review of #423: the swap's own idle gate refusing (work arrived after
+/// the first check) changes nothing and is a 30 minute defer.
+#[test]
+fn a_swap_refused_for_new_work_defers() {
+    let (_d, db) = db();
+    let calls = RefCell::new(Vec::new());
+    let notes = |_: &str| Ok(String::new());
+    let mut u = stub(&calls, &notes, Ok(None), Ok(String::new()), true);
+    let swap = |_: &str| -> Result<String> {
+        anyhow::bail!(
+            "worker is not idle: 1 running (app-12). Not upgrading: a restart would interrupt it."
+        )
+    };
+    u.swap = &swap;
+    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    let st = load(&db);
+    assert_eq!(st.last.unwrap().kind, "deferred");
+    assert!(st.backoff_until.is_empty());
+    assert_eq!(st.next_try, "2026-12-10T12:30:00Z");
+}

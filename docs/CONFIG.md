@@ -564,7 +564,8 @@ allowed_chat_ids = [123456789]
 # Empty = every task event (today). Unknown names fail at load.
 # A live host: only problems.
 events = ["failed", "needs_attention", "stalled"]
-# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted).
+# "all" (default) or "failures" (failed, needs_attention, held, cap-exhausted,
+# waiting_for_input, upgrade_failed).
 # alerts = "failures"
 # Daily morning digest time ("HH:MM" in display_timezone, or "HH:MM <TZ>"). Empty = off.
 # daily_summary = "04:00 UTC"
@@ -600,7 +601,7 @@ host_dir = "~/atr-ops"
 `fallback`, `cancelled`, `retry`, `held`, `planned`, `review`, `quota_skip`,
 `compare`, `hook`, `upgrade_done`, `upgrade_failed`, plus opt-in `cache_miss`). Empty sends every standard event
 (excluding opt-in `cache_miss`, which only fires when listed explicitly).
-`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, `upgrade_failed`, and
+`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, `waiting_for_input`, `upgrade_failed`, and
 run-time cap alerts with no resumes left (`all` is the default). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
 never stall / CLI hang / heartbeat). `daily_summary = "04:00 UTC"` sends a daily

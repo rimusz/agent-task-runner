@@ -593,9 +593,13 @@ fn spawn_upgrade(config_path: &Path, cfg: &Config, version: &str) -> Result<()> 
         version.into(),
         "--follow-hub".into(),
     ];
-    let systemd = cfg!(target_os = "linux")
-        && crate::service::service_file_path_for(config_path).exists()
-        && which("systemd-run");
+    let systemd =
+        cfg!(target_os = "linux") && crate::service::service_file_path_for(config_path).exists();
+    if systemd && !which("systemd-run") {
+        // `setsid` does not leave the service's cgroup: the upgrade would die
+        // with the service it restarts, after the swap.
+        bail!("systemd-run not found: a systemd user service cannot start an upgrade that outlives its own restart");
+    }
     let mut cmd = if systemd {
         let mut c = Command::new("systemd-run");
         // The transient unit does not get this process's fds: point its
@@ -761,10 +765,15 @@ pub fn run_upgrade(
     }
     alive();
     if let Err(e) = (u.swap)(version) {
-        return end(
-            "failed",
-            &format!("upgrade: {}", one_line(&format!("{e:#}"))),
-        );
+        let text = format!("{e:#}");
+        // The idle gate before the download: work arrived since the check
+        // above. Nothing changed; try again soon, not in 6 hours.
+        let kind = if text.contains("is not idle") {
+            "deferred"
+        } else {
+            "failed"
+        };
+        return end(kind, &format!("upgrade: {}", one_line(&text)));
     }
     alive();
     // The restart refuses when work arrived during the download: that is

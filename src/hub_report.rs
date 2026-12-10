@@ -776,23 +776,99 @@ pub fn delivery(cfg: &Config, db: &crate::db::Db) -> Option<Link> {
 pub struct Runtime {
     pushed: AtomicBool,
     wake: tokio::sync::Notify,
-    /// The one upgrade slot (#418): which worker may upgrade now. In memory:
-    /// a hub restart frees it, and a lease ends by itself.
-    upgrade_lease: std::sync::Mutex<Option<Lease>>,
 }
 
-/// Who holds the upgrade slot, for which version, until when.
-#[derive(Debug, Clone)]
+/// Who holds the upgrade slot, for which version, until when (RFC 3339).
+/// Kept in the hub's state db (`meta`), so a hub restart in the middle of a
+/// worker's upgrade does not hand the slot to a second worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Lease {
     worker: String,
     version: String,
-    until: Instant,
+    until: String,
 }
+
+/// `meta` key of the hub's [`Lease`].
+const META_LEASE: &str = "hub_upgrade_lease";
 
 /// How long one grant of the upgrade slot lasts. The worker asks again with
 /// every report while it still wants it, so the lease only runs out when the
 /// worker went quiet (an upgrade that never came back).
 pub const UPGRADE_LEASE: Duration = Duration::from_secs(15 * 60);
+
+fn lease_live(l: &Lease, now: Timestamp) -> bool {
+    crate::rfc3339::parse(&l.until).is_some_and(|t| t > now)
+}
+
+/// The upgrade slot for `worker` (#418), in one transaction on the hub's
+/// state db. `want` is the version it asks to upgrade to now (empty = it
+/// does not ask), `running` the version it runs. True when the slot is this
+/// worker's: it was free, its lease ran out, or this worker holds it already
+/// (the ask renews it). A worker that stops asking, or reports the version
+/// it asked for, gives it back. A db error gives no slot.
+pub fn upgrade_slot(
+    db: &crate::db::Db,
+    worker: &str,
+    want: &str,
+    running: &str,
+    now: Timestamp,
+) -> bool {
+    let mut given = false;
+    let res = db.meta_update(META_LEASE, |old| {
+        let mut lease: Option<Lease> = old
+            .filter(|t| !t.is_empty())
+            .and_then(|t| serde_json::from_str(t).ok());
+        let before = lease.clone();
+        if lease.as_ref().is_some_and(|l| !lease_live(l, now)) {
+            lease = None;
+        }
+        if let Some(l) = lease.as_ref().filter(|l| l.worker == worker) {
+            let arrived = crate::hub::dash::version_skew(running, &l.version).is_none()
+                && !running.trim().is_empty();
+            if want.is_empty() || arrived {
+                lease = None;
+            }
+        }
+        // Nothing to ask for: empty, or the version it already runs.
+        let runs_it =
+            !running.trim().is_empty() && crate::hub::dash::version_skew(running, want).is_none();
+        if !want.is_empty() && !runs_it && lease.as_ref().is_none_or(|l| l.worker == worker) {
+            let until = now
+                .checked_add(jiff::SignedDuration::from_secs(
+                    UPGRADE_LEASE.as_secs() as i64
+                ))
+                .unwrap_or(now);
+            lease = Some(Lease {
+                worker: worker.to_string(),
+                version: want.to_string(),
+                until: until.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
+            given = true;
+        }
+        (lease != before).then(|| {
+            lease
+                .as_ref()
+                .and_then(|l| serde_json::to_string(l).ok())
+                .unwrap_or_default()
+        })
+    });
+    if let Err(e) = res {
+        tracing::warn!(worker, "hub: upgrade slot not read: {e:#}");
+        return false;
+    }
+    given
+}
+
+/// The worker that holds the upgrade slot now, and the version, if any.
+pub fn upgrade_holder(db: &crate::db::Db, now: Timestamp) -> Option<(String, String)> {
+    db.meta_get(META_LEASE)
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .and_then(|t| serde_json::from_str::<Lease>(&t).ok())
+        .filter(|l| lease_live(l, now))
+        .map(|l| (l.worker, l.version))
+}
 
 impl Runtime {
     /// A worker reported a task event: the hub loop should read `/status` now.
@@ -814,50 +890,6 @@ impl Runtime {
     /// Resolves at the next [`Self::push`] (or at once if one is pending).
     pub async fn pushed(&self) {
         self.wake.notified().await
-    }
-
-    /// The upgrade slot for `worker` (#418). `want` is the version it asks
-    /// to upgrade to now (empty = it does not ask), `running` the version it
-    /// runs. True when the slot is this worker's: it was free, its lease ran
-    /// out, or this worker holds it already (the ask renews it). A worker
-    /// that stops asking, or reports the version it asked for, gives it back.
-    pub fn upgrade_slot(&self, worker: &str, want: &str, running: &str, now: Instant) -> bool {
-        let mut lease = crate::util::lock_or_recover(&self.upgrade_lease);
-        if lease.as_ref().is_some_and(|l| l.until <= now) {
-            *lease = None;
-        }
-        if let Some(l) = lease.as_ref().filter(|l| l.worker == worker) {
-            let arrived = crate::hub::dash::version_skew(running, &l.version).is_none()
-                && !running.trim().is_empty();
-            if want.is_empty() || arrived {
-                *lease = None;
-            }
-        }
-        // Nothing to ask for: empty, or the version it already runs.
-        let runs_it =
-            !running.trim().is_empty() && crate::hub::dash::version_skew(running, want).is_none();
-        if want.is_empty() || runs_it {
-            return false;
-        }
-        match lease.as_ref() {
-            Some(l) if l.worker != worker => false,
-            _ => {
-                *lease = Some(Lease {
-                    worker: worker.to_string(),
-                    version: want.to_string(),
-                    until: now + UPGRADE_LEASE,
-                });
-                true
-            }
-        }
-    }
-
-    /// The worker that holds the upgrade slot now, if any.
-    pub fn upgrade_holder(&self, now: Instant) -> Option<(String, String)> {
-        crate::util::lock_or_recover(&self.upgrade_lease)
-            .as_ref()
-            .filter(|l| l.until > now)
-            .map(|l| (l.worker.clone(), l.version.clone()))
     }
 }
 
@@ -961,13 +993,14 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     let want =
         crate::util::truncate_utf8(&clean(&report.upgrade_to), MAX_VERSION_BYTES).to_string();
     let hold = cfg.hub.upgrade_hold;
-    let now_i = Instant::now();
-    let had = shared.hub_link.upgrade_holder(now_i).map(|(w, _)| w);
-    let slot = shared.hub_link.upgrade_slot(
+    let now_t = Timestamp::now();
+    let had = upgrade_holder(&shared.db, now_t).map(|(w, _)| w);
+    let slot = upgrade_slot(
+        &shared.db,
         &worker.name,
         if hold { "" } else { &want },
         &report.version,
-        now_i,
+        now_t,
     );
     if slot && had.as_deref() != Some(worker.name.as_str()) {
         tracing::info!(worker = %worker.name, version = %want, "hub: upgrade slot given");
