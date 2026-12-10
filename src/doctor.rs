@@ -947,7 +947,12 @@ pub async fn run_with_listen(
                 let status = if ok { Status::Ok } else { Status::Warn };
                 push(&mut checks, &name, status, detail, hint);
             }
-            // #418: `[upgrade] follow_hub` on this worker.
+        }
+    }
+    // #418: `[upgrade] follow_hub` on this worker, also when no hub is set
+    // (the line then says following cannot work here).
+    if cfg.upgrade.follow_hub && cfg.state_db.exists() {
+        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
             if let Some((ok, detail, hint)) =
                 crate::follow_hub::doctor_line(cfg, &db, jiff::Timestamp::now())
             {

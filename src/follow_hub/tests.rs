@@ -56,7 +56,7 @@ fn input<'a>(own: &'a str, l: &'a Link, busy: Option<&str>) -> Input<'a> {
 
 fn cfg_for_tests(follow: bool) -> Config {
     crate::config::parse_config_toml(&format!(
-        "listen = \"127.0.0.1:0\"\nstate_db = \"/nonexistent/state.db\"\n[upgrade]\nfollow_hub = {follow}\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n"
+        "listen = \"127.0.0.1:0\"\nstate_db = \"/nonexistent/state.db\"\n[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"host-a\"\n[upgrade]\nfollow_hub = {follow}\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n"
     ))
     .unwrap()
 }
@@ -85,6 +85,14 @@ fn off_by_default_and_off_without_a_remote_hub() {
     let cfg = cfg_for_tests(false);
     assert!(status_json(&cfg, &db).is_null());
     assert!(doctor_line(&cfg, &db, now()).is_none());
+    // On, with no hub to report to: the doctor says it cannot work.
+    let no_hub = crate::config::parse_config_toml(
+        "listen = \"127.0.0.1:0\"\nstate_db = \"/nonexistent/state.db\"\n[upgrade]\nfollow_hub = true\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+    )
+    .unwrap();
+    let (ok, detail, hint) = doctor_line(&no_hub, &db, now()).unwrap();
+    assert!(!ok && detail.contains("reports to no hub"), "{detail}");
+    assert!(hint.unwrap().contains("[hub_report] hub_url"));
 }
 
 #[test]
@@ -424,6 +432,9 @@ fn stub<'a>(
         restart,
         health,
         rollback,
+        reopen: Box::leak(Box::new(|| -> Result<Db> {
+            anyhow::bail!("no second connection in this test")
+        })),
     }
 }
 
@@ -727,4 +738,119 @@ fn the_outcome_runs_the_notify_hook_once() {
         std::fs::read_to_string(&out).unwrap(),
         "upgrade_done 999.0.0 host-a;"
     );
+}
+
+/// Review of #423: the rollback renames the saved state db over the live
+/// file, so the outcome must be written through a new connection. Runs the
+/// real restore against a temp backup with the first connection still
+/// open, then reads the result through a fresh one.
+#[test]
+fn the_outcome_after_a_real_rollback_lands_in_the_restored_db() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("state.db");
+    let cfg_path = d.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "listen = \"127.0.0.1:0\"\nstate_db = \"{}\"\nworktree_root = \"{}\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            state.display(),
+            d.path().join("work").display()
+        ),
+    )
+    .unwrap();
+    let marked = State {
+        running: "0.1.90".into(),
+        running_since: stamp(now()),
+        ask: "0.1.90".into(),
+        ..State::default()
+    };
+    // The live db, open for the whole upgrade, as `upgrade_cmd` holds it.
+    let live = Db::open(&state).unwrap();
+    save(&live, &marked);
+    // The backup the swap made: the same state, in a db of its own.
+    let backup = d.path().join("backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    {
+        let b = Db::open(&backup.join("state.db")).unwrap();
+        save(&b, &marked);
+    }
+    std::fs::write(backup.join("atr"), b"old build").unwrap();
+    let bin = d.path().join("atr");
+    std::fs::write(&bin, b"new build").unwrap();
+
+    let calls = RefCell::new(Vec::new());
+    let notes = |_: &str| Ok(String::new());
+    let mut u = stub(
+        &calls,
+        &notes,
+        Ok(None),
+        Err(anyhow::anyhow!("the worker did not answer within 180s")),
+        true,
+    );
+    let rollback = || {
+        crate::upgrade::rollback_forced_with(&cfg_path, &bin, &backup, &|| Ok("restarted".into()))
+    };
+    let reopen = || Db::open(&state);
+    u.rollback = &rollback;
+    u.reopen = &reopen;
+    let text = run_upgrade(&live, "0.1.80", "0.1.90", &u, &now);
+    assert!(text.contains("failed"), "{text}");
+    assert_eq!(std::fs::read(&bin).unwrap(), b"old build");
+
+    let st = load(&Db::open(&state).unwrap());
+    assert!(st.running.is_empty(), "{st:?}");
+    assert_eq!(st.backoff_until, "2026-12-10T18:00:00Z");
+    let o = st.last.unwrap();
+    assert_eq!(o.kind, "failed");
+    assert!(o.line.contains("health check"), "{}", o.line);
+}
+
+/// Review of #423: a restart refused because work arrived during the
+/// download rolls back and tries again in 30 minutes, not 6 hours.
+#[test]
+fn a_restart_refused_for_new_work_defers_instead_of_failing() {
+    let (_d, db) = db();
+    let calls = RefCell::new(Vec::new());
+    let notes = |_: &str| Ok(String::new());
+    let mut u = stub(&calls, &notes, Ok(None), Ok(String::new()), true);
+    let restart = || -> Result<String> {
+        anyhow::bail!(
+            "worker is not idle: 1 queued (app-12). Not restarting: a restart would interrupt it."
+        )
+    };
+    u.restart = &restart;
+    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    let st = load(&db);
+    let o = st.last.clone().unwrap();
+    assert_eq!(o.kind, "deferred", "{o:?}");
+    assert!(st.backoff_until.is_empty());
+    assert_eq!(st.next_try, "2026-12-10T12:30:00Z");
+    assert!(event_of(&st, "host-a").is_none());
+    assert_eq!(*calls.borrow(), vec!["swap", "rollback"]);
+}
+
+/// Review of #423: each step of the upgrade moves the watchdog's start, so
+/// a slow step is not taken for a dead process.
+#[test]
+fn every_step_of_the_upgrade_moves_the_watchdog_start() {
+    let (_d, db) = db();
+    save(
+        &db,
+        &State {
+            running: "0.1.90".into(),
+            running_since: "2026-12-10T11:00:00Z".into(),
+            ..State::default()
+        },
+    );
+    let calls = RefCell::new(Vec::new());
+    let notes = |_: &str| Ok(String::new());
+    let mut u = stub(&calls, &notes, Ok(None), Ok("0.1.90".into()), true);
+    let seen = RefCell::new(Vec::new());
+    let health = |_: &str| -> Result<String> {
+        seen.borrow_mut().push(load(&db).running_since);
+        Ok("0.1.90".into())
+    };
+    u.health = &health;
+    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    assert_eq!(*seen.borrow(), vec!["2026-12-10T12:00:00Z".to_string()]);
 }

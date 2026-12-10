@@ -686,6 +686,10 @@ pub struct Upgrader<'a> {
     /// answers; an error when it does not within the wait.
     pub health: &'a dyn Fn(&str) -> Result<String>,
     pub rollback: &'a dyn Fn() -> Result<String>,
+    /// Open the state db again. A rollback renames the saved db over the
+    /// live file: a connection opened before it still writes to the old
+    /// file, so the outcome after a rollback goes through a new one.
+    pub reopen: &'a dyn Fn() -> Result<Db>,
 }
 
 /// The marker that holds a release, if any: a line of the notes that starts
@@ -719,6 +723,20 @@ pub fn run_upgrade(
         record(db, &from, version, kind, line, now());
         format!("follow hub: {kind}: {version}: {line}")
     };
+    // After a rollback: the db file was replaced, write to the new one.
+    let end_restored = |kind: &str, line: &str| {
+        match (u.reopen)() {
+            Ok(fresh) => record(&fresh, &from, version, kind, line, now()),
+            Err(e) => {
+                tracing::warn!("follow hub: state db not reopened after the rollback: {e:#}");
+                record(db, &from, version, kind, line, now());
+            }
+        }
+        format!("follow hub: {kind}: {version}: {line}")
+    };
+    // Each step says it is alive, so the service's 20 minute watchdog
+    // measures one step, not the whole upgrade.
+    let alive = || touch(db, version, now());
     if version_skew(own, version) != Some(Skew::Behind) {
         return end(
             "deferred",
@@ -741,29 +759,45 @@ pub fn run_upgrade(
         Ok(Some(b)) => return end("deferred", &format!("not idle: {b}")),
         Err(e) => return end("deferred", &format!("work in flight unknown: {e:#}")),
     }
+    alive();
     if let Err(e) = (u.swap)(version) {
         return end(
             "failed",
             &format!("upgrade: {}", one_line(&format!("{e:#}"))),
         );
     }
+    alive();
+    // The restart refuses when work arrived during the download: that is
+    // "try again soon", not a broken build.
+    let mut busy_restart = false;
     let broken = match (u.restart)() {
-        Err(e) => Some(format!("restart: {}", one_line(&format!("{e:#}")))),
-        Ok(_) => match (u.health)(version) {
-            Ok(v) if release(&v) == release(version) => None,
-            Ok(v) => Some(format!(
-                "health check: the worker answers with {}, not {version}",
-                release(&v)
-            )),
-            Err(e) => Some(format!("health check: {}", one_line(&format!("{e:#}")))),
-        },
+        Err(e) => {
+            let text = format!("{e:#}");
+            busy_restart = text.contains("is not idle");
+            Some(format!("restart: {}", one_line(&text)))
+        }
+        Ok(_) => {
+            alive();
+            match (u.health)(version) {
+                Ok(v) if release(&v) == release(version) => None,
+                Ok(v) => Some(format!(
+                    "health check: the worker answers with {}, not {version}",
+                    release(&v)
+                )),
+                Err(e) => Some(format!("health check: {}", one_line(&format!("{e:#}")))),
+            }
+        }
     };
     let Some(line) = broken else {
         return end("done", "the new worker answers /health");
     };
     match (u.rollback)() {
-        Ok(_) => end("failed", &format!("{line}; rolled back to {from}")),
-        Err(e) => end(
+        Ok(_) if busy_restart => end_restored(
+            "deferred",
+            &format!("{line}; the old version stays, next try in 30 min"),
+        ),
+        Ok(_) => end_restored("failed", &format!("{line}; rolled back to {from}")),
+        Err(e) => end_restored(
             "failed",
             &format!(
                 "{line}; rollback failed too ({}): run `atr rollback` on this host",
@@ -771,6 +805,16 @@ pub fn run_upgrade(
             ),
         ),
     }
+}
+
+/// The upgrade process is still at work on `version`: move the watchdog's
+/// start to now.
+fn touch(db: &Db, version: &str, now: Timestamp) {
+    update(db, |st| {
+        if st.running == version {
+            st.running_since = stamp(now);
+        }
+    });
 }
 
 fn one_line(s: &str) -> String {
@@ -804,6 +848,8 @@ pub fn upgrade_cmd(config_path: &Path, version: &str) -> Result<String> {
     // Not `atr rollback`: its idle check would keep a build that failed
     // its health check installed when a task arrived meanwhile.
     let rollback = || crate::upgrade::rollback_failed_follow(config_path);
+    let state_db = cfg.state_db.clone();
+    let reopen = || Db::open(&state_db);
     let u = Upgrader {
         notes: &notes,
         busy: &busy,
@@ -811,6 +857,7 @@ pub fn upgrade_cmd(config_path: &Path, version: &str) -> Result<String> {
         restart: &restart,
         health: &health,
         rollback: &rollback,
+        reopen: &reopen,
     };
     let text = run_upgrade(&db, crate::VERSION, &version, &u, &Timestamp::now);
     if text.contains(": failed: ") {
@@ -936,6 +983,16 @@ pub fn doctor_line(
     }
     if !cfg.upgrade.follow_hub {
         return Some((true, "off ([upgrade] follow_hub = false)".into(), None));
+    }
+    if !matches!(
+        crate::hub_report::target(cfg),
+        Some(crate::hub_report::Target::Http { .. })
+    ) {
+        return Some((
+            false,
+            "on, but this host reports to no hub over HTTP: nothing to follow".into(),
+            Some("set [hub_report] hub_url and worker, or turn [upgrade] follow_hub off".into()),
+        ));
     }
     if let Some(o) = st.last.as_ref().filter(|o| o.kind == "failed") {
         if after(&st.backoff_until, now) {
