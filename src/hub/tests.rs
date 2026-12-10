@@ -4449,3 +4449,42 @@ fn both_gaps_joins_two_missing_lane_labels() {
         "does not watch atr:m1:ios on o/r"
     );
 }
+
+/// #431: one alert per foreign lock state. A failed poll (`None`) neither
+/// clears the stored state nor alerts; a status without `foreign` clears it.
+#[test]
+fn foreign_lock_alert_once_per_state_across_failed_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let on = json!({"runner_lock": {"foreign": true, "owner": "atr-proof", "since": "t1"}});
+    let off = json!({"runner_lock": {"foreign": false, "owner": "k"}});
+
+    let first = foreign_lock_update(&db, "host-a", Some(&on));
+    assert!(first.unwrap().contains("atr-proof"));
+    assert!(
+        foreign_lock_update(&db, "host-a", Some(&on)).is_none(),
+        "same state twice sends once"
+    );
+    assert!(foreign_lock_update(&db, "host-a", None).is_none());
+    assert!(
+        foreign_lock_update(&db, "host-a", Some(&on)).is_none(),
+        "a failed poll in between must not re-arm the alert"
+    );
+    assert_eq!(
+        db.meta_get("runner_lock_foreign:host-a")
+            .unwrap()
+            .as_deref(),
+        Some("atr-proof|t1")
+    );
+
+    assert!(foreign_lock_update(&db, "host-a", Some(&off)).is_none());
+    assert_eq!(
+        db.meta_get("runner_lock_foreign:host-a")
+            .unwrap()
+            .unwrap_or_default(),
+        ""
+    );
+    // A new state after a clear alerts again; another worker is separate.
+    assert!(foreign_lock_update(&db, "host-a", Some(&on)).is_some());
+    assert!(foreign_lock_update(&db, "host-b", Some(&on)).is_some());
+}

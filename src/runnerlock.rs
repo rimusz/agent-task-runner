@@ -90,14 +90,21 @@ impl Drop for RunTrack {
 fn sample_loop(cfg: Config, key: String, pid: Arc<Mutex<Option<u32>>>, stop: Arc<AtomicBool>) {
     let mut seen: BTreeMap<u32, Option<String>> = BTreeMap::new();
     let mut port = None;
+    // The runner clears the shared pid when the CLI exits, before this
+    // thread is joined, so the last CLI pid is kept here for the final claim.
+    let mut cli = RunRoot::default();
+    let mut claim_db = None;
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let batch = collect(&cfg, &key, inflight_pid(&pid));
+        let now = inflight_pid(&pid);
+        cli.update(now);
+        let batch = collect(&cfg, &key, now);
         {
             let _g = lock_ops();
             merge_persist(&cfg, &key, &mut seen, &mut port, &batch);
+            claim_run(&cfg, &key, &cli, &seen, &mut claim_db);
         }
         for _ in 0..5 {
             if stop.load(Ordering::SeqCst) {
@@ -106,12 +113,29 @@ fn sample_loop(cfg: Config, key: String, pid: Arc<Mutex<Option<u32>>>, stop: Arc
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    let root = inflight_pid(&pid);
-    let batch = collect(&cfg, &key, root);
+    let now = inflight_pid(&pid);
+    cli.update(now);
+    let batch = collect(&cfg, &key, now);
     let _g = lock_ops();
     merge_persist(&cfg, &key, &mut seen, &mut port, &batch);
-    claim_run(&cfg, &key, root);
+    claim_run(&cfg, &key, &cli, &seen, &mut claim_db);
     release_locked(&cfg, &key);
+}
+
+/// The last CLI pid this run had, with its start token.
+#[derive(Default)]
+struct RunRoot {
+    pid: u32,
+    ident: Option<String>,
+}
+
+impl RunRoot {
+    fn update(&mut self, now: u32) {
+        if now > 1 && now != self.pid {
+            self.pid = now;
+            self.ident = pid_identity(now);
+        }
+    }
 }
 
 fn inflight_pid(pid: &Mutex<Option<u32>>) -> u32 {
@@ -414,10 +438,19 @@ fn judge(cfg: &Config, db: &Db) -> Verdict {
     verdict
 }
 
-/// When this run's CLI (or a child) is listed in the lock, `owner` becomes
-/// the task key. A live task's own owner is left as it is.
-fn claim_run(cfg: &Config, key: &str, root: u32) {
-    if root <= 1 || key.is_empty() {
+/// When this run's CLI (or a process the sampler saw in its tree) is listed
+/// in the lock, `owner` becomes the task key. A listed pid that is gone still
+/// counts (it was this run's); one that is alive must be the same process
+/// that was seen. An owner that is a different running or queued task is
+/// left alone, as is any owner when the state db cannot say.
+fn claim_run(
+    cfg: &Config,
+    key: &str,
+    cli: &RunRoot,
+    seen: &BTreeMap<u32, Option<String>>,
+    db: &mut Option<Db>,
+) {
+    if key.is_empty() {
         return;
     }
     let path = &cfg.host.runner_lock_path;
@@ -427,10 +460,35 @@ fn claim_run(cfg: &Config, key: &str, root: u32) {
     if meta.owner == key {
         return;
     }
-    let mut tree = crate::runner::descendant_pids(root);
-    tree.push(root);
-    if !meta.pids.iter().any(|pid| tree.contains(pid)) {
+    let ours = |pid: &u32| {
+        let ident = if *pid > 1 && *pid == cli.pid {
+            &cli.ident
+        } else if let Some(ident) = seen.get(pid) {
+            ident
+        } else {
+            return false;
+        };
+        !crate::db::pid_alive(i64::from(*pid)) || still_same(*pid, ident)
+    };
+    if !meta.pids.iter().any(ours) {
         return;
+    }
+    if !meta.owner.trim().is_empty() {
+        if db.is_none() {
+            match Db::open(&cfg.state_db) {
+                Ok(opened) => *db = Some(opened),
+                Err(e) => {
+                    tracing::debug!(task = %key, "runner lock claim: state db: {e:#}");
+                    return;
+                }
+            }
+        }
+        let Some(db) = db.as_ref() else {
+            return;
+        };
+        if matches!(fate(db, Some(&meta.owner)), Fate::Live | Fate::Unknown) {
+            return;
+        }
     }
     if write_owner(path, key) {
         tracing::info!(
@@ -664,8 +722,13 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
         return;
     }
     let owner = snap.owner.clone().unwrap_or_default();
+    // `held` here is the raw pid check: a live pid on a lock whose owner is
+    // missing or not a task means it was kept out its TTL.
+    let pid_alive = crate::hostcaps::runner_lock(path).held;
     let reason = match fate(db, snap.owner.as_deref()) {
-        Fate::Terminal | Fate::Missing => "terminal-owner",
+        Fate::Terminal => "terminal-owner",
+        Fate::Missing | Fate::None if pid_alive => "owner-ttl",
+        Fate::Missing => "terminal-owner",
         _ => "dead-pid",
     };
     tracing::info!(
@@ -1811,7 +1874,9 @@ except Exception:
     }
 
     #[test]
-    fn missing_owner_task_is_terminal() {
+    fn missing_owner_task_past_ttl_is_reaped() {
+        // `write_lock` stamps `started` well past the TTL; a fresh missing
+        // owner waits it out (see `fresh_fixed_owner_is_foreign_and_warned_once`).
         let w = world("exit0", true, fast());
         let pid = spawn_sleeper(&w.kills);
         write_lock(&w.lock, "gone-task", pid, &[pid]);
@@ -1819,7 +1884,7 @@ except Exception:
             let snap = status_snapshot(&w.shared.db, &w.cfg);
             assert!(!snap.held && snap.stale);
         });
-        assert!(logs.contains("terminal-owner"), "{logs}");
+        assert!(logs.contains("owner-ttl"), "{logs}");
         wait_dead(pid);
         assert!(!w.lock.exists());
     }
@@ -1923,8 +1988,22 @@ except Exception:
         write_lock(&w.lock, "atr-proof", pid, &[pid]);
         let logs = capture_logs(|| maintain(&w.cfg, &w.shared.db));
         assert!(logs.contains("runner lock reap"), "{logs}");
+        assert!(logs.contains("owner-ttl"), "{logs}");
         wait_dead(pid);
         assert!(!w.lock.exists());
+    }
+
+    fn run_root(pid: u32) -> RunRoot {
+        let mut root = RunRoot::default();
+        root.update(pid);
+        root
+    }
+
+    fn owner_of(lock: &Path) -> String {
+        fs::read_to_string(lock.join("owner"))
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     #[test]
@@ -1932,16 +2011,80 @@ except Exception:
         let w = world("exit0", true, fast());
         let pid = spawn_sleeper(&w.kills);
         write_lock(&w.lock, "atr-proof", pid, &[]);
-        claim_run(&w.cfg, &w.key, pid);
-        assert_eq!(
-            fs::read_to_string(w.lock.join("owner")).unwrap().trim(),
-            w.key
-        );
-        claim_run(&w.cfg, &w.key, pid);
-        assert_eq!(
-            fs::read_to_string(w.lock.join("owner")).unwrap().trim(),
-            w.key
-        );
+        let mut db = None;
+        claim_run(&w.cfg, &w.key, &run_root(pid), &BTreeMap::new(), &mut db);
+        assert_eq!(owner_of(&w.lock), w.key);
+        claim_run(&w.cfg, &w.key, &run_root(pid), &BTreeMap::new(), &mut db);
+        assert_eq!(owner_of(&w.lock), w.key);
+    }
+
+    /// A lock whose owner is a different running or queued task is never
+    /// taken over, even when it lists this run's pid; the task end then
+    /// leaves that lock and its pids alone.
+    #[test]
+    fn claim_run_leaves_a_lock_owned_by_another_live_task() {
+        let w = world("exit0", true, fast());
+        for status in ["running", "queued"] {
+            w.shared
+                .db
+                .upsert_task("other-task", "not-a-configured-repo", None)
+                .unwrap();
+            w.shared.db.set_status("other-task", status).unwrap();
+            let pid = spawn_sleeper(&w.kills);
+            write_lock(&w.lock, "other-task", pid, &[pid]);
+            let inflight = Arc::new(StdMutex::new(Some(pid)));
+            let track = RunTrack::start(&w.cfg, &w.key, inflight.clone());
+            std::thread::sleep(Duration::from_millis(300));
+            *inflight.lock().unwrap() = None;
+            drop(track);
+            assert_eq!(owner_of(&w.lock), "other-task", "{status}");
+            assert!(w.lock.is_dir(), "{status}");
+            assert!(crate::db::pid_alive(i64::from(pid)), "{status}");
+            fs::remove_dir_all(&w.lock).unwrap();
+        }
+    }
+
+    /// A fixed owner listing this run's CLI is rewritten while the run is
+    /// live, then released with the task.
+    #[test]
+    fn run_track_claims_a_fixed_owner_while_the_run_is_live() {
+        let w = world("exit0", true, fast());
+        let cli = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", cli, &[]);
+        let inflight = Arc::new(StdMutex::new(Some(cli)));
+        let track = RunTrack::start(&w.cfg, &w.key, inflight.clone());
+        let start = std::time::Instant::now();
+        while owner_of(&w.lock) != w.key {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "owner never claimed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(w.lock.is_dir());
+        *inflight.lock().unwrap() = None;
+        drop(track);
+        wait_dead(cli);
+        assert!(!w.lock.exists());
+    }
+
+    /// The runner clears the shared pid (`InflightPidClear`) before the
+    /// tracker is dropped. A fixed owner written after the last sample must
+    /// still be claimed with the saved CLI pid and released at the task end.
+    #[test]
+    fn run_track_claims_at_the_end_after_the_inflight_pid_is_cleared() {
+        let w = world("exit0", true, fast());
+        let cli = spawn_sleeper(&w.kills);
+        let inflight = Arc::new(StdMutex::new(Some(cli)));
+        let track = RunTrack::start(&w.cfg, &w.key, inflight.clone());
+        // Let the sampler see the CLI at least once.
+        std::thread::sleep(Duration::from_millis(400));
+        *inflight.lock().unwrap() = None;
+        write_lock(&w.lock, "atr-proof", cli, &[]);
+        drop(track);
+        // Released as this task's lock: the listed CLI pid is stopped too.
+        wait_dead(cli);
+        assert!(!w.lock.exists(), "lock left after the task end");
     }
 
     #[test]

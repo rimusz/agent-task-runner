@@ -1698,14 +1698,16 @@ missing, is `stale` (free): that pass logs the reason, stops leftover pids from
 the lock, and removes the directory. The same cleanup runs from the self-heal
 and gc ticks. A directory with no readable pid and a live owner counts as held.
 atr writes `owner` as the task key when a listed pid is that run's CLI or
-one of its descendants, so a host script's fixed name or old key does not
-stick. The `owner` string alone never decides a kill: a listed pid of a live
+one of its descendants (checked while the run is live and again when it
+ends), so a host script's fixed name or old key does not stick. An owner that
+is a different running or queued task is never rewritten. The `owner` string alone never decides a kill: a listed pid of a live
 run is never reaped. A lock whose owner is not a live or queued task, and
 whose pids are not a live run, stays while its pid is alive and `started` is
-under two hours (`runner_lock.foreign` on `/status`), then is reaped. The
+under two hours (`runner_lock.foreign` on `/status`), then is reaped (reason
+`owner-ttl`). The
 worker logs that once per owner and time. The hub sends one Telegram message
 for that state, and a `[notify.tincan]` ping to `default_agent` when that is
-set. It is an infra alert, not a task alert, and it does not go to a task's
+set; a worker `/status` poll that fails does not count as a new state. It is an infra alert, not a task alert, and it does not go to a task's
 `notify_agent`. Every reap is logged as `runner lock reap` with its owner,
 reason, and pids. The CLI still gets `ATR_TASK_KEY`.
 `/status` also reports `capabilities` (`ios`: `xcrun simctl help` works on

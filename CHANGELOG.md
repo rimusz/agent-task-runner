@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Runner lock owner is the task key (#431). atr writes `owner` when a listed pid is that run's CLI, so a host script's fixed name (`atr-proof`) or a leftover task key no longer leaves the lock unreaped. A live pid that is not a run, with an owner that is not a live task, is kept for two hours (`runner_lock.foreign`) and then reaped. The worker logs that once per owner and time. The hub sends one Telegram message for that `/status` state, and pings `[notify.tincan] default_agent` when set. It is not a task alert and does not go to a task's `notify_agent`. A listed pid of a live run is still never killed.
+- Runner lock owner is the task key (#431). atr writes `owner` when a listed pid is that run's CLI (checked on every sample of the run and again at its end, with the CLI pid kept after the CLI exits), never over a different running or queued task, so a host script's fixed name (`atr-proof`) or a leftover task key no longer leaves the lock unreaped. A live pid that is not a run, with an owner that is not a live task, is kept for two hours (`runner_lock.foreign`) and then reaped. The worker logs that once per owner and time. The hub sends one Telegram message for that `/status` state (a failed `/status` poll does not reset it), and pings `[notify.tincan] default_agent` when set. It is not a task alert and does not go to a task's `notify_agent`. A non-task owner reaped after the two hours is logged with reason `owner-ttl`. A listed pid of a live run is still never killed.
 
 ## v0.1.82 (2026-12-10)
 
