@@ -2660,7 +2660,10 @@ setTimeout(() => {
         "these stick out sideways at 360 px: {r}"
     );
     assert_eq!(r["shown"], true, "Custom did not open: {r}");
-    assert_eq!(r["kept"], true, "the tokens panel closed on Chart/Table: {r}");
+    assert_eq!(
+        r["kept"], true,
+        "the tokens panel closed on Chart/Table: {r}"
+    );
     assert_eq!(
         r["custom"],
         json!([]),
