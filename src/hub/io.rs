@@ -303,10 +303,7 @@ pub(super) fn gh_status_args(
     state: &str,
     description: &str,
 ) -> Vec<String> {
-    let description: String = crate::public_text::scrub(description)
-        .chars()
-        .take(140)
-        .collect();
+    let description = crate::public_text::public_line(description, &[], 140);
     vec![
         "api".into(),
         "-X".into(),

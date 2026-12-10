@@ -171,12 +171,7 @@ impl Hub<'_> {
         }
         // Worker names are often host names, and statuses are public (#408).
         let workers: Vec<String> = self.cfg.workers.iter().map(|w| w.name.clone()).collect();
-        let description = crate::public_text::scrub(&crate::public_text::scrub_names_as(
-            description,
-            &workers,
-            "<worker>",
-        ));
-        let description: String = description.chars().take(140).collect();
+        let description = crate::public_text::public_line(description, &workers, 140);
         let sig = format!("{sha} {context} {state} {description}");
         // Only a repeat of the last status of this context on this commit is
         // skipped: `pending` after an `error` (a new claim) is written again.

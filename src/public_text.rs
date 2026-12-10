@@ -49,6 +49,16 @@ pub fn scrub(text: &str) -> String {
 /// Names shorter than two characters are ignored; longer names are tried
 /// first, so `host-a-2` is not cut to `<host>-2` by `host-a`. Idempotent: a
 /// name is not matched inside a placeholder such as `<host>`.
+/// A one-line public field (a commit status description, a lane's failure
+/// reason): escapes and controls removed first (so a token split by an
+/// escape is whole again), worker names replaced, scrubbed, and only then
+/// cut to `max` characters, so a cut never leaves part of a name.
+pub fn public_line(text: &str, workers: &[String], max: usize) -> String {
+    let clean = crate::triage::sanitize_comment_max(text, usize::MAX);
+    let named = scrub_names_as(&clean, workers, "<worker>");
+    scrub(&named).chars().take(max).collect()
+}
+
 pub fn scrub_with(text: &str, names: &[String]) -> String {
     scrub_names_as(text, names, HOST)
 }
