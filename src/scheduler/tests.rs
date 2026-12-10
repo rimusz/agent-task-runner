@@ -300,15 +300,25 @@ fn reported_limit_skips_new_until_reset() {
         .unwrap()
         .unwrap();
     assert_eq!(picked.name, "grok");
+    // A stated reset holds the task whose session is on claude too: resuming
+    // it there would only hit the same limit (#361). A soft quota window
+    // still keeps it (`quota_skips_new_task_but_keeps_existing`).
     let old = db.get_task("old-2").unwrap().unwrap();
     assert_eq!(
         pick_provider(&cfg, &db, &inflight, &old, &clock)
             .unwrap()
             .unwrap()
             .name,
-        "claude"
+        "grok"
     );
     let after = crate::clock::Clock::frozen(reset + SignedDuration::from_mins(1));
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &old, &after)
+            .unwrap()
+            .unwrap()
+            .name,
+        "claude"
+    );
     assert_eq!(
         pick_provider(&cfg, &db, &inflight, &new_task, &after)
             .unwrap()
@@ -933,9 +943,7 @@ priority = 10
     assert_eq!(keys[1], "code-old", "{keys:?}");
 }
 
-#[test]
-fn ollama_same_model_is_serial() {
-    let dir = tempfile::tempdir().unwrap();
+fn ollama_cfg(dir: &std::path::Path) -> crate::config::Config {
     let cli = if std::path::Path::new("/bin/true").exists() {
         "/bin/true"
     } else {
@@ -969,13 +977,19 @@ preset = "ollama"
 model = "ollama/mistral"
 cli = "{cli}"
 "#,
-        db = dir.path().join("s.db").display(),
-        root = dir.path().display(),
+        db = dir.join("s.db").display(),
+        root = dir.display(),
         cli = cli,
     );
-    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
     let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
-    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    crate::config::Config::from_raw(raw).unwrap()
+}
+
+#[test]
+fn ollama_same_model_is_serial() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ollama_cfg(dir.path());
     let a = cfg.provider("ol-a").unwrap();
     let b = cfg.provider("ol-b").unwrap();
     let c = cfg.provider("ol-c").unwrap();
@@ -1006,6 +1020,38 @@ cli = "{cli}"
         unavailable(&cfg, c, &db, &inflight, false, &clock).unwrap(),
         None,
         "a different Ollama model can run"
+    );
+}
+
+#[test]
+fn chat_runs_on_an_ollama_model_do_not_make_real_work_wait() {
+    // A chat turn on the same Ollama model is not a slot for real work.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ollama_cfg(dir.path());
+    let b = cfg.provider("ol-b").unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("sl_C1_t1-2", "/etc", None).unwrap();
+    db.start_run("sl_C1_t1-2", "ol-a", "").unwrap();
+    let clock = crate::clock::Clock::system();
+    let slot = |provider: &str| InFlight {
+        provider: provider.into(),
+        pid: 1,
+        run_id: 1,
+        kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        shadow: false,
+    };
+    let mut inflight = HashMap::new();
+    inflight.insert("tg42".to_string(), slot("ol-a"));
+    assert_eq!(
+        unavailable(&cfg, b, &db, &inflight, false, &clock).unwrap(),
+        None,
+        "chat runs on the same model, in process and in the db, do not count"
+    );
+    inflight.insert("demo-1".to_string(), slot("ol-a"));
+    assert_eq!(
+        unavailable(&cfg, b, &db, &inflight, false, &clock).unwrap(),
+        Some("full"),
+        "a real run on the same model still does"
     );
 }
 
@@ -1456,6 +1502,58 @@ fn unavailable_counts_live_foreign_owner_runs() {
 }
 
 #[test]
+fn chat_runs_never_take_a_provider_slot_from_real_work() {
+    // #400: a live Telegram or Slack assistant run does not count
+    // toward max_parallel, in process or in the db.
+    let dir = tempfile::tempdir().unwrap();
+    let serve = shared_with_cli(dir.path(), existing_true_cli());
+    for key in ["tg42", "sl_C1_t1-2"] {
+        serve.db.upsert_task(key, "/etc", None).unwrap();
+        serve.db.start_run(key, "claude", "").unwrap();
+    }
+    // Status shows the same count: chat runs are not in `inflight`.
+    let status = serve.status_json();
+    let claude = status["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["inflight"], 0, "{claude}");
+    let cfg = crate::util::read_or_recover(&serve.config).clone();
+    let p = cfg.provider("claude").unwrap();
+    let clock = crate::clock::Clock::system();
+    let mut inflight = HashMap::new();
+    inflight.insert(
+        "tg42".to_string(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: 1,
+            kill: Arc::new(Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    assert_eq!(
+        unavailable(&cfg, p, &serve.db, &inflight, false, &clock).unwrap(),
+        None,
+        "max_parallel=1 is still free for a real task"
+    );
+    // The db-side cap check agrees: a worker run starts.
+    serve.db.upsert_task("demo-1", "/etc", None).unwrap();
+    assert!(serve
+        .db
+        .try_start_run("demo-1", "claude", "", 1)
+        .unwrap()
+        .is_some());
+    // And a real run does fill it.
+    assert_eq!(
+        unavailable(&cfg, p, &serve.db, &inflight, false, &clock).unwrap(),
+        Some("full")
+    );
+}
+
+#[test]
 fn reconcile_fails_open_run_whose_pid_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let shared = shared_with_cli(dir.path(), "/bin/sleep");
@@ -1554,6 +1652,41 @@ fn recover_restart_orphans_resumes_once_with_note() {
     assert!(prompt::RESTART_PREAMBLE.contains("git push"));
 }
 
+/// #379: the CLI of a killed `atr serve` dies of its broken pipe on its
+/// own. Until it is collected `kill -0` still finds it and `ps` may no
+/// longer name its command. The next start must neither take it for an
+/// unrelated live process nor leave the task: it resumes it.
+#[test]
+fn a_cli_that_exited_but_is_not_collected_yet_is_resumed_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let wt = dir.path().join("wt");
+    let run = orphaned_running_with_worktree(&shared, "task-zombie", &wt);
+    let mut child = std::process::Command::new("sleep")
+        .arg("120")
+        .spawn()
+        .unwrap();
+    let pid = i64::from(child.id());
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    child.kill().unwrap();
+    // Killed, and not collected by this process (its parent) yet.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reconcile::pid_exited(pid) {
+        assert!(std::time::Instant::now() < end, "the child never exited");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(pid_alive(pid), "the test wants an uncollected process");
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+    let t = shared.db.get_task("task-zombie").unwrap().unwrap();
+    assert_eq!(t.status, "queued", "{}", t.result_text);
+    let runs = shared.db.list_runs(Some("task-zombie")).unwrap();
+    let finished = runs.iter().find(|r| r.id == run).unwrap();
+    assert_eq!(finished.outcome.as_deref(), Some("restarted"));
+    child.wait().unwrap();
+}
+
 #[test]
 fn restart_resume_keeps_its_pool_slot() {
     let dir = tempfile::tempdir().unwrap();
@@ -1565,49 +1698,49 @@ fn restart_resume_keeps_its_pool_slot() {
     std::fs::create_dir_all(&slot0).unwrap();
     shared
         .db
-        .upsert_task("mini-299-fa2180dd-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-299-fa2180dd-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-299-fa2180dd-ios", "running")
+        .set_status("mhost-299-fa2180dd-ios", "running")
         .unwrap();
     shared
         .db
-        .set_worktree("mini-299-fa2180dd-ios", &slot0.display().to_string())
+        .set_worktree("mhost-299-fa2180dd-ios", &slot0.display().to_string())
         .unwrap();
     let run = shared
         .db
-        .start_run("mini-299-fa2180dd-ios", "claude", "")
+        .start_run("mhost-299-fa2180dd-ios", "claude", "")
         .unwrap();
     shared.db.set_run_pid(run, 1_999_999_999).unwrap();
     shared.db.set_run_owner(run, None).unwrap();
     shared
         .db
-        .set_task_owner("mini-299-fa2180dd-ios", None)
+        .set_task_owner("mhost-299-fa2180dd-ios", None)
         .unwrap();
 
     assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
     let resumed = shared
         .db
-        .get_task("mini-299-fa2180dd-ios")
+        .get_task("mhost-299-fa2180dd-ios")
         .unwrap()
         .unwrap();
     assert_eq!(resumed.status, "queued");
 
     shared
         .db
-        .upsert_task("mini-282-05f5f64e-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-282-05f5f64e-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-282-05f5f64e-ios", "running")
+        .set_status("mhost-282-05f5f64e-ios", "running")
         .unwrap();
     let other = prepare_pool_slot(
         &shared.db,
         dir.path(),
         &repo,
         "claude",
-        "mini-282-05f5f64e-ios",
+        "mhost-282-05f5f64e-ios",
         None,
         2,
         &[],
@@ -1622,7 +1755,7 @@ fn restart_resume_keeps_its_pool_slot() {
         dir.path(),
         &repo,
         "claude",
-        "mini-299-fa2180dd-ios",
+        "mhost-299-fa2180dd-ios",
         Some(&slot0),
         2,
         &[],
@@ -1642,27 +1775,27 @@ fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
     let slot0 = worktree::pool_slot_path(dir.path(), &repo, "claude", 0);
     shared
         .db
-        .upsert_task("mini-299-fa2180dd-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-299-fa2180dd-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-299-fa2180dd-ios", "running")
+        .set_status("mhost-299-fa2180dd-ios", "running")
         .unwrap();
     shared
         .db
-        .set_worktree("mini-299-fa2180dd-ios", &slot0.display().to_string())
+        .set_worktree("mhost-299-fa2180dd-ios", &slot0.display().to_string())
         .unwrap();
     shared
         .db
-        .upsert_task("mini-282-05f5f64e-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-282-05f5f64e-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-282-05f5f64e-ios", "running")
+        .set_status("mhost-282-05f5f64e-ios", "running")
         .unwrap();
     shared
         .db
-        .set_worktree("mini-282-05f5f64e-ios", &slot0.display().to_string())
+        .set_worktree("mhost-282-05f5f64e-ios", &slot0.display().to_string())
         .unwrap();
     assert_eq!(
         prepare_pool_slot(
@@ -1670,7 +1803,7 @@ fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
             dir.path(),
             &repo,
             "claude",
-            "mini-282-05f5f64e-ios",
+            "mhost-282-05f5f64e-ios",
             Some(&slot0),
             2,
             &[],
@@ -1682,9 +1815,9 @@ fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
     );
     let owner = shared
         .db
-        .worktree_blocked_by(&slot0, "mini-282-05f5f64e-ios", &[])
+        .worktree_blocked_by(&slot0, "mhost-282-05f5f64e-ios", &[])
         .unwrap();
-    assert_eq!(owner.as_deref(), Some("mini-299-fa2180dd-ios"));
+    assert_eq!(owner.as_deref(), Some("mhost-299-fa2180dd-ios"));
 }
 
 #[test]
@@ -2223,7 +2356,7 @@ cli = "{cli}"
 #[test]
 fn cap_messages_are_not_stall_or_hang() {
     let resume = cap_resume_text(
-        "mini-9674b0fc-proof",
+        "mhost-9674b0fc-proof",
         "claude",
         Duration::from_secs(90 * 60),
         1,
@@ -2231,21 +2364,21 @@ fn cap_messages_are_not_stall_or_hang() {
     );
     assert_eq!(
         resume,
-        "cap reached mini-9674b0fc-proof provider=claude after 90m, resuming same session (1/1)"
+        "cap reached mhost-9674b0fc-proof provider=claude after 90m, resuming same session (1/1)"
     );
     assert!(!resume.contains("stalled"));
     assert!(!resume.contains("hang"));
     assert!(!resume.contains("heartbeat"));
-    let hang = stall_hang_text("mini-9674b0fc-proof", "claude");
+    let hang = stall_hang_text("mhost-9674b0fc-proof", "claude");
     assert_eq!(
         hang,
-        "stalled mini-9674b0fc-proof provider=claude (CLI hang / heartbeat)"
+        "stalled mhost-9674b0fc-proof provider=claude (CLI hang / heartbeat)"
     );
     let next = cap_exhausted_next_action(false, true, "claude");
-    let exhausted = cap_exhausted_text("mini-9674b0fc-proof", 1, 1, &next);
+    let exhausted = cap_exhausted_text("mhost-9674b0fc-proof", 1, 1, &next);
     assert_eq!(
         exhausted,
-        "cap reached mini-9674b0fc-proof, same-session retries exhausted (1/1), not overflowing pinned provider=claude; marking needs_attention"
+        "cap reached mhost-9674b0fc-proof, same-session retries exhausted (1/1), not overflowing pinned provider=claude; marking needs_attention"
     );
     assert!(!exhausted.contains("stalled"));
     assert!(!exhausted.contains("hang"));
@@ -2288,27 +2421,27 @@ cli = "{cli}"
     let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
     shared
         .db
-        .upsert_task("mini-9674b0fc-proof", "/repo", None)
+        .upsert_task("mhost-9674b0fc-proof", "/repo", None)
         .unwrap();
     shared
         .db
-        .set_provider_hint("mini-9674b0fc-proof", "claude")
+        .set_provider_hint("mhost-9674b0fc-proof", "claude")
         .unwrap();
     shared
         .db
-        .set_status("mini-9674b0fc-proof", "running")
+        .set_status("mhost-9674b0fc-proof", "running")
         .unwrap();
     let run = shared
         .db
-        .start_run("mini-9674b0fc-proof", "claude", "")
+        .start_run("mhost-9674b0fc-proof", "claude", "")
         .unwrap();
     shared
         .db
-        .enqueue_message("mini-9674b0fc-proof", "prove it", "cli")
+        .enqueue_message("mhost-9674b0fc-proof", "prove it", "cli")
         .unwrap();
     let ids: Vec<i64> = shared
         .db
-        .pending_messages("mini-9674b0fc-proof")
+        .pending_messages("mhost-9674b0fc-proof")
         .unwrap()
         .into_iter()
         .map(|m| m.id)
@@ -2325,7 +2458,7 @@ cli = "{cli}"
         record_cap_hit(
             &shared,
             &cfg,
-            "mini-9674b0fc-proof",
+            "mhost-9674b0fc-proof",
             &provider,
             run,
             false,
@@ -2334,7 +2467,7 @@ cli = "{cli}"
         .unwrap(),
         StallFollowup::Done
     );
-    let t = shared.db.get_task("mini-9674b0fc-proof").unwrap().unwrap();
+    let t = shared.db.get_task("mhost-9674b0fc-proof").unwrap().unwrap();
     assert_eq!(t.status, "queued");
     assert_eq!(t.stall_retries, 1);
     let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
@@ -2342,13 +2475,13 @@ cli = "{cli}"
 
     let run2 = shared
         .db
-        .start_run("mini-9674b0fc-proof", "claude", "")
+        .start_run("mhost-9674b0fc-proof", "claude", "")
         .unwrap();
     assert_eq!(
         record_cap_hit(
             &shared,
             &cfg,
-            "mini-9674b0fc-proof",
+            "mhost-9674b0fc-proof",
             &provider,
             run2,
             false,
@@ -2357,7 +2490,7 @@ cli = "{cli}"
         .unwrap(),
         StallFollowup::Done
     );
-    let t = shared.db.get_task("mini-9674b0fc-proof").unwrap().unwrap();
+    let t = shared.db.get_task("mhost-9674b0fc-proof").unwrap().unwrap();
     assert_eq!(t.status, "needs_attention");
     let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
     assert!(
@@ -2517,7 +2650,7 @@ async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
     let repo = dir.path().join("nixer-app");
     crate::worktree::init_sample_repo(&repo).unwrap();
     let qa = dir.path().join("nixer-qa");
-    let run_dir = qa.join("E-356-M1PRO-0bb1067b-android");
+    let run_dir = qa.join("E-356-M1-0bb1067b-android");
     std::fs::create_dir_all(&run_dir).unwrap();
     let lanes = run_dir.join("lanes.txt");
     let flow_log = run_dir.join("flow.log");
@@ -2694,7 +2827,7 @@ commands = ["grep -q '^MAIN$' tests/check.sh"]
 [[repo]]
 name = "nixer-app"
 path = "{repo}"
-github = "NixerTechnologies/nixer-app"
+github = "ExampleOrg/nixer-app"
 base = "develop"
 [[provider]]
 name = "claude"
@@ -3291,7 +3424,7 @@ fn untracked_tool_dir_does_not_hold_a_pool_slot() {
 }
 
 /// `atr slots` lists the holder; `atr slots release` saves its work under
-/// `refs/atr/leftover/...`, cleans the tree and frees the slot.
+/// `refs/atr/leftover/...` and frees the slot, leaving the files in place.
 #[test]
 fn slots_release_saves_the_work_and_frees_the_slot() {
     let dir = tempfile::tempdir().unwrap();
@@ -3340,14 +3473,15 @@ fn slots_release_saves_the_work_and_frees_the_slot() {
     assert!(done.text().contains(&saved), "{}", done.text());
     assert_eq!(
         std::fs::read_to_string(wt.join("README.md")).unwrap(),
-        "test repo\n",
-        "the tree is clean again"
+        "undelivered edit\n",
+        "the release leaves the files; the next task on the slot resets it"
     );
 
-    // The task keeps its status and history; it no longer points at the tree.
+    // The task keeps its status, history and stored tree (the directory its
+    // next turn prefers); it no longer holds the slot.
     let holder = shared.db.get_task("gh-1").unwrap().unwrap();
     assert_eq!(holder.status, "needs_attention");
-    assert_eq!(holder.worktree, None);
+    assert_eq!(holder.worktree, Some(wt_s.clone()));
     assert!(crate::poolslots::list(&shared.db).unwrap().is_empty());
     let sp = slot_pick(&shared, "gh-2");
     assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("claude"));
@@ -3375,7 +3509,7 @@ fn slots_release_refuses_a_live_holder() {
         shared.db.get_task("gh-1").unwrap().unwrap().worktree,
         Some(wt.display().to_string())
     );
-    assert!(!shared.db.release_parked_slot("gh-1").unwrap());
+    assert!(!shared.db.release_parked_slot("gh-1", &wt).unwrap());
 }
 
 /// #282: a task whose tree gc removed continues on its own branch. A first
@@ -3426,4 +3560,619 @@ fn resume_branch_is_for_a_task_that_ran_before_and_starts_at_the_base() {
         None,
         "a proof lane starts at the pull request head"
     );
+}
+
+/// A clock this many hours after now, for the held-slot age rule (#364).
+fn hours_from_now(h: i64) -> jiff::Timestamp {
+    jiff::Timestamp::now() + SignedDuration::from_hours(h)
+}
+
+/// #364: a slot a `needs_attention` task has held past `[worktree]
+/// held_slot_release_after` is released by itself the way `atr slots
+/// release` does it: the work is saved under `refs/atr/leftover/...`, the
+/// task keeps its status, and the queued task gets the slot.
+#[test]
+fn held_slot_past_the_threshold_is_released_with_its_work_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"24h\"\n";
+    let (shared, repo, wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    assert_eq!(
+        cfg.worktree.held_slot_release_after,
+        Some(std::time::Duration::from_secs(24 * 3600))
+    );
+
+    // Younger than the threshold: listed with its age and release time, kept.
+    let now = jiff::Timestamp::now();
+    let held = crate::poolslots::held(&cfg, &shared.db, now).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].name, "claude-0");
+    assert!(matches!(
+        held[0].release,
+        crate::poolslots::AutoRelease::At(_)
+    ));
+    assert!(crate::poolslots::auto_release(&shared, now).is_empty());
+    let status = shared.status_json();
+    let row = &status["held_slots"][0];
+    assert_eq!(row["task"], "gh-1");
+    assert_eq!(row["slot"], "claude-0");
+    assert_eq!(row["auto_release"], "at");
+    assert!(row["auto_release_at"].is_string(), "{row}");
+    let note = row["note"].as_str().unwrap();
+    assert!(note.starts_with("held 0m; auto-release in 23h 5"), "{note}");
+    let text = crate::app::format_status_table(&shared, None);
+    assert!(
+        text.contains(
+            "held slot claude-0 (app): gh-1 needs_attention; held 0m; auto-release in 23h 5"
+        ),
+        "{text}"
+    );
+
+    // 25 hours on: due, released, work saved.
+    let later = hours_from_now(25);
+    let done = crate::poolslots::auto_release(&shared, later);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].released.task, "gh-1");
+    assert_eq!(done[0].released.slot, "claude-0");
+    assert!(
+        done[0]
+            .reason
+            .starts_with("needs_attention for 1d 1h (held_slot_release_after 1d)"),
+        "{}",
+        done[0].reason
+    );
+    let saved = done[0].released.saved.clone().expect("the edit is saved");
+    assert!(saved.starts_with("refs/atr/leftover/claude-0-"), "{saved}");
+    let out = std::process::Command::new("git")
+        .args(["show", &format!("{saved}:README.md")])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "undelivered edit\n");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "undelivered edit\n",
+        "the files stay until the next task takes the slot"
+    );
+    let holder = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(
+        holder.status, "needs_attention",
+        "the task keeps its status"
+    );
+    assert_eq!(holder.worktree, Some(wt.display().to_string()));
+    assert!(crate::poolslots::held(&cfg, &shared.db, later)
+        .unwrap()
+        .is_empty());
+    let sp = slot_pick(&shared, "gh-2");
+    assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("claude"));
+    // Nothing left to release.
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(48)).is_empty());
+}
+
+/// #364: an idle (`waiting`) holder is released the same way.
+#[test]
+fn an_idle_holder_is_released_after_the_threshold_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"6h\"\n";
+    let (shared, _repo, wt) = held_slot_fixture(dir.path(), extra, "waiting");
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(5)).is_empty());
+    let done = crate::poolslots::auto_release(&shared, hours_from_now(7));
+    assert_eq!(done.len(), 1);
+    assert!(
+        done[0].reason.starts_with("idle for 7h"),
+        "{}",
+        done[0].reason
+    );
+    let holder = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(holder.status, "waiting");
+    assert_eq!(holder.worktree, Some(wt.display().to_string()));
+}
+
+/// #364: never a running task, a live session turn, or with the setting off.
+#[test]
+fn auto_release_never_touches_a_live_holder_or_runs_when_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"1h\"\n";
+    let (shared, _repo, wt) = held_slot_fixture(dir.path(), extra, "running");
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(1000)).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "undelivered edit\n",
+        "a running task's tree is left alone"
+    );
+    assert_eq!(
+        shared.db.get_task("gh-1").unwrap().unwrap().worktree,
+        Some(wt.display().to_string())
+    );
+
+    // A finished task whose run is still open (a live session turn).
+    shared.db.set_status("gh-1", "needs_attention").unwrap();
+    // Owned by this process: alive.
+    let run = shared.db.start_run("gh-1", "claude", "m").unwrap();
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(1000)).is_empty());
+    assert!(shared
+        .db
+        .get_task("gh-1")
+        .unwrap()
+        .unwrap()
+        .worktree
+        .is_some());
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+
+    // Off: nothing is released, and doctor warns about the old slot.
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"off\"\n";
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    assert_eq!(cfg.worktree.held_slot_release_after, None);
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(1000)).is_empty());
+    let mut checks = Vec::new();
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, hours_from_now(2));
+    assert!(checks.is_empty(), "younger than 24h: no warning");
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, hours_from_now(30));
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "held slot age");
+    assert_eq!(checks[0].detail, "claude-0 (app) held by gh-1 for 1d 6h");
+    assert!(checks[0]
+        .hint
+        .as_deref()
+        .unwrap()
+        .contains("auto-release is off"));
+    let status = shared.status_json();
+    assert_eq!(status["held_slots"][0]["auto_release"], "off");
+}
+
+#[test]
+fn auto_release_decision_by_age_and_state() {
+    use crate::poolslots::{auto_release_decision as decide, AutoRelease};
+    let now = jiff::Timestamp::now();
+    let day = Some(std::time::Duration::from_secs(24 * 3600));
+    let ago = |h: i64| Some(now - SignedDuration::from_hours(h));
+    assert_eq!(
+        decide(true, "needs_attention", "gh-1", ago(25), day, now),
+        AutoRelease::Due
+    );
+    assert_eq!(
+        decide(true, "waiting", "gh-1", ago(24), day, now),
+        AutoRelease::Due
+    );
+    assert_eq!(
+        decide(true, "needs_attention", "gh-1", ago(1), day, now),
+        AutoRelease::At(now + SignedDuration::from_hours(23))
+    );
+    assert_eq!(
+        decide(true, "needs_attention", "gh-1", ago(99), None, now),
+        AutoRelease::Off
+    );
+    // A rest time atr cannot read starts the clock now.
+    assert_eq!(
+        decide(true, "waiting", "gh-1", None, day, now),
+        AutoRelease::At(now + SignedDuration::from_hours(24))
+    );
+    for status in ["running", "queued", "held", "done", "failed", "cancelled"] {
+        assert_eq!(
+            decide(true, status, "gh-1", ago(99), day, now),
+            AutoRelease::Never,
+            "{status}"
+        );
+    }
+    assert_eq!(
+        decide(false, "needs_attention", "gh-1", ago(99), day, now),
+        AutoRelease::Never
+    );
+    assert_eq!(
+        decide(true, "waiting", "cli-default", ago(99), day, now),
+        AutoRelease::Never
+    );
+}
+
+/// #364 review: the release never touches the tree's files, so a follow-up
+/// that arrives at any moment keeps its work. Before the release a task that
+/// moved on keeps its slot; after it, the files are still in the tree and
+/// the task's next turn takes the slot back on its own branch as it is (the
+/// scheduler's `keep_pool_worktree_on`), with no reset.
+#[test]
+fn a_follow_up_around_the_release_keeps_its_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"1h\"\n";
+    let (shared, repo, wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let dirty = || std::fs::read_to_string(wt.join("README.md")).unwrap();
+    let kept = |shared: &Shared| {
+        assert_eq!(
+            shared.db.get_task("gh-1").unwrap().unwrap().worktree,
+            Some(wt.display().to_string())
+        );
+    };
+
+    // Claimed into flight, or queued, before the db is asked: no release.
+    crate::util::lock_or_recover(&shared.inflight).insert(
+        "gh-1".into(),
+        InFlight {
+            provider: "claude".into(),
+            pid: 1,
+            run_id: 1,
+            kill: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    let err = crate::poolslots::release(&shared, "gh-1").unwrap_err();
+    assert!(err.to_string().contains("keeps the slot"), "{err}");
+    crate::util::lock_or_recover(&shared.inflight).clear();
+    shared.db.set_status("gh-1", "queued").unwrap();
+    assert!(!shared.db.release_parked_slot("gh-1", &wt).unwrap());
+    shared.db.set_status("gh-1", "needs_attention").unwrap();
+    assert!(!shared
+        .db
+        .release_parked_slot("gh-1", &dir.path().join("elsewhere"))
+        .unwrap());
+    assert_eq!(dirty(), "undelivered edit\n");
+    kept(&shared);
+
+    // A follow-up is already waiting when the release runs: it goes through,
+    // and the files stay.
+    shared
+        .db
+        .enqueue_message("gh-1", "open the PR", "test")
+        .unwrap();
+    let done = crate::poolslots::auto_release(&shared, hours_from_now(48));
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(done[0].released.saved.is_some());
+    assert_eq!(
+        dirty(),
+        "undelivered edit\n",
+        "the release leaves the files"
+    );
+    let holder = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(holder.worktree, Some(wt.display().to_string()));
+    assert_eq!(holder.status, "needs_attention");
+
+    // The follow-up's turn prefers its stored tree and keeps it as is.
+    let branch = worktree::branch_name("atr", "gh-1");
+    shared.db.set_status("gh-1", "running").unwrap();
+    let (slot, dest) = prepare_pool_slot(
+        &shared.db,
+        dir.path(),
+        &repo,
+        "claude",
+        "gh-1",
+        Some(&wt),
+        1,
+        &[],
+    )
+    .unwrap()
+    .expect("its slot is free");
+    assert_eq!((slot, dest.as_path()), (0, wt.as_path()));
+    assert!(worktree::keep_pool_worktree_on(
+        &wt,
+        &branch,
+        Some(&wt.display().to_string())
+    ));
+    assert_eq!(dirty(), "undelivered edit\n");
+}
+
+/// A pool of two slots for `repo`: `gh-0` running on slot 0, `gh-1` on slot
+/// 1 with an edit and a detached HEAD, resting `needs_attention`.
+fn detached_holder_on_slot_1(
+    shared: &Shared,
+    root: &std::path::Path,
+    repo: &std::path::Path,
+) -> std::path::PathBuf {
+    for (key, want) in [("gh-0", 0), ("gh-1", 1)] {
+        shared
+            .db
+            .upsert_task(key, &repo.display().to_string(), None)
+            .unwrap();
+        shared.db.set_status(key, "running").unwrap();
+        let (slot, _) = prepare_pool_slot(&shared.db, root, repo, "claude", key, None, 2, &[])
+            .unwrap()
+            .expect("free slot");
+        assert_eq!(slot, want);
+        let wt = worktree::acquire_pool_worktree(
+            repo, root, "claude", slot, key, "atr", "main", true, false,
+        )
+        .unwrap();
+        shared
+            .db
+            .set_worktree(key, &wt.display().to_string())
+            .unwrap();
+    }
+    let wt1 = worktree::pool_slot_path(root, repo, "claude", 1);
+    git_ok(&wt1, &["checkout", "-q", "--detach"]);
+    std::fs::write(wt1.join("README.md"), "undelivered edit\n").unwrap();
+    shared.db.set_status("gh-1", "needs_attention").unwrap();
+    wt1
+}
+
+/// #364 review (4th round): a detached dirty tree on slot 1, slot 0 free,
+/// released; the task's follow-up gets slot 1 back with its files, not the
+/// lowest free slot with a reset.
+#[test]
+fn a_released_detached_tree_on_a_higher_slot_comes_back_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shared = Shared::from_config(root.join("c.toml"), slot_cfg(root, "")).unwrap();
+    let repo = root.join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    let wt1 = detached_holder_on_slot_1(&shared, root, &repo);
+    shared.db.set_status("gh-0", "done").unwrap();
+
+    let done = crate::poolslots::release(&shared, "gh-1").unwrap();
+    assert_eq!(done.slot, "claude-1");
+    assert!(done.saved.is_some());
+    let task = shared.db.get_task("gh-1").unwrap().unwrap();
+    assert_eq!(task.worktree, Some(wt1.display().to_string()));
+    assert!(crate::poolslots::list(&shared.db).unwrap().is_empty());
+
+    // The follow-up is claimed: it prefers its stored tree, slot 1.
+    shared.db.set_status("gh-1", "running").unwrap();
+    let existing = task.worktree.clone().unwrap();
+    let (slot, dest) = prepare_pool_slot(
+        &shared.db,
+        root,
+        &repo,
+        "claude",
+        "gh-1",
+        Some(std::path::Path::new(&existing)),
+        2,
+        &[],
+    )
+    .unwrap()
+    .expect("its slot is free");
+    assert_eq!(slot, 1, "not the lowest free slot");
+    let branch = worktree::branch_name("atr", "gh-1");
+    let keep = worktree::keep_pool_worktree_on(&dest, &branch, Some(&existing));
+    assert!(keep, "a detached tree of its own is kept");
+    worktree::acquire_pool_worktree_on(
+        &repo, root, "claude", slot, "gh-1", &branch, "main", !keep, false,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt1.join("README.md")).unwrap(),
+        "undelivered edit\n",
+        "the follow-up finds its files"
+    );
+    assert_eq!(worktree::current_branch(&wt1), None, "still detached");
+}
+
+/// #364 review (4th and 5th round): another task took the released slot
+/// first. The released task forgets that tree, the work is in the leftover
+/// ref, the new holder's tree is never touched, and once the slot is free
+/// again the released task's next turn is reset onto its own branch.
+#[test]
+fn a_released_slot_another_task_took_is_left_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shared = Shared::from_config(root.join("c.toml"), slot_cfg(root, "")).unwrap();
+    let repo = root.join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    let wt1 = detached_holder_on_slot_1(&shared, root, &repo);
+    let saved = crate::poolslots::release(&shared, "gh-1")
+        .unwrap()
+        .saved
+        .expect("leftover ref");
+
+    // gh-2 starts while gh-0 still runs on slot 0: it gets slot 1.
+    shared
+        .db
+        .upsert_task("gh-2", &repo.display().to_string(), None)
+        .unwrap();
+    shared.db.set_status("gh-2", "running").unwrap();
+    let (slot, _) = prepare_pool_slot(&shared.db, root, &repo, "claude", "gh-2", None, 2, &[])
+        .unwrap()
+        .expect("the released slot is free");
+    assert_eq!(slot, 1);
+    worktree::acquire_pool_worktree(&repo, root, "claude", 1, "gh-2", "atr", "main", true, false)
+        .unwrap();
+    shared
+        .db
+        .set_worktree("gh-2", &wt1.display().to_string())
+        .unwrap();
+    std::fs::write(wt1.join("GH2.md"), "gh-2 work\n").unwrap();
+
+    // gh-2 took the tree: gh-1 no longer prefers it.
+    assert_eq!(shared.db.get_task("gh-1").unwrap().unwrap().worktree, None);
+    // gh-1's follow-up while gh-2 runs there: it waits.
+    shared.db.set_status("gh-1", "running").unwrap();
+    assert_eq!(
+        prepare_pool_slot(&shared.db, root, &repo, "claude", "gh-1", None, 2, &[]).unwrap(),
+        None
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt1.join("GH2.md")).unwrap(),
+        "gh-2 work\n",
+        "nothing is wiped under the new holder"
+    );
+    let out = std::process::Command::new("git")
+        .args(["show", &format!("{saved}:README.md")])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "undelivered edit\n");
+
+    // gh-2 finishes and the slot is free again: gh-1's next turn gets it on
+    // its own branch, reset, without gh-2's branch or files.
+    shared.db.set_status("gh-2", "done").unwrap();
+    let (slot, dest) = prepare_pool_slot(&shared.db, root, &repo, "claude", "gh-1", None, 2, &[])
+        .unwrap()
+        .expect("slot 1 is free again");
+    assert_eq!(slot, 1);
+    let branch = worktree::branch_name("atr", "gh-1");
+    let keep = worktree::keep_pool_worktree_on(&dest, &branch, None);
+    assert!(!keep, "gh-2's tree is not gh-1's");
+    worktree::acquire_pool_worktree_on(
+        &repo, root, "claude", slot, "gh-1", &branch, "main", !keep, false,
+    )
+    .unwrap();
+    assert_eq!(
+        worktree::current_branch(&wt1).as_deref(),
+        Some(branch.as_str())
+    );
+    assert!(!wt1.join("GH2.md").exists(), "no gh-2 files");
+}
+
+/// #362: a resting task's final message is stored before its status says
+/// `waiting`. A proof lane's verdict is read from it the moment the hub sees
+/// `waiting`; storing it only in `finalize`, after a `git diff`, let the
+/// hub lock the lane `not_proven` on an empty result (or a previous turn's
+/// verdict). A trigger records what a reader would see at that moment.
+#[test]
+fn finish_waiting_stores_the_final_message_before_the_task_shows_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seen_at_waiting (result_text TEXT);
+             CREATE TRIGGER record_waiting AFTER UPDATE OF status ON tasks
+             WHEN NEW.status = 'waiting'
+             BEGIN INSERT INTO seen_at_waiting VALUES (NEW.result_text); END;",
+        )
+        .unwrap();
+    }
+    let key = "demo-7-ios";
+    shared.db.upsert_task(key, "/nonexistent", Some(7)).unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    // A previous turn's verdict is still the stored result.
+    shared
+        .db
+        .set_task_result(key, "VERDICT: PASS", "", None)
+        .unwrap();
+    let run = shared.db.start_run(key, "claude", "m").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "result",
+            &serde_json::json!({"type": "result", "subtype": "success",
+                "result": "Fixtures were not reset.\nVERDICT: NOT PROVEN"})
+            .to_string(),
+        )
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let cfg = shared.config.read().unwrap().clone();
+    finish_waiting(&shared, &cfg, key, "claude", false).unwrap();
+
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    let seen: Vec<String> = conn
+        .prepare("SELECT result_text FROM seen_at_waiting")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].ends_with("VERDICT: NOT PROVEN"), "{seen:?}");
+    let status = shared.status_json();
+    let row = status["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (row["status"].as_str(), row["verdict"].as_str()),
+        (Some("waiting"), Some("NOT PROVEN"))
+    );
+}
+
+#[test]
+fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() {
+    // #361: a task resumed with `--conversation` on agy went straight back to
+    // agy after its quota error. A plain cooldown still lets the session's
+    // own provider resume (transient retries rely on that); a reset the CLI
+    // stated does not.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_cfg(dir.path(), 10_000.0);
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let inflight = HashMap::new();
+    let clock = crate::clock::Clock::system();
+    let claude = cfg.provider("claude").unwrap();
+
+    let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
+    db.set_cooldown("claude", &until).unwrap();
+    assert_eq!(
+        unavailable(&cfg, claude, &db, &inflight, true, &clock).unwrap(),
+        None
+    );
+    assert_eq!(
+        unavailable(&cfg, claude, &db, &inflight, false, &clock).unwrap(),
+        Some("limit")
+    );
+
+    let reset = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(5254));
+    db.record_limit("claude", Some(&reset), "quota", "{}", &clock.rfc3339())
+        .unwrap();
+    assert_eq!(
+        unavailable(&cfg, claude, &db, &inflight, true, &clock).unwrap(),
+        Some("limit")
+    );
+
+    // The task bound to claude picks grok, with nothing tried yet.
+    db.upsert_task("acme-361", "/repo", None).unwrap();
+    db.set_provider_session("acme-361", Some("claude"), Some("sid-1"))
+        .unwrap();
+    db.set_status("acme-361", "queued").unwrap();
+    let task = db.get_task("acme-361").unwrap().unwrap();
+    assert_eq!(
+        pick_provider(&cfg, &db, &inflight, &task, &clock)
+            .unwrap()
+            .unwrap()
+            .name,
+        "grok"
+    );
+    assert_eq!(
+        crate::scheduler::cooldown_wait_reason(&cfg, &db, &inflight, &task, &clock),
+        None,
+        "grok can take it now"
+    );
+
+    // With grok cooling too the task waits and says why.
+    db.set_cooldown("grok", &until).unwrap();
+    assert!(pick_provider(&cfg, &db, &inflight, &task, &clock)
+        .unwrap()
+        .is_none());
+    let why = crate::scheduler::cooldown_wait_reason(&cfg, &db, &inflight, &task, &clock)
+        .expect("a reason");
+    assert!(why.starts_with("providers cooling: claude until "), "{why}");
+    assert!(why.contains(", grok until "), "{why}");
+}
+
+/// #364: a Telegram assistant chat never loses its slot; `atr doctor` warns
+/// about a due slot only once serve had time to release it.
+#[test]
+fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
+    use crate::poolslots::{auto_release_decision as decide, AutoRelease};
+    let now = jiff::Timestamp::now();
+    let key = "tg42".to_string();
+    assert!(crate::telegram::is_assistant_key(&key), "{key}");
+    let day = Some(std::time::Duration::from_secs(24 * 3600));
+    let old = Some(now - SignedDuration::from_hours(99));
+    assert_eq!(
+        decide(true, "waiting", &key, old, day, now),
+        AutoRelease::Never
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"24h\"\n";
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut checks = Vec::new();
+    // Due for 5 minutes: serve releases it within a minute; no warning yet.
+    let just_due = jiff::Timestamp::now() + SignedDuration::from_mins(24 * 60 + 5);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, just_due);
+    assert!(checks.is_empty(), "{:?}", checks.first().map(|c| &c.detail));
+    let long_due = jiff::Timestamp::now() + SignedDuration::from_hours(26);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, long_due);
+    assert_eq!(checks.len(), 1);
+    assert!(
+        checks[0].detail.contains("held by gh-1 for 1d 2h"),
+        "{}",
+        checks[0].detail
+    );
+    assert!(checks[0]
+        .hint
+        .as_deref()
+        .unwrap()
+        .contains("held slot auto-release skipped"));
 }

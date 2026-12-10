@@ -146,6 +146,8 @@ pub fn outgoing_to_slack(
         } else {
             None
         },
+        thread_ts: None,
+        ephemeral_user: None,
     }
 }
 

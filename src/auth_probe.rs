@@ -468,7 +468,7 @@ fn spark_addr_from_override(ov: &str) -> Option<String> {
     host_port(rest)
 }
 
-/// `http://100.117.255.7:8091/v1` → `100.117.255.7:8091`.
+/// `http://100.64.0.20:8000/v1` → `100.64.0.20:8000`.
 fn host_port(raw: &str) -> Option<String> {
     let s = raw.trim().trim_matches(|c| c == '"' || c == '\'');
     if s.is_empty() {
@@ -666,14 +666,14 @@ mod tests {
     fn spark_uses_configured_base_url_not_loopback() {
         assert_eq!(
             spark_addr_from_override(
-                r#"model_providers.spark.base_url="http://100.117.255.7:8091/v1""#
+                r#"model_providers.spark.base_url="http://100.64.0.20:8000/v1""#
             )
             .as_deref(),
-            Some("100.117.255.7:8091")
+            Some("100.64.0.20:8000")
         );
         assert_eq!(
-            host_port("http://100.117.255.7:8091/v1").as_deref(),
-            Some("100.117.255.7:8091")
+            host_port("http://100.64.0.20:8000/v1").as_deref(),
+            Some("100.64.0.20:8000")
         );
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

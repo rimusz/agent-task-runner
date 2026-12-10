@@ -130,13 +130,17 @@ pub fn send_unfiltered_alert(cfg: &Config, body: &str) {
     dispatch_async(cfg.slack.clone(), body.to_string());
 }
 
-/// Deliver a non-assistant task reply back to the Slack DM channel that queued it.
+/// Deliver a non-assistant task reply back to where it was queued: a DM
+/// channel (`<channel>`) or a channel thread (`<channel>/<thread ts>`, #400).
 pub fn deliver_task_reply(cfg: &Config, channel: &str, body: &str) {
     if !cfg.slack.enabled || channel.trim().is_empty() {
         return;
     }
     let slack_cfg = cfg.slack.clone();
-    let ch = channel.trim().to_string();
+    let (ch, thread) = match channel.trim().split_once('/') {
+        Some((c, t)) => (c.to_string(), Some(t.to_string())),
+        None => (channel.trim().to_string(), None),
+    };
     let msg = body.to_string();
     let sent = alert_sender().try_send(Box::new(move || {
         let Some(token) = bot_token(&slack_cfg) else {
@@ -146,7 +150,9 @@ pub fn deliver_task_reply(cfg: &Config, channel: &str, body: &str) {
         let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let clean = super::sanitize_full(&msg, &refs);
         for chunk in super::format::split_slack_text(&clean, super::MAX_TEXT) {
-            if let Err(e) = client::post_message(&slack_cfg, &token, &ch, &chunk, None, None) {
+            if let Err(e) =
+                client::post_message(&slack_cfg, &token, &ch, &chunk, None, thread.as_deref())
+            {
                 warn_fail(&e);
             }
         }

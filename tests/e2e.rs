@@ -1,7 +1,7 @@
 mod common;
 
 use atr::SubmitOutcome;
-use common::{Harness, Stall, PATIENT_MS};
+use common::{Harness, PATIENT_MS};
 use jiff::{SignedDuration, Timestamp};
 use std::time::Duration;
 
@@ -807,7 +807,9 @@ async fn http_submit_uses_exit_contract_codes() {
             .unwrap()
             .into_json()
             .unwrap();
-    assert_eq!(month["savings"]["period"], "month");
+    // `month` left the shared choices (#403): it reads as 30 days.
+    assert_eq!(month["savings"]["period"], "30d");
+    assert_eq!(month["savings"]["label"], "last 30 days");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -900,10 +902,8 @@ async fn failover_handoff_includes_diff_and_summary() {
     // Three runs in a row: claude stalls, its stall resume stalls, grok
     // finishes. On a loaded host they did not fit the 10s wait: 0 of 50
     // parallel runs passed, each with the task still running (#280). The
-    // claude runs must end by the heartbeat, after the edit, so the 2s
-    // startup budget and the 8s run cap of the harness are taken out of
-    // reach as well.
-    h.patient(Stall::Expected);
+    // claude runs must end by the heartbeat, after the edit; the startup
+    // budget and the run cap of the harness are out of reach (#285).
     h.submit("demo-90", "please add a handoff note to the readme");
     h.wait_status("demo-90", &["waiting"], PATIENT_MS).await;
     let task = h.shared.db.get_task("demo-90").unwrap().unwrap();
@@ -1980,6 +1980,9 @@ async fn telegram_assistant_uses_fake_cli_and_counts_usage() {
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;
         cfg.telegram.assistant.timeout = Duration::from_secs(60);
+        // With nothing set the chat asks grok first (#400); this test is
+        // about the claude CLI.
+        cfg.telegram.assistant.providers = vec!["claude".into()];
     }
     let upd = serde_json::json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"how do I add kimi?"}});
     let out = atr::telegram::handle_update(&h.shared, &upd).unwrap();

@@ -312,6 +312,12 @@ pub fn elapsed_secs(started: &str) -> Option<i64> {
     Some((Timestamp::now() - ts).as_secs().max(0))
 }
 
+pub fn run_elapsed_secs(started: &str, ended: &str) -> Option<i64> {
+    let a = crate::rfc3339::parse(started)?;
+    let b = crate::rfc3339::parse(ended)?;
+    Some((b - a).as_secs().max(0))
+}
+
 pub fn first_line(body: &str, max: usize) -> String {
     let line = body
         .lines()
@@ -330,6 +336,8 @@ pub struct Enrich {
     pub last_outcome: Option<String>,
     pub elapsed: Option<String>,
     pub elapsed_s: Option<i64>,
+    pub tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
     pub progress: Option<String>,
     pub why: String,
     pub updated: String,
@@ -354,6 +362,14 @@ pub fn enrich_item(mut item: Value, extra: Enrich) -> Value {
     };
     item["elapsed_s"] = match extra.elapsed_s {
         Some(s) => json!(s),
+        None => Value::Null,
+    };
+    item["tokens"] = match extra.tokens {
+        Some(n) => json!(n),
+        None => Value::Null,
+    };
+    item["cost_usd"] = match extra.cost_usd {
+        Some(c) => json!(c),
         None => Value::Null,
     };
     item["progress"] = match extra.progress {
@@ -1184,5 +1200,71 @@ mod tests {
         assert_eq!(filtered["failing"], json!([]));
         assert_eq!(filtered["running"][0]["key"], "r");
         assert!(filtered.get("other").is_none());
+    }
+
+    #[test]
+    fn run_elapsed_secs_and_enrich_item_handle_metrics_and_missing_nulls() {
+        assert_eq!(
+            run_elapsed_secs("2026-12-03T10:00:00Z", "2026-12-03T10:15:30Z"),
+            Some(930)
+        );
+        assert_eq!(
+            run_elapsed_secs("2026-12-03T10:00:00Z", "2026-12-03T10:00:00Z"),
+            Some(0)
+        );
+        // Clock skew (ended before started) clamps to 0.
+        assert_eq!(
+            run_elapsed_secs("2026-12-03T10:05:00Z", "2026-12-03T10:00:00Z"),
+            Some(0)
+        );
+        assert_eq!(
+            run_elapsed_secs("not-a-timestamp", "2026-12-03T10:00:00Z"),
+            None
+        );
+        assert_eq!(run_elapsed_secs("2026-12-03T10:00:00Z", "bad"), None);
+
+        let with_metrics = enrich_item(
+            json!({"key": "k1"}),
+            Enrich {
+                exit_code: Some(0),
+                last_outcome: Some("success".into()),
+                elapsed: Some("15m 30s".into()),
+                elapsed_s: Some(930),
+                tokens: Some(12_345),
+                cost_usd: Some(0.25),
+                progress: None,
+                why: String::new(),
+                updated: "2026-12-03 10:15 UTC".into(),
+                finished_at: Some("2026-12-03 10:15 UTC".into()),
+                model: None,
+                stall_retries: 0,
+            },
+        );
+        assert_eq!(with_metrics["elapsed"], "15m 30s");
+        assert_eq!(with_metrics["elapsed_s"], 930);
+        assert_eq!(with_metrics["tokens"], 12_345);
+        assert_eq!(with_metrics["cost_usd"], 0.25);
+
+        let without_metrics = enrich_item(
+            json!({"key": "k2"}),
+            Enrich {
+                exit_code: None,
+                last_outcome: None,
+                elapsed: None,
+                elapsed_s: None,
+                tokens: None,
+                cost_usd: None,
+                progress: None,
+                why: String::new(),
+                updated: "2026-12-03 10:15 UTC".into(),
+                finished_at: None,
+                model: None,
+                stall_retries: 0,
+            },
+        );
+        assert!(without_metrics["elapsed"].is_null());
+        assert!(without_metrics["elapsed_s"].is_null());
+        assert!(without_metrics["tokens"].is_null());
+        assert!(without_metrics["cost_usd"].is_null());
     }
 }

@@ -1,6 +1,144 @@
 use super::*;
 
+/// Quota samples are kept this long.
+pub const QUOTA_SAMPLE_KEEP_DAYS: i64 = 35;
+/// A reading is written again after this long even when it has not changed.
+pub const QUOTA_SAMPLE_EVERY_SECS: i64 = 3600;
+
 impl Db {
+    /// Record quota readings taken at `now` (#318): a reading is written
+    /// when its whole-number % differs from the newest sample of the same
+    /// worker, provider and window, or when that sample is an hour old.
+    /// Samples older than 35 days are dropped. Returns how many were written.
+    pub fn hub_record_quota_samples(
+        &self,
+        readings: &[QuotaSample],
+        now: jiff::Timestamp,
+    ) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut written = 0;
+        for r in readings {
+            let last: Option<(f64, String)> = tx
+                .query_row(
+                    "SELECT pct, at FROM hub_quota_samples
+                     WHERE worker = ?1 AND provider = ?2 AND metric = ?3
+                     ORDER BY at DESC LIMIT 1",
+                    params![r.worker, r.provider, r.metric],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let due = match last {
+                None => true,
+                Some((pct, at)) => {
+                    pct.round() != r.pct.round()
+                        || crate::rfc3339::parse(&at)
+                            .map(|t| (now - t).as_secs() >= QUOTA_SAMPLE_EVERY_SECS)
+                            .unwrap_or(true)
+                }
+            };
+            if due {
+                tx.execute(
+                    "INSERT INTO hub_quota_samples (worker, provider, metric, pct, resets_at, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![r.worker, r.provider, r.metric, r.pct, r.resets_at, r.at],
+                )?;
+                written += 1;
+            }
+        }
+        let cutoff = now - jiff::SignedDuration::from_hours(24 * QUOTA_SAMPLE_KEEP_DAYS);
+        tx.execute(
+            "DELETE FROM hub_quota_samples WHERE at < ?1",
+            params![crate::rfc3339::millis(cutoff)],
+        )?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Samples taken at or after `since` (RFC 3339), oldest first.
+    pub fn hub_quota_samples_since(&self, since: &str) -> Result<Vec<QuotaSample>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, provider, metric, pct, resets_at, at FROM hub_quota_samples
+             WHERE at >= ?1 ORDER BY at, rowid",
+        )?;
+        let rows = st.query_map(params![since], |r| {
+            Ok(QuotaSample {
+                worker: r.get(0)?,
+                provider: r.get(1)?,
+                metric: r.get(2)?,
+                pct: r.get(3)?,
+                resets_at: r.get(4)?,
+                at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Upsert one worker's daily usage rows into `hub_usage_daily`. A day
+    /// the worker still reports replaces what the hub holds for it; a day the
+    /// worker no longer reports (gc'd there) is left alone.
+    pub fn hub_upsert_usage_daily(&self, rows: &[HubUsageDay], at: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for r in rows {
+            tx.execute(
+                "INSERT INTO hub_usage_daily (worker, provider, day, kind, runs, successes,
+                     input, cached, cache_write, output, cost_usd, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(worker, provider, day) DO UPDATE SET kind = excluded.kind,
+                     runs = excluded.runs, successes = excluded.successes,
+                     input = excluded.input, cached = excluded.cached,
+                     cache_write = excluded.cache_write, output = excluded.output,
+                     cost_usd = excluded.cost_usd, at = excluded.at",
+                params![
+                    r.worker,
+                    r.provider,
+                    r.day,
+                    r.kind,
+                    r.runs,
+                    r.successes,
+                    r.input,
+                    r.cached,
+                    r.cache_write,
+                    r.output,
+                    r.cost_usd,
+                    at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Roll-up rows with `day >= from_day`, oldest day first.
+    pub fn hub_usage_daily_since(&self, from_day: &str) -> Result<Vec<HubUsageDay>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, provider, day, kind, runs, successes, input, cached, cache_write,
+                 output, cost_usd
+             FROM hub_usage_daily WHERE day >= ?1 ORDER BY day, provider, worker",
+        )?;
+        let rows = st
+            .query_map(params![from_day], |r| {
+                Ok(HubUsageDay {
+                    worker: r.get(0)?,
+                    provider: r.get(1)?,
+                    day: r.get(2)?,
+                    kind: r.get(3)?,
+                    runs: r.get(4)?,
+                    successes: r.get(5)?,
+                    input: r.get(6)?,
+                    cached: r.get(7)?,
+                    cache_write: r.get(8)?,
+                    output: r.get(9)?,
+                    cost_usd: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Replace every lane row (and the wake record) of one issue: a fresh
     /// claim starts a new cycle.
     pub fn hub_replace_issue(&self, repo: &str, issue: i64, lanes: &[HubLane]) -> Result<()> {
@@ -342,12 +480,59 @@ impl Db {
         Ok(())
     }
 
+    /// Every note of one kind for an issue, newest first.
+    pub fn hub_notes_of(&self, repo: &str, issue: i64, kind: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT sig FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 ORDER BY rowid DESC",
+        )?;
+        let rows = st
+            .query_map(params![repo, issue, kind], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forget every hub note of one kind for an issue.
+    pub fn hub_notes_clear(&self, repo: &str, issue: i64, kind: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3",
+            params![repo, issue, kind],
+        )?;
+        Ok(())
+    }
+
+    /// Forget one hub note.
+    pub fn hub_note_forget(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+        )?;
+        Ok(())
+    }
+
     /// Record a hub note, or move its time to now when it is already there.
     pub fn hub_note_touch(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(repo, issue, kind, sig) DO UPDATE SET at = excluded.at",
+            params![repo, issue, kind, sig, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Record a hub note as the newest of its kind: a repeat of an older
+    /// signature moves it to the front of [`Self::hub_notes_of`].
+    pub fn hub_note_latest(&self, repo: &str, issue: i64, kind: &str, sig: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM hub_notes WHERE repo = ?1 AND issue = ?2 AND kind = ?3 AND sig = ?4",
+            params![repo, issue, kind, sig],
+        )?;
+        conn.execute(
+            "INSERT INTO hub_notes (repo, issue, kind, sig, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![repo, issue, kind, sig, now_rfc3339()],
         )?;
         Ok(())
@@ -400,6 +585,62 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Record one load/memory sample (upsert on worker + second) and drop
+    /// this worker's samples older than `keep`.
+    pub fn hub_record_worker_sample(
+        &self,
+        s: &HubWorkerSample,
+        keep: std::time::Duration,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO hub_worker_samples
+                 (worker, at, load_per_core, mem_avail_mb, mem_free_pct, slots_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(worker, at) DO UPDATE SET load_per_core = excluded.load_per_core,
+                 mem_avail_mb = excluded.mem_avail_mb, mem_free_pct = excluded.mem_free_pct,
+                 slots_json = excluded.slots_json",
+            params![
+                s.worker,
+                s.at,
+                s.load_per_core,
+                s.mem_avail_mb,
+                s.mem_free_pct,
+                s.slots_json
+            ],
+        )?;
+        if let Some(at) = crate::rfc3339::parse(&s.at) {
+            let cutoff = at - jiff::SignedDuration::from_secs(keep.as_secs() as i64);
+            conn.execute(
+                "DELETE FROM hub_worker_samples WHERE worker = ?1 AND at < ?2",
+                params![s.worker, crate::rfc3339::secs(cutoff)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Samples at or after `since` (RFC 3339, whole seconds), oldest first.
+    pub fn hub_worker_samples_since(&self, since: &str) -> Result<Vec<HubWorkerSample>> {
+        let conn = self.lock();
+        let mut st = conn.prepare(
+            "SELECT worker, at, load_per_core, mem_avail_mb, mem_free_pct, slots_json
+             FROM hub_worker_samples WHERE at >= ?1 ORDER BY worker, at",
+        )?;
+        let rows = st
+            .query_map(params![since], |r| {
+                Ok(HubWorkerSample {
+                    worker: r.get(0)?,
+                    at: r.get(1)?,
+                    load_per_core: r.get(2)?,
+                    mem_avail_mb: r.get(3)?,
+                    mem_free_pct: r.get(4)?,
+                    slots_json: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// The last report of every worker that ever sent one, by worker name.

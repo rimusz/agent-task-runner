@@ -16,12 +16,18 @@ use jiff::civil::Date;
 use jiff::Timestamp;
 use serde_json::{json, Value};
 
+/// A usage window. The choices a person gets are [`crate::period::CHOICES`];
+/// this is what they resolve to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Period {
-    Today,
+    /// The last N hours, rolling (`24h`). It replaced the calendar "today".
+    Hours(u32),
+    /// The last N days in the display timezone, today included (`7d`, `30d`).
     Days(u32),
-    Month,
-    Custom { from: Date, to: Date },
+    Custom {
+        from: Date,
+        to: Date,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,8 @@ pub struct DayPoint {
 #[derive(Debug, Clone)]
 pub struct SavingsReport {
     pub period: String,
+    /// What a heading says: `last 24 hours`, `2026-12-01 to 2026-12-09`.
+    pub label: String,
     pub from: String,
     pub to: String,
     pub timezone: String,
@@ -78,19 +86,70 @@ pub struct SavingsReport {
 }
 
 impl Period {
+    /// The window a shared choice stands for; `None` for custom (it needs dates).
+    pub fn from_choice(c: crate::period::Choice) -> Option<Period> {
+        use crate::period::Choice;
+        match c {
+            Choice::Hours24 => Some(Period::Hours(24)),
+            Choice::Days7 => Some(Period::Days(7)),
+            Choice::Days30 => Some(Period::Days(30)),
+            Choice::Custom => None,
+        }
+    }
+
+    /// The shared choice this window is, when it is one.
+    pub fn choice(&self) -> Option<crate::period::Choice> {
+        use crate::period::Choice;
+        match self {
+            Period::Hours(24) => Some(Choice::Hours24),
+            Period::Days(7) => Some(Choice::Days7),
+            Period::Days(30) => Some(Choice::Days30),
+            Period::Custom { .. } => Some(Choice::Custom),
+            _ => None,
+        }
+    }
+
+    /// The token: `24h`, `7d`, `30d`, `custom` (or `14d` / `12h` for another length).
     pub fn label(&self) -> String {
         match self {
-            Period::Today => "today".into(),
+            Period::Hours(h) => format!("{h}h"),
             Period::Days(n) => format!("{n}d"),
-            Period::Month => "month".into(),
             Period::Custom { .. } => "custom".into(),
         }
     }
 
+    /// What a heading says: `last 24 hours`, `last 7 days`, `2026-12-01 to 2026-12-09`.
+    pub fn phrase(&self) -> String {
+        match (self, self.choice()) {
+            (Period::Custom { from, to }, _) if from == to => format!("{from}"),
+            (Period::Custom { from, to }, _) => format!("{from} to {to}"),
+            (_, Some(c)) => c.phrase().to_string(),
+            (Period::Hours(h), None) => format!("last {h} hours"),
+            (Period::Days(n), None) => format!("last {n} days"),
+        }
+    }
+
+    /// Where a rolling window starts; `None` for whole days.
+    pub fn since(&self, now: Timestamp) -> Option<Timestamp> {
+        match self {
+            Period::Hours(h) => Some(now - jiff::SignedDuration::from_hours(i64::from(*h))),
+            _ => None,
+        }
+    }
+
+    /// The days the window touches in `tz` (a rolling window: the day it
+    /// starts on through today).
     pub fn range(&self, tz: &DisplayTz, now: Timestamp) -> Result<(Date, Date)> {
         let today = parse_ymd(&tz.day(now))?;
         match self {
-            Period::Today => Ok((today, today)),
+            Period::Hours(h) => {
+                if *h == 0 {
+                    bail!("period hours must be > 0");
+                }
+                let start =
+                    parse_ymd(&tz.day(now - jiff::SignedDuration::from_hours(i64::from(*h))))?;
+                Ok((start, today))
+            }
             Period::Days(n) => {
                 if *n == 0 {
                     bail!("period days must be > 0");
@@ -99,7 +158,6 @@ impl Period {
                     today.checked_sub(jiff::Span::new().days(i64::from(n.saturating_sub(1))))?;
                 Ok((start, today))
             }
-            Period::Month => Ok((today.first_of_month(), today)),
             Period::Custom { from, to } => {
                 if to < from {
                     bail!("--to {to} is before --from {from}");
@@ -115,6 +173,9 @@ pub fn parse_ymd(raw: &str) -> Result<Date> {
         .map_err(|_| anyhow::anyhow!("date {raw:?} is not YYYY-MM-DD"))
 }
 
+/// A period word: a shared choice ([`crate::period::Choice::parse`], old
+/// words included), `YYYY-MM-DD..YYYY-MM-DD`, or `<n>d` for another number of
+/// days.
 pub fn parse_period(spec: &str) -> Result<Period> {
     let s = spec.trim().to_ascii_lowercase();
     if let Some((a, b)) = s.split_once("..") {
@@ -123,26 +184,20 @@ pub fn parse_period(spec: &str) -> Result<Period> {
             to: parse_ymd(b)?,
         });
     }
-    match s.as_str() {
-        "today" | "day" => Ok(Period::Today),
-        "7d" | "week" => Ok(Period::Days(7)),
-        "30d" => Ok(Period::Days(30)),
-        "month" | "this-month" | "this_month" => Ok(Period::Month),
-        other if other.ends_with('d') => {
-            let n: u32 = other
-                .trim_end_matches('d')
-                .parse()
-                .map_err(|_| anyhow::anyhow!("unknown period {spec:?}"))?;
-            if n == 0 {
-                bail!("period days must be > 0");
-            }
-            if n == 1 {
-                return Ok(Period::Today);
-            }
-            Ok(Period::Days(n))
-        }
-        _ => bail!("unknown period {spec:?} (today, 7d, 30d, month, or YYYY-MM-DD..YYYY-MM-DD)"),
+    if let Some(c) = crate::period::Choice::parse(&s) {
+        return Period::from_choice(c)
+            .ok_or_else(|| anyhow::anyhow!("custom needs a from and a to date"));
     }
+    if let Some(n) = s.strip_suffix('d').and_then(|n| n.parse::<u32>().ok()) {
+        if n == 0 {
+            bail!("period days must be > 0");
+        }
+        return Ok(Period::Days(n));
+    }
+    bail!(
+        "unknown period {spec:?} ({}; custom is YYYY-MM-DD..YYYY-MM-DD)",
+        crate::period::tokens_line()
+    )
 }
 
 pub fn parse_group(raw: &str) -> Result<GroupBy> {
@@ -153,10 +208,11 @@ pub fn parse_group(raw: &str) -> Result<GroupBy> {
     }
 }
 
-/// `--period` wins; `--from`/`--to` is a custom range; else `--days` (default 7).
+/// `--from`/`--to` is a custom range; else `--period`; else `--days`; else
+/// the shared default ([`crate::period::DEFAULT`], the last 24 hours).
 pub fn resolve(
     period: Option<&str>,
-    days: u32,
+    days: Option<u32>,
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<Period> {
@@ -169,18 +225,22 @@ pub fn resolve(
         });
     }
     if let Some(p) = period {
-        if p.eq_ignore_ascii_case("custom") {
+        if crate::period::Choice::parse(p) == Some(crate::period::Choice::Custom) {
             bail!("custom period needs --from and --to");
         }
         return parse_period(p);
     }
-    if days == 1 {
-        return Ok(Period::Today);
+    match days {
+        Some(0) => bail!("--days must be > 0"),
+        Some(1) => Ok(Period::Hours(24)),
+        Some(n) => Ok(Period::Days(n)),
+        None => Ok(default_period()),
     }
-    if days == 0 {
-        bail!("--days must be > 0");
-    }
-    Ok(Period::Days(days))
+}
+
+/// The window a front end opens on (#403): the last 24 hours.
+pub fn default_period() -> Period {
+    Period::from_choice(crate::period::DEFAULT).expect("the default is a fixed window")
 }
 
 pub fn period_from_query(q: Option<&str>) -> Period {
@@ -201,7 +261,8 @@ pub fn period_from_query(q: Option<&str>) -> Period {
             }
         }
     }
-    resolve(period.as_deref(), 1, from.as_deref(), to.as_deref()).unwrap_or(Period::Today)
+    resolve(period.as_deref(), None, from.as_deref(), to.as_deref())
+        .unwrap_or_else(|_| default_period())
 }
 
 pub fn openai_inclusive_input(kind: &str) -> bool {
@@ -277,6 +338,7 @@ impl Acc {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_from_sums(
     provider: &str,
     kind: &str,
@@ -313,7 +375,8 @@ pub fn prompt_tokens(kind: &str, input: i64, cache_read: i64, cache_write: i64) 
     }
 }
 
-fn hit_denom(kind: &str, input: i64, cache_read: i64, cache_write: i64) -> i64 {
+/// What a cache hit is out of, by kind (codex leaves the cache write out).
+pub fn hit_denom(kind: &str, input: i64, cache_read: i64, cache_write: i64) -> i64 {
     let mut d = input.saturating_add(cache_read);
     if !openai_inclusive_input(kind) {
         d = d.saturating_add(cache_write);
@@ -473,6 +536,7 @@ pub fn report_from_days(
     let empty = row_from_sums("none", "", None, 0, 0, 0, 0, 0.0, 0);
     SavingsReport {
         period: period.label(),
+        label: period.phrase(),
         from: from_s,
         to: to_s,
         timezone: tz.label.clone(),
@@ -500,7 +564,9 @@ pub fn report_filtered(
 ) -> Result<SavingsReport> {
     let cfg = shared.config.read().unwrap().clone();
     let tz = &cfg.display_timezone;
-    let (from, to) = period.range(tz, Timestamp::now())?;
+    let now = Timestamp::now();
+    let (from, to) = period.range(tz, now)?;
+    let since = period.since(now);
     let paths = repo.map(|f| {
         let mut out = Vec::new();
         if let Some(r) = cfg.resolve_repo_filter(f) {
@@ -514,23 +580,28 @@ pub fn report_filtered(
         }
         out
     });
-    let days = shared.db.usage_by_day_range_filtered(
+    let days = shared.db.usage_by_day_range_since(
         &from.to_string(),
         &to.to_string(),
         tz,
         paths.as_deref(),
+        since,
     )?;
     let mut report = report_from_days(&cfg, period, from, to, &days);
-    let details =
-        shared
-            .db
-            .usage_detail_range(&from.to_string(), &to.to_string(), tz, paths.as_deref())?;
+    let details = shared.db.usage_detail_range(
+        &from.to_string(),
+        &to.to_string(),
+        tz,
+        paths.as_deref(),
+        since,
+    )?;
     apply_cache_splits(&cfg, &mut report, &details);
     let miss_rows = shared.db.cache_miss_runs_range(
         &from.to_string(),
         &to.to_string(),
         tz,
         paths.as_deref(),
+        since,
     )?;
     report.cache_misses = crate::cache_miss::summarize_runs(&miss_rows);
     Ok(report)
@@ -713,8 +784,8 @@ fn fmt_row_cells(r: &SavingsRow) -> String {
 
 pub fn format_table(report: &SavingsReport, by: GroupBy) -> String {
     let mut out = format!(
-        "token savings {} {}..{} ({})\n",
-        report.period, report.from, report.to, report.timezone
+        "token savings, {} ({}..{}, {})\n",
+        report.label, report.from, report.to, report.timezone
     );
     out.push_str(&format_cache_lines(report));
     match by {
@@ -807,6 +878,7 @@ impl SavingsReport {
     pub fn to_json(&self) -> Value {
         json!({
             "period": self.period,
+            "label": self.label,
             "from": self.from,
             "to": self.to,
             "timezone": self.timezone,
@@ -830,15 +902,194 @@ impl SavingsReport {
     }
 }
 
+pub const DAILY_DEFAULT_DAYS: u32 = 30;
+pub const DAILY_MAX_DAYS: u32 = 35;
+/// Most hours `GET /usage/daily?hours=N` answers for.
+pub const HOURLY_MAX_HOURS: u32 = 48;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DailyUsageRow {
+    pub day: String,
+    pub provider: String,
+    pub kind: String,
+    pub runs: i64,
+    pub successes: i64,
+    pub input: i64,
+    pub cached: i64,
+    pub cache_write: i64,
+    pub output: i64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Parse `?days=N` for `GET /usage/daily`, defaulting to 30 and rejecting values outside `1..=35`.
+pub fn daily_days_from_query(query: Option<&str>) -> std::result::Result<u32, String> {
+    let err = || format!("days must be an integer between 1 and {DAILY_MAX_DAYS}");
+    let mut found: Option<u32> = None;
+    for part in query.unwrap_or("").split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "days" {
+            return Err(err());
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k != "days" {
+            continue;
+        }
+        let n = v.trim().parse::<u32>().map_err(|_| err())?;
+        if n == 0 || n > DAILY_MAX_DAYS {
+            return Err(err());
+        }
+        found = Some(n);
+    }
+    Ok(found.unwrap_or(DAILY_DEFAULT_DAYS))
+}
+
+/// Build the per-provider per-day JSON payload for `GET /usage/daily?days=N`.
+pub fn daily_json(db: &crate::db::Db, cfg: &Config, days: u32, now: Timestamp) -> Result<Value> {
+    if days == 0 || days > DAILY_MAX_DAYS {
+        bail!("days must be between 1 and {DAILY_MAX_DAYS}");
+    }
+    let tz = DisplayTz::parse("UTC")?;
+    let (from, to) = Period::Days(days).range(&tz, now)?;
+    let from_s = from.to_string();
+    let to_s = to.to_string();
+    let usage_rows = db.usage_by_day_range_with_cost(&from_s, &to_s, &tz)?;
+    let run_rows = db.provider_run_stats_by_day_range(&from_s, &to_s, &tz)?;
+    let rows = merge_daily_rows(cfg, usage_rows, run_rows);
+    Ok(json!({
+        "ok": true,
+        "days": days,
+        "from": from_s,
+        "to": to_s,
+        "timezone": tz.label,
+        "rows": rows,
+    }))
+}
+
+/// One row per (day, provider): usage sums plus run counts. `day` is an hour
+/// for [`hourly_json`].
+fn merge_daily_rows(
+    cfg: &Config,
+    usage_rows: Vec<(UsageDay, Option<f64>)>,
+    run_rows: Vec<crate::db::ProviderDayRunStats>,
+) -> Vec<DailyUsageRow> {
+    let mut by_key: std::collections::BTreeMap<(String, String), DailyUsageRow> =
+        std::collections::BTreeMap::new();
+
+    for (u, cost_usd) in usage_rows {
+        let key = (u.day.clone(), u.provider.clone());
+        let entry = by_key.entry(key).or_insert_with(|| DailyUsageRow {
+            day: u.day,
+            provider: u.provider.clone(),
+            kind: kind_of(cfg, &u.provider),
+            runs: 0,
+            successes: 0,
+            input: 0,
+            cached: 0,
+            cache_write: 0,
+            output: 0,
+            cost_usd: None,
+        });
+        entry.input = u.input;
+        entry.cached = u.cache_read;
+        entry.cache_write = u.cache_write;
+        entry.output = u.output;
+        entry.cost_usd = cost_usd;
+    }
+
+    for r in run_rows {
+        let key = (r.day.clone(), r.provider.clone());
+        let entry = by_key.entry(key).or_insert_with(|| DailyUsageRow {
+            day: r.day,
+            provider: r.provider.clone(),
+            kind: kind_of(cfg, &r.provider),
+            runs: 0,
+            successes: 0,
+            input: 0,
+            cached: 0,
+            cache_write: 0,
+            output: 0,
+            cost_usd: None,
+        });
+        entry.runs = r.runs;
+        entry.successes = r.successes;
+    }
+    by_key.into_values().collect()
+}
+
+/// `?hours=N` on `GET /usage/daily` (#338): `None` without it, else `1..=48`.
+pub fn hourly_hours_from_query(query: Option<&str>) -> std::result::Result<Option<u32>, String> {
+    let err = || format!("hours must be an integer between 1 and {HOURLY_MAX_HOURS}");
+    let mut found = None;
+    for part in query.unwrap_or("").split('&') {
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        if k != "hours" {
+            continue;
+        }
+        let n = v.trim().parse::<u32>().map_err(|_| err())?;
+        if n == 0 || n > HOURLY_MAX_HOURS {
+            return Err(err());
+        }
+        found = Some(n);
+    }
+    Ok(found)
+}
+
+/// `GET /usage/daily?hours=N` (#338): the same rows as [`daily_json`], one per
+/// UTC hour (`hour`, oldest hour `from`) for the last `hours` hours, this
+/// hour included. Read-only, like the daily answer.
+pub fn hourly_json(db: &crate::db::Db, cfg: &Config, hours: u32, now: Timestamp) -> Result<Value> {
+    if hours == 0 || hours > HOURLY_MAX_HOURS {
+        bail!("hours must be between 1 and {HOURLY_MAX_HOURS}");
+    }
+    let this_hour = crate::rfc3339::parse(&crate::db::hour_of(now)).unwrap_or(now);
+    let since = this_hour - jiff::SignedDuration::from_hours(i64::from(hours) - 1);
+    let usage_rows = db.usage_by_hour_since(since)?;
+    let run_rows = db.provider_run_stats_by_hour_since(since)?;
+    let rows: Vec<Value> = merge_daily_rows(cfg, usage_rows, run_rows)
+        .into_iter()
+        .map(|r| {
+            json!({
+                "hour": r.day,
+                "provider": r.provider,
+                "kind": r.kind,
+                "runs": r.runs,
+                "successes": r.successes,
+                "input": r.input,
+                "cached": r.cached,
+                "cache_write": r.cache_write,
+                "output": r.output,
+                "cost_usd": r.cost_usd,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "hours": hours,
+        "from": crate::rfc3339::secs(since),
+        "to": crate::rfc3339::secs(now),
+        "timezone": "UTC",
+        "rows": rows,
+    }))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn period_parse_and_month_range() {
-        assert_eq!(parse_period("today").unwrap(), Period::Today);
+    fn period_parse_and_ranges() {
+        assert_eq!(parse_period("24h").unwrap(), Period::Hours(24));
         assert_eq!(parse_period("7d").unwrap(), Period::Days(7));
         assert_eq!(parse_period("30d").unwrap(), Period::Days(30));
-        assert_eq!(parse_period("month").unwrap(), Period::Month);
+        // The old words (#403): today is the last 24 hours, month 30 days.
+        assert_eq!(parse_period("today").unwrap(), Period::Hours(24));
+        assert_eq!(parse_period("month").unwrap(), Period::Days(30));
+        assert_eq!(parse_period("14d").unwrap(), Period::Days(14));
+        assert!(parse_period("custom").is_err());
+        let err = parse_period("1y").unwrap_err().to_string();
+        assert!(err.contains("24h, 7d, 30d or custom"), "{err}");
         assert_eq!(
             parse_period("2026-10-01..2026-10-14").unwrap(),
             Period::Custom {
@@ -848,13 +1099,19 @@ mod tests {
         );
         let tz = DisplayTz::parse("UTC").unwrap();
         let now = crate::clock::utc(2026, 10, 14, 15, 0, 0);
+        // The last 24 hours touch yesterday and today; the rows are cut at `since`.
         assert_eq!(
-            Period::Today.range(&tz, now).unwrap(),
+            Period::Hours(24).range(&tz, now).unwrap(),
             (
-                parse_ymd("2026-10-14").unwrap(),
+                parse_ymd("2026-10-13").unwrap(),
                 parse_ymd("2026-10-14").unwrap()
             )
         );
+        assert_eq!(
+            Period::Hours(24).since(now),
+            Some(crate::clock::utc(2026, 10, 13, 15, 0, 0))
+        );
+        assert_eq!(Period::Days(7).since(now), None);
         assert_eq!(
             Period::Days(7).range(&tz, now).unwrap(),
             (
@@ -862,26 +1119,31 @@ mod tests {
                 parse_ymd("2026-10-14").unwrap()
             )
         );
+        assert_eq!(Period::Hours(24).phrase(), "last 24 hours");
+        assert_eq!(Period::Days(30).phrase(), "last 30 days");
+        assert_eq!(Period::Days(14).phrase(), "last 14 days");
         assert_eq!(
-            Period::Month.range(&tz, now).unwrap(),
-            (
-                parse_ymd("2026-10-01").unwrap(),
-                parse_ymd("2026-10-14").unwrap()
-            )
+            resolve(Some("month"), None, None, None).unwrap(),
+            Period::Days(30)
         );
+        // No flag at all is the shared default, the last 24 hours.
+        assert_eq!(resolve(None, None, None, None).unwrap(), Period::Hours(24));
+        assert_eq!(resolve(None, Some(7), None, None).unwrap(), Period::Days(7));
         assert_eq!(
-            resolve(Some("month"), 7, None, None).unwrap(),
-            Period::Month
+            resolve(None, Some(1), None, None).unwrap(),
+            Period::Hours(24)
         );
-        assert_eq!(resolve(None, 7, None, None).unwrap(), Period::Days(7));
+        assert!(resolve(Some("custom"), None, None, None).is_err());
         assert_eq!(
-            resolve(None, 7, Some("2026-10-01"), Some("2026-10-03")).unwrap(),
+            resolve(None, None, Some("2026-10-01"), Some("2026-10-03")).unwrap(),
             Period::Custom {
                 from: parse_ymd("2026-10-01").unwrap(),
                 to: parse_ymd("2026-10-03").unwrap(),
             }
         );
-        assert_eq!(period_from_query(Some("period=month")), Period::Month);
+        assert_eq!(period_from_query(Some("period=month")), Period::Days(30));
+        assert_eq!(period_from_query(None), Period::Hours(24));
+        assert_eq!(period_from_query(Some("period=nope")), Period::Hours(24));
         assert!(matches!(
             period_from_query(Some("period=custom&from=2026-10-01&to=2026-10-02")),
             Period::Custom { .. }
@@ -1021,7 +1283,7 @@ mod tests {
         ];
         let mut report = report_from_days(
             &cfg,
-            &Period::Today,
+            &Period::Hours(24),
             parse_ymd("2026-10-14").unwrap(),
             parse_ymd("2026-10-14").unwrap(),
             &[],
@@ -1044,6 +1306,251 @@ mod tests {
         assert!(text.contains("headline"), "{text}");
         assert!(text.contains("first-run"), "{text}");
         assert!(text.contains("excluded from headline"), "{text}");
+    }
+
+    #[test]
+    fn daily_days_from_query_validates_and_caps() {
+        assert_eq!(daily_days_from_query(None), Ok(30));
+        assert_eq!(daily_days_from_query(Some("")), Ok(30));
+        assert_eq!(daily_days_from_query(Some("foo=bar")), Ok(30));
+        assert_eq!(daily_days_from_query(Some("days=1")), Ok(1));
+        assert_eq!(daily_days_from_query(Some("days=7")), Ok(7));
+        assert_eq!(daily_days_from_query(Some("days=30")), Ok(30));
+        assert_eq!(daily_days_from_query(Some("days=35")), Ok(35));
+        assert_eq!(daily_days_from_query(Some("a=1&days=14&b=2")), Ok(14));
+
+        for bad in [
+            "days=0",
+            "days=36",
+            "days=999",
+            "days=-1",
+            "days=abc",
+            "days=",
+            "days",
+            "days=99&days=5",
+        ] {
+            assert!(
+                daily_days_from_query(Some(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hourly_hours_from_query_is_optional_and_capped() {
+        assert_eq!(hourly_hours_from_query(None), Ok(None));
+        assert_eq!(hourly_hours_from_query(Some("days=7")), Ok(None));
+        assert_eq!(hourly_hours_from_query(Some("hours=24")), Ok(Some(24)));
+        assert_eq!(
+            hourly_hours_from_query(Some("days=7&hours=48")),
+            Ok(Some(48))
+        );
+        for bad in ["hours=0", "hours=49", "hours=x", "hours=", "hours"] {
+            assert!(hourly_hours_from_query(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// #338: `GET /usage/daily?hours=24` buckets usage and runs by UTC hour,
+    /// this hour included, and leaves out what is older.
+    #[test]
+    fn hourly_json_buckets_usage_and_runs_by_utc_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let cfg = empty_cfg();
+        let now = crate::clock::utc(2026, 10, 14, 15, 20, 0);
+        db.upsert_task("u-1", "/tmp", None).unwrap();
+        let run = |provider: &str, outcome: &str, at: Timestamp, input: Option<u64>| {
+            let r = db.start_run("u-1", provider, "m").unwrap();
+            db.finish_run(r, outcome, Some(0)).unwrap();
+            let t = crate::rfc3339::secs(at);
+            db.set_run_times(r, &t, &t).unwrap();
+            if let Some(input) = input {
+                db.insert_usage_at(
+                    r,
+                    None,
+                    provider,
+                    input,
+                    5,
+                    10,
+                    1,
+                    Some(0.5),
+                    Some("est"),
+                    "{}",
+                    &t,
+                )
+                .unwrap();
+            }
+        };
+        // This hour: two claude runs, one failed with no usage.
+        run(
+            "claude",
+            "success",
+            crate::clock::utc(2026, 10, 14, 15, 5, 0),
+            Some(100),
+        );
+        run(
+            "claude",
+            "failed",
+            crate::clock::utc(2026, 10, 14, 15, 10, 0),
+            None,
+        );
+        // The first of the 24 hours (16:00 yesterday) and just before it.
+        run(
+            "codex",
+            "success",
+            crate::clock::utc(2026, 10, 13, 16, 0, 0),
+            Some(7),
+        );
+        run(
+            "codex",
+            "success",
+            crate::clock::utc(2026, 10, 13, 15, 59, 59),
+            Some(9),
+        );
+
+        let v = hourly_json(&db, &cfg, 24, now).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["hours"], 24);
+        assert_eq!(v["from"], "2026-10-13T16:00:00Z");
+        assert_eq!(v["timezone"], "UTC");
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        assert_eq!(rows[0]["hour"], "2026-10-13T16:00:00Z");
+        assert_eq!(rows[0]["provider"], "codex");
+        assert_eq!(rows[0]["input"], 7);
+        assert_eq!(rows[0]["runs"], 1);
+        assert_eq!(rows[1]["hour"], "2026-10-14T15:00:00Z");
+        assert_eq!(rows[1]["provider"], "claude");
+        assert_eq!(rows[1]["runs"], 2);
+        assert_eq!(rows[1]["successes"], 1);
+        assert_eq!(rows[1]["input"], 100);
+        assert_eq!(rows[1]["cached"], 10);
+        assert_eq!(rows[1]["cache_write"], 1);
+        assert_eq!(rows[1]["output"], 5);
+        assert_eq!(rows[1]["cost_usd"], 0.5);
+        assert!(rows[1].get("day").is_none());
+        assert!(hourly_json(&db, &cfg, 0, now).is_err());
+        assert!(hourly_json(&db, &cfg, 49, now).is_err());
+    }
+
+    #[test]
+    fn daily_json_merges_usage_and_run_stats_across_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let cfg = empty_cfg();
+        let now = crate::clock::utc(2026, 10, 14, 15, 0, 0);
+        let two_days_ago = crate::clock::utc(2026, 10, 12, 10, 0, 0);
+        let too_old = crate::clock::utc(2026, 9, 1, 10, 0, 0);
+
+        db.upsert_task("u-1", "/tmp", None).unwrap();
+
+        // Today: claude has 1 success with usage and 1 failure with no usage row.
+        let r1 = db.start_run("u-1", "claude", "m").unwrap();
+        db.finish_run(r1, "success", Some(0)).unwrap();
+        db.set_run_times(r1, &crate::rfc3339::secs(now), &crate::rfc3339::secs(now))
+            .unwrap();
+        db.insert_usage_at(
+            r1,
+            None,
+            "claude",
+            100,
+            25,
+            800,
+            20,
+            Some(2.05),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(now),
+        )
+        .unwrap();
+
+        let r2 = db.start_run("u-1", "claude", "m").unwrap();
+        db.finish_run(r2, "failed", Some(1)).unwrap();
+        db.set_run_times(r2, &crate::rfc3339::secs(now), &crate::rfc3339::secs(now))
+            .unwrap();
+
+        // 2 days ago: codex has 1 success with None cost_usd.
+        let r3 = db.start_run("u-1", "codex", "m").unwrap();
+        db.finish_run(r3, "success", Some(0)).unwrap();
+        db.set_run_times(
+            r3,
+            &crate::rfc3339::secs(two_days_ago),
+            &crate::rfc3339::secs(two_days_ago),
+        )
+        .unwrap();
+        db.insert_usage_at(
+            r3,
+            None,
+            "codex",
+            40,
+            10,
+            160,
+            5,
+            None,
+            Some("plan"),
+            "{}",
+            &crate::rfc3339::secs(two_days_ago),
+        )
+        .unwrap();
+
+        // Outside 7-day range: must be excluded.
+        let r4 = db.start_run("u-1", "claude", "m").unwrap();
+        db.finish_run(r4, "success", Some(0)).unwrap();
+        db.set_run_times(
+            r4,
+            &crate::rfc3339::secs(too_old),
+            &crate::rfc3339::secs(too_old),
+        )
+        .unwrap();
+        db.insert_usage_at(
+            r4,
+            None,
+            "claude",
+            500,
+            50,
+            0,
+            0,
+            Some(5.0),
+            Some("est"),
+            "{}",
+            &crate::rfc3339::secs(too_old),
+        )
+        .unwrap();
+
+        let v = daily_json(&db, &cfg, 7, now).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["days"], 7);
+        assert_eq!(v["from"], "2026-10-08");
+        assert_eq!(v["to"], "2026-10-14");
+        assert_eq!(v["timezone"], "UTC");
+
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        // Chronological order: 2026-10-12 first, then 2026-10-14.
+        assert_eq!(rows[0]["day"], "2026-10-12");
+        assert_eq!(rows[0]["provider"], "codex");
+        assert_eq!(rows[0]["kind"], "codex");
+        assert_eq!(rows[0]["runs"], 1);
+        assert_eq!(rows[0]["successes"], 1);
+        assert_eq!(rows[0]["input"], 40);
+        assert_eq!(rows[0]["cached"], 160);
+        assert_eq!(rows[0]["cache_write"], 5);
+        assert_eq!(rows[0]["output"], 10);
+        assert_eq!(rows[0]["cost_usd"], Value::Null);
+
+        assert_eq!(rows[1]["day"], "2026-10-14");
+        assert_eq!(rows[1]["provider"], "claude");
+        assert_eq!(rows[1]["kind"], "claude");
+        assert_eq!(rows[1]["runs"], 2);
+        assert_eq!(rows[1]["successes"], 1);
+        assert_eq!(rows[1]["input"], 100);
+        assert_eq!(rows[1]["cached"], 800);
+        assert_eq!(rows[1]["cache_write"], 20);
+        assert_eq!(rows[1]["output"], 25);
+        assert!((rows[1]["cost_usd"].as_f64().unwrap() - 2.05).abs() < 1e-9);
+
+        assert!(daily_json(&db, &cfg, 0, now).is_err());
+        assert!(daily_json(&db, &cfg, 36, now).is_err());
     }
 
     fn empty_cfg() -> Config {

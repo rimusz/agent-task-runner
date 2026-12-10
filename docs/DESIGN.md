@@ -34,7 +34,7 @@ API key in `shadow.env` only and write base URL + `{env:VAR}` into
   `--config` or `ATR_CONFIG`.
 - State DB defaults to `~/.local/share/atr/state.db` (an existing
   `~/.config/atr/state.db` is reused if the default is missing).
-- Worktrees under a configured root, on branch `{worktree_branch_prefix}/{key}`
+- Worktrees under a configured root, on branch `{worktree_branch_prefix}/{key}` (or the existing branch named by `atr add --branch`)
   (default prefix `atr`).
 - GitHub watch label defaults to `for:atr`. Task keys are configurable
   (`task_key_prefix`); examples in docs use `demo-1`.
@@ -319,7 +319,7 @@ default `03:00`), and at once when free space is below `[gc] min_free_gb`.
 
 Once `[log] path` is set, the LaunchAgent template must **not** capture
 stdout/stderr to unrotated `~/Library/Logs/atr*.log`. The shipped plist runs
-`~/.config/atr/atr-serve.sh` (sources `shadow.env`, then `exec atr serve`),
+`~/.config/atr/atr-serve.sh` (sources `shadow.env`, then the optional host file `serve-env.sh`, then `exec atr serve`),
 sends stdout to `/dev/null`, and keeps only a boot-error file for crashes
 before `init_tracing`.
 
@@ -424,7 +424,7 @@ a blocking main-checkout guard (other providers: warning only) and a fresh
 session on `atr retry` (other providers resume). Every provider gets `PWD` =
 worktree, atr-owned commit/push/PR, honest no-ops, and sanitized
 `issue_comment` output capped at GitHub's 65,000-character limit.
-`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo, or the pull request head a proof lane was reset to (atr asks GitHub before the lane starts and keeps the commit under `refs/atr/proof-start/<key>`). Test files the base branch itself changed, brought in by a fast-forward or merge during the run, are not counted, and the restore uses its own index file so nothing is staged. A proof lane whose pull request or issue is already merged or closed is refused before it gets a worktree. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
+`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo, or the pull request head a proof lane was reset to (atr asks GitHub before every start of the lane and keeps the commit under `refs/atr/proof-start/<key>`; a kept tree without that note gets it at the newest commit it shares with the pull request head). Test files the base branch itself changed, brought in by a fast-forward or merge during the run, are not counted, and the restore uses its own index file so nothing is staged. A proof lane whose pull request or issue is already merged or closed is refused before it gets a worktree. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
 Opt-out: `atr:tests-ok` or `--tests-ok`. `[checklist]` keeps
 `.atr/checklist.md` in the variable prompt (prefix unchanged).
 
@@ -434,7 +434,9 @@ Two LaunchAgents in the **GUI (Aqua) session** so Cursor can use the unlocked
 login keychain: `dev.atr.serve` (`ATR_ROLE=worker`, runs tasks) and
 `dev.atr.hub` (`ATR_ROLE=hub`, assigns work, own config `hub.toml`, own state
 folder). Both plists exec `atr-serve.sh`, which sources
-`~/.config/atr/shadow.env` so tokens stay out of the unit. Linux: systemd
+`~/.config/atr/shadow.env` so tokens stay out of the unit, then the optional
+host file `~/.config/atr/serve-env.sh` (both with `set -a`, so plain
+`KEY=value` lines are exported). Linux: systemd
 `--user` units `atr.service` and `atr-hub.service`. `atr service install`
 writes and loads these names, on a single host too (`--role both` keeps one
 process). Restart and upgrade go worker first, hub last, and wait for an idle

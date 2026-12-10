@@ -2,7 +2,7 @@ use atr::{serve_background, Shared};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -11,21 +11,20 @@ use tempfile::TempDir;
 #[allow(dead_code)]
 pub const HTTP_TOKEN: &str = "e2e-http-write-token";
 
-/// The wait of a test that calls [`Harness::patient`], in milliseconds. It
-/// is a deadline for a broken test, not a budget: every wait returns the
-/// moment its condition holds, and no loaded host should reach this.
+/// The shortest deadline of a harness wait ([`Harness::wait_status`],
+/// [`Harness::wait_until`]), in milliseconds, and the startup budget and run
+/// cap of every harness provider (#280, #285). It is a deadline for a broken
+/// test, not a budget: every wait returns the moment its condition holds,
+/// and no loaded host should reach this.
 #[allow(dead_code)]
 pub const PATIENT_MS: u64 = 300_000;
 
-/// How long a harness test may run before the watchdog ends the process.
-const WATCHDOG_SECS: u64 = 90;
-/// The same for a test that called [`Harness::patient`]: above a few
-/// [`PATIENT_MS`] waits in a row.
-const PATIENT_WATCHDOG_SECS: u64 = 1200;
+/// How long a harness test may run before the watchdog ends the process:
+/// above a few [`PATIENT_MS`] waits in a row.
+const WATCHDOG_SECS: u64 = 1200;
 
 struct Watchdog {
     done: Arc<AtomicBool>,
-    limit_secs: Arc<AtomicU64>,
 }
 
 impl Drop for Watchdog {
@@ -34,13 +33,14 @@ impl Drop for Watchdog {
     }
 }
 
-/// What a patient test still wants from the heartbeat timer.
+/// What a test wants from the heartbeat timer ([`Harness::patient`]).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Stall {
     /// No CLI of this test stalls: the heartbeat timer must not end a run.
     Never,
-    /// A CLI of this test stalls on purpose: keep the harness's 2s heartbeat.
+    /// A CLI of this test stalls on purpose: keep the harness's 2s heartbeat
+    /// (the default).
     Expected,
 }
 
@@ -126,11 +126,10 @@ impl Harness {
         let shared = Shared::from_config(cfg_path, cfg).unwrap();
         let addr = serve_background(shared.clone()).await.unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let limit_secs = Arc::new(AtomicU64::new(WATCHDOG_SECS));
-        let (flag, limit) = (stop.clone(), limit_secs.clone());
+        let flag = stop.clone();
         std::thread::spawn(move || {
             let mut waited = 0;
-            while waited < limit.load(Ordering::Relaxed) {
+            while waited < WATCHDOG_SECS {
                 if flag.load(Ordering::Relaxed) {
                     return;
                 }
@@ -148,45 +147,36 @@ impl Harness {
             addr,
             fake_dir,
             repo,
-            _watchdog: Watchdog {
-                done: stop,
-                limit_secs,
-            },
+            _watchdog: Watchdog { done: stop },
         }
     }
 
-    /// For a test that must pass on a loaded host (#280). The harness gives
-    /// every run 2s to print its first line and 8s in all, and a fake CLI is
-    /// bash plus two or three python starts. On a host with a load average
-    /// of 50 and more it can need longer than that (#278 saw runs end
-    /// `unavailable` before the script had started), and then the task goes
-    /// somewhere the test did not expect. A timer the test is not about
-    /// must not be able to end a run:
+    /// The harness is patient by default (#285): a fake CLI is bash plus two
+    /// or three python starts, and on a host with a load average of 50 and
+    /// more it can need far longer than a real timer budget (#278, #280).
+    /// So a timer a test is not about cannot end a run: every provider gets
+    /// [`PATIENT_MS`] as its startup budget and run cap (in the rendered
+    /// config, so a reload keeps them), every wait waits at least
+    /// [`PATIENT_MS`], and the watchdog allows [`WATCHDOG_SECS`].
     ///
-    /// - the startup budget and the run cap get five minutes;
-    /// - the heartbeat too with [`Stall::Never`]. [`Stall::Expected`] keeps
-    ///   the 2s heartbeat: it only counts from a CLI's first line, so a
-    ///   slow start cannot set it off;
-    /// - the watchdog allows the test [`PATIENT_WATCHDOG_SECS`], so the test
-    ///   can wait on its conditions with [`PATIENT_MS`].
+    /// The heartbeat stays at 2s, for the tests whose CLI stalls on purpose;
+    /// it counts from a CLI's first line, so a slow start cannot set it off.
+    /// [`Stall::Never`] lifts it too, for a test whose CLIs never stall: a
+    /// loaded host can leave a running CLI silent for more than 2s.
+    /// [`Stall::Expected`] keeps the default. A test that is about the
+    /// startup budget or the run cap sets its own on `shared.config`.
     ///
     /// Call it before the first submit.
     pub fn patient(&self, stall: Stall) {
-        let long = Duration::from_millis(PATIENT_MS);
-        {
-            let mut cfg = self.shared.config.write().unwrap();
-            for p in &mut cfg.providers {
-                p.health.startup_timeout = long;
-                p.run_timeout = long;
-                if stall == Stall::Never {
-                    p.heartbeat_timeout = long;
-                    p.health.heartbeat_timeout = long;
-                }
-            }
+        if stall == Stall::Expected {
+            return;
         }
-        self._watchdog
-            .limit_secs
-            .store(PATIENT_WATCHDOG_SECS, Ordering::Relaxed);
+        let long = Duration::from_millis(PATIENT_MS);
+        let mut cfg = self.shared.config.write().unwrap();
+        for p in &mut cfg.providers {
+            p.heartbeat_timeout = long;
+            p.health.heartbeat_timeout = long;
+        }
     }
 
     pub fn submit(&self, key: &str, body: &str) -> atr::SubmitOutcome {
@@ -298,7 +288,11 @@ impl Harness {
             .collect()
     }
 
+    /// Wait until `key` is in one of `want`. `ms` is the deadline the test
+    /// names; the harness waits at least [`PATIENT_MS`] (#285), and returns
+    /// the moment the status is there.
     pub async fn wait_status(&self, key: &str, want: &[&str], ms: u64) -> String {
+        let ms = ms.max(PATIENT_MS);
         let start = std::time::Instant::now();
         loop {
             if let Ok(Some(t)) = self.shared.db.get_task(key) {
@@ -321,7 +315,34 @@ impl Harness {
         }
     }
 
+    /// Wait until the scheduler has finished a whole dispatch pass that
+    /// began after this call, so a test that checks nothing was started
+    /// asserts after the scheduler looked, not after a fixed sleep (#348).
+    /// A pass already going at the call may have read the state before the
+    /// test's change; the second pass to end began after it.
+    pub async fn wait_scheduler_pass(&self, key: &str) {
+        let start = self.shared.scheduler_passes.load(Ordering::SeqCst);
+        self.wait_until(key, PATIENT_MS, |h| {
+            h.shared.scheduler_passes.load(Ordering::SeqCst) >= start + 2
+        })
+        .await;
+    }
+
+    /// Same as [`Harness::wait_scheduler_pass`] for the self-heal sweep
+    /// (reaper, settle, cleanup).
+    pub async fn wait_selfheal_tick(&self, key: &str) {
+        let start = self.shared.selfheal_ticks.load(Ordering::SeqCst);
+        self.wait_until(key, PATIENT_MS, |h| {
+            h.shared.selfheal_ticks.load(Ordering::SeqCst) >= start + 2
+        })
+        .await;
+    }
+
+    /// Wait until `pred` holds. `ms` is the deadline the test names; the
+    /// harness waits at least [`PATIENT_MS`] (#285), and returns the moment
+    /// `pred` holds.
     pub async fn wait_until(&self, key: &str, ms: u64, pred: impl Fn(&Self) -> bool) {
+        let ms = ms.max(PATIENT_MS);
         let start = std::time::Instant::now();
         loop {
             if pred(self) {
@@ -558,10 +579,10 @@ max_parallel = 1
 cooldown_after_limit = "2s"
 degraded_after_stall = "30s"
 heartbeat_timeout = "2s"
-run_timeout = "8s"
+run_timeout = "{patient}ms"
 {extra}
 [provider.health]
-startup_timeout = "2s"
+startup_timeout = "{patient}ms"
 heartbeat_timeout = "2s"
 stall_resumes = 1
 unhealthy_cooldown = "20s"
@@ -572,5 +593,6 @@ unhealthy_cooldown = "20s"
         cli = bin.join(cli_name).display(),
         expected = expected,
         extra = extra,
+        patient = PATIENT_MS,
     )
 }

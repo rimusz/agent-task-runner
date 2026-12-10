@@ -113,3 +113,68 @@ fn explicit_version_and_tag_push() {
     assert_eq!(field(&out, "reason"), "tag");
     assert_eq!(field(&out, "ver"), "0.1.1");
 }
+
+#[test]
+fn release_decide_enforces_changelog_cut_when_present() {
+    let repo = init_repo();
+    sh(repo.path(), "git tag v0.1.1");
+    fs::write(
+        repo.path().join("CHANGELOG.md"),
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n- Uncut change.\n\n## v0.1.1 (2026-12-01)\n\n### Added\n\n- Initial.\n",
+    )
+    .unwrap();
+    sh(repo.path(), "git add CHANGELOG.md && git commit -qm uncut");
+
+    // Uncut changelog fails release-decide for v0.1.2.
+    let script = format!("{}/contrib/release-decide.sh", env!("CARGO_MANIFEST_DIR"));
+    let mut cmd = Command::new("sh");
+    cmd.arg(&script).current_dir(repo.path());
+    for k in ["TAG", "VERSION", "BUMP"] {
+        cmd.env_remove(k);
+    }
+    let bad = cmd.output().expect("release-decide");
+    assert!(
+        !bad.status.success(),
+        "uncut CHANGELOG.md must fail release-decide"
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("v0.1.2") && stderr.contains("Unreleased"),
+        "expected helpful changelog error, got: {stderr}"
+    );
+
+    // Existing tag skips cleanly even when Unreleased has entries.
+    let skipped = decide(repo.path(), &[("VERSION", "0.1.1")]);
+    assert_eq!(field(&skipped, "skip"), "yes");
+    assert_eq!(field(&skipped, "reason"), "exists");
+
+    // Cutting v0.1.2 with an empty Unreleased section allows the release.
+    fs::write(
+        repo.path().join("CHANGELOG.md"),
+        "# Changelog\n\n## Unreleased\n\n## v0.1.2 (2026-12-08)\n\n### Fixed\n\n- Cut change.\n\n## v0.1.1 (2026-12-01)\n\n### Added\n\n- Initial.\n",
+    )
+    .unwrap();
+    sh(repo.path(), "git add CHANGELOG.md && git commit -qm cut");
+
+    let ok = decide(repo.path(), &[]);
+    assert_eq!(field(&ok, "skip"), "no");
+    assert_eq!(field(&ok, "tag"), "v0.1.2");
+}
+
+#[test]
+fn repo_changelog_passes_structure_check() {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let script = format!("{manifest}/contrib/changelog-check.sh");
+    let changelog = format!("{manifest}/CHANGELOG.md");
+    let out = Command::new("sh")
+        .arg(&script)
+        .arg(&changelog)
+        .output()
+        .expect("changelog-check");
+    assert!(
+        out.status.success(),
+        "CHANGELOG.md failed check:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

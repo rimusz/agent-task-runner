@@ -49,19 +49,35 @@ impl Target {
     }
 }
 
-/// The GitHub repo and number to ask about, when `task` is a proof lane that
-/// has both. Other tasks are never checked.
-pub fn item_for(cfg: &Config, task: &Task) -> Option<(String, i64)> {
-    if task.shadow || !crate::slots::is_proof_lane(cfg, task) {
+/// The GitHub repo and number to ask about, when `task` is a proof lane (or
+/// a review lane). Other tasks are never checked: `None`. A lane that names
+/// no number, or whose repo has no GitHub slug, is `Some(Err(why))`, so the
+/// caller can say why the lane starts at the base branch (#404).
+pub fn item_for(cfg: &Config, task: &Task) -> Option<Result<(String, i64), String>> {
+    // A review lane (#356) reviews the pull request head, so it is checked
+    // and started there exactly like a proof lane.
+    if task.shadow
+        || !(crate::slots::is_proof_lane(cfg, task) || crate::slots::is_review_lane(task))
+    {
         return None;
     }
     let number = task.issue.filter(|n| *n > 0).or_else(|| {
         crate::hub::parse_proof_lane_key(&task.key)
             .map(|k| k.issue)
             .filter(|n| *n > 0)
-    })?;
-    let slug = crate::proof_scope::github_slug(cfg, task.repo.as_deref()?)?;
-    Some((slug, number))
+    });
+    let Some(number) = number else {
+        return Some(Err("the task names no issue or pull request number".into()));
+    };
+    let Some(repo) = task.repo.as_deref().filter(|r| !r.trim().is_empty()) else {
+        return Some(Err("the task names no repo".into()));
+    };
+    let Some(slug) = crate::proof_scope::github_slug(cfg, repo) else {
+        return Some(Err(format!(
+            "repo `{repo}` has no GitHub slug (set `github` on its [[repo]] entry)"
+        )));
+    };
+    Some(Ok((slug, number)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,7 +300,14 @@ pub fn decide(
                 Start::Base
             }
         },
-        _ => Start::Base,
+        Target::OpenIssue => {
+            tracing::warn!(
+                task = %key,
+                "proof lane: {slug}#{number} is an open issue, not a pull request, so it names no head; starting at the base branch"
+            );
+            Start::Base
+        }
+        Target::Gone { .. } => Start::Base,
     }
 }
 
@@ -367,8 +390,8 @@ mod tests {
             merged: true,
         };
         assert_eq!(
-            merged.refusal("NixerTechnologies/nixer-app", 363).unwrap(),
-            "Not started: pull request NixerTechnologies/nixer-app#363 is already merged."
+            merged.refusal("ExampleOrg/nixer-app", 363).unwrap(),
+            "Not started: pull request ExampleOrg/nixer-app#363 is already merged."
         );
         let closed = Target::Gone {
             pr: false,

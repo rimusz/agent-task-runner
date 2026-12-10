@@ -109,6 +109,9 @@ pub(super) fn resolve_host_dir(host_dir: &str, mini_dir: &str) -> String {
 pub(super) fn default_assistant_timeout() -> String {
     "10m".into()
 }
+pub(super) fn default_assistant_session_max_idle() -> String {
+    "1h".into()
+}
 pub(super) fn default_true() -> bool {
     true
 }
@@ -450,7 +453,7 @@ pub fn default_config_path() -> PathBuf {
     default_atr_dir().join("config.toml")
 }
 
-/// SQLite lives under XDG data, not next to config. A Mini upgrade that
+/// SQLite lives under XDG data, not next to config. An upgrade that
 /// pointed `state_db` at `~/.config/atr/state.db` would otherwise open a
 /// brand-new empty database and drop the live task/run history.
 pub fn default_state_db_path() -> PathBuf {

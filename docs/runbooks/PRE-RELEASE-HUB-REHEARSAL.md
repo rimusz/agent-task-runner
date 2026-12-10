@@ -37,8 +37,8 @@ flowchart LR
   subgraph M1["Worker machine (M1)"]
     W1["temp worker reh-m1 :17510"]
   end
-  subgraph Mini["Worker machine (Mini)"]
-    W2["temp worker reh-mini :17510"]
+  subgraph HostA["Worker machine (host-a)"]
+    W2["temp worker reh-mhost :17510"]
   end
   W1 -->|"gh shim: POST /gh"| Shim
   W2 -->|"gh shim: POST /gh"| Shim
@@ -52,7 +52,7 @@ flowchart LR
 |---|---|---|---|---|
 | Lead (MacBook in the first run) | hub, and the one fake GitHub | `/tmp/atr-reh-hub` | `<lead tailnet IP>:17500` (hub), `<lead tailnet IP>:17501` (shim server) | |
 | M1 | worker | `/tmp/atr-reh-m1` | `0.0.0.0:17510` | `reh-m1` |
-| Mini | worker | `/tmp/atr-reh-mini` | `0.0.0.0:17510` | `reh-mini` |
+| host-a | worker | `/tmp/atr-reh-mhost` | `0.0.0.0:17510` | `reh-mhost` |
 
 The machine names are the fleet of the first run. Nothing in the steps depends on them: any machines on one tailnet work, and a third worker is one more row.
 
@@ -79,20 +79,20 @@ Each worker watches both repos with the labels `atr:<name>,atr:<name>:ios,atr:<n
 
 ## What you need
 
-- The full commit sha under test, and a green `ci` run on it. `linux-cross` has a 20 minute cap; when only that job timed out, re-run that job (`gh run rerun <run id> --failed`) and wait for it. Do not rehearse a commit whose CI is red.
+- The full commit sha under test, and a green `ci` run on it. `linux-cross` has a 30 minute cap; when only that job timed out, re-run that job (`gh run rerun <run id> --failed`) and wait for it. Do not rehearse a commit whose CI is red.
 - On every machine: the tailnet up, a Rust toolchain (or a binary built on a machine of the same architecture), `git`, `curl`, `/usr/bin/python3`.
 - Each machine's tailnet IPv4 address (`tailscale ip -4`; on macOS the CLI may be `/Applications/Tailscale.app/Contents/MacOS/Tailscale`).
 - One person or bot per machine, and one of them as the lead.
-- On a machine that also does live work (the Mini): a 1-minute load under 6 before a build, and one heavy build at a time. See [step 1](#step-1-every-machine-build-the-commit-under-test).
+- On a machine that also does live work (host-a): a 1-minute load under 6 before a build, and one heavy build at a time. See [step 1](#step-1-every-machine-build-the-commit-under-test).
 
 The blocks work in bash and zsh. They are written for macOS, the fleet of the first run; on Linux step 0 differs, `sed -i ''` is `sed -i`, and `shasum -a 256` is `sha256sum`.
 
 ## Step 0, every machine: record the live atr, reserve the ports
 
-Set `NAME` to `hub` on the lead, `m1` or `mini` on a worker. This block only reads.
+Set `NAME` to `hub` on the lead, `m1` or `mhost` on a worker. This block only reads.
 
 ```sh
-NAME=hub                                   # hub | m1 | mini
+NAME=hub                                   # hub | m1 | mhost
 R=/tmp/atr-reh-$NAME
 ls -d "$R" 2>/dev/null && echo "STOP: $R exists, a rehearsal is running or was not cleaned up"
 mkdir -p "$R"
@@ -121,7 +121,7 @@ git -C "$R/src" checkout -q "$SHA"
 
 A build from source prints the version in `Cargo.toml` (for example `atr 0.1.1 (14bd84c)`), not the number the release will get. The commit in brackets is what counts, and it must be the same on every machine.
 
-Keep a busy machine light. On the Mini, check `uptime` first: start the build only when the 1-minute load is under 6 and no other heavy build is running, and run nothing else heavy until it is done. If the machine does not calm down, build on another machine of the same architecture, copy the one binary to `$R/src/target/release/atr`, and compare `shasum -a 256` on both sides. The fixtures under `$R/src/tests/fixtures` are still needed, so keep the clone.
+Keep a busy machine light. On host-a, check `uptime` first: start the build only when the 1-minute load is under 6 and no other heavy build is running, and run nothing else heavy until it is done. If the machine does not calm down, build on another machine of the same architecture, copy the one binary to `$R/src/target/release/atr`, and compare `shasum -a 256` on both sides. The fixtures under `$R/src/tests/fixtures` are still needed, so keep the clone.
 
 ## Step 2, every machine: the stage folder and the helpers
 
@@ -133,7 +133,7 @@ Set these first, then paste the block. It creates the stage folder, the fake age
 | `ROLE` | `hub` | `worker` |
 | `PORT` | `17500` | `17510` |
 | `LEAD_IP` | this machine's tailnet IPv4 | the lead's tailnet IPv4, as relayed |
-| `W` | (not set) | `reh-m1` on the M1, `reh-mini` on the Mini |
+| `W` | (not set) | `reh-m1` on the M1, `reh-mhost` on host-a |
 
 ```sh
 NODE=hub; ROLE=hub; PORT=17500             # worker: NODE=w; ROLE=worker; PORT=17510; W=reh-m1
@@ -231,7 +231,7 @@ On the lead the hub's own page is read with `page "http://${LEAD_IP}:17500/"`, a
 
 ```sh
 M1_IP=<the M1's tailnet IPv4>
-MINI_IP=<the Mini's tailnet IPv4>
+HOST_A_IP=<host-a's tailnet IPv4>
 cp "$FIX/fake-gh-hub.sh" "$STAGE/bin/gh"         # the one fake GitHub: issues are files in $STAGE/bin/gh-state
 cp "$FIX/fake-tincan.sh" "$STAGE/bin/tincan"     # records each end-wake in $STAGE/bin/tincan.log
 chmod +x "$STAGE/bin/gh" "$STAGE/bin/tincan"
@@ -373,12 +373,12 @@ bin = "$STAGE/bin/tincan"
 name = "reh-m1"
 status_url = "http://${M1_IP}:17510/status"
 [[worker]]
-name = "reh-mini"
-status_url = "http://${MINI_IP}:17510/status"
+name = "reh-mhost"
+status_url = "http://${HOST_A_IP}:17510/status"
 TOML
 ```
 
-`placement = false` and the router off keep machine load and provider quota out of the result, so a busy Mini cannot make a scenario fail. `[hub.allowed_workers]` still applies. Two intake labels are set: `atr:code` (coding, one worker, the whole issue) and `atr:go` (proof, split into an iOS and an Android lane). A hub runs no task but still needs the `[[provider]]` tables to load its config.
+`placement = false` and the router off keep machine load and provider quota out of the result, so a busy host-a cannot make a scenario fail. `[hub.allowed_workers]` still applies. Two intake labels are set: `atr:code` (coding, one worker, the whole issue) and `atr:go` (proof, split into an iOS and an Android lane). A hub runs no task but still needs the `[[provider]]` tables to load its config.
 
 **Do not start the hub yet.** [Scenario 1](#1-the-hub-starts-on-an-empty-state-db) needs the workers to hold finished tasks first.
 
@@ -477,10 +477,10 @@ Give each worker an old task first. The hub is still down.
 ```sh
 # lead
 "$GH" seed acme/reh-alpha 1 atr:reh-m1:ios "old lane on m1"
-"$GH" seed acme/reh-beta 2 atr:reh-mini "old task on mini"
+"$GH" seed acme/reh-beta 2 atr:reh-mhost "old task on mhost"
 ```
 
-Each worker picks its issue up within 5 seconds and the task runs for 90 seconds. On each worker, wait until `tasks` shows it ended (`reh-alpha-1-ios[waiting]` on the M1, `reh-beta-2[waiting]` on the Mini; `done` is fine too). On the M1 also check the shim's `gh api` answer:
+Each worker picks its issue up within 5 seconds and the task runs for 90 seconds. On each worker, wait until `tasks` shows it ended (`reh-alpha-1-ios[waiting]` on the M1, `reh-beta-2[waiting]` on host-a; `done` is fine too). On the M1 also check the shim's `gh api` answer:
 
 ```sh
 grep -c 'proof lane: could not ask GitHub' "$STAGE/w/atr.log"     # 0
@@ -545,7 +545,7 @@ Expected (#216): an issue of a repo that is allowed on one worker only goes ther
 sleep 20; "$GH" show; A hub cycles
 ```
 
-Pass: issue 3 reads `atr:code,atr:reh-m1`, `A hub cycles` shows `acme/reh-alpha#3 [open]` with a lane on `reh-m1` and the task key `reh-alpha-3`, and `tasks` on the Mini never shows `reh-alpha-3`. Let it finish (about 90 seconds): the cycle is `[passed]` in `A hub cycles --all`, `wakes` goes up by one and the issue reads `atr:reh-m1`.
+Pass: issue 3 reads `atr:code,atr:reh-m1`, `A hub cycles` shows `acme/reh-alpha#3 [open]` with a lane on `reh-m1` and the task key `reh-alpha-3`, and `tasks` on host-a never shows `reh-alpha-3`. Let it finish (about 90 seconds): the cycle is `[passed]` in `A hub cycles --all`, `wakes` goes up by one and the issue reads `atr:reh-m1`.
 
 Then turn GitHub intake off on the allowed worker:
 
@@ -565,8 +565,8 @@ cards
 
 Pass:
 
-- issue 4 still reads `atr:code` only: nothing was claimed, and it did not spill over to the Mini;
-- `A status` on the lead prints a `hub workers: …` line and `hub waiting: acme/reh-alpha#4 — no worker can take it (reh-m1: GitHub intake off; not allowed for acme/reh-alpha coding: reh-mini)`. It starts `no worker can take it`, not `no worker under limits`, because waiting will not end it; the worker that may take the issue is named with its own reason, and the one the list keeps off the repo closes the line;
+- issue 4 still reads `atr:code` only: nothing was claimed, and it did not spill over to host-a;
+- `A status` on the lead prints a `hub workers: …` line and `hub waiting: acme/reh-alpha#4 — no worker can take it (reh-m1: GitHub intake off; not allowed for acme/reh-alpha coding: reh-mhost)`. It starts `no worker can take it`, not `no worker under limits`, because waiting will not end it; the worker that may take the issue is named with its own reason, and the one the list keeps off the repo closes the line;
 - `placement` (the hub's live `/status`) prints `worker reh-m1 blocked GitHub intake off` and the same reason, and the hub's log has it in one `hub: waiting` line, written when the wait started, not once per poll;
 - `cards` prints `Needs attention`, a `problem:` line for the issue no machine can take, and the M1 as `Limited` with `GitHub intake is off on this machine, so the hub cannot hand it work`;
 - on the M1, `A status` prints `github intake: off  ([github] enabled = false)` and its log has `github poller not started: [github] enabled = false`.
@@ -613,7 +613,7 @@ sleep 20; "$GH" show | grep '#6'             # [CLOSED]: atr:code, untouched
 # Two lanes the hub did not claim. The hub is down while they start, so it meets
 # both tasks only after GitHub already has its answer for #8.
 stop
-"$GH" seed acme/reh-beta 7 atr:reh-mini:ios "open lane the hub did not claim"
+"$GH" seed acme/reh-beta 7 atr:reh-mhost:ios "open lane the hub did not claim"
 "$GH" seed acme/reh-beta 8 atr:reh-m1:android "lane of a pull request that is merged"
 sleep 15                                     # both workers have started their task
 "$GH" close acme/reh-beta 8 merged
@@ -673,8 +673,8 @@ Expected (#242): a drained worker says `Draining` on its own small page. That pa
 
 ```sh
 # lead
-A worker drain --name reh-mini
-# Mini, after one heartbeat (10 seconds)
+A worker drain --name reh-mhost
+# host-a, after one heartbeat (10 seconds)
 MY_IP=<this machine's tailnet IPv4>
 page "http://127.0.0.1:$PORT/" | sed -n 1,6p
 code "http://127.0.0.1:$PORT/"               # 200
@@ -685,15 +685,15 @@ code "http://127.0.0.1:$PORT/machine"        # 404
 code "http://${MY_IP}:$PORT/machine"         # 404
 code "http://${MY_IP}:$PORT/status"          # 200: what the hub reads still answers
 # lead, the same from another machine
-code "http://${MINI_IP}:17510/"              # 404
-code "http://${MINI_IP}:17510/status"        # 200
-A worker list                                # reh-mini … [draining]
+code "http://${HOST_A_IP}:17510/"              # 404
+code "http://${HOST_A_IP}:17510/status"        # 200
+A worker list                                # reh-mhost … [draining]
 "$GH" seed acme/reh-beta 11 atr:code "goes to the worker that is not drained"
 sleep 20; "$GH" show | grep '#11'            # atr:code,atr:reh-m1
-A worker undrain --name reh-mini
+A worker undrain --name reh-mhost
 ```
 
-Pass: the page's first lines read `reh-mini`, `Draining`, `finishing its work; the hub gives it nothing new`; every `code` line prints the number in its comment; issue 11 went to `reh-m1`; after `undrain` and one heartbeat the page says `Up` again.
+Pass: the page's first lines read `reh-mhost`, `Draining`, `finishing its work; the hub gives it nothing new`; every `code` line prints the number in its comment; issue 11 went to `reh-m1`; after `undrain` and one heartbeat the page says `Up` again.
 
 The page has no task names, no raw states and no JSON. Times on it read `10:30 UTC (14:30 Dubai)`.
 
@@ -825,7 +825,7 @@ A scenario that failed because of the rehearsal's own setup (a shim, a port, a t
 
 A GO here means the hub and worker logic work across machines on this commit. It says nothing about:
 
-- **Real launchd services on the live hosts.** `atr service install`, `atr upgrade`, `atr service restart` and the idle gate on the Mini's real `dev.atr.hub` and `dev.atr.serve`. That is the [migration runbook](HUB-MIGRATION.md) and the [upgrade order](../hub-and-workers.md#upgrade-order), on the live hosts, after the release.
+- **Real launchd services on the live hosts.** `atr service install`, `atr upgrade`, `atr service restart` and the idle gate on host-a's real `dev.atr.hub` and `dev.atr.serve`. That is the [migration runbook](HUB-MIGRATION.md) and the [upgrade order](../hub-and-workers.md#upgrade-order), on the live hosts, after the release.
 - **The real state dbs.** Schema migration of a live `state.db` and `hub-state.db` that hold months of tasks. A stage db is new, so it never migrates. A version with #246 moves a live db to schema 10 (`tasks.finished_at`) at its first start. From #283 on, the atr that migrates a db copies it first to `<db>.schema-<n>.bak` beside it, and `atr upgrade` saves both dbs of the host; after the release, check that both copies exist on the hub's host before you call the upgrade done (`state.db.schema-8.bak` and `hub-state.db.schema-8.bak` after 0.1.75, whose schema is 8) ([upgrade order](../hub-and-workers.md#upgrade-order)).
 - **Real GitHub.** Tokens, rate limits, real label edits, pull requests (the fake has issues only, so a proof lane never runs at a pull request head), comments, slow or failing `gh`.
 - **Real Telegram, Slack and Tincan.** Delivery, formatting, Confirm buttons, the real `tincan` binary and relay.
@@ -843,9 +843,9 @@ One block per scenario, in the report and in the pull request or issue it belong
 ```text
 Scenario 5, hub killed mid-task. Lead: MacBook. Started 10:41 UTC (14:41 Dubai).
 Expected: the lane resumes on the same worker, one end-wake.
-Seen (lead):   hub: started; resuming in-flight lanes from the state db: acme/reh-beta#10 task on reh-mini
+Seen (lead):   hub: started; resuming in-flight lanes from the state db: acme/reh-beta#10 task on reh-mhost
 Seen (lead):   acme/reh-beta#10 [passed]      wakes: 3 -> 4
-Seen (reh-mini): hub report: the hub answers again
+Seen (reh-mhost): hub report: the hub answers again
 Result: PASS
 ```
 
@@ -857,7 +857,7 @@ Result: PASS
 
 ## The first run
 
-2026-12-04, commit `14bd84c` (`main` after #244). Hub on the MacBook, workers on the M1 (`reh-m1`) and the Mini (`reh-mini`). The first worker came up at 10:27 UTC (14:27 Dubai).
+2026-12-04, commit `14bd84c` (`main` after #244). Hub on the MacBook, workers on the M1 (`reh-m1`) and host-a (`reh-mhost`). The first worker came up at 10:27 UTC (14:27 Dubai).
 
 **Result: 8 of 8 scenarios passed.**
 
@@ -910,8 +910,8 @@ These are the things that cost time in the first run, each already built into th
 | `model = "test-model"` did not pin anything: atr dropped it for the `claude` provider (`ignoring unusable --model`). | Expected with the fake agents. Do not read a test of model pins into this rehearsal. |
 | The workers listened on `0.0.0.0`, which is the local network too, not only the tailnet. | Only on a network you trust; otherwise the tailnet address. |
 | `atr status` on the hub printed none of the `hub waiting:` lines the docs promised (#252). | Fixed since (#272). The `placement` helper reads the same from the hub's `/status` and stays as a second look. |
-| The Mini also carries live work. | One heavy build at a time there, and only with the load under 6. |
-| `ci` on the commit showed `linux-cross` failed after 20 minutes. | It is the job's time cap. Re-run that job and wait. |
+| The hub host also carries live work. | One heavy build at a time there, and only with the load under 6. |
+| `ci` on the commit showed `linux-cross` failed after 30 minutes. | It is the job's time cap. Re-run that job and wait. |
 | In zsh a label written as `atr:$W:android` came out as a file path. | Write `${W}`. |
 
 When you run a rehearsal, add a dated line under [The first run](#the-first-run) with its result, add what surprised you to the table above or to the rough edges, and fix the step it belongs to.

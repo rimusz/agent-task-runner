@@ -362,3 +362,49 @@ async fn a_reply_task_with_a_clean_tree_reports_nothing_undelivered() {
         atr::hub::LaneOutcome::Passed(_)
     ));
 }
+
+/// #301: a GitHub `atr:code` task stored as `reply` (made before #299) is
+/// named by the check `atr doctor` runs, and `atr repair output` gives it
+/// `pr` and a turn that delivers the edits it left in the worktree.
+#[tokio::test]
+async fn a_coding_task_stored_as_reply_is_found_and_repaired() {
+    let h = harness().await;
+    h.patient(common::Stall::Never);
+    let remote = h.add_remote();
+    submit_reply(&h, "repo-11", 11);
+    // GitHub intake is off in the harness: the row says where it came from.
+    h.shared
+        .db
+        .upsert_task_spec("repo-11", "", None, Some("git"), None, None, Some("github"))
+        .unwrap();
+    settled(&h, "repo-11", "waiting").await;
+    assert!(tree(&h, "repo-11").join("ATR_A.md").exists());
+    let cfg = h.shared.config.read().unwrap().clone();
+    let found = |h: &Harness| {
+        atr::github::coding_tasks_stored_as_reply(&cfg, &h.shared.db.list_tasks().unwrap())
+    };
+    assert_eq!(found(&h), vec![("repo-11".to_string(), "pr")]);
+
+    std::fs::write(h.fake_dir.join("gh-allow-pr"), "").unwrap();
+    std::fs::write(h.fake_dir.join("claude.behavior"), "success").unwrap();
+    let done = atr::repair::output(&h.shared, "repo-11", None).unwrap();
+    assert_eq!((done.before.as_str(), done.after.as_str()), ("reply", "pr"));
+    assert!(done.queued, "{done:?}");
+    h.wait_until("repo-11", common::PATIENT_MS, |h| {
+        h.shared
+            .db
+            .get_task("repo-11")
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == "waiting" && !t.result_pr_url.is_empty())
+    })
+    .await;
+    let t = h.shared.db.get_task("repo-11").unwrap().unwrap();
+    assert_eq!(t.output_kind, "pr");
+    assert_eq!(t.source_kind, "github", "the repair keeps the source");
+    assert_eq!(
+        git(&remote, &["rev-list", "--count", "main..atr/repo-11"]),
+        "1"
+    );
+    assert!(found(&h).is_empty());
+}

@@ -1005,3 +1005,97 @@ fn worktree_retention_keeps_held_and_needs_attention_trees() {
     }
     assert!(!gone.exists(), "a finished old tree is still removed");
 }
+
+#[test]
+fn gc_expires_old_broken_quarantines_and_doctor_reports_remaining() {
+    let r = rig("", true);
+    let broken_dir = r.root.join("repo/.atr/broken");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let now = Timestamp::now().as_second();
+    // Expired (> 14 days old) and recent (1 hour old) broken quarantine dirs.
+    let expired = broken_dir.join(format!("claude-0.broken-{}", now - 30 * 86_400));
+    let recent = broken_dir.join(format!("claude-1.broken-{}", now - 3_600));
+    std::fs::create_dir_all(&expired).unwrap();
+    std::fs::write(expired.join("old.txt"), vec![1u8; 64 * 1024]).unwrap();
+    std::fs::create_dir_all(&recent).unwrap();
+    std::fs::write(recent.join("fresh.txt"), vec![2u8; 64 * 1024]).unwrap();
+
+    // A live task tree whose key happens to look like `<name>.broken-1` (plus a
+    // `_none` scratch dir with the same pattern) must NEVER be touched by gc or
+    // miscounted by doctor as a broken quarantine.
+    let live_tricky = r.task_tree("x.broken-1", "running");
+    std::fs::write(live_tricky.join("wip.txt"), "live work\n").unwrap();
+    let none_tricky = r.root.join("_none/fix.broken-1");
+    std::fs::create_dir_all(&none_tricky).unwrap();
+    std::fs::write(none_tricky.join("note.txt"), "scratch\n").unwrap();
+
+    // Disk measure counts `.atr/broken/` in total_bytes without inflating pool_slots/pool_bytes.
+    let cfg = r.shared.config.read().unwrap().clone();
+    let usage = disk::measure(&cfg, &r.shared.db, disk::MEASURE_BUDGET);
+    assert_eq!(
+        usage.pool_slots, 0,
+        "quarantines must not inflate pool_slots"
+    );
+    assert_eq!(
+        usage.pool_bytes, 0,
+        "quarantines must not inflate pool_bytes"
+    );
+    assert!(
+        usage.total_bytes >= 128 * 1024,
+        "quarantines still count toward total_bytes: {usage:?}"
+    );
+
+    // Doctor reports only the 2 real quarantines (never x.broken-1 or _none/fix.broken-1).
+    let mut checks = Vec::new();
+    crate::doctor::broken_worktrees_check(&mut checks, &cfg);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "broken worktrees");
+    assert!(checks[0].detail.contains("2 quarantined broken worktrees"));
+    assert!(!checks[0].detail.contains("x.broken-1"));
+
+    // Dry-run lists only the expired quarantine and deletes nothing.
+    let dry = r.gc(true);
+    assert!(
+        dry.worktrees.contains(&expired.display().to_string()),
+        "{:?}",
+        dry.worktrees
+    );
+    assert!(!dry.worktrees.contains(&recent.display().to_string()));
+    assert!(!dry.worktrees.contains(&live_tricky.display().to_string()));
+    assert!(!dry.worktrees.contains(&none_tricky.display().to_string()));
+    assert!(expired.exists() && recent.exists() && live_tricky.exists() && none_tricky.exists());
+
+    // Real gc removes only the expired quarantine; recent quarantine and live
+    // `x.broken-1` / `_none/fix.broken-1` trees survive untouched.
+    let real = r.gc(false);
+    assert!(real.worktrees.contains(&expired.display().to_string()));
+    assert!(!expired.exists(), "expired quarantine should be removed");
+    assert!(recent.exists(), "recent quarantine should be kept");
+    assert!(
+        live_tricky.join("wip.txt").exists(),
+        "live task tree x.broken-1 must survive gc"
+    );
+    assert!(
+        none_tricky.join("note.txt").exists(),
+        "_none/fix.broken-1 must survive gc"
+    );
+
+    // Doctor now reports only the 1 remaining quarantine.
+    let mut after = Vec::new();
+    crate::doctor::broken_worktrees_check(&mut after, &cfg);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].detail.contains("1 quarantined broken worktree "));
+
+    // `worktree_retention = 0` treats quarantines as already expired (matching task-tree gc).
+    r.shared.config.write().unwrap().gc.worktree_retention = std::time::Duration::ZERO;
+    let zero = r.gc(false);
+    assert!(
+        zero.worktrees.contains(&recent.display().to_string()),
+        "{:?}",
+        zero.worktrees
+    );
+    assert!(
+        !recent.exists(),
+        "0s retention must expire recent quarantine"
+    );
+}

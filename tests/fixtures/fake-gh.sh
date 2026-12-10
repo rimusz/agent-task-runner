@@ -71,6 +71,15 @@ if [[ "$cmd" == "issue" && "$sub" == "list" ]]; then
   fi
   exit 0
 fi
+if [[ "$cmd" == "pr" && "$sub" == "list" ]]; then
+  # Optional answer for `gh pr list` (open pull requests of a branch).
+  if [[ -f "$DIR/gh-pr-list.json" ]]; then
+    cat "$DIR/gh-pr-list.json"
+  else
+    echo '[]'
+  fi
+  exit 0
+fi
 if [[ "$cmd" == "api" ]]; then
   if [[ -f "$DIR/gh-comments.json" ]]; then
     cat "$DIR/gh-comments.json"

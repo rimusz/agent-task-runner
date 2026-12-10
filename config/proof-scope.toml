@@ -1,4 +1,4 @@
-# Dev Client proof scope for a Nixer proof lane (E-ATR-PROOF-SCOPE).
+# Dev Client proof scope for a Nixer proof lane.
 # One full pass of `suite`, then `loop_count` loops of only the flows the PR
 # touches. Suite length is this list, not a hardcoded count.
 # A repo checkout may override this file with `.atr/proof-scope.toml` or

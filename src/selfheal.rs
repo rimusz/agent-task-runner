@@ -92,6 +92,9 @@ pub async fn selfheal_loop(shared: Arc<Shared>) {
         if let Err(e) = tick(&shared) {
             tracing::warn!("selfheal tick: {e:#}");
         }
+        shared
+            .selfheal_ticks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if cfg.selfheal.check {
             let due = (Timestamp::now() - last_check)
                 .try_into()
@@ -1427,7 +1430,7 @@ cli = "/bin/true"
     fn health_txt_format() {
         let snap = json!({
             "status": "fail",
-            "host": "mini",
+            "host": "mhost",
             "checked_at": "2026-01-01T00:00:00.000Z",
             "checks": [
                 {"name": "disk", "status": "fail"},
@@ -1437,7 +1440,7 @@ cli = "/bin/true"
         });
         let line = health_txt_line(&snap);
         assert!(line.starts_with("FAIL "), "{line}");
-        assert!(line.contains("host=mini"), "{line}");
+        assert!(line.contains("host=mhost"), "{line}");
         assert!(line.contains("disk,stuck runs"), "{line}");
     }
 
@@ -1516,69 +1519,66 @@ cli = "/bin/true"
         let (dir, shared) = harness();
         let slot = claude0(&dir);
 
-        shared.db.upsert_task("m1pro-325", "/repo", None).unwrap();
-        shared.db.set_status("m1pro-325", "waiting").unwrap();
+        shared.db.upsert_task("m1-325", "/repo", None).unwrap();
+        shared.db.set_status("m1-325", "waiting").unwrap();
         shared
             .db
-            .set_task_result("m1pro-325", "PASS", "", None)
+            .set_task_result("m1-325", "PASS", "", None)
             .unwrap();
         shared
             .db
-            .set_provider_session("m1pro-325", Some("claude"), Some("old-sid"))
+            .set_provider_session("m1-325", Some("claude"), Some("old-sid"))
             .unwrap();
         shared
             .db
-            .set_worktree("m1pro-325", &slot.display().to_string())
+            .set_worktree("m1-325", &slot.display().to_string())
             .unwrap();
-        assert!(shared
-            .db
-            .hold_pool_slot("m1pro-325", 0, &slot, &[])
-            .unwrap());
+        assert!(shared.db.hold_pool_slot("m1-325", 0, &slot, &[]).unwrap());
         let old = ago(30);
-        shared.db.set_timestamps("m1pro-325", &old, &old).unwrap();
+        shared.db.set_timestamps("m1-325", &old, &old).unwrap();
 
-        shared.db.upsert_task("m1pro-333", "/repo", None).unwrap();
+        shared.db.upsert_task("m1-333", "/repo", None).unwrap();
         shared
             .db
-            .enqueue_message("m1pro-333", "do the proof", "cli")
+            .enqueue_message("m1-333", "do the proof", "cli")
             .unwrap();
-        shared.db.set_status("m1pro-333", "waiting").unwrap();
+        shared.db.set_status("m1-333", "waiting").unwrap();
         shared
             .db
-            .set_worktree("m1pro-333", &slot.display().to_string())
+            .set_worktree("m1-333", &slot.display().to_string())
             .unwrap();
         let candidates = [(0u32, slot.as_path())];
         assert_eq!(
             shared
                 .db
-                .allocate_pool_slot("m1pro-333", &candidates, Some(&slot), &[])
+                .allocate_pool_slot("m1-333", &candidates, Some(&slot), &[])
                 .unwrap(),
             Some(0)
         );
 
         tick(&shared).unwrap();
 
-        let fresh = shared.db.get_task("m1pro-333").unwrap().unwrap();
+        let fresh = shared.db.get_task("m1-333").unwrap().unwrap();
         assert_eq!(
             fresh.status, "queued",
             "new task must be re-queued, not left idle: {}",
             fresh.status
         );
         assert!(
-            !shared.db.pending_messages("m1pro-333").unwrap().is_empty(),
+            !shared.db.pending_messages("m1-333").unwrap().is_empty(),
             "new task must still have work to run"
         );
         assert!(
-            owns_slot(&shared, "m1pro-333"),
+            owns_slot(&shared, "m1-333"),
             "new task must keep the slot it was about to use"
         );
         assert_eq!(
-            shared.db.get_task("m1pro-325").unwrap().unwrap().status,
+            shared.db.get_task("m1-325").unwrap().unwrap().status,
             "waiting",
             "finished predecessor must not be re-queued"
         );
         assert!(
-            !owns_slot(&shared, "m1pro-325"),
+            !owns_slot(&shared, "m1-325"),
             "finished predecessor must not keep the slot"
         );
     }

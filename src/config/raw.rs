@@ -90,6 +90,9 @@ pub struct RawConfig {
     pub mcp: RawMcp,
     #[serde(default)]
     pub cache: RawCache,
+    /// `[worktree]`: held pool slots (#364).
+    #[serde(default)]
+    pub worktree: RawWorktree,
     /// Optional TUI / ask provider order (bare `atr` / `atr tui` / `atr ask`). Empty = global `[[provider]]`.
     #[serde(default)]
     pub tui: RawTui,
@@ -176,6 +179,16 @@ impl Default for RawCache {
             slot_ignore_untracked: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawWorktree {
+    /// Release a pool slot a finished task (`needs_attention` or idle) holds
+    /// with undelivered work once the task has rested this long, saving the
+    /// work under `refs/atr/leftover/...` first (#364). `off` or `0s` never
+    /// releases one. Absent means `24h`.
+    #[serde(default)]
+    pub held_slot_release_after: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -467,6 +480,10 @@ pub struct RawTelegram {
     /// (Bot API 9.3+, private chats). Default off.
     #[serde(default)]
     pub stream_drafts: bool,
+    /// A task started from a chat reports failed / needs_attention and a
+    /// check-only result back to that chat or Slack thread (#400). Default off.
+    #[serde(default)]
+    pub report_back: bool,
     #[serde(default)]
     pub assistant: RawTelegramAssistant,
     /// Plain-dir ops workspace for `/add host` (created if missing).
@@ -502,9 +519,17 @@ pub struct RawSlack {
     /// Env var holding the Slack app-level token (`xapp-...`) for Socket Mode.
     #[serde(default = "default_slack_app_token_env")]
     pub app_token_env: String,
-    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
+    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM atr assistant. Empty serves nobody.
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
+    /// Channel IDs where an @mention opens a thread session (#400). Empty =
+    /// no channel: team channels are opt-in, one by one.
+    #[serde(default)]
+    pub mention_channels: Vec<String>,
+    /// A single command word in a DM or mention ("dashboard") runs that
+    /// command (#400). Default off: such a word goes to the chat as before.
+    #[serde(default)]
+    pub word_commands: bool,
     /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
     #[serde(default)]
     pub events: Vec<String>,
@@ -528,6 +553,8 @@ impl Default for RawSlack {
             bot_token_env: default_slack_bot_token_env(),
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
+            mention_channels: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),
@@ -541,7 +568,7 @@ impl Default for RawSlack {
 pub struct RawTelegramAssistant {
     #[serde(default)]
     pub enabled: bool,
-    /// Empty = first available provider in order.
+    /// Empty (and no `providers`) = Grok Build first, then `[[provider]]` order.
     #[serde(default)]
     pub provider: String,
     /// Ordered preference: the first enabled provider that is not busy,
@@ -550,6 +577,10 @@ pub struct RawTelegramAssistant {
     pub providers: Vec<String>,
     #[serde(default = "default_assistant_timeout")]
     pub timeout: String,
+    /// A stored chat session idle longer than this starts fresh with a short
+    /// summary of the chat instead of resuming (#400). "0" = never by age.
+    #[serde(default = "default_assistant_session_max_idle")]
+    pub session_max_idle: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -631,6 +662,46 @@ pub struct RawTelegramAgent {
     pub status_inject_chars: usize,
     #[serde(default)]
     pub memory: RawTelegramAgentMemory,
+    #[serde(default)]
+    pub shared_brain: RawSharedBrain,
+    /// `[[telegram.agent.owner]]`: one person across Telegram and Slack.
+    #[serde(default, rename = "owner")]
+    pub owners: Vec<RawOwner>,
+}
+
+/// `[[telegram.agent.owner]]` (#400): who the assistant talks to, by
+/// Telegram chat id and Slack user id.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawOwner {
+    #[serde(default)]
+    pub name: String,
+    /// Telegram private chat id (= user id). 0 = none.
+    #[serde(default)]
+    pub telegram: i64,
+    /// Slack user id (`U…`). Empty = none.
+    #[serde(default)]
+    pub slack: String,
+}
+
+/// `[telegram.agent.shared_brain]` (#400): a git repo (or local path) of
+/// rulings and notes, pulled read-only into the assistant's context.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSharedBrain {
+    /// Git URL or local path. Empty = off.
+    #[serde(default)]
+    pub source: String,
+    /// Empty = `main`.
+    #[serde(default)]
+    pub branch: String,
+    /// Only `*.md` under this folder of the repo. Empty = the repo root.
+    #[serde(default)]
+    pub subdir: String,
+    /// Pull this often (and when a chat session starts). Empty = `30m`.
+    #[serde(default)]
+    pub interval: String,
+    /// Characters of the brain in a turn's context. 0 = `6000`.
+    #[serde(default)]
+    pub inject_chars: usize,
 }
 
 impl Default for RawTelegramAgent {
@@ -643,6 +714,8 @@ impl Default for RawTelegramAgent {
             allow_issue_labels: false,
             status_inject_chars: default_status_inject_chars(),
             memory: RawTelegramAgentMemory::default(),
+            shared_brain: RawSharedBrain::default(),
+            owners: Vec::new(),
         }
     }
 }
@@ -692,6 +765,31 @@ pub(super) fn parse_telegram_agent(raw: RawTelegramAgent, worktree_root: &Path) 
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect(),
         },
+        shared_brain: SharedBrain {
+            source: raw.shared_brain.source.trim().to_string(),
+            branch: match raw.shared_brain.branch.trim() {
+                "" => "main".to_string(),
+                b => b.to_string(),
+            },
+            subdir: raw.shared_brain.subdir.trim().trim_matches('/').to_string(),
+            interval: parse_duration(raw.shared_brain.interval.trim())
+                .unwrap_or(std::time::Duration::from_secs(1800)),
+            inject_chars: match raw.shared_brain.inject_chars {
+                0 => 6000,
+                n => n,
+            },
+            dir: worktree_root.join("_src").join("assistant-brain"),
+        },
+        owners: raw
+            .owners
+            .into_iter()
+            .filter(|o| !o.name.trim().is_empty())
+            .map(|o| Owner {
+                name: o.name.trim().to_string(),
+                telegram: o.telegram,
+                slack: o.slack.trim().to_string(),
+            })
+            .collect(),
     }
 }
 

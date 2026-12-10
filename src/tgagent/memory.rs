@@ -15,6 +15,9 @@ use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// Characters of topic notes in the memory block.
+const TOPICS_INJECT_CHARS: usize = 1500;
+
 pub fn dir_of(cfg: &Config) -> PathBuf {
     cfg.telegram.agent.memory.dir.clone()
 }
@@ -43,14 +46,22 @@ fn set_mode(path: &Path, mode: u32) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn ensure(cfg: &Config) -> Result<PathBuf> {
+/// Test helper: production paths call `ensure_locked` under their own lock.
+#[cfg(test)]
+pub(crate) fn ensure(cfg: &Config) -> Result<PathBuf> {
     let _g = LOCK.lock().unwrap();
     ensure_locked(cfg)
 }
 
+/// The memory dir is usable: no symlink from `worktree_root` down to it.
+fn dir_trusted(cfg: &Config) -> bool {
+    crate::util::trusted_dir(&cfg.worktree_root, &dir_of(cfg)).is_ok()
+}
+
 fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
     let dir = dir_of(cfg);
+    // Before any mkdir, chmod or git (#400 review).
+    crate::util::trusted_dir(&cfg.worktree_root, &dir)?;
     fs::create_dir_all(&dir)?;
     set_mode(&dir, 0o700);
     let log = dir.join("log");
@@ -79,6 +90,8 @@ fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
 }
 
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    // #400 review: never through a planted link (the file, `log/`, the dir).
+    crate::util::refuse_symlinks_near(path, 2)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         if parent.ends_with("log") || parent.file_name().and_then(|n| n.to_str()) == Some("memory")
@@ -135,8 +148,147 @@ fn commit(dir: &Path) -> Result<()> {
     )
 }
 
+/// `SOUL.md` in the memory dir: the assistant's persona (name, role, tone,
+/// how it works), owner-editable (#400).
+pub fn soul_path(cfg: &Config) -> PathBuf {
+    dir_of(cfg).join("SOUL.md")
+}
+
+/// The persona from `SOUL.md`, when memory is on and the file has text that
+/// is not a secret.
+pub fn read_soul(cfg: &Config) -> Option<String> {
+    if !cfg.telegram.agent.memory.enabled {
+        return None;
+    }
+    let path = soul_path(cfg);
+    if !dir_trusted(cfg) || crate::util::is_symlink(&path) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let body = raw.trim();
+    (!body.is_empty() && redact_secrets(body) == body && !looks_like_secret(body))
+        .then(|| body.to_string())
+}
+
+/// Create `SOUL.md` from `seed` when memory is on and the file is missing.
+pub fn ensure_soul(cfg: &Config, seed: &str) -> Result<()> {
+    if !cfg.telegram.agent.memory.enabled || soul_path(cfg).exists() {
+        return Ok(());
+    }
+    let _g = LOCK.lock().unwrap();
+    ensure_locked(cfg)?;
+    let path = soul_path(cfg);
+    if !path.exists() {
+        write_file(&path, &format!("# Soul\n\n{}\n", seed.trim()))?;
+        commit(&dir_of(cfg))?;
+    }
+    Ok(())
+}
+
+/// Replace `SOUL.md` (`replace`) or append one line to it.
+pub fn edit_soul(cfg: &Config, text: &str, replace: bool) -> Result<String, String> {
+    if !cfg.telegram.agent.memory.enabled {
+        return Err("memory is off: SOUL.md lives in the memory dir".into());
+    }
+    let text = accept_text(text).map_err(str::to_string)?;
+    let _g = LOCK.lock().unwrap();
+    ensure_locked(cfg).map_err(|e| e.to_string())?;
+    let path = soul_path(cfg);
+    let body = if replace {
+        format!("# Soul\n\n{text}\n")
+    } else {
+        let mut body = fs::read_to_string(&path).unwrap_or_else(|_| "# Soul\n\n".into());
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!("{text}\n"));
+        body
+    };
+    write_file(&path, &body).map_err(|e| e.to_string())?;
+    commit(&dir_of(cfg)).map_err(|e| e.to_string())?;
+    Ok(if replace {
+        "SOUL.md replaced. The next turn starts a fresh session with it.".into()
+    } else {
+        format!("added to SOUL.md: {text}")
+    })
+}
+
+/// A topic note name: lower-case letters, digits and `-`, not a reserved file.
+pub fn topic_ok(topic: &str) -> bool {
+    (1..=40).contains(&topic.len())
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !matches!(topic, "memory" | "soul" | "log" | "queued")
+}
+
+/// Append a dated line to `<memory dir>/<topic>.md` (details beside the
+/// one-line facts in `MEMORY.md`, #400).
+pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
+    if !cfg.telegram.agent.memory.enabled {
+        return Err("memory is off".into());
+    }
+    if !topic_ok(topic) {
+        return Err("usage: /note <topic> <text> (topic: a-z, 0-9, -)".into());
+    }
+    let text = accept_text(text).map_err(str::to_string)?;
+    let _g = LOCK.lock().unwrap();
+    ensure_locked(cfg).map_err(|e| e.to_string())?;
+    let path = dir_of(cfg).join(format!("{topic}.md"));
+    let mut body = fs::read_to_string(&path).unwrap_or_else(|_| format!("# {topic}\n"));
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let stamp = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    body.push_str(&format!("- {stamp} {text}\n"));
+    write_file(&path, &body).map_err(|e| e.to_string())?;
+    commit(&dir_of(cfg)).map_err(|e| e.to_string())?;
+    Ok(format!("noted in {topic}.md: {text}"))
+}
+
+/// Topic notes: (topic, lines), by topic name.
+fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
+    if !dir_trusted(cfg) {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(dir_of(cfg)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, Vec<String>)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let topic = name.strip_suffix(".md")?.to_string();
+            // A link is never read into the prompt (#400 review).
+            let link = e.file_type().is_ok_and(|t| t.is_symlink());
+            (topic_ok(&topic) && !link).then_some((topic, e.path()))
+        })
+        .map(|(t, p)| (t, bullets(&fs::read_to_string(p).unwrap_or_default())))
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `### Topics`: each topic's newest lines, at most `cap` characters.
+fn topics_block(cfg: &Config, cap: usize) -> String {
+    let mut out = String::new();
+    for (topic, lines) in topic_notes(cfg) {
+        out.push_str(&format!("{topic} ({topic}.md):\n"));
+        for l in lines.iter().rev().take(3) {
+            out.push_str(&format!("  {l}\n"));
+        }
+    }
+    truncate_end(&redact_secrets(&out), cap)
+}
+
 fn read_memory(cfg: &Config) -> String {
-    fs::read_to_string(dir_of(cfg).join("MEMORY.md")).unwrap_or_default()
+    let path = dir_of(cfg).join("MEMORY.md");
+    // A planted link is never read into the prompt (#400 review).
+    if !dir_trusted(cfg) || crate::util::is_symlink(&path) {
+        return String::new();
+    }
+    fs::read_to_string(path).unwrap_or_default()
 }
 
 pub fn bullets(text: &str) -> Vec<String> {
@@ -346,9 +498,43 @@ fn clip(s: &str, n: usize) -> String {
 /// files, and optional compact context digest. Newest facts and log lines go
 /// first; context always goes last and never steals the facts budget. Empty
 /// when memory is off or all budgets are zero.
+/// Whole memory block (facts, topics, logs, context). Kept for callers and
+/// tests that want everything; a chat turn uses [`stable_block`] in the
+/// cached prefix and [`log_block`] after the marker (#400 prompt caching).
+#[cfg(test)]
 pub fn inject_block(cfg: &Config) -> String {
+    build_block(cfg, true)
+}
+
+/// The memory that changes only on a real edit (facts, topic notes,
+/// context files, digest): byte-stable between turns, so it can sit in the
+/// stable prompt prefix. No turn log, no clock.
+pub fn stable_block(cfg: &Config) -> String {
+    build_block(cfg, false)
+}
+
+/// The turn log only (changes every turn): goes after the variable marker.
+pub fn log_block(cfg: &Config) -> String {
     let mem = &cfg.telegram.agent.memory;
-    if !mem.enabled {
+    if !mem.enabled || !dir_trusted(cfg) || mem.log_inject_chars == Some(0) {
+        return String::new();
+    }
+    let cap = mem
+        .log_inject_chars
+        .unwrap_or(mem.max_inject_chars / 2)
+        .max(1);
+    let lines = newest_log_lines(cfg);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let body = truncate_end(&redact_secrets(&lines.join("\n")), cap);
+    format!("## Recent turns (atr log)\n{body}\n")
+}
+
+fn build_block(cfg: &Config, with_logs: bool) -> String {
+    let mem = &cfg.telegram.agent.memory;
+    // A memory dir swapped for a link is not read at all (#400 review).
+    if !mem.enabled || !dir_trusted(cfg) {
         return String::new();
     }
     let any_explicit = mem.facts_inject_chars.is_some()
@@ -366,7 +552,11 @@ pub fn inject_block(cfg: &Config) -> String {
         redact_secrets(&facts_lines.join("\n"))
     };
 
-    let log_lines = newest_log_lines(cfg);
+    let log_lines = if with_logs {
+        newest_log_lines(cfg)
+    } else {
+        Vec::new()
+    };
     let logs_raw = if log_lines.is_empty() {
         "(none)".to_string()
     } else {
@@ -377,7 +567,7 @@ pub fn inject_block(cfg: &Config) -> String {
     let digest_docs = read_digest_docs(&mem.context_digest_files);
 
     let has_facts = mem.facts_inject_chars != Some(0);
-    let has_logs = mem.log_inject_chars != Some(0);
+    let has_logs = with_logs && mem.log_inject_chars != Some(0);
     let has_context = !ctx_raw.is_empty() && mem.context_inject_chars != Some(0);
     let has_digest = !digest_docs.is_empty() && mem.context_digest_chars != Some(0);
 
@@ -387,7 +577,14 @@ pub fn inject_block(cfg: &Config) -> String {
         String::new()
     };
 
-    let framing = section_framing_chars(has_facts, has_logs, has_context, has_digest);
+    // #400 review: topic notes get their own reserve from the pool and sit
+    // right after the facts, so a full log can never cut them off.
+    let topics = topics_block(cfg, TOPICS_INJECT_CHARS);
+    let topics_section =
+        (!topics.trim().is_empty()).then(|| format!("### Topics\n{}", topics.trim_end()));
+    let topics_reserve = topics_section.as_ref().map_or(0, |t| t.chars().count() + 2);
+    let framing =
+        section_framing_chars(has_facts, has_logs, has_context, has_digest) + topics_reserve;
     let budgets = resolve_budgets(
         mem,
         [has_facts, has_logs, has_context, has_digest],
@@ -403,6 +600,9 @@ pub fn inject_block(cfg: &Config) -> String {
     let mut sections: Vec<String> = Vec::new();
     if has_facts && budgets.facts > 0 {
         sections.push(truncate_end(&facts_raw, budgets.facts));
+    }
+    if let Some(t) = topics_section {
+        sections.push(t);
     }
     if has_logs && budgets.logs > 0 {
         sections.push(format!(
@@ -740,8 +940,8 @@ enum DigestTier {
 
 /// Produce a compact digest of read-only markdown files (plain files,
 /// directories, or `*.md` globs) that strictly fits inside `budget` chars.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn compact_digest(entries: &[PathBuf], budget: usize) -> String {
+#[cfg(test)]
+fn compact_digest(entries: &[PathBuf], budget: usize) -> String {
     if budget == 0 {
         return String::new();
     }
@@ -1131,7 +1331,7 @@ bot_token_env = "ATR_TEST_TG_TOKEN"
 allowed_chat_ids = [42]
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 [telegram.agent.memory]
 enabled = true
 dir = "{r}/mem"
@@ -1275,7 +1475,7 @@ cli = "/bin/true"
         )
         .unwrap();
 
-        // Mini-hub default shape: 24k total, 0 facts, small logs, 21k rulings.md.
+        // hub-host default shape: 24k total, 0 facts, small logs, 21k rulings.md.
         let cfg = test_cfg(
             dir.path(),
             &format!(
@@ -1313,7 +1513,7 @@ cli = "/bin/true"
         let rulings_dir = dir.path().join("rulings");
         fs::create_dir_all(&rulings_dir).unwrap();
 
-        // Create 20 ruling files totaling ~60k chars (like rulings/*.md on Mini hub).
+        // Create 20 ruling files totaling ~60k chars (like rulings/*.md on hub host).
         let fake_secret = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz");
         for i in 1..=20 {
             let content = format!(

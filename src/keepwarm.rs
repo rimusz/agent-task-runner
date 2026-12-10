@@ -35,7 +35,7 @@ pub const PING_PROMPT: &str = "Reply with the single word: warm";
 /// Wall-clock cap for one ping (a resume of a large session plus MCP startup).
 pub const PING_TIMEOUT: Duration = Duration::from_secs(120);
 /// A ping that writes at least this share of what it read found the cache
-/// gone. Not OpenMausBot's 0.1: measured on the Mini (Claude Code 2.1.287), the
+/// gone. Not OpenMausBot's 0.1: measured on the hub host (Claude Code 2.1.287), the
 /// first resume of a session rewrites its first turn (~8.9k of a 71k prefix,
 /// 12%) even when warm, while an expired 80k prefix reads only the ~10k shared
 /// tool/system block and writes ~70k (ratio ~7).
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn ping_uses_the_spawned_model_argv() {
-        // Found on the Mini: model = "haiku" was dropped for the real turn but
+        // Found on the hub host: model = "haiku" was dropped for the real turn but
         // passed to the ping, so the ping read 0 and wrote the whole prefix.
         let mut p = claude();
         p.model = "haiku".into();
@@ -672,7 +672,7 @@ mod tests {
         };
         assert!(ping_was_warm(&warm));
         assert!(!ping_was_warm(&cold));
-        // Mini, 2026-11-03: first resume 50m after a 1-turn run (warm) vs the
+        // A live host, 2026-11-03: first resume 50m after a 1-turn run (warm) vs the
         // same prefix resumed 62m later without a ping (expired).
         let first_resume = UsageNumbers {
             cache_read: 71_413,

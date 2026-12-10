@@ -358,7 +358,7 @@ mod tests {
         home
     }
 
-    /// The launchd `PATH` of the Mini in #307: no entry holds `adb`.
+    /// The launchd `PATH` of the hub host in #307: no entry holds `adb`.
     const SERVICE_PATH: &str = "/nonexistent/.local/bin:/nonexistent/homebrew/bin";
 
     /// #307: the service has no `ANDROID_HOME`, and the SDK is where Android

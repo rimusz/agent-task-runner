@@ -68,6 +68,10 @@ pub struct CreateIn {
     /// Pull request number used when deriving touched flows.
     pub pr: Option<u64>,
     pub liveness_paths: Option<Vec<String>>,
+    /// Existing branch of origin to commit on (`atr add --branch`, #302).
+    pub branch: Option<String>,
+    /// Base of a pull request atr opens for `branch` when it has none.
+    pub base: Option<String>,
     pub files: Vec<AttachFile>,
     pub idempotency_key: Option<String>,
     /// MCP uses the watch-repo name as the allocated-key prefix when that
@@ -355,26 +359,59 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| task::title_from_prompt(body));
-    let (workspace_kind, repo_path, allow_empty) = task::resolve_intake_workspace(
-        spec.dir.as_deref(),
-        spec.repo.as_deref(),
-        spec.workspace.as_deref(),
-        |r| {
-            cfg.resolve_repo_filter(r)
-                .map(|e| e.path.display().to_string())
-        },
-    )
-    .map_err(|e| CreateError::BadRequest(e.to_string()))?;
+    // A key that names a stored task makes this a follow-up (#337): what the
+    // request does not name (output, workspace) stays as the task has it.
+    let existing = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => shared.db.get_task(k).map_err(CreateError::Internal)?,
+        None => None,
+    };
+    let named = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let keeps_workspace =
+        existing.is_some() && !named(&spec.dir) && !named(&spec.repo) && !named(&spec.workspace);
+    let keeps_output = existing.is_some() && !named(&spec.output);
+    let (workspace_kind, repo_path, allow_empty) =
+        match existing.as_ref().filter(|_| keeps_workspace) {
+            Some(t) => (
+                WorkspaceKind::parse(&t.workspace_kind).unwrap_or(WorkspaceKind::None),
+                None,
+                false,
+            ),
+            None => task::resolve_intake_workspace(
+                spec.dir.as_deref(),
+                spec.repo.as_deref(),
+                spec.workspace.as_deref(),
+                |r| {
+                    cfg.resolve_repo_filter(r)
+                        .map(|e| e.path.display().to_string())
+                },
+            )
+            .map_err(|e| CreateError::BadRequest(e.to_string()))?,
+        };
+    let names_branch = spec.branch.as_deref().is_some_and(|b| !b.trim().is_empty());
     let output_kind = match spec.output.as_deref() {
+        _ if keeps_output => existing
+            .as_ref()
+            .and_then(|t| OutputKind::parse(&t.output_kind).ok())
+            .unwrap_or(OutputKind::Reply),
         Some(o) => OutputKind::parse(o).map_err(|e| CreateError::BadRequest(e.to_string()))?,
+        // Like `atr add --branch`: a named branch is pushed to.
+        None if names_branch => OutputKind::Branch,
         None => OutputKind::Reply,
     };
+    // Checked on the pair the task ends up with, a kept output too: a `pr`
+    // task moved to a dir or no workspace must not push from there.
     if output_kind.needs_git() && workspace_kind != WorkspaceKind::Git {
+        let hint = if keeps_output {
+            " (the task's stored output; name an output to change it)"
+        } else {
+            ""
+        };
         return Err(CreateError::BadRequest(format!(
-            "output {} needs a git workspace",
+            "output {} needs a git workspace{hint}",
             output_kind.as_str()
         )));
     }
+    let target_branch = target_branch_of(&spec, workspace_kind, output_kind)?;
     if let Err(e) = cfg.ensure_one_class_label(&spec.labels) {
         return Err(CreateError::BadRequest(e.to_string()));
     }
@@ -400,6 +437,31 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         if let Some(out) = replay_if_ready(shared, id_key, &hash)? {
             return Ok(out);
         }
+    }
+    if let Some(t) = target_branch.as_ref() {
+        // The same refusals as `atr add --branch` (#302).
+        // A follow-up that keeps its workspace checks the task's own repo.
+        let repo = repo_path
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .or_else(|| existing.as_ref().and_then(|t| t.repo.as_deref()))
+            .filter(|r| !r.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cfg.repo_path.clone());
+        let gh_repo = cfg
+            .repo_for_path(&repo)
+            .map(|e| e.github)
+            .filter(|g| !g.is_empty());
+        crate::target_branch::check_on_origin(
+            &cfg,
+            &shared.config_path,
+            &repo,
+            gh_repo.as_deref(),
+            &t.branch,
+            (!t.base.is_empty()).then_some(t.base.as_str()),
+            output_kind == OutputKind::PullRequest,
+        )
+        .map_err(|e| CreateError::BadRequest(format!("{e:#}")))?;
     }
 
     let proposed_key = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -430,7 +492,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
 
     if let Err(e) = store_attachments(&cfg.state_db, &key, &spec.files) {
         if let Some(id_key) = spec.idempotency_key.as_deref() {
-            let _ = shared.db.delete_idempotency(id_key);
+            forget_idempotency(&shared.db, id_key, &key);
         }
         return Err(CreateError::BadRequest(e.to_string()));
     }
@@ -450,8 +512,8 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         spec.shadow,
         spec.tests_ok,
         SubmitOpts {
-            workspace_kind: Some(workspace_kind.as_str().into()),
-            output_kind: Some(output_kind.as_str().into()),
+            workspace_kind: (!keeps_workspace).then(|| workspace_kind.as_str().into()),
+            output_kind: (!keeps_output).then(|| output_kind.as_str().into()),
             output_spec,
             source_kind: Some(spec.source_kind.clone()),
             title: Some(title.clone()),
@@ -469,6 +531,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             pr: spec.pr,
             changed_files: None,
             liveness_paths: spec.liveness_paths.clone(),
+            target_branch,
         },
         spec.model.as_deref(),
     ) {
@@ -476,7 +539,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         Err(e) => {
             remove_attachments(&cfg.state_db, &key);
             if let Some(id_key) = spec.idempotency_key.as_deref() {
-                let _ = shared.db.delete_idempotency(id_key);
+                forget_idempotency(&shared.db, id_key, &key);
             }
             let msg = e.to_string();
             if msg.contains("loop-flows") {
@@ -490,7 +553,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         SubmitOutcome::Queued => "queued",
     };
     if let Some(id_key) = spec.idempotency_key.as_deref() {
-        let _ = shared.db.complete_idempotency(id_key, status);
+        record_idempotency(&shared.db, id_key, &key, status);
     }
     Ok(CreateOut {
         key,
@@ -500,6 +563,33 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         status,
         replayed: false,
     })
+}
+
+/// Drop the idempotency row of a create that failed, so a retry with the
+/// same key starts again. A failed delete is logged (#349): until the row is
+/// gone a retry with that key gets the in-progress answer.
+fn forget_idempotency(db: &crate::db::Db, id_key: &str, key: &str) {
+    if let Err(e) = db.delete_idempotency(id_key) {
+        tracing::warn!(
+            idempotency_key = %id_key,
+            key = %key,
+            "intake could not delete the idempotency row of a failed create; a retry with this key is blocked until it is gone: {e:#}"
+        );
+    }
+}
+
+/// Store the outcome of an accepted create on its idempotency row. A failed
+/// write is logged (#349): the row stays pending, so a retry with the same
+/// key gets the in-progress answer for a task that was accepted.
+fn record_idempotency(db: &crate::db::Db, id_key: &str, key: &str, status: &str) {
+    if let Err(e) = db.complete_idempotency(id_key, status) {
+        tracing::warn!(
+            idempotency_key = %id_key,
+            key = %key,
+            status = %status,
+            "intake could not record the outcome on the idempotency row; a retry with this key may get the in-progress answer: {e:#}"
+        );
+    }
 }
 
 fn replay_if_ready(
@@ -677,6 +767,22 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     if let Some(paths) = &spec.liveness_paths {
         put(&mut h, b"liveness_paths", paths.join("\n").as_bytes());
     }
+    if let Some(b) = spec
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put(&mut h, b"branch", b.as_bytes());
+    }
+    if let Some(b) = spec
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put(&mut h, b"base", b.as_bytes());
+    }
     for f in &spec.files {
         put(&mut h, b"file.name", f.name.as_bytes());
         put(
@@ -686,6 +792,48 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
         );
     }
     crate::util::sha256_digest_hex(&h.finish())
+}
+
+/// The named branch of a create request (#302). Only a git task that pushes
+/// (`branch` or `pr` output) can name one; `base` needs a branch. The branch
+/// on origin and its pull request are checked by
+/// [`crate::target_branch::check_on_origin`] before the task is made.
+fn target_branch_of(
+    spec: &CreateIn,
+    workspace: WorkspaceKind,
+    output: OutputKind,
+) -> Result<Option<crate::target_branch::Target>, CreateError> {
+    let named = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let (branch, base) = (named(&spec.branch), named(&spec.base));
+    let Some(branch) = branch else {
+        if base.is_some() {
+            return Err(CreateError::BadRequest("base needs a branch".into()));
+        }
+        return Ok(None);
+    };
+    if workspace != WorkspaceKind::Git {
+        return Err(CreateError::BadRequest("branch needs a git repo".into()));
+    }
+    if !matches!(output, OutputKind::Branch | OutputKind::PullRequest) {
+        return Err(CreateError::BadRequest(format!(
+            "branch needs output branch or pr, not {}",
+            output.as_str()
+        )));
+    }
+    let bad = |e: anyhow::Error| CreateError::BadRequest(e.to_string());
+    Ok(Some(crate::target_branch::Target {
+        branch: crate::target_branch::check_name(&branch).map_err(bad)?,
+        base: base
+            .map(|b| crate::target_branch::check_name(&b))
+            .transpose()
+            .map_err(bad)?
+            .unwrap_or_default(),
+    }))
 }
 
 fn put(h: &mut ring::digest::Context, label: &[u8], value: &[u8]) {
@@ -801,6 +949,47 @@ cli = "/bin/true"
     }
 
     #[test]
+    fn a_named_branch_needs_a_git_task_that_pushes() {
+        let with = |workspace: WorkspaceKind, output: OutputKind, branch: &str, base: &str| {
+            let named = |v: &str| (!v.is_empty()).then(|| v.to_string());
+            let spec = CreateIn {
+                branch: named(branch),
+                base: named(base),
+                ..spec("x")
+            };
+            target_branch_of(&spec, workspace, output).map_err(|e| match e {
+                CreateError::BadRequest(m) => m,
+                other => panic!("{other:?}"),
+            })
+        };
+        let git = WorkspaceKind::Git;
+        assert_eq!(with(git, OutputKind::PullRequest, "", ""), Ok(None));
+        assert_eq!(
+            with(git, OutputKind::PullRequest, " origin/feature/x ", "main"),
+            Ok(Some(crate::target_branch::Target {
+                branch: "feature/x".into(),
+                base: "main".into(),
+            }))
+        );
+        assert!(with(git, OutputKind::Branch, "feature/x", "")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            with(git, OutputKind::Reply, "feature/x", ""),
+            Err("branch needs output branch or pr, not reply".into())
+        );
+        assert_eq!(
+            with(WorkspaceKind::None, OutputKind::Branch, "feature/x", ""),
+            Err("branch needs a git repo".into())
+        );
+        assert_eq!(
+            with(git, OutputKind::Branch, "", "main"),
+            Err("base needs a branch".into())
+        );
+        assert!(with(git, OutputKind::Branch, "a..b", "").is_err());
+    }
+
+    #[test]
     fn decode_base64_round_trip_padding_and_url_safe() {
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
         assert_eq!(decode_base64("SGVsbG8").unwrap(), b"Hello");
@@ -913,6 +1102,61 @@ cli = "/bin/true"
             other => panic!("{other:?}"),
         }
         assert_eq!(s.db.list_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_on_an_existing_key_keeps_its_output_unless_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path());
+        let mut first = spec("fix it");
+        first.key = Some("lane-1".into());
+        first.workspace = Some("git".into());
+        first.output = Some("pr".into());
+        create(&s, first).unwrap();
+
+        let mut follow_up = spec("one more thing");
+        follow_up.key = Some("lane-1".into());
+        follow_up.workspace = None;
+        follow_up.output = None;
+        let out = create(&s, follow_up).unwrap();
+        assert_eq!(out.output, "pr");
+        assert_eq!(out.workspace, "git");
+        let t = s.db.get_task("lane-1").unwrap().unwrap();
+        assert_eq!(t.output_kind, "pr");
+        assert_eq!(t.workspace_kind, "git");
+
+        let mut switch = spec("push a branch instead");
+        switch.key = Some("lane-1".into());
+        switch.workspace = None;
+        switch.output = Some("branch".into());
+        assert_eq!(create(&s, switch).unwrap().output, "branch");
+        assert_eq!(
+            s.db.get_task("lane-1").unwrap().unwrap().output_kind,
+            "branch"
+        );
+
+        // A kept `pr` / `branch` on no workspace would push from nowhere.
+        let mut off_git = spec("no repo now");
+        off_git.key = Some("lane-1".into());
+        off_git.output = None;
+        match create(&s, off_git) {
+            Err(CreateError::BadRequest(e)) => assert!(e.contains("needs a git workspace"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            s.db.get_task("lane-1").unwrap().unwrap().workspace_kind,
+            "git"
+        );
+        let mut to_reply = spec("no repo now");
+        to_reply.key = Some("lane-1".into());
+        to_reply.output = Some("reply".into());
+        assert_eq!(create(&s, to_reply).unwrap().workspace, "none");
+
+        let mut fresh = spec("what is 2+2?");
+        fresh.key = Some("q-1".into());
+        fresh.workspace = None;
+        fresh.output = None;
+        assert_eq!(create(&s, fresh).unwrap().output, "reply");
     }
 
     #[test]
@@ -1184,6 +1428,99 @@ cli = "/bin/true"
         assert!(
             victim.join("keep.txt").exists(),
             "victim directory must not be deleted by invalid task key"
+        );
+    }
+
+    #[test]
+    fn logs_warning_when_complete_idempotency_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+        let db_path = crate::util::read_or_recover(&s.config).state_db.clone();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_complete_idem
+             BEFORE UPDATE ON idempotency
+             BEGIN
+               SELECT RAISE(ABORT, 'injected complete_idempotency failure');
+             END;",
+        )
+        .unwrap();
+
+        let (res, logs) = crate::util::warn_logs_of(|| {
+            create(
+                &s,
+                CreateIn {
+                    idempotency_key: Some("idem-complete-err".into()),
+                    ..spec("do the thing")
+                },
+            )
+        });
+        let out = res.expect("create still succeeds even if complete_idempotency fails");
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("idem-complete-err"), "{logs}");
+        assert!(logs.contains(&out.key), "{logs}");
+        assert!(
+            logs.contains("injected complete_idempotency failure"),
+            "{logs}"
+        );
+    }
+
+    #[test]
+    fn logs_warning_when_delete_idempotency_fails_on_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+        let db_path = crate::util::read_or_recover(&s.config).state_db.clone();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_delete_idem
+             BEFORE DELETE ON idempotency
+             BEGIN
+               SELECT RAISE(ABORT, 'injected delete_idempotency failure');
+             END;",
+        )
+        .unwrap();
+
+        // Error path 1: submit_with_model fails (unknown loop-flows).
+        let (res1, logs1) = crate::util::warn_logs_of(|| {
+            create(
+                &s,
+                CreateIn {
+                    idempotency_key: Some("idem-submit-err".into()),
+                    loop_flows: Some("nope".into()),
+                    ..spec("x")
+                },
+            )
+        });
+        assert!(res1.is_err());
+        assert!(logs1.contains("WARN"), "{logs1}");
+        assert!(logs1.contains("idem-submit-err"), "{logs1}");
+        assert!(
+            logs1.contains("injected delete_idempotency failure"),
+            "{logs1}"
+        );
+
+        // Error path 2: store_attachments fails (attachments path blocked by a regular file).
+        let attach_root = db_path.parent().unwrap().join("attachments");
+        std::fs::write(&attach_root, b"not a dir").unwrap();
+        let (res2, logs2) = crate::util::warn_logs_of(|| {
+            create(
+                &s,
+                CreateIn {
+                    idempotency_key: Some("idem-attach-err".into()),
+                    files: vec![AttachFile {
+                        name: "note.txt".into(),
+                        bytes: b"hello".to_vec(),
+                    }],
+                    ..spec("x")
+                },
+            )
+        });
+        assert!(res2.is_err());
+        assert!(logs2.contains("WARN"), "{logs2}");
+        assert!(logs2.contains("idem-attach-err"), "{logs2}");
+        assert!(
+            logs2.contains("injected delete_idempotency failure"),
+            "{logs2}"
         );
     }
 }

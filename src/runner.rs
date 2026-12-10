@@ -615,6 +615,41 @@ async fn run_cli_with_wakeup_grace(
     .await
 }
 
+/// Claude only (#331): `PermissionRequest` / `Notification` hooks that post to
+/// this atr's loopback `/hooks`, so a blocked run shows `waiting_for_input`.
+/// The settings carry no secret: the script reads the token file named in the
+/// run's environment. Off when the CLI is not claude, the user already passes
+/// `--settings`, or there is no token to authenticate with.
+fn wire_claude_hooks(
+    cfg: &Config,
+    provider: &Provider,
+    spec: &mut crate::providers::CommandSpec,
+    task_key: &str,
+) {
+    if provider.kind != "claude"
+        || cfg.dry_run
+        || spec.args.iter().any(|a| a == "--settings")
+        || !(crate::mcp::read_token(&cfg.mcp).is_some() || cfg.mcp.token_file.exists())
+    {
+        return;
+    }
+    let script = match crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command) {
+        Ok(dir) => dir.join("hooks").join("claude-hook.sh"),
+        Err(e) => {
+            tracing::warn!(task = %task_key, "claude hooks not wired: {e:#}");
+            return;
+        }
+    };
+    spec.args.push("--settings".into());
+    spec.args.push(crate::live_state::claude_settings(&script));
+    spec.env.push((
+        "ATR_HOOK_URL".into(),
+        crate::live_state::loopback_hook_url(&cfg.listen),
+    ));
+    spec.env.push(("ATR_TASK_KEY".into(), task_key.into()));
+    spec.env.extend(crate::mcp::hook_env(&cfg.mcp));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_cli_with_options(
     db: &Db,
@@ -694,6 +729,7 @@ pub(crate) async fn run_cli_with_options(
     if dir_workspace {
         crate::providers::apply_dir_confinement(provider, &mut spec, worktree);
     }
+    wire_claude_hooks(cfg, provider, &mut spec, task_key);
     let mut atr_loop_flows = None;
     let mut proof_watch = None;
     let mut slot = None;
@@ -1050,6 +1086,16 @@ pub(crate) async fn run_cli_with_options(
                         next_beat = line_now + heartbeat;
                         window_start = SystemTime::now();
                         let _ = db.touch_run(run_id);
+                        if crate::live_state::stream_line_waits(&provider.kind, &line)
+                            && crate::live_state::mark_waiting(db, task_key, run_id)
+                        {
+                            let cfg = cfg.clone();
+                            let row = db.get_task(task_key).ok().flatten();
+                            let key = task_key.to_string();
+                            tokio::task::spawn_blocking(move || {
+                                crate::live_state::emit_waiting(&cfg, row.as_ref(), &key);
+                            });
+                        }
                         push_capped_tail(&mut stdout_blob, &line, MAX_STDOUT_BLOB_BYTES);
                         if let Some(w) = proof_watch.as_mut() {
                             w.observe_text(&line);
@@ -1243,7 +1289,17 @@ pub(crate) async fn run_cli_with_options(
     .unwrap_or_default();
     let status = child.wait().await?;
     reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
-    let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+    let mut stderr_handle = stderr_handle;
+    if tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle)
+        .await
+        .is_err()
+        && !status.success()
+    {
+        // A failed CLI's stderr can be all atr has to go on (a quota line,
+        // #361): give a slow reader a little longer. The pipe ends at once
+        // unless a leftover child still holds it, so this rarely waits.
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut stderr_handle).await;
+    }
     let code = status.code();
     let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 {
@@ -1277,6 +1333,17 @@ pub(crate) async fn run_cli_with_options(
     // failed or emitted an error/result event that says so.
     if !saw_error_event && status.success() {
         classified = None;
+    }
+    // A CLI that failed with only a quota line on stderr (agy, #361) hit a
+    // limit: classify it so the provider cools until the stated reset and
+    // the task fails over, instead of ending `failed`.
+    if classified.is_none() && !status.success() {
+        if let Some(line) = crate::providers::stderr_quota_line(&stderr_text) {
+            classified = Some(ErrorClass::Limit);
+            if snippet.trim().is_empty() {
+                snippet = line.chars().take(400).collect();
+            }
+        }
     }
     // Every usage/result event counts. A recovered permission denial on an
     // earlier event must not return true from result_needs_attention, or a
@@ -1433,6 +1500,7 @@ async fn read_grok_usage(cli: &Path, sid: &str) -> Option<UsageNumbers> {
     crate::providers::parse_grok_usage_cli(&v)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_event(
     kind: &str,
     ev: ParsedEvent,
@@ -1503,6 +1571,7 @@ fn apply_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     outcome: &str,
     exit_code: Option<i32>,
@@ -2487,7 +2556,7 @@ sleep 30
     #[tokio::test]
     async fn run_cli_stops_proof_lane_early_on_hard_flow_failure() {
         let ev_dir = tempfile::tempdir().unwrap();
-        let run_dir = ev_dir.path().join("E-356-M1PRO-0bb1067b-android");
+        let run_dir = ev_dir.path().join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
         let lanes = run_dir.join("lanes.txt");
         let flow_log = run_dir.join("flow.log");
@@ -2626,7 +2695,7 @@ echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tok
     #[tokio::test]
     async fn run_cli_allows_proof_agent_to_exit_within_grace() {
         let ev_dir = tempfile::tempdir().unwrap();
-        let run_dir = ev_dir.path().join("E-356-M1PRO-0bb1067b-android");
+        let run_dir = ev_dir.path().join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
         let lanes = run_dir.join("lanes.txt");
         let script = format!(
@@ -2717,10 +2786,13 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
                 .with_ansi(false)
                 .compact()
                 .finish();
-            LogCapture {
-                buf,
-                _guard: tracing::subscriber::set_default(subscriber),
-            }
+            let guard = tracing::subscriber::set_default(subscriber);
+            // Another test thread with no subscriber may have cached a
+            // callsite's interest as "never" (the cache-hit line, seen
+            // missing on loaded macOS CI); re-ask every callsite now that
+            // this thread has one.
+            tracing::callsite::rebuild_interest_cache();
+            LogCapture { buf, _guard: guard }
         }
 
         fn text(&self) -> String {

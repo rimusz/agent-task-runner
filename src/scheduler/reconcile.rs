@@ -57,7 +57,10 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
     if run.owner_alive() {
         return Ok(false);
     }
-    if run.pid.filter(|p| *p > 0).is_some_and(pid_alive) {
+    // A CLI that is exiting on its own counts as gone: when `atr serve` was
+    // killed, the CLI dies of the broken pipe of its output, and until it is
+    // collected `kill -0` still finds it (#379).
+    if run.pid.filter(|p| *p > 0).is_some_and(|p| !pid_exited(p)) {
         return Ok(false);
     }
     let Some(task) = shared.db.get_task(&run.task_key)? else {
@@ -200,7 +203,9 @@ pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
         let Some(pid) = r.pid.filter(|p| *p > 0) else {
             continue;
         };
-        if !pid_alive(pid) {
+        // Gone, or exiting on its own and not yet collected: `ps` may no
+        // longer name its command, and there is nothing to kill (#379).
+        if pid_exited(pid) {
             continue;
         }
         let Some(p) = cfg.provider(&r.provider) else {

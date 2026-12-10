@@ -51,13 +51,13 @@ mod github_tokens_tests {
     #[test]
     fn parses_github_tokens_table() {
         let cfg = super::parse_config_toml(
-            "[github]\nenabled = false\n[github.tokens]\nrimusz = \"ATR_GH_TOKEN_RIMUSZ\"\nTaskrApps = \"ATR_GH_TOKEN_TASKRAPPS\"\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            "[github]\nenabled = false\n[github.tokens]\nrimusz = \"ATR_GH_TOKEN_RIMUSZ\"\nOtherOrg = \"ATR_GH_TOKEN_OTHERORG\"\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
         )
         .unwrap();
         assert_eq!(cfg.github.tokens.len(), 2);
         assert_eq!(
-            crate::gh_token::owner_key(&cfg.github.tokens, "taskrapps"),
-            Some("ATR_GH_TOKEN_TASKRAPPS")
+            crate::gh_token::owner_key(&cfg.github.tokens, "otherorg"),
+            Some("ATR_GH_TOKEN_OTHERORG")
         );
     }
 }
@@ -183,7 +183,7 @@ fn example_config_parses() {
     let names: Vec<_> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["claude", "grok", "cursor", "codex"]);
     let joined = text.to_ascii_lowercase();
-    for banned in ["acme", "com.rimas", "/opt/homebrew", "for:legacy"] {
+    for banned in ["acme", "/opt/homebrew", "for:legacy"] {
         assert!(
             !joined.contains(banned),
             "example must stay neutral, found {banned}"
@@ -844,7 +844,7 @@ stall_resumes = 1
     assert_eq!(cfg.github.label, "for:legacy");
     assert!(
         cfg.repos.is_empty(),
-        "Mini shorthand must not invent [[repo]]"
+        "single-repo shorthand must not invent [[repo]]"
     );
     let watch = cfg.effective_repos();
     assert_eq!(watch.len(), 1);
@@ -983,6 +983,11 @@ kind = "claude"
     assert!(!cfg.telegram.assistant.enabled);
     assert!(cfg.telegram.assistant.provider.is_empty());
     assert_eq!(cfg.telegram.assistant.timeout, Duration::from_secs(600));
+    assert_eq!(
+        cfg.telegram.assistant.session_max_idle,
+        Duration::from_secs(3600)
+    );
+    assert_eq!(cfg.assistant_order(), vec!["claude".to_string()]);
     assert_eq!(cfg.telegram.host_dir, "~/atr-ops");
     assert!(!cfg.telegram.deny.wrapper);
     assert!(cfg.telegram.deny.rules.is_empty());
@@ -997,12 +1002,16 @@ allowed_chat_ids = [42]
 enabled = true
 provider = "claude"
 timeout = "2m"
+session_max_idle = "0"
 [[provider]]
 name = "claude"
 kind = "claude"
 "#,
     )
     .unwrap();
+    assert_eq!(cfg.telegram.assistant.session_max_idle, Duration::ZERO);
+    // A single `provider` pin keeps its own path: no default order.
+    assert!(cfg.assistant_order().is_empty());
     assert!(cfg.telegram.assistant.enabled);
     assert_eq!(cfg.telegram.assistant.provider, "claude");
     assert_eq!(cfg.telegram.assistant.timeout, Duration::from_secs(120));
@@ -1300,7 +1309,10 @@ kind = "codex"
         assert_eq!(ast.display(), "grok > codex > claude");
         let cfg = parse_config_toml(PROVIDERS).unwrap();
         assert!(cfg.telegram.assistant.providers.is_empty());
-        assert_eq!(cfg.telegram.assistant.display(), "first available");
+        assert_eq!(
+            cfg.telegram.assistant.display(),
+            "first available (grok first)"
+        );
     }
 
     #[test]

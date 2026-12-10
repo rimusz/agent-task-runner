@@ -122,12 +122,12 @@ pub struct ProofLaneKey {
     pub round: u32,
 }
 
-/// `mini-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
+/// `mhost-347-3ea14be3-ios-r3` → issue 347, lane ios, round 3.
 /// `nixer-app-11-ios` → issue 11, lane ios, round 1.
 ///
 /// A trailing `-rN` is the round. The token before the lane is a git sha when
 /// it is 7 or more hex characters, and that token is not the issue number even
-/// when it is all digits (`mini-345-47835836-ios` is issue 345, not 47835836).
+/// when it is all digits (`mhost-345-47835836-ios` is issue 345, not 47835836).
 /// The issue is the rightmost all-digit segment of at most 6 digits before that.
 pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
     let (stem, round) = match key.rsplit_once("-r") {
@@ -164,7 +164,7 @@ pub fn parse_proof_lane_key(key: &str) -> Option<ProofLaneKey> {
     Some(ProofLaneKey { issue, lane, round })
 }
 
-/// Short sha embedded in a dispatcher proof key (`m1pro-347-3ea14be3-android-r3`).
+/// Short sha embedded in a dispatcher proof key (`m1-347-3ea14be3-android-r3`).
 /// Absent for `nixer-app-11-ios` style keys.
 pub fn proof_lane_sha_token(key: &str) -> Option<&str> {
     let stem = match key.rsplit_once("-r") {
@@ -283,6 +283,7 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                 None => Decision::Wait,
             }
         }
+        IntakeKind::Review => decide_review(views),
         IntakeKind::Proof => {
             let ios_free = free_only(views, Some("ios"), SlotNeed::Testing);
             let and_free = free_only(views, Some("android"), SlotNeed::Testing);
@@ -355,6 +356,59 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
                 _ => Decision::Wait,
             }
         }
+    }
+}
+
+/// A review (#356): the CLI lane and the agy lane, each on a worker with a
+/// free research slot (reviews are light and never take a testing slot).
+/// Both go to one worker when it has room for two, else to two workers, else
+/// it waits. Free workers first, then coding-busy, then proof-busy.
+fn decide_review(views: &[WorkerView]) -> Decision {
+    let tier = |v: &WorkerView| match v.avail {
+        Avail::Free => 0,
+        Avail::CodingBusy => 1,
+        Avail::ProofBusy => 2,
+        Avail::Blocked(_) => 9,
+    };
+    // Both lanes on one worker need two research slots and room for two
+    // projected tasks (`fits_two`, as for a proof).
+    let ranked_for = |n: u32| {
+        let mut idx: Vec<usize> = (0..views.len())
+            .filter(|i| {
+                tier(&views[*i]) < 9
+                    && views[*i].slots.fits(SlotNeed::Research, n)
+                    && (n < 2 || views[*i].fits_two)
+            })
+            .collect();
+        idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
+        idx
+    };
+    let [cli, agy] = crate::hub_config::REVIEW_LANES;
+    if let Some(w) = ranked_for(2).first() {
+        return Decision::Assign(vec![
+            Pick {
+                lane: Some(cli),
+                worker: *w,
+            },
+            Pick {
+                lane: Some(agy),
+                worker: *w,
+            },
+        ]);
+    }
+    let one = ranked_for(1);
+    match (one.first(), one.get(1)) {
+        (Some(a), Some(b)) => Decision::Assign(vec![
+            Pick {
+                lane: Some(cli),
+                worker: *a,
+            },
+            Pick {
+                lane: Some(agy),
+                worker: *b,
+            },
+        ]),
+        _ => Decision::Wait,
     }
 }
 
@@ -508,12 +562,15 @@ pub fn view_for(
         (live == Some(false)).then_some(LaneGap::NotReported)
     };
     let lane_gap = [gap("ios"), gap("android")];
+    // Chat assistant turns (`tg…`, `sl_…`) are not work: they never make a
+    // worker busy for hub lanes (#400).
     let mut running: Vec<String> = st
         .get("running")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|k| k.as_str().map(String::from))
+                .filter(|k| !crate::telegram::is_assistant_key(k))
                 .collect()
         })
         .unwrap_or_default();
@@ -521,7 +578,7 @@ pub fn view_for(
         for t in tasks {
             if t.get("status").and_then(|s| s.as_str()) == Some("running") {
                 if let Some(k) = t.get("key").and_then(|k| k.as_str()) {
-                    if !running.iter().any(|r| r == k) {
+                    if !crate::telegram::is_assistant_key(k) && !running.iter().any(|r| r == k) {
                         running.push(k.to_string());
                     }
                 }
@@ -542,9 +599,17 @@ pub fn view_for(
         .filter(|l| l.worker == w.name && l.state == "assigned")
         .collect();
     let proof = running.iter().any(|k| is_proof_key(k)) || mine.iter().any(|l| l.kind == "proof");
+    // A running review lane (#356) is a light read-only turn, like research
+    // on the hub's side: it does not make the worker coding-busy.
+    let review_running = running
+        .iter()
+        .filter(|k| crate::hub_config::review_lane_of_key(k).is_some())
+        .count() as i64;
     let coding = mine.iter().any(|l| l.kind == "coding")
-        || running.iter().any(|k| !is_proof_key(k))
-        || inflight > 0;
+        || running
+            .iter()
+            .any(|k| !is_proof_key(k) && crate::hub_config::review_lane_of_key(k).is_none())
+        || inflight > review_running;
     let avail = if proof {
         Avail::ProofBusy
     } else if coding {
@@ -587,6 +652,66 @@ pub enum LaneOutcome {
     Pending,
     Passed(String),
     Failed(String),
+    /// A proof lane whose task ended green while its own verdict is
+    /// `NOT PROVEN` or `FLAKY`, or that wrote no verdict line (#362). Final:
+    /// no retry and no move; the lane rests `not_proven`.
+    NotProven(String),
+    /// A proof lane whose verdict is `FAIL` (#362). Final like
+    /// [`LaneOutcome::NotProven`] (the lane ran and the change does not
+    /// work, so a retry or a move proves nothing new); the lane rests `failed`.
+    ProofFailed(String),
+}
+
+/// Lane state of a proof lane that did not prove its change (#362).
+pub const NOT_PROVEN: &str = "not_proven";
+
+/// Whether a lane must carry a verdict to pass (#362): every proof lane (an
+/// `ios`/`android` lane, or a whole-issue lane of kind `proof`).
+pub fn needs_verdict(kind: &str, lane: Option<&str>) -> bool {
+    // A review lane (#356) answers PASS or CHANGES in its own comment; its
+    // lane is over when that answer is in, like research.
+    if kind == "review" || lane.is_some_and(|l| crate::hub_config::REVIEW_LANES.contains(&l)) {
+        return false;
+    }
+    kind == "proof" || lane.is_some_and(|l| !l.is_empty())
+}
+
+/// What a green proof lane's verdict means for the lane, read from the
+/// worker's `/status` row (`verdict`, `verdict_line`). A worker older than
+/// #362 has no `verdict` field at all; a newer one shows null when the
+/// agent wrote no verdict line.
+pub(super) fn verdict_outcome(t: &Value) -> LaneOutcome {
+    let line = t
+        .get("verdict_line")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let word = match t.get("verdict") {
+        None => {
+            return LaneOutcome::NotProven(
+                "no verdict: the worker reports none (its atr is older than the lane verdict \
+                 rule; upgrade it)"
+                    .into(),
+            )
+        }
+        Some(v) => v.as_str().and_then(crate::lane_verdict::Verdict::from_word),
+    };
+    let shown = |v: crate::lane_verdict::Verdict| {
+        if line.is_empty() {
+            format!("VERDICT: {}", v.as_str())
+        } else {
+            line.to_string()
+        }
+    };
+    use crate::lane_verdict::Verdict;
+    match word {
+        Some(Verdict::Pass) => LaneOutcome::Passed(shown(Verdict::Pass)),
+        Some(Verdict::Fail) => LaneOutcome::ProofFailed(shown(Verdict::Fail)),
+        Some(v) => LaneOutcome::NotProven(shown(v)),
+        None => LaneOutcome::NotProven(
+            "no verdict: the lane's final message has no VERDICT line".into(),
+        ),
+    }
 }
 
 /// How a green run that delivered nothing is named, on a worker (the first
@@ -618,7 +743,7 @@ pub fn is_fail_outcome(outcome: &str) -> bool {
 /// so an older round later in the list does not win.
 ///
 /// A proof lane matches when the key parses to this issue and lane
-/// (`mini-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
+/// (`mhost-347-<sha>-ios-r3`, `nixer-app-11-ios`) or, as before, when `issue`
 /// is that number and the key ends with `-{lane}`. The repo may be the watch
 /// name, `owner/name`, or a checkout path ending in the name or `{name}-atr`.
 /// An empty repo is accepted only when the key itself parses to this lane.
@@ -642,8 +767,32 @@ pub(crate) fn task_time(t: &Value) -> Option<jiff::Timestamp> {
         .find_map(|f| crate::rfc3339::parse(t.get(*f)?.as_str()?))
 }
 
-/// Like [`lane_outcome`], ignoring tasks that finished (or, if not finished,
-/// were last written: [`task_time`]) strictly before `since`. This keeps a
+/// [`task_time`] of the `/status` task row with this key.
+pub(crate) fn task_time_of(status: &Value, key: &str) -> Option<jiff::Timestamp> {
+    status
+        .get("tasks")?
+        .as_array()?
+        .iter()
+        .find(|t| t.get("key").and_then(Value::as_str) == Some(key))
+        .and_then(task_time)
+}
+
+/// The time a lane's cutoff (`since`) is compared with (#363): when the
+/// task's latest run started (`run_started_at`), else [`task_time`]. A run
+/// counts for a cycle only when it started after the lane was handed over:
+/// a run that began earlier worked on whatever it had then, and its finish
+/// (or a label poll that rewrites `updated` while it runs) must not read as
+/// this cycle's result. A task that never ran, and a worker older than
+/// #363, fall back to [`task_time`].
+pub(crate) fn cycle_time(t: &Value) -> Option<jiff::Timestamp> {
+    t.get("run_started_at")
+        .and_then(Value::as_str)
+        .and_then(crate::rfc3339::parse)
+        .or_else(|| task_time(t))
+}
+
+/// Like [`lane_outcome`], ignoring tasks whose latest run started (or, with no run start,
+/// finished or were last written: [`cycle_time`]) strictly before `since`. This keeps a
 /// stale prior-cycle run from closing a fresh cycle.
 pub fn lane_outcome_since(
     status: &Value,
@@ -728,7 +877,7 @@ pub fn lane_outcome_kind(
             return false;
         }
         if let Some(cutoff) = since_ts {
-            if let Some(at) = task_time(t) {
+            if let Some(at) = cycle_time(t) {
                 if at < cutoff {
                     return false;
                 }
@@ -771,6 +920,8 @@ pub fn lane_outcome_kind(
                 LaneOutcome::Failed(line(outcome))
             } else if let Some(gap) = (kind == "coding").then(|| coding_gap(t)).flatten() {
                 LaneOutcome::Failed(format!("{NOTHING_DELIVERED}: {gap}"))
+            } else if needs_verdict(kind, lane) {
+                verdict_outcome(t)
             } else {
                 LaneOutcome::Passed(line(status_s))
             }
@@ -810,7 +961,11 @@ pub(super) fn task_matches_lane(
                 && key.ends_with(&format!("-{l}"));
             by_key || by_field
         }
-        None => !is_proof_key(key) && t.get("issue").and_then(|i| i.as_i64()) == Some(issue),
+        None => {
+            !is_proof_key(key)
+                && crate::hub_config::review_lane_of_key(key).is_none()
+                && t.get("issue").and_then(|i| i.as_i64()) == Some(issue)
+        }
     }
 }
 
@@ -824,9 +979,19 @@ pub(super) fn lane_name(l: &HubLane) -> &str {
 
 /// The single end-wake text. Pure.
 pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) -> String {
-    let mut out = format!(
-        "atr-hub: {repo}#{issue} {verdict}\nissue: https://github.com/{repo}/issues/{issue}"
-    );
+    // A cycle that did not pass names the lanes that did not (#362).
+    let short: Vec<String> = lanes
+        .iter()
+        .filter(|l| verdict != "passed" && l.state != "passed")
+        .map(|l| format!("{} {}", lane_name(l), l.state))
+        .collect();
+    let head = if short.is_empty() {
+        verdict.to_string()
+    } else {
+        format!("{verdict} ({})", short.join(", "))
+    };
+    let mut out =
+        format!("atr-hub: {repo}#{issue} {head}\nissue: https://github.com/{repo}/issues/{issue}");
     for l in lanes {
         let key = if l.task_key.is_empty() {
             String::new()
@@ -849,7 +1014,8 @@ pub fn wake_message(repo: &str, issue: i64, verdict: &str, lanes: &[HubLane]) ->
 }
 
 /// `failed` when any lane has finally failed. `expired` when any lane hit
-/// `[hub] cycle_max_age`. `passed` when every lane passed.
+/// `[hub] cycle_max_age`. `passed` when every lane passed, `not_proven` when
+/// every lane ended and at least one proof lane did not prove its change.
 /// A proof issue (any non-empty lane, or `kind = proof`) passes only once both
 /// `ios` and `android` rows exist, so one observed success cannot wake before
 /// the other lane has been seen. A fail or expiry does not wait for the sibling.
@@ -863,6 +1029,19 @@ pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
     if lanes.iter().any(|l| l.state == "expired") {
         return Some("expired");
     }
+    if lanes.iter().any(|l| l.kind == "review") {
+        // A review passes only once both review lanes have rows (#356).
+        let all = crate::hub_config::REVIEW_LANES
+            .iter()
+            .all(|r| lanes.iter().any(|l| l.lane == *r));
+        if !all {
+            return None;
+        }
+        return lanes
+            .iter()
+            .all(|l| l.state == "passed")
+            .then_some("passed");
+    }
     let proof = lanes
         .iter()
         .any(|l| l.kind == "proof" || !l.lane.is_empty());
@@ -873,7 +1052,15 @@ pub fn verdict(lanes: &[HubLane]) -> Option<&'static str> {
             return None;
         }
     }
-    if lanes.iter().all(|l| l.state == "passed") {
+    // A lane that did not prove its change ends the cycle `not_proven` once
+    // every lane has ended (#362); it never reads as passed.
+    if lanes
+        .iter()
+        .all(|l| l.state == "passed" || l.state == NOT_PROVEN)
+    {
+        if lanes.iter().any(|l| l.state == NOT_PROVEN) {
+            return Some(NOT_PROVEN);
+        }
         return Some("passed");
     }
     None

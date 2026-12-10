@@ -718,7 +718,22 @@ fn write_launcher_at(path: &Path, bin: &Path) -> Result<PathBuf> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, render_serve_sh(bin))?;
+    let new = render_serve_sh(bin);
+    // A launcher someone edited by hand (host-local lines such as
+    // `. serve-env.sh`) is kept as `<file>.bak` before it is replaced; the
+    // template sources `~/.config/atr/serve-env.sh` for such lines.
+    if let Ok(old) = fs::read_to_string(path) {
+        if old != new {
+            let bak = path.with_extension("sh.bak");
+            fs::write(&bak, &old)?;
+            tracing::warn!(
+                launcher = %path.display(),
+                backup = %bak.display(),
+                "replacing the service launcher; the old one is kept (put host-local lines in ~/.config/atr/serve-env.sh)"
+            );
+        }
+    }
+    fs::write(path, new)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -890,7 +905,7 @@ impl Ops for SystemOps {
             }
             // launchd can still be removing the job when `print` already
             // fails: a bootstrap straight after a bootout returned rc 5 on a
-            // live Mini (2026-12-04) and worked a few seconds later.
+            // a live host (2026-12-04) and worked a few seconds later.
             let domain = format!("gui/{uid}");
             let plist = file.display().to_string();
             let mut last = String::new();
@@ -2013,6 +2028,73 @@ mod tests {
     }
 
     #[test]
+    fn launcher_keeps_a_host_env_hook_and_backs_up_hand_edits() {
+        // A regenerated launcher used to drop a hand-added `. serve-env.sh`
+        // line (host-local JAVA_HOME, ADB_LIBUSB, extra PATH, ...).
+        let rendered = render_serve_sh(Path::new("/opt/atr/bin/atr"));
+        let shadow_end = rendered
+            .find(". \"$env_file\"\n  set +a")
+            .expect("shadow.env block");
+        let hook = rendered
+            .find("set -a\n  # shellcheck disable=SC1090\n  . \"$host_env\"\n  set +a")
+            .expect("serve-env.sh is sourced inside its own set -a block");
+        assert!(shadow_end < hook, "after shadow.env");
+        assert!(
+            hook < rendered.find("exec \"$ATR_BIN\"").unwrap(),
+            "sourced before exec"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atr-serve.sh");
+        let edited = format!("{rendered}\n. \"$HOME/.config/atr/serve-env.sh\" # host\n");
+        fs::write(&path, &edited).unwrap();
+        write_launcher_at(&path, Path::new("/opt/atr/bin/atr")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("atr-serve.sh.bak")).unwrap(),
+            edited,
+            "the hand-edited launcher is kept"
+        );
+        // Unchanged: no backup churn.
+        fs::remove_file(dir.path().join("atr-serve.sh.bak")).unwrap();
+        write_launcher_at(&path, Path::new("/opt/atr/bin/atr")).unwrap();
+        assert!(!dir.path().join("atr-serve.sh.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_exports_plain_serve_env_lines_to_atr() {
+        // `JAVA_HOME=...` without `export` in serve-env.sh must reach atr serve.
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join(".config/atr");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("serve-env.sh"),
+            "ATR_TEST_HOST_VAR=from-host\n",
+        )
+        .unwrap();
+        let out = home.path().join("env.txt");
+        let fake = home.path().join("fake-atr");
+        fs::write(&fake, format!("#!/bin/sh\nenv > \"{}\"\n", out.display())).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = home.path().join("atr-serve.sh");
+        fs::write(&launcher, render_serve_sh(&fake)).unwrap();
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&launcher)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let env = fs::read_to_string(&out).unwrap();
+        assert!(
+            env.lines().any(|l| l == "ATR_TEST_HOST_VAR=from-host"),
+            "{env}"
+        );
+    }
+
+    #[test]
     fn decide_service_install_refuses_loaded_job() {
         let err = decide_service_install(false, true, true, LAUNCHD_LABEL)
             .unwrap_err()
@@ -2476,13 +2558,13 @@ mod tests {
     /// launchd and systemd know them by name, not by home.
     #[test]
     fn a_foreign_home_cannot_touch_the_live_service_names() {
-        let real = Path::new("/Users/tom");
+        let real = Path::new("/Users/me");
         let temp = Path::new("/tmp/atr-stage");
         for name in ["dev.atr.serve", "dev.atr.hub", "atr", "atr-hub"] {
             let why = foreign_home_refusal(name, temp, Some(real)).expect(name);
             assert!(why.contains("refusing to touch"), "{why}");
             assert!(
-                why.contains("/Users/tom") && why.contains("/tmp/atr-stage"),
+                why.contains("/Users/me") && why.contains("/tmp/atr-stage"),
                 "{why}"
             );
             assert!(
@@ -2521,10 +2603,10 @@ mod tests {
             assert!(url_is_local(u), "{u}");
         }
         for u in [
-            "https://mini.example.ts.net",
-            "https://mini.example.ts.net:8443/x",
+            "https://mhost.example.ts.net",
+            "https://mhost.example.ts.net:8443/x",
             "http://10.0.0.5:7421",
-            "http://127.example.com.evil.net@mini.ts.net",
+            "http://127.example.com.evil.net@mhost.ts.net",
         ] {
             assert!(!url_is_local(u), "{u}");
         }
@@ -2816,7 +2898,7 @@ mod tests {
         let pair = pair_in(
             home.path(),
             "127.0.0.1:47432",
-            "[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n",
+            "[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\n",
         );
         let opts = InstallOpts {
             role: Some(InstallRole::Worker),
@@ -2863,17 +2945,17 @@ mod tests {
         let pair = pair_in(
             home.path(),
             "127.0.0.1:47429",
-            "[hub_report]\nhub_url = \"https://mini.example.ts.net:8443\"\nworker = \"m1\"\n",
+            "[hub_report]\nhub_url = \"https://mhost.example.ts.net:8443\"\nworker = \"m1\"\n",
         );
         let (role, why) = default_role(&pair);
         assert_eq!(role, InstallRole::Worker);
-        assert!(why.unwrap().contains("mini.example.ts.net"));
+        assert!(why.unwrap().contains("mhost.example.ts.net"));
 
         let home = tempfile::tempdir().unwrap();
         let pair = pair_in(
             home.path(),
             "127.0.0.1:47430",
-            "[hub_report]\nhub_url = \"http://127.0.0.1:7421\"\nworker = \"mini\"\n",
+            "[hub_report]\nhub_url = \"http://127.0.0.1:7421\"\nworker = \"mhost\"\n",
         );
         assert_eq!(default_role(&pair).0, InstallRole::Split);
 
@@ -3845,8 +3927,8 @@ mod tests {
     #[test]
     fn auto_login_reads_the_answer_of_defaults() {
         assert_eq!(
-            auto_login_from(true, "tom\n", ""),
-            AutoLogin::User("tom".into())
+            auto_login_from(true, "alice\n", ""),
+            AutoLogin::User("alice".into())
         );
         assert_eq!(auto_login_from(true, "\n", ""), AutoLogin::Off);
         // The key is not set: macOS 27 and older releases word it differently.

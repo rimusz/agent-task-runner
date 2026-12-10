@@ -35,6 +35,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `github token api [owner]` (one per token) | token expires within 14 days, or api.github.com unreachable | 401 (revoked/expired), or no access to a watched repo, or no token | Make a new PAT, set `ATR_GH_TOKEN` in `~/.config/atr/shadow.env`, `atr service restart` |
 | `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
 | `hub report` (a worker with `[hub_report]`) | the last report to the hub failed, or none got through in three heartbeat intervals | — | Check `[hub_report] hub_url` and `worker`, that the hub is up with `[hub] enabled`, and that it lists this host as a `[[worker]]`. The hub still follows this worker by polling `/status`. See [hub-and-workers.md](hub-and-workers.md#troubleshooting) |
+| `hub version` (a worker with `[hub_report]`) / `hub version <worker>` (a hub) | this atr and its hub run different releases (`behind` / `ahead of the hub`); quiet until the hub has answered with its version | — | `behind`: `atr upgrade <hub version>` on the worker host when it is idle. `ahead`: upgrade the hub. See [hub-and-workers.md](hub-and-workers.md#upgrade-order) |
 | `hub heartbeat <worker>` (a hub) | a worker that reported before has missed three heartbeat intervals | — | Is that worker's `atr serve` up, and can it reach the hub's URL? `atr status` on the worker prints `hub report: …` |
 | `shadow token` | — | shadow on, no token | Any of `ATR_GH_TOKEN` / `ATR_SHADOW_GH_TOKEN` in `shadow.env` |
 | `shadow.env mode` | group/other can read it | — | `chmod 600 ~/.config/atr/shadow.env` |
@@ -43,6 +44,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `expected_version` | — (info only) | — | Old config key, ignored since CLI version pins were removed; delete it from `[[provider]]` |
 | `repo_path`, `listen`, `system_prompt` | — | path missing / port busy | Fix the path, or stop whatever holds the port |
 | `host slots` | a hub with a `local = true` worker and no `[host]` task cap set (`ok` with the same text on a hub-only config and on any non-hub host) | — | `atr config set host.max_coding <n>`, and `host.max_testing`, `host.max_total`, `host.max_research`, `host.max_heavy` ([CONFIG.md](CONFIG.md#host-resource-gate)) |
+| `labels <repo>` (a worker), `hub labels <repo>` (a hub) | a `[[repo]] label` (worker) or an enabled `[[worker]]` label (hub; lane labels only for its `capabilities`) is not defined in that GitHub repo, so no issue can carry it: the hub skips that worker for the repo (#369). `ok` when all exist, or when `gh label list` could not be read (`not looked up: …`) | — | Run the `gh label create … --repo owner/repo` commands the hint prints; atr never creates labels |
 | `hub slots <worker>` | that remote worker reports no task caps, or its `/status` has no `host.slots` (older atr) | — | Set the same keys on that worker (not on the hub), or upgrade atr there |
 | `telegram reachability` | 3+ failed polls | unreachable 15+ min | network/DNS/proxy to api.telegram.org |
 | `telegram`, `telegram token`, `telegram chat` | config incomplete | token set but unusable / no chat | `atr telegram setup`, then `atr telegram test` |
@@ -126,7 +128,7 @@ Repos, Running, Queued and Finished tables scroll inside the card after about
 five rows; column headers stay visible. Repos lists watched repos (`direct`) and the shadow
 repo (`shadow`), with the token env var NAME used. The Telegram assistant is
 not a repo: it has its own line (`Telegram assistant: provider …, workspace …,
-N chats / M runs today, last activity …`), also in `atr status` and
+N chats / M runs in the last 24 hours, last activity …`), also in `atr status` and
 `dashboard.json` / `status --json` under `telegram_assistant`; the top-level default repo is hidden while GitHub
 intake is off. Finished rows link to `tasks/<key>/result`, show the finish
 time as `HH:MM` (full date on hover) and `provider / model`. Telegram assistant
@@ -155,6 +157,8 @@ the ones a check needs in `[verify] pass_env` (CONFIG.md).
 **A Nixer proof reruns every suite flow on every loop.** Pass `atr add --loop-flows customer.smoke,provider.smoke`, or put `loop-flows: customer.smoke,provider.smoke` in the brief. On a `nixer-app` task labelled `proof` and/or `atr:test`, atr derives the touched set from the pull request diff when both are absent. An empty derivation loops the whole suite and records `loop-flows fallback: all suite flows (...)` on the task (`atr status --json` field `loop_flows_note`). Unknown tokens in an explicit list are rejected and the task is not created. A `proof` label on any other repo does not start this scope.
 
 **agy stays on Gemini after the Gemini quota is full.** A Gemini limit cools that model only. The next run on the same agy provider uses the next `fallback_models` id (default `claude-sonnet-5-5-medium`, then `claude-opus-5-5-medium`; agy currently offers no OpenAI model) and starts a new conversation so `--model` applies. `atr status` shows the active model in the provider name, for example `agy [(gemini default)]` or `agy [claude-sonnet-5-5-medium]`. The provider cools, and the task fails over, only when every model in the list is cooling. Set `fallback_models = []` on that `[[provider]]` to keep the old whole-provider cooldown.
+
+**agy run failed with `error: Individual quota reached … Resets in 1h27m34s.`** (#361) agy prints its plan quota on stderr only and exits 3. atr reads that line as a limit: agy cools until the stated reset (`atr status` shows `skip_new` and the reset time on the agy row, also for a task whose session is on agy, which is not resumed with `--conversation` while the reset holds), agy's `fallback_models` are not tried (they draw on the same plan), and the task fails over to the next provider of its class list with a fresh session and a handoff brief. When every provider the task may use is cooling it stays `queued` and `why` says `providers cooling: agy until Dec 8 17:09 UTC, …` (after `waiting on class …` for a strict list); it starts by itself when one is free. The serve log has `provider cooling; failing the task over` with the time.
 
 **Task stays `queued` and `atr status` `why` says `waiting on class …` or `no provider left in class … (strict)`.** The task's label matches a `[labels.<name>]` with `strict = true`. atr will not use a provider outside that list. A listed provider is busy, cooling, or limited (`waiting on`), or every listed provider is disabled or missing its CLI (`no provider left`). `atr providers` and `atr doctor` show the list (`class atr:code (strict): claude > agy > grok > spark`). Doctor warns when a listed provider is disabled. Enable one, wait out the cooldown, or change the list with `atr config set labels.<name>.providers` / `.strict`. A non-strict list with nothing usable falls through to the global `[[provider]]` order instead of waiting.
 
@@ -285,10 +289,20 @@ To free a held slot:
   A clean tree, or one whose branch is pushed, is free on the next pass.
 - `atr slots release <task>` frees it now and loses nothing. The uncommitted
   and unpushed work is saved as a commit under
-  `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), the
-  tree is cleaned, and the task keeps its status and history but no longer
-  points at the tree. The command prints the ref and how to inspect or restore
+  `refs/atr/leftover/<slot>-<unix-ts>` (the same ref slot reuse writes), and
+  the task keeps its status, history and stored tree but no longer holds the
+  slot. The files stay in the tree: the task's next turn prefers that
+  directory and takes it back as it is (also with a detached HEAD) when no
+  other task took the slot meanwhile; if one did, that task saves leftovers
+  before its reset, the released task forgets the directory, and the work is
+  in the ref (#364). The command prints the ref and how to inspect or restore
   it. A slot a live task is using is refused.
+- Wait: past `[worktree] held_slot_release_after` (default `24h` after the
+  task came to rest) atr releases it by itself the same way, work saved first
+  (#364). `atr status` shows each held slot's age and when it is released
+  (`held slot claude-0 (app): nixer-app-359 needs_attention; held 26h 3m;
+  auto-release due now`). With the setting `off`, `atr doctor` warns
+  (`held slot age`) about a slot held longer than 24 hours.
 - `atr cancel <key>` also releases it (the next task saves any uncommitted
   leftovers before reusing the slot).
 - Raising `max_parallel` for the provider adds slots.
@@ -315,8 +329,12 @@ labels keep `reply`. Add the label to `coding_labels` or set
 keep their stored output; their work stays in the held slot until you deliver
 or cancel it. Up to v0.1.76 a comment on the issue also turned a stored `pr`
 into `reply` (#299): `atr status --json` shows `"output": "reply"` for such a
-task. Give it its output again: `atr add --key <key> --output pr "deliver the
-work"`.
+task, and `atr doctor` names every such task in its `coding output` line
+(#301). Repair one with `atr repair output <key>`: it stores the output the
+task's labels give (`[github] coding_output`, default `pr`; `--output` picks
+another) and, when the task is `waiting`, `needs_attention` or `failed`,
+queues one turn that delivers what is in the worktree (commit, push, pull
+request, with the delivery check above).
 
 **Task is `needs_attention` and `why` starts with `passed with nothing
 delivered`.** The run ended green, but atr could not put the work on GitHub:
@@ -488,6 +506,32 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
+- The chat answered only `success` (#400, before this fix): the CLI exited 0
+  with no answer text, typically grok `--resume` of a session idle for days
+  whose prompt prefix had changed. Now such a run is `empty_reply`: atr
+  retries on a fresh session, then the next provider, and only then says
+  `assistant gave an empty answer`. `atr logs` shows `assistant run ended
+  without an answer` and, for an old session, `assistant session is stale`.
+  Send `/new` to drop the chat session by hand; lower
+  `[telegram.assistant] session_max_idle` to start fresh sooner.
+- `Not run: not a read-only diagnosis command: …`: the assistant asked for
+  something `ATR: /diag` does not run (a change, or an unknown flag). Ask
+  it for the action instead; actions come as Confirm cards. `Stopped after
+  2 rounds of checks`: the assistant kept asking for more output; ask again
+  to continue. `atr logs` shows each run as `assistant diagnosis` with the
+  command.
+- Shared brain not in the answers: `/brain` shows the source, commit, last
+  pull and last error (`not cloned yet` until the first pull; the first
+  turn after a start triggers it). `shared brain pull failed` in `atr logs`:
+  check that this host can `git clone` the source without a prompt (SSH key
+  or credential helper). `/brain note` says `not saved`: the push was
+  refused (no write access, branch protected); the local copy was reset.
+- The assistant does not know a newer setting: the docs it reads are the
+  ones built into this atr binary (`knowledge/` in its worktree); upgrade
+  atr to refresh them.
+- `grok hit a usage limit; trying again…` and no answer yet: every provider
+  the chat may use is cooling or busy, so the turn waits for the first to
+  come back. `atr status` shows the cooldowns.
 - `@nope …` or `/assistant nope` / `/add --provider nope`: the name must be
   a configured `[[provider]]`. Unknown `--model`, `--agent`, or other flags
   fail fast with a usage reply and do not queue.
@@ -499,7 +543,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   Plain Q&A and `@provider` questions do not need Confirm.
 - `/add host` folder missing: atr creates `telegram.host_dir` (default
   `~/atr-ops`; `mini_dir` still works as an alias). It is a plain
-  directory, not a git worktree. `/add mini …` is a repo named `mini` if
+  directory, not a git worktree. `/add mhost …` is a repo named `mhost` if
   you have one, otherwise prompt text.
 - `/add —provider …` from iPhone: Smart Punctuation em/en dashes are
   treated as `--`. If the prompt still contains a dash, the flags were
@@ -565,7 +609,7 @@ owner's env var, ok/warn/fail and days left without printing values.
 - `slack` says `service: ATR_SLACK_…_TOKEN is not set in the atr serve environment`, or alerts and DMs do nothing after the tokens were added: `atr serve` reads `shadow.env` only when it starts. `atr service restart`. `atr config set` and SIGHUP reload the config, not the environment.
 - `slack` says `service: no Slack state recorded by atr serve yet`: the service is not running, was not restarted since Slack was enabled, or has not connected yet. Check `atr service restart`, then `atr logs`.
 - `atr slack test` says `not_in_channel`: invite the bot to the alerts channel (`/invite @<bot name>` in that channel). `channel_not_found`: `[slack.alerts] channel` must be the channel ID (`C…`), and the bot must be in a private channel before it can see it. `not_allowed_token_type` or `invalid_auth`: the bot token (`xoxb-`) and the app-level token (`xapp-`) are swapped or wrong.
-- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose.
+- DMs get no reply but alerts work: `allowed_user_ids` must hold the Slack member ID (`U…`) of the sender, the app needs the `message.im` bot event and the Messages Tab, and `slack` must show `socket ok`. `atr logs` shows `slack socket failing: …` with the reason. Messages in channels and group DMs are ignored on purpose, except an @mention of the bot (#400): that needs the `app_mentions:read` scope, the `app_mention` bot event, and the bot invited to the channel. A mention that gets no reply: check those three and that the sender is in `allowed_user_ids`. `only an owner … can start tasks`: the sender is allow-listed but not in `[[telegram.agent.owner]]`.
 - Confirm / Cancel buttons do nothing: turn on **Interactivity** in the Slack app.
 
 ## 7. Notify hook
@@ -739,7 +783,8 @@ newer db and save only one; see
 ## Proof lane was not started
 
 - **Task is `cancelled`, reason `Not started: pull request <owner/repo>#<n> is already merged.` (or `issue ... is already closed.`):** a proof lane (key ending `-ios` / `-android`, or a proof label) asks GitHub about its issue or pull request before every start. This one was merged or closed while the task waited, so there was nothing left to prove. atr made no worktree, ran no agent and sent no notify. Nothing to do; `atr gc --tasks` removes it with the other finished tasks. To prove it anyway, reopen the pull request or issue and `atr retry KEY`.
-- **A proof lane ran on the base branch, not the pull request head:** the log has `proof lane: could not ask GitHub about ...` or `... head ... is not available, starting at the base branch`. `gh` could not answer (token, network) or `git fetch <remote> refs/pull/<n>/head` failed in the repo checkout. Fix that (`atr doctor`, section 5), then `atr retry KEY`. An issue has no head commit, so a lane on an issue always starts at the base branch.
+- **A proof lane ran on the base branch, not the pull request head:** the log has `proof lane: could not ask GitHub about ...` or `... head ... is not available, starting at the base branch`. `gh` could not answer (token, network) or `git fetch <remote> refs/pull/<n>/head` failed in the repo checkout. Fix that (`atr doctor`, section 5), then `atr retry KEY`. An issue has no head commit, so a lane on an issue always starts at the base branch. Other reasons are logged at WARN too: `... is an open issue, not a pull request ...`, `proof lane: cannot ask GitHub for the pull request head ...` (no number in the task, or its `[[repo]]` has no `github` slug) and `proof lane: kept tree has no start commit ...`.
+- **A proof lane fails verify with `tests_modified` for test files the pull request itself changed:** `protect_tests` compared with the base branch because the lane had no start note. `git for-each-ref 'refs/atr/proof-start/*'` in the repo checkout lists the notes. Since #404 every start on an open pull request writes the note, also on a kept tree (pool slot, follow-up turn); the log says `proof lane starts at the pull request head` (`(kept tree)` on a kept tree) or the WARN line with the reason. Fix the reason, then `atr retry KEY`.
 - **`tests_modified` listed test files the agent never touched:** before v0.1.76 a run that fast-forwarded or merged the base branch was blamed for every test file the base branch had changed, and the check left those files staged (`MM` in `git status`, empty `git diff HEAD`). Both are fixed: base branch changes are not counted, the check stages nothing, and a tree left in that state is put right the next time its task runs. A tree you want to clean by hand: `git -C <worktree> read-tree HEAD`.
 
 ## Disk: worktrees and pool slots

@@ -25,7 +25,7 @@ const HUB: &str = r#"
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -68,29 +68,29 @@ fn settings_are_off_by_default_and_validate_the_url_and_worker() {
     };
     // A trailing slash or the full route is accepted and normalised.
     for url in [
-        "https://mini.example.ts.net",
-        "https://mini.example.ts.net/",
-        "https://mini.example.ts.net/hub/report",
+        "https://mhost.example.ts.net",
+        "https://mhost.example.ts.net/",
+        "https://mhost.example.ts.net/hub/report",
     ] {
         let s = parse_settings(raw(url, "m1", "10s")).unwrap();
-        assert_eq!(s.hub_url, "https://mini.example.ts.net");
+        assert_eq!(s.hub_url, "https://mhost.example.ts.net");
         assert_eq!(s.heartbeat_interval, Duration::from_secs(10));
     }
     assert_eq!(
-        parse_settings(raw("http://127.0.0.1:7421", "mini", ""))
+        parse_settings(raw("http://127.0.0.1:7421", "mhost", ""))
             .unwrap()
             .hub_url,
         "http://127.0.0.1:7421"
     );
     for (url, worker, every, want) in [
-        ("mini.example.ts.net", "m1", "", "http:// or https://"),
+        ("mhost.example.ts.net", "m1", "", "http:// or https://"),
         ("https://", "m1", "", "plain base URL"),
-        ("https://user:pw@mini", "m1", "", "plain base URL"),
-        ("https://mini/?token=x", "m1", "", "plain base URL"),
-        ("https://mini", "", "", "[[worker]] name"),
-        ("https://mini", "bad name", "", "[[worker]] name"),
-        ("https://mini", "m1", "1s", "between 5s and 10m"),
-        ("https://mini", "m1", "1h", "between 5s and 10m"),
+        ("https://user:pw@mhost", "m1", "", "plain base URL"),
+        ("https://mhost/?token=x", "m1", "", "plain base URL"),
+        ("https://mhost", "", "", "[[worker]] name"),
+        ("https://mhost", "bad name", "", "[[worker]] name"),
+        ("https://mhost", "m1", "1s", "between 5s and 10m"),
+        ("https://mhost", "m1", "1h", "between 5s and 10m"),
         ("", "", "soon", "heartbeat_interval"),
     ] {
         let err = format!("{:#}", parse_settings(raw(url, worker, every)).unwrap_err());
@@ -123,7 +123,7 @@ fn config_key_parses_and_picks_the_target() {
     assert_eq!(
         target(&both.config.read().unwrap()),
         Some(Target::Local {
-            worker: "mini".into()
+            worker: "mhost".into()
         })
     );
     // A hub with remote workers only has nothing to report itself.
@@ -480,11 +480,11 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     assert_eq!(beats.len(), 1, "{beats:?}");
     assert_eq!(beats[0]["worker"], "m1");
     assert_eq!(beats[0]["last_event"], "start nixer-app-7");
-    // This hub is also the local worker `mini`: it reports in process.
+    // This hub is also the local worker `mhost`: it reports in process.
     assert_eq!(st["hub_report"]["target"], "this process");
     let lines = status_lines(&st).join("\n");
     assert!(
-        lines.starts_with("hub report: as mini to this process")
+        lines.starts_with("hub report: as mhost to this process")
             && lines.contains("hub heartbeats: m1 heartbeat ")
             && lines.contains("s ago, last report start nixer-app-7"),
         "{lines}"
@@ -509,7 +509,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
             && line("m1").contains("s ago, last report start nixer-app-7 "),
         "{text}"
     );
-    assert!(line("mini").ends_with("· no heartbeat yet"), "{text}");
+    assert!(line("mhost").ends_with("· no heartbeat yet"), "{text}");
     assert_eq!(rows[1]["heartbeat"]["worker"], "m1");
     assert!(rows[0]["heartbeat"].is_null());
     // Without the lookup the rows and text are as before.
@@ -531,7 +531,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     // First step: a boot report with the heartbeat and no events (baseline).
     let first = rep.step(&s, &cfg, &tgt).expect("first report is due");
     assert!(first.boot);
-    assert_eq!(first.worker, "mini");
+    assert_eq!(first.worker, "mhost");
     assert_eq!(first.interval_secs, 30);
     assert!(first.events.is_empty());
     assert_eq!(first.heartbeat.queued, 1);
@@ -579,7 +579,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     // (other processes) see what the serve process sees.
     let other = Shared::from_config(s.config_path.clone(), cfg.clone()).unwrap();
     let st = other.status_json();
-    assert_eq!(st["hub_report"]["worker"], "mini");
+    assert_eq!(st["hub_report"]["worker"], "mhost");
     assert_eq!(st["hub_report"]["failures"], 0);
     assert!(
         st["hub_report"]["last_ok_age_secs"].is_u64(),
@@ -608,10 +608,10 @@ fn local_delivery_stores_the_heartbeat_and_wakes_the_hub_loop() {
     let mut rep = Reporter::default();
     let report = rep.step(&s, &cfg, &tgt).unwrap();
     let got = deliver(&s, &tgt, report).unwrap();
-    assert_eq!(got["worker"], "mini");
+    assert_eq!(got["worker"], "mhost");
     // The boot report asks for one outcome pass.
     assert!(s.hub_link.take_pushed());
-    assert_eq!(s.db.hub_heartbeats().unwrap()[0].worker, "mini");
+    assert_eq!(s.db.hub_heartbeats().unwrap()[0].worker, "mhost");
 }
 
 #[test]
@@ -716,14 +716,14 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     let d = tempfile::tempdir().unwrap();
     let hub = shared_with(
         d.path(),
-        "[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\ndrain = true\n[[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
+        "[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\ndrain = true\n[[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
     );
     let report = |worker: &str| Report {
         worker: worker.into(),
         interval_secs: 30,
         ..Report::default()
     };
-    assert_eq!(receive(&hub, report("mini")).body["drain"], true);
+    assert_eq!(receive(&hub, report("mhost")).body["drain"], true);
     assert_eq!(receive(&hub, report("m1")).body["drain"], false);
 
     let cfg = hub.config.read().unwrap().clone();
@@ -744,6 +744,131 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     // A hub from before #242 does not say: unknown, never "draining".
     rep.settle(&hub, 0, &Ok(json!({"ok": true})));
     assert_eq!(link().drain, None);
+}
+
+/// #418: the worker keeps the hub's version from the answer and shows it in
+/// `/status`, `atr status` and `atr doctor`; a mismatch is flagged.
+#[test]
+fn the_worker_keeps_the_hub_version_and_flags_a_mismatch() {
+    let d = tempfile::tempdir().unwrap();
+    let w = shared_with(
+        d.path(),
+        "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+    );
+    let cfg = w.config.read().unwrap().clone();
+    let link = || delivery(&cfg, &w.db).unwrap();
+    let doctor = || {
+        doctor_findings(&cfg, &w.db, Timestamp::now())
+            .into_iter()
+            .find(|f| f.0 == "hub version")
+    };
+    let own = crate::VERSION.split_whitespace().next().unwrap();
+    let (major, rest) = own.split_once('.').unwrap();
+    let newer = format!("{}.{rest} (abc1234)", major.parse::<u64>().unwrap() + 1);
+    let older = "0.0.1 (abc1234)";
+    let mut rep = Reporter::default();
+    let tgt = target(&cfg).unwrap();
+    rep.step(&w, &cfg, &tgt).unwrap();
+
+    // A hub from before the field: nothing known, no doctor line.
+    rep.settle(&w, 0, &Ok(json!({"ok": true})));
+    assert_eq!(link().hub_version, "");
+    assert!(doctor().is_none());
+    assert!(w.status_json()["hub_report"]["version_skew"].is_null());
+
+    // The hub runs the same release (another build): ok, no skew.
+    let same = format!("{own} (fff0000)");
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": same})));
+    assert_eq!(link().hub_version, same);
+    let f = doctor().unwrap();
+    assert!(f.1, "{f:?}");
+    assert_eq!(f.2, format!("this atr {own}, hub atr {own}"));
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["hub_version"], same.as_str());
+    assert!(st["hub_report"]["version_skew"].is_null());
+    assert!(
+        status_lines(&st)[0].ends_with(&format!("; hub atr {own}")),
+        "{:?}",
+        status_lines(&st)
+    );
+
+    // The hub is newer: this worker is behind.
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": newer})));
+    let f = doctor().unwrap();
+    assert!(!f.1, "{f:?}");
+    assert!(f.2.contains("is behind the hub"), "{f:?}");
+    let short = newer.split_whitespace().next().unwrap();
+    assert!(
+        f.3.as_deref()
+            .unwrap()
+            .contains(&format!("atr upgrade {short}")),
+        "{f:?}"
+    );
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["version_skew"], "behind");
+    assert!(
+        status_lines(&st)[0].ends_with(&format!("; hub atr {short} (this atr is behind)")),
+        "{:?}",
+        status_lines(&st)
+    );
+
+    // The hub is older: this worker is ahead, never told to go down.
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": older})));
+    let f = doctor().unwrap();
+    assert!(!f.1 && f.2.contains("is ahead of the hub"), "{f:?}");
+    assert!(
+        !f.3.as_deref().unwrap().contains("atr upgrade 0.0.1"),
+        "{f:?}"
+    );
+    assert_eq!(w.status_json()["hub_report"]["version_skew"], "ahead");
+
+    // Control characters from the hub do not reach a status line.
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "hub_version": "0.1.1\nforged"})),
+    );
+    assert_eq!(link().hub_version, "0.1.1?forged");
+
+    // A record written before the field still loads.
+    let old: Link = serde_json::from_str(r#"{"target": "t", "worker": "m1"}"#).unwrap();
+    assert_eq!(old.hub_version, "");
+}
+
+/// #418: on the hub, `atr status` names each worker's atr release and says
+/// when it is not the hub's.
+#[test]
+fn hub_status_names_each_worker_version_and_its_skew() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            version: "0.0.1 (abc1234)".into(),
+            interval_secs: 30,
+            ..Report::default()
+        },
+    );
+    let st = hub.status_json();
+    let lines = status_lines(&st).join("\n");
+    assert!(
+        lines.contains("m1 heartbeat ") && lines.contains("s ago, atr 0.0.1 (behind the hub)"),
+        "{lines}"
+    );
+    receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            version: crate::VERSION.into(),
+            interval_secs: 30,
+            ..Report::default()
+        },
+    );
+    let lines = status_lines(&hub.status_json()).join("\n");
+    let own = crate::VERSION.split_whitespace().next().unwrap();
+    assert!(lines.contains(&format!("s ago, atr {own}")), "{lines}");
+    assert!(!lines.contains("the hub)"), "{lines}");
 }
 
 /// Everything `f` logs on this thread, one line per event, `DEBUG` and up.
@@ -935,4 +1060,61 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
         "{logs}"
     );
     assert!(back[1].ends_with("sent 0 kept event(s)"), "{logs}");
+}
+
+/// #362: the `finish` of a proof lane carries its verdict to the hub's log;
+/// any other task and any other kind carries none, and an empty verdict is
+/// not sent at all (an older hub reads the same JSON as before).
+#[test]
+fn a_proof_lane_finish_carries_its_verdict() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    for k in ["nixer-app-7-ios", "nixer-app-7-android", "nixer-app-8"] {
+        s.db.upsert_task(k, "nixer-app", Some(7)).unwrap();
+    }
+    assert!(rep.step(&s, &cfg, &tgt).expect("boot").boot);
+    rep.settle(&s, 0, &Ok(Value::Null));
+
+    let text = [
+        (
+            "nixer-app-7-ios",
+            "Ran the suite.\n**VERDICT: NOT PROVEN** fixtures",
+        ),
+        ("nixer-app-7-android", "Ran the suite; all green."),
+        ("nixer-app-8", "VERDICT: PASS"),
+    ];
+    for (k, t) in text {
+        s.db.set_task_result(k, t, "", None).unwrap();
+        s.db.set_status(k, "waiting").unwrap();
+    }
+    let r = rep.step(&s, &cfg, &tgt).expect("finish events are due");
+    let got: Vec<(&str, &str, &str)> = r
+        .events
+        .iter()
+        .map(|e| (e.kind.as_str(), e.task.as_str(), e.verdict.as_str()))
+        .collect();
+    let want = |k: &str| got.iter().find(|g| g.1 == k).copied().unwrap();
+    assert_eq!(
+        want("nixer-app-7-ios"),
+        ("finish", "nixer-app-7-ios", "NOT PROVEN")
+    );
+    assert_eq!(
+        want("nixer-app-7-android"),
+        ("finish", "nixer-app-7-android", "none")
+    );
+    assert_eq!(want("nixer-app-8"), ("finish", "nixer-app-8", ""));
+    let json = serde_json::to_value(&r.events).unwrap();
+    let plain = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["task"] == "nixer-app-8")
+        .unwrap();
+    assert!(plain.get("verdict").is_none(), "{plain}");
+
+    // The hub takes it.
+    assert_eq!(receive(&s, r).code, 200);
 }

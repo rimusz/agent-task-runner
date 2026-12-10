@@ -65,6 +65,12 @@ headline_min_input = 40000
 # Untracked tool caches that never count as undelivered work in a pool slot.
 # slot_ignore_untracked = [".boost", ".boostgraph"]
 
+# A finished task holding a pool slot with undelivered work gives it up
+# after this long; the work is saved under refs/atr/leftover/... first.
+# "off" never releases one.
+# [worktree]
+# held_slot_release_after = "24h"
+
 [update]
 # GitHub repo used by `atr upgrade`.
 github_repo = "rimusz/agent-task-runner"
@@ -180,6 +186,8 @@ daily_summary = ""
 # Plain-dir ops workspace for `/add host` (created if missing).
 # `mini_dir` is still accepted as a deprecated alias.
 host_dir = "~/atr-ops"
+# A task started from a chat reports failures and check-only results back there.
+# report_back = false
 # Best-effort deny for Telegram-originated runs and host. Empty rules =
 # built-in defaults. wrapper (off) PATH-prepends git/rm/launchctl/sudo shims.
 # Not a guarantee — GitHub branch protection is the hard backstop.
@@ -206,9 +214,11 @@ host_dir = "~/atr-ops"
 # Free-text (not a /command) from an allowed chat. /help lists commands.
 [telegram.assistant]
 enabled = false
-# Empty = first available provider/model in order.
+# Empty (and no `providers` list) = Grok Build first, then the other providers in file order.
 provider = ""
 timeout = "10m"
+# A chat session idle longer than this starts fresh with a short summary. "0" = never by age.
+# session_max_idle = "1h"
 
 # Read-only web UI on the existing HTTP server (port from `listen`, default 7420).
 # Open http://<bind>:7420/ — no buttons, auto-refresh ~5s. Secrets are redacted.
@@ -255,11 +265,13 @@ bind = "127.0.0.1"
 # proof label: the issue is split into an iOS and an Android test run.
 # coding_labels = []              # the whole issue goes to one worker, coding slot
 # research_labels = []            # needs a free research slot
+# review_labels = []              # a read-only CLI review and agy review of a pull request
 # proof_labels = []
 # A label the hub adds when it hands the issue out. Empty = none.
 # proof_class_label = ""
 # coding_class_label = ""
 # research_class_label = ""
+# review_class_label = ""
 # [[repo]] names the hub watches. Empty = every enabled [[repo]] with a
 # GitHub slug.
 # repos = []
@@ -276,8 +288,8 @@ bind = "127.0.0.1"
 #
 # One block per machine that runs tasks.
 # [[worker]]
-# name = "mini"                   # letters, digits, - or _
-# label = "atr:mini"              # default atr:<name>
+# name = "mhost"                   # letters, digits, - or _
+# label = "atr:mhost"              # default atr:<name>
 # The address of that worker's /status. On the hub's own host this is the
 # worker service on loopback. No token.
 # status_url = "http://127.0.0.1:7420/status"
@@ -295,8 +307,13 @@ bind = "127.0.0.1"
 #
 # Keep a repo, or a kind of work, on named workers. No entry = every worker.
 # [hub.allowed_workers]
-# "owner/my-repo" = ["mini", "m1"]
-# coding = ["mini"]               # coding, proof or research
+# "owner/my-repo" = ["mhost", "m1"]
+# coding = ["mhost"]               # coding, proof, research or review
+#
+# Who gets the end-wake of a review (review_labels): the GitHub login that
+# opened the pull request -> its Tincan agent. Anyone else: notify_agent.
+# [hub.author_agents]
+# "my-bot" = "codex-win"
 #
 # What one task is expected to use, for the load check. Defaults shown.
 # [hub.cost.coding]
@@ -334,13 +351,13 @@ bind = "127.0.0.1"
 # in on a host that also runs the hub.
 # [hub_report]
 # hub_url = "http://127.0.0.1:7421"   # the hub's address; on another machine its https://...ts.net address
-# worker = "mini"                     # this machine's [[worker]] name in hub.toml
+# worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
 #
 # Take the provider lists and the repo list from the hub (see above).
 # [shared_config]
 # hub_url = "http://127.0.0.1:7421"
-# worker = "mini"                 # also take this machine's labels from the hub
+# worker = "mhost"                 # also take this machine's labels from the hub
 # poll_interval = "60s"
 # ---------------------------------------------------------------------------
 

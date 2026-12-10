@@ -18,10 +18,13 @@ pub(crate) struct Issue {
     pub(crate) body: Option<String>,
     #[serde(default)]
     pub(crate) labels: Vec<Label>,
+    /// Head commit of a pull request (`gh pr list`); empty for an issue.
+    #[serde(default, rename = "headRefOid")]
+    pub(crate) head: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Comment {
+pub struct Comment {
     pub(crate) id: i64,
     pub(crate) body: Option<String>,
     pub(crate) user: Option<User>,
@@ -246,6 +249,26 @@ async fn poll_repo(
         // anything else is the single task under the plain key, as before.
         for lane in crate::hub_config::lanes_for_issue(&watched, &labels) {
             let key = crate::hub_config::lane_task_key(&base, lane);
+            // A review lane (#356) carries its own label first, so
+            // `[labels."atr:review-cli"]` / `[labels."atr:review-agy"]` picks
+            // its provider. The pull request's own class labels and
+            // `provider:` / `model:` labels are left off: they choose the
+            // proof's or the coding's agent, not the reviewer, and a second
+            // class label would park the task.
+            let lane_label = lane
+                .filter(|l| crate::hub_config::is_review_lane(l))
+                .map(crate::hub_config::review_lane_task_label);
+            let labels: Vec<&str> = match lane_label.as_deref() {
+                Some(own) => std::iter::once(own)
+                    .chain(labels.iter().copied().filter(|l| {
+                        let low = l.trim().to_ascii_lowercase();
+                        !cfg.is_class_list_label(l)
+                            && !low.starts_with("provider:")
+                            && !low.starts_with("model:")
+                    }))
+                    .collect(),
+                None => labels.clone(),
+            };
             let existed = shared.db.get_task(&key)?.is_some();
             if !existed {
                 let mut body = format!(
@@ -294,6 +317,9 @@ async fn poll_repo(
                     return Err(e);
                 }
             }
+            if lane_label.is_some() {
+                rerun_review_on_new_head(shared, &key, issue.number, &issue.head, existed)?;
+            }
             if !labels.is_empty() {
                 let _ = shared.db.set_task_labels(&key, &labels.join(","));
             }
@@ -310,7 +336,9 @@ async fn poll_repo(
 
 /// Output for a GitHub intake task (#183).
 ///
-/// A lane-scoped proof task (`atr:<worker>:ios|android`) always replies.
+/// A lane-scoped proof task (`atr:<worker>:ios|android`) always replies. A
+/// review lane (`atr:<worker>:review-cli|review-agy`, #356) is `text`: the
+/// agent posts nothing, and atr posts its verdict as the review comment.
 /// Otherwise the first `[labels.<name>] output` on the issue wins; then a
 /// proof label (`[hub] proof_labels` / `proof_class_label`) keeps `reply`;
 /// then a coding label (`[github] coding_labels`, `[hub] coding_labels`,
@@ -323,6 +351,9 @@ pub(crate) fn intake_output_kind(
     lane: Option<&str>,
 ) -> &'static str {
     const REPLY: &str = "reply";
+    if lane.is_some_and(crate::hub_config::is_review_lane) {
+        return "text";
+    }
     if lane.is_some() {
         return REPLY;
     }
@@ -352,26 +383,121 @@ pub(crate) fn intake_output_kind(
     }
 }
 
+/// The output [`intake_output_kind`] gives a GitHub task's stored labels,
+/// when that output is not `reply` (#301). `None` for a task that did not
+/// come from a GitHub issue, a lane-scoped proof task (`<key>-ios` with an
+/// `atr:<worker>:ios` label), and a task whose labels give `reply`.
+pub(crate) fn labelled_output(
+    cfg: &crate::config::Config,
+    task: &crate::db::Task,
+) -> Option<&'static str> {
+    if task.source_kind != "github" || task.issue.is_none() || task.shadow {
+        return None;
+    }
+    let labels: Vec<&str> = task
+        .labels
+        .split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    let lane = crate::hub_config::LANES
+        .iter()
+        .chain(crate::hub_config::REVIEW_LANES.iter())
+        .copied()
+        .find(|lane| {
+            task.key.ends_with(&format!("-{lane}"))
+                && labels
+                    .iter()
+                    .any(|l| crate::hub_config::lane_of_label(l) == Some(*lane))
+        });
+    Some(intake_output_kind(cfg, &labels, lane)).filter(|out| *out != "reply")
+}
+
+/// GitHub tasks still open (not `done` or `cancelled`) whose labels say
+/// coding (`[github] coding_output`, default `pr`) while their stored output
+/// is `reply` (#301): tasks created before #299, when a comment follow-up
+/// reset the output. Such a task leaves its edits in the worktree. Each item
+/// is the task key and the output its labels give, sorted by key.
+pub fn coding_tasks_stored_as_reply(
+    cfg: &crate::config::Config,
+    tasks: &[crate::db::Task],
+) -> Vec<(String, &'static str)> {
+    let mut found: Vec<(String, &'static str)> = tasks
+        .iter()
+        .filter(|t| t.output_kind == "reply" && !t.check_only)
+        .filter(|t| !matches!(t.status.as_str(), "done" | "cancelled"))
+        .filter_map(|t| labelled_output(cfg, t).map(|out| (t.key.clone(), out)))
+        .collect();
+    // By key: the order of `list_tasks` follows `updated`, which ties.
+    found.sort();
+    found
+}
+
 /// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
 /// not return pull requests (gh 2.103+), so worker polling asks both and merges.
 fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
+    // A pull request's head: a review lane reruns on a new one (#356).
+    let fields = if kind == "pr" {
+        "number,title,body,labels,headRefOid"
+    } else {
+        "number,title,body,labels"
+    };
     [
-        kind,
-        "list",
-        "--repo",
-        repo,
-        "--label",
-        label,
-        "--state",
-        "open",
-        "--limit",
-        "50",
-        "--json",
-        "number,title,body,labels",
+        kind, "list", "--repo", repo, "--label", label, "--state", "open", "--limit", "50",
+        "--json", fields,
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect()
+}
+
+/// `meta` key prefix: the pull request head a review lane task was last
+/// asked to review.
+const REVIEW_HEAD_META: &str = "review_head:";
+
+/// A review lane (#356) reviews one head. While its label is on the pull
+/// request (the hub takes it off when the review is done), a new head gets
+/// one follow-up that reviews it again; the run resets the tree to that
+/// head. A new task, or one from before this note existed, only notes the
+/// head it starts at.
+fn rerun_review_on_new_head(
+    shared: &Shared,
+    key: &str,
+    number: i64,
+    head: &str,
+    existed: bool,
+) -> Result<()> {
+    let head = head.trim();
+    if head.is_empty() {
+        return Ok(());
+    }
+    let meta = format!("{REVIEW_HEAD_META}{key}");
+    let last = shared.db.meta_get(&meta)?;
+    if last.as_deref() == Some(head) {
+        return Ok(());
+    }
+    if existed && last.is_some() {
+        let short: String = head.chars().take(12).collect();
+        shared.submit(
+            key,
+            &format!(
+                "The pull request has a new head commit {short}. Your tree is reset to it. \
+                 Review the pull request again at that commit, from scratch, and end with the \
+                 VERDICT line as before."
+            ),
+            "github",
+            None,
+            Some(number),
+            false,
+            false,
+        )?;
+        tracing::info!(task = %key, head = %short, "review lane: new pull request head, reviewing again");
+    }
+    shared.db.meta_set(&meta, head)?;
+    Ok(())
 }
 
 /// Issues first, then PRs. Same number (shared GitHub number space) keeps
@@ -389,6 +515,9 @@ fn merge_issues(issues: Vec<Issue>, prs: Vec<Issue>) -> Vec<Issue> {
                 && pr.body.as_deref().is_some_and(|b| !b.is_empty())
             {
                 existing.body = pr.body;
+            }
+            if existing.head.is_empty() {
+                existing.head = pr.head;
             }
         } else {
             out.push(pr);
@@ -441,7 +570,7 @@ async fn list_issues(
     Ok(merge_issues(issues, prs))
 }
 
-pub(crate) fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
+pub fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Vec::new());
     }
@@ -451,6 +580,7 @@ pub(crate) fn parse_slurped_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     Ok(serde_json::from_slice::<Vec<Comment>>(bytes)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ingest_parsed_comments(
     shared: &Shared,
     key: &str,
@@ -488,8 +618,14 @@ pub(crate) fn ingest_parsed_comments(
         if body.trim().is_empty() {
             continue;
         }
-        // The hub's audit line is for people, not a follow-up for the agent.
-        if skip_atr_hub && body.trim_start().starts_with("atr-hub:") {
+        // The hub's audit line and atr's own review verdicts (#356) are for
+        // people, not a follow-up for the agent.
+        if skip_atr_hub
+            && (body.trim_start().starts_with("atr-hub:")
+                || body
+                    .trim_start()
+                    .starts_with(crate::review_lane::COMMENT_PREFIX))
+        {
             continue;
         }
         let text = format!("GitHub comment by {login}:\n{body}");
@@ -835,6 +971,90 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
     }
 
     #[tokio::test]
+    async fn review_lane_labels_make_read_only_text_tasks_with_their_own_label() {
+        let dir = tempfile::tempdir().unwrap();
+        lane_issue(
+            dir.path(),
+            r#"{"name":"atr:m1:review-cli"},{"name":"atr:m1:review-agy"},{"name":"atr:test"},{"name":"provider:claude"},{"name":"bug"}"#,
+        );
+        let extra = LANE_EXTRA.replace(
+            "atr:m1:android\"",
+            "atr:m1:android,atr:m1:review-cli,atr:m1:review-agy\"",
+        ) + "[labels.\"atr:test\"]\nproviders = [\"claude\"]\n[labels.\"atr:review-cli\"]\nproviders = [\"claude\"]\n";
+        let s = shared(dir.path(), &extra);
+        poll_once(&s).await.unwrap();
+        assert!(s.db.get_task("acme-5").unwrap().is_none());
+        for (key, own) in [
+            ("acme-5-review-cli", "atr:review-cli"),
+            ("acme-5-review-agy", "atr:review-agy"),
+        ] {
+            let t = s.db.get_task(key).unwrap().expect(key);
+            assert_eq!(t.output_kind, "text", "{key}");
+            let labels: Vec<&str> = t.labels.split(',').map(str::trim).collect();
+            assert_eq!(labels[0], own, "{key} {labels:?}: lane label first");
+            assert!(labels.contains(&"bug"), "{labels:?}");
+            // The proof's class label and a provider pin are not the reviewer's.
+            assert!(!labels.contains(&"atr:test"), "{labels:?}");
+            assert!(!labels.contains(&"provider:claude"), "{labels:?}");
+            let cfg = s.config.read().unwrap().clone();
+            assert!(cfg.class_labels_of(&t.labels).len() <= 1, "{labels:?}");
+            assert!(crate::slots::is_review_lane(&t), "{key}");
+            assert!(!crate::slots::is_proof_lane(&cfg, &t), "{key}");
+            assert_eq!(
+                crate::slots::classify(&cfg, &t),
+                crate::slots::TaskSlot::Research
+            );
+            let msgs = s.db.pending_messages(key).unwrap();
+            assert!(msgs[0].body.contains("VERDICT: PASS"), "{}", msgs[0].body);
+            assert!(msgs[0].body.contains("read-only"), "{}", msgs[0].body);
+        }
+        // A second poll keeps the lane label on the task.
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("acme-5-review-agy").unwrap().unwrap();
+        assert!(t.labels.starts_with("atr:review-agy"), "{}", t.labels);
+    }
+
+    #[tokio::test]
+    async fn a_review_lane_reviews_a_new_pull_request_head_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        let pr = |head: &str| {
+            std::fs::write(
+                fake.join("gh-prs.json"),
+                format!(
+                    r#"[{{"number":7,"title":"Fix","body":"b","headRefOid":"{head}","labels":[{{"name":"atr:m1:review-cli"}}]}}]"#
+                ),
+            )
+            .unwrap();
+        };
+        pr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let extra = LANE_EXTRA.replace("atr:m1:android\"", "atr:m1:android,atr:m1:review-cli\"");
+        let s = shared_with_pr_gh(dir.path(), &extra);
+        let key = "acme-7-review-cli";
+        let reruns = |s: &Shared| {
+            s.db.pending_messages(key)
+                .unwrap()
+                .iter()
+                .filter(|m| m.body.contains("new head commit"))
+                .count()
+        };
+        poll_once(&s).await.unwrap();
+        assert!(s.db.get_task(key).unwrap().is_some());
+        poll_once(&s).await.unwrap();
+        assert_eq!(reruns(&s), 0, "same head: no rerun");
+        pr("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        poll_once(&s).await.unwrap();
+        poll_once(&s).await.unwrap();
+        assert_eq!(reruns(&s), 1, "one rerun per new head");
+        let msgs = s.db.pending_messages(key).unwrap();
+        assert!(
+            msgs.iter().any(|m| m.body.contains("bbbbbbbbbbbb")),
+            "{msgs:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn hub_audit_comments_are_not_ingested_as_follow_ups() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("fake");
@@ -846,7 +1066,8 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
         .unwrap();
         std::fs::write(
             fake.join("gh-comments.json"),
-            r#"[{"id":98,"body":"atr-hub: assigned ios -> mini","user":{"login":"rimusz","type":"User"}},
+            r#"[{"id":98,"body":"atr-hub: assigned ios -> mhost","user":{"login":"rimusz","type":"User"}},
+                {"id":97,"body":"atr review (cli) abc: PASS\n\nNo findings.","user":{"login":"rimusz","type":"User"}},
                 {"id":99,"body":"real follow-up","user":{"login":"alice","type":"User"}}]"#,
         )
         .unwrap();
@@ -857,6 +1078,10 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
         assert!(
             !msgs.iter().any(|m| m.body.contains("atr-hub:")),
             "{msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.body.contains("atr review (")),
+            "a review verdict is not a follow-up: {msgs:?}"
         );
     }
 
@@ -1342,6 +1567,7 @@ output = "pull-request"
                     name: (*name).into(),
                 })
                 .collect(),
+            head: String::new(),
         }
     }
 
@@ -1369,7 +1595,10 @@ output = "pull-request"
         let pr_args = gh_labelled_list_args("pr", "o/r", "atr:m1:ios");
         assert!(issue_args.starts_with(&["issue".into(), "list".into()]));
         assert!(pr_args.starts_with(&["pr".into(), "list".into()]));
-        for args in [&issue_args, &pr_args] {
+        for (args, fields) in [
+            (&issue_args, "number,title,body,labels"),
+            (&pr_args, "number,title,body,labels,headRefOid"),
+        ] {
             assert_eq!(
                 &args[2..],
                 &[
@@ -1382,7 +1611,7 @@ output = "pull-request"
                     "--limit",
                     "50",
                     "--json",
-                    "number,title,body,labels",
+                    fields,
                 ]
             );
         }
