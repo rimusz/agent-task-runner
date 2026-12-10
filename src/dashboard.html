@@ -501,7 +501,8 @@ function paint(d) {
   const st = d.stats_today || {};
   const todayRows = d.today || [];
   const sumToday = k => todayRows.reduce((a, r) => a + (Number(r[k]) || 0), 0);
-  const tokIn = sumToday("input") + sumToday("cached") + sumToday("cache_write");
+  // Everything read, by each provider's rule (the server's `read`).
+  const tokIn = sumToday("read");
   const tokOut = sumToday("output");
   const costToday = todayRows.filter(r => r.cost_usd != null).reduce((a, r) => a + Number(r.cost_usd), 0);
   const hasCost = todayRows.some(r => r.cost_usd != null);
