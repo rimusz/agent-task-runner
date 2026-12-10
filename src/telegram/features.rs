@@ -61,7 +61,9 @@ pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
 /// shows (the last 24 hours, rolling), in the same `…sssZ` form as
 /// `runs.started` so the text comparison holds.
 pub(crate) fn window_since(now: jiff::Timestamp) -> String {
-    let span = crate::period::DEFAULT.span().expect("a fixed default window");
+    let span = crate::period::DEFAULT
+        .span()
+        .expect("a fixed default window");
     crate::rfc3339::millis(now - span)
 }
 
