@@ -300,6 +300,13 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
             thread_id: None,
         };
     }
+    // #402: a `/model` id belongs to the provider it was chosen for; a
+    // different `/assistant` pin drops it.
+    if chat_assistant_provider(shared, chat).as_deref() != Some(name) {
+        let _ = shared
+            .db
+            .meta_set(&super::model_cmd::chat_model_key(chat), "");
+    }
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
         return Outgoing {
             chat_id: chat,
@@ -318,6 +325,9 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
 }
 
 pub(super) fn clear_assistant_pin(shared: &Shared, chat: i64) -> Outgoing {
+    let _ = shared
+        .db
+        .meta_set(&super::model_cmd::chat_model_key(chat), "");
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), "") {
         return Outgoing {
             chat_id: chat,

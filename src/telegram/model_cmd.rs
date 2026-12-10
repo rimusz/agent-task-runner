@@ -210,7 +210,7 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
                         return reply(chat, e);
                     }
                     let mut text = format!(
-                        "chat now uses {provider}{} from the next turn (a new model starts a fresh session with a short summary).\n{}",
+                        "chat now uses {provider}{} from the next turn (switching between two named models starts a fresh session).\n{}",
                         model.map(|m| format!(" / {m}")).unwrap_or_default(),
                         settings_text(shared, chat)
                     );
