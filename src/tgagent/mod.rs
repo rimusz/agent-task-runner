@@ -91,7 +91,8 @@ fn seed_personality(cfg: &Config) -> String {
 
 /// Stable instructions (name + persona + routing). Not placed after
 /// `prompt::VARIABLE_MARKER`, so the prompt-cache prefix stays put while
-/// memory and live status change.
+/// the chat log and live status change (stable memory and the shared brain
+/// come from [`stable_context`] and move it only when they change).
 pub fn stable_instructions(cfg: &Config) -> String {
     let name = &cfg.telegram.agent.name;
     let persona = personality_text(cfg);
@@ -214,8 +215,9 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
     format!("## Who you are talking to\n{who}, on {place}.\n")
 }
 
-/// Who wrote, memory, shared brain, then live status. All belong after
-/// `VARIABLE_MARKER`.
+/// Who wrote, the recent memory log, then live status. All belong after
+/// `VARIABLE_MARKER`; stable memory and the shared brain are in
+/// [`stable_context`].
 pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     let cfg = shared.config.read().unwrap().clone();
     if !cfg.telegram.agent.enabled {
