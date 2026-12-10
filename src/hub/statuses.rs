@@ -169,7 +169,9 @@ impl Hub<'_> {
         if !self.statuses_on() || sha.is_empty() {
             return;
         }
-        let description: String = description.chars().take(140).collect();
+        // Worker names are often host names, and statuses are public (#408).
+        let workers: Vec<String> = self.cfg.workers.iter().map(|w| w.name.clone()).collect();
+        let description = crate::public_text::public_line(description, &workers, 140);
         let sig = format!("{sha} {context} {state} {description}");
         // Only a repeat of the last status of this context on this commit is
         // skipped: `pending` after an `error` (a new claim) is written again.
@@ -239,7 +241,8 @@ impl Hub<'_> {
         }
     }
 
-    /// `pending` on the head of every lane a claim just handed out.
+    /// `pending` on the head of every lane a claim just handed out. The
+    /// worker is not named: commit statuses are public (#408).
     pub(super) fn status_pending(&self, lanes: &[HubLane]) {
         for l in lanes {
             let what = if crate::hub_config::is_review_lane(&l.lane) {
@@ -247,12 +250,7 @@ impl Hub<'_> {
             } else {
                 "proof lane"
             };
-            self.put_status(
-                l,
-                &l.head_sha,
-                "pending",
-                &format!("{what} on {}", l.worker),
-            );
+            self.put_status(l, &l.head_sha, "pending", &format!("{what} on a worker"));
         }
     }
 
@@ -288,7 +286,7 @@ impl Hub<'_> {
 
     /// After failure handling: a lane that is now finally failed gets its
     /// `error` (or a proof's `failure`). A lane that was retried or moved is
-    /// `pending` again, naming the worker it is on now.
+    /// `pending` again (written anew only after an `error`).
     pub(super) fn status_after_failure(&self, repo: &str, issue: i64, lane: &str) {
         if !self.statuses_on() || context_of(&self.cfg.hub.review_status_prefix, lane).is_none() {
             return;

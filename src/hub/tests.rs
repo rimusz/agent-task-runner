@@ -4470,3 +4470,16 @@ fn both_gaps_joins_two_missing_lane_labels() {
         "does not watch atr:m1:ios on o/r"
     );
 }
+
+#[test]
+fn a_status_description_is_scrubbed_before_its_140_character_cut() {
+    // #408: the cut lands inside a tailnet name; the name is scrubbed first.
+    let tail = ["tail", "9q8w"].concat();
+    let name = format!("host-q.{tail}.ts.net");
+    let kept = "host-q.".len() + tail.len();
+    let description = format!("{}{name} more", "x".repeat(140 - kept));
+    let args = super::io::gh_status_args("o/r", "abc", "atr/ios", "pending", &description);
+    let d = args.iter().find(|a| a.starts_with("description=")).unwrap();
+    assert!(!d.contains(&tail), "{d}");
+    assert!(d.chars().count() <= "description=".len() + 140, "{d}");
+}
