@@ -479,6 +479,25 @@ Never on start, never mid-retry, and never for an issue or pull request that Git
 
 When the cycle ends (every lane passed, or a lane has finally failed) the hub removes the class label in one `gh issue edit` if that label is also an intake label, so a leftover `atr:test` or `atr:code` cannot start another claim. A class label that is not an intake label is left in place. A new claim of the same issue (Nixer re-applies an intake label after that removal) starts a new cycle and may wake again. The removal is recorded in `hub_notes` so a restart does not edit twice; the same table dedupes the multi-class comment. A 0.1.66 database ignores that table.
 
+## Needs attention: sent back to the repo owner
+
+A task that ends `needs_attention` (nothing delivered, an unpushed commit, a check-only run that changed files, no changes made, …) usually needs the agent that owns the repo, not a person. Set the owner per repo (#424):
+
+```toml
+[[repo]]
+name = "app"
+github = "example/app-repo"
+owner = "app-bot"            # one Tincan agent name; empty = off
+
+[notify]
+human_classes = []           # classes that stay with a person; empty by default
+```
+
+- **Who hears about it.** The owner gets one `[notify.tincan]` message per `needs_attention` event, on the same path as other task pings, with `owner=` and `class=` added to the usual task, repo, issue/PR and branch/SHA fields. A class listed in `human_classes` keeps the usual route (task owner, `[labels.*] notify_agent`, `default_agent`). Classes: `tests_modified`, `cap_exhausted`, `verify_failed`, `review`, `no_op`, `check_only_modified`, `nothing_delivered`, `other`.
+- **What the dashboard says.** The row reads `sent back to <owner>: <why>`. It is not counted as stuck, adds no "asked for you" line and does not make the headline "Needs attention"; the summary ends with `sent back to <owner> (N)` (`overall.sent_back` in `/hub.json`). The Telegram card reads `↩️ <key> sent back to <owner>: <what happened> (try N/M)` with no ✋.
+- **How the owner resolves it.** With the existing commands on the machine that ran it: `atr retry <key>` (run again), `atr cancel <key>` (stop it), or comment on the issue / re-label it for a new cycle. A task that is retried or cancelled is no longer `needs_attention`, so it leaves the count.
+- **Without the keys** nothing changes: no owner means the usual route and the usual wording.
+
 ## Config
 
 ```toml
