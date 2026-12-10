@@ -2835,7 +2835,11 @@ fn service_android_probe(
         return None;
     }
     let shadow = pair.home.join(".config/atr/shadow.env");
-    if read_shadow_env_var(&shadow, "PATH").is_some() {
+    // The launcher may set PATH or the SDK vars from either file; atr cannot
+    // tell what the shell makes of serve-env.sh, so it does not guess.
+    if read_shadow_env_var(&shadow, "PATH").is_some()
+        || pair.home.join(".config/atr/serve-env.sh").exists()
+    {
         return None;
     }
     let home = pair.home.display().to_string();
@@ -3725,6 +3729,12 @@ mod tests {
             std::fs::write(&shadow, "PATH=\"$HOME/tools:$PATH\"\n").unwrap();
             assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
             std::fs::remove_file(&shadow).unwrap();
+            // The same for the launcher's host file serve-env.sh.
+            let host_env = home.path().join(".config/atr/serve-env.sh");
+            std::fs::write(&host_env, "PATH=\"$HOME/tools:$PATH\"\n").unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 1);
+            std::fs::remove_file(&host_env).unwrap();
+            assert_eq!(lines(&mobile, &probe(BARE, Some(&own))).len(), 2);
 
             // A hub runs no tasks: its service file is not looked at.
             std::fs::remove_file(&file).unwrap();
