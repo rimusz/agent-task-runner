@@ -300,6 +300,7 @@ github = "{REPO}"
 label = "atr:hub-host"
 [hub]
 enabled = true
+notify_agent = "app-team"
 intake_labels = ["atr:code"]
 coding_labels = ["atr:code"]
 poll_interval = "5s"
@@ -515,6 +516,7 @@ github = "{REPO}"
 label = "atr:hub-host"
 [hub]
 enabled = true
+notify_agent = "app-team"
 intake_labels = ["atr:code"]
 coding_labels = ["atr:code"]
 poll_interval = "5s"

@@ -492,6 +492,17 @@ impl Config {
         })
     }
 
+    /// Whether a checkout is an app repo for proof lanes: its folder name, or
+    /// the GitHub slug or name of the `[[repo]]` at that path, is in
+    /// `[proof] app_repos`. A checkout folder named differently from the repo
+    /// (`/srv/mobile` for `acme/my-app`) still counts through its entry.
+    pub fn is_app_checkout(&self, path: &str) -> bool {
+        self.proof.is_app_repo(path)
+            || self.repo_for_path(Path::new(path)).is_some_and(|e| {
+                self.proof.is_app_repo(&e.github) || self.proof.is_app_repo(&e.name)
+            })
+    }
+
     pub fn repo_for_path(&self, path: &Path) -> Option<RepoEntry> {
         self.effective_repos()
             .into_iter()

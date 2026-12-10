@@ -334,9 +334,9 @@ fn parse_status_args_treats_group_names_not_as_repo() {
     assert!(idle.full);
     assert_eq!(idle.filter, status::GroupFilter::from_name("idle").unwrap());
     assert_eq!(idle.filter, status::GroupFilter::from_name("done").unwrap());
-    let repo = parse_status_args(&["nixer"]);
+    let repo = parse_status_args(&["app-team"]);
     assert!(repo.full);
-    assert_eq!(repo.repo.as_deref(), Some("nixer"));
+    assert_eq!(repo.repo.as_deref(), Some("app-team"));
     assert!(repo.scope == crate::telegram::format::TgStatusScope::recent());
     // #403: every fixed window is a window, not a repo name.
     let week = parse_status_args(&["7d", "app"]);
@@ -344,10 +344,10 @@ fn parse_status_args_treats_group_names_not_as_repo() {
         week.scope == crate::telegram::format::TgStatusScope::Window(crate::period::Choice::Days7)
     );
     assert_eq!(week.repo.as_deref(), Some("app"));
-    let both = parse_status_args(&["failed", "nixer"]);
+    let both = parse_status_args(&["failed", "app-team"]);
     assert!(both.full);
     assert!(both.filter.failing && !both.filter.done);
-    assert_eq!(both.repo.as_deref(), Some("nixer"));
+    assert_eq!(both.repo.as_deref(), Some("app-team"));
 }
 
 #[test]
@@ -356,9 +356,9 @@ fn format_status_is_readable_on_phone() {
         "repos": [
             {"name": "scratch", "enabled": true, "github": "", "label": ""},
             {
-                "name": "nixer",
+                "name": "app-team",
                 "enabled": true,
-                "github": "OtherOrg/nixer-app",
+                "github": "OtherOrg/app-repo",
                 "label": "for:annie"
             },
         ],
@@ -2264,7 +2264,7 @@ fn slow_commands_are_doctor_label_and_diag() {
         &json!({"message":{"text":"/doctor@atrbot"}})
     ));
     assert!(update_is_slow(
-        &json!({"message":{"text":"/label nixer-app 345 atr:test"}})
+        &json!({"message":{"text":"/label app-repo 345 atr:test"}})
     ));
     assert!(update_is_slow(&json!({"callback_query":{"data":"doctor"}})));
     // Typed /diag runs atr (up to a minute): off the poll thread too.

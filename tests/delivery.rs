@@ -274,7 +274,7 @@ async fn a_pushed_commit_without_a_pull_request_passes() {
 
 /// A task that only replies keeps its edits in the worktree and rests as
 /// `waiting`, as documented. The worker says what it left there, and a hub
-/// does not read that coding lane as passed: the state of nixer-app#381.
+/// does not read that coding lane as passed: the state of app-repo#381.
 #[tokio::test]
 async fn a_reply_task_says_what_it_left_and_its_coding_lane_is_not_passed() {
     let h = harness().await;

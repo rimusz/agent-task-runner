@@ -33,8 +33,14 @@ fn default_status_poll() -> String {
     "2m".into()
 }
 
+/// No default agent: a hub without `notify_agent` sends no end-wake (and
+/// `atr doctor` says so).
 fn default_notify_agent() -> String {
-    "nixer".into()
+    String::new()
+}
+
+fn default_review_status_prefix() -> String {
+    "atr".into()
 }
 
 /// `[hub]`.
@@ -42,7 +48,7 @@ fn default_notify_agent() -> String {
 pub struct RawHub {
     #[serde(default)]
     pub enabled: bool,
-    /// Labels Nixer sets to ask for work. Default `["atr:go"]`.
+    /// Labels the app team sets to ask for work. Default `["atr:go"]`.
     #[serde(default = "default_intake_labels")]
     pub intake_labels: Vec<String>,
     /// Intake labels whose issues are split into iOS/Android lanes.
@@ -91,9 +97,14 @@ pub struct RawHub {
     /// Retry (local worker) or move (remote worker) a failed lane once.
     #[serde(default = "default_true")]
     pub retry_once: bool,
-    /// The Tincan agent that gets the one end-wake per issue.
+    /// The Tincan agent that gets the one end-wake per issue. Empty = no
+    /// end-wake.
     #[serde(default = "default_notify_agent")]
     pub notify_agent: String,
+    /// Owner part of the review lanes' commit status contexts:
+    /// `<prefix>/review-cli`, `<prefix>/review-agy`. Default `atr`.
+    #[serde(default = "default_review_status_prefix")]
+    pub review_status_prefix: String,
     /// Reserved and unused. Workers push their reports over HTTP
     /// (`[hub_report]`, `src/hub_report.rs`), not over Tincan.
     #[serde(default)]
@@ -328,6 +339,7 @@ impl Default for RawHub {
             status_poll_interval: default_status_poll(),
             retry_once: true,
             notify_agent: default_notify_agent(),
+            review_status_prefix: default_review_status_prefix(),
             listen_agent: String::new(),
             audit_comment: false,
             ack_timeout: default_ack_timeout(),
@@ -401,6 +413,8 @@ pub struct HubConfig {
     pub review_labels: Vec<String>,
     /// Class label added when claiming a review. Empty = off.
     pub review_class_label: String,
+    /// `<prefix>/review-cli` and `<prefix>/review-agy` status contexts.
+    pub review_status_prefix: String,
     /// Lowercase GitHub login -> Tincan agent for a review's end-wake.
     pub author_agents: BTreeMap<String, String>,
     pub repos: Vec<String>,
@@ -446,6 +460,7 @@ impl Default for HubConfig {
             status_poll_interval: Duration::from_secs(120),
             retry_once: true,
             notify_agent: default_notify_agent(),
+            review_status_prefix: default_review_status_prefix(),
             listen_agent: String::new(),
             audit_comment: false,
             ack_timeout: Duration::from_secs(180),
@@ -718,7 +733,7 @@ pub fn is_review_lane(lane: &str) -> bool {
     REVIEW_LANES.contains(&lane)
 }
 
-/// The review lane a task key ends with (`nixer-app-5-review-cli`).
+/// The review lane a task key ends with (`app-repo-5-review-cli`).
 pub fn review_lane_of_key(key: &str) -> Option<&'static str> {
     REVIEW_LANES
         .iter()
@@ -871,6 +886,18 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     let coding_class = raw.coding_class_label.trim().to_string();
     let research_class = raw.research_class_label.trim().to_string();
     let review_class = raw.review_class_label.trim().to_string();
+    let review_status_prefix = match raw.review_status_prefix.trim() {
+        "" => default_review_status_prefix(),
+        p if p
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) =>
+        {
+            p.to_string()
+        }
+        p => bail!(
+            "[hub] review_status_prefix {p:?} may hold only letters, digits, '.', '_' and '-'"
+        ),
+    };
     let mut author_agents = BTreeMap::new();
     for (login, agent) in &raw.author_agents {
         let login = login.trim().to_ascii_lowercase();
@@ -953,6 +980,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         research_class_label: research_class,
         review_labels: review,
         review_class_label: review_class,
+        review_status_prefix,
         author_agents,
         repos: raw
             .repos
@@ -1156,17 +1184,17 @@ cli = "/bin/true"
         assert_eq!(lane_of_label("atr:m1:Review-AGY"), Some("review-agy"));
         assert_eq!(lane_of_label("atr:review-cli"), None);
         assert_eq!(
-            review_lane_of_key("nixer-app-5-review-agy"),
+            review_lane_of_key("app-repo-5-review-agy"),
             Some("review-agy")
         );
         assert_eq!(review_lane_of_key("review-agy"), None);
         assert_eq!(
-            review_lane_of_task("nixer-app-5-review-cli", "atr:review-cli,atr:test"),
+            review_lane_of_task("app-repo-5-review-cli", "atr:review-cli,atr:test"),
             Some("review-cli")
         );
         // The key alone is not enough: the worker put the lane label on it.
         assert_eq!(
-            review_lane_of_task("nixer-app-5-review-cli", "atr:test"),
+            review_lane_of_task("app-repo-5-review-cli", "atr:test"),
             None
         );
         assert_eq!(review_lane_short("review-cli"), "cli");
@@ -1189,8 +1217,11 @@ cli = "/bin/true"
         assert_eq!(lane_of_label("atr:m1:other"), None);
         assert_eq!(lane_of_label("for:atr"), None);
         assert_eq!(lane_of_label("foo:m1:ios"), None);
-        assert_eq!(lane_task_key("nixer-337", Some("ios")), "nixer-337-ios");
-        assert_eq!(lane_task_key("nixer-337", None), "nixer-337");
+        assert_eq!(
+            lane_task_key("app-team-337", Some("ios")),
+            "app-team-337-ios"
+        );
+        assert_eq!(lane_task_key("app-team-337", None), "app-team-337");
         let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let watched = w(&["atr:m1", "atr:m1:ios", "atr:m1:android"]);
         assert_eq!(lanes_for_issue(&watched, &["atr:m1"]), vec![None]);
@@ -1224,7 +1255,8 @@ cli = "/bin/true"
         assert_eq!(c.hub.poll_interval, Duration::from_secs(60));
         assert_eq!(c.hub.status_poll_interval, Duration::from_secs(120));
         assert!(c.hub.retry_once);
-        assert_eq!(c.hub.notify_agent, "nixer");
+        assert_eq!(c.hub.notify_agent, "");
+        assert_eq!(c.hub.review_status_prefix, "atr");
         assert!(c.host.runner_lock_path.as_os_str().is_empty());
         assert_eq!(c.hub.kind_of("atr:go"), IntakeKind::Proof);
     }
@@ -1352,9 +1384,9 @@ daytime_only = true
 
     const FLEET: &str = r#"
 [[repo]]
-name = "nixer-app"
-path = "/tmp/nixer-app"
-github = "ExampleOrg/nixer-app"
+name = "app-repo"
+path = "/tmp/app-repo"
+github = "ExampleOrg/app-repo"
 label = "atr:mhost,atr:mhost:ios,atr:mhost:android,atr:go"
 [[repo]]
 name = "atr"
@@ -1384,7 +1416,7 @@ coding_labels = ["atr:code"]
     #[test]
     fn allowed_workers_take_repo_names_and_slugs() {
         let c = cfg(&format!(
-            "{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\n\"ExampleOrg/nixer-app\" = [\"mhost\", \"m1\"]\ncoding = [\"rhost\", \"m1\"]\n"
+            "{BASE}{FLEET}repos = [\"app-repo\", \"atr\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\n\"ExampleOrg/app-repo\" = [\"mhost\", \"m1\"]\ncoding = [\"rhost\", \"m1\"]\n"
         ))
         .unwrap();
         // The `[[repo]]` name is re-keyed to the slug the hub looks up.
@@ -1393,12 +1425,12 @@ coding_labels = ["atr:code"]
             Some(vec!["rhost".to_string()])
         );
         assert_eq!(
-            c.hub.allowed_for("ExampleOrg/nixer-app", "proof"),
+            c.hub.allowed_for("ExampleOrg/app-repo", "proof"),
             Some(vec!["mhost".to_string(), "m1".to_string()])
         );
         // Repo and class lists combine: both must allow.
         assert_eq!(
-            c.hub.allowed_for("exampleorg/nixer-app", "coding"),
+            c.hub.allowed_for("exampleorg/app-repo", "coding"),
             Some(vec!["m1".to_string()])
         );
         assert!(c.hub_allowed_problems().is_empty());
@@ -1410,7 +1442,7 @@ coding_labels = ["atr:code"]
                     vec!["rhost".to_string(), "m1".to_string()]
                 ),
                 (
-                    "ExampleOrg/nixer-app".to_string(),
+                    "ExampleOrg/app-repo".to_string(),
                     vec!["mhost".to_string(), "m1".to_string()]
                 ),
                 (
@@ -1433,14 +1465,14 @@ coding_labels = ["atr:code"]
     #[test]
     fn allowed_workers_problems_name_what_cannot_work() {
         let c = cfg(&format!(
-            "{BASE}{FLEET}repos = [\"nixer-app\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\nnixerapp = [\"mhost\"]\nnixer-app = [\"mhost\", \"m2\"]\nresearch = []\n"
+            "{BASE}{FLEET}repos = [\"app-repo\"]\n[hub.allowed_workers]\natr = [\"rhost\"]\napprepo = [\"mhost\"]\napp-repo = [\"mhost\", \"m2\"]\nresearch = []\n"
         ))
         .unwrap();
         let p = c.hub_allowed_problems();
         // A typo in the key still loads, but is reported: it leaves the repo open.
         assert!(
             p.iter()
-                .any(|l| l.contains("\"nixerapp\"") && l.contains("ignored")),
+                .any(|l| l.contains("\"apprepo\"") && l.contains("ignored")),
             "{p:?}"
         );
         // The #216 live state: a list for a repo the hub does not route.
@@ -1468,11 +1500,11 @@ coding_labels = ["atr:code"]
 
     #[test]
     fn the_local_poller_leaves_hub_intake_labels_of_a_hub_routed_repo_alone() {
-        let c = cfg(&format!("{BASE}{FLEET}repos = [\"nixer-app\", \"atr\"]\n")).unwrap();
+        let c = cfg(&format!("{BASE}{FLEET}repos = [\"app-repo\", \"atr\"]\n")).unwrap();
         let repo = |n: &str| c.repo_by_name(n).unwrap();
         // Hub-routed: only this host's worker labels are polled.
         assert_eq!(
-            c.poll_labels(&repo("nixer-app")),
+            c.poll_labels(&repo("app-repo")),
             vec!["atr:mhost", "atr:mhost:ios", "atr:mhost:android"]
         );
         // The hub host's direct `atr:code` poll of the atr repo is off once the
@@ -1485,7 +1517,7 @@ coding_labels = ["atr:code"]
         let mut off = c.clone();
         off.hub.enabled = false;
         assert_eq!(off.poll_labels(&repo("atr")), vec!["atr:code"]);
-        assert_eq!(off.poll_labels(&repo("nixer-app")).len(), 4);
+        assert_eq!(off.poll_labels(&repo("app-repo")).len(), 4);
     }
 
     #[test]

@@ -589,7 +589,7 @@ mod tests {
     fn a_review_lane_is_research_even_on_a_pull_request_labelled_for_proof() {
         let cfg = cfg();
         let t = Task {
-            key: "nixer-app-5-review-agy".into(),
+            key: "app-repo-5-review-agy".into(),
             labels: "atr:review-agy,atr:test".into(),
             output_kind: "text".into(),
             ..Task::default()
