@@ -98,6 +98,10 @@ pub(super) fn notify_run(
         // #424 (a cap park too): the views that read this task later name the same class.
         notify::record_class(&shared.db, &snap.key, body);
     }
+    // #424: left to the hub: no card, no Slack thread report either.
+    if notify::left_to_hub(cfg, event, body, Some(&snap)) {
+        return;
+    }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
     notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
     crate::telegram::report_back(shared, cfg, event, &card, &snap);

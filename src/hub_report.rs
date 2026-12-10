@@ -8,8 +8,10 @@
 //! waiting for `[hub] status_poll_interval`.
 //!
 //! A report is a doorbell, not a verdict: lane outcomes still come only from
-//! the worker's `/status`. So a forged report can make the hub poll early and
-//! show a wrong heartbeat age, and nothing else; no token crosses hosts and
+//! the worker's `/status`. So a forged report can make the hub poll early,
+//! show a wrong heartbeat age and, for a needs_attention left to the hub
+//! (#424), send one line of its text to an agent the hub's own config already
+//! names as a `[[repo]] owner`, and nothing else; no token crosses hosts and
 //! the hub gains no write path to a worker.
 //!
 //! A single process that is both hub and worker (`local = true`) delivers the
@@ -284,10 +286,15 @@ const MAX_NOTE_BYTES: usize = 300;
 /// owner has it (#424): the same test [`crate::notify::left_to_hub`] used to
 /// keep this worker quiet, so what the worker did not send, the hub sends.
 pub fn sent_back(cfg: &Config, db: &crate::db::Db, task: &crate::db::Task, e: &mut TaskEvent) {
+    // A shadow task is silent everywhere, here too.
+    if task.shadow {
+        return;
+    }
     let Some(owner) = crate::notify::task_sent_back_to(cfg, db, task) else {
         return;
     };
-    let note = crate::tincan::sent_back_note(cfg, task, &owner);
+    let class = crate::notify::task_class(db, task);
+    let note = crate::tincan::sent_back_note(cfg, task, &owner, &class);
     e.note = crate::util::truncate_utf8(&note, MAX_NOTE_BYTES).to_string();
     e.owner = owner;
 }
@@ -297,10 +304,29 @@ pub fn sent_back(cfg: &Config, db: &crate::db::Db, task: &crate::db::Task, e: &m
 static SENT_BACK_SEEN: std::sync::Mutex<Vec<(String, String, String)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Who the hub sends a worker's needs_attention to (#424): its own `[[repo]]
+/// owner` of the task's repo, else the worker's `owner` when the hub's config
+/// names that agent as the owner of some repo. `None`: not sent.
+fn hub_owner(cfg: &Config, repo: &str, task: &str, theirs: &str) -> Option<String> {
+    let repo = (!repo.is_empty()).then_some(repo);
+    if let Some(o) = cfg.repo_owner_for(repo, task) {
+        return Some(o);
+    }
+    let theirs = crate::tincan::validate_agent("owner", theirs).ok()?;
+    cfg.effective_repos()
+        .iter()
+        .any(|r| !r.owner.is_empty() && r.owner == theirs)
+        .then_some(theirs)
+}
+
 /// The hub's half of [`crate::notify::left_to_hub`] (#424): send each
 /// `needs_attention` event a worker left to the hub to the repo owner, once,
-/// over `[notify.tincan]`. The hub's own `[[repo]] owner` wins; else the
-/// worker's. A `local = true` worker notified in process and is skipped.
+/// over `[notify.tincan]`. The hub decides who: its own `[[repo]] owner` of
+/// the task's repo (by the worker's path, else the `<name>-` prefix of the
+/// key). The worker's `owner` is taken only when it is an owner the hub's own
+/// config names, so a report (which carries no token) can never aim the
+/// hub's Tincan at any other agent. A `local = true` worker notified in
+/// process and is skipped.
 fn send_back(cfg: &Config, worker: &crate::hub_config::WorkerEntry, events: &[&TaskEvent]) {
     if worker.local {
         return;
@@ -310,21 +336,22 @@ fn send_back(cfg: &Config, worker: &crate::hub_config::WorkerEntry, events: &[&T
         .filter(|e| e.status == "needs_attention" && !e.owner.trim().is_empty())
     {
         let task = clean(&e.task);
-        let owner = cfg.repo_owner(&e.repo).or_else(|| {
-            crate::tincan::validate_agent("owner", &clean(&e.owner))
-                .ok()
-                .filter(|a| !a.is_empty())
-        });
+        let owner = hub_owner(cfg, &clean(&e.repo), &task, &clean(&e.owner));
         let Some(owner) = owner else {
+            tracing::warn!(
+                worker = %worker.name,
+                task = %task,
+                "hub: needs_attention left to the hub, but no [[repo]] owner here names it; not sent"
+            );
             continue;
         };
+        let id = (worker.name.clone(), task.clone(), clean(&e.at));
         {
             let mut seen = crate::util::lock_or_recover(&SENT_BACK_SEEN);
-            let id = (worker.name.clone(), task.clone(), clean(&e.at));
             if seen.contains(&id) {
                 continue;
             }
-            seen.push(id);
+            seen.push(id.clone());
             if seen.len() > 256 {
                 seen.remove(0);
             }
@@ -347,6 +374,9 @@ fn send_back(cfg: &Config, worker: &crate::hub_config::WorkerEntry, events: &[&T
         std::thread::spawn(move || {
             let urgent = cfg.notify.tincan.urgent;
             if let Err(e) = crate::tincan::send_message(&cfg, &owner, &msg, urgent) {
+                // Not sent: the same event, if a report brings it again (an
+                // answer the worker did not get), is tried again.
+                crate::util::lock_or_recover(&SENT_BACK_SEEN).retain(|x| x != &id);
                 tracing::warn!(owner = %owner, "hub: needs_attention for the repo owner not sent: {e:#}");
             }
         });

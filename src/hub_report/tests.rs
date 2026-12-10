@@ -1153,8 +1153,10 @@ github = "example/other-repo"
     let tgt = target(&cfg).unwrap();
     assert!(matches!(tgt, Target::Http { .. }));
     let repo = app.display().to_string();
-    worker.db.upsert_task("app-1", &repo, Some(1)).unwrap();
-    worker.db.upsert_task("app-2", &repo, Some(2)).unwrap();
+    for (k, n) in [("app-1", 1), ("app-2", 2), ("app-3", 3), ("app-4", 4)] {
+        worker.db.upsert_task(k, &repo, Some(n)).unwrap();
+    }
+    worker.db.mark_shadow("app-4").unwrap();
     let mut rep = Reporter::default();
     rep.step(&worker, &cfg, &tgt).expect("boot report");
     rep.settle(&worker, 0, &Ok(Value::Null));
@@ -1169,8 +1171,22 @@ github = "example/other-repo"
         "app-2",
         "needs_attention app-2 (tests_modified)",
     );
+    // `review`: the result keeps the model's text, the class is in the notify.
+    worker
+        .db
+        .set_task_result("app-3", "Summary of the change.", "", None)
+        .unwrap();
+    worker.db.set_status("app-3", "needs_attention").unwrap();
+    crate::notify::record_class(&worker.db, "app-3", "needs_attention app-3 (review)");
+    worker.db.set_task_result("app-4", body, "", None).unwrap();
+    worker.db.set_status("app-4", "needs_attention").unwrap();
+    crate::notify::record_class(&worker.db, "app-4", body);
     let t1 = worker.db.get_task("app-1").unwrap().unwrap();
     let t2 = worker.db.get_task("app-2").unwrap().unwrap();
+    let t4 = worker.db.get_task("app-4").unwrap().unwrap();
+    // A shadow task stays silent: not left to the hub, no owner in the report.
+    assert!(t4.shadow);
+    assert!(!left_to_hub(&cfg, Event::NeedsAttention, body, Some(&t4)));
     assert!(left_to_hub(&cfg, Event::NeedsAttention, body, Some(&t1)));
     assert!(!left_to_hub(&cfg, Event::Failed, body, Some(&t1)));
     // A wall-clock cap that parks the task takes the same decision.
@@ -1216,6 +1232,17 @@ github = "example/other-repo"
     );
     let e2 = ev("app-2");
     assert!(e2.owner.is_empty() && e2.note.is_empty(), "{e2:?}");
+    let e3 = ev("app-3");
+    assert_eq!(e3.owner, "app-bot");
+    assert!(
+        e3.note
+            .starts_with("app-3 sent back to app-bot: Summary of the change."),
+        "{}",
+        e3.note
+    );
+    assert!(e3.note.contains("class=review "), "{}", e3.note);
+    let e4 = ev("app-4");
+    assert!(e4.owner.is_empty() && e4.note.is_empty(), "{e4:?}");
 
     // The hub: a fake tincan records what it was asked to send.
     let hd = d.path().join("hub");
@@ -1230,31 +1257,54 @@ github = "example/other-repo"
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // The hub decides: its own owner of `app` (found by the key, as the
+    // checkout paths differ), not the worker's. An agent the hub's config
+    // does not name is never sent to.
     let hub = shared_with(
         &hd,
         &format!(
-            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\n",
-            bin.display()
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\n\
+             [[repo]]\nname = \"app\"\npath = \"{}\"\ngithub = \"example/app-repo\"\n\
+             owner = \"hub-app-bot\"\n",
+            bin.display(),
+            hd.join("checkout").display()
         ),
     );
     let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
     let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let asks = || sent().matches("ask\nhub-app-bot\n").count();
+    let wait_for = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while asks() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let forged = TaskEvent {
+        kind: "fail".into(),
+        task: "misc-9".into(),
+        status: "needs_attention".into(),
+        repo: "/elsewhere/misc".into(),
+        at: "2026-12-10T10:00:00Z".into(),
+        owner: "someone-else".into(),
+        note: "misc-9 sent back to someone-else".into(),
+        ..TaskEvent::default()
+    };
     let report = Report {
         worker: "m1".into(),
-        events: r.events.clone(),
+        events: vec![e1.clone(), e2.clone(), e4.clone(), forged],
         ..Report::default()
     };
     assert_eq!(receive(&hub, report.clone()).code, 200);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !sent().contains("app-bot") && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for(1);
     let got = sent();
-    assert!(got.contains("ask\napp-bot\n"), "{got}");
+    assert_eq!(asks(), 1, "{got}");
+    assert!(!got.contains("ask\napp-bot\n"), "{got}");
     assert!(got.contains("atr needs_attention app-1"), "{got}");
-    assert!(got.contains("worker=m1 owner=app-bot"), "{got}");
+    assert!(got.contains("worker=m1 owner=hub-app-bot"), "{got}");
     assert!(got.contains("app-1 sent back to app-bot: NO-OP"), "{got}");
-    assert!(!got.contains("app-2"), "{got}");
+    assert!(!got.contains("app-2") && !got.contains("app-4"), "{got}");
+    assert!(!got.contains("someone-else"), "{got}");
 
     // The same report again (its answer was lost): not sent twice. The same
     // event from the hub's own `local = true` worker: never sent by the hub.
@@ -1263,5 +1313,16 @@ github = "example/other-repo"
     local.worker = "mhost".into();
     assert_eq!(receive(&hub, local).code, 200);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(sent().matches("ask\napp-bot\n").count(), 1, "{}", sent());
+    assert_eq!(asks(), 1, "{}", sent());
+
+    // `review` reaches the owner with its class, not the model's words.
+    let review = Report {
+        worker: "m1".into(),
+        events: vec![e3],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, review).code, 200);
+    wait_for(2);
+    assert_eq!(asks(), 2, "{}", sent());
+    assert!(sent().contains("class=review"), "{}", sent());
 }
