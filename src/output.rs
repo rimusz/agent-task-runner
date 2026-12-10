@@ -154,7 +154,8 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
             SourceKind::from_message_source(&task.source_kind),
             SourceKind::Telegram | SourceKind::Slack
         );
-        if !(chat_started && task.output_kind == "reply") {
+        let report_back = shared.config.read().unwrap().telegram.report_back;
+        if !(report_back && chat_started && task.output_kind == "reply") {
             return Ok(());
         }
     }

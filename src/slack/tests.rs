@@ -1607,6 +1607,8 @@ fn thread_replies_tasks_and_failures_go_back_into_the_thread() {
     );
     let (shared, _dir) = shared_with(&format!(
         r#"
+[telegram]
+report_back = true
 [slack]
 enabled = true
 bot_token_env = "ATR_TEST_SLACK_THREAD_BOT"
@@ -1881,6 +1883,8 @@ fn check_only_task_from_a_thread_reports_its_result_there() {
     );
     let (shared, dir) = shared_with(&format!(
         r#"
+[telegram]
+report_back = true
 [slack]
 enabled = true
 bot_token_env = "ATR_TEST_SLACK_CHECK_BOT"
@@ -2101,4 +2105,40 @@ fn conversation_kind_reads_conversations_info() {
     };
     assert!(client::conversation_kind(&cfg, "xoxb-test", "C1").is_err());
     let _ = handle.join();
+}
+
+#[test]
+fn report_back_is_off_by_default() {
+    // Optional bot features (#381): with `[telegram] report_back` unset, a
+    // chat-started task behaves exactly as before: no report-back post, no
+    // check-only delivery, no "report back" wording.
+    let (shared, _dir) = shared_with("[slack]\nenabled = true\nallowed_user_ids = [\"U_OWNER\"]\n");
+    let cfg = shared.config.read().unwrap().clone();
+    assert!(!cfg.telegram.report_back);
+    let task = crate::db::Task {
+        key: "t-1".into(),
+        source_kind: "slack".into(),
+        output_spec: "C42/1.2".into(),
+        ..Default::default()
+    };
+    let card = crate::telegram::AlertCard {
+        task_key: "t-1".into(),
+        state_key: "failed".into(),
+        chain_key: "t-1".into(),
+        text: "failed t-1".into(),
+        is_terminal_failure: true,
+    };
+    // No token and no api_base: a send would panic on a missing mock; the
+    // gate returns first.
+    crate::telegram::report_back(&shared, &cfg, Event::Failed, &card, &task);
+    let outs = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D1", "/add host check disk"),
+    );
+    let y = find_button_value(&outs[0], "y:").expect("confirm");
+    let done = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D1", Some(true), &y),
+    );
+    assert!(!done[0].text.contains("report back"), "{}", done[0].text);
 }

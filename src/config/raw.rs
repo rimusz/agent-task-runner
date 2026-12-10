@@ -480,6 +480,10 @@ pub struct RawTelegram {
     /// (Bot API 9.3+, private chats). Default off.
     #[serde(default)]
     pub stream_drafts: bool,
+    /// A task started from a chat reports failed / needs_attention and a
+    /// check-only result back to that chat or Slack thread (#381). Default off.
+    #[serde(default)]
+    pub report_back: bool,
     #[serde(default)]
     pub assistant: RawTelegramAssistant,
     /// Plain-dir ops workspace for `/add host` (created if missing).

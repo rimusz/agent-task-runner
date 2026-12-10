@@ -43,6 +43,9 @@ pub fn thread_from_assistant_key(key: &str) -> Option<i64> {
 pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String) {
     prefix.push_str(&assistant_stable_suffix());
     if cfg.telegram.agent.enabled {
+        // #381: which optional features are on (config-derived, stable).
+        // Agent off: the prefix bytes stay exactly as before.
+        prefix.push_str(&super::features::prompt_line(cfg));
         prefix.push_str(&crate::tgagent::stable_instructions(cfg));
     }
 }

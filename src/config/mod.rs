@@ -361,6 +361,9 @@ pub struct TelegramConfig {
     pub api_base: String,
     /// `[telegram] stream_drafts`: live `sendMessageDraft` while the assistant works.
     pub stream_drafts: bool,
+    /// `[telegram] report_back` (#381, default off): chat-started tasks report
+    /// failures and check-only results back to their chat / Slack thread.
+    pub report_back: bool,
     pub assistant: TelegramAssistant,
     pub host_dir: String,
     pub deny: TelegramDeny,
@@ -384,6 +387,7 @@ impl Default for TelegramConfig {
             daily_summary: String::new(),
             api_base: String::new(),
             stream_drafts: false,
+            report_back: false,
             assistant: TelegramAssistant::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
@@ -1550,6 +1554,7 @@ impl Config {
                     daily_summary: t.daily_summary,
                     api_base: t.api_base,
                     stream_drafts: t.stream_drafts,
+                    report_back: t.report_back,
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
                         provider: t.assistant.provider,
