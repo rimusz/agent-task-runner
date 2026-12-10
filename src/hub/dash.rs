@@ -965,6 +965,19 @@ pub fn build(i: &Input<'_>) -> Value {
                 v
             }).collect::<Vec<_>>(),
         },
+        "versions": crate::versions::summary(
+            i.hub_version,
+            &cards
+                .iter()
+                .filter(|c| c["state"] != "off")
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap_or("").to_string(),
+                        c["version"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
         "workers": cards,
         "tasks": {
             "running": cap(groups.running),
@@ -1199,11 +1212,7 @@ fn worker_card(
                 .join(", ")
         })
         .unwrap_or_default();
-    let version = st
-        .map(|v| s(v, "version").to_string())
-        .filter(|v| !v.is_empty())
-        .or_else(|| hb.map(|h| h.version.clone()).filter(|v| !v.is_empty()))
-        .unwrap_or_default();
+    let version = worker_version(st, hb);
     let skew = version_skew(&version, i.hub_version);
     let behind = skew == Some(Skew::Behind);
     let lanes_here = active.iter().filter(|l| l.worker == w.name).count();
@@ -1252,6 +1261,8 @@ fn worker_card(
         "disk": disk,
         "capabilities": cap_text,
         "version": version,
+        // The same words as `atr status` and /hosts: `atr 0.1.81 (behind the hub)`.
+        "version_label": crate::versions::label(&version, i.hub_version),
         "version_behind": behind,
         "version_ahead": skew == Some(Skew::Ahead),
         "window": window_str,
@@ -1290,7 +1301,7 @@ fn worker_card(
     })
 }
 
-fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     let s = v.trim();
     let s = s
         .strip_prefix('v')
@@ -1305,6 +1316,33 @@ fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((major, minor, patch))
+}
+
+/// A worker's atr release: its last `/status` read, else its last heartbeat.
+fn worker_version(st: Option<&Value>, hb: Option<&HubHeartbeat>) -> String {
+    st.map(|v| s(v, "version").to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| hb.map(|h| h.version.clone()).filter(|v| !v.is_empty()))
+        .unwrap_or_default()
+}
+
+/// The hub's `/status` `hub_versions` (#418): every enabled worker's release
+/// against this hub's, by [`crate::versions::summary`], from the same reads
+/// the dashboard uses (last `/status`, else last heartbeat).
+pub fn host_versions(shared: &Shared, cfg: &Config) -> Value {
+    let snaps = shared.hub_view.snapshot();
+    let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
+    let hosts: Vec<(String, String)> = cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled)
+        .map(|w| {
+            let st = snaps.get(&w.name).and_then(|x| x.status.as_ref());
+            let hb = heartbeats.iter().find(|h| h.worker == w.name);
+            (w.name.clone(), worker_version(st, hb))
+        })
+        .collect();
+    crate::versions::summary(crate::VERSION, &hosts)
 }
 
 /// True when `worker` parses as a lower `major.minor.patch` version than `hub`.

@@ -76,6 +76,11 @@ a:hover { text-decoration-color: var(--ink); }
   border-bottom: 1px solid var(--hairline);
 }
 .top h1 { font-size: 1.05rem; font-weight: 650; margin: 0; }
+.top .hubver { color: var(--ink-2); font-weight: 500; font-size: .9rem; font-variant-numeric: tabular-nums; }
+.hero .vers { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin: 8px 0 0; color: var(--ink-2); }
+.hero .vers .mark { font-size: .7rem; width: 1.3em; height: 1.3em; position: relative; top: 1px; }
+.hero .vers details { margin: 0; flex-basis: 100%; }
+.hero .vers ul { margin: 4px 0 0; }
 .top .when { color: var(--ink-2); font-size: .9rem; flex: 1 1 12rem; min-width: 0; }
 .top .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-left: auto; }
 button.theme {
@@ -392,7 +397,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 <body>
 <div class="page" id="root">
   <div class="top">
-    <h1>atr hub</h1>
+    <h1>atr hub <span class="hubver" id="hubver"></span></h1>
     <span class="when" id="when">loading…</span>
     <div class="tools">
     <span class="rangepick" id="range">
@@ -455,7 +460,7 @@ function details(id, label, inner) {
   return '<details data-id="' + esc(id) + '"><summary>' + esc(label) + "</summary>" + inner + "</details>";
 }
 
-function hero(o, lost) {
+function hero(o, lost, vers) {
   const level = lost ? "down" : o.level;
   const lv = level === "ok" ? "ok" : level === "down" ? "fail" : "warn";
   const probs = lost ? [] : (o.problems || []);
@@ -463,8 +468,33 @@ function hero(o, lost) {
     '<p class="headline">' + esc(lost ? "Down" : o.headline) + "</p>" +
     '<p class="summary">' + esc(lost || o.summary) + "</p>" +
     (probs.length ? "<ul>" + probs.map(p => "<li>" + mark(p.level) + problemText(p) + "</li>").join("") + "</ul>" : "") +
+    (lost ? "" : versionsLine(vers)) +
     "</div>";
 }
+// BEGIN version helpers (pure; tested under node by src/hub/dash/tests.rs)
+// One line about releases (#418), from `/hub.json` `versions` (the same
+// summary as `atr status` and /hosts): "all hosts on 0.1.82", or
+// "1 host not on 0.1.82" with the hosts behind, ahead or unknown listed.
+function versionsLine(v) {
+  if (!v || !v.text) return "";
+  const off = (v.off || []).concat(v.unknown || []);
+  const list = off.length
+    ? '<details data-id="hub/versions"><summary>Which hosts</summary><ul>' +
+      off.map(h => "<li>" + esc(h.name + " " + h.label) + "</li>").join("") + "</ul></details>"
+    : "";
+  return '<div class="vers">' + mark(v.all_on ? "ok" : "warn") + "<span>" + esc(v.text) + "</span>" + list + "</div>";
+}
+// "0.1.82" from "0.1.82 (abc1234)".
+function shortVersion(v) { return String(v || "").split(/\s+/)[0]; }
+// The expanded card's atr line: the hub's own words for this machine's
+// release (`version_label`, as `atr status` and /hosts say it), without the
+// leading "atr" the line's label already has.
+function versionText(w) {
+  if (w.version_label) return String(w.version_label).replace(/^atr /, "");
+  if (!w.version) return "version unknown";
+  return shortVersion(w.version) + (w.version_behind ? " (behind the hub)" : w.version_ahead ? " (ahead of the hub)" : "");
+}
+// END version helpers
 
 // 24 h load line (dashed max_load gate) and memory-free fill, from w.history.
 function spark(h) {
@@ -604,6 +634,7 @@ function machineBody(w) {
     (subParts.length ? '<div class="sub">' + esc(subParts.join(" · ")) + "</div>" : "") +
     (w.state !== "up" && w.note ? '<div class="note">' + esc(w.note) + "</div>" : "") +
     '<dl class="facts">' +
+    "<dt>atr</dt><dd>" + esc(versionText(w)) + "</dd>" +
     "<dt>Heartbeat</dt><dd>" + heartbeatHtml(w) + "</dd>" +
     "<dt>/status read</dt><dd>" + readHtml + "</dd>" +
     (w.capabilities ? "<dt>Can test</dt><dd>" + esc(w.capabilities) + "</dd>" : "") +
@@ -674,7 +705,7 @@ function machine(w, i) {
     '<span class="chev" aria-hidden="true"></span>' +
     '<span class="mline"><span class="name">' + esc(w.name) + "</span>" +
     '<span class="state">' + mark(w.level) + esc(w.word) + "</span>" +
-    (w.version ? '<span class="ver">atr ' + esc(w.version) + "</span>" : "") +
+    (w.version ? '<span class="ver">atr ' + esc(shortVersion(w.version)) + "</span>" : "") +
     warns.map(x => '<span class="badge">' + mark(x.level) + esc(x.text) + "</span>").join("") + "</span>" +
     '<span class="mline2"><span class="doing">' + esc(machineDoing(w)) + "</span>" +
     (capLine ? '<span class="capl">' + esc(capLine) + "</span>" : "") + "</span>" +
@@ -1218,7 +1249,8 @@ function paint(d) {
   $("when").textContent = "Updated " + d.now;
   const h = $("hero");
   h.className = "card hero " + d.overall.level;
-  setHtml(h, hero(d.overall, null));
+  setHtml(h, hero(d.overall, null, d.versions));
+  $("hubver").textContent = d.version ? "atr " + shortVersion(d.version) : "";
   const workers = orderMachines(d.workers || []);
   openMachines = keepKnown(openMachines, workers.map(w => w.name), "atr-hub-open-machines");
   const provNames = ((d.usage || {}).providers || []).map(p => p.name)

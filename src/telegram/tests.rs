@@ -4562,3 +4562,13 @@ owner = "app-bot"
     assert!(bare.contains("app-1 — needs you,"), "{bare}");
     assert!(bare.contains("other-2 — sent back to other-bot,"), "{bare}");
 }
+
+/// #418: `/hosts` names this host's atr release (a hub adds the same summary
+/// as the dashboard and `atr status`).
+#[test]
+fn hosts_card_names_this_host_release() {
+    let shared = harness_shared();
+    let html = crate::tgagent::hosts_html(&shared);
+    let short = crate::versions::short(crate::VERSION);
+    assert!(html.contains(&format!("This host: atr {short}")), "{html}");
+}

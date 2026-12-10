@@ -1209,6 +1209,7 @@ impl Shared {
             "host": host,
             "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
             "hub_routing": cfg.hub.enabled.then(crate::hub::router::status_json),
+            "hub_versions": cfg.hub.enabled.then(|| crate::hub::dash::host_versions(self, &cfg)),
             "shared_config": crate::shared_config::status_json(
                 &cfg,
                 &self.db,
@@ -2258,6 +2259,10 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
             out.push_str(&line);
             out.push('\n');
         }
+    }
+    if let Some(line) = v.get("hub_versions").and_then(crate::versions::status_line) {
+        out.push_str(&line);
+        out.push('\n');
     }
     if let Some(line) = v
         .get("shared_config")
@@ -3353,6 +3358,11 @@ status_url = "http://127.0.0.1:1/status"
                 }],
             },
             "hub_routing": {"waiting": [{"issue": "acme/app#8", "tier": "normal"}]},
+            // #418: the hub's release summary, one rule for every front end.
+            "hub_versions": crate::versions::summary(
+                "0.1.82",
+                &[("w1".into(), "0.1.82".into()), ("w2".into(), "0.1.81".into())],
+            ),
         });
         let (addr, server) = crate::served::testing::serve_once(served.to_string());
         let dir = tempfile::tempdir().unwrap();
@@ -3363,6 +3373,7 @@ status_url = "http://127.0.0.1:1/status"
         assert_eq!(server.join().unwrap(), "GET /status HTTP/1.1");
         assert_eq!(v["hub_placement"], served["hub_placement"]);
         assert_eq!(v["hub_routing"], served["hub_routing"]);
+        assert_eq!(v["hub_versions"], served["hub_versions"]);
         assert_eq!(
             v["version"],
             crate::VERSION,
@@ -3371,6 +3382,7 @@ status_url = "http://127.0.0.1:1/status"
         let text = format_status_table_from(&shared, &cli, &v);
         for want in [
             "hub workers: w1 coding_busy · w2 blocked (GitHub intake off)\n",
+            "hub versions: 1 host not on 0.1.82: w2 atr 0.1.81 (behind the hub)\n",
             "hub waiting: acme/app#8 — no worker under limits \
              (w1: busy (coding); w2: GitHub intake off)\n",
         ] {
@@ -3397,6 +3409,13 @@ status_url = "http://127.0.0.1:1/status"
             text.contains(&format!("hub workers: unknown ({why})\n")),
             "{text}"
         );
+        // #418: no release summary from this process's own (empty) view.
+        assert_eq!(v["hub_versions"]["unread"], why);
+        assert!(
+            text.contains(&format!("hub versions: unknown ({why})\n")),
+            "{text}"
+        );
+        assert_eq!(text.matches("hub versions:").count(), 1, "{text}");
         assert!(!text.contains("hub waiting:"), "{text}");
         // The rest of the status is printed as before.
         assert!(text.contains("running: (none)"), "{text}");
