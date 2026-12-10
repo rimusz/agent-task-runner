@@ -1719,6 +1719,12 @@ fn worker_recent_rows(cfg: &Config, when: &When<'_>, st: &Value) -> Vec<Value> {
                     } else {
                         "failed".to_string()
                     }
+                } else if status == "needs_attention" {
+                    // #424: say who has it.
+                    match sent_back_owner(cfg, t) {
+                        Some(o) => format!("sent back to {o}: {w}"),
+                        None => w,
+                    }
                 } else {
                     w
                 }

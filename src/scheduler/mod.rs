@@ -39,9 +39,11 @@ pub use dispatch::{
     serve_dispatches, strict_pin_unusable, strict_provider, strictly_pinned, MODEL_PIN_EVENT,
 };
 pub(crate) use pick::pick_driver_fallback;
+pub use pick::soft_model_key;
 pub use pick::{
-    apply_task_model, assistant_provider_now, cooldown_wait_reason, listed_provider_now,
-    pick_provider, provider_has, provider_skip_reason, slot_wait_reason, strict_wait_reason,
+    apply_soft_model, apply_task_model, assistant_provider_now, cooldown_wait_reason,
+    listed_provider_now, pick_provider, provider_has, provider_skip_reason, slot_wait_reason,
+    strict_wait_reason,
 };
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{

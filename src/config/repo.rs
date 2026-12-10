@@ -456,9 +456,11 @@ impl Config {
             let key = key.trim();
             (!key.is_empty())
                 .then(|| {
+                    // The longest name wins: `app-web-3` is `app-web`, not `app`.
                     repos
                         .iter()
-                        .find(|r| key == r.name || key.starts_with(&format!("{}-", r.name)))
+                        .filter(|r| key == r.name || key.starts_with(&format!("{}-", r.name)))
+                        .max_by_key(|r| r.name.len())
                 })
                 .flatten()
         };

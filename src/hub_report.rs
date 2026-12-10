@@ -294,15 +294,10 @@ pub fn sent_back(cfg: &Config, db: &crate::db::Db, task: &crate::db::Task, e: &m
         return;
     };
     let class = crate::notify::task_class(db, task);
-    let note = crate::tincan::sent_back_note(cfg, task, &owner, &class);
+    let note = crate::tincan::sent_back_note(cfg, task, &class);
     e.note = crate::util::truncate_utf8(&note, MAX_NOTE_BYTES).to_string();
     e.owner = owner;
 }
-
-/// Recent `(worker, task, at)` the hub sent on to an owner: a report whose
-/// answer was lost comes again with the same events (#424).
-static SENT_BACK_SEEN: std::sync::Mutex<Vec<(String, String, String)>> =
-    std::sync::Mutex::new(Vec::new());
 
 /// Who the hub sends a worker's needs_attention to (#424): its own `[[repo]]
 /// owner` of the task's repo, else the worker's `owner` when the hub's config
@@ -319,25 +314,51 @@ fn hub_owner(cfg: &Config, repo: &str, task: &str, theirs: &str) -> Option<Strin
         .then_some(theirs)
 }
 
-/// The hub's half of [`crate::notify::left_to_hub`] (#424): send each
-/// `needs_attention` event a worker left to the hub to the repo owner, once,
-/// over `[notify.tincan]`. The hub decides who: its own `[[repo]] owner` of
-/// the task's repo (by the worker's path, else the `<name>-` prefix of the
-/// key). The worker's `owner` is taken only when it is an owner the hub's own
-/// config names, so a report (which carries no token) can never aim the
-/// hub's Tincan at any other agent. A `local = true` worker notified in
-/// process and is skipped.
-fn send_back(cfg: &Config, worker: &crate::hub_config::WorkerEntry, events: &[&TaskEvent]) {
+/// `meta` prefix of a needs_attention the hub still has to send on (#424).
+const OUTBOX: &str = "sent_back_outbox:";
+/// `meta` prefix of one it sent: a report that comes again is not sent twice.
+const SENT: &str = "sent_back_done:";
+/// How long a sent marker is kept, and how long an unsendable one is tried.
+const KEEP_SECS: i64 = 7 * 86_400;
+const GIVE_UP_SECS: i64 = 86_400;
+
+/// One needs_attention the hub sends on to a repo owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outgoing {
+    pub owner: String,
+    pub message: String,
+    /// RFC 3339: when the hub took it.
+    pub at: String,
+    #[serde(default)]
+    pub tries: u32,
+    /// RFC 3339: no try before this; empty = now.
+    #[serde(default)]
+    pub next: String,
+}
+
+/// The hub's half of [`crate::notify::left_to_hub`] (#424): each
+/// `needs_attention` event a worker left to the hub goes into the hub's
+/// outbox (its state db) before the hub answers the report, so a stored
+/// event is never lost: [`flush_sent_back`] sends it to the owner over
+/// `[notify.tincan]` and tries again until it goes (for a day). An outbox
+/// write that fails makes the report fail, and the worker keeps the event.
+/// A `local = true` worker notified in process and is skipped.
+fn send_back(
+    cfg: &Config,
+    db: &crate::db::Db,
+    worker: &crate::hub_config::WorkerEntry,
+    events: &[&TaskEvent],
+) -> Result<usize> {
     if worker.local {
-        return;
+        return Ok(0);
     }
+    let mut stored = 0;
     for e in events
         .iter()
         .filter(|e| e.status == "needs_attention" && !e.owner.trim().is_empty())
     {
         let task = clean(&e.task);
-        let owner = hub_owner(cfg, &clean(&e.repo), &task, &clean(&e.owner));
-        let Some(owner) = owner else {
+        let Some(owner) = hub_owner(cfg, &clean(&e.repo), &task, &clean(&e.owner)) else {
             tracing::warn!(
                 worker = %worker.name,
                 task = %task,
@@ -345,42 +366,79 @@ fn send_back(cfg: &Config, worker: &crate::hub_config::WorkerEntry, events: &[&T
             );
             continue;
         };
-        let id = (worker.name.clone(), task.clone(), clean(&e.at));
+        let id = format!("{}|{task}|{}", worker.name, clean(&e.at));
+        if db.meta_get(&format!("{SENT}{id}"))?.is_some()
+            || db.meta_get(&format!("{OUTBOX}{id}"))?.is_some()
         {
-            let mut seen = crate::util::lock_or_recover(&SENT_BACK_SEEN);
-            if seen.contains(&id) {
-                continue;
-            }
-            seen.push(id.clone());
-            if seen.len() > 256 {
-                seen.remove(0);
-            }
+            continue;
         }
         let note: String = crate::util::truncate_utf8(e.note.trim(), MAX_NOTE_BYTES)
             .chars()
             .map(|c| if c.is_control() { '?' } else { c })
             .collect();
-        let note = if note.is_empty() {
-            format!("{task} sent back to {owner}")
-        } else {
-            note
+        let out = Outgoing {
+            message: format!(
+                "atr needs_attention {task} sent back to {owner}\nworker={}\n{note}",
+                worker.name
+            ),
+            owner,
+            at: crate::db::now_rfc3339(),
+            tries: 0,
+            next: String::new(),
         };
-        let msg = format!(
-            "atr needs_attention {task}\nworker={} owner={owner}\n{note}",
-            worker.name
-        );
-        tracing::info!(worker = %worker.name, task = %task, owner = %owner, "hub: needs_attention sent back to the repo owner");
-        let cfg = cfg.clone();
-        std::thread::spawn(move || {
-            let urgent = cfg.notify.tincan.urgent;
-            if let Err(e) = crate::tincan::send_message(&cfg, &owner, &msg, urgent) {
-                // Not sent: the same event, if a report brings it again (an
-                // answer the worker did not get), is tried again.
-                crate::util::lock_or_recover(&SENT_BACK_SEEN).retain(|x| x != &id);
-                tracing::warn!(owner = %owner, "hub: needs_attention for the repo owner not sent: {e:#}");
-            }
-        });
+        db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
+        stored += 1;
     }
+    Ok(stored)
+}
+
+/// Send what the hub's outbox holds (#424). The hub loop calls it on every
+/// pass. A sent one leaves the outbox and is remembered (seven days); a
+/// failed one waits (five minutes per try, at most an hour) and is dropped,
+/// with a warning, after a day.
+pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let now = Timestamp::now();
+    let age = |at: &str| crate::rfc3339::parse(at).map(|t| now.duration_since(t).as_secs());
+    for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
+        if age(&at).is_none_or(|a| a > KEEP_SECS) {
+            let _ = db.meta_delete(&format!("{SENT}{id}"));
+        }
+    }
+    for (id, raw) in db.meta_with_prefix(OUTBOX).unwrap_or_default() {
+        let key = format!("{OUTBOX}{id}");
+        let Ok(mut out) = serde_json::from_str::<Outgoing>(&raw) else {
+            let _ = db.meta_delete(&key);
+            continue;
+        };
+        if crate::rfc3339::parse(&out.next).is_some_and(|t| t > now) {
+            continue;
+        }
+        match crate::tincan::send_message(cfg, &out.owner, &out.message, cfg.notify.tincan.urgent) {
+            Ok(()) => {
+                tracing::info!(owner = %out.owner, id = %id, "hub: needs_attention sent back to the repo owner");
+                let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
+                let _ = db.meta_delete(&key);
+            }
+            Err(e) if age(&out.at).is_none_or(|a| a > GIVE_UP_SECS) => {
+                tracing::warn!(owner = %out.owner, id = %id, "hub: needs_attention for the repo owner dropped after a day: {e:#}");
+                let _ = db.meta_delete(&key);
+            }
+            Err(e) => {
+                out.tries += 1;
+                let wait = (300 * i64::from(out.tries)).min(3600);
+                out.next = (now + jiff::SignedDuration::from_secs(wait)).to_string();
+                tracing::warn!(owner = %out.owner, id = %id, tries = out.tries, "hub: needs_attention for the repo owner not sent yet: {e:#}");
+                if let Ok(text) = serde_json::to_string(&out) {
+                    let _ = db.meta_set(&key, &text);
+                }
+            }
+        }
+    }
+    BUSY.store(false, Ordering::SeqCst);
 }
 
 // ------------------------------------------------- worker: what changed
@@ -980,7 +1038,11 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             );
         }
     }
-    send_back(&cfg, worker, &events);
+    // #424: stored before the answer, or the report fails and is sent again.
+    if let Err(e) = send_back(&cfg, &shared.db, worker, &events) {
+        tracing::warn!(worker = %worker.name, "hub: needs_attention outbox not stored: {e:#}");
+        return refuse(500, "the hub could not store the report");
+    }
     let poll = !events.is_empty() || report.boot;
     if poll {
         shared.hub_link.push();

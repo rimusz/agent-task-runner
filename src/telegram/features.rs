@@ -33,6 +33,7 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
                 .then(|| "[[telegram.agent.owner]] is set but [telegram.agent] is off".to_string()),
         ),
         ("report back", t.report_back, None),
+        ("model commands", t.model_commands, None),
         ("slack", cfg.slack.enabled, None),
         (
             "slack word commands",
