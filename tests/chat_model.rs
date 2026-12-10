@@ -154,6 +154,11 @@ async fn model_shows_validates_switches_and_resets_the_chat() {
     assert!(reset.contains("chat: default"), "{reset}");
     turn(&h, "fourth", 4).await;
     assert_eq!(runs(&h)[3].provider, "grok");
+    assert_eq!(
+        h.shared.db.get_task(KEY).unwrap().unwrap().provider_hint,
+        "",
+        "a turn with no chat pin clears the stored hint"
+    );
 }
 
 #[tokio::test]
@@ -188,6 +193,24 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
     assert!(
         task.model_override.is_empty() && !atr::scheduler::strictly_pinned(&task),
         "soft: class order, limits and fallback still apply"
+    );
+    // The run on claude gets that model on its command line.
+    let key = task.key.clone();
+    h.wait_until(&key, 60_000, |h| {
+        h.shared
+            .db
+            .list_runs(Some(&key))
+            .unwrap()
+            .iter()
+            .any(|r| r.outcome.is_some())
+    })
+    .await;
+    assert!(
+        claude_args(&h)
+            .iter()
+            .any(|a| has_model(a, "claude-opus-5-5")),
+        "{:?}",
+        claude_args(&h)
     );
 
     // A line that names its own provider wins over the default.

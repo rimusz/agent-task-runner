@@ -471,6 +471,7 @@ pub(super) fn handle_assistant(
         false,
         true,
         crate::app::SubmitOpts {
+            clear_provider_hint: hint.is_none(),
             provider_hint: hint,
             soft_model: Some(soft_model.unwrap_or_default()),
             ..Default::default()

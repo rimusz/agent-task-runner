@@ -1172,9 +1172,6 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             }
         }
         Ok(SubmitOutcome::Queued) => {
-            if let Some(m) = &soft_model {
-                let _ = shared.db.set_model_override(&key, m);
-            }
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,

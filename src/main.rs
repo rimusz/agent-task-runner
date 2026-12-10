@@ -1482,6 +1482,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     liveness_paths,
                     target_branch,
                     soft_model: None,
+                    clear_provider_hint: false,
                 },
                 model.as_deref(),
             )?;

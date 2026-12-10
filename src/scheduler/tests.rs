@@ -4176,3 +4176,31 @@ fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
         .unwrap()
         .contains("held slot auto-release skipped"));
 }
+
+#[test]
+fn a_soft_model_applies_on_its_provider_only_and_never_while_cooling() {
+    // #402: `/model`, `/task_model`, `/add --prefer` store a soft model; a
+    // cooled one is not passed again, so the provider's own chain decides.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("t-1", "/r", None).unwrap();
+    db.set_provider_hint("t-1", "claude").unwrap();
+    db.meta_set(&super::soft_model_key("t-1"), "claude-opus-5-5")
+        .unwrap();
+    let task = db.get_task("t-1").unwrap().unwrap();
+    assert!(!strictly_pinned(&task), "soft: never a pin");
+    let mut p = stub_provider("claude", "");
+    assert!(super::apply_soft_model(&mut p, &task, &db));
+    assert_eq!(p.model, "claude-opus-5-5");
+    let mut other = stub_provider("grok", "");
+    let before = other.model.clone();
+    assert!(!super::apply_soft_model(&mut other, &task, &db));
+    assert_eq!(other.model, before, "another provider keeps its own model");
+    let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
+    db.set_model_cooldown("claude", "claude-opus-5-5", &until)
+        .unwrap();
+    let mut p = stub_provider("claude", "");
+    let before = p.model.clone();
+    assert!(!super::apply_soft_model(&mut p, &task, &db));
+    assert_eq!(p.model, before, "a cooling soft model is not passed again");
+}

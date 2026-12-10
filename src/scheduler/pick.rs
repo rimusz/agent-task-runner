@@ -793,6 +793,15 @@ pub fn apply_soft_model(
         tracing::warn!(task = %task.key, provider = %provider.name, %model, "ignoring unusable soft model");
         return false;
     }
+    // A soft model that hit its limit is cooling: leave the pick to the
+    // provider's own model chain (or its default) instead of retrying it.
+    if db
+        .cooled_models(&provider.name)
+        .is_ok_and(|c| c.iter().any(|m| m == &model))
+    {
+        tracing::info!(task = %task.key, provider = %provider.name, %model, "soft model is cooling; using the provider's own choice");
+        return false;
+    }
     provider.model = model;
     true
 }

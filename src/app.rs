@@ -207,6 +207,10 @@ pub struct SubmitOpts {
     /// `/add --prefer`, #402): used only when the run is on that provider,
     /// never a pin. `Some("")` clears it. Stored before the task is queued.
     pub soft_model: Option<String>,
+    /// With no `provider_hint`, clear the stored one (a chat turn with no
+    /// pin after `/model reset` or `/assistant auto` goes back to the
+    /// assistant order, #402).
+    pub clear_provider_hint: bool,
 }
 
 impl Shared {
@@ -476,6 +480,8 @@ impl Shared {
             .filter(|s| !s.is_empty())
         {
             self.db.set_provider_hint(key, h)?;
+        } else if opts.clear_provider_hint {
+            self.db.set_provider_hint(key, "")?;
         }
         if let Some(m) = model {
             self.db.set_model_override(key, m)?;
