@@ -79,7 +79,7 @@ fn read_doc(path: &Path) -> Result<DocumentMut> {
 
 fn sighup(path: &Path) {
     if let Ok(cfg) = crate::config::load_config(path) {
-        match crate::util::sighup_daemon(&cfg) {
+        match crate::util::sighup_daemon_for(&cfg, path) {
             Ok(()) => eprintln!("sent SIGHUP to atr serve"),
             Err(e) => eprintln!("config saved; SIGHUP skipped ({e})"),
         }
@@ -465,8 +465,16 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
                 Some(true) => ", lock held",
                 _ => "",
             };
+            // #418: the worker's atr release, and how it stands to the hub's.
+            let atr = match g("version").split_whitespace().next() {
+                None | Some("") => String::new(),
+                Some(v) => match crate::hub::dash::version_skew(g("version"), crate::VERSION) {
+                    Some(k) => format!(", atr {v} ({})", k.of_hub()),
+                    None => format!(", atr {v}"),
+                },
+            };
             format!(
-                "up, running {}, auth {}{lock}",
+                "up, running {}, auth {}{lock}{atr}",
                 r.get("running").and_then(|v| v.as_u64()).unwrap_or(0),
                 match g("github_auth") {
                     "" => "?",
@@ -797,6 +805,23 @@ local = true
         assert!(!list_text(&c, &rows).contains("slots"));
         let rows = list(&c, &|_| unreachable!(), false);
         assert!(list_text(&c, &rows).contains("not checked"));
+        // #418: the worker's atr release, and the skew against this hub.
+        let own = crate::VERSION.split_whitespace().next().unwrap();
+        for (version, said) in [
+            (
+                "0.0.1 (abc1234)".to_string(),
+                ", atr 0.0.1 (behind the hub)]".to_string(),
+            ),
+            (format!("{own} (fff0000)"), format!(", atr {own}]")),
+        ] {
+            let rows = list(
+                &c,
+                &|_| Ok(json!({"running": [], "github_auth": {"level": "ok"}, "version": version})),
+                true,
+            );
+            let t = list_text(&c, &rows);
+            assert!(t.contains(&said), "{t}");
+        }
     }
 
     #[test]

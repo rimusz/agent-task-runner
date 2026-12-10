@@ -35,7 +35,7 @@ name = "app"
 path = "/hub/app"
 github = "acme/app"
 label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
-notify_agent = "nixer"
+notify_agent = "app-team"
 [[repo]]
 name = "atr"
 path = "/hub/atr"
@@ -116,7 +116,7 @@ fn the_hub_publishes_class_lists_repos_and_worker_labels_and_nothing_local() {
             SharedRepo {
                 name: "app".into(),
                 github: "acme/app".into(),
-                notify_agent: "nixer".into(),
+                notify_agent: "app-team".into(),
                 workers: vec![],
             },
             SharedRepo {
@@ -170,7 +170,7 @@ fn the_version_follows_the_shared_lists_only() {
         ),
         ("strict = true", "strict = false"),
         ("priority = 10", "priority = 5"),
-        ("notify_agent = \"nixer\"", "notify_agent = \"operator\""),
+        ("notify_agent = \"app-team\"", "notify_agent = \"operator\""),
         ("github = \"acme/app\"", "github = \"acme/app2\""),
         ("name = \"m1\"", "name = \"m2\""),
     ] {
@@ -271,7 +271,7 @@ run_timeout = "3h"
 [labels."mine"]
 providers = ["claude"]
 [[repo]]
-name = "nixer"
+name = "app-team"
 path = "/m1/app"
 github = "acme/app"
 label = "atr:old"
@@ -313,15 +313,15 @@ fn overlay_replaces_the_shared_fields_and_leaves_local_ones() {
 
     // Repo matched by GitHub slug: notify agent and this worker's labels from the hub.
     let app = &c.repos[0];
-    assert_eq!(app.notify_agent, "nixer");
+    assert_eq!(app.notify_agent, "app-team");
     assert_eq!(app.label, "atr:m1,atr:m1:ios,atr:m1:android");
     // Local: name, path, per-repo cap.
-    assert_eq!(app.name, "nixer");
+    assert_eq!(app.name, "app-team");
     assert_eq!(app.path, before.repos[0].path);
     assert_eq!(app.max_parallel, 2);
     assert_eq!(
         a.renamed_repos,
-        vec!["acme/app is nixer here, app on the hub"]
+        vec!["acme/app is app-team here, app on the hub"]
     );
     assert_eq!(a.missing_repos, vec!["atr (acme/agent-task-runner)"]);
     assert_eq!(a.local_only_repos, vec!["scratch"]);
@@ -703,7 +703,7 @@ fn the_text_view_names_the_lists_the_version_and_each_worker() {
         t.contains("  class atr:code (strict): claude > grok\n"),
         "{t}"
     );
-    assert!(t.contains("  app  acme/app  notify nixer\n"), "{t}");
+    assert!(t.contains("  app  acme/app  notify app-team\n"), "{t}");
     assert!(t.contains("  mhost  local\n"), "{t}");
     assert!(
         t.contains(&format!("  m1  DRIFT: has 0123456789ab (hub {version})\n")),

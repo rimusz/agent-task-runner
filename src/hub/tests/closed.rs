@@ -60,7 +60,7 @@ fn a_task_left_on_a_worker_for_a_merged_or_closed_pr_is_not_adopted_and_wakes_no
             "m1",
             Some(status(
                 &[],
-                vec![task("nixer-app-363-android", 363, "needs_attention", "")],
+                vec![task("app-repo-363-android", 363, "needs_attention", "")],
             )),
         );
         for _ in 0..3 {
@@ -118,7 +118,7 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
             &[],
             vec![fresh(cli_task(
                 "mhost-345-abc1234-ios",
-                "nixer-app",
+                "app-repo",
                 "failed",
                 "failed",
             ))],
@@ -130,7 +130,7 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
             &[],
             vec![fresh(cli_task(
                 "m1-345-abc1234-android",
-                "nixer-app",
+                "app-repo",
                 "waiting",
                 "success",
             ))],
@@ -152,7 +152,7 @@ fn fresh_failed_proof_lanes_of_a_merged_pr_do_not_wake() {
             &[],
             vec![fresh(cli_task(
                 "mhost-345-abc1234-ios",
-                "nixer-app",
+                "app-repo",
                 "failed",
                 "failed",
             ))],
@@ -176,15 +176,15 @@ fn an_open_cycle_whose_pr_merges_is_dropped_without_retry_move_or_wake() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-11-ios"],
-            vec![task("nixer-app-11-ios", 11, "running", "")],
+            &["app-repo-11-ios"],
+            vec![task("app-repo-11-ios", 11, "running", "")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-11-android"],
-            vec![task("nixer-app-11-android", 11, "running", "")],
+            &["app-repo-11-android"],
+            vec![task("app-repo-11-android", 11, "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -200,14 +200,14 @@ fn an_open_cycle_whose_pr_merges_is_dropped_without_retry_move_or_wake() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-11-ios", 11, "failed", "failed")],
+            vec![task("app-repo-11-ios", 11, "failed", "failed")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-11-android", 11, "needs_attention", "")],
+            vec![task("app-repo-11-android", 11, "needs_attention", "")],
         )),
     );
     let asked = r.gh.state_calls(11);
@@ -248,14 +248,14 @@ fn a_closed_issue_is_not_retried_or_moved_between_scheduled_polls() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-13-ios", 13, "failed", "failed")],
+            vec![task("app-repo-13-ios", 13, "failed", "failed")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-13-android", 13, "failed", "failed")],
+            vec![task("app-repo-13-android", 13, "failed", "failed")],
         )),
     );
     let edits = r.gh.edits.lock().unwrap().len();
@@ -278,7 +278,7 @@ fn an_unacked_lane_of_a_closed_issue_is_not_reassigned_and_nobody_is_told() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-21-ios", 21, "waiting", "success")],
+            vec![task("app-repo-21-ios", 21, "waiting", "success")],
         )),
     );
     // m1 never shows a task for android; past the ack timeout the lane would
@@ -298,15 +298,15 @@ fn a_stale_cycle_of_a_merged_pr_is_dropped_not_expired() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-353-ios"],
-            vec![task("nixer-app-353-ios", 353, "running", "")],
+            &["app-repo-353-ios"],
+            vec![task("app-repo-353-ios", 353, "running", "")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-353-android"],
-            vec![task("nixer-app-353-android", 353, "running", "")],
+            &["app-repo-353-android"],
+            vec![task("app-repo-353-android", 353, "running", "")],
         )),
     );
     backdate(&r, 353, "ios", 3700);
@@ -332,7 +332,7 @@ fn a_wake_still_owed_when_the_pr_merges_is_never_sent() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-15", 15, "needs_attention", "")],
+            vec![task("app-repo-15", 15, "needs_attention", "")],
         )),
     );
     *r.act.fail_wake.lock().unwrap() = true;
@@ -367,7 +367,7 @@ fn a_finished_cycle_stays_as_history_when_its_issue_closes_afterwards() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-16", 16, "waiting", "success")],
+            vec![task("app-repo-16", 16, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -398,7 +398,7 @@ fn when_github_does_not_answer_nothing_is_adopted_and_no_claimed_wake_is_lost() 
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-347-android", 347, "needs_attention", "")],
+            vec![task("app-repo-347-android", 347, "needs_attention", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -420,11 +420,11 @@ fn when_github_does_not_answer_nothing_is_adopted_and_no_claimed_wake_is_lost() 
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-15", 15, "failed", "failed")],
+            vec![task("app-repo-15", 15, "failed", "failed")],
         )),
     );
     r.hub().outcome_tick().unwrap();
-    assert_eq!(*r.act.retries.lock().unwrap(), vec!["nixer-app-15"]);
+    assert_eq!(*r.act.retries.lock().unwrap(), vec!["app-repo-15"]);
     r.hub().outcome_tick().unwrap();
     let wakes = r.act.wakes.lock().unwrap().clone();
     assert_eq!(wakes.len(), 1, "{wakes:?}");
@@ -442,13 +442,13 @@ fn when_github_does_not_answer_nothing_is_adopted_and_no_claimed_wake_is_lost() 
 fn real_gh_tells_open_closed_and_merged_apart_in_one_call() {
     use super::super::io::{gh_state_args, parse_gh_state};
     assert_eq!(
-        gh_state_args("acme/nixer-app", 363),
+        gh_state_args("acme/app-repo", 363),
         [
             "issue",
             "view",
             "363",
             "--repo",
-            "acme/nixer-app",
+            "acme/app-repo",
             "--json",
             "number,state"
         ]
@@ -502,10 +502,10 @@ esac
         config_path: &dir.path().join("config.toml"),
         gh: gh.display().to_string(),
     };
-    assert_eq!(api.state("acme/nixer-app", 350).unwrap(), GhState::Open);
-    assert_eq!(api.state("acme/nixer-app", 351).unwrap(), GhState::Merged);
-    assert_eq!(api.state("acme/nixer-app", 352).unwrap(), GhState::Closed);
-    assert!(api.state("acme/nixer-app", 353).is_err());
+    assert_eq!(api.state("acme/app-repo", 350).unwrap(), GhState::Open);
+    assert_eq!(api.state("acme/app-repo", 351).unwrap(), GhState::Merged);
+    assert_eq!(api.state("acme/app-repo", 352).unwrap(), GhState::Closed);
+    assert!(api.state("acme/app-repo", 353).is_err());
 }
 
 #[test]

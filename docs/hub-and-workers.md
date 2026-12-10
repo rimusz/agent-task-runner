@@ -31,7 +31,7 @@ flowchart LR
 1. The hub claims an issue and records one lane row per lane in its database (`hub_lanes`), then writes the worker label (one edit).
 2. The **ack** is the worker showing a task for that lane in its `/status`. The hub waits `[hub] ack_timeout` (default `3m`, `0` = off). A worker with `[hub_report]` reports the new task at once, so the hub reads its `/status` within seconds instead of at the next poll.
 3. No task in time: the lane times out with `no ack`, and the hub **reassigns** it to the next eligible worker (swaps the label, records `ack_timeout_reassigned` in `hub_events`, and notifies the repo's `notify_agent`). If no worker can take it (or it was already moved once), the hub **releases** the worker label, fails the lane (`ack_timeout_released`), removes any kept class label, and sends an urgent end-wake.
-   A proof lane (`ios`, `android`, or a whole-issue `atr:test` lane) passes only when its agent ends with `VERDICT: PASS` (#362). `NOT PROVEN`, `FLAKY` or no verdict line ends it `not_proven`, `FAIL` ends it `failed`; neither is retried or moved, and the cycle ends `not_proven` (urgent end-wake naming the lane) or `failed`. Upgrade workers before the hub: a worker older than #362 shows no verdict, so its proof lanes end `not_proven`.
+   A proof lane (`ios`, `android`, or a whole-issue `atr:test` lane) passes only when its agent ends with `VERDICT: PASS` (#362). `NOT PROVEN`, `FLAKY` or no verdict line ends it `not_proven`, `FAIL` ends it `failed`; neither is retried or moved, and the cycle ends `not_proven` (urgent end-wake naming the lane) or `failed`. A worker older than #362 shows no verdict, so its proof lanes end `not_proven`: bring it to the hub's version.
    A worker that already has the lane's task from a run that started before the assignment is never left (#363): only a run that starts after the hand-over counts (`/status` `tasks[].run_started_at`), and a re-label does not run a task again, so moving it would re-run it on another host. While that task is live the lane waits on that worker; once it rests (passed or not) the lane ends `failed` there with `not run in this cycle: …` (`ack_prior_outcome`, log `hub: unacked lane not reassigned: …`). To run it again, comment on the issue or `atr retry <key>` on that worker. The reassign log line says why: `reason="no ack: <worker> showed no start, finish or fail for this lane within <limit>s (waited <n>s)"`.
 4. Open cycle max age: any open cycle older than `[hub] cycle_max_age` (default `6h`, `0` = off) closes as `expired`, removes stale labels, records `cycle_expired`, and sends an urgent end-wake.
 5. Label changes (e.g. re-labelling `atr:test` or adding `atr:<worker>:<lane>`) and new PR head SHAs supersede the open cycle (`cycle_superseded`) and start a fresh one.
@@ -90,7 +90,7 @@ coding_labels = ["atr:code"]
 proof_class_label = "atr:test"
 coding_class_label = "atr:code"
 ack_timeout = "3m"
-notify_agent = "nixer"
+notify_agent = "app-team"
 
 [[worker]]
 name = "mhost"
@@ -155,10 +155,10 @@ Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
 So a **worker-only host still polls GitHub** for its own labels (`atr:<name>`, `:ios`, `:android`) on its `[[repo]]` list, with its own token. That is how a task starts and how follow-up comments arrive. It never polls intake labels and never polls the hub. A report only makes the hub read `/status` sooner: the verdict always comes from `/status`. Details: [HUB.md](HUB.md#worker-reports-and-heartbeats).
 
-`atr worker list` on the hub shows each worker's heartbeat age and last report:
+`atr worker list` on the hub shows each worker's atr release (with `(behind the hub)` or `(ahead of the hub)` when it is not the hub's), heartbeat age and last report:
 
 ```
-m1         atr:m1       remote ios+android [up, running 1, auth ok] · heartbeat 12s ago, last report start nixer-app-12-ios 40s ago
+m1         atr:m1       remote ios+android [up, running 1, auth ok, atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start app-repo-12-ios 40s ago
 ```
 
 `heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
@@ -200,11 +200,11 @@ On the hub:
 
 ```toml
 [hub]
-repos = ["nixer-app", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
+repos = ["app-repo", "atr"]        # [[repo]] names; a repo not listed here is not hub-routed
 
 [hub.allowed_workers]
 atr = ["rhost"]                     # [[repo]] name or GitHub slug
-nixer-app = ["mhost", "m1"]
+app-repo = ["mhost", "m1"]
 ```
 
 On each worker, the `[[repo]] label` of a repo it should work on lists that
@@ -250,8 +250,8 @@ What is on it, top to bottom:
    - **All good**: every machine that should be up answers and can be given work, nothing is stuck, and every waiting issue only waits for room.
    - **Needs attention**: a machine is not answering, GitHub sign-in fails on a machine, a machine is `Limited` (the hub cannot hand it work), an issue cannot be taken by any machine, a machine's shared lists differ from the hub's, a task is stuck, or new work is paused on the hub. The one-line count names the first two when there are any: `2 of 2 machines up, 1 limited · 0 tasks running · 2 waiting, 2 cannot be taken · 0 stuck`. `stuck` counts tasks of the last 24 hours that failed, asked for a person, were closed by the hub for being open too long, or sit with a machine that stopped answering (also older ones); the list under the count has one line per kind (`3 tasks failed in the last 24 hours`, `1 task asked for you in the last 24 hours`, `1 task is stuck on a machine that stopped answering`, `1 task was closed by the hub (open too long)`), and each of those lines is a button that opens the **Failed** tab with no filter, where those rows come first with a red `stuck` badge (hover it for why). The Work section opens on **Running**, or on **Failed** when nothing is running and something is stuck; it picks once, when the page loads, and a refresh never moves it.
    - **Down**: no machine answers, or none is set up. If the page itself cannot reach the hub it says so and shows when it last could.
-2. **Machines**: one compact card each (#403), down and troubled machines first. The card is one or two lines: the name, one state, the atr version, what it is doing now (`working on <repo> #<n>: <title>`, `idle`, or why it is not working), one capacity line (`load 16% · 21.0 GB free · slots 1/2`), and a badge only when something is off (`atr behind the hub`, `heartbeat late`, `lists differ from the hub`, `heavy load`, `low memory`). A click (or Enter/Space on the focused card) opens it in place: the hardware, heartbeat and last `/status` read, what it can test, free disk, the 24 hour load chart, the load and memory gauges, the slots per class, what it runs now and its recent tasks. The page keeps which cards are open on that device, across refreshes and reloads. On a wide screen the closed cards sit side by side; an open card takes the whole row. When the hub publishes shared lists (`[shared_config] serve = true`), the open card also says whether that machine has them (`same as the hub`, `older than the hub's`, `its own (does not follow the hub)`); the last two put the page on `Needs attention`. States: `Up`, `Down` (not answering), `Draining`, `Resting` (outside its `daytime_only` window; not a problem, even when the laptop is asleep), `Paused`, `Busy` (runner lock held or the host is under load), `Needs attention` (GitHub sign-in failing), `Limited` (the hub cannot hand it work, with the reason: for example GitHub intake is off on that machine), `Off` (`enabled = false`).
-3. **Work** across all machines (shown below the top line, above the machine cards; rows the top line counts as stuck come first; below 600 px each row is a small block of `label: value` lines), as tabs with machine, provider and repo filters; each row with the machine, a reason in plain words and links to the issue and pull request:
+2. **Machines**: one compact card each (#403), down and troubled machines first. The card is one or two lines: the name, one state, the atr version, what it is doing now (`working on <repo> #<n>: <title>`, `idle`, or why it is not working), one capacity line (`load 16% · 21.0 GB free · slots 1/2`), and a badge only when something is off (`atr behind the hub`, `atr newer than the hub`, `heartbeat late`, `lists differ from the hub`, `heavy load`, `low memory`). A click (or Enter/Space on the focused card) opens it in place: the hardware, heartbeat and last `/status` read, what it can test, free disk, the 24 hour load chart, the load and memory gauges, the slots per class, what it runs now and its recent tasks. The page keeps which cards are open on that device, across refreshes and reloads. On a wide screen the closed cards sit side by side; an open card takes the whole row. When the hub publishes shared lists (`[shared_config] serve = true`), the open card also says whether that machine has them (`same as the hub`, `older than the hub's`, `its own (does not follow the hub)`); the last two put the page on `Needs attention`. States: `Up`, `Down` (not answering), `Draining`, `Resting` (outside its `daytime_only` window; not a problem, even when the laptop is asleep), `Paused`, `Busy` (runner lock held or the host is under load), `Needs attention` (GitHub sign-in failing), `Limited` (the hub cannot hand it work, with the reason: for example GitHub intake is off on that machine), `Off` (`enabled = false`).
+3. **Work** across all machines (shown below the top line, above the machine cards; rows the top line counts as stuck come first; below 600 px each row is a small block of `label: value` lines; the box keeps one height, about two thirds of the window, and its rows scroll inside it under a sticky header row, with the tabs and filters always at its top), as tabs with machine, provider and repo filters; each row with the machine, a reason in plain words and links to the issue and pull request:
    - **Running**: the latest progress line and for how long.
    - **Waiting**: queued on a machine ("waiting for app #12 to finish", "waiting for a free slot on m1"), handed to a machine that has not started it yet ("handed to m1, not started yet; the hub moves it if it has not started within 3 min"), or not placed at all ("no machine can take it yet: mhost: busy (coding); m1: outside its daytime window"). An issue that waiting will not place reads without "yet" ("no machine can take it: m1: GitHub intake off") and puts the page on `Needs attention` (`1 issue cannot be taken by any machine: acme/app #11`): every machine is out for a reason that needs a person (draining, turned off, not answering, GitHub intake off or sign-in failing, paused, not allowed for the repo, or without the repo or its label). A draining machine alone is still not a problem.
    - **Held**: on hold, with the hold reason.
@@ -284,7 +284,7 @@ The data is `GET /hub.json` on the hub (404 anywhere else). The page and that UR
 
 ### Moving an existing swarm to the one dashboard
 
-1. Upgrade the workers, then the hub ([Upgrade order](#upgrade-order)).
+1. Upgrade the hub, then the workers ([Upgrade order](#upgrade-order)).
 2. Open the hub's page and check that every machine has a card with a recent heartbeat.
 3. On each worker host run `atr service install --role worker` (it writes `ATR_ROLE` = `worker` into the service and reloads it when idle). Its full page is gone: `http://127.0.0.1:7420/` on that host is now the worker's own small page, and `curl http://127.0.0.1:7420/status` still answers.
 4. On each worker host narrow Tailscale Serve to `/status` (commands under [Worker](#worker-every-host-that-runs-tasks)).
@@ -367,14 +367,19 @@ A worker's task that stays `queued` with `waiting for a worktree slot: held by <
 
 ### Upgrade order
 
-1. `atr worker drain --name <w>` for each worker (or `/worker drain`).
-2. Wait until `atr worker list` shows it idle (running 0).
-3. `atr upgrade` on the worker host, then `atr worker undrain`.
-4. Repeat for the next worker; upgrade the **hub last** (`atr upgrade` on the hub host). A hub restart is safe at any time: lanes persist.
+The **hub goes first**; a worker follows only once the hub runs the new version, and a worker never runs a newer atr than its hub (that is not supported).
 
-`atr upgrade` and `atr service restart` manage both services of a host: they restart the worker first and the hub last, and they refuse, touching nothing, while that host's worker has running, queued or open-session work (a queued task would start the moment the service came back). `atr upgrade` checks before it downloads. `atr service restart --only hub` restarts just the hub and never interrupts a task. `atr upgrade --no-restart` swaps the binary and leaves both services on the old version until `atr service restart`. `--force` on `atr service restart` restarts a busy worker and interrupts its task. No `launchctl kickstart` by hand.
+1. `atr upgrade` on the hub host. A hub restart is safe at any time: lanes persist. On a host with both services this also upgrades that host's own worker (one binary).
+2. Check that the hub runs the new version: `ATR_CONFIG=~/.config/atr/hub.toml atr status` or the hub dashboard footer.
+3. For each other worker, one at a time: `atr worker drain --name <w>` (or `/worker drain`), wait until `atr worker list` shows it idle (running 0), `atr upgrade <hub version>` on that worker host, then `atr worker undrain`.
+
+A release whose notes say `LOCKSTEP` (all hosts must upgrade together) or `WORKERS-FIRST` is the exception: it is rolled out by hand, in the order its notes give.
+
+`atr upgrade` and `atr service restart` manage both services of a host: within that host they restart the worker service first and the hub service last, and they refuse, touching nothing, while that host's worker has running, queued or open-session work (a queued task would start the moment the service came back). `atr upgrade` checks before it downloads. `atr service restart --only hub` restarts just the hub and never interrupts a task. `atr upgrade --no-restart` swaps the binary and leaves both services on the old version until `atr service restart`. `--force` on `atr service restart` restarts a busy worker and interrupts its task. No `launchctl kickstart` by hand.
 
 Mixed versions are fine during an upgrade. A worker that reports to a hub older than the report route gets `404`, logs one warning and keeps working; the hub follows an older worker by polling.
+
+To see which machines are behind: `atr worker list` or `atr status` on the hub (`hub heartbeats: m1 heartbeat 12s ago, atr 0.1.80 (behind the hub)`), the badge on the hub dashboard, or `atr doctor` on either side (`hub version <worker>` on the hub, `hub version` on a worker, which also prints the `atr upgrade <version>` to run). A worker learns the hub's version from the answer to its report, so it shows it within one heartbeat ([HUB.md](HUB.md#outcomes)).
 
 **Service files after an upgrade.** `atr upgrade` replaces the binary and restarts the services; it does not rewrite the plists or units that are already installed. When a new atr changes what goes into them, run `atr service upgrade` on the host after `atr upgrade` (`--dry-run` first shows what would be written): it writes the files again with the same role and config, keeps the old ones as `<file>.bak`, saves both state dbs to `~/.local/share/atr/service-upgrade-backup/` and reloads the services that changed, the worker first (only when idle) and the hub last. A file that is up to date is left alone and its service keeps running. Details: [USAGE.md](USAGE.md#maintenance).
 
@@ -404,6 +409,7 @@ To try a version that is not released yet with the whole chain (a hub, workers o
 | A coding lane is `failed` with `passed with nothing delivered: …` | The task's run ended green and no work reached GitHub ([HUB.md](HUB.md#outcomes)). `… uncommitted files in the worktree`, `… unpushed commit and no pull request` or `no commit past <base> …`: the worker could not commit, push or open the pull request; on that worker the task is `needs_attention` and its worktree is kept. Fix the cause there (`gh` login for that repo, the remote, a commit that is refused; the worker's log has it) and `atr retry <key>`, or push and open the pull request by hand from that worktree. `… in the worktree (the task's output is reply)`: the worker's task only replies; it is `waiting` there with its edits uncommitted. `atr repair output <key>` on the worker (its `atr doctor` names such tasks as `coding output`), and check that the issue's class label is in the worker's `[github] coding_labels` (default `atr:code`) with `coding_output = "pr"`. Then put the intake label back for a new cycle. |
 | "worker unreachable" final fail | `/status` was down for 3 polls and no other worker was healthy. Fix the worker (tailscale serve, service up), then re-apply the intake label. |
 | Stuck cycle (issue never claims again) | Normally superseded automatically by label/`head_sha` changes or closed after `cycle_max_age`. To close immediately: `atr hub reset <owner/repo>#<n>` or Telegram `/hub reset <owner/repo> <issue>`, then re-apply the intake label. |
+| `atr doctor` warns `hub version` (worker) or `hub version <worker>` (hub) | That worker runs another atr release than the hub. `behind`: run `atr upgrade <hub version>` on the worker host when it is idle (the doctor hint names the version). `ahead`: the hub is the older one; upgrade the hub host. Two builds of the same release (another git sha) are not a mismatch. |
 | `no heartbeat yet` or `heartbeat LATE` in `atr worker list` | That worker is not reporting. On the worker: `atr status` (`hub report: … FAILING (…)`) and `atr doctor` (`hub report`). `HTTP 404 unknown worker`: `[hub_report] worker` is not a `[[worker]]` name on the hub. `HTTP 404 … not a hub`: `hub_url` points at an atr without `[hub] enabled`, or at an older atr. `HTTP 403 host header denied`: the hub's name is not this machine's MagicDNS name and not in the hub's `allowed_hosts`. Connection refused: the hub is down or `hub_url` is wrong. Lanes are still followed by the `/status` poll meanwhile. |
 | Worker `/status` not reachable from the hub | `curl <status_url>` from the hub host; 403 `host header denied` means the name is not in the worker's `allowed_hosts`. |
 | Reassign did nothing | Only lanes the hub claimed (not observed ones) and not on the local worker move; `/hub reassign` replies "no assigned lane". |

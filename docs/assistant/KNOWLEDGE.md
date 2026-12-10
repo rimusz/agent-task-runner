@@ -86,6 +86,7 @@ or custom dates. Say "in the last 24 hours", never "today"; there is no
 | Is a provider limited? | `status`, `usage` | cooling until, plan usage (5h / 7d windows), `limit` runs |
 | Which slots are taken? | `slots` | held by finished tasks with undelivered work; auto-release after `[worktree] held_slot_release_after` |
 | Hub lane stuck or moved? | `hub cycles`, `worker list` | lane state per worker, `no ack`, `not_proven`, a worker label missing on GitHub |
+| Which hosts are behind the hub? | `worker list`, `doctor` | `atr <version> (behind the hub)` per worker, `hub version <worker>` warnings |
 | Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
 
 ## Chat commands

@@ -444,6 +444,64 @@ pub(crate) fn held_slots_check_with_db(checks: &mut Vec<Check>, cfg: &Config, db
     );
 }
 
+/// `[proof]`: a host that runs proof lanes but names no app repo gives no
+/// lane the loop-flow scope or the standing approval note. Said once, so an
+/// upgrade from a build that had them built in is visible.
+fn proof_app_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let proof_lanes = !cfg.hub.proof_labels.is_empty()
+        || !cfg.hub.proof_class_label.is_empty()
+        || cfg.enabled_watch_repos().iter().any(|r| {
+            r.labels().iter().any(|l| {
+                let l = l.to_ascii_lowercase();
+                l == "proof" || l == "atr:test" || l.ends_with(":ios") || l.ends_with(":android")
+            })
+        });
+    if cfg.proof.app_repos.is_empty() {
+        if proof_lanes {
+            push(
+                checks,
+                "proof scope",
+                Status::Warn,
+                "[proof] app_repos is not set: no proof lane gets the loop-flow scope or a standing approval note".into(),
+                Some("set [proof] app_repos (and standing_approval, scope_file) for the app repo whose proof lanes need them".into()),
+            );
+        }
+        return;
+    }
+    let mut detail = format!("app repos {}", cfg.proof.app_repos.join(","));
+    if cfg.proof.standing_approval.is_empty() {
+        detail.push_str("; no standing_approval note");
+    }
+    match &cfg.proof.scope_file {
+        Some(p) if !p.is_file() => {
+            push(
+                checks,
+                "proof scope",
+                Status::Warn,
+                format!(
+                    "{detail}; scope_file {} not found, the built-in example is used",
+                    p.display()
+                ),
+                Some("point [proof] scope_file at the app's proof-scope.toml".into()),
+            );
+        }
+        Some(p) => push(
+            checks,
+            "proof scope",
+            Status::Ok,
+            format!("{detail}; scope_file {}", p.display()),
+            None,
+        ),
+        None => push(
+            checks,
+            "proof scope",
+            Status::Ok,
+            format!("{detail}; built-in scope"),
+            None,
+        ),
+    }
+}
+
 /// GitHub tasks whose labels say coding but whose stored output is `reply`
 /// (#301): created before #299, when a comment follow-up reset the output.
 fn coding_output_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -737,6 +795,7 @@ pub async fn run_with_listen(
     provider_model_checks(&mut checks, cfg);
     held_slots_check(&mut checks, cfg);
     coding_output_check(&mut checks, cfg);
+    proof_app_check(&mut checks, cfg);
     {
         // Counts files under worktree_root at most once a day: off the
         // async threads.
@@ -2358,11 +2417,12 @@ fn host_slots_check(
 /// delivered its work before it says `waiting` (#299, in v0.1.77).
 pub(crate) const MIN_DELIVERY_CHECK_VERSION: &str = "0.1.77";
 
-/// A `hub version <worker>` warning when a remote worker runs an atr older
-/// than [`MIN_DELIVERY_CHECK_VERSION`] (#301). Such a worker still shows a
-/// `pr` task whose push or `gh pr create` failed as `waiting`, and the hub
-/// passes it. Quiet when the hub itself is older (a dev build), or when the
-/// worker reports no version it can read.
+/// A `hub version <worker>` warning when a remote worker does not run the
+/// hub's atr release (#418: older or newer; the git sha is not compared), or,
+/// worded for what it breaks, an atr older than [`MIN_DELIVERY_CHECK_VERSION`]
+/// (#301): such a worker still shows a `pr` task whose push or `gh pr create`
+/// failed as `waiting`, and the hub passes it. Quiet when the worker reports
+/// no version it can read, or the same release as the hub.
 fn hub_worker_version_check(
     checks: &mut Vec<Check>,
     worker: &str,
@@ -2375,7 +2435,25 @@ fn hub_worker_version_check(
         .unwrap_or("")
         .trim();
     let behind = |v: &str| crate::hub::dash::version_behind(v, MIN_DELIVERY_CHECK_VERSION);
-    if version.is_empty() || !behind(version) || behind(hub_version) {
+    if version.is_empty() {
+        return;
+    }
+    if !behind(version) || behind(hub_version) {
+        if let Some(k) = crate::hub::dash::version_skew(version, hub_version) {
+            let release = |v: &str| v.split_whitespace().next().unwrap_or("").to_string();
+            push(
+                checks,
+                &format!("hub version {worker}"),
+                Status::Warn,
+                format!(
+                    "worker runs atr {}, {} (atr {})",
+                    release(version),
+                    k.of_hub(),
+                    release(hub_version)
+                ),
+                Some("run one atr release on the hub and every worker (`atr upgrade <version>` on the host that differs)".into()),
+            );
+        }
         return;
     }
     push(
@@ -3060,10 +3138,23 @@ fn hub_check(
         format!(
             "enabled; {active} worker(s); intake {}; wake {}",
             cfg.hub.intake_labels.join(","),
-            cfg.hub.notify_agent
+            if cfg.hub.notify_agent.is_empty() {
+                "(none)"
+            } else {
+                cfg.hub.notify_agent.as_str()
+            }
         ),
         None,
     );
+    if cfg.hub.notify_agent.is_empty() {
+        push(
+            checks,
+            "hub notify agent",
+            Status::Warn,
+            "[hub] notify_agent is not set, so the hub sends no end-wake (a repo's own notify_agent still does)".into(),
+            Some("set [hub] notify_agent to the agent that gets the end-wake".into()),
+        );
+    }
     if !cfg.notify.tincan.enabled {
         push(
             checks,
@@ -3206,7 +3297,7 @@ fn tincan_check(checks: &mut Vec<Check>, cfg: &Config) {
             "tincan agent",
             Status::Fail,
             "no default_agent or labels.*.notify_agent".into(),
-            Some("set notify.tincan.default_agent (e.g. nixer)".into()),
+            Some("set notify.tincan.default_agent (e.g. app-team)".into()),
         );
         return;
     }
@@ -3453,6 +3544,39 @@ fn telegram_digest_check(checks: &mut Vec<Check>, cfg: &Config, last_sent: Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof_app_check_warns_only_when_proof_lanes_have_no_app_repo() {
+        let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+        let quiet = crate::config::parse_config_toml(base).unwrap();
+        let mut checks = Vec::new();
+        super::proof_app_check(&mut checks, &quiet);
+        assert!(checks.is_empty());
+        let lanes = crate::config::parse_config_toml(&format!(
+            "{base}[hub]\nproof_labels = [\"atr:go\"]\n"
+        ))
+        .unwrap();
+        super::proof_app_check(&mut checks, &lanes);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, super::Status::Warn);
+        assert!(
+            checks[0].detail.contains("app_repos"),
+            "{}",
+            checks[0].detail
+        );
+        let set = crate::config::parse_config_toml(&format!(
+            "{base}[proof]\napp_repos = [\"app-repo\"]\nscope_file = \"/no/such/scope.toml\"\n"
+        ))
+        .unwrap();
+        let mut checks = Vec::new();
+        super::proof_app_check(&mut checks, &set);
+        assert_eq!(checks[0].status, super::Status::Warn);
+        assert!(
+            checks[0].detail.contains("not found"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
     use super::*;
     use jiff::SignedDuration;
 
@@ -4531,9 +4655,9 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 [[repo]]
-name = "nixer-app"
-path = "/tmp/nixer-app"
-github = "acme/nixer-app"
+name = "app-repo"
+path = "/tmp/app-repo"
+github = "acme/app-repo"
 label = "atr:mhost"
 [hub]
 enabled = true
@@ -4728,6 +4852,20 @@ window = "00:00-00:01"
     }
 
     #[test]
+    fn hub_check_warns_when_no_notify_agent_is_set() {
+        let warn = |cfg: &Config| {
+            let mut checks = Vec::new();
+            hub_check(&mut checks, cfg, &|_| anyhow::bail!("refused"));
+            checks
+                .iter()
+                .find(|c| c.name == "hub notify agent")
+                .map(|c| c.status)
+        };
+        assert_eq!(warn(&hub_cfg("")), Some(Status::Warn));
+        assert_eq!(warn(&hub_cfg("notify_agent = \"ops\"")), None);
+    }
+
+    #[test]
     fn hub_check_fails_an_always_on_worker_that_is_down_or_unauthenticated() {
         let cfg = hub_cfg("");
         let mut checks = Vec::new();
@@ -4773,19 +4911,35 @@ window = "00:00-00:01"
             .as_deref()
             .unwrap_or("")
             .contains("upgrade workers with the hub"));
-        // A worker with the check, one with no version, a dev-build hub
-        // (Cargo.toml version): quiet.
+        // The hub's release (another build of it), no version, a version
+        // that does not parse: quiet.
         for (worker, hub) in [
-            (serde_json::json!({"version": "0.1.77 (abc1234)"}), "0.1.78"),
-            (serde_json::json!({"version": "0.2.0"}), "0.1.78"),
+            (
+                serde_json::json!({"version": "0.1.78 (abc1234)"}),
+                "0.1.78 (def5678)",
+            ),
             (serde_json::json!({"waiting": false}), "0.1.78"),
             (serde_json::json!({"version": "garbage"}), "0.1.78"),
-            (serde_json::json!({"version": "0.1.70"}), "0.1.1 (abc1234)"),
         ] {
             assert!(
                 line(worker.clone(), hub).is_empty(),
                 "{worker} on hub {hub}"
             );
+        }
+        // #418: any other release is a mismatch, older or newer; a worker
+        // past the delivery check gets the plain mismatch wording, and so
+        // does one behind a dev-build hub (Cargo.toml version).
+        for (worker, hub, word) in [
+            ("0.1.77 (abc1234)", "0.1.78", "behind the hub"),
+            ("0.2.0", "0.1.78", "ahead of the hub"),
+            ("0.1.70", "0.1.1 (abc1234)", "ahead of the hub"),
+        ] {
+            let got = line(serde_json::json!({ "version": worker }), hub);
+            assert_eq!(got.len(), 1, "{worker} on hub {hub}");
+            assert_eq!(got[0].name, "hub version m1");
+            assert_eq!(got[0].status, Status::Warn);
+            assert!(got[0].detail.contains(word), "{}", got[0].detail);
+            assert!(!got[0].detail.contains("gh pr create"), "{}", got[0].detail);
         }
     }
 
@@ -4874,7 +5028,7 @@ window = "00:00-00:01"
         hub_check(&mut checks, &cfg, &|_| anyhow::bail!("x"));
         assert!(checks
             .iter()
-            .any(|c| c.name == "hub repo nixer-app" && c.status == Status::Warn));
+            .any(|c| c.name == "hub repo app-repo" && c.status == Status::Warn));
         cfg.hub.enabled = false;
         let mut checks = Vec::new();
         hub_check(&mut checks, &cfg, &|_| panic!("hub off: no fetch"));
@@ -4960,7 +5114,7 @@ allowed_chat_ids = []
 [notify.tincan]
 enabled = true
 bin = "/no/such/tincan-bin"
-default_agent = "nixer"
+default_agent = "app-team"
 "#,
         );
         let report = run(&cfg, &path, false).await;
@@ -4988,7 +5142,7 @@ default_agent = "nixer"
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 "#,
             bin.display()
         ));
@@ -4998,7 +5152,7 @@ default_agent = "nixer"
         let ping = report
             .checks
             .iter()
-            .find(|c| c.name == "tincan ping nixer")
+            .find(|c| c.name == "tincan ping app-team")
             .unwrap();
         assert_eq!(ping.status, Status::Ok, "{}", ping.detail);
     }
@@ -5049,7 +5203,7 @@ bin = "{}"
 [notify.tincan]
 enabled = true
 bin = "{}"
-default_agent = "nixer"
+default_agent = "app-team"
 "#,
             bin.display()
         ));
@@ -5057,7 +5211,7 @@ default_agent = "nixer"
         let ping = report
             .checks
             .iter()
-            .find(|c| c.name == "tincan ping nixer")
+            .find(|c| c.name == "tincan ping app-team")
             .unwrap();
         assert_eq!(ping.status, Status::Warn, "{}", ping.detail);
         assert!(ping.detail.starts_with("failed:"), "{}", ping.detail);
@@ -5114,12 +5268,12 @@ default_agent = "nixer"
             tmp.path(),
             "queued-slow",
             r#"#!/bin/sh
-echo 'tincan: ping nixer (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
+echo 'tincan: ping app-team (request 900722e81e91cdc4b714): Get "http://100.64.0.20:8080/v1/requests/900722e81e91cdc4b714?wait=20": context deadline exceeded' >&2
 exit 1
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(&mut checks, &queued_slow, "nixer", exits_itself, &[]);
+        push_tincan_ping(&mut checks, &queued_slow, "app-team", exits_itself, &[]);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
         assert!(checks[0].detail.starts_with("slow"), "{}", checks[0].detail);
@@ -5156,7 +5310,7 @@ exit 1
         let checks = loop {
             let _ = std::fs::remove_file(&printed);
             let mut checks = Vec::new();
-            push_tincan_ping(&mut checks, &slow_killed, "nixer", budget, &[]);
+            push_tincan_ping(&mut checks, &slow_killed, "app-team", budget, &[]);
             if printed.exists() {
                 break checks;
             }
@@ -5175,10 +5329,10 @@ exit 1
         let unknown = write_exec_script(
             tmp.path(),
             "unknown-peer",
-            "#!/bin/sh\necho 'tincan: relay: no such agent: nixer (HTTP 404)' >&2\nexit 1\n",
+            "#!/bin/sh\necho 'tincan: relay: no such agent: app-team (HTTP 404)' >&2\nexit 1\n",
         );
         let mut checks = Vec::new();
-        push_tincan_ping(&mut checks, &unknown, "nixer", exits_itself, &[]);
+        push_tincan_ping(&mut checks, &unknown, "app-team", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -5210,7 +5364,7 @@ exit 1
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(&mut checks, &refused, "nixer", exits_itself, &[]);
+        push_tincan_ping(&mut checks, &refused, "app-team", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -5228,7 +5382,7 @@ exit 1
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(&mut checks, &send_timeout, "nixer", exits_itself, &[]);
+        push_tincan_ping(&mut checks, &send_timeout, "app-team", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -5243,7 +5397,7 @@ exit 1
         push_tincan_ping(
             &mut checks,
             &silent_hang,
-            "nixer",
+            "app-team",
             std::time::Duration::from_millis(200),
             &[],
         );
@@ -5257,7 +5411,7 @@ exit 1
         // 7. Plain non-zero exit still warns.
         let bad = write_exec_script(tmp.path(), "bad-tincan", "#!/bin/sh\nexit 2\n");
         let mut checks = Vec::new();
-        push_tincan_ping(&mut checks, &bad, "nixer", exits_itself, &[]);
+        push_tincan_ping(&mut checks, &bad, "app-team", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Warn);
         assert!(
             checks[0].detail.starts_with("failed:"),
@@ -5289,7 +5443,7 @@ exit 0
 "#,
         );
         let mut checks = Vec::new();
-        push_tincan_ping(&mut checks, &legacy, "nixer", exits_itself, &[]);
+        push_tincan_ping(&mut checks, &legacy, "app-team", exits_itself, &[]);
         assert_eq!(checks[0].status, Status::Ok, "{:?}", checks[0]);
         assert_eq!(checks[0].detail, "reachable");
     }
@@ -6034,9 +6188,9 @@ enabled = true
 [hub]
 enabled = true
 [[repo]]
-name = "nixer-app"
+name = "app-repo"
 path = "/tmp/a"
-github = "o/nixer-app"
+github = "o/app-repo"
 label = "atr:mhost"
 [[worker]]
 name = "mhost"
@@ -6069,7 +6223,7 @@ kind = "claude"
         hub_worker_labels_check(&mut checks, &cfg, &have);
         assert_eq!(checks.len(), 1, "{checks:?}");
         let c = &checks[0];
-        assert_eq!(c.name, "hub labels nixer-app");
+        assert_eq!(c.name, "hub labels app-repo");
         assert_eq!(c.status, Status::Warn);
         assert!(
             c.detail
@@ -6079,7 +6233,7 @@ kind = "claude"
         );
         assert_eq!(
             c.hint.as_deref(),
-            Some("create them (atr never does): gh label create atr:rhost:ios --repo o/nixer-app")
+            Some("create them (atr never does): gh label create atr:rhost:ios --repo o/app-repo")
         );
 
         let all = |_: &str| -> anyhow::Result<Vec<String>> {
@@ -6096,7 +6250,7 @@ kind = "claude"
         let mut checks = Vec::new();
         hub_worker_labels_check(&mut checks, &cfg, &all);
         assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
-        assert_eq!(checks[0].detail, "o/nixer-app: 5 worker label(s) exist");
+        assert_eq!(checks[0].detail, "o/app-repo: 5 worker label(s) exist");
     }
 
     #[test]

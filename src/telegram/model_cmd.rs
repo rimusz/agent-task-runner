@@ -122,6 +122,17 @@ fn check(
     }
 }
 
+/// Store chat settings; a failed write is said, not hidden.
+fn save(shared: &Shared, pairs: &[(&str, &str)]) -> Result<(), String> {
+    for (k, v) in pairs {
+        shared
+            .db
+            .meta_set(k, v)
+            .map_err(|e| format!("could not save the setting: {e:#}"))?;
+    }
+    Ok(())
+}
+
 fn reply(chat: i64, text: String) -> Outgoing {
     Outgoing {
         chat_id: chat,
@@ -156,6 +167,14 @@ pub(super) fn settings_text(shared: &Shared, chat: i64) -> String {
 /// `/model`, `/model <provider> [model]`, `/model reset`.
 pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
+    // Changing it is owner-only, like `/assistant` (#402); showing it is not.
+    if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
+        return reply(
+            chat,
+            "only an owner ([[telegram.agent.owner]]) can change this chat's provider or model"
+                .into(),
+        );
+    }
     match args {
         [] => reply(
             chat,
@@ -166,10 +185,15 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
             ),
         ),
         ["reset"] | ["auto"] => {
-            let _ = shared
-                .db
-                .meta_set(&super::assistant::assistant_pref_key(chat), "");
-            let _ = shared.db.meta_set(&chat_model_key(chat), "");
+            if let Err(e) = save(
+                shared,
+                &[
+                    (&super::assistant::assistant_pref_key(chat), ""),
+                    (&chat_model_key(chat), ""),
+                ],
+            ) {
+                return reply(chat, e);
+            }
             reply(
                 chat,
                 format!(
@@ -184,14 +208,17 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
             match check(shared, &cfg, provider, model) {
                 Err(e) => reply(chat, e),
                 Ok(note) => {
-                    let _ = shared
-                        .db
-                        .meta_set(&super::assistant::assistant_pref_key(chat), provider);
-                    let _ = shared
-                        .db
-                        .meta_set(&chat_model_key(chat), model.unwrap_or(""));
+                    if let Err(e) = save(
+                        shared,
+                        &[
+                            (&super::assistant::assistant_pref_key(chat), provider),
+                            (&chat_model_key(chat), model.unwrap_or("")),
+                        ],
+                    ) {
+                        return reply(chat, e);
+                    }
                     let mut text = format!(
-                        "chat now uses {provider}{} from the next turn (a fresh session with a short summary).\n{}",
+                        "chat now uses {provider}{} from the next turn (switching between two named models starts a fresh session).\n{}",
                         model.map(|m| format!(" / {m}")).unwrap_or_default(),
                         settings_text(shared, chat)
                     );
@@ -210,6 +237,14 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
 /// `/task_model`, `/task_model <provider> [model]`, `/task_model reset`.
 pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
+    // Changing it is owner-only, like `/assistant` (#402); showing it is not.
+    if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
+        return reply(
+            chat,
+            "only an owner ([[telegram.agent.owner]]) can change the provider or model for tasks"
+                .into(),
+        );
+    }
     match args {
         [] => reply(
             chat,
@@ -220,7 +255,9 @@ pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Ou
             ),
         ),
         ["reset"] | ["auto"] => {
-            let _ = shared.db.meta_set(&task_model_key(chat), "");
+            if let Err(e) = save(shared, &[(&task_model_key(chat), "")]) {
+                return reply(chat, e);
+            }
             reply(
                 chat,
                 format!(
@@ -238,7 +275,9 @@ pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Ou
                         Some(m) => format!("{provider} {m}"),
                         None => provider.to_string(),
                     };
-                    let _ = shared.db.meta_set(&task_model_key(chat), &value);
+                    if let Err(e) = save(shared, &[(&task_model_key(chat), &value)]) {
+                        return reply(chat, e);
+                    }
                     let mut text = format!(
                         "tasks started from this chat now prefer {provider}{} (class lists, limits and fallback still apply; `/add --model` pins one provider).\n{}",
                         model.map(|m| format!(" / {m}")).unwrap_or_default(),

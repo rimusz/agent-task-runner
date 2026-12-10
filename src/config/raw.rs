@@ -55,6 +55,8 @@ pub struct RawConfig {
     #[serde(default)]
     pub checklist: RawChecklist,
     #[serde(default)]
+    pub proof: RawProof,
+    #[serde(default)]
     pub scratch: RawScratch,
     #[serde(default)]
     pub lessons: RawLessons,
@@ -145,7 +147,7 @@ pub struct RawConfig {
     #[serde(default)]
     pub overflow_on_cap: Option<bool>,
     /// Extra directories (besides the worktree) whose recent file writes count
-    /// as heartbeat liveness (e.g. `["~/nixer-qa"]`).
+    /// as heartbeat liveness (e.g. `["~/app-qa"]`).
     #[serde(default)]
     pub liveness_paths: Vec<String>,
     /// Per-label overrides (`[labels.proof]`) for the run wall-clock cap.
@@ -331,6 +333,9 @@ pub struct RawRepo {
     /// Hub end-wake agent for this repo; empty = `[hub] notify_agent`.
     #[serde(default)]
     pub notify_agent: String,
+    /// Agent that owns this repo's needs-attention tasks (#424); empty = off.
+    #[serde(default)]
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -359,6 +364,9 @@ pub struct RawNotify {
     pub timeout: String,
     #[serde(default)]
     pub tincan: RawTincan,
+    /// Needs-attention classes that stay with the human (#424); empty = none.
+    #[serde(default)]
+    pub human_classes: Vec<String>,
 }
 
 /// `[notify.tincan]`: push task events to an Agent Tincan teammate.
@@ -619,6 +627,10 @@ pub struct RawTelegramDeny {
     /// PATH-prepended git/rm/launchctl/sudo shims. Off by default.
     #[serde(default)]
     pub wrapper: bool,
+    /// Branches besides `main` and `develop` that `git branch -D` must not
+    /// delete (default rules and the git shim).
+    #[serde(default)]
+    pub protected_branches: Vec<String>,
 }
 
 /// `[telegram.agent.memory]`. All defaults keep memory off.
@@ -1723,6 +1735,23 @@ impl Default for RawScratch {
             scope: ScratchScope::default(),
         }
     }
+}
+
+/// `[proof]`: an app repo whose proof lanes get the loop-flow scope and a
+/// standing approval note. Empty = no repo is such an app repo.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawProof {
+    /// Repo names (the last part of a path or GitHub slug, any case).
+    #[serde(default)]
+    pub app_repos: Vec<String>,
+    /// Text added to the pre-authorized block of a proof lane on such a repo.
+    #[serde(default)]
+    pub standing_approval: String,
+    /// Proof scope file used when the repo has none of its own
+    /// (`.atr/proof-scope.toml`, `qa/e2e/proof-scope.toml`). Empty = the
+    /// built-in example.
+    #[serde(default)]
+    pub scope_file: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

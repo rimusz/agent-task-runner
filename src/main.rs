@@ -192,12 +192,12 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
-        /// Touched Dev Client flows for a Nixer proof lane
+        /// Touched Dev Client flows for an app proof lane
         /// (`--loop-flows customer.smoke,provider.smoke`).
         /// Comma-separated ids; whitespace is trimmed, empty entries are
         /// dropped, order is kept, duplicates are dropped. Unknown or empty
         /// tokens are an error and the task is not started. On a task that
-        /// is not a Nixer proof lane the list is stored and ignored. A brief
+        /// is not an app proof lane the list is stored and ignored. A brief
         /// line `loop-flows:` is used only when this flag is absent.
         #[arg(long, value_name = "FLOWS")]
         loop_flows: Option<String>,
@@ -1481,6 +1481,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     changed_files: None,
                     liveness_paths,
                     target_branch,
+                    soft_model: None,
+                    clear_provider_hint: false,
                 },
                 model.as_deref(),
             )?;

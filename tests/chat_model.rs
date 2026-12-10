@@ -84,6 +84,15 @@ fn claude_args(h: &Harness) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The task's soft model (`/task_model`, `--prefer`), stored before queueing.
+fn soft(h: &Harness, key: &str) -> String {
+    h.shared
+        .db
+        .meta_get(&atr::scheduler::soft_model_key(key))
+        .unwrap()
+        .unwrap_or_default()
+}
+
 fn has_model(args: &[String], model: &str) -> bool {
     args.windows(2).any(|w| w[0] == "--model" && w[1] == model)
 }
@@ -141,10 +150,98 @@ async fn model_shows_validates_switches_and_resets_the_chat() {
         args[1]
     );
 
+    assert_eq!(
+        h.shared.db.get_task(KEY).unwrap().unwrap().provider_hint,
+        "claude"
+    );
     let reset = say(&h, "/model reset")[0].text.clone();
     assert!(reset.contains("chat: default"), "{reset}");
     turn(&h, "fourth", 4).await;
     assert_eq!(runs(&h)[3].provider, "grok");
+    // The reset turn clears the hint `/model claude` left, so a cooling
+    // default falls through the assistant order, not back to claude.
+    assert_eq!(
+        h.shared.db.get_task(KEY).unwrap().unwrap().provider_hint,
+        "",
+        "/model reset must not leave the last provider as the hint"
+    );
+}
+
+#[tokio::test]
+async fn a_different_assistant_pin_drops_the_chat_model() {
+    let h = harness().await;
+    say(&h, "/model claude claude-opus-5-5");
+    say(&h, "/assistant claude");
+    assert!(say(&h, "/model")[0]
+        .text
+        .contains("chat: claude / claude-opus-5-5"));
+    say(&h, "/assistant grok");
+    let shown = say(&h, "/model")[0].text.clone();
+    assert!(shown.contains("chat: grok\ntasks:"), "{shown}");
+    say(&h, "/model claude claude-opus-5-5");
+    say(&h, "/assistant auto");
+    assert!(say(&h, "/model")[0].text.contains("chat: default"));
+    assert!(
+        h.shared
+            .db
+            .meta_get("telegram.assistant.model.42")
+            .unwrap()
+            .unwrap_or_default()
+            .is_empty(),
+        "/assistant auto clears the /model id too"
+    );
+}
+
+#[tokio::test]
+async fn a_cooled_chat_model_is_not_passed_to_the_cli_again() {
+    // #402 review: the soft model hit its own quota and cools; the next turn
+    // stays on the chat's provider with the provider's own model.
+    let h = harness().await;
+    say(&h, "/model claude claude-opus-5-5");
+    let until = atr::db::cooldown_rfc3339(Duration::from_secs(3600));
+    h.shared
+        .db
+        .set_model_cooldown("claude", "claude-opus-5-5", &until)
+        .unwrap();
+    turn(&h, "hello", 1).await;
+    assert_eq!(runs(&h)[0].provider, "claude");
+    let args = claude_args(&h);
+    assert!(!has_model(&args[0], "claude-opus-5-5"), "{:?}", args[0]);
+}
+
+#[tokio::test]
+async fn a_queued_follow_up_keeps_its_soft_model_soft() {
+    // #402 review: a follow-up queued behind a live run must not turn the
+    // soft model into the strict `model_override` pin.
+    let h = harness().await;
+    let key = "host-follow-up";
+    h.shared.db.upsert_task(key, "/repo", None).unwrap();
+    h.shared.db.set_status(key, "running").unwrap();
+    let out = h
+        .shared
+        .submit_with_model(
+            key,
+            "and this",
+            "telegram",
+            None,
+            None,
+            false,
+            true,
+            atr::SubmitOpts {
+                provider_hint: Some("claude".into()),
+                soft_model: Some("claude-opus-5-5".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(out, atr::SubmitOutcome::Queued));
+    let t = h.shared.db.get_task(key).unwrap().unwrap();
+    assert_eq!(soft(&h, key), "claude-opus-5-5");
+    assert!(
+        t.model_override.is_empty() && !atr::scheduler::strictly_pinned(&t),
+        "a soft model never pins"
+    );
 }
 
 #[tokio::test]
@@ -160,6 +257,14 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
     );
 
     let card = say(&h, "/add host check the disk");
+    assert!(
+        card[0].text.contains("provider: claude")
+            && card[0]
+                .text
+                .contains("model: claude-opus-5-5 (preferred; falls back)"),
+        "the Confirm card shows the /task_model default: {}",
+        card[0].text
+    );
     let done = press_first(&h, &card[0]);
     assert!(
         done[0].text.contains("on claude/claude-opus-5-5"),
@@ -175,10 +280,28 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
         .find(|t| t.key.starts_with("host-"))
         .unwrap();
     assert_eq!(task.provider_hint, "claude");
-    assert_eq!(task.model_override, "claude-opus-5-5");
+    assert_eq!(soft(&h, &task.key), "claude-opus-5-5");
     assert!(
-        !task.pin_strict,
+        task.model_override.is_empty() && !atr::scheduler::strictly_pinned(&task),
         "soft: class order, limits and fallback still apply"
+    );
+    // The run on claude gets that model on its command line.
+    let key = task.key.clone();
+    h.wait_until(&key, 60_000, |h| {
+        h.shared
+            .db
+            .list_runs(Some(&key))
+            .unwrap()
+            .iter()
+            .any(|r| r.outcome.is_some())
+    })
+    .await;
+    assert!(
+        claude_args(&h)
+            .iter()
+            .any(|a| has_model(a, "claude-opus-5-5")),
+        "{:?}",
+        claude_args(&h)
     );
 
     // A line that names its own provider wins over the default.
@@ -200,8 +323,8 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
     assert_eq!(
         (
             t.provider_hint.as_str(),
-            t.model_override.as_str(),
-            t.pin_strict
+            soft(&h, &t.key).as_str(),
+            atr::scheduler::strictly_pinned(&t)
         ),
         ("grok", "grok-4.6", false)
     );
@@ -224,4 +347,145 @@ async fn model_commands_are_off_by_default() {
         let t = say(&h, cmd)[0].text.clone();
         assert!(t.contains("model_commands = true"), "{cmd}: {t}");
     }
+}
+
+#[tokio::test]
+async fn a_soft_model_never_pins_a_task_to_a_cooling_provider() {
+    // `/task_model claude <model>` while claude cools down: the task runs on
+    // the next provider, with that provider's own model, instead of waiting.
+    let h = harness().await;
+    say(&h, "/task_model claude claude-opus-5-5");
+    let until = atr::db::cooldown_rfc3339(Duration::from_secs(3600));
+    h.shared.db.set_cooldown("claude", &until).unwrap();
+    let card = say(&h, "/add host check the disk");
+    press_first(&h, &card[0]);
+    let key = h
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.key.starts_with("host-"))
+        .unwrap()
+        .key;
+    h.wait_until(&key, 60_000, |h| {
+        h.shared
+            .db
+            .list_runs(Some(&key))
+            .unwrap()
+            .iter()
+            .any(|r| r.outcome.is_some())
+    })
+    .await;
+    let runs = h.shared.db.list_runs(Some(&key)).unwrap();
+    assert!(
+        runs.iter().all(|r| r.provider != "claude"),
+        "{:?}",
+        runs.iter().map(|r| &r.provider).collect::<Vec<_>>()
+    );
+    for inv in h.invocations() {
+        let args: Vec<String> = inv["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(!has_model(&args, "claude-opus-5-5"), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_soft_model_at_its_limit_cools_and_the_provider_runs_its_own_model() {
+    // #402: claude has no fallback_models. The soft model hits its quota:
+    // that model cools, the task stays on claude, and the next run has no
+    // `--model` for it.
+    let h = harness().await;
+    std::fs::write(
+        h.fake_dir.join("claude.behavior.claude-opus-5-5"),
+        "rate_limit",
+    )
+    .unwrap();
+    say(&h, "/task_model claude claude-opus-5-5");
+    let card = say(&h, "/add host check the disk");
+    press_first(&h, &card[0]);
+    let key = h
+        .shared
+        .db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.key.starts_with("host-"))
+        .unwrap()
+        .key;
+    h.wait_until(&key, 60_000, |h| {
+        h.shared
+            .db
+            .list_runs(Some(&key))
+            .unwrap()
+            .iter()
+            .any(|r| r.outcome.as_deref() == Some("success"))
+    })
+    .await;
+    let runs = h.shared.db.list_runs(Some(&key)).unwrap();
+    assert!(
+        runs.iter().all(|r| r.provider == "claude"),
+        "stays on claude: {:?}",
+        runs.iter()
+            .map(|r| (&r.provider, &r.outcome))
+            .collect::<Vec<_>>()
+    );
+    assert!(h
+        .shared
+        .db
+        .cooled_models("claude")
+        .unwrap()
+        .iter()
+        .any(|m| m == "claude-opus-5-5"));
+    let args = claude_args(&h);
+    assert!(has_model(&args[0], "claude-opus-5-5"), "{:?}", args[0]);
+    assert!(
+        !has_model(args.last().unwrap(), "claude-opus-5-5"),
+        "{:?}",
+        args.last()
+    );
+    assert!(
+        !h.shared.db.provider_blocked("claude").unwrap().0,
+        "the provider itself is not cooled"
+    );
+}
+
+#[tokio::test]
+async fn only_an_owner_changes_the_chat_or_task_model() {
+    // #402: like `/assistant`, setting or resetting is owner-only once
+    // owners are listed; showing the settings is not.
+    let h = harness().await;
+    {
+        let mut cfg = h.shared.config.write().unwrap();
+        cfg.telegram.allowed_chat_ids = vec![42, 43];
+        cfg.telegram.agent.enabled = true;
+        cfg.telegram.agent.owners = vec![atr::config::Owner {
+            name: "Owner".into(),
+            telegram: 42,
+            slack: String::new(),
+        }];
+    }
+    let say_as = |chat: i64, text: &str| -> String {
+        let upd = serde_json::json!({"message":{"chat":{"id":chat,"type":"private"},"from":{"id":chat},"text":text}});
+        atr::telegram::handle_update(&h.shared, &upd).unwrap()[0]
+            .text
+            .clone()
+    };
+    for cmd in [
+        "/model claude",
+        "/model reset",
+        "/task_model grok",
+        "/task_model reset",
+    ] {
+        let t = say_as(43, cmd);
+        assert!(t.contains("only an owner"), "{cmd}: {t}");
+    }
+    assert!(say_as(43, "/model").contains("choices:"), "showing is open");
+    assert!(say_as(42, "/model claude").contains("chat now uses claude"));
+    assert!(say_as(42, "/model reset").contains("chat model reset"));
+    assert!(say_as(42, "/task_model grok").contains("prefer grok"));
 }

@@ -36,7 +36,7 @@ fn row(key: &str, status: &str, last_run: i64) -> TaskReportRow {
     TaskReportRow {
         key: key.into(),
         status: status.into(),
-        repo: "nixer-app".into(),
+        repo: "app-repo".into(),
         issue: Some(7),
         role: "worker".into(),
         parent: String::new(),
@@ -164,7 +164,7 @@ fn diff_reports_queue_start_finish_and_fail_once_each() {
         vec![pair("finish", "a"), pair("queue", "c"), pair("queue", "d")]
     );
     assert_eq!(ev[0].status, "done");
-    assert_eq!((ev[0].repo.as_str(), ev[0].issue), ("nixer-app", Some(7)));
+    assert_eq!((ev[0].repo.as_str(), ev[0].issue), ("app-repo", Some(7)));
     assert_eq!(ev[0].at, "t1");
 
     // Nothing changed: nothing reported.
@@ -288,7 +288,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
         version: "0.1.75".into(),
         interval_secs: 30,
         heartbeat: Beat {
-            running: vec!["nixer-app-7-ios".into()],
+            running: vec!["app-repo-7-ios".into()],
             queued: 2,
             ..Beat::default()
         },
@@ -324,7 +324,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
         },
         TaskEvent {
             kind: "finish".into(),
-            task: "nixer-app-7-ios".into(),
+            task: "app-repo-7-ios".into(),
             ..TaskEvent::default()
         },
     ];
@@ -336,13 +336,13 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
     assert!(hub.hub_link.take_pushed());
     assert!(!hub.hub_link.take_pushed(), "one poll per push");
     let rows = hub.db.hub_heartbeats().unwrap();
-    assert_eq!(rows[0].last_event, "finish nixer-app-7-ios");
+    assert_eq!(rows[0].last_event, "finish app-repo-7-ios");
     assert_eq!(rows[0].reports, 2);
 
     // The next plain heartbeat keeps the last task report.
     receive(&hub, beat.clone());
     let rows = hub.db.hub_heartbeats().unwrap();
-    assert_eq!(rows[0].last_event, "finish nixer-app-7-ios");
+    assert_eq!(rows[0].last_event, "finish app-repo-7-ios");
     assert_eq!(rows[0].reports, 3);
 
     // A worker's first report after its start asks for a poll too.
@@ -429,7 +429,7 @@ fn heartbeat_view_shows_age_late_and_the_last_report() {
         &hb(
             "2026-12-03T11:51:00Z",
             30,
-            "finish nixer-app-7-ios",
+            "finish app-repo-7-ios",
             "2026-12-03T11:50:00Z",
         ),
         now,
@@ -437,7 +437,7 @@ fn heartbeat_view_shows_age_late_and_the_last_report() {
     assert_eq!(late["stale"], true);
     assert_eq!(
         heartbeat_text(Some(&late)),
-        "heartbeat LATE 9m ago, last report finish nixer-app-7-ios 10m ago"
+        "heartbeat LATE 9m ago, last report finish app-repo-7-ios 10m ago"
     );
     assert_eq!(heartbeat_text(None), "no heartbeat yet");
     assert_eq!(heartbeat_text(Some(&Value::Null)), "no heartbeat yet");
@@ -469,7 +469,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
             interval_secs: 30,
             events: vec![TaskEvent {
                 kind: "start".into(),
-                task: "nixer-app-7".into(),
+                task: "app-repo-7".into(),
                 ..TaskEvent::default()
             }],
             ..Report::default()
@@ -479,14 +479,14 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     let beats = st["hub_heartbeats"].as_array().unwrap();
     assert_eq!(beats.len(), 1, "{beats:?}");
     assert_eq!(beats[0]["worker"], "m1");
-    assert_eq!(beats[0]["last_event"], "start nixer-app-7");
+    assert_eq!(beats[0]["last_event"], "start app-repo-7");
     // This hub is also the local worker `mhost`: it reports in process.
     assert_eq!(st["hub_report"]["target"], "this process");
     let lines = status_lines(&st).join("\n");
     assert!(
         lines.starts_with("hub report: as mhost to this process")
             && lines.contains("hub heartbeats: m1 heartbeat ")
-            && lines.contains("s ago, last report start nixer-app-7"),
+            && lines.contains("s ago, last report start app-repo-7"),
         "{lines}"
     );
 
@@ -506,7 +506,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     };
     assert!(
         line("m1").contains("] · heartbeat ")
-            && line("m1").contains("s ago, last report start nixer-app-7 "),
+            && line("m1").contains("s ago, last report start app-repo-7 "),
         "{text}"
     );
     assert!(line("mhost").ends_with("· no heartbeat yet"), "{text}");
@@ -526,8 +526,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
 
-    s.db.upsert_task("nixer-app-7", "nixer-app", Some(7))
-        .unwrap();
+    s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
     // First step: a boot report with the heartbeat and no events (baseline).
     let first = rep.step(&s, &cfg, &tgt).expect("first report is due");
     assert!(first.boot);
@@ -545,12 +544,12 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     assert!(rep.step(&s, &cfg, &tgt).is_none());
 
     // A task starts: reported at once.
-    s.db.set_status("nixer-app-7", "running").unwrap();
+    s.db.set_status("app-repo-7", "running").unwrap();
     let r = rep
         .step(&s, &cfg, &tgt)
         .expect("a task event is due at once");
     assert!(!r.boot);
-    assert_eq!(kinds(&r.events), vec![pair("start", "nixer-app-7")]);
+    assert_eq!(kinds(&r.events), vec![pair("start", "app-repo-7")]);
 
     // The hub is down: the event stays queued and is not re-sent every tick.
     rep.settle(
@@ -562,7 +561,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     assert!(link().last_error.contains("connection refused"));
     // The time of the last good report survives a failure.
     assert!(!link().last_ok.is_empty());
-    s.db.set_status("nixer-app-7", "done").unwrap();
+    s.db.set_status("app-repo-7", "done").unwrap();
     assert!(rep.step(&s, &cfg, &tgt).is_none(), "waits before the retry");
 
     // At the retry both events go out together, oldest first.
@@ -570,7 +569,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
     assert_eq!(
         kinds(&r.events),
-        vec![pair("start", "nixer-app-7"), pair("finish", "nixer-app-7")]
+        vec![pair("start", "app-repo-7"), pair("finish", "app-repo-7")]
     );
     rep.settle(&s, r.events.len(), &Ok(Value::Null));
     assert_eq!((link().failures, link().pending_events), (0, 0));
@@ -697,14 +696,14 @@ fn receive_strips_control_characters_from_what_it_stores_and_logs() {
             },
             events: vec![TaskEvent {
                 kind: "finish".into(),
-                task: "nixer-app-7\nhub: end-wake sent".into(),
+                task: "app-repo-7\nhub: end-wake sent".into(),
                 ..TaskEvent::default()
             }],
             ..Report::default()
         },
     );
     let h = &hub.db.hub_heartbeats().unwrap()[0];
-    assert_eq!(h.last_event, "finish nixer-app-7?hub: end-wake sent");
+    assert_eq!(h.last_event, "finish app-repo-7?hub: end-wake sent");
     assert_eq!(h.version, "0.1.75?INFO forged");
     assert!(h.detail.contains("a?[31mb"), "{}", h.detail);
 }
@@ -744,6 +743,131 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     // A hub from before #242 does not say: unknown, never "draining".
     rep.settle(&hub, 0, &Ok(json!({"ok": true})));
     assert_eq!(link().drain, None);
+}
+
+/// #418: the worker keeps the hub's version from the answer and shows it in
+/// `/status`, `atr status` and `atr doctor`; a mismatch is flagged.
+#[test]
+fn the_worker_keeps_the_hub_version_and_flags_a_mismatch() {
+    let d = tempfile::tempdir().unwrap();
+    let w = shared_with(
+        d.path(),
+        "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+    );
+    let cfg = w.config.read().unwrap().clone();
+    let link = || delivery(&cfg, &w.db).unwrap();
+    let doctor = || {
+        doctor_findings(&cfg, &w.db, Timestamp::now())
+            .into_iter()
+            .find(|f| f.0 == "hub version")
+    };
+    let own = crate::VERSION.split_whitespace().next().unwrap();
+    let (major, rest) = own.split_once('.').unwrap();
+    let newer = format!("{}.{rest} (abc1234)", major.parse::<u64>().unwrap() + 1);
+    let older = "0.0.1 (abc1234)";
+    let mut rep = Reporter::default();
+    let tgt = target(&cfg).unwrap();
+    rep.step(&w, &cfg, &tgt).unwrap();
+
+    // A hub from before the field: nothing known, no doctor line.
+    rep.settle(&w, 0, &Ok(json!({"ok": true})));
+    assert_eq!(link().hub_version, "");
+    assert!(doctor().is_none());
+    assert!(w.status_json()["hub_report"]["version_skew"].is_null());
+
+    // The hub runs the same release (another build): ok, no skew.
+    let same = format!("{own} (fff0000)");
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": same})));
+    assert_eq!(link().hub_version, same);
+    let f = doctor().unwrap();
+    assert!(f.1, "{f:?}");
+    assert_eq!(f.2, format!("this atr {own}, hub atr {own}"));
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["hub_version"], same.as_str());
+    assert!(st["hub_report"]["version_skew"].is_null());
+    assert!(
+        status_lines(&st)[0].ends_with(&format!("; hub atr {own}")),
+        "{:?}",
+        status_lines(&st)
+    );
+
+    // The hub is newer: this worker is behind.
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": newer})));
+    let f = doctor().unwrap();
+    assert!(!f.1, "{f:?}");
+    assert!(f.2.contains("is behind the hub"), "{f:?}");
+    let short = newer.split_whitespace().next().unwrap();
+    assert!(
+        f.3.as_deref()
+            .unwrap()
+            .contains(&format!("atr upgrade {short}")),
+        "{f:?}"
+    );
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["version_skew"], "behind");
+    assert!(
+        status_lines(&st)[0].ends_with(&format!("; hub atr {short} (this atr is behind)")),
+        "{:?}",
+        status_lines(&st)
+    );
+
+    // The hub is older: this worker is ahead, never told to go down.
+    rep.settle(&w, 0, &Ok(json!({"ok": true, "hub_version": older})));
+    let f = doctor().unwrap();
+    assert!(!f.1 && f.2.contains("is ahead of the hub"), "{f:?}");
+    assert!(
+        !f.3.as_deref().unwrap().contains("atr upgrade 0.0.1"),
+        "{f:?}"
+    );
+    assert_eq!(w.status_json()["hub_report"]["version_skew"], "ahead");
+
+    // Control characters from the hub do not reach a status line.
+    rep.settle(
+        &w,
+        0,
+        &Ok(json!({"ok": true, "hub_version": "0.1.1\nforged"})),
+    );
+    assert_eq!(link().hub_version, "0.1.1?forged");
+
+    // A record written before the field still loads.
+    let old: Link = serde_json::from_str(r#"{"target": "t", "worker": "m1"}"#).unwrap();
+    assert_eq!(old.hub_version, "");
+}
+
+/// #418: on the hub, `atr status` names each worker's atr release and says
+/// when it is not the hub's.
+#[test]
+fn hub_status_names_each_worker_version_and_its_skew() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            version: "0.0.1 (abc1234)".into(),
+            interval_secs: 30,
+            ..Report::default()
+        },
+    );
+    let st = hub.status_json();
+    let lines = status_lines(&st).join("\n");
+    assert!(
+        lines.contains("m1 heartbeat ") && lines.contains("s ago, atr 0.0.1 (behind the hub)"),
+        "{lines}"
+    );
+    receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            version: crate::VERSION.into(),
+            interval_secs: 30,
+            ..Report::default()
+        },
+    );
+    let lines = status_lines(&hub.status_json()).join("\n");
+    let own = crate::VERSION.split_whitespace().next().unwrap();
+    assert!(lines.contains(&format!("s ago, atr {own}")), "{lines}");
+    assert!(!lines.contains("the hub)"), "{lines}");
 }
 
 /// Everything `f` logs on this thread, one line per event, `DEBUG` and up.
@@ -801,9 +925,8 @@ fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went
         rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
     };
 
-    s.db.upsert_task("nixer-app-7", "nixer-app", Some(7))
-        .unwrap();
-    s.db.set_status("nixer-app-7", "running").unwrap();
+    s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
+    s.db.set_status("app-repo-7", "running").unwrap();
     let boot = rep.step(&s, &cfg, &tgt).expect("boot report");
     rep.settle(&s, boot.events.len(), &Ok(Value::Null));
 
@@ -815,11 +938,9 @@ fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went
         rep.settle(&s, 0, &down());
 
         // While it is down a task finishes and two are created.
-        s.db.set_status("nixer-app-7", "done").unwrap();
-        s.db.upsert_task("nixer-app-8", "nixer-app", Some(8))
-            .unwrap();
-        s.db.upsert_task("nixer-app-9", "nixer-app", Some(9))
-            .unwrap();
+        s.db.set_status("app-repo-7", "done").unwrap();
+        s.db.upsert_task("app-repo-8", "app-repo", Some(8)).unwrap();
+        s.db.upsert_task("app-repo-9", "app-repo", Some(9)).unwrap();
         retry_now(&mut rep);
         let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
         assert_eq!(r.events.len(), 3);
@@ -832,9 +953,9 @@ fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went
         assert_eq!(
             kinds(&r.events),
             vec![
-                pair("finish", "nixer-app-7"),
-                pair("queue", "nixer-app-8"),
-                pair("queue", "nixer-app-9")
+                pair("finish", "app-repo-7"),
+                pair("queue", "app-repo-8"),
+                pair("queue", "app-repo-9")
             ]
         );
         rep.settle(&s, r.events.len(), &Ok(Value::Null));
@@ -896,17 +1017,17 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
 
         // More tasks than the worker keeps, created over two looks.
         for n in 0..MAX_QUEUED_EVENTS + 2 {
-            s.db.upsert_task(&format!("nixer-app-{n:03}"), "nixer-app", Some(n as i64))
+            s.db.upsert_task(&format!("app-repo-{n:03}"), "app-repo", Some(n as i64))
                 .unwrap();
         }
         assert!(rep.step(&s, &cfg, &tgt).is_none(), "waits before the retry");
-        s.db.upsert_task("nixer-app-200", "nixer-app", Some(200))
+        s.db.upsert_task("app-repo-200", "app-repo", Some(200))
             .unwrap();
         rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
         let r = rep.step(&s, &cfg, &tgt).expect("retry is due");
         assert_eq!(r.events.len(), MAX_QUEUED_EVENTS);
         // The oldest went first: the newest task is still in the report.
-        assert_eq!(r.events.last().unwrap().task, "nixer-app-200");
+        assert_eq!(r.events.last().unwrap().task, "app-repo-200");
         rep.settle(&s, r.events.len(), &Ok(Value::Null));
 
         // The count starts again with the next outage.
@@ -947,19 +1068,19 @@ fn a_proof_lane_finish_carries_its_verdict() {
     let cfg = s.config.read().unwrap().clone();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
-    for k in ["nixer-app-7-ios", "nixer-app-7-android", "nixer-app-8"] {
-        s.db.upsert_task(k, "nixer-app", Some(7)).unwrap();
+    for k in ["app-repo-7-ios", "app-repo-7-android", "app-repo-8"] {
+        s.db.upsert_task(k, "app-repo", Some(7)).unwrap();
     }
     assert!(rep.step(&s, &cfg, &tgt).expect("boot").boot);
     rep.settle(&s, 0, &Ok(Value::Null));
 
     let text = [
         (
-            "nixer-app-7-ios",
+            "app-repo-7-ios",
             "Ran the suite.\n**VERDICT: NOT PROVEN** fixtures",
         ),
-        ("nixer-app-7-android", "Ran the suite; all green."),
-        ("nixer-app-8", "VERDICT: PASS"),
+        ("app-repo-7-android", "Ran the suite; all green."),
+        ("app-repo-8", "VERDICT: PASS"),
     ];
     for (k, t) in text {
         s.db.set_task_result(k, t, "", None).unwrap();
@@ -973,20 +1094,20 @@ fn a_proof_lane_finish_carries_its_verdict() {
         .collect();
     let want = |k: &str| got.iter().find(|g| g.1 == k).copied().unwrap();
     assert_eq!(
-        want("nixer-app-7-ios"),
-        ("finish", "nixer-app-7-ios", "NOT PROVEN")
+        want("app-repo-7-ios"),
+        ("finish", "app-repo-7-ios", "NOT PROVEN")
     );
     assert_eq!(
-        want("nixer-app-7-android"),
-        ("finish", "nixer-app-7-android", "none")
+        want("app-repo-7-android"),
+        ("finish", "app-repo-7-android", "none")
     );
-    assert_eq!(want("nixer-app-8"), ("finish", "nixer-app-8", ""));
+    assert_eq!(want("app-repo-8"), ("finish", "app-repo-8", ""));
     let json = serde_json::to_value(&r.events).unwrap();
     let plain = json
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["task"] == "nixer-app-8")
+        .find(|e| e["task"] == "app-repo-8")
         .unwrap();
     assert!(plain.get("verdict").is_none(), "{plain}");
 

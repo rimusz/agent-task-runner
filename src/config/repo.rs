@@ -24,6 +24,9 @@ pub struct RepoEntry {
     pub lessons: Option<bool>,
     /// `[[repo]] notify_agent`: hub end-wake agent; empty = `[hub] notify_agent`.
     pub notify_agent: String,
+    /// `[[repo]] owner`: agent that gets this repo's needs-attention tasks
+    /// (#424). Empty = route as before (`[labels.*]` / `default_agent`).
+    pub owner: String,
     /// True when synthesized from top-level `repo_path` + `[github]` (no `[[repo]]`).
     pub shorthand: bool,
 }
@@ -408,6 +411,7 @@ impl Config {
             max_parallel: 0,
             lessons: None,
             notify_agent: String::new(),
+            owner: String::new(),
             shorthand: true,
         }
     }
@@ -430,6 +434,40 @@ impl Config {
             .unwrap_or_else(|| self.hub.notify_agent.clone())
     }
 
+    /// `[[repo]] owner` for `repo`: a GitHub slug, a `[[repo]] name` or a
+    /// checkout path (what a task row stores). `None` when unset.
+    pub fn repo_owner(&self, repo: &str) -> Option<String> {
+        self.repo_owner_for(Some(repo), "")
+    }
+
+    /// `[[repo]] owner` of a task: its stored repo (path, slug or name), else
+    /// the `[[repo]] name` its key starts with (`<name>-…`, as
+    /// [`Self::repo_for_task`]). `None` when the repo has no owner.
+    pub fn repo_owner_for(&self, repo: Option<&str>, key: &str) -> Option<String> {
+        let repos = self.effective_repos();
+        let repo = repo.map(str::trim).filter(|r| !r.is_empty());
+        let by_repo = repo.and_then(|repo| {
+            repos
+                .iter()
+                .find(|r| r.github == repo || r.name == repo)
+                .or_else(|| repos.iter().find(|r| paths_eq(&r.path, Path::new(repo))))
+        });
+        let by_key = || {
+            let key = key.trim();
+            (!key.is_empty())
+                .then(|| {
+                    repos
+                        .iter()
+                        .find(|r| key == r.name || key.starts_with(&format!("{}-", r.name)))
+                })
+                .flatten()
+        };
+        by_repo
+            .or_else(by_key)
+            .map(|r| r.owner.clone())
+            .filter(|a| !a.is_empty())
+    }
+
     pub fn repo_by_name(&self, name: &str) -> Option<RepoEntry> {
         self.effective_repos().into_iter().find(|r| r.name == name)
     }
@@ -447,6 +485,17 @@ impl Config {
                 || r.path.file_name().and_then(|n| n.to_str()) == Some(f)
                 || r.github.rsplit('/').next() == Some(f)
         })
+    }
+
+    /// Whether a checkout is an app repo for proof lanes: its folder name, or
+    /// the GitHub slug or name of the `[[repo]]` at that path, is in
+    /// `[proof] app_repos`. A checkout folder named differently from the repo
+    /// (`/srv/mobile` for `acme/my-app`) still counts through its entry.
+    pub fn is_app_checkout(&self, path: &str) -> bool {
+        self.proof.is_app_repo(path)
+            || self.repo_for_path(Path::new(path)).is_some_and(|e| {
+                self.proof.is_app_repo(&e.github) || self.proof.is_app_repo(&e.name)
+            })
     }
 
     pub fn repo_for_path(&self, path: &Path) -> Option<RepoEntry> {

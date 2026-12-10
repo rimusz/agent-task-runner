@@ -285,7 +285,7 @@ impl Db {
         Ok(())
     }
 
-    /// Touched-flow list for a Nixer proof lane, plus the reason it was chosen.
+    /// Touched-flow list for an app proof lane, plus the reason it was chosen.
     pub fn set_loop_flows(&self, key: &str, flows: &str, note: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

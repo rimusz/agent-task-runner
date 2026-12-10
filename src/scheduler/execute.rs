@@ -45,7 +45,11 @@ pub(super) async fn run_claimed_with_proof_timings(
         return Ok(());
     }
     apply_task_model(&mut provider, &task);
-    if task.model_override.is_empty() && crate::model_fallback::has_fallback(&provider) {
+    let soft = apply_soft_model(&mut provider, &task, &shared.db);
+    // The soft model this run uses (#402): a limit on it cools that model,
+    // not the provider, and the provider retries on its own choice.
+    let soft_model = soft.then(|| provider.model.clone());
+    if task.model_override.is_empty() && !soft && crate::model_fallback::has_fallback(&provider) {
         match crate::model_fallback::select_model(&shared.db, &provider)? {
             Some(m) => {
                 let previous = shared
@@ -712,11 +716,11 @@ pub(super) async fn run_claimed_with_proof_timings(
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
     let preauth = (!assistant && crate::slots::is_proof_lane(&cfg, &task)).then(|| {
-        let nixer = crate::proof_scope::is_nixer_repo(&repo.display().to_string())
-            || entry
-                .as_ref()
-                .is_some_and(|e| crate::proof_scope::is_nixer_repo(&e.github));
-        prompt::proof_preauth(nixer)
+        let app = cfg.is_app_checkout(&repo.display().to_string())
+            || entry.as_ref().is_some_and(|e| {
+                cfg.proof.is_app_repo(&e.github) || cfg.proof.is_app_repo(&e.name)
+            });
+        prompt::proof_preauth(app.then_some(cfg.proof.standing_approval.as_str()))
     });
     if resume_delta {
         let comment = bodies.iter().position(|b| prompt::is_untrusted_comment(b));
@@ -764,7 +768,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             rendered =
                 crate::task::insert_before_messages(&rendered, crate::task::check_only_note());
         }
-        if let Some(block) = crate::proof_scope::injection_for_task(&task) {
+        if let Some(block) = crate::proof_scope::injection_for_task(&cfg, &task) {
             rendered = crate::task::insert_before_messages(&rendered, &block);
         }
         if let Some(note) = &preauth {
@@ -852,7 +856,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 crate::deny::wrapper_dir(&cfg.state_db)
             };
             if wrapper {
-                let _ = crate::deny::write_wrappers(&bin);
+                let _ = crate::deny::write_wrappers(&bin, &cfg.telegram.deny.protected_branches);
             }
             Some(bin)
         } else {
@@ -1607,6 +1611,50 @@ pub(super) async fn run_claimed_with_proof_timings(
                 );
                 handle_failover(&shared, &cfg, &key, &provider, &result, run_id, &wt).await?;
             }
+        }
+        "limit" | "auth"
+            if result.outcome == "limit"
+                && soft_model.is_some()
+                && !crate::model_fallback::is_account_quota(&format!(
+                    "{}\n{}",
+                    result.snippet, result.stderr
+                )) =>
+        {
+            // #402: a soft model hit its own quota. Cool that model (as a
+            // `fallback_models` entry is cooled, also on a provider with no
+            // chain) and queue the task again on the same provider: the
+            // next run skips the cooled soft model and uses the provider's
+            // configured model or chain. A limit there cools the provider.
+            let soft = soft_model.as_deref().unwrap_or_default();
+            let until = crate::quota::limit_cooldown_until(
+                &result,
+                provider.cooldown_after_limit,
+                &Clock::system(),
+            );
+            shared.db.set_model_cooldown(&provider.name, soft, &until)?;
+            shared.db.clear_quota_reset(&provider.name)?;
+            shared.db.unconsume_run(run_id)?;
+            shared
+                .db
+                .set_provider_session(&key, Some(&provider.name), None)?;
+            shared.db.set_status(&key, "queued")?;
+            tracing::info!(
+                provider = %provider.name,
+                model = %soft,
+                task = %key,
+                "soft model limited; retrying on the provider's own model"
+            );
+            notify_run(
+                &shared,
+                &cfg,
+                notify::Event::Fallback,
+                &format!(
+                    "model fallback {key} {} {soft} -> {}'s own model",
+                    provider.name, provider.name
+                ),
+                &task,
+            );
+            shared.kick.notify_waiters();
         }
         "limit" | "auth" => {
             let quota_text = format!("{}\n{}", result.snippet, result.stderr);
