@@ -50,7 +50,8 @@ pub use reconcile::{
 };
 pub use stop::{stop_runs, stop_runs_begin, stop_runs_finish, StoppedRun};
 
-use dispatch::{fail_strict, live_ollama_same_model, live_provider_count};
+pub(crate) use dispatch::live_provider_count;
+use dispatch::{fail_strict, live_ollama_same_model};
 use execute::{git_diff, run_claimed};
 use failover::{handle_failover, try_transient_retry};
 use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_for_desktop};

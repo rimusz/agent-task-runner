@@ -1065,6 +1065,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let model = spec.model.clone();
     let provider_hint = spec.provider.clone();
     let agent = spec.agent.clone();
+    let report_back = cfg.telegram.report_back;
     drop(cfg);
     // A task started from a Slack thread reports back into that thread (#400).
     let output_spec = match slack_channel {
@@ -1102,9 +1103,13 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!(
-                    "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
-                ),
+                text: if report_back {
+                    format!(
+                        "queued {key} ({kind_label}); I will report back here when it finishes, fails or needs attention"
+                    )
+                } else {
+                    format!("queued {key} ({kind_label})")
+                },
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,

@@ -342,21 +342,25 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
 }
 
 /// In-process inflight plus open runs from every owner that is still alive.
-/// TUI turns count toward the same `max_parallel` as serve.
-pub(super) fn live_provider_count(
+/// TUI turns count toward the same `max_parallel` as serve. Chat assistant
+/// sessions (Telegram `tg<chat>`, Slack `sl_…`) do not: chat never takes a
+/// provider slot from real work (#400).
+pub(crate) fn live_provider_count(
     db: &Db,
     inflight: &HashMap<String, InFlight>,
     name: &str,
 ) -> u32 {
     let mut keys = HashSet::new();
     for (k, i) in inflight {
-        if i.provider == name {
+        if i.provider == name && !crate::telegram::is_assistant_key(k) {
             keys.insert(k.clone());
         }
     }
     if let Ok(runs) = db.live_open_runs(Some(name)) {
         for r in runs {
-            keys.insert(r.task_key);
+            if !crate::telegram::is_assistant_key(&r.task_key) {
+                keys.insert(r.task_key);
+            }
         }
     }
     keys.len() as u32
@@ -373,14 +377,15 @@ pub(super) fn live_ollama_same_model(
         cfg.provider(prov)
             .is_some_and(|o| o.is_ollama() && o.model == model)
     };
+    // Chat turns never hold a provider slot (docs/OPTIONAL-FEATURES.md).
     for (k, i) in inflight {
-        if same(&i.provider) {
+        if same(&i.provider) && !crate::telegram::is_assistant_key(k) {
             keys.insert(k.clone());
         }
     }
     if let Ok(runs) = db.live_open_runs(None) {
         for r in runs {
-            if same(&r.provider) {
+            if same(&r.provider) && !crate::telegram::is_assistant_key(&r.task_key) {
                 keys.insert(r.task_key);
             }
         }

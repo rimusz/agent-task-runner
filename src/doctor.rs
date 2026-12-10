@@ -752,6 +752,8 @@ pub async fn run_with_listen(
     }
     skip_at_check(&mut checks, cfg);
     telegram_check(&mut checks, cfg, config_path);
+    // #400: the optional chat features, on or off (off = atr as before).
+    checks.push(crate::telegram::features::doctor_check(cfg));
     // telegram agent: one check only while the agent is on.
     if let Some(c) = crate::tgagent::doctor_check(cfg) {
         checks.push(c);
