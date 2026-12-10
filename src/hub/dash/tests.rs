@@ -2526,14 +2526,12 @@ fn chrome() -> Option<std::path::PathBuf> {
     })
 }
 
-/// #403: on a 360 px phone nothing sticks out sideways, so the page never
-/// scrolls left and right (a wide table scrolls inside its own box). Runs the
-/// real page in headless Chrome over a busy `/hub.json` on the default range
-/// (24 hourly buckets), then again with Custom open (two date inputs in the
-/// top bar). Skipped only where no Chrome is installed outside CI; a Chrome
-/// that does not run the probe fails. To see it fail, give `.top .tools` a `min-width: 400px`.
-#[test]
-fn the_page_has_no_horizontal_overflow_at_360_px() {
+/// Runs the real page in headless Chrome over `v` (the `/hub.json` it gets)
+/// in a `width` x `height` frame, with `script` added at the end of the page.
+/// `script` has a `measure()` that lists what sticks out sideways, and ends by
+/// writing its result with `report(obj)`. `None` where no Chrome is installed
+/// outside CI; a Chrome that does not run the probe fails.
+fn chrome_probe(v: &Value, script: &str, width: u32, height: u32) -> Option<Value> {
     let Some(chrome) = chrome() else {
         // CI runners have one: there a missing Chrome is a failure, not a skip.
         assert!(
@@ -2541,8 +2539,81 @@ fn the_page_has_no_horizontal_overflow_at_360_px() {
             "CI has no Chrome or Chromium (set CHROME to its path)"
         );
         eprintln!("no Chrome or Chromium: skipping");
-        return;
+        return None;
     };
+    let page = PAGE.replacen(
+        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+        &format!("const r = {{ok: true, json: async () => ({v})}};"),
+        1,
+    );
+    assert_ne!(page, PAGE, "the fetch line moved; update this test");
+    let probe = format!(
+        r#"<script>
+function measure() {{
+  const vw = document.documentElement.clientWidth, bad = [];
+  const inBox = el => {{ for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {{
+    if (getComputedStyle(p).overflowX !== "visible") return true; }} return false; }};
+  for (const el of document.body.querySelectorAll("*")) {{
+    const r = el.getBoundingClientRect();
+    if (r.width && (r.right > vw + 1 || r.left < -1) && !inBox(el)) bad.push((el.id || el.className || el.tagName) + " " + Math.round(r.left) + ".." + Math.round(r.right));
+  }}
+  return {{vw, bad: bad.slice(0, 10)}};
+}}
+function report(o) {{ parent.document.title = "probe " + JSON.stringify(o); }}
+{script}
+</script>
+</body>"#
+    );
+    let page = page.replacen("</body>", &probe, 1);
+    // Headless Chrome keeps a window at least 500 px wide, so the page runs
+    // in a frame of its own (a `srcdoc` frame shares the wrapper's origin, so
+    // the probe can write the wrapper's title).
+    let wrapper = format!(
+        "<!DOCTYPE html><html><head><title>wait</title></head><body style=\"margin:0\">\
+         <iframe style=\"width:{width}px;height:{height}px;border:0\" srcdoc=\"{}\"></iframe></body></html>",
+        page.replace('&', "&amp;").replace('"', "&quot;")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index.html");
+    std::fs::write(&file, wrapper).unwrap();
+    let mut cmd = std::process::Command::new(chrome);
+    cmd.arg("--headless=new")
+        .arg("--no-sandbox")
+        .arg("--disable-gpu")
+        .arg("--hide-scrollbars")
+        .arg(format!(
+            "--user-data-dir={}",
+            dir.path().join("profile").display()
+        ))
+        .arg(format!(
+            "--window-size={},{}",
+            width.max(800) + 40,
+            height + 100
+        ))
+        .arg("--virtual-time-budget=8000")
+        .arg("--dump-dom")
+        .arg(format!("file://{}", file.display()));
+    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+        .unwrap_or_else(|e| panic!("Chrome is installed but did not run the page: {e:#}"));
+    let dom = String::from_utf8_lossy(&out.stdout);
+    let at = dom.find("<title>probe ").unwrap_or_else(|| {
+        panic!(
+            "Chrome ran but the probe wrote no result\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let text = &dom[at + "<title>probe ".len()..];
+    let text = &text[..text.find("</title>").unwrap()];
+    Some(serde_json::from_str(&text.replace("&quot;", "\"").replace("&amp;", "&")).unwrap())
+}
+
+/// #403: on a 360 px phone nothing sticks out sideways, so the page never
+/// scrolls left and right (a wide table scrolls inside its own box). Runs the
+/// real page in headless Chrome over a busy `/hub.json` on the default range
+/// (24 hourly buckets), then again with Custom open (two date inputs in the
+/// top bar). To see it fail, give `.top .tools` a `min-width: 400px`.
+#[test]
+fn the_page_has_no_horizontal_overflow_at_360_px() {
     let long = "A very long task title that keeps going to see whether it wraps or pushes the page sideways on a phone";
     let mut tasks = vec![
         task("a-1", 401, "running", "2026-12-03T10:40:00Z"),
@@ -2587,24 +2658,7 @@ status_url = "http://127.0.0.1:4/status"
         ],
         "workers": [],
     });
-    let page = PAGE.replacen(
-        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
-        &format!("const r = {{ok: true, json: async () => ({v})}};"),
-        1,
-    );
-    assert_ne!(page, PAGE, "the fetch line moved; update this test");
-    let probe = r#"<script>
-function measure() {
-  const vw = document.documentElement.clientWidth, bad = [];
-  const inBox = el => { for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
-    if (getComputedStyle(p).overflowX !== "visible") return true; } return false; };
-  for (const el of document.body.querySelectorAll("*")) {
-    const r = el.getBoundingClientRect();
-    if (r.width && (r.right > vw + 1 || r.left < -1) && !inBox(el)) bad.push((el.id || el.className || el.tagName) + " " + Math.round(r.left) + ".." + Math.round(r.right));
-  }
-  return {vw, bad: bad.slice(0, 10)};
-}
-setTimeout(() => {
+    let probe = r#"setTimeout(() => {
   const first = measure();
   const painted = !!document.querySelector(".machine") && !!document.querySelector(".chart");
   // The Chart/Table switch lives inside the tokens panel: switching redraws
@@ -2620,49 +2674,13 @@ setTimeout(() => {
   setTimeout(() => {
     const custom = measure();
     const shown = !document.getElementById("custom").hidden;
-    parent.document.title = "probe " + JSON.stringify({vw: first.vw, bad: first.bad, painted, custom: custom.bad, shown, kept});
+    report({vw: first.vw, bad: first.bad, painted, custom: custom.bad, shown, kept});
   }, 1000);
 }, 1500);
-</script>
-</body>"#;
-    let page = page.replacen("</body>", probe, 1);
-    // Headless Chrome keeps a window at least 500 px wide, so the page runs
-    // in a 360 px frame of its own (a `srcdoc` frame shares the wrapper's
-    // origin, so the probe can write the wrapper's title).
-    let wrapper = format!(
-        "<!DOCTYPE html><html><head><title>wait</title></head><body style=\"margin:0\">\
-         <iframe style=\"width:360px;height:800px;border:0\" srcdoc=\"{}\"></iframe></body></html>",
-        page.replace('&', "&amp;").replace('"', "&quot;")
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("index.html");
-    std::fs::write(&file, wrapper).unwrap();
-    let mut cmd = std::process::Command::new(chrome);
-    cmd.arg("--headless=new")
-        .arg("--no-sandbox")
-        .arg("--disable-gpu")
-        .arg("--hide-scrollbars")
-        .arg(format!(
-            "--user-data-dir={}",
-            dir.path().join("profile").display()
-        ))
-        .arg("--window-size=800,900")
-        .arg("--virtual-time-budget=8000")
-        .arg("--dump-dom")
-        .arg(format!("file://{}", file.display()));
-    let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
-        .unwrap_or_else(|e| panic!("Chrome is installed but did not run the page: {e:#}"));
-    let dom = String::from_utf8_lossy(&out.stdout);
-    let at = dom.find("<title>probe ").unwrap_or_else(|| {
-        panic!(
-            "Chrome ran but the probe wrote no result\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    let text = &dom[at + "<title>probe ".len()..];
-    let text = &text[..text.find("</title>").unwrap()];
-    let r: Value =
-        serde_json::from_str(&text.replace("&quot;", "\"").replace("&amp;", "&")).unwrap();
+"#;
+    let Some(r) = chrome_probe(&v, probe, 360, 800) else {
+        return;
+    };
     assert_eq!(r["vw"], 360, "{r}");
     assert_eq!(r["painted"], true, "the page did not draw the data: {r}");
     assert_eq!(
@@ -2680,6 +2698,95 @@ setTimeout(() => {
         json!([]),
         "with Custom open these stick out at 360 px: {r}"
     );
+}
+
+/// #403: the Work box keeps one height whatever the tab holds: 200 failed
+/// rows scroll inside it under a sticky header row, the tabs and filters stay
+/// at its top, the page never scrolls sideways, a redraw (the 10 s refresh)
+/// keeps the place and another tab starts at the top. At 360 and 1280 px.
+#[test]
+fn the_work_box_keeps_its_height_and_scrolls_inside() {
+    let tasks: Vec<Value> = (0..200)
+        .map(|n| {
+            let mut t = task(
+                &format!("task-{n}"),
+                1000 + n,
+                "failed",
+                &format!("2026-12-03T{:02}:{:02}:00Z", 10 - n / 60, 59 - n % 60),
+            );
+            t["why"] = json!(format!("tests failed: {n} of 212"));
+            t
+        })
+        .collect();
+    let v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+"#,
+    )
+    .snap("host-a", up(status(tasks), 4))
+    .build();
+    let probe = r#"
+setTimeout(() => {
+  document.querySelector('button[data-tab="failed"]').click();
+  const box = document.getElementById("tasks");
+  const list = box.querySelector(".scroll");
+  const bar = box.querySelector(".bar");
+  const vh = window.innerHeight;
+  const height = box.getBoundingClientRect().height;
+  const rows = box.querySelectorAll("tbody tr").length;
+  const inside = list.scrollHeight > list.clientHeight + 50;
+  list.scrollTop = 600;
+  const th = box.querySelector("thead th");
+  // Below 600 px the rows are label/value blocks and the header row is hidden.
+  const stuck = !th || th.offsetParent === null ||
+    Math.abs(th.getBoundingClientRect().top - list.getBoundingClientRect().top) < 2;
+  const barTop = Math.round(bar.getBoundingClientRect().top - box.getBoundingClientRect().top);
+  paintWork();
+  const kept = box.querySelector(".scroll").scrollTop;
+  document.querySelector('button[data-tab="done"]').click();
+  const done = box.querySelector(".scroll, .empty");
+  report({vw: measure().vw, bad: measure().bad, vh, height, rows, inside, stuck, barTop, kept,
+          top: done && done.scrollTop !== undefined ? done.scrollTop : 0});
+}, 1500);
+"#;
+    for (width, height) in [(360, 800), (1280, 900)] {
+        let Some(r) = chrome_probe(&v, probe, width, height) else {
+            return;
+        };
+        let vh = r["vh"].as_f64().unwrap();
+        let box_h = r["height"].as_f64().unwrap();
+        let cap = if width <= 600 { 0.8 } else { 0.65 };
+        assert!(r["rows"].as_u64().unwrap() >= 30, "{width}: {r}");
+        assert!(
+            box_h <= (vh * cap).max(420.0) + 2.0,
+            "{width}: the box grew: {r}"
+        );
+        assert!(box_h >= 318.0, "{width}: the box is too small: {r}");
+        assert_eq!(
+            r["inside"], true,
+            "{width}: the rows do not scroll inside: {r}"
+        );
+        assert_eq!(
+            r["stuck"], true,
+            "{width}: the header row scrolled away: {r}"
+        );
+        assert!(
+            r["barTop"].as_i64().unwrap() <= 1,
+            "{width}: the tabs moved: {r}"
+        );
+        assert_eq!(r["kept"], 600, "{width}: a redraw lost the place: {r}");
+        assert_eq!(
+            r["top"], 0,
+            "{width}: another tab did not start at the top: {r}"
+        );
+        assert_eq!(
+            r["bad"],
+            json!([]),
+            "{width}: these stick out sideways: {r}"
+        );
+    }
 }
 
 /// Runs `body` under node after the page's helpers between `// BEGIN {name}`
