@@ -5,6 +5,7 @@
 ### Changed
 
 - Public output names nothing internal (#408). Everything atr posts or commits to GitHub (pull request titles and bodies, commit messages, issue comments, review-lane verdict comments, hub comments and commit status descriptions) goes through `public_text::scrub` first: tailnet DNS names and this machine's host name become `<host>`, Tailscale addresses `<tailnet-ip>`, home folders with an account name `~`, internal rule ids `<rule-id>`, chat-id task keys (topic keys too) `tg<chat-id>`, personal mail addresses `<email>`, Telegram and Slack tokens `<token>` and Slack webhooks `<webhook>`. Hub commit statuses no longer name the worker (`review on a worker`; a worker name in a failure detail becomes `<worker>`). A test runs the generated bodies through `tests/public-hygiene.sh --stdin`. `AGENTS.md` (and so `CLAUDE.md`), the atr-dev skill and the Cursor rule gain a "No internal information in this public repo" section.
+- Hub dashboard: the Work box keeps one height (#403). A long tab (200 failed tasks in 30 days) no longer pushes the rest of the page down: the box is about two thirds of the window high (at least 320 px; taller on a phone, where the tabs and filters wrap), the tabs and filters stay at its top, the rows scroll inside it under a sticky header row, and a wide table scrolls sideways only inside the box. The 10 s refresh keeps the place in the list; another tab or filter starts at the top. A headless Chrome test checks this at 360 and 1280 px.
 
 ## v0.1.82 (2026-12-10)
 
