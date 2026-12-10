@@ -350,6 +350,7 @@ impl Db {
         to_day: &str,
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
+        cutoff: Option<Timestamp>,
     ) -> Result<Vec<crate::cache_miss::CacheRunRow>> {
         let since = format!("{from_day}T00:00:00Z");
         let until = format!("{to_day}T00:00:00Z");
@@ -394,7 +395,11 @@ impl Db {
                     continue;
                 }
             }
-            let day = crate::tz::DisplayTz::parse_utc(&started)
+            let at = crate::tz::DisplayTz::parse_utc(&started);
+            if cutoff.is_some_and(|c| at.is_some_and(|t| t < c)) {
+                continue;
+            }
+            let day = at
                 .map(|t| tz.day(t))
                 .unwrap_or_else(|| started.chars().take(10).collect());
             if day.as_str() < from_day || day.as_str() > to_day {
