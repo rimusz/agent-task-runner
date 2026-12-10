@@ -183,6 +183,7 @@ fn item_link(item: &Value) -> Option<&str> {
 }
 
 fn remote_task_detail(
+    cfg: Option<&Config>,
     bucket: status::Bucket,
     item: &Value,
 ) -> Option<(String, String, Option<String>)> {
@@ -202,13 +203,16 @@ fn remote_task_detail(
                 return None;
             }
             let label = if st == "needs_attention" {
-                "needs you"
+                match crate::notify::row_sent_back_to(cfg, item) {
+                    Some(o) => format!("sent back to {o}"),
+                    None => "needs you".to_string(),
+                }
             } else {
-                "failed"
+                "failed".to_string()
             };
             let reason = status::first_line(why, 70);
             if reason.is_empty() {
-                label.to_string()
+                label
             } else {
                 format!("{label}, {reason}")
             }
@@ -253,6 +257,7 @@ fn remote_task_detail(
 }
 
 pub(super) fn format_other_hosts(
+    cfg: Option<&Config>,
     workers: &[RemoteHostStatus],
     filter: status::GroupFilter,
     repo: Option<&str>,
@@ -306,7 +311,7 @@ pub(super) fn format_other_hosts(
                 if !task_matches_repo_filter(item, repo) {
                     continue;
                 }
-                if let Some(row) = remote_task_detail(bucket, item) {
+                if let Some(row) = remote_task_detail(cfg, bucket, item) {
                     rows.push(row);
                 }
             }
@@ -362,17 +367,18 @@ pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool
     } else {
         Vec::new()
     };
-    format_status_body_with(&v, paused, q, html, &remote)
+    format_status_body_with(Some(&cfg), &v, paused, q, html, &remote)
 }
 
 /// Phone card for `/status`. The recent window is the last 24 hours (#403).
 /// Repos and the 7-day cache block stay on `/repos` and `/usage`.
 #[cfg(test)]
 pub(super) fn format_status_body(v: &Value, paused: bool, q: &TgStatusQuery, html: bool) -> String {
-    format_status_body_with(v, paused, q, html, &[])
+    format_status_body_with(None, v, paused, q, html, &[])
 }
 
 pub(super) fn format_status_body_with(
+    cfg: Option<&Config>,
     v: &Value,
     paused: bool,
     q: &TgStatusQuery,
@@ -416,7 +422,7 @@ pub(super) fn format_status_body_with(
         out.push('\n');
         out.push_str(&tasks);
     }
-    let other_hosts = format_other_hosts(remote, q.filter, q.repo.as_deref(), html);
+    let other_hosts = format_other_hosts(cfg, remote, q.filter, q.repo.as_deref(), html);
     if !other_hosts.is_empty() {
         out.push_str(&other_hosts);
     }
@@ -1543,37 +1549,37 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         window.phrase()
     ));
 
-    let needs_you: Vec<String> = visible
+    // #424: a needs_attention task its repo owner has goes in its own list,
+    // "Sent back", not under "Needs you".
+    let mut needs_you: Vec<String> = Vec::new();
+    let mut sent_back: Vec<String> = Vec::new();
+    for t in visible
         .iter()
         .filter(|t| matches!(t.status.as_str(), "needs_attention" | "failed") && is_today(t))
-        .map(|t| {
-            let reason = digest_task_reason(t);
-            // #424: one its repo owner handles says who has it.
-            let state = if t.status == "needs_attention" {
-                match crate::notify::needs_attention_owner(
-                    &cfg,
-                    crate::notify::Event::NeedsAttention,
-                    &format!("{} {reason}", t.result_text),
-                    t.repo.as_deref(),
-                ) {
-                    Some(o) => format!("sent back to {o}"),
-                    None => "needs you".to_string(),
-                }
-            } else {
-                "failed".to_string()
-            };
-            let link = digest_task_link(&cfg, t);
-            let mut s = format!("• {} — {state}", t.key);
-            if !reason.is_empty() {
-                s.push_str(&format!(", {reason}"));
-            }
-            if !link.is_empty() {
-                s.push_str(&format!(" {link}"));
-            }
-            s
-        })
-        .collect();
+    {
+        let reason = digest_task_reason(t);
+        let owner = crate::notify::task_sent_back_to(&cfg, &shared.db, t);
+        let state = match (&owner, t.status.as_str()) {
+            (Some(o), _) => format!("sent back to {o}"),
+            (None, "needs_attention") => "needs you".to_string(),
+            (None, _) => "failed".to_string(),
+        };
+        let link = digest_task_link(&cfg, t);
+        let mut line = format!("• {} — {state}", t.key);
+        if !reason.is_empty() {
+            line.push_str(&format!(", {reason}"));
+        }
+        if !link.is_empty() {
+            line.push_str(&format!(" {link}"));
+        }
+        if owner.is_some() {
+            sent_back.push(line);
+        } else {
+            needs_you.push(line);
+        }
+    }
     append_digest_list(&mut out, "Needs you", needs_you);
+    append_digest_list(&mut out, "Sent back", sent_back);
 
     let still_open: Vec<String> = visible
         .iter()
@@ -1627,7 +1633,8 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
 
     if cfg.hub.enabled || !cfg.workers.is_empty() {
         let remote = fetch_remote_workers(&cfg);
-        let hosts = format_other_hosts(&remote, status::GroupFilter::all(), None, false);
+        let hosts =
+            format_other_hosts(Some(&cfg), &remote, status::GroupFilter::all(), None, false);
         if !hosts.is_empty() {
             out.push_str(&hosts);
         }

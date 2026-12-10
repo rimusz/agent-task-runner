@@ -2934,3 +2934,63 @@ owner = "app-bot"
     );
     assert!(r.get("stuck").is_none(), "{r}");
 }
+
+/// #424: the hub's `[notify] human_classes` read the worker's
+/// `attention_class`: such a row stays a stuck "needs you". A repo the hub
+/// has no owner for uses the worker's `sent_back_to`.
+#[test]
+fn a_human_class_stays_stuck_and_a_worker_owner_is_used_when_the_hub_has_none() {
+    let row = |key: &str, issue: i64, repo: &str, extra: Value| {
+        let mut t = task(key, issue, "needs_attention", "2026-12-03T10:00:00Z");
+        t["repo"] = json!(repo);
+        t["why"] = json!("agent output");
+        for (k, x) in extra.as_object().unwrap() {
+            t[k.as_str()] = x.clone();
+        }
+        t
+    };
+    let f = Fix::new(
+        r#"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "example-app"
+path = "/tmp"
+github = "example/app-repo"
+owner = "app-bot"
+"#,
+    )
+    .snap(
+        "mhost",
+        up(
+            status(vec![
+                row(
+                    "example-app-1",
+                    1,
+                    "example-app",
+                    json!({"attention_class": "tests_modified", "sent_back_to": "app-bot"}),
+                ),
+                row(
+                    "other-2",
+                    2,
+                    "other",
+                    json!({"attention_class": "no_op", "sent_back_to": "other-bot"}),
+                ),
+            ]),
+            2,
+        ),
+    )
+    .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    assert_eq!(v["overall"]["sent_back"], "sent back to other-bot (1)");
+    let failed = v["tasks"]["failed_7d"]["rows"].as_array().unwrap();
+    let human = failed
+        .iter()
+        .find(|r| r["what"] == "example-app #1")
+        .unwrap();
+    assert!(
+        human["reason"].as_str().unwrap().starts_with("needs you"),
+        "{human}"
+    );
+    assert!(human.get("stuck").is_some(), "{human}");
+}

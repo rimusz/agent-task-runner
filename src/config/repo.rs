@@ -434,15 +434,25 @@ impl Config {
             .unwrap_or_else(|| self.hub.notify_agent.clone())
     }
 
-    /// `[[repo]] owner` for `repo` (GitHub slug or name); `None` when unset.
+    /// `[[repo]] owner` for `repo` (GitHub slug, name or checkout path: a
+    /// task row stores the path); `None` when unset.
     pub fn repo_owner(&self, repo: &str) -> Option<String> {
         let repo = repo.trim();
         if repo.is_empty() {
             return None;
         }
-        self.effective_repos()
-            .into_iter()
+        let repos = self.effective_repos();
+        repos
+            .iter()
             .find(|r| r.github == repo || r.name == repo)
+            .or_else(|| repos.iter().find(|r| paths_eq(&r.path, Path::new(repo))))
+            .map(|r| r.owner.clone())
+            .filter(|a| !a.is_empty())
+    }
+
+    /// `[[repo]] owner` of the repo a task belongs to (by path, else key).
+    pub fn task_owner(&self, task: &crate::db::Task) -> Option<String> {
+        self.repo_for_task(task)
             .map(|r| r.owner)
             .filter(|a| !a.is_empty())
     }

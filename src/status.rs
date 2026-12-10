@@ -523,6 +523,30 @@ fn section_header(label: &str, total: usize, shown: usize) -> String {
     }
 }
 
+/// `failing (3) · sent back to app-bot (2)` (#424): the failing header
+/// names who has the needs_attention rows (`sent_back_to` on `/status`).
+fn with_sent_back(header: String, bucket: Bucket, items: &[Value]) -> String {
+    if bucket != Bucket::Failing {
+        return header;
+    }
+    let owners = items
+        .iter()
+        .filter_map(|t| t.get("sent_back_to").and_then(Value::as_str));
+    match crate::notify::sent_back_summary(owners) {
+        Some(line) => format!("{} · {line}\n", header.trim_end()),
+        None => header,
+    }
+}
+
+/// Status cell of a failing row: `sent back to <owner>` for a needs_attention
+/// task its repo owner has (#424), else the stored status.
+fn failing_status(t: &Value) -> String {
+    match t.get("sent_back_to").and_then(Value::as_str) {
+        Some(o) if !o.is_empty() => format!("sent back to {o}"),
+        _ => cell(t, "status"),
+    }
+}
+
 fn json_text(t: &Value, key: &str) -> String {
     match t.get(key) {
         Some(Value::String(s)) => s.clone(),
@@ -591,7 +615,9 @@ fn done_status_cell(t: &Value) -> String {
 fn cli_row(bucket: Bucket, t: &Value) -> Vec<String> {
     let key = cell(t, "key");
     let repo = cell(t, "repo");
-    let status = if is_check_only(t) && bucket != Bucket::Done {
+    let status = if bucket == Bucket::Failing && t.get("sent_back_to").is_some() {
+        failing_status(t)
+    } else if is_check_only(t) && bucket != Bucket::Done {
         let s = cell(t, "status");
         if s == "-" {
             "check-only".into()
@@ -690,7 +716,11 @@ pub fn format_cli_task_sections(groups: &Value, filter: GroupFilter, caps: Caps)
         }
         let cap = caps.for_bucket(bucket);
         let shown = items.len().min(cap);
-        out.push_str(&section_header(bucket.cli_label(), items.len(), shown));
+        out.push_str(&with_sent_back(
+            section_header(bucket.cli_label(), items.len(), shown),
+            bucket,
+            items,
+        ));
         let rows: Vec<Vec<String>> = items
             .iter()
             .take(shown)
@@ -732,7 +762,9 @@ fn telegram_bullet(bucket: Bucket, t: &Value) -> String {
     let stall = stall_note(t);
     match bucket {
         Bucket::Failing => {
-            let status = if is_check_only(t) {
+            let status = if t.get("sent_back_to").is_some() {
+                failing_status(t)
+            } else if is_check_only(t) {
                 format!("{} check-only", cell(t, "status"))
             } else {
                 cell(t, "status")
@@ -814,7 +846,11 @@ fn render_telegram_sections(
         }
         let cap = caps.for_bucket(bucket);
         let shown = items.len().min(cap);
-        out.push_str(&section_header(bucket.telegram_label(), items.len(), shown));
+        out.push_str(&with_sent_back(
+            section_header(bucket.telegram_label(), items.len(), shown),
+            bucket,
+            items,
+        ));
         for t in items.iter().take(shown) {
             out.push_str(&telegram_bullet(bucket, t));
         }
@@ -1266,5 +1302,43 @@ mod tests {
         assert!(without_metrics["elapsed_s"].is_null());
         assert!(without_metrics["tokens"].is_null());
         assert!(without_metrics["cost_usd"].is_null());
+    }
+
+    /// #424: a failing row the repo owner has reads `sent back to <owner>`,
+    /// and the header counts them per owner, on the CLI and the phone.
+    #[test]
+    fn failing_rows_sent_back_to_an_owner_say_so_and_are_counted() {
+        let groups = json!({
+            "failing": [
+                {"key": "app-1", "repo": "app", "status": "needs_attention",
+                 "why": "NO-OP app-1: no file changes", "sent_back_to": "app-bot"},
+                {"key": "app-2", "repo": "app", "status": "needs_attention",
+                 "why": "tests_modified"},
+                {"key": "app-3", "repo": "app", "status": "failed", "why": "boom"},
+            ],
+        });
+        let cli = format_cli_task_sections(&groups, GroupFilter::all(), cli_caps(true, None));
+        assert!(
+            cli.contains("failing (3) · sent back to app-bot (1)\n"),
+            "{cli}"
+        );
+        let row = cli.lines().find(|l| l.contains("app-1")).unwrap();
+        assert!(row.contains("sent back to app-bot"), "{row}");
+        let row = cli.lines().find(|l| l.contains("app-2")).unwrap();
+        assert!(row.contains("needs_attention"), "{row}");
+        let tg = format_telegram_task_sections(&groups, TG_MSG_LIMIT);
+        assert!(
+            tg.contains("Failing (3) · sent back to app-bot (1)\n"),
+            "{tg}"
+        );
+        assert!(
+            tg.contains("• app-1 — sent back to app-bot, NO-OP app-1: no file changes"),
+            "{tg}"
+        );
+        assert!(tg.contains("• app-3 — failed, boom"), "{tg}");
+        // No owner anywhere: the header is as before.
+        let plain = json!({"failing": [groups["failing"][2].clone()]});
+        let cli = format_cli_task_sections(&plain, GroupFilter::all(), cli_caps(true, None));
+        assert!(cli.starts_with("failing (1)\n"), "{cli}");
     }
 }

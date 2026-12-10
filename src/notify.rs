@@ -228,6 +228,9 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
 /// Telegram plus Slack plus `[notify.tincan]`. One call site so a task event
 /// cannot reach Telegram and skip Slack or Tincan.
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
+    if left_to_hub(cfg, event, body, task) {
+        return;
+    }
     notify_event(&cfg.telegram, event, body, shadow);
     crate::slack::notify_event(cfg, event, body, shadow);
     crate::tincan::notify(cfg, event, body, shadow, task);
@@ -242,6 +245,9 @@ pub fn emit_alert(
     shadow: bool,
     task: Option<&Task>,
 ) {
+    if left_to_hub(cfg, event, body, task) {
+        return;
+    }
     if !shadow
         && allows_event(&cfg.telegram, event)
         && alerts_allow(cfg.telegram.alerts, event, card.is_terminal_failure)
@@ -365,8 +371,144 @@ pub fn parse_human_classes(raw: &[String]) -> Result<Vec<String>> {
 
 /// True when this `needs_attention` body is a class that stays with a human.
 pub fn is_human_class(cfg: &Config, body: &str) -> bool {
-    let class = needs_attention_class(body);
+    is_human_class_name(cfg, needs_attention_class(body))
+}
+
+/// True when `class` (a [`needs_attention_class`] name) is in `[notify]
+/// human_classes`.
+pub fn is_human_class_name(cfg: &Config, class: &str) -> bool {
     cfg.notify.human_classes.iter().any(|c| c == class)
+}
+
+/// [`needs_attention_owner`] for a task row: its repo by checkout path, else
+/// by key prefix (`[[repo]] name`).
+pub fn task_needs_attention_owner(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    task: &Task,
+) -> Option<String> {
+    if event != Event::NeedsAttention || is_human_class(cfg, body) {
+        return None;
+    }
+    cfg.task_owner(task)
+}
+
+/// `meta` key of the class the last needs_attention notify of a task named
+/// (#424). Its result text alone does not say `tests_modified`, `review` or
+/// `verify_failed`: those are in the notify body only.
+pub fn class_meta_key(task_key: &str) -> String {
+    format!("needs_attention_class:{task_key}")
+}
+
+/// Keep the class of a needs_attention notify for the views that read the
+/// task later ([`task_class`]).
+pub fn record_class(db: &crate::db::Db, task_key: &str, body: &str) {
+    let _ = db.meta_set(&class_meta_key(task_key), needs_attention_class(body));
+}
+
+/// The needs_attention class of a stored task: the one its notify named,
+/// else read from its result text.
+pub fn task_class(db: &crate::db::Db, task: &Task) -> String {
+    db.meta_get(&class_meta_key(&task.key))
+        .ok()
+        .flatten()
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| needs_attention_class(&task.result_text).to_string())
+}
+
+/// Owner a task resting in `needs_attention` was sent back to (#424). `None`
+/// for any other status, a human class or a repo without `[[repo]] owner`.
+/// `/status`, MCP, `atr status` and the digest show it.
+pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Option<String> {
+    if task.status != "needs_attention" {
+        return None;
+    }
+    if is_human_class_name(cfg, &task_class(db, task)) {
+        return None;
+    }
+    cfg.task_owner(task)
+}
+
+/// Owner a needs_attention row of a worker's `/status` went back to, as this
+/// host sees it (#424). This host's `[notify] human_classes` and `[[repo]]
+/// owner` decide (the hub decides); the worker's `attention_class` names the
+/// class (else its `why`), and the worker's own `sent_back_to` is used when
+/// this host has no owner for the repo. `cfg = None`: the worker's word.
+pub fn row_sent_back_to(cfg: Option<&Config>, row: &serde_json::Value) -> Option<String> {
+    let s = |k: &str| row.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+    if s("status") != "needs_attention" {
+        return None;
+    }
+    if let Some(cfg) = cfg {
+        let class = match s("attention_class") {
+            "" => needs_attention_class(s("why")),
+            c => c,
+        };
+        if is_human_class_name(cfg, class) {
+            return None;
+        }
+        if let Some(o) = cfg.repo_owner(s("repo")) {
+            return Some(o);
+        }
+    }
+    let theirs = crate::util::truncate_utf8(s("sent_back_to").trim(), 64);
+    crate::tincan::validate_agent("sent_back_to", theirs)
+        .ok()
+        .filter(|a| !a.is_empty())
+}
+
+/// `sent back to app-bot (2), other-bot (1)`: owners counted, most first,
+/// then by name; `None` when there are none (#424).
+pub fn sent_back_summary<'a>(owners: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut by: Vec<(&str, usize)> = Vec::new();
+    for o in owners.into_iter().filter(|o| !o.is_empty()) {
+        match by.iter_mut().find(|(n, _)| *n == o) {
+            Some((_, c)) => *c += 1,
+            None => by.push((o, 1)),
+        }
+    }
+    if by.is_empty() {
+        return None;
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let parts: Vec<String> = by.iter().map(|(o, n)| format!("{o} ({n})")).collect();
+    Some(format!("sent back to {}", parts.join(", ")))
+}
+
+/// True when this worker leaves the event to its hub (#424): a
+/// `needs_attention` its repo owner handles, on a host that reports to a hub
+/// over HTTP (`[hub_report] hub_url`). The hub sends it on to the owner; the
+/// worker posts nothing to Telegram, Slack or Tincan. Without an owner, a
+/// human class or a hub, nothing changes.
+pub fn left_to_hub(cfg: &Config, event: Event, body: &str, task: Option<&Task>) -> bool {
+    let Some(task) = task else {
+        return false;
+    };
+    // Only what the hub hears about: a top-level work task (the same rule
+    // as `hub_report::reportable`).
+    let top_level = (task.role.is_empty() || task.role == "worker")
+        && task.parent_key.as_deref().is_none_or(str::is_empty)
+        && !crate::telegram::is_assistant_key(&task.key)
+        && !crate::tui::is_tui_key(&task.key);
+    if !top_level {
+        return false;
+    }
+    if !matches!(
+        crate::hub_report::target(cfg),
+        Some(crate::hub_report::Target::Http { .. })
+    ) {
+        return false;
+    }
+    let Some(owner) = task_needs_attention_owner(cfg, event, body, task) else {
+        return false;
+    };
+    tracing::info!(
+        task = %task.key,
+        owner = %owner,
+        "needs_attention sent back to the repo owner by the hub; no notify from this worker"
+    );
+    true
 }
 
 /// Owner agent a `needs_attention` task is sent back to (#424): the repo's
