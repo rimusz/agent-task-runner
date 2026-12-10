@@ -1023,7 +1023,9 @@ A `[[repo]]` with no `label` inherits `[github] label`; if both are empty it use
 Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`,
 `lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
 `notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
-issues of this repo; empty = `[hub] notify_agent`).
+issues of this repo; empty = `[hub] notify_agent`), `owner` (the Tincan agent
+a `needs_attention` task of this repo is sent back to; empty = off, see
+[Tincan task pings](#tincan-task-pings-notifytincan)).
 
 ```bash
 atr repos list
@@ -2037,7 +2039,32 @@ notify_agent = "app-team"         # first matching task label wins (case-insensi
 
 Owner for one event: a task-level owner if the task carries one, else the
 first `[labels.<name>] notify_agent` in the task's label list, else
-`default_agent`. One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
+`default_agent`. A `needs_attention` event of a repo with `[[repo]] owner`
+goes to that owner instead (once, on this same sink), and its message adds
+`owner=<agent>` and `class=<class>`. The repo is found from the task's
+checkout path (what the task row stores), its GitHub slug or `[[repo]] name`,
+else the `<name>-` prefix of the task key. A wall-clock cap that parks the
+task (the `cap_reached` event that ends with `marking needs_attention`) takes
+the same decision as class `cap_exhausted`; the overflow to the next provider
+does not. Classes: `tests_modified`, `cap_exhausted`, `verify_failed`,
+`review`, `no_op`, `check_only_modified`, `nothing_delivered`, `other`. The
+class is read from the reason line atr writes (the first line), never from
+model text quoted after it. A class listed in `[notify] human_classes`
+keeps the usual route above; a name that is not one of these classes matches
+nothing. Both keys are empty by default, so nothing changes until you set
+them:
+
+```toml
+[notify]
+human_classes = []             # e.g. ["tests_modified"]; one of the classes above
+
+[[repo]]
+name = "app"
+github = "example/app-repo"
+owner = "app-bot"              # one Tincan agent name
+```
+
+One agent per event (`tincan ask <agent> "<msg>" --notify --json`).
 `--about <request-id>` is added when the task came from a Tincan request
 (not stored on the task row yet, so omitted until intake sets one).
 The ping is fire-and-forget (about 10s timeout covering message build +
