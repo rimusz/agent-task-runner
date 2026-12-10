@@ -204,7 +204,11 @@ fn a_cap_never_cuts_a_name_before_the_scrubber_sees_it() {
     // `host-q.tail9q8w.t` is the part a cut at `cap` keeps: the cut lands
     // inside the name, after the tailnet word and before `.ts.net`.
     let kept = 17;
-    for cap in [40usize, 200] {
+    for cap in [
+        40usize,
+        crate::triage::MAX_COMMENT_CHARS,
+        crate::triage::GITHUB_COMMENT_MAX_CHARS,
+    ] {
         let text = format!("{}{} rest", "x".repeat(cap - 1 - kept), name);
         let body = crate::triage::public_comment_body(&text, cap);
         assert!(!body.contains(&tail), "cap {cap}: {body}");
