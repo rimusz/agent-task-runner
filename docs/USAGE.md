@@ -248,6 +248,8 @@ atr config get telegram.assistant.providers
 
 **Time windows.** Every place that shows a window offers the same ones, in the same order and words (#403): **24 hours** (the default), **7 days**, **30 days**, and **Custom** (a from and a to date). That is the hub dashboard picker (`/hub.json?period=24h|7d|30d|custom`), the machine page, `atr usage --period 24h|7d|30d` (or `--from`/`--to`), the MCP `usage_summary` tool, and Telegram and Slack `/usage`, `/status` and `/tasks`. 24 hours is rolling (the last 24 hours, not the calendar day). For usage the longer windows are whole days ending today (usage is kept per day); task lists (`/tasks`, the machine page's task filter) count 7 × 24 and 30 × 24 hours back from now. "Today" and "This month" are gone; the old words still work and mean 24 hours and 30 days.
 
+**Versions (#418).** Every front end says which atr release each host runs, by one rule (`src/versions.rs`): a host is on the hub's release when the release numbers match (a build note does not count), and a host that never said its version is unknown, not behind. The hub dashboard shows the hub's release in the top bar beside the title, one line under the headline (`all hosts on 0.1.82`, or `2 hosts not on 0.1.82 · 1 unknown` with the hosts listed behind a click), and each machine's release on its card (`atr 0.1.81` and a `behind the hub` or `newer than the hub` badge; the opened card says it again with the heartbeat). The same summary is `versions` in `/hub.json`, `hub_versions` in the hub's `/status`, the `hub versions:` line of `atr status` on the hub, and the `Versions:` line of Telegram/Slack `/hosts`.
+
 **Terminal.**
 
 ```bash
@@ -657,7 +659,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/doctor` | Health checks (problems only) | Watch |
 | `/tokens` | GitHub token health | Watch |
 | `/diag <command>` | Read-only atr command output | Watch |
-| `/hosts` (also `/hub`, `/swarm`) | Workers, hub queue & host load | Watch |
+| `/hosts` (also `/hub`, `/swarm`) | Workers, hub queue & host load; on a hub `Versions: hub atr 0.1.82 · all hosts on 0.1.82` (or `1 host not on 0.1.82` and the hosts behind, ahead or unknown), elsewhere `This host: atr 0.1.81 (behind the hub) · hub atr 0.1.82` | Watch |
 | `/workers` | Hub workers | Watch |
 | `/add [repo\|host] [flags] <prompt>` | Queue a task (Confirm) | Work |
 | `/code <repo> [--pr] <prompt>` | Code on a repo (diff & PR) | Work |

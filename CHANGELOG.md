@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The hub and every machine show their atr release on every front end (#418). One rule (`src/versions.rs`) decides whether a host is on the hub's release: the release numbers match (a build note does not count), and a host that never said its version is unknown, not behind. Hub dashboard: the hub's release in the top bar beside the title, a line under the headline (`all hosts on 0.1.82`, or `1 host not on 0.1.82 · 1 unknown` with the hosts listed behind a click), each machine's release on its compact card (without the build note) and again on the opened card. `/hub.json` adds `versions`, the hub's `/status` adds `hub_versions` (also read by `atr status`, which prints `hub versions: …`), and Telegram/Slack `/hosts` says `Versions: hub atr … · …` on a hub and `This host: atr … · hub atr …` elsewhere.
+
 ## v0.1.82 (2026-12-10)
 
 ### Changed

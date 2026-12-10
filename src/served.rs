@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// The `/status` fields that exist only in the memory of `atr serve`.
-pub const KEYS: [&str; 2] = ["hub_placement", "hub_routing"];
+pub const KEYS: [&str; 3] = ["hub_placement", "hub_routing", "hub_versions"];
 
 /// Long enough for a busy hub to build its `/status`; a hub that is not
 /// running refuses the connection at once.
