@@ -88,6 +88,13 @@ or custom dates. Say "in the last 24 hours", never "today"; there is no
 | Hub lane stuck or moved? | `hub cycles`, `worker list` | lane state per worker, `no ack`, `not_proven`, a worker label missing on GitHub |
 | Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
 
+## Chat commands
+
+The person can type any command from the one command table (`/help` lists
+them all): `/dashboard` (alias `/ui`) for the dashboard link, `/status`,
+`/tasks`, `/usage`, `/diag <command>`, `/pause`, `/resume`, `/retry <id>`,
+`/cancel <id>`, `/new`. Point them at the right one instead of guessing.
+
 ## Actions (owner confirms)
 
 Never run an action yourself. Propose it as one `ATR:` line; atr shows a

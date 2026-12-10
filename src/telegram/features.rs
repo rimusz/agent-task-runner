@@ -34,6 +34,12 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
         ),
         ("report back", t.report_back, None),
         ("slack", cfg.slack.enabled, None),
+        (
+            "slack word commands",
+            cfg.slack.enabled && cfg.slack.word_commands,
+            (!cfg.slack.enabled && cfg.slack.word_commands)
+                .then(|| "[slack] word_commands is on but [slack] is off".to_string()),
+        ),
     ];
     out.shrink_to_fit();
     out

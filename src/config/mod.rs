@@ -322,6 +322,8 @@ pub struct SlackConfig {
     pub allowed_user_ids: Vec<String>,
     /// Channels where @mentions are served (#400); empty = none.
     pub mention_channels: Vec<String>,
+    /// `[slack] word_commands` (#400, default off): "dashboard" runs /dashboard.
+    pub word_commands: bool,
     /// Canonical event names. Empty = send every task event.
     pub events: Vec<String>,
     pub prefix: String,
@@ -338,6 +340,7 @@ impl Default for SlackConfig {
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
             mention_channels: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),
@@ -1620,6 +1623,7 @@ impl Config {
                         .map(|c| c.trim().to_string())
                         .filter(|c| !c.is_empty())
                         .collect(),
+                    word_commands: s.word_commands,
                     events: crate::notify::parse_event_names_in(&s.events, "slack.events")?,
                     prefix: if s.prefix.is_empty() {
                         default_tg_prefix()

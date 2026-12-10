@@ -183,29 +183,14 @@ fn extract_slash_commands(text: &str) -> BTreeSet<String> {
     out
 }
 
-const TELEGRAM: &[&str] = &[
-    "/help",
-    "/start",
-    "/status",
-    "/doctor",
-    "/tokens",
-    "/tasks",
-    "/task",
-    "/add",
-    "/assistant",
-    "/cancel",
-    "/retry",
-    "/usage",
-    "/shadow",
-    "/pause",
-    "/resume",
-    "/providers",
-    "/enable",
-    "/disable",
-    "/config",
-    "/repos",
-    "/ui",
-];
+/// Chat commands, from the one command table (#400): names and aliases.
+fn telegram_commands() -> Vec<String> {
+    atr::telegram::command_table::TABLE
+        .iter()
+        .flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied()))
+        .map(|n| format!("/{n}"))
+        .collect()
+}
 
 fn validate_invocation(tokens: &[String], top: &BTreeSet<String>, global_flags: &BTreeSet<String>) {
     let shown = tokens.join(" ");
@@ -454,7 +439,7 @@ fn readme_headings_and_commands_match_help() {
             continue;
         }
         assert!(
-            TELEGRAM.contains(&cmd.as_str()),
+            telegram_commands().contains(&cmd),
             "README documents unknown Telegram command {cmd}"
         );
     }

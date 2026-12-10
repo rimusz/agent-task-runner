@@ -34,7 +34,22 @@ pub fn set_bin_for_test(path: Option<PathBuf>) {
     *BIN_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Unit-test seam for one thread only, so parallel tests do not see it.
+    static THREAD_BIN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_thread_bin_for_test(path: Option<PathBuf>) {
+    THREAD_BIN.with(|b| *b.borrow_mut() = path);
+}
+
 fn atr_bin() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = THREAD_BIN.with(|b| b.borrow().clone()) {
+        return Some(p);
+    }
     if let Some(p) = BIN_OVERRIDE
         .lock()
         .unwrap_or_else(|e| e.into_inner())

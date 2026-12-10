@@ -526,6 +526,10 @@ pub struct RawSlack {
     /// no channel: team channels are opt-in, one by one.
     #[serde(default)]
     pub mention_channels: Vec<String>,
+    /// A single command word in a DM or mention ("dashboard") runs that
+    /// command (#400). Default off: such a word goes to the chat as before.
+    #[serde(default)]
+    pub word_commands: bool,
     /// Task-lifecycle event names. Empty = all task events (same semantics as `[telegram] events`).
     #[serde(default)]
     pub events: Vec<String>,
@@ -550,6 +554,7 @@ impl Default for RawSlack {
             app_token_env: default_slack_app_token_env(),
             allowed_user_ids: Vec::new(),
             mention_channels: Vec::new(),
+            word_commands: false,
             events: Vec::new(),
             prefix: default_tg_prefix(),
             daily_summary: String::new(),

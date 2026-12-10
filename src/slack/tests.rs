@@ -2202,3 +2202,82 @@ fn mentions_only_in_listed_channels() {
     cfg.mention_channels = vec!["C42".into()];
     assert!(parse_inbound(&cfg, &env).is_some());
 }
+
+#[test]
+fn dashboard_answers_in_slack_by_word_slash_and_mention() {
+    // One command table (#400): "dashboard", "/dashboard", "/ui", "/atr
+    // dashboard" and an @mention all answer with the public URL + button.
+    let (shared, _dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+word_commands = true
+mention_channels = ["C42"]
+[dashboard]
+public_url = "https://dash.example.com/"
+"#,
+    );
+    let check = |outs: &Vec<SlackOutgoing>, what: &str| {
+        assert_eq!(outs.len(), 1, "{what}");
+        assert!(
+            outs[0].text.contains("https://dash.example.com/"),
+            "{what}: {}",
+            outs[0].text
+        );
+        let blocks = outs[0].blocks.as_ref().expect("button block").to_string();
+        assert!(
+            blocks.contains("\"url\":\"https://dash.example.com/\""),
+            "{what}: {blocks}"
+        );
+    };
+    for text in ["dashboard", "Dashboard", "/dashboard", "/ui", "ui"] {
+        check(
+            &handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", text)),
+            text,
+        );
+    }
+    let slash = json!({
+        "envelope_id": "e-s",
+        "type": "slash_commands",
+        "payload": {"command": "/atr", "text": "dashboard", "user_id": "U_OWNER", "channel_id": "D1"}
+    });
+    check(&handle_envelope(&shared, &slash), "/atr dashboard");
+    let mention = handle_envelope(
+        &shared,
+        &mention_envelope(
+            "U_OWNER",
+            "C42",
+            "1700000000.000100",
+            None,
+            "<@UBOT> dashboard",
+        ),
+    );
+    check(&mention, "mention");
+    assert_eq!(mention[0].thread_ts.as_deref(), Some("1700000000.000100"));
+    // A sentence is still chat, not a command.
+    let chat = handle_envelope(
+        &shared,
+        &slack_dm_envelope("U_OWNER", "D1", "dashboard is slow today"),
+    );
+    assert!(chat
+        .iter()
+        .all(|o| !o.text.contains("https://dash.example.com/")));
+}
+
+#[test]
+fn plain_command_words_are_off_by_default() {
+    let (shared, _dir) = shared_with(
+        "[slack]\nenabled = true\nallowed_user_ids = [\"U_OWNER\"]\n[dashboard]\npublic_url = \"https://dash.example.com/\"\n",
+    );
+    assert!(!shared.config.read().unwrap().slack.word_commands);
+    let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", "dashboard"));
+    assert!(
+        outs.iter()
+            .all(|o| !o.text.contains("https://dash.example.com/")),
+        "a word is chat as before"
+    );
+    // The slash forms still work.
+    let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", "/dashboard"));
+    assert!(outs[0].text.contains("https://dash.example.com/"));
+}
