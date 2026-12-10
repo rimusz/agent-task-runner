@@ -750,7 +750,12 @@ fn usage_month_includes_savings() {
     );
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("• claude"), "{}", out[0].text);
-    assert!(out[0].text.contains("800 cached"), "{}", out[0].text);
+    // #390: "in" is everything read (100 + 800 + 20), as on the hub dashboard.
+    assert!(
+        out[0].text.contains("920 in · 87% cached"),
+        "{}",
+        out[0].text
+    );
     assert!(!out[0].text.contains("cached="), "{}", out[0].text);
     assert!(!out[0].text.contains("saved=800"), "{}", out[0].text);
     assert!(out[0].text.contains("Total"), "{}", out[0].text);
@@ -3229,8 +3234,7 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
     assert!(t.starts_with(HTML_MARK), "{t}");
     assert!(t.contains("Usage · last 24 hours"), "{t}");
     assert!(t.contains("<b>Plan quotas</b>"), "{t}");
-    assert!(t.contains("134k in"), "{t}");
-    assert!(t.contains("85M cached"), "{t}");
+    assert!(t.contains("85.1M in · 100% cached"), "{t}");
     assert!(t.contains("2.2k out"), "{t}");
     assert!(!t.contains("85000000"), "{t}");
     assert!(!t.contains(".0873"), "{t}");

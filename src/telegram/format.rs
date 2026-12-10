@@ -1275,10 +1275,12 @@ pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String 
     out
 }
 
-/// `134k in · 85k cached (39%) · 2.2k out · saved $0.06`, human units.
+/// `219k in · 39% cached · 2.2k out · saved $0.06`, human units: the same
+/// figures as a provider row on the hub dashboard (#390). "in" is everything
+/// read (uncached, cached and cache write).
 pub(super) fn usage_row_line(r: &crate::usage::SavingsRow) -> String {
-    let input = format!("{} in", fmt_tokens(r.input));
-    let cached = format!("{} cached ({})", fmt_tokens(r.cache_read), fmt_pct(r.hit));
+    let input = format!("{} in", fmt_tokens(r.input + r.cache_read + r.cache_write));
+    let cached = format!("{} cached", fmt_pct(r.hit));
     let output = format!("{} out", fmt_tokens(r.output));
     let saved = fmt_saved(r.saved_usd);
     join_dot(&[&input, &cached, &output, &saved])
