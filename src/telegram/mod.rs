@@ -673,7 +673,7 @@ fn ensure_typing_ticker(shared: Arc<Shared>) {
 
 /// `/doctor` and `/label` shell out (`atr doctor`, `gh`). `/pr` and `/diff` join
 /// this list when those commands exist. Callback `doctor` is the alert button.
-pub(super) fn update_is_slow(update: &Value) -> bool {
+pub(crate) fn update_is_slow(update: &Value) -> bool {
     if update
         .pointer("/callback_query/data")
         .and_then(|v| v.as_str())
@@ -701,7 +701,8 @@ pub(super) fn update_is_slow(update: &Value) -> bool {
     )
 }
 
-/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`.
+/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`, or
+/// pulls and pushes the shared brain (#381 review): run off the poll thread.
 fn confirm_is_open_pr(update: &Value) -> bool {
     let Some(data) = update
         .pointer("/callback_query/data")
@@ -722,7 +723,14 @@ fn confirm_is_open_pr(update: &Value) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(|p| p.chat_id == chat && matches!(p.action, Action::OpenPr { .. }))
+        .is_some_and(|p| {
+            p.chat_id == chat
+                && matches!(
+                    p.action,
+                    Action::OpenPr { .. }
+                        | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. })
+                )
+        })
 }
 
 pub(super) fn update_chat_id(update: &Value) -> Option<i64> {

@@ -757,6 +757,26 @@ pub fn refuse_symlinks_below(base: &std::path::Path, path: &std::path::Path) -> 
     Ok(())
 }
 
+/// A directory atr owns is usable only when no component of it from below
+/// `root` down is a symlink (an agent could have swapped any of them,
+/// #381 review). A directory outside `root` (user-configured) is checked
+/// itself and its parent.
+pub fn trusted_dir(root: &std::path::Path, dir: &std::path::Path) -> anyhow::Result<()> {
+    match dir.strip_prefix(root) {
+        Ok(rel) => {
+            let mut cur = root.to_path_buf();
+            for comp in rel.components() {
+                cur.push(comp);
+                if is_symlink(&cur) {
+                    anyhow::bail!("refusing a symlinked directory: {}", cur.display());
+                }
+            }
+            Ok(())
+        }
+        Err(_) => refuse_symlinks_near(dir, 1),
+    }
+}
+
 /// True when `path` itself is a symlink (not followed).
 pub fn is_symlink(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())

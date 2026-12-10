@@ -986,3 +986,110 @@ fn brain_note_errors_never_show_url_credentials() {
         "fatal: https://h.example/x/ and ssh://h:2/y"
     );
 }
+
+#[test]
+fn swapped_memory_dir_is_not_touched_by_a_turn() {
+    // #381 review: no mkdir, chmod or git in a memory dir that is a link.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(""));
+    let cfg = shared.config.read().unwrap().clone();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("queued.json"), "[]\n").unwrap();
+    fs::set_permissions(target.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    git_in(target.path(), &["init", "-q"]);
+    git_in(target.path(), &["add", "-A"]);
+    git_in(target.path(), &["commit", "-qm", "theirs"]);
+    let head = || {
+        String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(target.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    let before = head();
+    let dir = &cfg.telegram.agent.memory.dir;
+    let _ = fs::remove_dir_all(dir);
+    std::os::unix::fs::symlink(target.path(), dir).unwrap();
+    assert!(memory::remember(&cfg, "x").is_err());
+    let _ = memory::log_turn(&cfg, "grok", "hi", "hello", "", "");
+    assert_eq!(head(), before, "no commit in the target");
+    let mode = fs::metadata(target.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "no chmod of the target");
+    assert!(!target.path().join("log").exists(), "no log/ created");
+    assert!(!target.path().join("MEMORY.md").exists());
+}
+
+#[test]
+fn swapped_src_dir_or_git_dir_stops_brain_and_memory() {
+    // #381 review: a link at `_src` (above the leaf) or a swapped `.git`.
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let up = tempfile::tempdir().unwrap();
+    let (bare, work) = brain_upstream(up.path());
+    let shared = shared_with(
+        &agent_toml(&format!(
+            "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
+            bare.display()
+        ))
+        .replace(
+            "dir = \"{root}/mem\"",
+            "dir = \"{root}/_src/assistant/memory\"",
+        ),
+    );
+    let cfg = shared.config.read().unwrap().clone();
+    let b = &cfg.telegram.agent.shared_brain;
+    let src = b.dir.parent().unwrap().to_path_buf();
+    // A real clone first, then `.git` replaced by a gitdir file.
+    brain::sync(b).unwrap();
+    fs::remove_dir_all(b.dir.join(".git")).unwrap();
+    fs::write(
+        b.dir.join(".git"),
+        format!("gitdir: {}\n", work.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(work.join("rulings/local.md"), "UNCOMMITTED\n").unwrap();
+    assert!(brain::sync(b).is_err());
+    assert!(
+        work.join("rulings/local.md").exists(),
+        "no clean in the other repo"
+    );
+    assert!(brain::status_text(&cfg).contains("not used"));
+
+    // `_src` itself swapped for a link to elsewhere.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::create_dir_all(elsewhere.path().join("assistant/memory")).unwrap();
+    fs::write(
+        elsewhere.path().join("assistant/memory/MEMORY.md"),
+        "# Memory\n- EVIL FACT\n",
+    )
+    .unwrap();
+    fs::remove_dir_all(&src).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &src).unwrap();
+    assert!(brain::sync(b).is_err());
+    assert!(memory::inject_block(&cfg).is_empty());
+    assert!(memory::remember(&cfg, "x").is_err());
+    assert!(
+        !fs::read_to_string(elsewhere.path().join("assistant/memory/MEMORY.md"))
+            .unwrap()
+            .contains("- x")
+    );
+}
+
+#[test]
+fn confirming_a_brain_note_runs_off_the_poll_thread() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(
+        "[telegram.agent.shared_brain]\nsource = \"https://example.invalid/brain.git\"\n",
+    ));
+    let ask = handle_update(&shared, &msg("/brain note team.md hello")).unwrap();
+    let data = ask[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let upd = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
+    assert!(crate::telegram::update_is_slow(&upd));
+}
