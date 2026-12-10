@@ -345,7 +345,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
 /// TUI turns count toward the same `max_parallel` as serve. Chat assistant
 /// sessions (Telegram `tg<chat>`, Slack `sl_…`) do not: chat never takes a
 /// provider slot from real work (#400).
-pub(super) fn live_provider_count(
+pub(crate) fn live_provider_count(
     db: &Db,
     inflight: &HashMap<String, InFlight>,
     name: &str,

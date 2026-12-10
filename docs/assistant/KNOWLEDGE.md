@@ -18,6 +18,7 @@ these files.
 | `knowledge/docs/USAGE.md` | CLI commands |
 | `knowledge/docs/HUB.md` | Hub rules (one source of truth) |
 | `knowledge/docs/hub-and-workers.md` | Operating a hub and its workers |
+| `knowledge/docs/OPTIONAL-FEATURES.md` | Which chat features are optional, their switches and defaults |
 | `knowledge/docs/README.md` | Overview |
 
 ## atr in one page
@@ -51,9 +52,12 @@ these files.
   `ios`/`android`, research, review) by labels; workers run them as tasks and
   report back. Hub commands read `hub.toml`.
 - This chat assistant is one assistant in Telegram (private chats and
-  topics) and Slack (DMs and channel @mention threads, one session per
-  thread). Tasks you start after the owner confirms report back to the same
-  chat or thread when they finish, fail or need attention.
+  topics) and Slack (DMs, and @mention threads only in the channels listed in
+  `[slack] mention_channels`, one session per thread). Chat features are
+  optional and off by default (`knowledge/docs/OPTIONAL-FEATURES.md`). A task you
+  start after the owner confirms answers in the same chat or thread; with
+  `[telegram] report_back` on, a failure or needs-attention line goes there
+  too.
 - Intake: GitHub label poller, `atr add`, HTTP `POST /tasks`, MCP, Telegram
   `/add` `/code` `/test`. `atr pause` / `atr resume` stop and start the
   pollers (`intake=paused` in `atr status`).

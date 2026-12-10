@@ -778,20 +778,9 @@ impl Shared {
                 let order = idx + 1;
                 let (cooling, degraded) =
                     self.db.provider_blocked(&p.name).unwrap_or((false, false));
-                let n = {
-                    let mut keys = std::collections::HashSet::new();
-                    for (k, i) in &inflight {
-                        if i.provider == p.name {
-                            keys.insert(k.clone());
-                        }
-                    }
-                    if let Ok(runs) = self.db.live_open_runs(Some(&p.name)) {
-                        for r in runs {
-                            keys.insert(r.task_key);
-                        }
-                    }
-                    keys.len()
-                };
+                // The same count the slot gate uses: chat runs are not in it.
+                let n =
+                    crate::scheduler::live_provider_count(&self.db, &inflight, &p.name) as usize;
                 let usage = totals.iter().find(|u| u.provider == p.name);
                 let hit = usage.and_then(|u| {
                     hit_ratio_from_sums(&p.kind, u.input, u.cache_read, u.cache_write)

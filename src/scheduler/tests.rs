@@ -1511,6 +1511,15 @@ fn chat_runs_never_take_a_provider_slot_from_real_work() {
         serve.db.upsert_task(key, "/etc", None).unwrap();
         serve.db.start_run(key, "claude", "").unwrap();
     }
+    // Status shows the same count: chat runs are not in `inflight`.
+    let status = serve.status_json();
+    let claude = status["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "claude")
+        .unwrap();
+    assert_eq!(claude["inflight"], 0, "{claude}");
     let cfg = crate::util::read_or_recover(&serve.config).clone();
     let p = cfg.provider("claude").unwrap();
     let clock = crate::clock::Clock::system();

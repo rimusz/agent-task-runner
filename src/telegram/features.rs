@@ -94,7 +94,7 @@ pub fn prompt_line(cfg: &Config) -> String {
         .map(|(n, _, _)| n)
         .collect();
     format!(
-        "Optional chat features on this host: {}. Do not offer what is off; say it can be switched on in config (docs/OPTIONAL-FEATURES.md).\n",
+        "Optional chat features on this host: {}. Do not offer what is off; say it can be switched on in config (knowledge/docs/OPTIONAL-FEATURES.md).\n",
         if on.is_empty() { "none".to_string() } else { on.join(", ") }
     )
 }
