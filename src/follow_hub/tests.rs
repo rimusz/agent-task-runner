@@ -50,6 +50,7 @@ fn input<'a>(own: &'a str, l: &'a Link, busy: Option<&str>) -> Input<'a> {
         link: Some(l),
         busy: busy.map(str::to_string),
         now: now(),
+        on_disk: None,
     }
 }
 
@@ -216,8 +217,19 @@ fn a_hold_marker_in_the_release_notes_blocks_that_version() {
         hold_in("LOCKSTEP: all hosts must upgrade together"),
         Some("LOCKSTEP")
     );
-    assert_eq!(hold_in("Roll out WORKERS-FIRST."), Some("WORKERS-FIRST"));
+    assert_eq!(
+        hold_in("- **WORKERS-FIRST**: roll out the workers first"),
+        Some("WORKERS-FIRST")
+    );
+    assert_eq!(hold_in("## Notes\n> LOCKSTEP"), Some("LOCKSTEP"));
     assert_eq!(hold_in("Fixes and docs."), None);
+    // Only a line that starts with the marker holds: a sentence that
+    // mentions it (this feature's own changelog does) does not.
+    assert_eq!(
+        hold_in("- A release marked `LOCKSTEP` is rolled out by hand."),
+        None
+    );
+    assert_eq!(hold_in("LOCKSTEPPED"), None);
 
     let (_d, db) = db();
     let calls = RefCell::new(Vec::<&str>::new());
@@ -306,6 +318,7 @@ fn a_stale_or_unconfirmed_grant_never_starts_an_upgrade() {
     let (step, st2) = decide(&i, &st);
     assert_eq!(step, Step::Ask("0.1.90".into()));
     assert!(st2.running.is_empty());
+    assert!(st2.slot_seen.is_empty(), "the old mark is dropped");
     // Reports are failing: the stored grant is not used, however fresh.
     let mut failing = answered(
         link("0.1.90", Some(false), "0.1.90"),
@@ -317,6 +330,16 @@ fn a_stale_or_unconfirmed_grant_never_starts_an_upgrade() {
     let (step, st2) = decide(&i, &st);
     assert_eq!(step, Step::Ask("0.1.90".into()));
     assert!(st2.running.is_empty());
+    assert!(st2.slot_seen.is_empty(), "the old mark is dropped");
+    // So one good answer after the outage only marks again.
+    let back = answered(
+        link("0.1.90", Some(false), "0.1.90"),
+        "2026-12-10T11:59:59Z",
+    );
+    let mut i = input("0.1.80", &back, None);
+    i.now = at;
+    let (step, _) = decide(&i, &st2);
+    assert_eq!(step, Step::Ask("0.1.90".into()));
     // The hub restarted after the first grant and gave the slot to another
     // worker: its answer says no slot, the mark is dropped, and the next
     // grant has to be confirmed again.
@@ -576,6 +599,22 @@ fn an_upgrade_that_never_reports_back_counts_as_failed() {
         .line
         .contains("did not finish within 20 min"));
     assert_eq!(st.backoff_until, "2026-12-10T18:00:00Z");
+    // The process died after the swap: the line says the installed binary
+    // is not the running one, and what to do.
+    let st = State {
+        running: "0.1.90".into(),
+        running_since: "2026-12-10T11:30:00Z".into(),
+        ..State::default()
+    };
+    let mut i = input("0.1.80", &l, None);
+    i.on_disk = Some("0.1.90 (abc1234)".into());
+    let (_, st) = decide(&i, &st);
+    let line = st.last.unwrap().line;
+    assert!(
+        line.contains("the installed binary is 0.1.90, not the running 0.1.80")
+            && line.contains("`atr rollback`"),
+        "{line}"
+    );
 }
 
 #[test]

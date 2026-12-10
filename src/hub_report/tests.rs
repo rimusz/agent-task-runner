@@ -1229,6 +1229,9 @@ fn the_reporter_carries_the_ask_and_keeps_the_slot_for_it() {
         &Ok(json!({"ok": true, "upgrade_slot": true, "upgrade_hold": false})),
     );
     assert_eq!(link().upgrade_slot, "0.1.90");
+    let st = w.status_json();
+    assert_eq!(st["hub_report"]["upgrade_slot"], "0.1.90");
+    assert_eq!(st["hub_report"]["upgrade_hold"], false);
     // An older hub says nothing: no slot, and no hold word.
     rep.settle(&w, 0, &Ok(json!({"ok": true})));
     assert_eq!(link().upgrade_slot, "");

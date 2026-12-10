@@ -201,6 +201,9 @@ pub struct Input<'a> {
     /// `None` = idle; else what keeps the worker busy.
     pub busy: Option<String>,
     pub now: Timestamp,
+    /// `atr --version` of the installed binary; looked up only while an
+    /// upgrade is marked running (the watchdog needs it).
+    pub on_disk: Option<String>,
 }
 
 /// What one check decided.
@@ -271,16 +274,24 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
             });
             st.reported = false;
         } else {
-            fail(
-                st,
-                &own,
-                &version,
-                &format!(
-                    "the upgrade to {version} did not finish within {} min",
-                    RUN_LIMIT.as_secs() / 60
-                ),
-                i.now,
+            let mut line = format!(
+                "the upgrade to {version} did not finish within {} min",
+                RUN_LIMIT.as_secs() / 60
             );
+            // The process died after the swap: the next service start would
+            // run a build nobody checked. Say so; atr does not swap it back
+            // from inside the running service.
+            if let Some(disk) = i
+                .on_disk
+                .as_deref()
+                .map(release)
+                .filter(|d| !d.is_empty() && *d != own)
+            {
+                line.push_str(&format!(
+                    "; the installed binary is {disk}, not the running {own}: run `atr rollback` on this host before the service restarts"
+                ));
+            }
+            fail(st, &own, &version, &line, i.now);
         }
     }
     let Some(link) = i.link else {
@@ -362,6 +373,8 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
     let live = link.failures == 0
         && answered.is_some_and(|t| plus(t, crate::hub_report::UPGRADE_LEASE) > i.now);
     let Some(answered) = answered.filter(|_| live) else {
+        // Not live: a later answer has to give it twice again.
+        st.slot_seen.clear();
         return Step::Ask(hub);
     };
     // And confirmed: a second answer after the first grant still gives it,
@@ -499,6 +512,9 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
     } else {
         None
     };
+    let on_disk = (!load(&shared.db).running.is_empty())
+        .then(installed_version)
+        .flatten();
     let input = Input {
         follow: cfg.upgrade.follow_hub,
         remote_hub,
@@ -506,6 +522,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
         link: link.as_ref(),
         busy,
         now,
+        on_disk,
     };
     // Decided on what is stored at this moment, in one transaction with the
     // write: an outcome the upgrade process records is never overwritten.
@@ -581,8 +598,18 @@ fn spawn_upgrade(config_path: &Path, cfg: &Config, version: &str) -> Result<()> 
         && which("systemd-run");
     let mut cmd = if systemd {
         let mut c = Command::new("systemd-run");
+        // The transient unit does not get this process's fds: point its
+        // output at the log file itself.
         c.args(["--user", "--collect", "--quiet"])
             .arg(format!("--unit=atr-follow-hub-{}", std::process::id()))
+            .arg(format!(
+                "--property=StandardOutput=append:{}",
+                log_path.display()
+            ))
+            .arg(format!(
+                "--property=StandardError=append:{}",
+                log_path.display()
+            ))
             .arg(&bin)
             .args(&args);
         c
@@ -623,6 +650,19 @@ fn spawn_upgrade(config_path: &Path, cfg: &Config, version: &str) -> Result<()> 
     Ok(())
 }
 
+/// `atr --version` of the installed binary (the path this process runs).
+fn installed_version() -> Option<String> {
+    let out = crate::util::output_with_timeout(
+        std::process::Command::new(crate::util::current_bin()).arg("--version"),
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+}
+
 fn which(name: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
@@ -648,9 +688,20 @@ pub struct Upgrader<'a> {
     pub rollback: &'a dyn Fn() -> Result<String>,
 }
 
-/// The words in `notes` that hold a release, if any.
+/// The marker that holds a release, if any: a line of the notes that starts
+/// with `LOCKSTEP` or `WORKERS-FIRST` (after list, quote, heading and
+/// emphasis marks). A note that only mentions the word in a sentence does
+/// not hold it.
 pub fn hold_in(notes: &str) -> Option<&'static str> {
-    HOLD_MARKERS.into_iter().find(|m| notes.contains(m))
+    notes.lines().find_map(|line| {
+        let t = line.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | '*' | '+' | '>' | '#' | '_' | '`')
+        });
+        HOLD_MARKERS.into_iter().find(|m| {
+            t.strip_prefix(m)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
+        })
+    })
 }
 
 /// The upgrade itself, run by `atr upgrade <version> --follow-hub`. Records
@@ -750,7 +801,9 @@ pub fn upgrade_cmd(config_path: &Path, version: &str) -> Result<String> {
     let swap = |v: &str| crate::upgrade::swap_for_follow(v, config_path);
     let restart = || crate::service::restart_for(config_path);
     let health = |v: &str| wait_health(&listen, v, HEALTH_WAIT);
-    let rollback = || crate::upgrade::rollback(config_path);
+    // Not `atr rollback`: its idle check would keep a build that failed
+    // its health check installed when a task arrived meanwhile.
+    let rollback = || crate::upgrade::rollback_failed_follow(config_path);
     let u = Upgrader {
         notes: &notes,
         busy: &busy,

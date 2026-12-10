@@ -376,6 +376,28 @@ pub fn rollback(config_path: &Path) -> Result<String> {
     ))
 }
 
+/// The rollback of a failed follow-the-hub upgrade (#418): the binary,
+/// configs and state dbs from the backup the upgrade just made, then a
+/// forced restart. No idle check: a build that failed its health check must
+/// not stay installed because a task arrived meanwhile (that task is
+/// interrupted and queued again by the restart; a task created on the new
+/// binary's db is gone with that db, and an issue label brings it back).
+pub(crate) fn rollback_failed_follow(config_path: &Path) -> Result<String> {
+    rollback_forced_with(config_path, &current_bin(), &backup_dir(), &|| {
+        crate::service::restart_after_rollback(config_path)
+    })
+}
+
+pub(crate) fn rollback_forced_with(
+    config_path: &Path,
+    bin: &Path,
+    dir: &Path,
+    restart: &dyn Fn() -> Result<String>,
+) -> Result<String> {
+    let msg = rollback_and_resync(config_path, bin, dir, None)?;
+    Ok(restart_after(msg, restart(), "rollback"))
+}
+
 pub(crate) fn rollback_and_resync(
     config_path: &Path,
     bin: &Path,
@@ -1223,6 +1245,31 @@ mod tests {
         );
         assert!(upgrade_with(None, false, &dir.path().join("missing.toml"), &env).is_err());
         assert_eq!(fs::read(&env.bin).unwrap(), b"OLD-BINARY");
+    }
+
+    /// Review of #423: the rollback after a failed follow-the-hub upgrade
+    /// restores the backup without an idle check (a task that arrived
+    /// during the upgrade must not keep a build that failed its health
+    /// check installed), then restarts.
+    #[test]
+    fn a_failed_follow_upgrade_rolls_back_without_the_idle_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("atr"), b"old build").unwrap();
+        let bin = dir.path().join("atr");
+        fs::write(&bin, b"new build that failed /health").unwrap();
+        // No gate on this path: nothing asks whether the worker is idle.
+        let cfg = dir.path().join("config.toml");
+        let restarted = std::cell::Cell::new(false);
+        let msg = rollback_forced_with(&cfg, &bin, &backup, &|| {
+            restarted.set(true);
+            Ok("restarted".into())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), b"old build");
+        assert!(restarted.get());
+        assert!(msg.contains("restored backup"), "{msg}");
     }
 
     #[test]

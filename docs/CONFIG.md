@@ -1815,10 +1815,10 @@ never a downgrade, never past the hub), only while it is idle (no running,
 queued or open-session work; busy, it looks again after 1, 2, 4 … up to 30
 minutes) and only while it holds the hub's one upgrade slot. After the swap
 it restarts its services and waits up to 3 minutes for the new worker to
-answer `/health` with the new version; if it does not, it rolls back
-(`atr rollback`) and waits 6 hours before the next try. A release whose
-notes say `LOCKSTEP` or `WORKERS-FIRST` is not followed (roll it out by
-hand). The worker sends `upgrade_done` or `upgrade_failed` to the usual
+answer `/health` with the new version; if it does not, it puts the backup
+back (as `atr rollback` does, but without its idle check) and waits 6 hours
+before the next try. A release whose notes have a line that starts with
+`LOCKSTEP` or `WORKERS-FIRST` is not followed (roll it out by hand). The worker sends `upgrade_done` or `upgrade_failed` to the usual
 channels (`[telegram] events`, `[notify.tincan] events`). Rules and order:
 [hub-and-workers.md](hub-and-workers.md#follow-the-hubs-version).
 

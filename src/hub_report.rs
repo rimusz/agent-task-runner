@@ -1108,6 +1108,9 @@ pub fn worker_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
         "drain": link.drain,
         "hub_version": link.hub_version,
         "version_skew": link.skew().map(|k| k.word()),
+        // #418: the upgrade slot the hub last gave, and its hold.
+        "upgrade_slot": link.upgrade_slot,
+        "upgrade_hold": link.upgrade_hold,
     }))
 }
 
