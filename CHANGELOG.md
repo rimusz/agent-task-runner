@@ -6,6 +6,10 @@
 
 - A `needs_attention` task can go back to the agent that owns its repo, part 1 of #424. New optional `[[repo]] owner` (one Tincan agent name) and `[notify] human_classes` (needs-attention classes that stay with a person; empty by default). With an owner set, a `needs_attention` event of that repo is sent to the owner on the existing `[notify.tincan]` path instead of the label / `default_agent` route, and the message adds `owner=` and `class=` (`no_op`, `nothing_delivered`, `check_only_modified`, `tests_modified`, …) next to the task, repo, issue/PR and branch/SHA it already had. The repo is found from the task's checkout path (what the task row stores), slug or name, else the key prefix. The class is read from the reason line atr writes, never from quoted model text, and a wall-clock cap that parks the task (`cap_reached` … `marking needs_attention`) takes the same decision as `cap_exhausted`. A class in `human_classes` keeps the usual route. Without the new keys nothing changes. Host config needed before release: a per-repo owner.
 
+### Changed
+
+- Hub dashboard: the Work box keeps one height (#403). A long tab (200 failed tasks in 30 days) no longer pushes the rest of the page down: the box is about two thirds of the window high (at least 320 px; taller on a phone, where the tabs and filters wrap), the tabs and filters stay at its top, the rows scroll inside it under a sticky header row, and a wide table scrolls sideways only inside the box. The 10 s refresh keeps the place in the list; another tab or filter starts at the top. A headless Chrome test checks this at 360 and 1280 px.
+
 ## v0.1.82 (2026-12-10)
 
 ### Changed
