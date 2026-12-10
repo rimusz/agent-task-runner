@@ -249,7 +249,7 @@ fn a_hold_marker_in_the_release_notes_blocks_that_version() {
         Ok("0.1.90 (abc1234)".into()),
         true,
     );
-    let text = run_upgrade(&db, "0.1.80 (def5678)", "0.1.90", &u, &now);
+    let text = run(&db, "0.1.80 (def5678)", "0.1.90", &u);
     assert!(text.contains("held"), "{text}");
     assert_eq!(*calls.borrow(), Vec::<&str>::new(), "nothing swapped");
     let st = load(&db);
@@ -394,6 +394,16 @@ fn a_lost_record_on_the_target_version_is_done_not_failed() {
     );
 }
 
+/// [`run_upgrade`] as the service starts it: the record already says this
+/// version is being upgraded (what `decide` stores before the spawn).
+fn run(db: &Db, own: &str, version: &str, u: &Upgrader) -> String {
+    update(db, |st| {
+        st.running = version.to_string();
+        st.running_since = stamp(now());
+    });
+    run_upgrade(db, own, version, u, &now)
+}
+
 type Notes<'a> = &'a dyn Fn(&str) -> Result<String>;
 
 fn stub<'a>(
@@ -422,8 +432,12 @@ fn stub<'a>(
         if rollback_ok {
             Ok("rolled back".to_string())
         } else {
-            anyhow::bail!("worker is not idle")
+            anyhow::bail!("rollback refused")
         }
+    }));
+    let restore_binary: &'a dyn Fn() -> Result<String> = Box::leak(Box::new(move || {
+        calls.borrow_mut().push("restore_binary");
+        Ok("restored the binary".to_string())
     }));
     Upgrader {
         notes,
@@ -432,6 +446,7 @@ fn stub<'a>(
         restart,
         health,
         rollback,
+        restore_binary,
         reopen: Box::leak(Box::new(|| -> Result<Db> {
             anyhow::bail!("no second connection in this test")
         })),
@@ -450,7 +465,7 @@ fn a_good_upgrade_records_done_and_sends_one_event() {
         Ok("0.1.90 (abc1234)".into()),
         true,
     );
-    let text = run_upgrade(&db, "0.1.80 (def5678)", "0.1.90", &u, &now);
+    let text = run(&db, "0.1.80 (def5678)", "0.1.90", &u);
     assert!(text.contains("done"), "{text}");
     assert_eq!(*calls.borrow(), vec!["swap", "restart"]);
     let mut st = load(&db);
@@ -487,7 +502,7 @@ fn a_failed_health_check_rolls_back_backs_off_six_hours_and_sends_one_event() {
         ..State::default()
     };
     save(&db, &st);
-    let text = run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    let text = run(&db, "0.1.80", "0.1.90", &u);
     assert!(text.contains("failed"), "{text}");
     assert_eq!(*calls.borrow(), vec!["swap", "restart", "rollback"]);
     st = load(&db);
@@ -546,7 +561,7 @@ fn a_version_that_answers_wrong_or_a_failed_rollback_is_a_failure_too() {
         Ok("0.1.80 (def5678)".into()),
         false,
     );
-    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    run(&db, "0.1.80", "0.1.90", &u);
     let o = load(&db).last.unwrap();
     assert_eq!(o.kind, "failed");
     assert!(
@@ -569,7 +584,7 @@ fn busy_or_unreadable_notes_defer_without_a_swap_or_an_event() {
         Ok(String::new()),
         true,
     );
-    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    run(&db, "0.1.80", "0.1.90", &u);
     let st = load(&db);
     assert_eq!(st.last.as_ref().unwrap().kind, "deferred");
     assert_eq!(st.next_try, "2026-12-10T12:30:00Z");
@@ -577,7 +592,7 @@ fn busy_or_unreadable_notes_defer_without_a_swap_or_an_event() {
 
     let bad = |_: &str| -> Result<String> { anyhow::bail!("HTTP 503") };
     let u = stub(&calls, &bad, Ok(None), Ok(String::new()), true);
-    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    run(&db, "0.1.80", "0.1.90", &u);
     assert!(load(&db)
         .last
         .unwrap()
@@ -585,7 +600,7 @@ fn busy_or_unreadable_notes_defer_without_a_swap_or_an_event() {
         .contains("release notes not readable"));
     // Never newer than the hub's version, never a downgrade.
     let u = stub(&calls, &notes, Ok(None), Ok(String::new()), true);
-    run_upgrade(&db, "0.1.90", "0.1.80", &u, &now);
+    run(&db, "0.1.90", "0.1.80", &u);
     assert!(load(&db).last.unwrap().line.contains("not newer"));
     assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
 }
@@ -806,7 +821,8 @@ fn the_outcome_after_a_real_rollback_lands_in_the_restored_db() {
 }
 
 /// Review of #423: a restart refused because work arrived during the
-/// download rolls back and tries again in 30 minutes, not 6 hours.
+/// download puts only the binary back (no db restore, no restart: the work
+/// is not interrupted) and tries again in 30 minutes, not 6 hours.
 #[test]
 fn a_restart_refused_for_new_work_defers_instead_of_failing() {
     let (_d, db) = db();
@@ -814,19 +830,84 @@ fn a_restart_refused_for_new_work_defers_instead_of_failing() {
     let notes = |_: &str| Ok(String::new());
     let mut u = stub(&calls, &notes, Ok(None), Ok(String::new()), true);
     let restart = || -> Result<String> {
-        anyhow::bail!(
+        Err(crate::service::NotIdle(
             "worker is not idle: 1 queued (app-12). Not restarting: a restart would interrupt it."
+                .into(),
         )
+        .into())
     };
     u.restart = &restart;
-    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    run(&db, "0.1.80", "0.1.90", &u);
     let st = load(&db);
     let o = st.last.clone().unwrap();
     assert_eq!(o.kind, "deferred", "{o:?}");
     assert!(st.backoff_until.is_empty());
     assert_eq!(st.next_try, "2026-12-10T12:30:00Z");
     assert!(event_of(&st, "host-a").is_none());
-    assert_eq!(*calls.borrow(), vec!["swap", "rollback"]);
+    assert_eq!(*calls.borrow(), vec!["swap", "restore_binary"]);
+    // A health check that fails is the other path: the full rollback.
+    let (_d2, db2) = self::db();
+    let calls2 = RefCell::new(Vec::new());
+    let u2 = stub(
+        &calls2,
+        &notes,
+        Ok(None),
+        Err(anyhow::anyhow!("no answer")),
+        true,
+    );
+    run(&db2, "0.1.80", "0.1.90", &u2);
+    assert_eq!(*calls2.borrow(), vec!["swap", "restart", "rollback"]);
+    // An error that only reads like the busy one is a failure.
+    let (_d3, db3) = self::db();
+    let calls3 = RefCell::new(Vec::new());
+    let mut u3 = stub(&calls3, &notes, Ok(None), Ok(String::new()), true);
+    let restart3 = || -> Result<String> { anyhow::bail!("launchctl: worker is not idle (sic)") };
+    u3.restart = &restart3;
+    run(&db3, "0.1.80", "0.1.90", &u3);
+    assert_eq!(load(&db3).last.unwrap().kind, "failed");
+    assert_eq!(*calls3.borrow(), vec!["swap", "rollback"]);
+}
+
+/// Review of #423: the upgrade stops when the service's watchdog gave it up
+/// (the hub slot went with it): before the swap nothing changes, after the
+/// swap only the binary goes back and nothing restarts.
+#[test]
+fn an_upgrade_the_service_gave_up_never_restarts() {
+    let notes = |_: &str| Ok(String::new());
+    // Given up before the process starts its swap.
+    let (_d, db) = db();
+    let calls = RefCell::new(Vec::new());
+    let u = stub(&calls, &notes, Ok(None), Ok("0.1.90".into()), true);
+    let text = run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    assert!(text.contains("stopped"), "{text}");
+    assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+    // Given up during a slow swap.
+    let (_d, db) = self::db();
+    let calls = RefCell::new(Vec::new());
+    let mut u = stub(&calls, &notes, Ok(None), Ok("0.1.90".into()), true);
+    let swap = |_: &str| -> Result<String> {
+        calls.borrow_mut().push("swap");
+        // The watchdog fires meanwhile and records a failure.
+        record(&db, "0.1.80", "0.1.90", "failed", "did not finish", now());
+        Ok("upgraded".into())
+    };
+    u.swap = &swap;
+    let text = run(&db, "0.1.80", "0.1.90", &u);
+    assert!(
+        text.contains("stopped") && text.contains("binary is back"),
+        "{text}"
+    );
+    assert_eq!(*calls.borrow(), vec!["swap", "restore_binary"]);
+}
+
+/// Review of #423: a success ends the back-off of an earlier failure.
+#[test]
+fn a_done_upgrade_clears_an_old_back_off() {
+    let (_d, db) = db();
+    record(&db, "0.1.80", "0.1.90", "failed", "x", now());
+    assert!(!load(&db).backoff_until.is_empty());
+    record(&db, "0.1.80", "0.1.90", "done", "ok", now());
+    assert!(load(&db).backoff_until.is_empty());
 }
 
 /// Review of #423: each step of the upgrade moves the watchdog's start, so
@@ -851,7 +932,7 @@ fn every_step_of_the_upgrade_moves_the_watchdog_start() {
         Ok("0.1.90".into())
     };
     u.health = &health;
-    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    run(&db, "0.1.80", "0.1.90", &u);
     assert_eq!(*seen.borrow(), vec!["2026-12-10T12:00:00Z".to_string()]);
 }
 
@@ -864,12 +945,14 @@ fn a_swap_refused_for_new_work_defers() {
     let notes = |_: &str| Ok(String::new());
     let mut u = stub(&calls, &notes, Ok(None), Ok(String::new()), true);
     let swap = |_: &str| -> Result<String> {
-        anyhow::bail!(
+        Err(crate::service::NotIdle(
             "worker is not idle: 1 running (app-12). Not upgrading: a restart would interrupt it."
+                .into(),
         )
+        .into())
     };
     u.swap = &swap;
-    run_upgrade(&db, "0.1.80", "0.1.90", &u, &now);
+    run(&db, "0.1.80", "0.1.90", &u);
     let st = load(&db);
     assert_eq!(st.last.unwrap().kind, "deferred");
     assert!(st.backoff_until.is_empty());

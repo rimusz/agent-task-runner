@@ -355,9 +355,47 @@ pub(crate) fn swap_for_follow(version: &str, config_path: &Path) -> Result<Strin
             "the follow-hub upgrade tries again later",
         )
     }));
+    // `skills install` of the new binary, with a time limit: the follow-hub
+    // watchdog measures each step, and this one must not hang it.
+    env.skills_install = Some(skills_install_bounded);
     match upgrade_with_resync(Some(version), false, config_path, &env)? {
         Outcome::Upgraded(msg) | Outcome::UpToDate(msg) => Ok(msg),
     }
+}
+
+/// How long the follow-hub upgrade lets `<bin> skills install` run.
+const SKILLS_INSTALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn skills_install_bounded(bin: &Path) -> Result<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["skills", "install"]);
+    let out = crate::util::output_with_timeout(&mut cmd, SKILLS_INSTALL_LIMIT)
+        .with_context(|| format!("run {} skills install", bin.display()))?;
+    if !out.status.success() {
+        bail!(
+            "skills install failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Put the saved binary back and nothing else (#418): the swap of a
+/// follow-hub upgrade whose restart was refused (work arrived). The running
+/// service is still the old binary and its state dbs were never opened by
+/// the new one, so no db is restored and nothing restarts; only the file on
+/// disk goes back to the version that runs.
+pub(crate) fn restore_binary_only() -> Result<String> {
+    restore_binary_with(&current_bin(), &backup_dir())
+}
+
+pub(crate) fn restore_binary_with(bin: &Path, dir: &Path) -> Result<String> {
+    let bin_bak = dir.join("atr");
+    if !bin_bak.exists() {
+        bail!("no backup at {}", bin_bak.display());
+    }
+    replace_binary(&bin_bak, bin)?;
+    Ok(format!("restored the binary from {}", dir.display()))
 }
 
 pub fn rollback(config_path: &Path) -> Result<String> {
@@ -1270,6 +1308,25 @@ mod tests {
         assert_eq!(fs::read(&bin).unwrap(), b"old build");
         assert!(restarted.get());
         assert!(msg.contains("restored backup"), "{msg}");
+    }
+
+    /// Review of #423: a follow-hub swap whose restart was refused puts back
+    /// the binary only: the state dbs and configs are left as they are.
+    #[test]
+    fn restoring_the_binary_only_leaves_the_dbs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("atr"), b"old build").unwrap();
+        fs::write(backup.join("state.db"), b"saved db").unwrap();
+        let bin = dir.path().join("atr");
+        fs::write(&bin, b"new build").unwrap();
+        let live_db = dir.path().join("state.db");
+        fs::write(&live_db, b"live db").unwrap();
+        restore_binary_with(&bin, &backup).unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), b"old build");
+        assert_eq!(fs::read(&live_db).unwrap(), b"live db");
+        assert!(restore_binary_with(&bin, &dir.path().join("none")).is_err());
     }
 
     #[test]

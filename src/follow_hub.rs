@@ -419,6 +419,10 @@ fn record_in(st: &mut State, from: &str, version: &str, kind: &str, line: &str, 
     match kind {
         "failed" => fail(st, from, version, line, now),
         _ => {
+            if kind == "done" {
+                // A success ends any back-off from an earlier failure.
+                st.backoff_until.clear();
+            }
             if kind == "held" {
                 st.held_version = version.to_string();
                 st.held_reason = line.to_string();
@@ -602,18 +606,20 @@ fn spawn_upgrade(config_path: &Path, cfg: &Config, version: &str) -> Result<()> 
     }
     let mut cmd = if systemd {
         let mut c = Command::new("systemd-run");
-        // The transient unit does not get this process's fds: point its
-        // output at the log file itself.
+        // The transient unit does not get this process's fds, and a path in
+        // a unit property cannot hold spaces: `sh` appends to the log,
+        // whose path comes in through the environment.
         c.args(["--user", "--collect", "--quiet"])
             .arg(format!("--unit=atr-follow-hub-{}", std::process::id()))
             .arg(format!(
-                "--property=StandardOutput=append:{}",
+                "--setenv=ATR_FOLLOW_HUB_LOG={}",
                 log_path.display()
             ))
-            .arg(format!(
-                "--property=StandardError=append:{}",
-                log_path.display()
-            ))
+            .args([
+                "/bin/sh",
+                "-c",
+                "exec \"$0\" \"$@\" >>\"$ATR_FOLLOW_HUB_LOG\" 2>&1",
+            ])
             .arg(&bin)
             .args(&args);
         c
@@ -689,7 +695,12 @@ pub struct Upgrader<'a> {
     /// The version the restarted worker answers `/health` with, once it
     /// answers; an error when it does not within the wait.
     pub health: &'a dyn Fn(&str) -> Result<String>,
+    /// Put the backup back (binary, configs, state dbs) and restart: for a
+    /// build that failed its health check.
     pub rollback: &'a dyn Fn() -> Result<String>,
+    /// Put only the saved binary back, no db, no restart: for a swap whose
+    /// restart never happened (the running service is still the old one).
+    pub restore_binary: &'a dyn Fn() -> Result<String>,
     /// Open the state db again. A rollback renames the saved db over the
     /// live file: a connection opened before it still writes to the old
     /// file, so the outcome after a rollback goes through a new one.
@@ -713,8 +724,11 @@ pub fn hold_in(notes: &str) -> Option<&'static str> {
 }
 
 /// The upgrade itself, run by `atr upgrade <version> --follow-hub`. Records
-/// its outcome in the state db and returns it as text. Never leaves a
-/// failed binary in place: a failed health check rolls back.
+/// its outcome in the state db and returns it as text. Never leaves a build
+/// that failed its health check installed (a full rollback), never touches
+/// the state dbs or restarts when the restart was refused (only the binary
+/// goes back), and stops before the swap and before the restart when the
+/// service has given the upgrade up (see [`touch`]).
 pub fn run_upgrade(
     db: &Db,
     own: &str,
@@ -727,7 +741,7 @@ pub fn run_upgrade(
         record(db, &from, version, kind, line, now());
         format!("follow hub: {kind}: {version}: {line}")
     };
-    // After a rollback: the db file was replaced, write to the new one.
+    // After a full rollback: the db file was replaced, write to the new one.
     let end_restored = |kind: &str, line: &str| {
         match (u.reopen)() {
             Ok(fresh) => record(&fresh, &from, version, kind, line, now()),
@@ -738,9 +752,12 @@ pub fn run_upgrade(
         }
         format!("follow hub: {kind}: {version}: {line}")
     };
-    // Each step says it is alive, so the service's 20 minute watchdog
-    // measures one step, not the whole upgrade.
-    let alive = || touch(db, version, now());
+    let ours = || touch(db, version, now());
+    let given_up = |after: &str| {
+        let line = format!("the worker gave this upgrade up (no step for 20 min); stopped {after}");
+        tracing::warn!("follow hub: {line}");
+        format!("follow hub: stopped: {version}: {line}")
+    };
     if version_skew(own, version) != Some(Skew::Behind) {
         return end(
             "deferred",
@@ -763,30 +780,52 @@ pub fn run_upgrade(
         Ok(Some(b)) => return end("deferred", &format!("not idle: {b}")),
         Err(e) => return end("deferred", &format!("work in flight unknown: {e:#}")),
     }
-    alive();
+    if !ours() {
+        return given_up("before the swap; nothing changed");
+    }
     if let Err(e) = (u.swap)(version) {
-        let text = format!("{e:#}");
-        // The idle gate before the download: work arrived since the check
-        // above. Nothing changed; try again soon, not in 6 hours.
-        let kind = if text.contains("is not idle") {
+        // Its idle gate (before the download) refusing: work arrived since
+        // the check above. Nothing changed; try again soon.
+        let kind = if crate::service::is_not_idle(&e) {
             "deferred"
         } else {
             "failed"
         };
-        return end(kind, &format!("upgrade: {}", one_line(&text)));
+        return end(kind, &format!("upgrade: {}", one_line(&format!("{e:#}"))));
     }
-    alive();
-    // The restart refuses when work arrived during the download: that is
-    // "try again soon", not a broken build.
-    let mut busy_restart = false;
+    if !ours() {
+        let back = (u.restore_binary)().map_err(|e| format!("{e:#}"));
+        return given_up(&match back {
+            Ok(_) => format!("before the restart; the binary is back to {from}"),
+            Err(e) => format!(
+                "before the restart; putting the binary back failed ({}): run `atr rollback` on this host",
+                one_line(&e)
+            ),
+        });
+    }
     let broken = match (u.restart)() {
-        Err(e) => {
-            let text = format!("{e:#}");
-            busy_restart = text.contains("is not idle");
-            Some(format!("restart: {}", one_line(&text)))
+        Err(e) if crate::service::is_not_idle(&e) => {
+            // Work arrived after the swap: nothing restarted, the service
+            // still runs the old binary on its own dbs. Only the file goes
+            // back; the work is not interrupted.
+            let line = format!("restart: {}", one_line(&format!("{e:#}")));
+            return match (u.restore_binary)() {
+                Ok(_) => end(
+                    "deferred",
+                    &format!("{line}; the binary is back to {from}, next try in 30 min"),
+                ),
+                Err(b) => end(
+                    "failed",
+                    &format!(
+                        "{line}; putting the binary back failed ({}): run `atr rollback` on this host when it is idle",
+                        one_line(&format!("{b:#}"))
+                    ),
+                ),
+            };
         }
+        Err(e) => Some(format!("restart: {}", one_line(&format!("{e:#}")))),
         Ok(_) => {
-            alive();
+            ours();
             match (u.health)(version) {
                 Ok(v) if release(&v) == release(version) => None,
                 Ok(v) => Some(format!(
@@ -800,11 +839,8 @@ pub fn run_upgrade(
     let Some(line) = broken else {
         return end("done", "the new worker answers /health");
     };
+    // A build that failed its health check goes, whatever else happened.
     match (u.rollback)() {
-        Ok(_) if busy_restart => end_restored(
-            "deferred",
-            &format!("{line}; the old version stays, next try in 30 min"),
-        ),
         Ok(_) => end_restored("failed", &format!("{line}; rolled back to {from}")),
         Err(e) => end_restored(
             "failed",
@@ -816,14 +852,19 @@ pub fn run_upgrade(
     }
 }
 
-/// The upgrade process is still at work on `version`: move the watchdog's
-/// start to now.
-fn touch(db: &Db, version: &str, now: Timestamp) {
+/// The fence between this upgrade process and the service's watchdog: true
+/// while the stored record still says this version is being upgraded, and
+/// then moves the watchdog's start to now. False once the service gave the
+/// upgrade up (and the hub slot with it): the process must not go on.
+fn touch(db: &Db, version: &str, now: Timestamp) -> bool {
     update(db, |st| {
-        if st.running == version {
+        let ours = st.running == version;
+        if ours {
             st.running_since = stamp(now);
         }
-    });
+        ours
+    })
+    .unwrap_or(false)
 }
 
 fn one_line(s: &str) -> String {
@@ -857,6 +898,7 @@ pub fn upgrade_cmd(config_path: &Path, version: &str) -> Result<String> {
     // Not `atr rollback`: its idle check would keep a build that failed
     // its health check installed when a task arrived meanwhile.
     let rollback = || crate::upgrade::rollback_failed_follow(config_path);
+    let restore_binary = crate::upgrade::restore_binary_only;
     let state_db = cfg.state_db.clone();
     let reopen = || Db::open(&state_db);
     let u = Upgrader {
@@ -866,6 +908,7 @@ pub fn upgrade_cmd(config_path: &Path, version: &str) -> Result<String> {
         restart: &restart,
         health: &health,
         rollback: &rollback,
+        restore_binary: &restore_binary,
         reopen: &reopen,
     };
     let text = run_upgrade(&db, crate::VERSION, &version, &u, &Timestamp::now);
