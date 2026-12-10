@@ -293,6 +293,39 @@ pub(crate) fn strip_bot_mention(raw: &str) -> String {
     format!("{head}{rest}")
 }
 
+/// Typed `/diag` reply: one HTML message under [`super::MAX_TEXT`]. The output
+/// is escaped first and then cut, so `&lt;` and friends never push it over
+/// Telegram's limit or split an entity; `logs` keeps its newest lines.
+pub(super) fn diag_html(cmd: &str, out: &str, tail: bool) -> String {
+    const CUT: &str = "…(cut to fit one message)";
+    let head = format!("<b>$ {}</b>\n<pre>", html_escape(cmd));
+    let budget = super::MAX_TEXT.saturating_sub(head.chars().count() + "</pre>".len());
+    let pieces: Vec<String> = out.chars().map(|c| html_escape(&c.to_string())).collect();
+    let total: usize = pieces.iter().map(|p| p.chars().count()).sum();
+    let body = if total <= budget {
+        pieces.concat()
+    } else {
+        let room = budget.saturating_sub(CUT.chars().count() + 1);
+        let mut used = 0;
+        let fit = |p: &&String| {
+            used += p.chars().count();
+            used <= room
+        };
+        if tail {
+            let mut kept: Vec<&String> = pieces.iter().rev().take_while(fit).collect();
+            kept.reverse();
+            format!(
+                "{CUT}\n{}",
+                kept.into_iter().map(String::as_str).collect::<String>()
+            )
+        } else {
+            let kept: String = pieces.iter().take_while(fit).map(String::as_str).collect();
+            format!("{kept}\n{CUT}")
+        }
+    };
+    format!("{HTML_MARK}{head}{body}</pre>")
+}
+
 pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let text = strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
@@ -306,12 +339,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                     let cfg = shared.config.read().unwrap().clone();
                     let secrets = super::assistant::snapshot_secrets(&cfg);
                     let out = super::diag::run(&cmd, &shared.config_path, &secrets);
-                    let out: String = out.chars().take(3300).collect();
-                    format!(
-                        "{HTML_MARK}<b>$ {}</b>\n<pre>{}</pre>",
-                        html_escape(&cmd.display()),
-                        html_escape(&out)
-                    )
+                    let tail = cmd.argv.first().map(String::as_str) == Some("logs");
+                    diag_html(&cmd.display(), &out, tail)
                 }
                 Err(why) => why,
             };

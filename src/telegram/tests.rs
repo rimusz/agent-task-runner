@@ -629,6 +629,7 @@ fn bot_commands_menu_equals_the_command_table() {
     }
     assert!(!names.iter().any(|c| *c == "sh" || *c == "shell"));
     assert!(!is_driveable_command("/sh"));
+    assert!(is_driveable_command("/dashboard") && is_driveable_command("/ui"));
     let help = commands_text(false);
     assert!(!help.contains("/sh "));
     assert!(help.contains("/doctor") && help.contains("/tokens"));
@@ -2245,7 +2246,7 @@ fn typing_ticker_pulses_every_four_seconds_then_stops() {
 }
 
 #[test]
-fn slow_commands_are_doctor_and_label_only() {
+fn slow_commands_are_doctor_label_and_diag() {
     assert!(update_is_slow(&json!({"message":{"text":"/doctor"}})));
     assert!(update_is_slow(
         &json!({"message":{"text":"/doctor@atrbot"}})
@@ -2254,6 +2255,11 @@ fn slow_commands_are_doctor_and_label_only() {
         &json!({"message":{"text":"/label nixer-app 345 atr:test"}})
     ));
     assert!(update_is_slow(&json!({"callback_query":{"data":"doctor"}})));
+    // Typed /diag runs atr (up to a minute): off the poll thread too.
+    assert!(update_is_slow(&json!({"message":{"text":"/diag status"}})));
+    assert!(update_is_slow(
+        &json!({"message":{"text":"/diag@atrbot tasks"}})
+    ));
     assert!(!update_is_slow(&json!({"message":{"text":"/status"}})));
     assert!(!update_is_slow(
         &json!({"message":{"text":"please run /doctor"}})
@@ -4229,4 +4235,74 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
         "{}",
         o.text
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn typed_diag_runs_only_allowed_commands_and_redacts_and_escapes_the_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let shared = harness_shared();
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran.txt");
+    // Token-like value built at run time (no literal in the source).
+    let token = format!("{}{}", "gh", "p_0123456789abcdefghijABCDEFGHIJ012345");
+    let stub = dir.path().join("atr");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\necho 'state <b>ok</b> & token {token}'\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::telegram::diag::set_thread_bin_for_test(Some(stub));
+
+    let out = commands::handle_command(&shared, 42, "/diag@atrbot status");
+    let args = std::fs::read_to_string(&ran).unwrap();
+    assert!(args.trim_end().ends_with("status"), "{args}");
+    assert!(out.text.contains("<b>$ atr status</b>"), "{}", out.text);
+    assert!(
+        out.text.contains("state &lt;b&gt;ok&lt;/b&gt; &amp; token"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains(&token), "{}", out.text);
+
+    // A mutating command is refused and nothing runs.
+    std::fs::remove_file(&ran).unwrap();
+    let out = commands::handle_command(&shared, 42, "/diag tasks rm demo-1");
+    assert!(
+        out.text.contains("not a read-only diagnosis command"),
+        "{}",
+        out.text
+    );
+    assert!(!ran.exists(), "a refused /diag must not run atr");
+    crate::telegram::diag::set_thread_bin_for_test(None);
+}
+
+#[test]
+fn typed_diag_output_is_cut_after_escaping_to_fit_one_message() {
+    // Under the old char cap, but `<` escapes to four characters.
+    let out = "<".repeat(3000);
+    let html = commands::diag_html("atr status", &out, false);
+    assert!(
+        html.chars().count() <= MAX_TEXT + HTML_MARK.chars().count(),
+        "{}",
+        html.len()
+    );
+    assert!(html.contains("…(cut to fit one message)"));
+    assert!(
+        html.ends_with("&lt;\n…(cut to fit one message)</pre>"),
+        "no split entity"
+    );
+    // logs keep the newest lines.
+    let logs = format!("{}\nNEWEST", "old line\n".repeat(1000));
+    let html = commands::diag_html("atr logs", &logs, true);
+    assert!(html.chars().count() <= MAX_TEXT + HTML_MARK.chars().count());
+    assert!(html.contains("<pre>…(cut to fit one message)\n"), "{html}");
+    assert!(html.ends_with("NEWEST</pre>"));
+    // Short output is unchanged.
+    let html = commands::diag_html("atr status", "a < b", false);
+    assert!(html.ends_with("<pre>a &lt; b</pre>"), "{html}");
 }
