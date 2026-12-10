@@ -1691,10 +1691,12 @@ is present, then removes the directory (renamed aside first, so a crash cannot
 leave a pid-less directory that still counts as held). atr also remembers dev
 servers it saw during the run, including a `setsid` process later reparented to
 pid 1, and stops those even when the lock directory is already gone. `/status`
-reports `runner_lock` (`{configured, held, stale, since, owner}`). `held` is
-true when the directory exists, its pid is alive, and its owner task is still
-`running` or `queued`. A dead pid, or an owner whose task is terminal or
-missing, is `stale` (free): that pass logs the reason, stops leftover pids from
+reports `runner_lock` (`{configured, held, stale, since, owner, foreign}`).
+`held` is true when the directory exists, its pid is alive, and its owner task
+is still `running` or `queued` (or the owner is not a task and the lock is
+under two hours old, below). A dead pid, an owner whose task is terminal, or
+an owner that is missing or not a task once the lock is two hours old, is
+`stale` (free): that pass logs the reason, stops leftover pids from
 the lock, and removes the directory. The same cleanup runs from the self-heal
 and gc ticks. A directory with no readable pid and a live owner counts as held.
 atr writes `owner` as the task key when a listed pid is that run's CLI or

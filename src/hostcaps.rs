@@ -57,7 +57,12 @@ pub fn runner_lock_with(path: &Path, alive: &dyn Fn(i32) -> bool) -> RunnerLock 
     let read = |name: &str| -> Option<String> {
         std::fs::read_to_string(path.join(name))
             .ok()
-            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .take(crate::intake::MAX_TASK_KEY)
+                    .collect::<String>()
+            })
             .filter(|s| !s.is_empty())
     };
     out.owner = read("owner");

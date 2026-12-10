@@ -4,8 +4,9 @@
 //! lock's pids and the CLI's descendants while the run is alive, including a
 //! `setsid` process that has been reparented to pid 1. Every terminal path
 //! reaps that set. A lock directory that is already gone does not drop the
-//! recorded pids. A configured lock is stale when its pid is dead or its
-//! `owner` task is terminal or missing; `/status`, self-heal, and the gc tick
+//! recorded pids. A configured lock is stale when its pid is dead, its
+//! `owner` task is terminal, or its owner is missing or not a task and the
+//! lock is older than [`FOREIGN_OWNER_TTL`]; `/status`, self-heal, and the gc tick
 //! then stop those pids and remove the directory.
 //!
 //! atr writes `owner` itself, as the task key (#431). A host script that
@@ -439,9 +440,9 @@ fn judge(cfg: &Config, db: &Db) -> Verdict {
 }
 
 /// When this run's CLI (or a process the sampler saw in its tree) is listed
-/// in the lock, `owner` becomes the task key. A listed pid that is gone still
-/// counts (it was this run's); one that is alive must be the same process
-/// that was seen. An owner that is a different running or queued task is
+/// in the lock, `owner` becomes the task key. A seen pid must still be the
+/// same process; only the CLI pid itself may already be gone (it exited
+/// before the final claim). An owner that is a different running or queued task is
 /// left alone, as is any owner when the state db cannot say.
 fn claim_run(
     cfg: &Config,
@@ -461,14 +462,11 @@ fn claim_run(
         return;
     }
     let ours = |pid: &u32| {
-        let ident = if *pid > 1 && *pid == cli.pid {
-            &cli.ident
-        } else if let Some(ident) = seen.get(pid) {
-            ident
-        } else {
-            return false;
-        };
-        !crate::db::pid_alive(i64::from(*pid)) || still_same(*pid, ident)
+        if *pid > 1 && *pid == cli.pid {
+            // The CLI itself may have exited by the final claim.
+            return !crate::db::pid_alive(i64::from(*pid)) || still_same(*pid, &cli.ident);
+        }
+        seen.get(pid).is_some_and(|ident| still_same(*pid, ident))
     };
     if !meta.pids.iter().any(ours) {
         return;
@@ -525,7 +523,7 @@ fn adopt_live(db: &Db, path: &Path) {
 
 fn write_owner(path: &Path, key: &str) -> bool {
     let key = key.trim();
-    if key.is_empty() || key.chars().count() > 120 {
+    if key.is_empty() || key.len() > crate::intake::MAX_TASK_KEY {
         return false;
     }
     fs::write(path.join("owner"), format!("{key}\n")).is_ok()
@@ -843,7 +841,7 @@ fn read_field(dir: &Path, name: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.chars().take(120).collect())
+    Some(trimmed.chars().take(crate::intake::MAX_TASK_KEY).collect())
 }
 
 fn parse_pids(text: &str) -> Vec<u32> {
@@ -2016,6 +2014,51 @@ except Exception:
         assert_eq!(owner_of(&w.lock), w.key);
         claim_run(&w.cfg, &w.key, &run_root(pid), &BTreeMap::new(), &mut db);
         assert_eq!(owner_of(&w.lock), w.key);
+    }
+
+    /// A task key at the 128 character limit is written and read back whole,
+    /// so the task end still finds the lock its own.
+    #[test]
+    fn claim_run_writes_a_task_key_at_the_length_limit() {
+        let w = world("exit0", true, fast());
+        let key = "k".repeat(crate::intake::MAX_TASK_KEY);
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", pid, &[]);
+        claim_run(&w.cfg, &key, &run_root(pid), &BTreeMap::new(), &mut None);
+        assert_eq!(owner_of(&w.lock), key);
+        release_for_task(&w.cfg, &key);
+        wait_dead(pid);
+        assert!(!w.lock.exists());
+    }
+
+    /// A pid the sampler saw is this run's only while it is the same
+    /// process: a gone pid, or a number reused by another process, is not.
+    #[test]
+    fn claim_run_ignores_a_seen_pid_that_is_not_the_same_process() {
+        let w = world("exit0", true, fast());
+        let other = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, "atr-proof", other, &[]);
+        let mut seen = BTreeMap::new();
+        seen.insert(other, Some("not-this-process".to_string()));
+        claim_run(&w.cfg, &w.key, &RunRoot::default(), &seen, &mut None);
+        assert_eq!(owner_of(&w.lock), "atr-proof");
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let gone = child.id();
+        let ident = pid_identity(gone);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        write_lock(&w.lock, "atr-proof", gone, &[]);
+        let mut seen = BTreeMap::new();
+        seen.insert(gone, ident);
+        claim_run(&w.cfg, &w.key, &RunRoot::default(), &seen, &mut None);
+        assert_eq!(owner_of(&w.lock), "atr-proof");
     }
 
     /// A lock whose owner is a different running or queued task is never
