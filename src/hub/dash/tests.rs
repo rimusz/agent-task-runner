@@ -2479,3 +2479,134 @@ fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
     assert!(!has("failed_30d", 441));
     assert!(!has("done", 441));
 }
+
+/// A Chrome or Chromium to run the page in, if this host has one.
+fn chrome() -> Option<std::path::PathBuf> {
+    let mut names: Vec<std::path::PathBuf> = std::env::var_os("CHROME")
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .collect();
+    names.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+    for n in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ] {
+        names.push(n.into());
+    }
+    names.into_iter().find(|n| {
+        std::process::Command::new(n)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// #390: on a 360 px phone nothing sticks out sideways, so the page never
+/// scrolls left and right (a wide table scrolls inside its own box). Runs the
+/// real page in headless Chrome over a busy `/hub.json`; skipped where no
+/// Chrome is installed. To see it fail, give `.top .tools` a `min-width: 400px`.
+#[test]
+fn the_page_has_no_horizontal_overflow_at_360_px() {
+    let Some(chrome) = chrome() else {
+        eprintln!("no Chrome or Chromium: skipping");
+        return;
+    };
+    let long = "A very long task title that keeps going to see whether it wraps or pushes the page sideways on a phone";
+    let mut tasks = vec![
+        task("a-1", 401, "running", "2026-12-03T10:40:00Z"),
+        task("a-2", 398, "done", "2026-12-03T09:40:00Z"),
+        task("a-3", 395, "failed", "2026-12-03T08:40:00Z"),
+        task("a-4", 399, "queued", "2026-12-03T10:50:00Z"),
+    ];
+    for t in &mut tasks {
+        t["title"] = json!(long);
+    }
+    tasks[2]["why"] =
+        json!("tests failed: 3 of 212 in a_test_with_a_very_long_name_without_spaces_at_all");
+    let mut v = Fix::new("")
+        .snap("mini", up(status(tasks), 4))
+        .snap("m1", silent(Some(3600)))
+        .build();
+    let day = |n: i64| json!({"runs": n, "successes": n, "input": n * 1_000_000, "cached": n * 4_000_000, "cache_write": 0, "output": n * 100_000, "cost_usd": null});
+    v["history"] = json!({
+        "unit": "day", "period": "7d", "label": "last 7 days",
+        "days": ["2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"],
+        "providers": [
+            {"name": "claude", "kind": "claude", "by_day": (1..=7).map(day).collect::<Vec<_>>()},
+            {"name": "a-provider-with-a-long-name", "kind": "grok", "by_day": (1..=7).map(day).collect::<Vec<_>>()},
+        ],
+        "workers": [],
+    });
+    let page = PAGE.replacen(
+        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+        &format!("const r = {{ok: true, json: async () => ({v})}};"),
+        1,
+    );
+    assert_ne!(page, PAGE, "the fetch line moved; update this test");
+    let probe = r#"<script>
+setTimeout(() => {
+  const vw = document.documentElement.clientWidth, bad = [];
+  const inBox = el => { for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+    if (getComputedStyle(p).overflowX !== "visible") return true; } return false; };
+  for (const el of document.body.querySelectorAll("*")) {
+    const r = el.getBoundingClientRect();
+    if (r.width && (r.right > vw + 1 || r.left < -1) && !inBox(el)) bad.push((el.id || el.className || el.tagName) + " " + Math.round(r.left) + ".." + Math.round(r.right));
+  }
+  parent.document.title = "probe " + JSON.stringify({vw, bad: bad.slice(0, 10), painted: !!document.querySelector(".machine")});
+}, 1500);
+</script>
+</body>"#;
+    let page = page.replacen("</body>", probe, 1);
+    // Headless Chrome keeps a window at least 500 px wide, so the page runs
+    // in a 360 px frame of its own (a `srcdoc` frame shares the wrapper's
+    // origin, so the probe can write the wrapper's title).
+    let wrapper = format!(
+        "<!DOCTYPE html><html><head><title>wait</title></head><body style=\"margin:0\">\
+         <iframe style=\"width:360px;height:800px;border:0\" srcdoc=\"{}\"></iframe></body></html>",
+        page.replace('&', "&amp;").replace('"', "&quot;")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index.html");
+    std::fs::write(&file, wrapper).unwrap();
+    let mut cmd = std::process::Command::new(chrome);
+    cmd.arg("--headless=new")
+        .arg("--no-sandbox")
+        .arg("--disable-gpu")
+        .arg("--hide-scrollbars")
+        .arg(format!(
+            "--user-data-dir={}",
+            dir.path().join("profile").display()
+        ))
+        .arg("--window-size=800,900")
+        .arg("--virtual-time-budget=5000")
+        .arg("--dump-dom")
+        .arg(format!("file://{}", file.display()));
+    let out = match crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(90)) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("Chrome did not run ({e:#}): skipping");
+            return;
+        }
+    };
+    let dom = String::from_utf8_lossy(&out.stdout);
+    let Some(at) = dom.find("<title>probe ") else {
+        eprintln!(
+            "Chrome gave no probe result: skipping\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    };
+    let text = &dom[at + "<title>probe ".len()..];
+    let text = &text[..text.find("</title>").unwrap()];
+    let r: Value =
+        serde_json::from_str(&text.replace("&quot;", "\"").replace("&amp;", "&")).unwrap();
+    assert_eq!(r["vw"], 360, "{r}");
+    assert_eq!(r["painted"], true, "the page did not draw the data: {r}");
+    assert_eq!(
+        r["bad"],
+        json!([]),
+        "these stick out sideways at 360 px: {r}"
+    );
+}
