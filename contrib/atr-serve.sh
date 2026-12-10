@@ -25,6 +25,16 @@ if [ -f "$env_file" ]; then
   . "$env_file"
   set +a
 fi
+# Host-local environment atr does not manage (JAVA_HOME, ADB_LIBUSB,
+# TINCAN_CONFIG, extra PATH, ...). Keep those lines in serve-env.sh: this
+# launcher is rewritten by `atr service install` and `atr upgrade`.
+host_env="${HOME}/.config/atr/serve-env.sh"
+if [ -f "$host_env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$host_env"
+  set +a
+fi
 if [ -n "${ATR_BIN:-}" ] && [ -x "${ATR_BIN}" ]; then
   exec "$ATR_BIN" serve "$@"
 fi
