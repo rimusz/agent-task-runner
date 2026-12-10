@@ -619,13 +619,13 @@ cli = "/bin/true"
 name = "r"
 path = "/tmp"
 github = "acme/r"
-label = "atr:mini"
+label = "atr:mhost"
 [hub]
 enabled = true
 intake_labels = ["atr:go", "atr:code"]
 coding_labels = ["atr:code"]
 [[worker]]
-name = "mini"
+name = "mhost"
 status_url = "http://127.0.0.1:1/status"
 [[worker]]
 name = "m1"
@@ -654,12 +654,12 @@ status_url = "http://127.0.0.1:2/status"
     #[test]
     fn usage_url_follows_the_status_url() {
         assert_eq!(
-            usage_url("http://mini:7420/status", 30),
-            "http://mini:7420/usage/daily?days=30"
+            usage_url("http://mhost:7420/status", 30),
+            "http://mhost:7420/usage/daily?days=30"
         );
         assert_eq!(
-            usage_url("http://mini:7420/status/", 7),
-            "http://mini:7420/usage/daily?days=7"
+            usage_url("http://mhost:7420/status/", 7),
+            "http://mhost:7420/usage/daily?days=7"
         );
     }
 
@@ -670,7 +670,7 @@ status_url = "http://127.0.0.1:2/status"
         let cfg = cfg();
         let n = refresh_with(&db, &cache, &cfg.workers, now(), INTERVAL, &|w| {
             Ok(match w.name.as_str() {
-                "mini" => body(vec![
+                "mhost" => body(vec![
                     row("2026-12-07", "claude", 100, Some(1.5)),
                     row("2026-12-06", "claude", 40, None),
                 ]),
@@ -691,7 +691,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(p["by_day"][28]["input"], 40);
         assert!(p["by_day"][28]["cost_usd"].is_null(), "no cost reported");
         assert_eq!(p["by_day"][0]["input"], 0);
-        assert_eq!(p["by_worker"]["mini"][29]["input"], 100);
+        assert_eq!(p["by_worker"]["mhost"][29]["input"], 100);
         assert_eq!(p["by_worker"]["m1"][29]["input"], 50);
         assert!(p["by_worker"]["m1"][28]["input"] == 0);
         assert!(h["missing"].as_array().unwrap().is_empty());
@@ -739,7 +739,7 @@ status_url = "http://127.0.0.1:2/status"
         assert!(missing[0]
             .as_str()
             .unwrap()
-            .starts_with("no history from mini"));
+            .starts_with("no history from mhost"));
     }
 
     #[test]
@@ -975,7 +975,7 @@ status_url = "http://127.0.0.1:2/status"
         let cfg = cfg();
         let n = refresh_hourly_with(&cache, &cfg.workers, now(), HOURLY_INTERVAL, &|w| {
             Ok(match w.name.as_str() {
-                "mini" => hourly_body(vec![
+                "mhost" => hourly_body(vec![
                     hour_row("2026-12-07T10:00:00Z", "claude", 5),
                     hour_row("2026-12-06T11:00:00Z", "claude", 7),
                     // Outside the 24 buckets: left out.
@@ -998,7 +998,7 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(p["by_day"][23]["input"], 5);
         assert_eq!(p["by_day"][0]["input"], 7);
         assert_eq!(p["by_day"][0]["cost_usd"], 0.25);
-        assert_eq!(p["by_worker"]["mini"][23]["input"], 5);
+        assert_eq!(p["by_worker"]["mhost"][23]["input"], 5);
         assert!(p["by_worker"].get("m1").is_none());
         assert_eq!(h["missing"], json!(["no hourly data from m1"]));
         // Read again no sooner than a minute; a failed read keeps the rows.
@@ -1026,8 +1026,8 @@ status_url = "http://127.0.0.1:2/status"
     #[test]
     fn hourly_url_follows_the_status_url() {
         assert_eq!(
-            hourly_url("http://mini:7420/status", 24),
-            "http://mini:7420/usage/daily?hours=24"
+            hourly_url("http://mhost:7420/status", 24),
+            "http://mhost:7420/usage/daily?hours=24"
         );
     }
 

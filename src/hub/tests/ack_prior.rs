@@ -36,11 +36,11 @@ fn android(r: &Rig, n: i64) -> HubLane {
         .expect("android lane")
 }
 
-/// mini runs its ios lane; m1 shows `m1_tasks` for the android lane.
+/// mhost runs its ios lane; m1 shows `m1_tasks` for the android lane.
 fn set_m1(r: &Rig, n: i64, m1_tasks: Vec<Value>) {
     let ios = format!("nixer-app-{n}-ios");
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(&[&ios], vec![task(&ios, n, "running", "")])),
     );
     r.st.set("m1", Some(status(&[], m1_tasks)));
@@ -59,9 +59,9 @@ fn a_unacked_lane_never_started_is_reassigned_and_the_log_says_why() {
     let r = rig("");
     two_lane_issue(&r, 501);
     set_m1(&r, 501, vec![]);
-    // mini is busy with ios, so make it free for the move.
+    // mhost is busy with ios, so make it free for the move.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-501-ios", 501, "waiting", "success")],
@@ -70,7 +70,7 @@ fn a_unacked_lane_never_started_is_reassigned_and_the_log_says_why() {
     backdate(&r, 501, "android", 400);
     let lines = logged(|| r.hub().outcome_tick().unwrap());
     let a = android(&r, 501);
-    assert_eq!((a.worker.as_str(), a.tries), ("mini", 1));
+    assert_eq!((a.worker.as_str(), a.tries), ("mhost", 1));
     assert!(kinds(&r, 501).contains(&"ack_timeout_reassigned".to_string()));
     let line = lines
         .iter()
@@ -106,7 +106,7 @@ fn b_started_then_failed_after_the_assignment_is_not_reassigned() {
     );
     assert!(!a.detail.contains("no ack"), "{}", a.detail);
     assert!(!kinds(&r, 502).iter().any(|k| k.starts_with("ack_")));
-    assert!(!r.gh.labels(502).contains(&"atr:mini:android".to_string()));
+    assert!(!r.gh.labels(502).contains(&"atr:mhost:android".to_string()));
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn c_finished_after_the_assignment_is_not_reassigned() {
 #[test]
 fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker() {
     let mut r = rig("");
-    r.cfg.repos[0].notify_agent = "termo".into();
+    r.cfg.repos[0].notify_agent = "operator".into();
     two_lane_issue(&r, 504);
     // m1 failed this task 10 minutes ago; the lane was assigned after that.
     backdate(&r, 504, "android", 60);
@@ -160,7 +160,7 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
     let labels = r.gh.labels(504);
     assert!(labels.contains(&"atr:m1:android".to_string()), "{labels:?}");
     assert!(
-        !labels.contains(&"atr:mini:android".to_string()),
+        !labels.contains(&"atr:mhost:android".to_string()),
         "{labels:?}"
     );
     let k = kinds(&r, 504);
@@ -176,7 +176,7 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
     );
     // The cycle is over once ios ends: one failed end-wake names the reason.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-504-ios", 504, "waiting", "success")],
@@ -226,7 +226,7 @@ fn d_assignment_after_a_prior_pass_ends_failed_not_passed() {
         a.detail
     );
     assert!(kinds(&r, 505).contains(&"ack_prior_outcome".to_string()));
-    assert!(!r.gh.labels(505).contains(&"atr:mini:android".to_string()));
+    assert!(!r.gh.labels(505).contains(&"atr:mhost:android".to_string()));
     assert!(r.act.retries.lock().unwrap().is_empty());
 }
 
@@ -282,7 +282,7 @@ fn a_task_queued_before_the_assignment_holds_the_lane_until_it_runs() {
 #[test]
 fn a_run_started_before_the_assignment_never_passes_the_lane() {
     let mut r = rig("");
-    r.cfg.repos[0].notify_agent = "termo".into();
+    r.cfg.repos[0].notify_agent = "operator".into();
     two_lane_issue(&r, 507);
     let running = |updated_ago: i64| {
         let mut t = task_at("nixer-app-507-android", 507, "running", "", 600);
@@ -310,7 +310,7 @@ fn a_run_started_before_the_assignment_never_passes_the_lane() {
         assert!(a.detail.starts_with("waiting:"), "{}", a.detail);
     }
     assert!(r.act.wakes.lock().unwrap().is_empty());
-    assert!(!r.gh.labels(507).contains(&"atr:mini:android".to_string()));
+    assert!(!r.gh.labels(507).contains(&"atr:mhost:android".to_string()));
     // The old run passes now; its finish is after the assignment.
     let mut done = task_at("nixer-app-507-android", 507, "done", "success", 2);
     done["run_started_at"] = running(10)["run_started_at"].clone();

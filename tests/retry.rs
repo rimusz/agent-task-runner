@@ -1,4 +1,4 @@
-//! Retry regressions (atr bug report on `atr retry tg873752741`):
+//! Retry regressions (atr bug report on `atr retry tg12345`):
 //! - the per-task wall clock restarts on retry or a new turn, instead of
 //!   counting from the task's first run days ago;
 //! - a retried task without a strict pin picks its provider again from the

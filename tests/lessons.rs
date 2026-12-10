@@ -342,7 +342,7 @@ async fn wall_clock_hit_queues_a_task_timeout_reflection() {
     h.shared.config.write().unwrap().lessons.enabled = true;
     reflect_reply(
         &h,
-        r#"{"lessons":[{"text":"Simulator matrix checks need the Mini's iOS simulators; report BLOCKED early.","why":"4h wall clock"}]}"#,
+        r#"{"lessons":[{"text":"Simulator matrix checks need the hub host's iOS simulators; report BLOCKED early.","why":"4h wall clock"}]}"#,
     );
     h.submit("demo-431", "long task");
     h.wait_status("demo-431", &["waiting"], 10000).await;

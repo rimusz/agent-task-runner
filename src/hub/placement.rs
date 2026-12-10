@@ -302,7 +302,7 @@ const OPERATOR_STATES: [&str; 2] = ["disabled", "draining"];
 /// A state that passes (over a limit, GitHub intake off, outside its hours)
 /// gives way to `gap`, so a line never reads as if waiting ended it (#253).
 /// A worker the operator took out keeps its state in front, `draining (does
-/// not watch atr:rsmbp:ios on owner/repo)`: `draining` is what the worker
+/// not watch atr:rhost:ios on owner/repo)`: `draining` is what the worker
 /// list and the dashboard show for that machine, and the reason must not
 /// contradict them (#306).
 pub fn with_gap(avail: &Avail, gap: String) -> String {
@@ -511,7 +511,7 @@ fn worker_why(v: &WorkerView, kind: &IntakeKind) -> String {
     }
 }
 
-/// `no worker under limits (mini: projected load 1.10/core > 0.85; mbp: …)`
+/// `no worker under limits (mhost: projected load 1.10/core > 0.85; mbp: …)`
 /// for a task of `kind`.
 ///
 /// Only the workers that may take the task are listed, each with its own

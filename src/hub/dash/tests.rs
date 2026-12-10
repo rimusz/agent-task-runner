@@ -22,13 +22,13 @@ cli = "/bin/true"
 name = "nixer-app"
 path = "/tmp"
 github = "acme/nixer-app"
-label = "atr:mini"
+label = "atr:mhost"
 [hub]
 enabled = true
 intake_labels = ["atr:go", "atr:code"]
 coding_labels = ["atr:code"]
 [[worker]]
-name = "mini"
+name = "mhost"
 status_url = "http://127.0.0.1:1/status"
 [[worker]]
 name = "m1"
@@ -202,7 +202,7 @@ fn card<'a>(v: &'a Value, name: &str) -> &'a Value {
 fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
     let f = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![task(
                     "nixer-app-363",
@@ -225,17 +225,17 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
     // UTC first, the display zone's city in brackets.
     assert_eq!(v["now"], "11:05 UTC (15:05 Dubai)");
 
-    let mini = card(&v, "mini");
-    assert_eq!(mini["word"], "Up");
-    assert_eq!(mini["note"], "working");
-    assert_eq!(mini["heartbeat"]["text"], "12 s ago");
-    assert_eq!(mini["heartbeat"]["at"], "11:04 UTC (15:04 Dubai)");
-    assert_eq!(mini["slots"]["text"], "2 of 3 slots free");
-    assert_eq!(mini["cpu"], "42%");
-    assert_eq!(mini["memory"], "21 of 48 GB free");
-    assert_eq!(mini["running"][0]["title"], "Fix the thing in #363");
+    let mhost = card(&v, "mhost");
+    assert_eq!(mhost["word"], "Up");
+    assert_eq!(mhost["note"], "working");
+    assert_eq!(mhost["heartbeat"]["text"], "12 s ago");
+    assert_eq!(mhost["heartbeat"]["at"], "11:04 UTC (15:04 Dubai)");
+    assert_eq!(mhost["slots"]["text"], "2 of 3 slots free");
+    assert_eq!(mhost["cpu"], "42%");
+    assert_eq!(mhost["memory"], "21 of 48 GB free");
+    assert_eq!(mhost["running"][0]["title"], "Fix the thing in #363");
     assert_eq!(
-        mini["running"][0]["url"],
+        mhost["running"][0]["url"],
         "https://github.com/acme/nixer-app/issues/363"
     );
     let m1 = card(&v, "m1");
@@ -248,7 +248,7 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
 
     let run = rows(&v, "running");
     assert_eq!(run.len(), 1);
-    assert_eq!(run[0]["machine"], "mini");
+    assert_eq!(run[0]["machine"], "mhost");
     assert_eq!(run[0]["what"], "nixer-app #363");
     assert_eq!(run[0]["links"][0]["text"], "issue #363");
 }
@@ -256,7 +256,7 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
 #[test]
 fn a_silent_machine_needs_attention_and_all_silent_is_down() {
     let f = Fix::new("")
-        .snap("mini", up(status(vec![]), 5))
+        .snap("mhost", up(status(vec![]), 5))
         .snap("m1", silent(Some(6 * 60)));
     let v = f.build();
     assert_eq!(v["overall"]["level"], "attention");
@@ -276,14 +276,14 @@ fn a_silent_machine_needs_attention_and_all_silent_is_down() {
     assert!(d.contains("connection refused"), "{d}");
 
     let f = Fix::new("")
-        .snap("mini", silent(None))
+        .snap("mhost", silent(None))
         .snap("m1", silent(Some(40)));
     let v = f.build();
     assert_eq!(v["overall"]["level"], "down");
     assert_eq!(v["overall"]["headline"], "Down");
     assert_eq!(v["overall"]["summary"], "No machine is answering the hub.");
-    assert_eq!(card(&v, "mini")["note"], "has not answered the hub yet");
-    assert!(card(&v, "mini")["heartbeat"].is_null());
+    assert_eq!(card(&v, "mhost")["note"], "has not answered the hub yet");
+    assert!(card(&v, "mhost")["heartbeat"].is_null());
 }
 
 #[test]
@@ -313,7 +313,7 @@ status_url = "http://127.0.0.1:5/status"
 drain = true
 "#,
     )
-    .snap("mini", up(status(vec![]), 1))
+    .snap("mhost", up(status(vec![]), 1))
     .snap("m1", up(status(vec![]), 1))
     .snap("laptop", silent(None))
     .snap("leaving", up(status(vec![]), 1));
@@ -341,7 +341,7 @@ fn a_limited_machine_and_issues_nobody_can_take_need_attention() {
     let mut off = status(vec![]);
     off["github_auth"] = json!({"level": "off", "configured": false});
     let mut f = Fix::new("")
-        .snap("mini", up(status(vec![]), 1))
+        .snap("mhost", up(status(vec![]), 1))
         .snap("m1", up(off, 1));
     // The Limited machine alone is already not "All good".
     let v = f.build();
@@ -367,17 +367,17 @@ fn a_limited_machine_and_issues_nobody_can_take_need_attention() {
         (
             "acme/reh-alpha#11".into(),
             "no worker can take it (m1: GitHub intake off; \
-             not allowed for acme/reh-alpha coding: mini)"
+             not allowed for acme/reh-alpha coding: mhost)"
                 .into(),
         ),
         (
             "acme/reh-beta#11".into(),
-            "no worker can take it (mini: draining; not allowed for acme/reh-beta coding: m1)"
+            "no worker can take it (mhost: draining; not allowed for acme/reh-beta coding: m1)"
                 .into(),
         ),
         (
             "acme/nixer-app#520".into(),
-            "no worker under limits (mini: busy (coding); m1: GitHub intake off)".into(),
+            "no worker under limits (mhost: busy (coding); m1: GitHub intake off)".into(),
         ),
     ];
     let v = f.build();
@@ -404,11 +404,11 @@ fn a_limited_machine_and_issues_nobody_can_take_need_attention() {
     let w = rows(&v, "waiting");
     assert_eq!(
         w[0]["reason"],
-        "no machine can take it: m1: GitHub intake off; not allowed for acme/reh-alpha coding: mini"
+        "no machine can take it: m1: GitHub intake off; not allowed for acme/reh-alpha coding: mhost"
     );
     assert_eq!(
         w[2]["reason"],
-        "no machine can take it yet: mini: busy (coding); m1: GitHub intake off"
+        "no machine can take it yet: mhost: busy (coding); m1: GitHub intake off"
     );
 }
 
@@ -416,11 +416,11 @@ fn a_limited_machine_and_issues_nobody_can_take_need_attention() {
 fn an_issue_nobody_can_take_needs_attention_and_a_busy_wait_does_not() {
     // Every machine is fine, the issue only waits for room: still all good.
     let mut f = Fix::new("")
-        .snap("mini", up(status(vec![]), 1))
+        .snap("mhost", up(status(vec![]), 1))
         .snap("m1", up(status(vec![]), 1));
     f.waiting = vec![(
         "acme/nixer-app#520".into(),
-        "no worker under limits (mini: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
+        "no worker under limits (mhost: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
     )];
     let v = f.build();
     assert_eq!(v["overall"]["headline"], "All good", "{}", v["overall"]);
@@ -434,13 +434,13 @@ fn an_issue_nobody_can_take_needs_attention_and_a_busy_wait_does_not() {
     let mut f = Fix::new(
         "[[worker]]\nname = \"leaving\"\nstatus_url = \"http://127.0.0.1:5/status\"\ndrain = true\n",
     )
-    .snap("mini", up(status(vec![]), 1))
+    .snap("mhost", up(status(vec![]), 1))
     .snap("m1", up(status(vec![]), 1))
     .snap("leaving", up(status(vec![]), 1));
     assert_eq!(f.build()["overall"]["headline"], "All good");
     f.waiting = vec![(
         "acme/reh-beta#11".into(),
-        "no worker can take it (leaving: draining; not allowed for acme/reh-beta coding: mini, m1)"
+        "no worker can take it (leaving: draining; not allowed for acme/reh-beta coding: mhost, m1)"
             .into(),
     )];
     let v = f.build();
@@ -480,26 +480,26 @@ fn machine_states_read_in_plain_words() {
     let mut paused = status(vec![]);
     paused["intake_paused"] = json!(true);
     let f = Fix::new("")
-        .snap("mini", up(auth, 1))
+        .snap("mhost", up(auth, 1))
         .snap("m1", up(paused, 1));
     let v = f.build();
-    assert_eq!(card(&v, "mini")["word"], "Needs attention");
+    assert_eq!(card(&v, "mhost")["word"], "Needs attention");
     assert_eq!(
-        card(&v, "mini")["note"],
+        card(&v, "mhost")["note"],
         "GitHub sign-in is failing on this machine"
     );
     assert_eq!(card(&v, "m1")["word"], "Paused");
     assert_eq!(v["overall"]["level"], "attention");
     assert_eq!(
         v["overall"]["problems"][0]["text"],
-        "GitHub sign-in is failing on mini"
+        "GitHub sign-in is failing on mhost"
     );
 }
 
 #[test]
 fn a_paused_hub_needs_attention() {
     let mut f = Fix::new("")
-        .snap("mini", up(status(vec![]), 1))
+        .snap("mhost", up(status(vec![]), 1))
         .snap("m1", up(status(vec![]), 1));
     f.paused = true;
     let v = f.build();
@@ -542,7 +542,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     queued2["why"] = json!("after nixer-app-401,other-key");
     let f = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![
                     queued,
@@ -577,7 +577,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     );
     assert_eq!(q["since"], "5 min ago");
     let p = w.iter().find(|r| r["title"] == "free-queue").unwrap();
-    assert_eq!(p["reason"], "waiting for a free slot on mini");
+    assert_eq!(p["reason"], "waiting for a free slot on mhost");
 
     let h = rows(&v, "held");
     assert_eq!(h.len(), 1);
@@ -658,7 +658,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
     t["why"] = json!("stalled");
     let mut f = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![
                     t,
@@ -685,8 +685,8 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
             ..lane(520, "", "m1", "failed", "2026-12-03T09:00:00Z")
         },
         // Closed by the hub for being open too long: not "failed" either.
-        lane(530, "", "mini", "expired", "2026-12-03T08:00:00Z"),
-        lane(531, "", "mini", "expired", "2026-12-03T08:30:00Z"),
+        lane(530, "", "mhost", "expired", "2026-12-03T08:00:00Z"),
+        lane(531, "", "mhost", "expired", "2026-12-03T08:30:00Z"),
     ];
     let v = f.build();
     let probs: Vec<&Value> = v["overall"]["problems"]
@@ -750,7 +750,7 @@ fn the_stuck_lines_say_what_they_count_and_lead_to_the_failed_tab() {
 fn one_failed_task_reads_in_the_singular() {
     let v = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![task(
                     "nixer-app-1",
@@ -778,9 +778,9 @@ fn main_view_shows_no_task_names_or_raw_states() {
         "2026-12-03T10:00:00Z",
     );
     t["why"] = json!("simulator did not boot");
-    t["route_reason"] = json!("tier normal; 5h ok; host mini load 0.2");
+    t["route_reason"] = json!("tier normal; 5h ok; host mhost load 0.2");
     let f = Fix::new("")
-        .snap("mini", up(status(vec![t]), 2))
+        .snap("mhost", up(status(vec![t]), 2))
         .snap("m1", up(status(vec![]), 2));
     let v = f.build();
     let r = &rows(&v, "failed_7d")[0];
@@ -807,23 +807,23 @@ fn groups_from_a_newer_worker_use_its_reasons_and_progress() {
     item["model"] = json!("opus");
     st["groups"] = json!({"failing": [], "running": [item], "waiting": [], "done": []});
     let f = Fix::new("")
-        .snap("mini", up(st, 2))
+        .snap("mhost", up(st, 2))
         .snap("m1", up(status(vec![]), 2));
     let v = f.build();
     let r = &rows(&v, "running")[0];
     assert_eq!(r["reason"], "running cargo test");
     assert_eq!(r["since"], "15 min");
     assert!(r["details"].to_string().contains("claude / opus"));
-    assert_eq!(card(&v, "mini")["running"][0]["since"], "15 min");
+    assert_eq!(card(&v, "mhost")["running"][0]["since"], "15 min");
 }
 
 #[test]
 fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
     let mut f = Fix::new("")
-        .snap("mini", up(status(vec![]), 2))
+        .snap("mhost", up(status(vec![]), 2))
         .snap("m1", silent(Some(300)));
     f.lanes = vec![
-        lane(500, "", "mini", "assigned", "2026-12-03T11:04:20Z"),
+        lane(500, "", "mhost", "assigned", "2026-12-03T11:04:20Z"),
         HubLane {
             misses: 2,
             ..lane(501, "ios", "m1", "assigned", "2026-12-03T10:55:00Z")
@@ -835,22 +835,22 @@ fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
         issue: 500,
         lane: String::new(),
         kind: "ack_timeout_reassigned".into(),
-        detail: "m1 -> mini: no ack".into(),
+        detail: "m1 -> mhost: no ack".into(),
         at: "2026-12-03T11:04:20Z".into(),
     }];
     let v = f.build();
     let w = rows(&v, "waiting");
     assert_eq!(w.len(), 1);
     assert_eq!(w[0]["title"], "acme/nixer-app #500 · code");
-    assert_eq!(w[0]["machine"], "mini");
+    assert_eq!(w[0]["machine"], "mhost");
     assert_eq!(
         w[0]["reason"],
-        "handed to mini, not started yet; the hub moves it if it has not started within 3 min"
+        "handed to mhost, not started yet; the hub moves it if it has not started within 3 min"
     );
     assert_eq!(w[0]["since"], "40 s ago");
     assert_eq!(
         w[0]["note"],
-        "Earlier: the machine did not start it in time, so the hub moved it (m1 -> mini: no ack)."
+        "Earlier: the machine did not start it in time, so the hub moved it (m1 -> mhost: no ack)."
     );
     assert_eq!(
         w[0]["links"][0]["url"],
@@ -871,7 +871,7 @@ fn a_lane_not_started_waits_and_a_lane_on_a_silent_machine_is_stuck() {
 fn a_lane_the_worker_already_shows_is_one_row_not_two() {
     let mut f = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![
                     task("nixer-app-500", 500, "running", "2026-12-03T11:00:00Z"),
@@ -885,12 +885,12 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
         // Acked: the hub recorded the task key.
         HubLane {
             task_key: "nixer-app-500".into(),
-            ..lane(500, "", "mini", "assigned", "2026-12-03T10:59:00Z")
+            ..lane(500, "", "mhost", "assigned", "2026-12-03T10:59:00Z")
         },
         // Not acked by the hub yet, but the worker already lists the task.
-        lane(502, "ios", "mini", "assigned", "2026-12-03T10:59:30Z"),
+        lane(502, "ios", "mhost", "assigned", "2026-12-03T10:59:30Z"),
         // Finished lanes never add rows.
-        lane(480, "", "mini", "passed", "2026-12-03T09:00:00Z"),
+        lane(480, "", "mhost", "passed", "2026-12-03T09:00:00Z"),
     ];
     f.events = vec![HubEvent {
         id: 1,
@@ -898,7 +898,7 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
         issue: 500,
         lane: String::new(),
         kind: "lane_moved".into(),
-        detail: "m1 -> mini: failed".into(),
+        detail: "m1 -> mhost: failed".into(),
         at: "2026-12-03T10:59:00Z".into(),
     }];
     let v = f.build();
@@ -908,14 +908,14 @@ fn a_lane_the_worker_already_shows_is_one_row_not_two() {
     assert!(rows(&v, "failed_7d").is_empty());
     assert_eq!(
         rows(&v, "running")[0]["note"],
-        "Earlier: it failed and the hub moved it to another machine (m1 -> mini: failed)."
+        "Earlier: it failed and the hub moved it to another machine (m1 -> mhost: failed)."
     );
 }
 
 #[test]
 fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
     let mut f = Fix::new("")
-        .snap("mini", up(status(vec![]), 2))
+        .snap("mhost", up(status(vec![]), 2))
         .snap("m1", up(status(vec![]), 2));
     f.lanes = vec![
         HubLane {
@@ -930,7 +930,7 @@ fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
     ];
     f.waiting = vec![(
         "acme/nixer-app#520".into(),
-        "no worker under limits (mini: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
+        "no worker under limits (mhost: busy (coding); m1: projected load 1.10/core > 0.85)".into(),
     )];
     let v = f.build();
     let s = rows(&v, "failed_7d");
@@ -943,7 +943,7 @@ fn a_lane_that_failed_unseen_and_an_unplaced_issue_show_with_reasons() {
     assert_eq!(w[0]["title"], "acme/nixer-app #520");
     assert_eq!(
         w[0]["reason"],
-        "no machine can take it yet: mini: busy (coding); m1: projected load 1.10/core > 0.85"
+        "no machine can take it yet: mhost: busy (coding); m1: projected load 1.10/core > 0.85"
     );
     assert_eq!(
         w[0]["links"][0]["url"],
@@ -977,7 +977,7 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
     b["providers"] = json!([
         {"name": "claude", "kind": "claude", "enabled": true, "cooling": true, "inflight": 0},
     ]);
-    let f = Fix::new("").snap("mini", up(a, 2)).snap("m1", up(b, 2));
+    let f = Fix::new("").snap("mhost", up(a, 2)).snap("m1", up(b, 2));
     let v = f.build();
     let u = &v["usage"];
     assert_eq!(u["machines_reporting"], 2);
@@ -988,12 +988,12 @@ fn usage_shares_a_bar_when_machines_agree_and_splits_when_they_differ() {
     let labels: Vec<&str> = bars.iter().map(|b| b["label"].as_str().unwrap()).collect();
     assert_eq!(
         labels,
-        vec!["5 hours", "7 days · mini", "7 days · m1", "7 days · mini"],
+        vec!["5 hours", "7 days · mhost", "7 days · m1", "7 days · mhost"],
         "{bars:?}"
     );
     assert_eq!(bars[0]["pct"], 12);
     assert_eq!(bars[0]["level"], "ok");
-    assert_eq!(bars[0]["machines"], json!(["mini", "m1"]));
+    assert_eq!(bars[0]["machines"], json!(["mhost", "m1"]));
     assert_eq!(
         bars[0]["resets"],
         "resets 14:00 UTC (18:00 Dubai) (in 2 h 55 min)"
@@ -1028,9 +1028,9 @@ fn usage_bars_carry_a_seven_day_trend_from_the_samples() {
     let mut a = status(vec![]);
     a["plan_usage"] = json!([plan("claude", "five_hour", 12.0, "2026-12-03T14:00:00Z")]);
     a["providers"] = json!([{"name": "claude", "kind": "claude", "enabled": true, "inflight": 0}]);
-    let mut f = Fix::new("").snap("mini", up(a, 2));
+    let mut f = Fix::new("").snap("mhost", up(a, 2));
     let sample = |pct: f64, t: &str, metric: &str| QuotaSample {
-        worker: "mini".into(),
+        worker: "mhost".into(),
         provider: "claude".into(),
         metric: metric.into(),
         pct,
@@ -1043,7 +1043,7 @@ fn usage_bars_carry_a_seven_day_trend_from_the_samples() {
         let _ = probe;
         crate::hub::router::states_from_status(
             &f.cfg,
-            f.snaps["mini"].status.as_ref().unwrap(),
+            f.snaps["mhost"].status.as_ref().unwrap(),
             &[],
         )
         .iter()
@@ -1076,7 +1076,7 @@ fn usage_bars_carry_a_seven_day_trend_from_the_samples() {
 #[test]
 fn usage_is_empty_without_a_reachable_machine() {
     let v = Fix::new("")
-        .snap("mini", silent(None))
+        .snap("mhost", silent(None))
         .snap("m1", silent(None))
         .build();
     assert!(v["usage"]["rows"].as_array().unwrap().is_empty());
@@ -1085,7 +1085,7 @@ fn usage_is_empty_without_a_reachable_machine() {
 
 #[test]
 fn utc_display_zone_adds_no_brackets() {
-    let mut f = Fix::new("").snap("mini", up(status(vec![]), 2));
+    let mut f = Fix::new("").snap("mhost", up(status(vec![]), 2));
     f.cfg.display_timezone = crate::tz::DisplayTz::parse("UTC").unwrap();
     let v = f.build();
     assert_eq!(v["now"], "11:05 UTC");
@@ -1127,7 +1127,7 @@ fn finished_rows_use_the_finish_time_not_the_last_write() {
     let legacy = task("nixer-app-407", 407, "done", "2026-12-03T09:30:00Z");
     let v = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![done, done_yesterday, failed, old_failed, queued]),
                 2,
@@ -1176,7 +1176,7 @@ fn group_rows_are_capped_and_the_total_is_kept() {
         })
         .collect();
     let v = Fix::new("")
-        .snap("mini", up(status(tasks), 2))
+        .snap("mhost", up(status(tasks), 2))
         .snap("m1", up(status(vec![]), 2))
         .build();
     assert_eq!(v["tasks"]["waiting"]["total"], GROUP_CAP + 5);
@@ -1222,17 +1222,17 @@ fn wording_helpers() {
     // own word for a worker.
     assert_eq!(
         unplaced_reason(
-            "no worker can take it (mini: needs android, this worker has none; \
+            "no worker can take it (mhost: needs android, this worker has none; \
              m1: needs ios, which is not in this worker's capabilities; \
-             rsmbp: draining (does not watch atr:rsmbp:ios or atr:rsmbp:android on acme/app))"
+             rhost: draining (does not watch atr:rhost:ios or atr:rhost:android on acme/app))"
         ),
-        "no machine can take it: mini: needs android, this machine has none; \
+        "no machine can take it: mhost: needs android, this machine has none; \
          m1: needs ios, which is not in this machine's capabilities; \
-         rsmbp: draining (does not watch atr:rsmbp:ios or atr:rsmbp:android on acme/app)"
+         rhost: draining (does not watch atr:rhost:ios or atr:rhost:android on acme/app)"
     );
     assert_eq!(
-        unplaced_reason("no worker under limits (mini: no free testing slot (0 of 2 free))"),
-        "no machine can take it yet: mini: no free testing slot (0 of 2 free)"
+        unplaced_reason("no worker under limits (mhost: no free testing slot (0 of 2 free))"),
+        "no machine can take it yet: mhost: no free testing slot (0 of 2 free)"
     );
 
     assert_eq!(
@@ -1309,7 +1309,7 @@ fn a_machine_with_github_intake_off_is_limited_and_needs_attention() {
     let mut off = status(vec![]);
     off["github_auth"]["level"] = json!("off");
     let v = Fix::new("")
-        .snap("mini", up(status(vec![]), 1))
+        .snap("mhost", up(status(vec![]), 1))
         .snap("m1", up(off, 1))
         .build();
     let c = card(&v, "m1");
@@ -1329,12 +1329,12 @@ fn a_lane_is_matched_under_the_workers_own_repo_name() {
     t["repo"] = json!("app");
     let mut st = status(vec![t]);
     st["repos"] = json!([{"name": "app", "github": "acme/nixer-app", "mode": "direct",
-                          "enabled": true, "label": "atr:mini"}]);
+                          "enabled": true, "label": "atr:mhost"}]);
     let mut f = Fix::new("")
-        .snap("mini", up(st, 2))
+        .snap("mhost", up(st, 2))
         .snap("m1", up(status(vec![]), 2));
     // Not acked by the hub yet (no task key recorded).
-    f.lanes = vec![lane(502, "", "mini", "assigned", "2026-12-03T10:59:30Z")];
+    f.lanes = vec![lane(502, "", "mhost", "assigned", "2026-12-03T10:59:30Z")];
     let v = f.build();
     let w = rows(&v, "waiting");
     assert_eq!(w.len(), 1, "{w:?}");
@@ -1351,7 +1351,7 @@ fn only_resting_machines_is_not_down() {
         w.window_raw = "20:00-23:00".into();
     }
     let v = f
-        .snap("mini", silent(None))
+        .snap("mhost", silent(None))
         .snap("m1", silent(None))
         .build();
     assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
@@ -1378,10 +1378,10 @@ providers = ["claude"]
     old["shared_config"] =
         json!({"mode": "worker", "version": "0000000000aa", "error": "hub not reachable"});
     let v = f
-        .snap("mini", up(same.clone(), 1))
+        .snap("mhost", up(same.clone(), 1))
         .snap("m1", up(old, 1))
         .build();
-    assert_eq!(card(&v, "mini")["lists"]["text"], "same as the hub");
+    assert_eq!(card(&v, "mhost")["lists"]["text"], "same as the hub");
     assert_eq!(card(&v, "m1")["lists"]["text"], "older than the hub's");
     assert_eq!(card(&v, "m1")["lists"]["level"], "warn");
     assert_eq!(v["overall"]["level"], "attention");
@@ -1397,7 +1397,7 @@ providers = ["claude"]
         "[shared_config]\nserve = true\n[labels.\"atr:code\"]\nproviders = [\"claude\"]\n",
     );
     let v = f
-        .snap("mini", up(same, 1))
+        .snap("mhost", up(same, 1))
         .snap("m1", up(status(vec![]), 1))
         .build();
     assert_eq!(
@@ -1411,7 +1411,7 @@ providers = ["claude"]
 
     // No shared config on the hub: nothing about lists on any card.
     let v = Fix::new("")
-        .snap("mini", up(status(vec![]), 1))
+        .snap("mhost", up(status(vec![]), 1))
         .snap("m1", up(status(vec![]), 1))
         .build();
     assert!(card(&v, "m1")["lists"].is_null());
@@ -1434,15 +1434,15 @@ fn a_status_becomes_one_sample_with_load_per_core_and_memory_free() {
         "compute": {"cores": 4, "load1": 2.0, "available_memory_mb": 8192, "total_memory_mb": 32768},
         "slots": {"coding": {"inflight": 1, "max": 2}, "total": {"inflight": 1, "max": 3}}
     }});
-    let s = worker_sample("mini", &st, now()).unwrap();
-    assert_eq!(s.worker, "mini");
+    let s = worker_sample("mhost", &st, now()).unwrap();
+    assert_eq!(s.worker, "mhost");
     assert_eq!(s.at, "2026-12-03T11:05:00Z");
     assert_eq!(s.load_per_core, 0.5);
     assert_eq!(s.mem_avail_mb, Some(8192));
     assert_eq!(s.mem_free_pct, Some(25.0));
     let slots: Value = serde_json::from_str(&s.slots_json).unwrap();
     assert_eq!(slots["coding"], json!([1, 2]));
-    assert!(worker_sample("mini", &json!({}), now()).is_none());
+    assert!(worker_sample("mhost", &json!({}), now()).is_none());
 }
 
 #[test]
@@ -1450,12 +1450,12 @@ fn samples_upsert_and_keep_seven_days() {
     let dir = tempfile::tempdir().unwrap();
     let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
     let keep = SAMPLE_KEEP;
-    let old = sample("mini", "2026-11-25T11:00:00Z", 0.1, None);
-    let mid = sample("mini", "2026-11-30T11:00:00Z", 0.2, Some(50.0));
+    let old = sample("mhost", "2026-11-25T11:00:00Z", 0.1, None);
+    let mid = sample("mhost", "2026-11-30T11:00:00Z", 0.2, Some(50.0));
     db.hub_record_worker_sample(&old, keep).unwrap();
     db.hub_record_worker_sample(&mid, keep).unwrap();
     // The same second again replaces the row.
-    let mut again = sample("mini", "2026-12-03T11:00:00Z", 0.3, Some(40.0));
+    let mut again = sample("mhost", "2026-12-03T11:00:00Z", 0.3, Some(40.0));
     db.hub_record_worker_sample(&again, keep).unwrap();
     again.load_per_core = 0.9;
     db.hub_record_worker_sample(&again, keep).unwrap();
@@ -1478,10 +1478,10 @@ fn samples_upsert_and_keep_seven_days() {
 #[test]
 fn the_card_series_is_the_last_24_hours_with_the_gate() {
     let rows = vec![
-        sample("mini", "2026-12-02T10:00:00Z", 9.0, Some(1.0)), // older than 24 h
-        sample("mini", "2026-12-03T10:00:00Z", 0.4, Some(60.0)),
-        sample("mini", "2026-12-03T10:02:00Z", 0.6, Some(50.0)),
-        sample("mini", "2026-12-03T11:00:00Z", 1.2, None),
+        sample("mhost", "2026-12-02T10:00:00Z", 9.0, Some(1.0)), // older than 24 h
+        sample("mhost", "2026-12-03T10:00:00Z", 0.4, Some(60.0)),
+        sample("mhost", "2026-12-03T10:02:00Z", 0.6, Some(50.0)),
+        sample("mhost", "2026-12-03T11:00:00Z", 1.2, None),
     ];
     let v = card_series(&rows, now(), Some(2.0));
     assert_eq!(v["max_load"], json!(2.0));
@@ -1555,13 +1555,13 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
 
     let mut f = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(status(vec![done, done_no_cost, done_legacy, failed]), 2),
         )
         .snap("m1", up(status(vec![]), 2));
     f.lanes = vec![HubLane {
         task_key: "nixer-app-413".into(),
-        ..lane(413, "", "mini", "assigned", "2026-12-03T10:00:00Z")
+        ..lane(413, "", "mhost", "assigned", "2026-12-03T10:00:00Z")
     }];
     f.events = vec![HubEvent {
         id: 1,
@@ -1569,7 +1569,7 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
         issue: 413,
         lane: String::new(),
         kind: "lane_moved".into(),
-        detail: "m1 -> mini: failed".into(),
+        detail: "m1 -> mhost: failed".into(),
         at: "2026-12-03T10:00:00Z".into(),
     }];
     let v = f.build();
@@ -1619,7 +1619,7 @@ fn finished_task_metrics_render_and_omit_missing_without_changing_reason() {
     assert_eq!(s[0]["reason"], "failed: stalled");
     assert_eq!(
         s[0]["note"],
-        "45 s · 50 tokens · $0.0040 · Earlier: it failed and the hub moved it to another machine (m1 -> mini: failed)."
+        "45 s · 50 tokens · $0.0040 · Earlier: it failed and the hub moved it to another machine (m1 -> mhost: failed)."
     );
     assert_eq!(s[0]["elapsed_s"], 45);
     assert_eq!(s[0]["tokens"], 50);
@@ -1636,7 +1636,7 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
         task("nixer-app-4", 4, "failed", "2026-10-01T08:05:00Z"),
     ];
     tasks[1]["why"] = json!("stalled");
-    let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let v = Fix::new("").snap("mhost", up(status(tasks), 2)).build();
     let w1 = rows(&v, "failed_1d");
     let w7 = rows(&v, "failed_7d");
     let w30 = rows(&v, "failed_30d");
@@ -1651,7 +1651,7 @@ fn failed_windows_filter_by_age_cap_and_carry_filter_fields() {
     assert_eq!(w30[0]["what"], "nixer-app #1");
     assert_eq!(w30[2]["what"], "nixer-app #3");
     assert_eq!(w7[1]["reason"], "failed: stalled");
-    assert_eq!(w7[0]["machine"], "mini");
+    assert_eq!(w7[0]["machine"], "mhost");
     assert_eq!(w7[0]["provider"], "claude");
     assert_eq!(w7[0]["repo"], "nixer-app");
     assert_eq!(w7[0]["class"], "coding");
@@ -1677,7 +1677,7 @@ fn done_follows_the_chosen_range() {
     };
     let mut on_m1 = fin("nixer-app-500", 500, "2026-12-03T10:05:00Z"); // 1 h ago
     on_m1["provider"] = json!("codex");
-    let mini = vec![
+    let mhost = vec![
         fin("nixer-app-501", 501, "2026-12-02T05:05:00Z"), // 30 h ago
         fin("nixer-app-502", 502, "2026-11-28T09:00:00Z"), // 5 days ago
         fin("nixer-app-503", 503, "2026-11-13T09:00:00Z"), // 20 days ago
@@ -1685,7 +1685,7 @@ fn done_follows_the_chosen_range() {
     ];
     let base = || {
         Fix::new("")
-            .snap("mini", up(status(mini.clone()), 2))
+            .snap("mhost", up(status(mhost.clone()), 2))
             .snap("m1", up(status(vec![on_m1.clone()]), 2))
     };
     let done = |f: Fix| {
@@ -1752,13 +1752,13 @@ fn done_follows_the_chosen_range() {
     );
     assert!(d["rows"].as_array().unwrap()[1..]
         .iter()
-        .all(|r| r["machine"] == "mini" && r["provider"] == "claude"));
+        .all(|r| r["machine"] == "mhost" && r["provider"] == "claude"));
 
     // The range does not reach the other tabs.
     let mut failed = task("nixer-app-505", 505, "failed", "2026-11-20T08:05:00Z");
     failed["finished_at"] = json!("2026-11-20T08:05:00Z");
     let v = Fix::new("")
-        .snap("mini", up(status(vec![failed]), 2))
+        .snap("mhost", up(status(vec![failed]), 2))
         .period("period=24h")
         .build();
     assert_eq!(v["tasks"]["failed_30d"]["total"], 1);
@@ -1779,7 +1779,7 @@ fn done_is_capped_newest_first_and_the_total_kept() {
             t
         })
         .collect();
-    let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let v = Fix::new("").snap("mhost", up(status(tasks), 2)).build();
     let d = rows(&v, "done");
     assert_eq!(d.len(), DONE_CAP);
     assert_eq!(v["tasks"]["done"]["total"], DONE_CAP + 5);
@@ -1807,7 +1807,7 @@ const assert = require("assert");
 const row = (machine, provider, repo) => ({{machine, provider, repo}});
 const t = {{
   done: {{total: 3, short: "7 d", range: "last 7 days", rows: [
-    row("mini", "claude / opus", "app"), row("m1", "codex", "app"), row("mini", "claude", "site"),
+    row("mhost", "claude / opus", "app"), row("m1", "codex", "app"), row("mhost", "claude", "site"),
   ]}},
   failed_7d: {{total: 0, rows: []}},
 }};
@@ -1831,8 +1831,8 @@ assert.strictEqual(emptyText(t, "done"), "Nothing finished in the chosen range (
 assert.strictEqual(emptyText({{}}, "done"), "Nothing finished in this range.");
 const st = (machine, provider, repo) => ({{tab: "done", days: 7, machine, provider, repo}});
 assert.strictEqual(workRows(t, st("", "", "")).length, 3);
-assert.strictEqual(workRows(t, st("mini", "", "")).length, 2);
-assert.strictEqual(workRows(t, st("mini", "claude", "app")).length, 1);
+assert.strictEqual(workRows(t, st("mhost", "", "")).length, 2);
+assert.strictEqual(workRows(t, st("mhost", "claude", "app")).length, 1);
 assert.strictEqual(workRows(t, st("", "codex", "")).length, 1);
 assert.strictEqual(workRows(t, st("", "", "site")).length, 1);
 assert.strictEqual(workRows(t, st("m1", "", "site")).length, 0);
@@ -1845,7 +1845,7 @@ assert.strictEqual(startTab(failing, [{{text: "x", tab: "nowhere"}}], 7), "runni
 assert.strictEqual(startTab({{running: {{total: 1}}, failed_7d: {{total: 1}}}}, stuck, 7), "running");
 assert.strictEqual(startTab({{failed_7d: {{total: 0}}}}, stuck, 7), "running");
 // Opening it clears the filters, so no stuck row is hidden.
-const went = goTo({{tab: "done", picked: false, days: 30, machine: "mini", provider: "claude", repo: "app"}}, "failed");
+const went = goTo({{tab: "done", picked: false, days: 30, machine: "mhost", provider: "claude", repo: "app"}}, "failed");
 assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: ""}});
 "#
     );
@@ -1877,7 +1877,7 @@ fn failed_windows_are_capped_and_totals_kept() {
             )
         })
         .collect();
-    let v = Fix::new("").snap("mini", up(status(tasks), 2)).build();
+    let v = Fix::new("").snap("mhost", up(status(tasks), 2)).build();
     assert_eq!(rows(&v, "failed_30d").len(), GROUP_CAP);
     assert_eq!(v["tasks"]["failed_30d"]["total"], GROUP_CAP + 5);
 }
@@ -2017,20 +2017,20 @@ fn down_machine_falls_back_to_hub_heartbeats_and_keeps_last_slots() {
     let mut f = Fix::new(
         r#"
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 status_url = "http://127.0.0.1:3/status"
 daytime_only = true
 window = "05:00-17:00"
 drain = true
 "#,
     )
-    .snap("mini", up(status(vec![]), 2))
+    .snap("mhost", up(status(vec![]), 2))
     .snap("m1", up(status(vec![]), 2))
-    .snap("rsmbp", silent(None));
+    .snap("rhost", silent(None));
     f.hub_version = "0.1.78".into();
-    // 15:05 Dubai is inside 05:00-17:00, so rsmbp is expected up and thus Down.
+    // 15:05 Dubai is inside 05:00-17:00, so rhost is expected up and thus Down.
     f.heartbeats.push(HubHeartbeat {
-        worker: "rsmbp".into(),
+        worker: "rhost".into(),
         at: "2026-12-01T16:50:00Z".into(),
         version: "0.1.77".into(),
         interval_secs: 30,
@@ -2050,7 +2050,7 @@ drain = true
         reports: 5,
     });
     let v = f.build();
-    let r = card(&v, "rsmbp");
+    let r = card(&v, "rhost");
     assert_eq!(r["word"], "Down");
     assert_eq!(r["level"], "fail");
     assert!(
@@ -2086,7 +2086,7 @@ drain = true
         .any(|p| p["text"]
             .as_str()
             .unwrap()
-            .contains("rsmbp is not answering (last heartbeat ")));
+            .contains("rhost is not answering (last heartbeat ")));
 }
 
 #[test]
@@ -2095,24 +2095,24 @@ fn off_hours_machine_with_heartbeat_shows_off_hours_not_down() {
     let mut f = Fix::new(
         r#"
 [[worker]]
-name = "rsmbp"
+name = "rhost"
 status_url = "http://127.0.0.1:3/status"
 daytime_only = true
 window = "20:00-23:00"
 "#,
     )
-    .snap("mini", up(status(vec![]), 2))
+    .snap("mhost", up(status(vec![]), 2))
     .snap("m1", up(status(vec![]), 2))
-    .snap("rsmbp", silent(None));
+    .snap("rhost", silent(None));
     f.heartbeats.push(HubHeartbeat {
-        worker: "rsmbp".into(),
+        worker: "rhost".into(),
         at: "2026-12-03T10:50:00Z".into(),
         version: "0.1.78".into(),
         interval_secs: 30,
         ..HubHeartbeat::default()
     });
     let v = f.build();
-    let r = card(&v, "rsmbp");
+    let r = card(&v, "rhost");
     assert_eq!(r["word"], "Off hours");
     assert_eq!(r["state"], "resting");
     assert_eq!(r["push_heartbeat"]["text"], "15 min ago");
@@ -2131,7 +2131,7 @@ fn cache_keeps_last_slots_and_heavy_across_failed_read() {
     let snaps = c.snapshot();
     assert!(snaps["m1"].last_slots.is_some());
     assert!(snaps["m1"].last_heavy.is_some());
-    let mut f = Fix::new("").snap("mini", up(status(vec![]), 1));
+    let mut f = Fix::new("").snap("mhost", up(status(vec![]), 1));
     f.snaps.insert("m1".into(), snaps["m1"].clone());
     let v = f.build();
     let m1 = card(&v, "m1");
@@ -2192,23 +2192,26 @@ fn wide_card_capacity_identity_and_work_fields() {
     st["host"]["limits"] = json!({"enabled": true, "max_load": 0.85});
 
     let mut f = Fix::new("")
-        .snap("mini", up(st, 15))
+        .snap("mhost", up(st, 15))
         .snap("m1", up(status(vec![]), 5));
     f.hub_version = "0.1.75".into();
     let v = f.build();
-    let mini = card(&v, "mini");
+    let mhost = card(&v, "mhost");
 
-    assert_eq!(mini["hardware"], "10 cores · 48 GB");
-    assert_eq!(mini["disk"], "199 GB free");
-    assert_eq!(mini["capabilities"], "ios, android (both ready)");
-    assert_eq!(mini["version"], "0.1.75");
-    assert_eq!(mini["version_behind"], false);
-    assert_eq!(mini["compute"]["load_text"], "4.20 · 42%");
-    assert_eq!(mini["compute"]["mem_text"], "21.0 of 48 GB free");
-    assert_eq!(mini["compute"]["mem_used_pct"], 56);
-    assert_eq!(mini["compute"]["mem_note"], "pressure normal · swap 185 MB");
+    assert_eq!(mhost["hardware"], "10 cores · 48 GB");
+    assert_eq!(mhost["disk"], "199 GB free");
+    assert_eq!(mhost["capabilities"], "ios, android (both ready)");
+    assert_eq!(mhost["version"], "0.1.75");
+    assert_eq!(mhost["version_behind"], false);
+    assert_eq!(mhost["compute"]["load_text"], "4.20 · 42%");
+    assert_eq!(mhost["compute"]["mem_text"], "21.0 of 48 GB free");
+    assert_eq!(mhost["compute"]["mem_used_pct"], 56);
+    assert_eq!(
+        mhost["compute"]["mem_note"],
+        "pressure normal · swap 185 MB"
+    );
 
-    let slot_names: Vec<&str> = mini["slots"]["rows"]
+    let slot_names: Vec<&str> = mhost["slots"]["rows"]
         .as_array()
         .unwrap()
         .iter()
@@ -2218,18 +2221,18 @@ fn wide_card_capacity_identity_and_work_fields() {
         slot_names,
         vec!["coding", "testing", "research", "total", "heavy"]
     );
-    assert_eq!(mini["slots"]["rows"][4]["used"], 1);
-    assert_eq!(mini["slots"]["rows"][4]["max"], 2);
+    assert_eq!(mhost["slots"]["rows"][4]["used"], 1);
+    assert_eq!(mhost["slots"]["rows"][4]["max"], 2);
 
-    assert_eq!(mini["running"][0]["provider"], "claude");
-    assert_eq!(mini["running"][0]["class"], "coding");
-    assert_eq!(mini["running"][0]["since"], "14 min");
+    assert_eq!(mhost["running"][0]["provider"], "claude");
+    assert_eq!(mhost["running"][0]["class"], "coding");
+    assert_eq!(mhost["running"][0]["since"], "14 min");
     assert_eq!(
-        mini["running"][0]["progress"],
+        mhost["running"][0]["progress"],
         "editing app/lib/home/filter_bar.dart"
     );
 
-    let recent = mini["recent"].as_array().unwrap();
+    let recent = mhost["recent"].as_array().unwrap();
     assert_eq!(recent.len(), 5, "{recent:?}");
     let whats: Vec<&str> = recent.iter().map(|r| r["what"].as_str().unwrap()).collect();
     assert_eq!(
@@ -2367,7 +2370,7 @@ fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
     let coding = task("nixer-app-437", 437, "waiting", "2026-12-03T10:00:00Z");
     let mut f = Fix::new("")
         .snap(
-            "mini",
+            "mhost",
             up(
                 status(vec![not_proven, flaky, failed, silent, passed, coding]),
                 2,
@@ -2439,7 +2442,7 @@ fn a_proof_lane_that_did_not_prove_its_change_is_not_shown_as_finished() {
 #[test]
 fn a_lane_held_by_an_earlier_run_says_only_a_new_run_counts() {
     let mut f = Fix::new("")
-        .snap("mini", up(status(vec![]), 2))
+        .snap("mhost", up(status(vec![]), 2))
         .snap("m1", up(status(vec![]), 2));
     f.lanes = vec![HubLane {
         detail: "waiting: m1 already had nixer-app-502-ios before this assignment".into(),
@@ -2464,7 +2467,7 @@ fn a_not_proven_lane_from_last_week_is_in_the_30_day_failed_list() {
     let mut too_old = task("nixer-app-441-ios", 441, "waiting", "2026-10-20T10:00:00Z");
     too_old["verdict"] = json!("FLAKY");
     let v = Fix::new("")
-        .snap("mini", up(status(vec![old, too_old]), 2))
+        .snap("mhost", up(status(vec![old, too_old]), 2))
         .snap("m1", up(status(vec![]), 2))
         .build();
     let has = |group: &str, n: i64| {

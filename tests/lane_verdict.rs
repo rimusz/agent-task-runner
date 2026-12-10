@@ -1,7 +1,7 @@
 //! #362: a proof lane passes only on its own `VERDICT: PASS`. Through the
 //! real scheduler: a fake agent ends a proof lane green with each verdict,
 //! the worker shows it on `/status`, and the hub reads the lane from there.
-//! nixer-app #432 ended "still NOT PROVEN" and the hub woke `passed`.
+//! an app repo issue ended "still NOT PROVEN" and the hub woke `passed`.
 #[allow(dead_code)]
 mod common;
 
@@ -82,7 +82,7 @@ async fn a_green_proof_lane_is_read_by_its_verdict() {
     let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
     h.patient(common::Stall::Never);
 
-    // nixer-app #432: prose, then the verdict line in markdown.
+    // an app repo issue: prose, then the verdict line in markdown.
     let key = run_lane(
         &h,
         432,
