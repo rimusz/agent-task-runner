@@ -742,6 +742,10 @@ pub(crate) fn write_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLoc
 /// Error when any existing component of `path` below `base` is a symlink
 /// (#381: atr never writes through a link an agent could have planted).
 pub fn refuse_symlinks_below(base: &std::path::Path, path: &std::path::Path) -> anyhow::Result<()> {
+    // `base` itself too: a directory an agent replaced with a link (#381 review).
+    if std::fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("refusing to use a symlinked directory: {}", base.display());
+    }
     let rel = path.strip_prefix(base).unwrap_or(path);
     let mut cur = base.to_path_buf();
     for comp in rel.components() {
@@ -751,6 +755,30 @@ pub fn refuse_symlinks_below(base: &std::path::Path, path: &std::path::Path) -> 
         }
     }
     Ok(())
+}
+
+/// True when `path` itself is a symlink (not followed).
+pub fn is_symlink(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Remove `user[:password]@` from every `scheme://…@host` URL in `text`.
+pub fn strip_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '/')
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => rest = &tail[at + 1..],
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Error when `path` or one of its `parents` nearest directories is a symlink.

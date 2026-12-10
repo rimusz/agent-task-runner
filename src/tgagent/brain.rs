@@ -91,7 +91,9 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
         bail!(
             "git {} failed: {}",
             args.first().copied().unwrap_or(""),
-            redact_secrets(String::from_utf8_lossy(&out.stderr).trim())
+            redact_secrets(&crate::util::strip_url_userinfo(
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -107,6 +109,11 @@ pub fn sync(b: &SharedBrain) -> Result<String> {
     }
     let _g = GIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = &b.dir;
+    // Never run git in (or reset, clean) a checkout the clone dir was
+    // swapped for (#381 review).
+    if crate::util::is_symlink(dir) {
+        bail!("the shared brain clone dir is a symlink: {}", dir.display());
+    }
     let source = crate::config::expand_path(&b.source)
         .to_string_lossy()
         .to_string();
@@ -157,7 +164,7 @@ fn clean_error(source: &str, text: &str) -> String {
     } else {
         text.to_string()
     };
-    redact_secrets(&text)
+    redact_secrets(&crate::util::strip_url_userinfo(&text))
 }
 
 fn record(source: &str, result: &Result<String>) {
@@ -359,7 +366,12 @@ pub fn note(cfg: &Config, file: &str, text: &str) -> Result<String, String> {
         return Err("usage: /brain note <file.md> <text> (file: a-z, 0-9, -, _, /)".into());
     }
     let text = super::memory::accept_text(text).map_err(str::to_string)?;
-    sync(b).map_err(|e| format!("pull before writing failed: {e:#}"))?;
+    sync(b).map_err(|e| {
+        format!(
+            "pull before writing failed: {}",
+            clean_error(&b.source, &format!("{e:#}"))
+        )
+    })?;
     let _g = GIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let rel = if b.subdir.is_empty() {
         file.to_string()
@@ -410,7 +422,10 @@ pub fn note(cfg: &Config, file: &str, text: &str) -> Result<String, String> {
             let _ = git(Some(&b.dir), &["fetch", "--quiet", "origin", &b.branch]);
             let _ = git(Some(&b.dir), &["reset", "--quiet", "--hard", "FETCH_HEAD"]);
             let _ = git(Some(&b.dir), &["clean", "-fdq"]);
-            Err(format!("not saved to the shared brain: {e:#}"))
+            Err(format!(
+                "not saved to the shared brain: {}",
+                clean_error(&b.source, &format!("{e:#}"))
+            ))
         }
     }
 }
