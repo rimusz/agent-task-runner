@@ -4203,4 +4203,9 @@ fn a_soft_model_applies_on_its_provider_only_and_never_while_cooling() {
     let before = p.model.clone();
     assert!(!super::apply_soft_model(&mut p, &task, &db));
     assert_eq!(p.model, before, "a cooling soft model is not passed again");
+    // Once the cooldown has passed, the soft model applies again.
+    db.set_model_cooldown("claude", "claude-opus-5-5", "2000-01-01T00:00:00Z")
+        .unwrap();
+    let mut p = stub_provider("claude", "");
+    assert!(super::apply_soft_model(&mut p, &task, &db));
 }
