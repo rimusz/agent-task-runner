@@ -3265,6 +3265,9 @@ fn usage_callbacks_stay_under_64_bytes_and_reject_junk() {
     // The button of an older card.
     assert_eq!(usage_callback("us:today").as_deref(), Some("24h"));
     assert_eq!(usage_callback("us:evil"), None);
+    // A card for another number of days refreshes itself.
+    assert_eq!(usage_callback("us:r:14d").as_deref(), Some("14d"));
+    assert_eq!(usage_callback("us:r:14d;rm").as_deref(), None);
     let shared = harness_shared();
     let out = handle_update(&shared, &tg_msg("/usage 30d")).unwrap();
     for row in out[0].markup.as_ref().unwrap()["inline_keyboard"]

@@ -1529,6 +1529,73 @@ kind = "claude"
         assert!(v["savings"]["short"].is_object(), "{v}");
     }
 
+    /// #390: "24 hours" is the rows recorded since now - 24 h, not the two
+    /// calendar days it touches. A row 25 h old is left out and a row 23 h
+    /// old (the day before, most hours of the day) is in: tokens, cost and
+    /// cache-miss rows in the usage report, and the machine page's card.
+    #[test]
+    fn the_last_24_hours_cut_rows_at_now_minus_24_hours() {
+        let (shared, _dir) = harness();
+        let now = Timestamp::now();
+        let ago = |h: i64| crate::rfc3339::secs(now - SignedDuration::from_hours(h));
+        for (key, hours, input, cost) in [("old-25h", 25, 1_000, 5.0), ("new-23h", 23, 70, 0.7)] {
+            shared.db.upsert_task(key, "/repo", None).unwrap();
+            let run = shared.db.start_run(key, "claude", "m").unwrap();
+            shared.db.finish_run(run, "success", Some(0)).unwrap();
+            shared
+                .db
+                .set_run_times(run, &ago(hours), &ago(hours))
+                .unwrap();
+            shared
+                .db
+                .set_run_cache_classification(run, "avoidable", "idle", Some(600))
+                .unwrap();
+            shared
+                .db
+                .insert_usage_at(
+                    run,
+                    None,
+                    "claude",
+                    input,
+                    5,
+                    100,
+                    0,
+                    Some(cost),
+                    Some("est"),
+                    "{}",
+                    &ago(hours),
+                )
+                .unwrap();
+        }
+        let day = crate::usage::report(&shared, &crate::usage::Period::Hours(24)).unwrap();
+        let claude = day
+            .by_provider
+            .iter()
+            .find(|r| r.provider == "claude")
+            .unwrap();
+        assert_eq!(claude.input, 70, "only the row 23 h old: {claude:?}");
+        assert_eq!(claude.runs, 1);
+        assert!((claude.cost_usd - 0.7).abs() < 1e-9, "{claude:?}");
+        assert_eq!(day.cache_misses.avoidable, 1, "{:?}", day.cache_misses);
+        // Two days hold both rows (unless now is just past midnight, when the
+        // older one is three days back).
+        let two = crate::usage::report(&shared, &crate::usage::Period::Days(3)).unwrap();
+        let claude = two
+            .by_provider
+            .iter()
+            .find(|r| r.provider == "claude")
+            .unwrap();
+        assert_eq!(claude.input, 1_070, "{claude:?}");
+        assert_eq!(two.cache_misses.avoidable, 2);
+        // The machine page's "Last 24 hours" card.
+        let v = snapshot(&shared);
+        let card = v["today"].as_array().unwrap();
+        let row = card.iter().find(|r| r["provider"] == "claude").unwrap();
+        assert_eq!(row["input"], 70, "{row}");
+        assert_eq!(row["runs"], 1, "{row}");
+        assert_eq!(v["stats_today"]["runs"], 1);
+    }
+
     #[test]
     fn snapshot_savings_thirty_days_and_custom() {
         std::env::set_var("ATR_TEST_DASH_TOKEN", "tok-secret");
