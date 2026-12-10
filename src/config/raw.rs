@@ -333,6 +333,9 @@ pub struct RawRepo {
     /// Hub end-wake agent for this repo; empty = `[hub] notify_agent`.
     #[serde(default)]
     pub notify_agent: String,
+    /// Agent that owns this repo's needs-attention tasks (#424); empty = off.
+    #[serde(default)]
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -361,6 +364,9 @@ pub struct RawNotify {
     pub timeout: String,
     #[serde(default)]
     pub tincan: RawTincan,
+    /// Needs-attention classes that stay with the human (#424); empty = none.
+    #[serde(default)]
+    pub human_classes: Vec<String>,
 }
 
 /// `[notify.tincan]`: push task events to an Agent Tincan teammate.
