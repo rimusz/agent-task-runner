@@ -6,6 +6,10 @@
 
 - A `needs_attention` task can go back to the agent that owns its repo, part 1 of #424. New optional `[[repo]] owner` (one Tincan agent name) and `[notify] human_classes` (needs-attention classes that stay with a person; empty by default). With an owner set, a `needs_attention` event of that repo is sent to the owner on the existing `[notify.tincan]` path instead of the label / `default_agent` route, and the message adds `owner=` and `class=` (`no_op`, `nothing_delivered`, `check_only_modified`, `tests_modified`, …) next to the task, repo, issue/PR and branch/SHA it already had. A class in `human_classes` keeps the usual route. Without the new keys nothing changes. Host config needed before release: a per-repo owner.
 
+### Changed
+
+- A `needs_attention` task sent back to its repo owner no longer reads as a request to a person, part 2 of #424. The Telegram card says `↩️ <key> sent back to <owner>: <what happened> (try N/M)` with no ✋ and no "needs your attention"; the hub dashboard row says `sent back to <owner>: <why>`, is not counted as stuck and adds no "asked for you" line (so it never turns the headline into "Needs attention"), and the summary ends with `sent back to <owner> (N)` (`overall.sent_back` in `hub.json`); the Telegram daily digest says `sent back to <owner>`. Human classes and repos without an owner read as before.
+
 ## v0.1.82 (2026-12-10)
 
 ### Changed
