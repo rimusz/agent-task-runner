@@ -96,7 +96,11 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         tracing::debug!(event = event.as_str(), "tincan event filtered");
         return;
     }
-    let Some(agent) = route_agent(cfg, task) else {
+    // #424: a needs_attention task goes back to its repo's owner, once, on
+    // the same path; human-only classes keep the usual route.
+    let owner = task
+        .and_then(|t| crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref()));
+    let Some(agent) = owner.or_else(|| route_agent(cfg, task)) else {
         tracing::debug!("tincan: no agent; skip");
         return;
     };
@@ -257,6 +261,15 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
         let pr = t.result_pr_url.trim();
         if !pr.is_empty() {
             fields.push(format!("pr={pr}"));
+        }
+        if let Some(owner) =
+            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref())
+        {
+            fields.push(format!("owner={owner}"));
+            fields.push(format!(
+                "class={}",
+                crate::notify::needs_attention_class(body)
+            ));
         }
         if let Some(wt) = t
             .worktree
@@ -924,6 +937,141 @@ default_agent = "nixer"
         assert!(notify::tincan_allows(&cfg.notify.tincan, Event::Stalled));
         assert!(notify::tincan_allows(&cfg.notify.tincan, Event::CapReached));
         assert!(!notify::tincan_allows(&cfg.notify.tincan, Event::Finished));
+    }
+
+    fn owner_cfg(human: &str) -> Config {
+        crate::config::parse_config_toml(&format!(
+            r#"
+[notify]
+human_classes = [{human}]
+[notify.tincan]
+enabled = true
+default_agent = "fallback"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "App-Bot"
+[[repo]]
+name = "other"
+path = "/tmp/other"
+github = "example/other-repo"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn needs_attention_goes_back_to_the_repo_owner() {
+        let cfg = owner_cfg("");
+        assert!(cfg.notify.human_classes.is_empty(), "empty by default");
+        assert_eq!(
+            cfg.repo_owner("example/app-repo").as_deref(),
+            Some("app-bot")
+        );
+        assert_eq!(cfg.repo_owner("app").as_deref(), Some("app-bot"));
+        assert_eq!(cfg.repo_owner("example/other-repo"), None);
+        let body = "passed with nothing delivered: 1 unpushed commit and no pull request";
+        let owned = Some("example/app-repo");
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, owned).as_deref(),
+            Some("app-bot")
+        );
+        // Other events and repos without an owner keep today's route.
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::Failed, body, owned),
+            None
+        );
+        assert_eq!(
+            notify::needs_attention_owner(
+                &cfg,
+                Event::NeedsAttention,
+                body,
+                Some("example/other-repo")
+            ),
+            None
+        );
+        assert_eq!(
+            notify::needs_attention_owner(&cfg, Event::NeedsAttention, body, None),
+            None
+        );
+        let task = TincanTask {
+            key: "app-7".into(),
+            repo: Some("example/app-repo".into()),
+            issue: Some(7),
+            ..Default::default()
+        };
+        let msg = format_message(&cfg, Event::NeedsAttention, body, Some(&task));
+        assert!(msg.contains("owner=app-bot"), "{msg}");
+        assert!(msg.contains("class=nothing_delivered"), "{msg}");
+        assert!(msg.contains("repo=example/app-repo"), "{msg}");
+        assert!(msg.contains("nothing delivered"), "{msg}");
+    }
+
+    #[test]
+    fn human_classes_stay_on_the_usual_route() {
+        let cfg = owner_cfg(r#""Tests_Modified", "spend""#);
+        assert_eq!(cfg.notify.human_classes, vec!["tests_modified", "spend"]);
+        let owned = Some("example/app-repo");
+        assert_eq!(
+            notify::needs_attention_owner(
+                &cfg,
+                Event::NeedsAttention,
+                "tests_modified: the agent changed existing tests",
+                owned
+            ),
+            None
+        );
+        assert_eq!(
+            notify::needs_attention_owner(
+                &cfg,
+                Event::NeedsAttention,
+                "NO-OP app-7: no file changes",
+                owned
+            )
+            .as_deref(),
+            Some("app-bot")
+        );
+        let task = TincanTask {
+            repo: Some("example/app-repo".into()),
+            ..Default::default()
+        };
+        let msg = format_message(&cfg, Event::NeedsAttention, "tests_modified", Some(&task));
+        assert!(!msg.contains("owner="), "{msg}");
+    }
+
+    #[test]
+    fn needs_attention_classes_and_bad_config() {
+        assert_eq!(
+            notify::needs_attention_class("NO-OP k: no file changes"),
+            "no_op"
+        );
+        assert_eq!(
+            notify::needs_attention_class("check-only run modified files"),
+            "check_only_modified"
+        );
+        assert_eq!(
+            notify::needs_attention_class("verify failed: x"),
+            "verify_failed"
+        );
+        assert_eq!(notify::needs_attention_class("something else"), "other");
+        assert!(notify::parse_human_classes(&["a b".into()]).is_err());
+        let bad = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "a,b"
+"#,
+        );
+        assert!(bad.is_err());
     }
 
     #[test]

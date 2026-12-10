@@ -320,6 +320,70 @@ pub fn configured(cfg: &TelegramConfig) -> bool {
     }
 }
 
+/// Kind of a `needs_attention` outcome, read from its notify body (#424).
+/// Same split as the Telegram card. `[notify] human_classes` names these.
+pub fn needs_attention_class(body: &str) -> &'static str {
+    if body.contains("tests_modified") {
+        "tests_modified"
+    } else if body.contains("run wall-clock cap exceeded") {
+        "cap_exhausted"
+    } else if body.contains("verify failed") {
+        "verify_failed"
+    } else if body.contains("(review)") {
+        "review"
+    } else if body.trim_start().starts_with("NO-OP") {
+        "no_op"
+    } else if body.contains("check-only") {
+        "check_only_modified"
+    } else if body.contains("nothing delivered") {
+        "nothing_delivered"
+    } else {
+        "other"
+    }
+}
+
+/// `[notify] human_classes`: lowercase class names, no duplicates.
+pub fn parse_human_classes(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for c in raw {
+        let c = c.trim().to_ascii_lowercase();
+        if c.is_empty() {
+            continue;
+        }
+        if !c
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            bail!("[notify] human_classes: {c:?} is not a class name (letters, digits, '_', '-')");
+        }
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// True when this `needs_attention` body is a class that stays with a human.
+pub fn is_human_class(cfg: &Config, body: &str) -> bool {
+    let class = needs_attention_class(body);
+    cfg.notify.human_classes.iter().any(|c| c == class)
+}
+
+/// Owner agent a `needs_attention` task is sent back to (#424): the repo's
+/// `[[repo]] owner`, unless the class is in `[notify] human_classes`. `None`
+/// keeps today's routing.
+pub fn needs_attention_owner(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    repo: Option<&str>,
+) -> Option<String> {
+    if event != Event::NeedsAttention || is_human_class(cfg, body) {
+        return None;
+    }
+    cfg.repo_owner(repo?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

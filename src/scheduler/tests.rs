@@ -447,6 +447,7 @@ fn repo_inflight_counts_matching_path() {
         max_parallel: 1,
         lessons: None,
         notify_agent: String::new(),
+        owner: String::new(),
         shorthand: false,
     };
     assert_eq!(repo_inflight_count(&db, &inflight, &entry), 1);
