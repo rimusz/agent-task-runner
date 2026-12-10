@@ -453,3 +453,39 @@ async fn a_soft_model_at_its_limit_cools_and_the_provider_runs_its_own_model() {
         "the provider itself is not cooled"
     );
 }
+
+#[tokio::test]
+async fn only_an_owner_changes_the_chat_or_task_model() {
+    // #402: like `/assistant`, setting or resetting is owner-only once
+    // owners are listed; showing the settings is not.
+    let h = harness().await;
+    {
+        let mut cfg = h.shared.config.write().unwrap();
+        cfg.telegram.allowed_chat_ids = vec![42, 43];
+        cfg.telegram.agent.enabled = true;
+        cfg.telegram.agent.owners = vec![atr::config::Owner {
+            name: "Owner".into(),
+            telegram: 42,
+            slack: String::new(),
+        }];
+    }
+    let say_as = |chat: i64, text: &str| -> String {
+        let upd = serde_json::json!({"message":{"chat":{"id":chat,"type":"private"},"from":{"id":chat},"text":text}});
+        atr::telegram::handle_update(&h.shared, &upd).unwrap()[0]
+            .text
+            .clone()
+    };
+    for cmd in [
+        "/model claude",
+        "/model reset",
+        "/task_model grok",
+        "/task_model reset",
+    ] {
+        let t = say_as(43, cmd);
+        assert!(t.contains("only an owner"), "{cmd}: {t}");
+    }
+    assert!(say_as(43, "/model").contains("choices:"), "showing is open");
+    assert!(say_as(42, "/model claude").contains("chat now uses claude"));
+    assert!(say_as(42, "/model reset").contains("chat model reset"));
+    assert!(say_as(42, "/task_model grok").contains("prefer grok"));
+}

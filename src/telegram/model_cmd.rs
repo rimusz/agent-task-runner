@@ -167,6 +167,14 @@ pub(super) fn settings_text(shared: &Shared, chat: i64) -> String {
 /// `/model`, `/model <provider> [model]`, `/model reset`.
 pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
+    // Changing it is owner-only, like `/assistant` (#402); showing it is not.
+    if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
+        return reply(
+            chat,
+            "only an owner ([[telegram.agent.owner]]) can change this chat's provider or model"
+                .into(),
+        );
+    }
     match args {
         [] => reply(
             chat,
@@ -229,6 +237,14 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
 /// `/task_model`, `/task_model <provider> [model]`, `/task_model reset`.
 pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
     let cfg = shared.config.read().unwrap().clone();
+    // Changing it is owner-only, like `/assistant` (#402); showing it is not.
+    if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
+        return reply(
+            chat,
+            "only an owner ([[telegram.agent.owner]]) can change the provider or model for tasks"
+                .into(),
+        );
+    }
     match args {
         [] => reply(
             chat,
