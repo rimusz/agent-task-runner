@@ -53,8 +53,15 @@ pub(crate) fn ensure(cfg: &Config) -> Result<PathBuf> {
     ensure_locked(cfg)
 }
 
+/// The memory dir is usable: no symlink from `worktree_root` down to it.
+fn dir_trusted(cfg: &Config) -> bool {
+    crate::util::trusted_dir(&cfg.worktree_root, &dir_of(cfg)).is_ok()
+}
+
 fn ensure_locked(cfg: &Config) -> Result<PathBuf> {
     let dir = dir_of(cfg);
+    // Before any mkdir, chmod or git (#381 review).
+    crate::util::trusted_dir(&cfg.worktree_root, &dir)?;
     fs::create_dir_all(&dir)?;
     set_mode(&dir, 0o700);
     let log = dir.join("log");
@@ -154,7 +161,7 @@ pub fn read_soul(cfg: &Config) -> Option<String> {
         return None;
     }
     let path = soul_path(cfg);
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if !dir_trusted(cfg) || crate::util::is_symlink(&path) {
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
@@ -241,6 +248,9 @@ pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
 
 /// Topic notes: (topic, lines), by topic name.
 fn topic_notes(cfg: &Config) -> Vec<(String, Vec<String>)> {
+    if !dir_trusted(cfg) {
+        return Vec::new();
+    }
     let Ok(rd) = fs::read_dir(dir_of(cfg)) else {
         return Vec::new();
     };
@@ -275,7 +285,7 @@ fn topics_block(cfg: &Config, cap: usize) -> String {
 fn read_memory(cfg: &Config) -> String {
     let path = dir_of(cfg).join("MEMORY.md");
     // A planted link is never read into the prompt (#381 review).
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if !dir_trusted(cfg) || crate::util::is_symlink(&path) {
         return String::new();
     }
     fs::read_to_string(path).unwrap_or_default()
@@ -490,7 +500,8 @@ fn clip(s: &str, n: usize) -> String {
 /// when memory is off or all budgets are zero.
 pub fn inject_block(cfg: &Config) -> String {
     let mem = &cfg.telegram.agent.memory;
-    if !mem.enabled {
+    // A memory dir swapped for a link is not read at all (#381 review).
+    if !mem.enabled || !dir_trusted(cfg) {
         return String::new();
     }
     let any_explicit = mem.facts_inject_chars.is_some()

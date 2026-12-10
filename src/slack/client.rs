@@ -54,6 +54,34 @@ fn call_slack_json(
     Ok(val)
 }
 
+/// What kind of conversation `channel` is (`conversations.info`): `channel`,
+/// `group` (private channel), `mpim` or `im`. Needs `channels:read` /
+/// `groups:read`; an mpim or a channel the app cannot read is an error.
+pub fn conversation_kind(
+    cfg: &SlackConfig,
+    bot_token: &str,
+    channel: &str,
+) -> std::result::Result<&'static str, String> {
+    if !channel.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("bad channel id".into());
+    }
+    let url = format!("{}/conversations.info?channel={channel}", api_base(cfg));
+    let val = call_slack_json(&url, bot_token, None, HTTP_TIMEOUT)?;
+    let c = val.get("channel").cloned().unwrap_or_default();
+    let flag = |k: &str| c.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(if flag("is_im") {
+        "im"
+    } else if flag("is_mpim") {
+        "mpim"
+    } else if flag("is_private") || flag("is_group") {
+        "group"
+    } else if flag("is_channel") {
+        "channel"
+    } else {
+        "unknown"
+    })
+}
+
 /// Request a fresh Socket Mode WebSocket URL (`wss://...`) using the app-level token (`xapp-...`).
 pub fn apps_connections_open(
     cfg: &SlackConfig,
@@ -133,7 +161,37 @@ pub fn update_message(
     Ok(())
 }
 
+pub fn post_ephemeral(
+    cfg: &SlackConfig,
+    bot_token: &str,
+    channel: &str,
+    user: &str,
+    text: &str,
+    thread_ts: Option<&str>,
+) -> std::result::Result<(), String> {
+    let url = format!("{}/chat.postEphemeral", api_base(cfg));
+    let mut payload = json!({"channel": channel, "user": user, "text": text});
+    if let Some(ts) = thread_ts.filter(|s| !s.is_empty()) {
+        payload["thread_ts"] = json!(ts);
+    }
+    let _ = call_slack_json(&url, bot_token, Some(&payload), HTTP_TIMEOUT)?;
+    Ok(())
+}
+
 pub fn send_outgoing(cfg: &SlackConfig, bot_token: &str, out: &SlackOutgoing) {
+    if let Some(user) = out.ephemeral_user.as_deref().filter(|u| !u.is_empty()) {
+        if let Err(e) = post_ephemeral(
+            cfg,
+            bot_token,
+            &out.channel,
+            user,
+            &out.text,
+            out.thread_ts.as_deref(),
+        ) {
+            tracing::warn!("slack chat.postEphemeral failed: {e}");
+        }
+        return;
+    }
     if let Some(ts) = out.update_ts.as_deref().filter(|s| !s.is_empty()) {
         if let Err(e) = update_message(
             cfg,
@@ -154,14 +212,21 @@ pub fn send_outgoing(cfg: &SlackConfig, bot_token: &str, out: &SlackOutgoing) {
             &out.channel,
             &out.text,
             out.blocks.as_ref(),
-            None,
+            out.thread_ts.as_deref(),
         ) {
             tracing::warn!("slack chat.postMessage failed: {e}");
         }
         return;
     }
     for chunk in super::format::split_slack_text(&out.text, super::MAX_TEXT) {
-        if let Err(e) = post_message(cfg, bot_token, &out.channel, &chunk, None, None) {
+        if let Err(e) = post_message(
+            cfg,
+            bot_token,
+            &out.channel,
+            &chunk,
+            None,
+            out.thread_ts.as_deref(),
+        ) {
             tracing::warn!("slack chat.postMessage failed: {e}");
         }
     }

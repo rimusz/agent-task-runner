@@ -743,6 +743,35 @@ With memory on, the memory dir also holds (#381):
   topic is `a-z`, `0-9`, `-`). The newest lines of each topic go into the
   memory block under `### Topics` (at most 1500 characters).
 
+Optional shared brain (#381): team rulings and notes from a git repo that
+every chat turn reads, with the agent on. Off by default.
+
+```toml
+[telegram.agent.shared_brain]
+source = ""                  # git URL (ssh or https) or a local path; empty = off
+branch = "main"              # empty = main
+subdir = ""                  # only *.md under this folder; empty = the repo root
+interval = "30m"             # pull this often, and when a chat session starts
+inject_chars = 6000          # characters of the brain in a turn's context
+```
+
+atr clones `source` into `<worktree_root>/_src/assistant-brain` and pulls it
+(fetch + hard reset to `branch`) every `interval` and when a chat turn starts
+a fresh session, always on a background thread. Every `*.md` under `subdir`
+goes into the turn after the variable marker as `## Shared brain`, redacted;
+a file that looks like a secret is left out. A pull that fails (offline, no
+access) logs `shared brain pull failed (the chat keeps its last copy)` and
+never delays a reply. A local folder that is not a git repo is read in place.
+Credentials are never stored by atr: use an SSH key or a credential helper
+the host already has (`BatchMode`, no prompt). Nothing is written back
+unless the owner confirms `/brain note <file.md> <text>` (typed, or proposed
+by the assistant as an `ATR:` line): atr pulls, appends `- <date> <text>` to
+that file under `subdir`, commits as `atr assistant` and pushes to `branch`;
+on any failure the clone is reset and nothing is left behind. `/brain` shows
+the source (without credentials), commit, last pull and last error;
+`/brain pull` starts a pull now (or says one is already running). A
+`subdir` that is a symlink, and links inside the brain, are never read.
+
 `/hosts` (aliases `/hub`, `/swarm`) prints workers, queue and host load with no LLM turn, with the agent on or off. `/whoami` prints
 the name, the chat provider list, and whether memory is on. `/label <repo>
 <issue> <label>` (Confirm) is refused unless this host is a hub, the repo
@@ -859,7 +888,9 @@ Setup:
    - `im:history` — receive incoming DM messages
    - `im:read` — read DM metadata
    - `im:write` — open/reply in DMs
-4. **Event Subscriptions** (*Features → Event Subscriptions* → turn on): under *Subscribe to bot events*, add `message.im`.
+   - `app_mentions:read` — optional: receive @mentions in channels (thread sessions, below)
+   - `channels:read`, `groups:read` — with mentions: when Slack leaves `channel_type` out of a mention, atr asks `conversations.info` whether it is a channel; if it cannot tell (no scope, a group DM), the mention is ignored
+4. **Event Subscriptions** (*Features → Event Subscriptions* → turn on): under *Subscribe to bot events*, add `message.im` (and `app_mention` for channel @mentions).
 5. **Interactivity & Shortcuts** (*Features → Interactivity & Shortcuts* → turn on) so Block Kit **Confirm / Cancel** buttons deliver `block_actions` over Socket Mode.
 6. **App Home** (*Features → App Home*): enable *Messages Tab* and *Allow users to send Slash commands and messages from the messages tab* so you can DM the bot.
 7. **Install the app** to your workspace, copy the **Bot User OAuth Token** (`xoxb-...`), and invite the bot to your alerts channel (`/invite @AtrBot`) if using `[slack.alerts] channel`.
@@ -869,7 +900,7 @@ Setup:
    ATR_SLACK_APP_TOKEN=xapp-...
    ```
    Putting `bot_token`, `app_token`, or `token` in `config.toml` is a hard load error.
-9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Only allow-listed users in direct messages (`channel_type = "im"`) are served; non-listed users, public/private channels, group DMs (`mpim`), and bot messages are ignored.
+9. **Allow-list your Slack user ID** (profile → *Copy member ID*, e.g. `U01234567`) in `[slack] allowed_user_ids`. Allow-listed users are served in direct messages (`channel_type = "im"`) and, when they @mention the bot, in channels (#381); non-listed users, plain channel messages without a mention, group DMs (`mpim`), and bot messages are ignored.
 10. **Verify with `atr doctor`**: shows a `slack` line reporting token presence, API reachability (`auth.test`), allow-list count, alerts channel, and what the running service sees (`socket ok`, or `service ok` in alerts-only mode), without printing either token.
 
 Go live on a running host (one host only, normally the hub):
@@ -904,6 +935,15 @@ After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, 
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
+- **Channel @mentions and threads (#381):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
+- **One person across Telegram and Slack (#381):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
+  ```toml
+  [[telegram.agent.owner]]
+  name = "Rimas"
+  telegram = 123456789        # Telegram chat id (private chat = user id); 0 = none
+  slack = "U01234567"         # Slack member id; empty = none
+  ```
+  With at least one owner listed and the agent on, only an owner may start or steer a task from chat (`only an owner ([[telegram.agent.owner]]) can start tasks from chat`) and only an owner may press Confirm or Cancel on a card (also `/label`, `/test <repo> #N`, `/cancel`, `/retry`), reset the chat (`/new`, **New chat**), change its provider (`/assistant`, the picker) or interrupt or cancel a run from its buttons; a guest's press leaves the card and its pending action as they were and the refusal goes only to that person (Slack `chat.postEphemeral`). Other allow-listed users can still ask and read. With no owner listed nothing changes.
 - **Same Confirm gates:** Every side-effect command (`/add`, `/code`, `/test`, `/label`, `/remember`, `/forget`, `/retry`, `/cancel`, `/pause`, `/resume`, `/approve`, `/pr`, `/enable`, `/disable`, `/config set`, `/providers ...`, `/worker`, `/hub`) posts Block Kit **Confirm / Cancel** buttons and does nothing until the owner confirms. Stale or cancelled confirms expire like Telegram's (or on restart).
 - **Alerts:** One event is one message to `[slack.alerts] channel`. Task-lifecycle events use the same `[slack] events` and `[slack.alerts] mode` filters as Telegram; token-expiry, health, selfcheck, runner-lock, and daily summary stay unfiltered. Delivery runs on a background worker and never blocks or fails a task run.
 - **Redaction:** Outbound Slack text, doctor output, health state (`slack-health.json`), logs, and `status` JSON redact Slack tokens (`xoxb-`, `xapp-`, `xoxp-`, …), GitHub tokens, `sk-` keys, Telegram tokens, `Bearer` headers, and `KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=` assignments.

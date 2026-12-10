@@ -7,7 +7,7 @@ use anyhow::bail;
 /// `sl_<channel>`.
 pub fn assistant_task_key(chat: i64) -> String {
     if let Some(channel) = current_slack_channel() {
-        return crate::slack::assistant_task_key(&channel);
+        return crate::slack::assistant_task_key(&channel, current_slack_thread().as_deref());
     }
     match current_thread() {
         Some(t) => format!("{ASSISTANT_PREFIX}{chat}_t{t}"),
@@ -79,7 +79,12 @@ pub fn ensure_host_dir(cfg: &Config) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Per-chat provider pin. A Slack channel thread pins only itself (its
+/// session key), not every thread of the channel (#381 review).
 pub(super) fn assistant_pref_key(chat: i64) -> String {
+    if current_slack_thread().is_some() {
+        return format!("telegram.assistant.{}", assistant_task_key(chat));
+    }
     format!("telegram.assistant.{chat}")
 }
 
@@ -449,6 +454,13 @@ pub(super) fn handle_assistant(
         },
     ) {
         Ok(outcome) => {
+            // #381: who wrote, for `## Who you are talking to`.
+            let speaker = match current_slack_user() {
+                Some(u) => format!("slack:{u}"),
+                None if is_slack_transport() => String::new(),
+                None => format!("telegram:{chat}"),
+            };
+            crate::tgagent::record_speaker(shared, &key, &speaker);
             if !pin.is_empty() {
                 let _ = shared
                     .db
@@ -568,6 +580,8 @@ pub(crate) fn assistant_reply_for_slack(
     with_transport(
         Transport::Slack {
             channel: channel.to_string(),
+            thread: crate::slack::thread_from_assistant_key(key),
+            user: String::new(),
         },
         || assistant_reply_inner(shared, key, run_id, outcome),
     )
@@ -757,6 +771,12 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
     let text = super::turn::retrying_text(provider, outcome);
     if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
         tracing::info!(task = %key, %channel, "{text}");
+        let cfg = shared.config.read().unwrap().clone();
+        let spec = crate::slack::output_spec(
+            &channel,
+            crate::slack::thread_from_assistant_key(key).as_deref(),
+        );
+        crate::slack::deliver_task_reply(&cfg, &spec, &text);
         return;
     }
     let Some(chat) = chat_from_assistant_key(key) else {

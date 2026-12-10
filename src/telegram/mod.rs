@@ -68,6 +68,7 @@ use commands::{parse_add_command, AddWorkspace};
 pub(crate) use confirm::confirm_agent;
 #[cfg(test)]
 pub(crate) use confirm::expire_pending_for_test;
+pub use confirm::OWNER_ONLY_TOAST;
 use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 #[cfg(test)]
 use confirm::{insert_pending, next_id, pending, take_pending};
@@ -89,6 +90,7 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
+pub(crate) use task_card::report_back;
 
 pub(super) const MAX_TEXT: usize = 3500;
 pub(super) const COMMANDS: &str = "\
@@ -124,6 +126,10 @@ pub(crate) enum Transport {
     Telegram,
     Slack {
         channel: String,
+        /// Channel @mention thread (#381); `None` in a DM.
+        thread: Option<String>,
+        /// Slack user who wrote (for the owner mapping); empty when unknown.
+        user: String,
     },
 }
 
@@ -148,7 +154,21 @@ pub(crate) fn is_slack_transport() -> bool {
 
 pub(crate) fn current_slack_channel() -> Option<String> {
     match current_transport() {
-        Transport::Slack { channel } => Some(channel),
+        Transport::Slack { channel, .. } => Some(channel),
+        Transport::Telegram => None,
+    }
+}
+
+pub(crate) fn current_slack_thread() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { thread, .. } => thread,
+        Transport::Telegram => None,
+    }
+}
+
+pub(crate) fn current_slack_user() -> Option<String> {
+    match current_transport() {
+        Transport::Slack { user, .. } => Some(user).filter(|u| !u.is_empty()),
         Transport::Telegram => None,
     }
 }
@@ -673,7 +693,7 @@ fn ensure_typing_ticker(shared: Arc<Shared>) {
 
 /// `/doctor` and `/label` shell out (`atr doctor`, `gh`). `/pr` and `/diff` join
 /// this list when those commands exist. Callback `doctor` is the alert button.
-pub(super) fn update_is_slow(update: &Value) -> bool {
+pub(crate) fn update_is_slow(update: &Value) -> bool {
     if update
         .pointer("/callback_query/data")
         .and_then(|v| v.as_str())
@@ -701,7 +721,8 @@ pub(super) fn update_is_slow(update: &Value) -> bool {
     )
 }
 
-/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`.
+/// A `y:<id>` tap whose pending action pushes a branch and calls `gh`, or
+/// pulls and pushes the shared brain (#381 review): run off the poll thread.
 fn confirm_is_open_pr(update: &Value) -> bool {
     let Some(data) = update
         .pointer("/callback_query/data")
@@ -722,7 +743,14 @@ fn confirm_is_open_pr(update: &Value) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(|p| p.chat_id == chat && matches!(p.action, Action::OpenPr { .. }))
+        .is_some_and(|p| {
+            p.chat_id == chat
+                && matches!(
+                    p.action,
+                    Action::OpenPr { .. }
+                        | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. })
+                )
+        })
 }
 
 pub(super) fn update_chat_id(update: &Value) -> Option<i64> {

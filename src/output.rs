@@ -148,7 +148,15 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     crate::lane_result::note_proof(shared, &task, text);
     if task.check_only {
-        return Ok(());
+        // A check-only task started from chat (`/test <repo> <prompt>`,
+        // `/add --check-only`) still answers that chat or Slack thread (#381).
+        let chat_started = matches!(
+            SourceKind::from_message_source(&task.source_kind),
+            SourceKind::Telegram | SourceKind::Slack
+        );
+        if !(chat_started && task.output_kind == "reply") {
+            return Ok(());
+        }
     }
     let output = OutputKind::parse(&task.output_kind).unwrap_or(OutputKind::Reply);
     let source = SourceKind::from_message_source(&task.source_kind);

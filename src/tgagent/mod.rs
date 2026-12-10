@@ -5,6 +5,7 @@
 //! the table) leaves every existing path unchanged. Delete this module and
 //! the marked hook calls to compile back to today's behaviour.
 
+pub mod brain;
 mod label;
 mod memory;
 mod status;
@@ -43,6 +44,11 @@ pub enum AgentAction {
     Soul {
         text: String,
         replace: bool,
+    },
+    /// Append a line to a shared-brain file and push it (#381).
+    BrainNote {
+        file: String,
+        text: String,
     },
 }
 
@@ -89,6 +95,12 @@ fn seed_personality(cfg: &Config) -> String {
 pub fn stable_instructions(cfg: &Config) -> String {
     let name = &cfg.telegram.agent.name;
     let persona = personality_text(cfg);
+    let brain = if cfg.telegram.agent.shared_brain.enabled() {
+        "The `## Shared brain` block holds team rulings and notes: follow them. Propose a lasting ruling with \
+`ATR: /brain note <file.md> <text>` (the owner confirms; atr pushes it).\n"
+    } else {
+        ""
+    };
     let labels = if cfg.telegram.agent.allow_issue_labels {
         "For a hub GitHub issue emit exactly one `ATR: /label <repo> <issue> <intake label>`.\n"
     } else {
@@ -98,12 +110,14 @@ pub fn stable_instructions(cfg: &Config) -> String {
         "\n## {name}\n\
 Name: {name}\n\
 {persona}\n\n\
-You serve the allowed Telegram user. Answer status questions only from the live status block or `ATR: /diag` output. \
+You are one assistant in Telegram and Slack: the same persona, memory and shared brain everywhere; each chat or Slack thread has its own session, \
+and `## Who you are talking to` says who wrote. Answer status questions only from the live status block or `ATR: /diag` output. \
 Say plainly when you are unsure. Never invent queue counts, worker health, or task results.\n\
 How you work: answer quick questions yourself; look up live state with `ATR: /diag`; propose every action as one `ATR:` line \
 for the owner to confirm; hand real work (a code change, an investigation on a repo, a long check) to atr as a task instead of doing it here.\n\
 For work, emit exactly one `ATR: /add <repo|host> --labels <one class: atr:test|atr:code|atr:go> [--provider P] <prompt>`.\n\
 {labels}\
+{brain}\
 Save a durable one-line fact with `ATR: /remember <text>`, details on a topic with `ATR: /note <topic> <text>`, \
 and propose a change to how you work with `ATR: /soul add <line>` (owner confirms). No secrets in any of them.\n\
 Never ask for or store tokens, keys, passwords, or env values.\n"
@@ -134,19 +148,73 @@ Do not push the memory git repo.\n",
     Ok(())
 }
 
-/// Memory block then live status. Both belong after `VARIABLE_MARKER`.
-pub fn variable_tail(shared: &Shared) -> String {
+/// Meta key that records who wrote the latest message of an assistant chat.
+pub fn speaker_key(task_key: &str) -> String {
+    format!("assistant.speaker.{task_key}")
+}
+
+/// `telegram:<chat>` or `slack:<user>` for [`speaker_key`].
+pub fn record_speaker(shared: &Shared, task_key: &str, speaker: &str) {
+    if !speaker.is_empty() {
+        let _ = shared.db.meta_set(&speaker_key(task_key), speaker);
+    }
+}
+
+/// `## Who you are talking to` (#381): the owner's name from
+/// `[[telegram.agent.owner]]` and where they wrote from.
+pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
+    let (via, id) = speaker.split_once(':').unwrap_or(("", ""));
+    let owner = cfg.telegram.agent.owners.iter().find(|o| match via {
+        "telegram" => id.parse::<i64>().is_ok_and(|c| c != 0 && c == o.telegram),
+        "slack" => !o.slack.is_empty() && o.slack == id,
+        _ => false,
+    });
+    let place = match via {
+        "telegram" => "Telegram".to_string(),
+        "slack" => match crate::slack::thread_from_assistant_key(task_key) {
+            Some(_) => format!(
+                "a Slack thread in channel {}",
+                crate::slack::channel_from_assistant_key(task_key).unwrap_or_default()
+            ),
+            None => "a Slack DM".to_string(),
+        },
+        _ => return String::new(),
+    };
+    let who = match owner {
+        Some(o) => format!("{} (owner)", o.name),
+        None => format!(
+            "an allowed {} user ({id}) not listed as an owner",
+            if via == "slack" { "Slack" } else { "Telegram" }
+        ),
+    };
+    format!("## Who you are talking to\n{who}, on {place}.\n")
+}
+
+/// Who wrote, memory, shared brain, then live status. All belong after
+/// `VARIABLE_MARKER`.
+pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     let cfg = shared.config.read().unwrap().clone();
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
     let mut out = String::new();
+    if let Ok(Some(speaker)) = shared.db.meta_get(&speaker_key(task_key)) {
+        out.push_str(&speaker_block(&cfg, &speaker, task_key));
+    }
     let mem = memory::inject_block(&cfg);
     if !mem.is_empty() {
         out.push_str(&mem);
         if !out.ends_with('\n') {
             out.push('\n');
         }
+    }
+    let brain = brain::context_block(&cfg);
+    if !brain.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&brain);
+        out.push('\n');
     }
     let live = status::live_block(shared);
     if !live.is_empty() {
@@ -202,6 +270,13 @@ pub fn on_notify_tick(shared: &Shared) {
     if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
         let _ = memory::settle(&cfg, &shared.db);
     }
+    brain::maybe_sync(&cfg, false);
+}
+
+/// A chat turn starts a fresh CLI session: pull the shared brain in the
+/// background (this turn reads the copy already there).
+pub fn on_session_start(cfg: &Config) {
+    brain::maybe_sync(cfg, true);
 }
 
 pub fn note_queued(shared: &Shared, key: &str) {
@@ -241,6 +316,7 @@ pub fn extra_commands(text: &str) -> Vec<String> {
                 | "/whoami"
                 | "/note"
                 | "/soul"
+                | "/brain"
         ) && !out.iter().any(|c| c == cmd)
         {
             out.push(cmd.to_string());
@@ -385,6 +461,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
             ))
         }
         "/soul" => Some(soul_command(chat, &cfg, parts.collect())),
+        "/brain" => Some(brain_command(chat, &cfg, parts.collect())),
         _ => None,
     }
 }
@@ -424,6 +501,48 @@ fn soul_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
             )]
         }
         Err(e) => one(chat, e.to_string()),
+    }
+}
+
+/// `/brain` status, `/brain pull` (background), `/brain note <file.md> <text>`
+/// (Confirm, then one commit pushed).
+fn brain_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
+    match args.as_slice() {
+        [] => one(chat, brain::status_text(cfg)),
+        ["pull"] => {
+            if !cfg.telegram.agent.shared_brain.enabled() {
+                return one(chat, brain::status_text(cfg));
+            }
+            let text = if brain::pull_now(cfg) {
+                "pulling the shared brain in the background; /brain shows the result"
+            } else {
+                "a shared brain pull is already running; /brain shows the result"
+            };
+            one(chat, text.into())
+        }
+        ["note", file, rest @ ..] => {
+            if !cfg.telegram.agent.shared_brain.enabled() {
+                return one(chat, brain::status_text(cfg));
+            }
+            if !brain::note_file_ok(file) {
+                return one(chat, "usage: /brain note <file.md> <text>".into());
+            }
+            match memory::accept_text(&rest.join(" ")) {
+                Ok(clean) => vec![crate::telegram::confirm_agent(
+                    chat,
+                    AgentAction::BrainNote {
+                        file: file.to_string(),
+                        text: clean.clone(),
+                    },
+                    &format!(
+                        "Write to the shared brain and push?\n{file}: {clean}\n({})",
+                        brain::display_source(&cfg.telegram.agent.shared_brain.source)
+                    ),
+                )],
+                Err(e) => one(chat, e.to_string()),
+            }
+        }
+        _ => one(chat, "usage: /brain [pull | note <file.md> <text>]".into()),
     }
 }
 
@@ -517,6 +636,9 @@ pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgo
         AgentAction::Soul { text, replace } => {
             memory::edit_soul(&cfg, &text, replace).unwrap_or_else(|e| e)
         }
+        AgentAction::BrainNote { file, text } => {
+            brain::note(&cfg, &file, &text).unwrap_or_else(|e| e)
+        }
     };
     Outgoing {
         chat_id: chat,
@@ -540,6 +662,7 @@ pub fn help_extra() -> &'static str {
 • /memory · /remember <text> · /forget <n> (Confirm)\n\
 • /note <topic> <text> — details in memory/<topic>.md\n\
 • /soul — persona; /soul add <line> · /soul set <text> (Confirm)\n\
+• /brain — shared brain; /brain pull · /brain note <file.md> <text> (Confirm, pushes)\n\
 • /hosts (/hub, /swarm) — workers and queue, no LLM turn\n\
 • /label <repo> <issue> <label> — hub intake label (Confirm)"
 }

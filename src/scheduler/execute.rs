@@ -725,9 +725,13 @@ pub(super) async fn run_claimed_with_proof_timings(
             let _ = shared.db.record_lessons_injected(run_id, &ids);
         }
     }
+    if assistant && !resume_delta {
+        // #381: a fresh chat session pulls the shared brain (background).
+        crate::tgagent::on_session_start(&cfg);
+    }
     // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
     if assistant && cfg.telegram.agent.enabled {
-        let tail = crate::tgagent::variable_tail(&shared);
+        let tail = crate::tgagent::variable_tail(&shared, &key);
         if !tail.is_empty() {
             if resume_delta {
                 if !rendered.ends_with('\n') {

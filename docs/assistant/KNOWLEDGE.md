@@ -50,6 +50,10 @@ these files.
   GitHub issues and pull requests to workers as **lanes** (coding, proof
   `ios`/`android`, research, review) by labels; workers run them as tasks and
   report back. Hub commands read `hub.toml`.
+- This chat assistant is one assistant in Telegram (private chats and
+  topics) and Slack (DMs and channel @mention threads, one session per
+  thread). Tasks you start after the owner confirms report back to the same
+  chat or thread when they finish, fail or need attention.
 - Intake: GitHub label poller, `atr add`, HTTP `POST /tasks`, MCP, Telegram
   `/add` `/code` `/test`. `atr pause` / `atr resume` stop and start the
   pollers (`intake=paused` in `atr status`).
