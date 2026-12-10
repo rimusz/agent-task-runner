@@ -2081,6 +2081,7 @@ cli = "/bin/true"
                 max_parallel: 1,
                 lessons: None,
                 notify_agent: String::new(),
+                owner: String::new(),
                 shorthand: false,
             });
         let cfg = e.shared.config.read().unwrap().clone();
