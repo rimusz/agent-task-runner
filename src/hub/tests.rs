@@ -242,6 +242,13 @@ fn view_reads_status_lock_window_and_running_proofs() {
         view_for(&w, Some(&status(&["nixer-app-9"], vec![])), &[], noon).avail,
         Avail::CodingBusy
     );
+    // A chat assistant turn alone does not make the worker busy (#400).
+    let mut chat = status(
+        &["tg42", "sl_C1_t1-2"],
+        vec![task("tg42", 0, "running", "")],
+    );
+    chat["providers"] = json!([{"name": "claude", "inflight": 0}]);
+    assert_eq!(view_for(&w, Some(&chat), &[], noon).avail, Avail::Free);
     // Daytime-only outside its window.
     let day = worker("rhost", "daytime_only = true");
     assert_eq!(

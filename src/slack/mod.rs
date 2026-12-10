@@ -455,6 +455,10 @@ fn mention_channel_ok(cfg: &SlackConfig, channel: &str, channel_type: &str) -> b
     if channel.starts_with('D') {
         return false;
     }
+    // Team channels are opt-in, one by one (#400).
+    if !cfg.mention_channels.iter().any(|c| c == channel) {
+        return false;
+    }
     match channel_type {
         "channel" | "group" => return true,
         "" => {}

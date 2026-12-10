@@ -5,6 +5,7 @@ pub mod command_table;
 mod commands;
 mod confirm;
 pub mod diag;
+pub mod features;
 mod format;
 mod hub_cmds;
 pub mod knowledge;

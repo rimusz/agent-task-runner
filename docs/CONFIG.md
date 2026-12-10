@@ -556,6 +556,10 @@ events = ["failed", "needs_attention", "stalled"]
 # keeps the normal "thinking" message. Private-chat forum topics need no config:
 # each topic (`message_thread_id`) gets its own assistant session `tg<chat>_t<id>`.
 # stream_drafts = true
+# Default false (#400). true: a task started from a chat (/add, /code, /test)
+# reports failed / needs_attention and a check-only result back to that chat
+# or Slack thread. Off: alerts work exactly as before.
+# report_back = true
 # Plain-dir ops workspace for `/add host` (created if missing). Not a git
 # worktree; separate from repo worktrees and the assistant throwaway repo.
 # `mini_dir` is still accepted as a deprecated alias; host_dir wins if both set.
@@ -945,7 +949,7 @@ After `ok`, check in Slack itself: a DM from an allow-listed user gets a reply, 
 
 Behaviour:
 - **Same agent:** Slack DMs talk to the same `[telegram.agent]` / `[telegram.assistant]` persona, host-local memory (`MEMORY.md`, `log/`), and `context_files` (session key `sl_<channel>`).
-- **Channel @mentions and threads (#400):** an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply, and a failure or needs-attention line, go back into that thread; from a DM they go back to the DM. A check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there too.
+- **Channel @mentions and threads (#400):** only in the channels listed in `[slack] mention_channels = ["C0123…"]` (default empty: no channel; team channels are opt-in one by one), an allow-listed user who @mentions the bot in a channel (the bot must be in it) starts or continues a session for that thread: key `sl_<channel>_t<thread ts>` (`.` written as `-`), one per thread, and every reply, Confirm card and diagnosis line goes into the thread. A mention inside a thread continues that thread's session; a plain channel message without a mention is ignored, and so is a mention in a group DM (`mpim`) or a DM. Confirm buttons work in the thread (still allow-listed users only). A provider pin set in a thread (`/assistant <name>`, the picker) applies to that thread only. A task started from a thread (`/add`, `/code`, `/test` after Confirm) stores `output_spec = "<channel>/<thread ts>"`, so its reply goes back into that thread (from a DM, to the DM). With `[telegram] report_back = true` (default off) a failure or needs-attention line goes there too, and a check-only task started from chat (`/test <repo> <prompt>`, `/add --check-only`) answers there as well. All chat features are optional: [OPTIONAL-FEATURES.md](OPTIONAL-FEATURES.md).
 - **One person across Telegram and Slack (#400):** list the owner once with both ids, and the assistant knows who it is talking to wherever they write (`## Who you are talking to` in each turn; same persona, memory and shared brain; separate sessions per chat and thread):
   ```toml
   [[telegram.agent.owner]]

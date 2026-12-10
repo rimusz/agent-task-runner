@@ -562,12 +562,15 @@ pub fn view_for(
         (live == Some(false)).then_some(LaneGap::NotReported)
     };
     let lane_gap = [gap("ios"), gap("android")];
+    // Chat assistant turns (`tg…`, `sl_…`) are not work: they never make a
+    // worker busy for hub lanes (#400).
     let mut running: Vec<String> = st
         .get("running")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|k| k.as_str().map(String::from))
+                .filter(|k| !crate::telegram::is_assistant_key(k))
                 .collect()
         })
         .unwrap_or_default();
@@ -575,7 +578,7 @@ pub fn view_for(
         for t in tasks {
             if t.get("status").and_then(|s| s.as_str()) == Some("running") {
                 if let Some(k) = t.get("key").and_then(|k| k.as_str()) {
-                    if !running.iter().any(|r| r == k) {
+                    if !crate::telegram::is_assistant_key(k) && !running.iter().any(|r| r == k) {
                         running.push(k.to_string());
                     }
                 }
