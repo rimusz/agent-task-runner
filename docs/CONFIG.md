@@ -17,6 +17,24 @@ config (`[hub_report]`, `[shared_config] hub_url`, `[dashboard] worker_page`).
 `atr init` writes this file (or merges missing keys). Reload a running daemon
 with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
+### Upgrading: app-specific values are config keys
+
+Values that older releases had built in are config keys now, with neutral
+defaults. If you relied on the built-in proof scope repo, notify agent, review
+status prefix or protected branch, set these before you upgrade:
+
+| Key | Default now | What it does |
+|---|---|---|
+| `[proof] app_repos` | `[]` (none) | repos whose proof lanes get the Dev Client loop-flow scope and the standing approval note |
+| `[proof] standing_approval` | `""` | text added to the pre-authorized block of a proof lane on such a repo |
+| `[proof] scope_file` | `""` (built-in example) | proof scope map for a repo without its own `.atr/proof-scope.toml` / `qa/e2e/proof-scope.toml` |
+| `[hub] notify_agent` | `""` (no end-wake) | the agent that gets the hub's end-wake |
+| `[hub] review_status_prefix` | `"atr"` | review lane statuses `<prefix>/review-cli`, `<prefix>/review-agy` |
+| `[telegram.deny] protected_branches` | `[]` | branches besides `main` and `develop` that `git branch -D` refuses |
+
+`atr doctor` warns when proof lanes are set up without `[proof] app_repos`,
+when `[proof] scope_file` is missing, and when a hub has no notify agent.
+
 ### Service stderr file
 
 On macOS the LaunchAgent sends the service's stderr to
