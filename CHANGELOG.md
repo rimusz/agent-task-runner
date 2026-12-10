@@ -5,6 +5,7 @@
 ### Changed
 
 - Choose models from the chat (#402), behind `[telegram] model_commands` (default off): `/model` shows the chat's provider/model, the task default and every provider with its model and state; `/model <provider> [model]` sets the chat's own provider and model for this chat (a Slack thread: that thread), persisted, from the next turn (a different model starts a fresh session with a short summary); `/model reset` goes back to the default order. `/task_model <provider> [model]` sets the default for tasks the chat starts, `/task_model reset` clears it. Both are soft: the provider is preferred, the model applies while the run is on it, and a limited or cooling provider still falls back (the reply warns when it is limited now). `/add --prefer <model>` (with `--provider`) is the soft per-task model; `--model` stays the strict pin. Unknown, disabled or CLI-less choices are refused with the list. Started tasks say `on <provider>/<model>`.
+- Hub dashboard: the Work box keeps one height (#403). A long tab (200 failed tasks in 30 days) no longer pushes the rest of the page down: the box is about two thirds of the window high (at least 320 px; taller on a phone, where the tabs and filters wrap), the tabs and filters stay at its top, the rows scroll inside it under a sticky header row, and a wide table scrolls sideways only inside the box. The 10 s refresh keeps the place in the list; another tab or filter starts at the top. A headless Chrome test checks this at 360 and 1280 px.
 
 ## v0.1.82 (2026-12-10)
 
