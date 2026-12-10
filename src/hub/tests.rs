@@ -797,6 +797,7 @@ impl StatusApi for MockStatus {
 #[derive(Default)]
 struct MockAct {
     retries: Mutex<Vec<String>>,
+    cancels: Mutex<Vec<String>>,
     wakes: Mutex<Vec<(String, String, bool)>>,
     fail_wake: Mutex<bool>,
 }
@@ -820,6 +821,11 @@ impl Actions for MockAct {
 
     fn now_hm(&self) -> (u32, u32) {
         (12, 0)
+    }
+
+    fn cancel_local(&self, key: &str) -> bool {
+        self.cancels.lock().unwrap().push(key.into());
+        true
     }
 
     /// Thursday noon UTC: a weekday, like `now_hm`.
@@ -4711,4 +4717,70 @@ fn a_requested_move_waits_for_a_busy_peer_instead_of_failing() {
         "{}",
         l.detail
     );
+}
+
+/// `/drain m1 --cancel` before m1 started the lane, while the only other
+/// worker is busy: the move waits, and when m1 then shows the run, the hub
+/// asks m1 to stop it (on its report replies) and still moves the lane once
+/// a worker is free. The hub's own worker cancels such a run in place.
+#[test]
+fn a_run_that_starts_on_a_drained_worker_while_the_move_waits_is_stopped() {
+    for drained in ["m1", "mhost"] {
+        let other = if drained == "m1" { "mhost" } else { "m1" };
+        let mut r = rig("");
+        let busy = || {
+            Some(status(
+                &["nixer-app-99"],
+                vec![task("nixer-app-99", 99, "running", "")],
+            ))
+        };
+        // The other worker is busy at intake, so the coding lane goes to `drained`.
+        r.st.set(other, busy());
+        r.gh.issue(REPO, 45, &["atr:code"]);
+        r.hub().intake_tick().unwrap();
+        let lane = |r: &Rig| r.lanes(45).remove(0);
+        assert_eq!(lane(&r).worker, drained);
+        assert!(lane(&r).task_key.is_empty());
+        hold(&mut r, drained);
+        assert_eq!(r.db.hub_mark_reassign_worker(drained).unwrap(), 1);
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(
+            (lane(&r).worker.as_str(), lane(&r).state.as_str()),
+            (drained, "assigned")
+        );
+        // The drained worker picked up its hand-over label meanwhile.
+        r.st.set(
+            drained,
+            Some(status(
+                &["nixer-app-45"],
+                vec![task("nixer-app-45", 45, "running", "")],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        let l = lane(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str(), l.task_key.as_str()),
+            (drained, "assigned", "nixer-app-45")
+        );
+        if drained == "m1" {
+            assert_eq!(
+                crate::hub_report::pending_worker_cancels(&r.db, "m1"),
+                vec!["nixer-app-45"]
+            );
+        } else {
+            assert_eq!(
+                r.act.cancels.lock().unwrap().as_slice(),
+                ["nixer-app-45".to_string()]
+            );
+        }
+        r.st.set(other, Some(status(&[], vec![])));
+        r.hub().outcome_tick().unwrap();
+        let l = lane(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str()),
+            (other, "assigned"),
+            "{}",
+            l.detail
+        );
+    }
 }

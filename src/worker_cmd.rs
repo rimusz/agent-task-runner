@@ -472,10 +472,11 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
     for r in rows {
         let g = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let b = |k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-        let drain = if b("drain") {
+        // `drain` is `drain || hold`; a hold stays until an undrain.
+        let drain = if b("hold") {
+            " [draining, hold]"
+        } else if b("drain") {
             " [draining]"
-        } else if b("hold") {
-            " [hold]"
         } else {
             ""
         };
@@ -612,6 +613,32 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("drain"), "{text}");
         assert!(set_drain(&p, "nope", true).is_err());
+    }
+
+    #[test]
+    fn list_text_says_hold_apart_from_a_plain_drain() {
+        let cfg = crate::config::parse_config_toml(BASE).unwrap();
+        let row = |name: &str, drain: bool, hold: bool| serde_json::json!({"name": name, "enabled": true, "drain": drain, "hold": hold});
+        let text = list_text(
+            &cfg,
+            &[
+                row("a", true, true),
+                row("b", true, false),
+                row("c", false, false),
+            ],
+        );
+        let line = |n: &str| {
+            text.lines()
+                .find(|l| l.contains(&format!("{n} ")) || l.ends_with(n))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(line("a").contains("[draining, hold]"), "{text}");
+        assert!(
+            line("b").contains("[draining]") && !line("b").contains("hold"),
+            "{text}"
+        );
+        assert!(!line("c").contains("draining"), "{text}");
     }
 
     #[test]

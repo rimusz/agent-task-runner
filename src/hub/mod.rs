@@ -163,6 +163,9 @@ pub trait Actions {
     fn now(&self) -> jiff::Timestamp {
         jiff::Timestamp::now()
     }
+    /// Stop a task on this (the hub's own) worker for `/drain --cancel`.
+    /// True when nothing is left to do.
+    fn cancel_local(&self, key: &str) -> bool;
 }
 
 pub struct Env<'a> {
@@ -2053,6 +2056,7 @@ impl Hub<'_> {
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
+                self.stop_drained_run(&lane, &o);
                 match self.ack_deadline(&lane, &o) {
                     Some((FailKind::AckTimeout, why)) => {
                         // Before a move: the worker may already hold this
@@ -2176,6 +2180,38 @@ impl Hub<'_> {
             &lane.detail,
         );
         Ok(())
+    }
+
+    /// `/drain <worker> --cancel` marked this lane for a move. A run of it on
+    /// that held worker, also one that started after the command (the move
+    /// may wait for a free worker), is stopped: the hub's own worker cancels
+    /// it now, a remote one gets it on its report replies until it acks.
+    fn stop_drained_run(&self, lane: &HubLane, o: &LaneOutcome) {
+        if lane.detail != crate::db::HUB_REASSIGN_MARK
+            || lane.task_key.is_empty()
+            || !matches!(o, LaneOutcome::Pending)
+        {
+            return;
+        }
+        let Some(w) = self
+            .cfg
+            .workers
+            .iter()
+            .find(|w| w.name == lane.worker && w.held())
+        else {
+            return;
+        };
+        if w.local {
+            if !self.env.act.cancel_local(&lane.task_key) {
+                tracing::warn!(task = %lane.task_key, "hub: drained run not stopped yet; trying again next pass");
+            }
+        } else {
+            crate::hub_report::queue_worker_cancels(
+                self.db,
+                &w.name,
+                std::slice::from_ref(&lane.task_key),
+            );
+        }
     }
 
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
