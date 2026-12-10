@@ -438,7 +438,7 @@ fn tincan_section_parses_and_fills_default_events() {
 repo_path = "/tmp/repo"
 [notify.tincan]
 enabled = true
-default_agent = "Nixer"
+default_agent = "App-Team"
 [labels.proof]
 notify_agent = "Proofy"
 run_timeout = "3h"
@@ -450,7 +450,7 @@ kind = "claude"
     .unwrap();
     assert!(cfg.notify.tincan.enabled);
     assert_eq!(cfg.notify.tincan.bin, "tincan");
-    assert_eq!(cfg.notify.tincan.default_agent, "nixer");
+    assert_eq!(cfg.notify.tincan.default_agent, "app-team");
     assert_eq!(
         cfg.notify.tincan.events,
         crate::notify::default_tincan_event_names()
@@ -487,7 +487,7 @@ fn tincan_rejects_multi_agent_and_zero_timeout() {
         r#"
 repo_path = "/tmp/repo"
 [notify.tincan]
-default_agent = "nixer,other"
+default_agent = "app-team,other"
 [[provider]]
 name = "claude"
 kind = "claude"
@@ -500,7 +500,7 @@ kind = "claude"
         r#"
 repo_path = "/tmp/repo"
 [labels.proof]
-notify_agent = "-nixer"
+notify_agent = "-app-team"
 [[provider]]
 name = "claude"
 kind = "claude"
@@ -1544,7 +1544,7 @@ stall_resumes = 9
 
         let cfg = cap_cfg(
             r#"
-liveness_paths = ["~/nixer-qa", "  "]
+liveness_paths = ["~/app-qa", "  "]
 [labels.Proof]
 liveness_paths = ["/tmp/proof-qa"]
 [labels.Quiet]
@@ -1558,7 +1558,7 @@ liveness_paths = []
         );
 
         let unlabelled = cfg.liveness_paths_for(&cap_task("", "claude"));
-        assert_eq!(unlabelled, vec![expand_path("~/nixer-qa")]);
+        assert_eq!(unlabelled, vec![expand_path("~/app-qa")]);
 
         let from_label = cfg.liveness_paths_for(&cap_task("for:atr,proof", "claude"));
         assert_eq!(from_label, vec![PathBuf::from("/tmp/proof-qa")]);
@@ -1734,4 +1734,47 @@ fn telegram_alerts_mode_parses_all_and_failures() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("unknown telegram.alerts value"), "{err}");
+}
+
+#[test]
+fn proof_section_names_app_repos_by_their_last_part() {
+    let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+    let none = parse_config_toml(base).unwrap();
+    assert!(none.proof.app_repos.is_empty());
+    assert!(!none.proof.is_app_repo("acme/app-repo"));
+    assert!(none.proof.scope_file.is_none());
+    let cfg = parse_config_toml(&format!(
+        "{base}[proof]\napp_repos = [\"Acme/App-Repo\", \" \", \"~/src/other-app/\"]\nstanding_approval = \"  ok to run  \"\nscope_file = \"/tmp/scope.toml\"\n"
+    ))
+    .unwrap();
+    assert_eq!(cfg.proof.app_repos, ["app-repo", "other-app"]);
+    assert!(cfg.proof.is_app_repo("/home/user/src/app-repo"));
+    assert!(cfg.proof.is_app_repo("example/OTHER-APP"));
+    assert!(!cfg.proof.is_app_repo("example/app-repo-ios"));
+    assert_eq!(cfg.proof.standing_approval, "ok to run");
+    assert_eq!(
+        cfg.proof.scope_file.as_deref(),
+        Some(Path::new("/tmp/scope.toml"))
+    );
+}
+
+#[test]
+fn hub_review_status_prefix_and_deny_branches_are_checked() {
+    let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+    let cfg = parse_config_toml(&format!(
+        "{base}[hub]\nreview_status_prefix = \"team-a\"\n[telegram.deny]\nprotected_branches = [\"release/x\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(cfg.hub.review_status_prefix, "team-a");
+    assert_eq!(cfg.telegram.deny.protected_branches, ["release/x"]);
+    let err = parse_config_toml(&format!("{base}[hub]\nreview_status_prefix = \"a/b\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("review_status_prefix"), "{err}");
+    let err = parse_config_toml(&format!(
+        "{base}[telegram.deny]\nprotected_branches = [\"x;rm\"]\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("protected_branches"), "{err}");
 }

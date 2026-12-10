@@ -38,7 +38,7 @@ fn android(r: &Rig, n: i64) -> HubLane {
 
 /// mhost runs its ios lane; m1 shows `m1_tasks` for the android lane.
 fn set_m1(r: &Rig, n: i64, m1_tasks: Vec<Value>) {
-    let ios = format!("nixer-app-{n}-ios");
+    let ios = format!("app-repo-{n}-ios");
     r.st.set(
         "mhost",
         Some(status(&[&ios], vec![task(&ios, n, "running", "")])),
@@ -64,7 +64,7 @@ fn a_unacked_lane_never_started_is_reassigned_and_the_log_says_why() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-501-ios", 501, "waiting", "success")],
+            vec![task("app-repo-501-ios", 501, "waiting", "success")],
         )),
     );
     backdate(&r, 501, "android", 400);
@@ -90,13 +90,7 @@ fn b_started_then_failed_after_the_assignment_is_not_reassigned() {
     set_m1(
         &r,
         502,
-        vec![task_at(
-            "nixer-app-502-android",
-            502,
-            "failed",
-            "failed",
-            30,
-        )],
+        vec![task_at("app-repo-502-android", 502, "failed", "failed", 30)],
     );
     r.hub().outcome_tick().unwrap();
     let a = android(&r, 502);
@@ -117,7 +111,7 @@ fn c_finished_after_the_assignment_is_not_reassigned() {
     set_m1(
         &r,
         503,
-        vec![task_at("nixer-app-503-android", 503, "done", "success", 30)],
+        vec![task_at("app-repo-503-android", 503, "done", "success", 30)],
     );
     r.hub().outcome_tick().unwrap();
     let a = android(&r, 503);
@@ -132,7 +126,7 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
     two_lane_issue(&r, 504);
     // m1 failed this task 10 minutes ago; the lane was assigned after that.
     backdate(&r, 504, "android", 60);
-    let mut failed = task_at("nixer-app-504-android", 504, "failed", "failed", 600);
+    let mut failed = task_at("app-repo-504-android", 504, "failed", "failed", 600);
     failed["why"] = json!("agy quota");
     set_m1(&r, 504, vec![failed]);
     // Inside the ack window the worker may still run it again: no decision.
@@ -148,12 +142,12 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
         ("m1", "failed", 0),
         "never moved to another host"
     );
-    assert_eq!(a.task_key, "nixer-app-504-android");
+    assert_eq!(a.task_key, "app-repo-504-android");
     assert!(
         a.detail.starts_with(
-            "not run in this cycle: m1 ran nixer-app-504-android before this assignment"
+            "not run in this cycle: m1 ran app-repo-504-android before this assignment"
         ) && a.detail.contains("it ended without a pass: agy quota")
-            && a.detail.contains("`atr retry nixer-app-504-android` on m1"),
+            && a.detail.contains("`atr retry app-repo-504-android` on m1"),
         "{}",
         a.detail
     );
@@ -179,7 +173,7 @@ fn d_assignment_after_a_prior_failure_ends_with_that_failure_on_the_same_worker(
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-504-ios", 504, "waiting", "success")],
+            vec![task("app-repo-504-ios", 504, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -204,13 +198,7 @@ fn d_assignment_after_a_prior_pass_ends_failed_not_passed() {
     set_m1(
         &r,
         505,
-        vec![task_at(
-            "nixer-app-505-android",
-            505,
-            "done",
-            "success",
-            600,
-        )],
+        vec![task_at("app-repo-505-android", 505, "done", "success", 600)],
     );
     r.hub().outcome_tick().unwrap();
     let a = android(&r, 505);
@@ -220,7 +208,7 @@ fn d_assignment_after_a_prior_pass_ends_failed_not_passed() {
     );
     assert!(
         a.detail
-            .starts_with("not run in this cycle: m1 ran nixer-app-505-android")
+            .starts_with("not run in this cycle: m1 ran app-repo-505-android")
             && a.detail.contains("it passed"),
         "{}",
         a.detail
@@ -241,7 +229,7 @@ fn a_task_queued_before_the_assignment_holds_the_lane_until_it_runs() {
     set_m1(
         &r,
         506,
-        vec![task_at("nixer-app-506-android", 506, "queued", "", 600)],
+        vec![task_at("app-repo-506-android", 506, "queued", "", 600)],
     );
     for _ in 0..2 {
         r.hub().outcome_tick().unwrap();
@@ -262,14 +250,14 @@ fn a_task_queued_before_the_assignment_holds_the_lane_until_it_runs() {
     set_m1(
         &r,
         506,
-        vec![task_at("nixer-app-506-android", 506, "running", "", 5)],
+        vec![task_at("app-repo-506-android", 506, "running", "", 5)],
     );
     r.hub().outcome_tick().unwrap();
-    assert_eq!(android(&r, 506).task_key, "nixer-app-506-android");
+    assert_eq!(android(&r, 506).task_key, "app-repo-506-android");
     set_m1(
         &r,
         506,
-        vec![task_at("nixer-app-506-android", 506, "done", "success", 1)],
+        vec![task_at("app-repo-506-android", 506, "done", "success", 1)],
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(android(&r, 506).state, "passed");
@@ -285,7 +273,7 @@ fn a_run_started_before_the_assignment_never_passes_the_lane() {
     r.cfg.repos[0].notify_agent = "operator".into();
     two_lane_issue(&r, 507);
     let running = |updated_ago: i64| {
-        let mut t = task_at("nixer-app-507-android", 507, "running", "", 600);
+        let mut t = task_at("app-repo-507-android", 507, "running", "", 600);
         t["updated"] = json!(crate::rfc3339::millis(
             jiff::Timestamp::now()
                 .checked_sub(jiff::SignedDuration::from_secs(updated_ago))
@@ -312,7 +300,7 @@ fn a_run_started_before_the_assignment_never_passes_the_lane() {
     assert!(r.act.wakes.lock().unwrap().is_empty());
     assert!(!r.gh.labels(507).contains(&"atr:mhost:android".to_string()));
     // The old run passes now; its finish is after the assignment.
-    let mut done = task_at("nixer-app-507-android", 507, "done", "success", 2);
+    let mut done = task_at("app-repo-507-android", 507, "done", "success", 2);
     done["run_started_at"] = running(10)["run_started_at"].clone();
     set_m1(&r, 507, vec![done]);
     r.hub().outcome_tick().unwrap();
@@ -334,7 +322,7 @@ fn prior_needs_attention_and_cancelled_end_it_and_a_pending_retry_holds_it() {
         let r = rig("");
         two_lane_issue(&r, n);
         backdate(&r, n, "android", 400);
-        let mut t = task_at(&format!("nixer-app-{n}-android"), n, st, "", 600);
+        let mut t = task_at(&format!("app-repo-{n}-android"), n, st, "", 600);
         t["why"] = json!("tests edited");
         set_m1(&r, n, vec![t]);
         r.hub().outcome_tick().unwrap();
@@ -353,7 +341,7 @@ fn prior_needs_attention_and_cancelled_end_it_and_a_pending_retry_holds_it() {
     let r = rig("");
     two_lane_issue(&r, 510);
     backdate(&r, 510, "android", 400);
-    let mut t = task_at("nixer-app-510-android", 510, "failed", "failed", 600);
+    let mut t = task_at("app-repo-510-android", 510, "failed", "failed", 600);
     t["retry_next_at"] = json!("2099-01-01T00:00:00Z");
     set_m1(&r, 510, vec![t]);
     r.hub().outcome_tick().unwrap();
@@ -369,7 +357,7 @@ fn a_worker_without_run_start_times_is_read_as_before() {
     let r = rig("");
     two_lane_issue(&r, 511);
     backdate(&r, 511, "android", 400);
-    let mut t = task_at("nixer-app-511-android", 511, "done", "success", 30);
+    let mut t = task_at("app-repo-511-android", 511, "done", "success", 30);
     t.as_object_mut().unwrap().remove("run_started_at");
     set_m1(&r, 511, vec![t]);
     r.hub().outcome_tick().unwrap();
