@@ -67,10 +67,10 @@ impl HistoryCache {
     }
 }
 
-/// What the usage section covers (#338): `?period=` on `/hub.json`: `24h`,
-/// `7d`, `30d`, or `custom` with `from` and `to`. `month` was a choice until
-/// the picker lost it and is read as `30d`, so an old page or a bookmark still
-/// gets an answer.
+/// What the usage section covers (#338): `?period=` on `/hub.json`, one of
+/// the shared choices ([`crate::period::CHOICES`]: `24h`, `7d`, `30d`, or
+/// `custom` with `from` and `to`). Old words are read as their shared choice
+/// (`month` as `30d`), so an old page or a bookmark still gets an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Range {
     /// The last N hours, one bucket per UTC hour, read live from the workers.
@@ -107,21 +107,24 @@ impl Range {
                 _ => {}
             }
         }
-        let period = period.unwrap_or_else(|| "24h".to_string());
-        if period == "24h" {
-            return Ok(Range::Hours(HOURS));
-        }
+        use crate::period::Choice;
+        let choice = match period.as_deref() {
+            None => crate::period::DEFAULT,
+            Some(p) => Choice::parse(p).ok_or_else(|| {
+                anyhow::anyhow!("unknown period {p:?} ({})", crate::period::tokens_line())
+            })?,
+        };
         let utc = crate::tz::DisplayTz::parse("UTC")?;
         let today = crate::usage::parse_ymd(&utc.day(now))?;
-        let (p, word) = match period.as_str() {
-            "7d" | "30d" => (crate::usage::parse_period(&period)?, period.clone()),
-            "month" => (crate::usage::parse_period("30d")?, "30d".to_string()),
-            "custom" => {
-                let p = crate::usage::resolve(None, 0, from.as_deref(), to.as_deref())?;
-                (p, "custom".to_string())
+        let p = match choice {
+            Choice::Hours24 => return Ok(Range::Hours(HOURS)),
+            Choice::Custom if from.is_none() && to.is_none() => {
+                anyhow::bail!("custom needs a from and a to date")
             }
-            other => anyhow::bail!("unknown period {other:?} (24h, 7d, 30d or custom)"),
+            Choice::Custom => crate::usage::resolve(None, None, from.as_deref(), to.as_deref())?,
+            fixed => crate::usage::Period::from_choice(fixed).expect("a fixed window"),
         };
+        let word = choice.token().to_string();
         let (from, to) = p.range(&utc, now)?;
         let to = to.min(today);
         if from > to {
@@ -182,10 +185,12 @@ impl Range {
     /// What the section heading says: "last 7 days", "1 to 14 Nov 2026".
     pub fn label(&self) -> String {
         match self {
+            Range::Hours(24) => crate::period::Choice::Hours24.phrase().into(),
             Range::Hours(h) => format!("last {h} hours"),
             Range::Days { period, from, to } => match period.as_str() {
-                "7d" => "last 7 days".into(),
-                "30d" => "last 30 days".into(),
+                "7d" | "30d" => crate::period::Choice::parse(period)
+                    .map(|c| c.phrase().to_string())
+                    .unwrap_or_default(),
                 _ if from == to => format!("{from}"),
                 _ => format!("{from} to {to}"),
             },

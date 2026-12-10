@@ -61,7 +61,7 @@ Operators with a shell use the CLI; it shares the same code paths. `atr pause`/`
 | Telegram | CLI | HTTP (bearer token) |
 |---|---|---|
 | `/status` (today, UTC; `done\|failed\|running\|waiting\|idle\|all` are all-time) `[repo]` | `atr status [--done/--failed/--running/--waiting/--all] [--repo R]` | `GET /status` |
-| `/tasks [today\|7d\|failed\|all\|repo]` | `atr tasks [--repo R]` | `GET /dashboard.json` |
+| `/tasks [24h\|7d\|30d\|failed\|all\|repo]` | `atr tasks [--repo R]` | `GET /dashboard.json` |
 | `/task <key>` | `atr tasks <key>` | `GET /tasks/<key>` |
 | `/add [repo or host] [--provider P] [--model M] [--agent A] [--labels a,b] [--check-only] <prompt>` | `atr add [--repo R] [--provider P] [--model M] [--labels a,b] [--check-only] [--loop-flows customer.smoke,provider.smoke] [--pr N] [--branch B [--base main]] <prompt>` | `POST /tasks` |
 | `/assistant [provider]` | none (per-chat default) | none |
@@ -74,7 +74,7 @@ Operators with a shell use the CLI; it shares the same code paths. `atr pause`/`
 | `/config set <key> <value>` | `atr config set <key> <value>` | none |
 | `/providers …`, `/enable`, `/disable` | `atr providers [add\|enable\|disable\|move\|model]` | none |
 | `/repos` | `atr repos list` | none |
-| `/usage [period] [repo]` | `atr usage [--period P] [--repo R]` | none |
+| `/usage [24h\|7d\|30d\|<from> <to>] [repo]` | `atr usage [--period 24h\|7d\|30d] [--from D --to D] [--repo R]` | none |
 | `/shadow` | `atr shadow report` | none |
 | `/doctor` | `atr doctor` (plus queue checks: stuck runs, retries exhausted, provider cooldown, disk) | none |
 | `/tokens` | `atr github token list` | none |

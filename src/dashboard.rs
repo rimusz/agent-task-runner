@@ -222,7 +222,7 @@ pub async fn json(shared: std::sync::Arc<Shared>, query: Option<&str>, local: bo
 }
 
 pub fn snapshot(shared: &Shared) -> Value {
-    snapshot_period(shared, &crate::usage::Period::Today, None)
+    snapshot_period(shared, &crate::usage::default_period(), None)
 }
 
 pub fn snapshot_period(
@@ -473,16 +473,33 @@ pub fn snapshot_period(
         })
         .collect();
 
-    let today_day = tz.today();
-    let day_start = start_of_local_day(tz, now);
-    let usage_today: Vec<crate::db::UsageDay> = shared
+    // The "Last 24 hours" card (#390: the shared default window, rolling;
+    // it was the calendar day). The JSON keys keep their old names.
+    let window = crate::period::DEFAULT;
+    let since = window.since(now).unwrap_or(now);
+    let window_start = crate::rfc3339::millis(since);
+    let mut usage_today: Vec<crate::db::UsageDay> = Vec::new();
+    for row in shared
         .db
-        .usage_by_day_tz(1, tz)
+        .usage_by_day_range_since(&tz.day(since), &tz.day(now), tz, None, Some(since))
         .unwrap_or_default()
-        .into_iter()
-        .filter(|row| row.day == today_day)
-        .collect();
-    let run_stats = shared.db.provider_run_stats(&day_start).unwrap_or_default();
+    {
+        match usage_today.iter_mut().find(|u| u.provider == row.provider) {
+            Some(u) => {
+                u.input += row.input;
+                u.output += row.output;
+                u.cache_read += row.cache_read;
+                u.cache_write += row.cache_write;
+                u.cost_usd += row.cost_usd;
+                u.runs += row.runs;
+            }
+            None => usage_today.push(row),
+        }
+    }
+    let run_stats = shared
+        .db
+        .provider_run_stats(&window_start)
+        .unwrap_or_default();
     let mut names: Vec<String> = run_stats.iter().map(|s| s.provider.clone()).collect();
     for u in &usage_today {
         if !names.contains(&u.provider) {
@@ -511,7 +528,7 @@ pub fn snapshot_period(
                 .unwrap_or_else(|| "-".into());
             json!({
                 "provider": name,
-                "day": today_day,
+                "day": window.phrase(),
                 "runs": st.runs,
                 "success": st.successes,
                 "cost_usd": st.cost_usd,
@@ -524,6 +541,7 @@ pub fn snapshot_period(
         })
         .collect();
     let stats_today = json!({
+        "window": window.label(),
         "runs": runs_today,
         "success": ok_today,
         "success_rate": (runs_today > 0).then(|| (ok_today as f64 / runs_today as f64 * 100.0).round()),
@@ -712,7 +730,7 @@ pub fn repo_rows(cfg: &Config, config_path: &std::path::Path) -> Vec<Value> {
 }
 
 /// The Telegram assistant as its own read-only block (not a repo): provider,
-/// workspace, chats and runs today, last activity. `null` when disabled.
+/// workspace, chats and runs in the last 24 hours, last activity. `null` when disabled.
 pub fn telegram_assistant(cfg: &Config, db: &crate::db::Db) -> Value {
     if !(cfg.telegram.enabled && cfg.telegram.assistant.enabled) {
         return Value::Null;
@@ -732,7 +750,11 @@ fn telegram_assistant_from(
     }
     let tz = &cfg.display_timezone;
     let now = crate::clock::Clock::system().now();
-    let day_start = start_of_local_day(tz, now);
+    // The shared default window (#390), rolling: the last 24 hours.
+    let day_start = crate::period::DEFAULT
+        .since(now)
+        .map(crate::rfc3339::millis)
+        .unwrap_or_default();
     let tasks: Vec<&crate::db::Task> = tasks
         .iter()
         .filter(|t| crate::telegram::is_assistant_key(&t.key))
@@ -767,6 +789,7 @@ fn telegram_assistant_from(
         "last_provider": last_provider,
         "provider_display": display,
         "workspace": cfg.worktree_root.join("_src").join("assistant").display().to_string(),
+        // In the last 24 hours (#390); the names stay for old readers.
         "chats_today": chats.len(),
         "runs_today": runs_today.len(),
         "chats_total": tasks.len(),
@@ -780,11 +803,12 @@ pub fn telegram_assistant_line(v: &Value) -> Option<String> {
         return None;
     }
     Some(format!(
-        "telegram assistant: provider {}, workspace {}, {} chats / {} runs today, last activity {}",
+        "telegram assistant: provider {}, workspace {}, {} chats / {} runs in the {}, last activity {}",
         v["provider_display"].as_str().unwrap_or("-"),
         v["workspace"].as_str().unwrap_or("-"),
         v["chats_today"].as_u64().unwrap_or(0),
         v["runs_today"].as_u64().unwrap_or(0),
+        crate::period::DEFAULT.phrase(),
         v["last_activity"].as_str().unwrap_or("-"),
     ))
 }
@@ -961,14 +985,6 @@ fn pct_text(p: f64) -> String {
     } else {
         format!("{p:.1}")
     }
-}
-
-fn start_of_local_day(tz: &crate::tz::DisplayTz, now: Timestamp) -> String {
-    let (h, m) = tz.now_local_hm();
-    let start = now
-        - SignedDuration::from_mins(i64::from(h) * 60 + i64::from(m))
-        - SignedDuration::from_secs(i64::from(now.as_second().rem_euclid(60) as u32));
-    crate::rfc3339::millis(start)
 }
 
 pub(crate) fn first_line(body: &str, max: usize) -> String {
@@ -1501,7 +1517,10 @@ kind = "claude"
         assert!(joined.contains("keep this"), "{joined}");
         assert!(!joined.contains("tok-secret"), "{joined}");
         assert!(!serde_json::to_string(&v).unwrap().contains("tok-secret"));
-        assert!(v["savings"]["period"] == "today", "{v}");
+        // The machine page opens on the shared default, the last 24 hours (#390).
+        assert!(v["savings"]["period"] == "24h", "{v}");
+        assert_eq!(v["savings"]["label"], "last 24 hours");
+        assert_eq!(v["stats_today"]["window"], "24 hours");
         assert!(v["savings"]["by_provider"].is_array(), "{v}");
         assert!(v["savings"]["by_day"].is_array(), "{v}");
         assert!(v["savings"]["headline"].is_object(), "{v}");
@@ -1511,7 +1530,7 @@ kind = "claude"
     }
 
     #[test]
-    fn snapshot_savings_month_and_custom() {
+    fn snapshot_savings_thirty_days_and_custom() {
         std::env::set_var("ATR_TEST_DASH_TOKEN", "tok-secret");
         let (shared, _dir) = harness();
         shared
@@ -1536,9 +1555,10 @@ kind = "claude"
                 "2026-10-02T12:00:00Z",
             )
             .unwrap();
-        let month = snapshot_period(&shared, &crate::usage::Period::Month, None);
+        let month = snapshot_period(&shared, &crate::usage::Period::Days(30), None);
         let sav = &month["savings"];
-        assert_eq!(sav["period"], "month");
+        assert_eq!(sav["period"], "30d");
+        assert_eq!(sav["label"], "last 30 days");
         let prov = sav["by_provider"].as_array().unwrap();
         if sav["from"].as_str().unwrap() <= "2026-10-02"
             && sav["to"].as_str().unwrap() >= "2026-10-02"
@@ -1879,7 +1899,10 @@ kind = "claude"
             line.starts_with("telegram assistant: provider first available (grok first)"),
             "{line}"
         );
-        assert!(line.contains("0 chats / 0 runs today"), "{line}");
+        assert!(
+            line.contains("0 chats / 0 runs in the last 24 hours"),
+            "{line}"
+        );
 
         // A provider list shows as `a > b`; once a run exists, the provider
         // actually used leads.

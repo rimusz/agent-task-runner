@@ -538,8 +538,22 @@ impl Db {
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
     ) -> Result<Vec<UsageDay>> {
+        self.usage_by_day_range_since(from_day, to_day, tz, repo_paths, None)
+    }
+
+    /// Same as [`Self::usage_by_day_range_filtered`], and with `since` only
+    /// rows recorded at or after it (a rolling window such as the last 24
+    /// hours, #390).
+    pub fn usage_by_day_range_since(
+        &self,
+        from_day: &str,
+        to_day: &str,
+        tz: &crate::tz::DisplayTz,
+        repo_paths: Option<&[String]>,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<UsageDay>> {
         Ok(self
-            .usage_by_day_range_inner(from_day, to_day, tz, repo_paths)?
+            .usage_by_day_range_inner(from_day, to_day, tz, repo_paths, since)?
             .into_iter()
             .map(|(day, _)| day)
             .collect())
@@ -553,7 +567,7 @@ impl Db {
         to_day: &str,
         tz: &crate::tz::DisplayTz,
     ) -> Result<Vec<(UsageDay, Option<f64>)>> {
-        self.usage_by_day_range_inner(from_day, to_day, tz, None)
+        self.usage_by_day_range_inner(from_day, to_day, tz, None, None)
     }
 
     fn usage_by_day_range_inner(
@@ -562,6 +576,7 @@ impl Db {
         to_day: &str,
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
+        cutoff: Option<Timestamp>,
     ) -> Result<Vec<(UsageDay, Option<f64>)>> {
         let (since, until) = day_range_bounds(from_day, to_day);
         let conn = self.lock();
@@ -603,7 +618,11 @@ impl Db {
                     continue;
                 }
             }
-            let day = crate::tz::DisplayTz::parse_utc(&recorded)
+            let at = crate::tz::DisplayTz::parse_utc(&recorded);
+            if cutoff.is_some_and(|s| at.is_some_and(|t| t < s)) {
+                continue;
+            }
+            let day = at
                 .map(|t| tz.day(t))
                 .unwrap_or_else(|| recorded.chars().take(10).collect());
             if day.as_str() < from_day || day.as_str() > to_day {
@@ -792,12 +811,15 @@ impl Db {
         Ok(acc.into_values().collect())
     }
 
+    /// Per-row usage for `from_day`..=`to_day` in `tz`; with `since`, only
+    /// rows recorded at or after it.
     pub fn usage_detail_range(
         &self,
         from_day: &str,
         to_day: &str,
         tz: &crate::tz::DisplayTz,
         repo_paths: Option<&[String]>,
+        cutoff: Option<Timestamp>,
     ) -> Result<Vec<UsageDetail>> {
         let (since, until) = day_range_bounds(from_day, to_day);
         let conn = self.lock();
@@ -837,7 +859,11 @@ impl Db {
                     continue;
                 }
             }
-            let day = crate::tz::DisplayTz::parse_utc(&recorded)
+            let at = crate::tz::DisplayTz::parse_utc(&recorded);
+            if cutoff.is_some_and(|s| at.is_some_and(|t| t < s)) {
+                continue;
+            }
+            let day = at
                 .map(|t| tz.day(t))
                 .unwrap_or_else(|| recorded.chars().take(10).collect());
             if day.as_str() < from_day || day.as_str() > to_day {

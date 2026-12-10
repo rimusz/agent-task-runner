@@ -130,7 +130,7 @@ fn tasks_and_task_are_readable_on_phone() {
     let empty =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
     let out = handle_update(&shared, &empty).unwrap();
-    assert!(out[0].text.contains("Tasks · Today"), "{}", out[0].text);
+    assert!(out[0].text.contains("Tasks · 24 hours"), "{}", out[0].text);
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("(none)"), "{}", out[0].text);
 
@@ -339,7 +339,7 @@ fn parse_status_args_treats_group_names_not_as_repo() {
     assert_eq!(repo.repo.as_deref(), Some("nixer"));
     assert!(matches!(
         repo.scope,
-        crate::telegram::format::TgStatusScope::Today
+        crate::telegram::format::TgStatusScope::Recent
     ));
     let both = parse_status_args(&["failed", "nixer"]);
     assert!(both.full);
@@ -410,7 +410,7 @@ fn format_status_is_readable_on_phone() {
     });
     let q = parse_status_args(&[]);
     let text = format_status_body(&v, false, &q, true);
-    assert!(text.contains("Today (UTC)"), "{text}");
+    assert!(text.contains("24 hours (UTC)"), "{text}");
     assert!(text.contains("intake on"), "{text}");
     assert!(!text.contains("Repos"), "{text}");
     assert!(!text.contains("headline 83%"), "{text}");
@@ -715,7 +715,7 @@ fn usage_today_uses_timezone() {
     let out = handle_update(&shared, &upd).unwrap();
     assert!(out[0].text.contains("Usage"), "{}", out[0].text);
     assert!(out[0].text.contains("UTC"));
-    assert!(out[0].text.contains("today"), "{}", out[0].text);
+    assert!(out[0].text.contains("last 24 hours"), "{}", out[0].text);
     assert!(!out[0].text.contains("in="), "{}", out[0].text);
 }
 
@@ -743,7 +743,11 @@ fn usage_month_includes_savings() {
         .unwrap();
     let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/usage month"}});
     let out = handle_update(&shared, &upd).unwrap();
-    assert!(out[0].text.contains("Usage · month"), "{}", out[0].text);
+    assert!(
+        out[0].text.contains("Usage · last 30 days"),
+        "{}",
+        out[0].text
+    );
     assert!(out[0].text.contains("UTC"), "{}", out[0].text);
     assert!(out[0].text.contains("• claude"), "{}", out[0].text);
     assert!(out[0].text.contains("800 cached"), "{}", out[0].text);
@@ -1922,7 +1926,7 @@ fn status_defaults_to_today_and_hides_old_failures() {
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
     let out = handle_update(&shared, &upd).unwrap();
     let text = &out[0].text;
-    assert!(text.contains("Today (UTC)"), "{text}");
+    assert!(text.contains("24 hours (UTC)"), "{text}");
     assert!(text.contains("<code>live-1</code>"), "{text}");
     assert!(text.contains("<code>done-today</code>"), "{text}");
     assert!(!text.contains("old-0"), "{text}");
@@ -2014,7 +2018,7 @@ fn tasks_paginates_without_midword_truncation() {
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/tasks"}});
     let out = handle_update(&shared, &upd).unwrap();
     let text = &out[0].text;
-    assert!(text.contains("Today (30)"), "{text}");
+    assert!(text.contains("24 hours (30)"), "{text}");
     assert!(text.contains("<code>page-task-00</code>"), "{text}");
     assert!(text.contains("<code>page-task-07</code>"), "{text}");
     assert!(!text.contains("page-task-08"), "{text}");
@@ -2030,7 +2034,7 @@ fn tasks_paginates_without_midword_truncation() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(next, "ts:today:1");
+    assert_eq!(next, "ts:24h:1");
     let cb = json!({"callback_query":{
         "from":{"id":42},
         "data": next,
@@ -2230,7 +2234,7 @@ fn doctor_handler_does_not_block_other_updates() {
     let status =
         json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/status"}});
     let out = handle_update(&shared, &status).unwrap();
-    assert!(out[0].text.contains("Today"), "{}", out[0].text);
+    assert!(out[0].text.contains("24 hours"), "{}", out[0].text);
     assert!(
         started.elapsed() < Duration::from_secs(15),
         "status waited on /doctor ({:?})",
@@ -2274,7 +2278,7 @@ fn assistant_snapshot_uses_today_status_not_historical_failures() {
         .unwrap();
     let snap = rt.block_on(assistant_snapshot(&shared));
     assert!(snap.contains("done-today-snap"), "{snap}");
-    assert!(snap.contains("Today"), "{snap}");
+    assert!(snap.contains("24 hours"), "{snap}");
     assert!(!snap.contains("old-fail-snap"), "{snap}");
     assert!(
         snap.contains("older failed/attn") || snap.contains("History:"),
@@ -3223,7 +3227,7 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
     let out = handle_update(&shared, &tg_msg("/usage")).unwrap();
     let t = &out[0].text;
     assert!(t.starts_with(HTML_MARK), "{t}");
-    assert!(t.contains("Usage · today"), "{t}");
+    assert!(t.contains("Usage · last 24 hours"), "{t}");
     assert!(t.contains("<b>Plan quotas</b>"), "{t}");
     assert!(t.contains("134k in"), "{t}");
     assert!(t.contains("85M cached"), "{t}");
@@ -3234,22 +3238,32 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
     assert!(t.find("Plan quotas").unwrap() < t.find("Tokens &amp; cache").unwrap());
     let kb = out[0].markup.as_ref().unwrap()["inline_keyboard"][0].to_string();
     assert!(
-        kb.contains("Today ●") && kb.contains("us:7d") && kb.contains("us:30d"),
+        kb.contains("24 hours ●") && kb.contains("us:7d") && kb.contains("us:30d"),
         "{kb}"
     );
     // Tapping 7d edits the same message in place.
     let cb = json!({"callback_query":{"from":{"id":42},"data":"us:7d","message":{"message_id":9,"chat":{"id":42,"type":"private"}}}});
     let o = handle_update(&shared, &cb).unwrap();
     assert_eq!(o[0].edit_message_id, Some(9));
-    assert!(o[0].text.contains("Usage · 7d"), "{}", o[0].text);
-    assert!(o[0].markup.as_ref().unwrap().to_string().contains("7d ●"));
+    assert!(o[0].text.contains("Usage · last 7 days"), "{}", o[0].text);
+    assert!(o[0]
+        .markup
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("7 days ●"));
 }
 
 #[test]
 fn usage_callbacks_stay_under_64_bytes_and_reject_junk() {
     use super::format::usage_callback;
-    assert_eq!(usage_callback("us:r:30d"), Some("30d"));
-    assert_eq!(usage_callback("us:today"), Some("today"));
+    assert_eq!(usage_callback("us:r:30d").as_deref(), Some("30d"));
+    assert_eq!(
+        usage_callback("us:r:2026-12-01..2026-12-09").as_deref(),
+        Some("2026-12-01..2026-12-09")
+    );
+    // The button of an older card.
+    assert_eq!(usage_callback("us:today").as_deref(), Some("24h"));
     assert_eq!(usage_callback("us:evil"), None);
     let shared = harness_shared();
     let out = handle_update(&shared, &tg_msg("/usage 30d")).unwrap();
@@ -3272,7 +3286,7 @@ fn hosts_command_works_with_agent_off_and_hub_aliases_match() {
     let t = &hosts[0].text;
     assert!(t.starts_with(HTML_MARK), "{t}");
     assert!(t.contains("Hosts &amp; Hub"), "{t}");
-    assert!(t.contains("failed today"), "{t}");
+    assert!(t.contains("failed in the last 24 hours"), "{t}");
     assert!(t.contains("<b>Providers</b>"), "{t}");
     assert!(!t.contains("enabled=true"), "{t}");
     assert!(!t.contains("inflight"), "{t}");
@@ -4174,5 +4188,59 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
             .starts_with("pull failed: GET http://127.0.0.1:9/shared-config"),
         "{}",
         o.text
+    );
+}
+
+/// #390: the window buttons of `/usage`, `/tasks` and `/status` are the
+/// shared choices ([`crate::period::FIXED`], default first), in that order.
+#[test]
+fn window_buttons_are_the_shared_list() {
+    use crate::period::{DEFAULT, FIXED};
+    let shared = harness_shared();
+    let labels = |text: &str| -> Vec<Vec<String>> {
+        let out = handle_update(&shared, &tg_msg(text)).unwrap();
+        out[0].markup.as_ref().unwrap()["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| {
+                        b["text"]
+                            .as_str()
+                            .unwrap()
+                            .trim_end_matches(" ●")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let fixed: Vec<String> = FIXED.iter().map(|c| c.label().to_string()).collect();
+    let usage = labels("/usage");
+    assert_eq!(usage[0][..FIXED.len()], fixed[..], "{usage:?}");
+    let tasks = labels("/tasks");
+    let tab_row = tasks.iter().find(|r| r.iter().any(|b| b == "All")).unwrap();
+    assert_eq!(tab_row[..FIXED.len()], fixed[..], "{tasks:?}");
+    let status = labels("/status");
+    assert_eq!(status[0][0], DEFAULT.label(), "{status:?}");
+    // `/usage 2026-12-01 2026-12-09` is a custom range.
+    let (spec, repo) = super::commands::usage_args(&["2026-12-01", "2026-12-09", "app"]);
+    assert_eq!(
+        (spec.as_str(), repo),
+        ("2026-12-01..2026-12-09", Some("app"))
+    );
+    assert_eq!(super::commands::usage_args(&[]).0, DEFAULT.token());
+    assert_eq!(
+        super::commands::usage_args(&["app"]),
+        (DEFAULT.token().to_string(), Some("app"))
+    );
+    let out = handle_update(&shared, &tg_msg("/usage 2026-12-01 2026-12-09")).unwrap();
+    assert!(
+        out[0].text.contains("Usage · 2026-12-01 to 2026-12-09"),
+        "{}",
+        out[0].text
     );
 }
