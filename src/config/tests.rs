@@ -51,13 +51,13 @@ mod github_tokens_tests {
     #[test]
     fn parses_github_tokens_table() {
         let cfg = super::parse_config_toml(
-            "[github]\nenabled = false\n[github.tokens]\nrimusz = \"ATR_GH_TOKEN_RIMUSZ\"\nTaskrApps = \"ATR_GH_TOKEN_TASKRAPPS\"\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            "[github]\nenabled = false\n[github.tokens]\nrimusz = \"ATR_GH_TOKEN_RIMUSZ\"\nOtherOrg = \"ATR_GH_TOKEN_OTHERORG\"\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
         )
         .unwrap();
         assert_eq!(cfg.github.tokens.len(), 2);
         assert_eq!(
-            crate::gh_token::owner_key(&cfg.github.tokens, "taskrapps"),
-            Some("ATR_GH_TOKEN_TASKRAPPS")
+            crate::gh_token::owner_key(&cfg.github.tokens, "otherorg"),
+            Some("ATR_GH_TOKEN_OTHERORG")
         );
     }
 }
@@ -183,7 +183,7 @@ fn example_config_parses() {
     let names: Vec<_> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["claude", "grok", "cursor", "codex"]);
     let joined = text.to_ascii_lowercase();
-    for banned in ["acme", "com.rimas", "/opt/homebrew", "for:legacy"] {
+    for banned in ["acme", "/opt/homebrew", "for:legacy"] {
         assert!(
             !joined.contains(banned),
             "example must stay neutral, found {banned}"
@@ -844,7 +844,7 @@ stall_resumes = 1
     assert_eq!(cfg.github.label, "for:legacy");
     assert!(
         cfg.repos.is_empty(),
-        "Mini shorthand must not invent [[repo]]"
+        "single-repo shorthand must not invent [[repo]]"
     );
     let watch = cfg.effective_repos();
     assert_eq!(watch.len(), 1);

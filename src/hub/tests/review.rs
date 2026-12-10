@@ -109,8 +109,8 @@ fn labelling_a_pr_for_review_queues_one_cli_and_one_agy_lane_on_its_head() {
     assert_eq!(
         edits[0].1,
         vec![
-            "atr:mini:review-cli".to_string(),
-            "atr:mini:review-agy".to_string()
+            "atr:mhost:review-cli".to_string(),
+            "atr:mhost:review-agy".to_string()
         ]
     );
     assert_eq!(edits[0].2, vec!["atr:review".to_string()]);
@@ -137,7 +137,7 @@ fn a_review_passes_when_both_lanes_answered_and_wakes_once() {
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     // One lane answered: still open, no wake.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-21-review-cli", 21, "waiting", "success")],
@@ -147,7 +147,7 @@ fn a_review_passes_when_both_lanes_answered_and_wakes_once() {
     assert!(r.act.wakes.lock().unwrap().is_empty());
     assert_eq!(verdict(&r.lanes(21)), None);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -177,7 +177,7 @@ fn a_review_lane_task_is_not_read_as_the_issue_s_coding_task() {
     assert_eq!(key.as_deref(), Some("nixer-app-5-review-cli"));
     assert!(matches!(o, LaneOutcome::Passed(_)));
     // A running review does not make the worker coding-busy.
-    let w = worker("mini", "local = true");
+    let w = worker("mhost", "local = true");
     let busy = view_for(
         &w,
         Some(&status(&["nixer-app-5-review-cli"], vec![])),
@@ -206,7 +206,7 @@ fn a_proof_label_waits_for_an_open_review_cycle_and_neither_side_drops_the_other
     assert!(labels.contains(&"atr:reviewing".to_string()), "{labels:?}");
     // The review ends; the proof is claimed next and leaves review labels be.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -217,14 +217,14 @@ fn a_proof_label_waits_for_an_open_review_cycle_and_neither_side_drops_the_other
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(verdict(&r.lanes(27)), Some("passed"));
-    r.st.set("mini", Some(status(&[], vec![])));
+    r.st.set("mhost", Some(status(&[], vec![])));
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     assert!(r.lanes(27).iter().all(|l| l.kind == "proof"));
     let labels = r.gh.labels(27);
     assert!(!labels.contains(&"atr:go".to_string()), "{labels:?}");
     // The review's own end took its lane labels off (part 3).
     assert!(
-        !labels.contains(&"atr:mini:review-cli".to_string()),
+        !labels.contains(&"atr:mhost:review-cli".to_string()),
         "{labels:?}"
     );
 }
@@ -248,7 +248,7 @@ fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other
     // The proof passes; the review is claimed next, and its claim leaves the
     // kept proof class label alone.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-22-ios", 22, "waiting", "success")],
@@ -263,7 +263,7 @@ fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(verdict(&r.lanes(22)), Some("passed"));
-    r.st.set("mini", Some(status(&[], vec![])));
+    r.st.set("mhost", Some(status(&[], vec![])));
     r.st.set("m1", Some(status(&[], vec![])));
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     assert!(r.lanes(22).iter().all(|l| l.kind == "review"));
@@ -271,7 +271,7 @@ fn a_review_label_waits_for_an_open_proof_cycle_and_neither_side_drops_the_other
     assert!(labels.contains(&"atr:test".to_string()), "{labels:?}");
     assert!(!labels.contains(&"atr:review".to_string()), "{labels:?}");
     assert!(
-        labels.contains(&"atr:mini:review-cli".to_string()),
+        labels.contains(&"atr:mhost:review-cli".to_string()),
         "{labels:?}"
     );
 }
@@ -322,7 +322,7 @@ fn a_review_still_running_at_a_new_head_does_not_pass_the_new_cycle() {
         ))
     };
     // Both lanes are reviewing the first head when a new commit lands.
-    r.st.set("mini", both("running", &at(0)));
+    r.st.set("mhost", both("running", &at(0)));
     r.hub().outcome_tick().unwrap();
     r.gh.set_head_sha(41, "fedcba9876543210fedcba9876543210fedcba98");
     r.hub().intake_tick().unwrap();
@@ -333,14 +333,14 @@ fn a_review_still_running_at_a_new_head_does_not_pass_the_new_cycle() {
     );
     // Those runs end after the new lanes were claimed: they reviewed the old
     // head, so the new cycle stays open and nobody is woken.
-    r.st.set("mini", both("waiting", &at(5)));
+    r.st.set("mhost", both("waiting", &at(5)));
     r.hub().outcome_tick().unwrap();
     r.hub().outcome_tick().unwrap();
     assert_eq!(verdict(&r.lanes(41)), None, "{:?}", r.lanes(41));
     assert!(r.act.wakes.lock().unwrap().is_empty());
     // A stale failure does not fail the new cycle either.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -356,7 +356,7 @@ fn a_review_still_running_at_a_new_head_does_not_pass_the_new_cycle() {
     r.hub().outcome_tick().unwrap();
     assert_eq!(verdict(&r.lanes(41)), None, "{:?}", r.lanes(41));
     // A later run of each lane (a follow-up on the new head) closes it.
-    r.st.set("mini", both("waiting", &at(60)));
+    r.st.set("mhost", both("waiting", &at(60)));
     r.hub().outcome_tick().unwrap();
     assert_eq!(verdict(&r.lanes(41)), Some("passed"), "{:?}", r.lanes(41));
 }
@@ -370,7 +370,7 @@ fn a_review_that_ended_before_the_new_head_is_not_held_back() {
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     // Only the CLI lane is still running at the push; agy answered already.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -393,7 +393,7 @@ fn a_review_that_ended_before_the_new_head_is_not_held_back() {
     r.hub().intake_tick().unwrap();
     let later = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60)).to_string();
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -441,7 +441,7 @@ fn a_new_head_restarts_an_open_review_as_a_review_and_a_waiting_proof_keeps_wait
 
 /// Every worker of the rig stops answering, or answers again (idle).
 fn workers_up(r: &Rig, up: bool) {
-    for w in ["mini", "m1"] {
+    for w in ["mhost", "m1"] {
         r.st.set(w, up.then(|| status(&[], vec![])));
     }
 }
@@ -531,14 +531,14 @@ fn a_worker_with_room_for_one_review_lane_says_it_needs_a_second_worker() {
     let mut tight = v(Avail::Free, 0);
     tight.fits_two = false;
     tight.two_why = "projected load 0.90/core > 0.85".into();
-    let why = placement::wait_reason(&[tight], &["mini"], &IntakeKind::Review);
+    let why = placement::wait_reason(&[tight], &["mhost"], &IntakeKind::Review);
     assert!(
         why.contains("room for one review lane only (projected load"),
         "{why}"
     );
     assert!(why.contains("needs a second worker"), "{why}");
     let one_slot = with_room(v(Avail::Free, 0), 0, 0, 1, 0);
-    let why = placement::wait_reason(&[one_slot], &["mini"], &IntakeKind::Review);
+    let why = placement::wait_reason(&[one_slot], &["mhost"], &IntakeKind::Review);
     assert!(why.contains("one review lane only"), "{why}");
 }
 
@@ -565,7 +565,7 @@ fn a_worker_that_watches_only_one_review_lane_label_is_skipped() {
         ]);
         r.st.set(w, Some(st));
     };
-    watching("mini", "atr:mini:review-cli");
+    watching("mhost", "atr:mhost:review-cli");
     watching("m1", "atr:m1:review-cli,atr:m1:review-agy");
     r.gh.pr(REPO, 46, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
@@ -609,7 +609,7 @@ fn each_review_lane_sets_its_status_from_the_worker_s_verdict() {
     r.gh.pr(REPO, 31, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -640,7 +640,7 @@ fn a_review_lane_on_a_worker_that_went_away_is_error_never_failure() {
     let r = review_rig("retry_once = false");
     r.gh.pr(REPO, 32, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
-    r.st.set("mini", None);
+    r.st.set("mhost", None);
     for _ in 0..MISS_LIMIT {
         r.hub().outcome_tick().unwrap();
     }
@@ -666,7 +666,7 @@ fn proof_lanes_mirror_pass_and_flaky_into_atr_ios_and_atr_android() {
     assert_eq!(r.gh.status_of(SHA, "atr/ios").unwrap().0, "pending");
     assert_eq!(r.gh.status_of(SHA, "atr/android").unwrap().0, "pending");
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![with_verdict(
@@ -703,7 +703,7 @@ fn a_proof_lane_that_ran_on_another_commit_reports_there_and_errors_the_head() {
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     let other = "1111111111111111111111111111111111111111";
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![with_verdict(
@@ -758,7 +758,7 @@ fn a_stale_review_failure_does_not_fail_a_new_lane() {
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     let mut old = task("nixer-app-36-review-cli", 36, "failed", "failed");
     old["finished_at"] = json!("2020-01-01T00:00:00Z");
-    r.st.set("mini", Some(status(&[], vec![old])));
+    r.st.set("mhost", Some(status(&[], vec![old])));
     r.hub().outcome_tick().unwrap();
     assert!(r.act.retries.lock().unwrap().is_empty());
     let cli = r
@@ -776,7 +776,7 @@ fn without_review_labels_the_hub_writes_no_status() {
     r.gh.pr(REPO, 35, &["atr:go"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![task("nixer-app-35-ios", 35, "waiting", "success")],
@@ -793,7 +793,7 @@ const NEW_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
 /// Both review lanes of `n` answered on `sha` with these verdicts.
 fn answer_review(r: &Rig, n: i64, sha: &str, cli: &str, agy: &str) {
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![
@@ -852,8 +852,8 @@ fn a_review_pass_wakes_the_author_s_agent_once_with_every_status() {
     assert_eq!(
         last.2,
         vec![
-            "atr:mini:review-agy".to_string(),
-            "atr:mini:review-cli".into()
+            "atr:mhost:review-agy".to_string(),
+            "atr:mhost:review-cli".into()
         ]
     );
     let n = edits.len();
@@ -892,7 +892,7 @@ fn a_review_lane_retried_after_a_failed_task_does_not_wake_until_it_ends() {
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     // The CLI review task failed on the worker (the agent crashed): retried.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &["nixer-app-42-review-agy"],
             vec![
@@ -937,7 +937,7 @@ fn a_new_head_errors_the_old_head_s_pending_statuses_as_superseded() {
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
     // The CLI lane is done on the old head; the agy lane is still pending.
     r.st.set(
-        "mini",
+        "mhost",
         Some(status(
             &[],
             vec![with_verdict(
@@ -968,13 +968,13 @@ fn pending_after_an_error_on_the_same_commit_is_written_again() {
     let r = review_rig("retry_once = false");
     r.gh.pr(REPO, 45, &["atr:review"], SHA);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
-    r.st.set("mini", None);
+    r.st.set("mhost", None);
     for _ in 0..MISS_LIMIT {
         r.hub().outcome_tick().unwrap();
     }
     assert_eq!(r.gh.status_of(SHA, "nixer/review-cli").unwrap().0, "error");
     // The author labels the PR again: a new cycle on the same head.
-    r.st.set("mini", Some(status(&[], vec![])));
+    r.st.set("mhost", Some(status(&[], vec![])));
     r.gh.pr(REPO, 45, &["atr:review"], SHA);
     r.hub().intake_tick().unwrap();
     r.hub().intake_tick().unwrap();

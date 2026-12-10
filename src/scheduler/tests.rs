@@ -1653,49 +1653,49 @@ fn restart_resume_keeps_its_pool_slot() {
     std::fs::create_dir_all(&slot0).unwrap();
     shared
         .db
-        .upsert_task("mini-299-fa2180dd-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-299-fa2180dd-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-299-fa2180dd-ios", "running")
+        .set_status("mhost-299-fa2180dd-ios", "running")
         .unwrap();
     shared
         .db
-        .set_worktree("mini-299-fa2180dd-ios", &slot0.display().to_string())
+        .set_worktree("mhost-299-fa2180dd-ios", &slot0.display().to_string())
         .unwrap();
     let run = shared
         .db
-        .start_run("mini-299-fa2180dd-ios", "claude", "")
+        .start_run("mhost-299-fa2180dd-ios", "claude", "")
         .unwrap();
     shared.db.set_run_pid(run, 1_999_999_999).unwrap();
     shared.db.set_run_owner(run, None).unwrap();
     shared
         .db
-        .set_task_owner("mini-299-fa2180dd-ios", None)
+        .set_task_owner("mhost-299-fa2180dd-ios", None)
         .unwrap();
 
     assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
     let resumed = shared
         .db
-        .get_task("mini-299-fa2180dd-ios")
+        .get_task("mhost-299-fa2180dd-ios")
         .unwrap()
         .unwrap();
     assert_eq!(resumed.status, "queued");
 
     shared
         .db
-        .upsert_task("mini-282-05f5f64e-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-282-05f5f64e-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-282-05f5f64e-ios", "running")
+        .set_status("mhost-282-05f5f64e-ios", "running")
         .unwrap();
     let other = prepare_pool_slot(
         &shared.db,
         dir.path(),
         &repo,
         "claude",
-        "mini-282-05f5f64e-ios",
+        "mhost-282-05f5f64e-ios",
         None,
         2,
         &[],
@@ -1710,7 +1710,7 @@ fn restart_resume_keeps_its_pool_slot() {
         dir.path(),
         &repo,
         "claude",
-        "mini-299-fa2180dd-ios",
+        "mhost-299-fa2180dd-ios",
         Some(&slot0),
         2,
         &[],
@@ -1730,27 +1730,27 @@ fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
     let slot0 = worktree::pool_slot_path(dir.path(), &repo, "claude", 0);
     shared
         .db
-        .upsert_task("mini-299-fa2180dd-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-299-fa2180dd-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-299-fa2180dd-ios", "running")
+        .set_status("mhost-299-fa2180dd-ios", "running")
         .unwrap();
     shared
         .db
-        .set_worktree("mini-299-fa2180dd-ios", &slot0.display().to_string())
+        .set_worktree("mhost-299-fa2180dd-ios", &slot0.display().to_string())
         .unwrap();
     shared
         .db
-        .upsert_task("mini-282-05f5f64e-ios", &repo.display().to_string(), None)
+        .upsert_task("mhost-282-05f5f64e-ios", &repo.display().to_string(), None)
         .unwrap();
     shared
         .db
-        .set_status("mini-282-05f5f64e-ios", "running")
+        .set_status("mhost-282-05f5f64e-ios", "running")
         .unwrap();
     shared
         .db
-        .set_worktree("mini-282-05f5f64e-ios", &slot0.display().to_string())
+        .set_worktree("mhost-282-05f5f64e-ios", &slot0.display().to_string())
         .unwrap();
     assert_eq!(
         prepare_pool_slot(
@@ -1758,7 +1758,7 @@ fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
             dir.path(),
             &repo,
             "claude",
-            "mini-282-05f5f64e-ios",
+            "mhost-282-05f5f64e-ios",
             Some(&slot0),
             2,
             &[],
@@ -1770,9 +1770,9 @@ fn prepare_pool_slot_refuses_tree_another_live_task_owns() {
     );
     let owner = shared
         .db
-        .worktree_blocked_by(&slot0, "mini-282-05f5f64e-ios", &[])
+        .worktree_blocked_by(&slot0, "mhost-282-05f5f64e-ios", &[])
         .unwrap();
-    assert_eq!(owner.as_deref(), Some("mini-299-fa2180dd-ios"));
+    assert_eq!(owner.as_deref(), Some("mhost-299-fa2180dd-ios"));
 }
 
 #[test]
@@ -2311,7 +2311,7 @@ cli = "{cli}"
 #[test]
 fn cap_messages_are_not_stall_or_hang() {
     let resume = cap_resume_text(
-        "mini-9674b0fc-proof",
+        "mhost-9674b0fc-proof",
         "claude",
         Duration::from_secs(90 * 60),
         1,
@@ -2319,21 +2319,21 @@ fn cap_messages_are_not_stall_or_hang() {
     );
     assert_eq!(
         resume,
-        "cap reached mini-9674b0fc-proof provider=claude after 90m, resuming same session (1/1)"
+        "cap reached mhost-9674b0fc-proof provider=claude after 90m, resuming same session (1/1)"
     );
     assert!(!resume.contains("stalled"));
     assert!(!resume.contains("hang"));
     assert!(!resume.contains("heartbeat"));
-    let hang = stall_hang_text("mini-9674b0fc-proof", "claude");
+    let hang = stall_hang_text("mhost-9674b0fc-proof", "claude");
     assert_eq!(
         hang,
-        "stalled mini-9674b0fc-proof provider=claude (CLI hang / heartbeat)"
+        "stalled mhost-9674b0fc-proof provider=claude (CLI hang / heartbeat)"
     );
     let next = cap_exhausted_next_action(false, true, "claude");
-    let exhausted = cap_exhausted_text("mini-9674b0fc-proof", 1, 1, &next);
+    let exhausted = cap_exhausted_text("mhost-9674b0fc-proof", 1, 1, &next);
     assert_eq!(
         exhausted,
-        "cap reached mini-9674b0fc-proof, same-session retries exhausted (1/1), not overflowing pinned provider=claude; marking needs_attention"
+        "cap reached mhost-9674b0fc-proof, same-session retries exhausted (1/1), not overflowing pinned provider=claude; marking needs_attention"
     );
     assert!(!exhausted.contains("stalled"));
     assert!(!exhausted.contains("hang"));
@@ -2376,27 +2376,27 @@ cli = "{cli}"
     let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
     shared
         .db
-        .upsert_task("mini-9674b0fc-proof", "/repo", None)
+        .upsert_task("mhost-9674b0fc-proof", "/repo", None)
         .unwrap();
     shared
         .db
-        .set_provider_hint("mini-9674b0fc-proof", "claude")
+        .set_provider_hint("mhost-9674b0fc-proof", "claude")
         .unwrap();
     shared
         .db
-        .set_status("mini-9674b0fc-proof", "running")
+        .set_status("mhost-9674b0fc-proof", "running")
         .unwrap();
     let run = shared
         .db
-        .start_run("mini-9674b0fc-proof", "claude", "")
+        .start_run("mhost-9674b0fc-proof", "claude", "")
         .unwrap();
     shared
         .db
-        .enqueue_message("mini-9674b0fc-proof", "prove it", "cli")
+        .enqueue_message("mhost-9674b0fc-proof", "prove it", "cli")
         .unwrap();
     let ids: Vec<i64> = shared
         .db
-        .pending_messages("mini-9674b0fc-proof")
+        .pending_messages("mhost-9674b0fc-proof")
         .unwrap()
         .into_iter()
         .map(|m| m.id)
@@ -2413,7 +2413,7 @@ cli = "{cli}"
         record_cap_hit(
             &shared,
             &cfg,
-            "mini-9674b0fc-proof",
+            "mhost-9674b0fc-proof",
             &provider,
             run,
             false,
@@ -2422,7 +2422,7 @@ cli = "{cli}"
         .unwrap(),
         StallFollowup::Done
     );
-    let t = shared.db.get_task("mini-9674b0fc-proof").unwrap().unwrap();
+    let t = shared.db.get_task("mhost-9674b0fc-proof").unwrap().unwrap();
     assert_eq!(t.status, "queued");
     assert_eq!(t.stall_retries, 1);
     let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
@@ -2430,13 +2430,13 @@ cli = "{cli}"
 
     let run2 = shared
         .db
-        .start_run("mini-9674b0fc-proof", "claude", "")
+        .start_run("mhost-9674b0fc-proof", "claude", "")
         .unwrap();
     assert_eq!(
         record_cap_hit(
             &shared,
             &cfg,
-            "mini-9674b0fc-proof",
+            "mhost-9674b0fc-proof",
             &provider,
             run2,
             false,
@@ -2445,7 +2445,7 @@ cli = "{cli}"
         .unwrap(),
         StallFollowup::Done
     );
-    let t = shared.db.get_task("mini-9674b0fc-proof").unwrap().unwrap();
+    let t = shared.db.get_task("mhost-9674b0fc-proof").unwrap().unwrap();
     assert_eq!(t.status, "needs_attention");
     let (cooling, degraded) = shared.db.provider_blocked("claude").unwrap();
     assert!(
@@ -2605,7 +2605,7 @@ async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
     let repo = dir.path().join("nixer-app");
     crate::worktree::init_sample_repo(&repo).unwrap();
     let qa = dir.path().join("nixer-qa");
-    let run_dir = qa.join("E-356-M1PRO-0bb1067b-android");
+    let run_dir = qa.join("E-356-M1-0bb1067b-android");
     std::fs::create_dir_all(&run_dir).unwrap();
     let lanes = run_dir.join("lanes.txt");
     let flow_log = run_dir.join("flow.log");
@@ -2782,7 +2782,7 @@ commands = ["grep -q '^MAIN$' tests/check.sh"]
 [[repo]]
 name = "nixer-app"
 path = "{repo}"
-github = "NixerTechnologies/nixer-app"
+github = "ExampleOrg/nixer-app"
 base = "develop"
 [[provider]]
 name = "claude"

@@ -1059,13 +1059,13 @@ mod tests {
     #[test]
     fn owner_mapping_case_insensitive_with_fallback() {
         let mut m = std::collections::BTreeMap::new();
-        m.insert("TaskrApps".to_string(), "TOK_T".to_string());
+        m.insert("OtherOrg".to_string(), "TOK_T".to_string());
         m.insert("rimusz".to_string(), "TOK_R".to_string());
-        assert_eq!(owner_key(&m, "taskrapps"), Some("TOK_T"));
+        assert_eq!(owner_key(&m, "otherorg"), Some("TOK_T"));
         assert_eq!(owner_key(&m, "RIMUSZ"), Some("TOK_R"));
         assert_eq!(owner_key(&m, "other"), None);
         assert_eq!(owner_key(&m, ""), None);
-        assert_eq!(repo_owner("TaskrApps/nixer-app"), "TaskrApps");
+        assert_eq!(repo_owner("OtherOrg/nixer-app"), "OtherOrg");
         // mapped key first, then the default chain
         let mut keys = vec!["TOK_T".to_string()];
         keys.extend(keys_for("ATR_SHADOW_GH_TOKEN"));
@@ -1097,14 +1097,14 @@ mod tests {
     fn summarize_per_token_worst_wins() {
         let raw = serde_json::json!({"tokens": {
             "TOK_R": {"state":"ok","token_env":"TOK_R","owner":"rimusz","expires_at":"2027-01-12T07:28:00+00:00"},
-            "TOK_T": {"state":"failing","token_env":"TOK_T","owner":"TaskrApps","failing_since":"x","last_error":"issue list"}
+            "TOK_T": {"state":"failing","token_env":"TOK_T","owner":"OtherOrg","failing_since":"x","last_error":"issue list"}
         }});
         let v = summarize(&raw, t(0));
         assert_eq!(v["level"], "fail");
         assert!(v["message"]
             .as_str()
             .unwrap()
-            .contains("TOK_T (owner TaskrApps)"));
+            .contains("TOK_T (owner OtherOrg)"));
         assert_eq!(v["tokens"].as_array().unwrap().len(), 2);
         let txt = alert_text_for(&Alert::Expiring(3), "TOK_R", Some("rimusz"));
         assert!(txt.contains("TOK_R (owner rimusz)") && txt.contains("3 day"));
@@ -1112,7 +1112,7 @@ mod tests {
 
     #[test]
     fn hook_env_scrubs_token_like_vars() {
-        assert!(is_token_var("ATR_GH_TOKEN_TASKRAPPS"));
+        assert!(is_token_var("ATR_GH_TOKEN_OTHERORG"));
         assert!(is_token_var("GITHUB_TOKEN"));
         assert!(!is_token_var("ATR_ALERT_KIND"));
     }
@@ -1144,16 +1144,16 @@ mod tokens_in_use_tests {
     #[test]
     fn groups_repos_by_owner_token() {
         let cfg = crate::config::parse_config_toml(
-            "[github]\nenabled = false\n[github.tokens]\ntaskrapps = \"ATR_TEST_TOK_TASKR_UNSET\"\n[shadow]\nenabled = true\nrepo = \"TaskrApps/nixer-app\"\nlabels = [\"x\"]\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            "[github]\nenabled = false\n[github.tokens]\notherorg = \"ATR_TEST_TOK_TASKR_UNSET\"\n[shadow]\nenabled = true\nrepo = \"OtherOrg/nixer-app\"\nlabels = [\"x\"]\n\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
         )
         .unwrap();
         let t = super::tokens_in_use(&cfg, None);
-        let mapped = t.iter().find(|u| u.owner.as_deref() == Some("TaskrApps"));
+        let mapped = t.iter().find(|u| u.owner.as_deref() == Some("OtherOrg"));
         // value may resolve via the default chain if the env has one; either way
         // the owner mapping is reported when its key is the one chosen.
         if let Some(m) = mapped {
             assert_eq!(m.key, "ATR_TEST_TOK_TASKR_UNSET");
-            assert_eq!(m.repos, vec!["TaskrApps/nixer-app".to_string()]);
+            assert_eq!(m.repos, vec!["OtherOrg/nixer-app".to_string()]);
         } else {
             assert_eq!(t.len(), 1);
             assert!(t[0].value.is_some());

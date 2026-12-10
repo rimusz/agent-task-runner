@@ -1698,8 +1698,8 @@ cli = "/bin/true"
         let e = env();
         e.shared.config.write().unwrap().telegram.enabled = true;
         let payload = json!({"text": "UNIQ-ASSISTANT-`x`"});
-        task(&e, "tg873752741", "reply", "", "telegram", "hi");
-        let at = e.shared.db.get_task("tg873752741").unwrap().unwrap();
+        task(&e, "tg12345", "reply", "", "telegram", "hi");
+        let at = e.shared.db.get_task("tg12345").unwrap().unwrap();
         deliver_reply(&e.shared, &at, SourceKind::Telegram, &payload).unwrap();
         assert!(!crate::telegram::pending_notify_lines()
             .iter()

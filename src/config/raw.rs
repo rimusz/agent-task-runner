@@ -519,7 +519,7 @@ pub struct RawSlack {
     /// Env var holding the Slack app-level token (`xapp-...`) for Socket Mode.
     #[serde(default = "default_slack_app_token_env")]
     pub app_token_env: String,
-    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM Atr Bot. Empty serves nobody.
+    /// Slack user IDs (e.g. `["U01234567"]`) allowed to DM atr assistant. Empty serves nobody.
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
     /// Channel IDs where an @mention opens a thread session (#400). Empty =

@@ -84,7 +84,7 @@ enabled = true
 providers = ["grok", "claude"]
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 personality = "short and direct"
 [telegram.agent.memory]
 enabled = true
@@ -115,7 +115,7 @@ fn agent_off_matches_today() {
     let mut bare = prompt::assemble_stable_with(&cfg, &provider, &cfg.repo_path, None);
     bare.push_str(&telegram::assistant_stable_suffix());
     assert_eq!(prefix_of(&cfg), bare, "agent off: prefix bytes unchanged");
-    assert!(!prefix_of(&cfg).contains("friendly operator for Rimas"));
+    assert!(!prefix_of(&cfg).contains("friendly operator for the owner"));
 
     let upd = msg("/add demo say hello");
     let out = handle_update(&shared, &upd).unwrap();
@@ -140,7 +140,7 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     let shared = shared_with(&agent_toml(""));
     let cfg = shared.config.read().unwrap().clone();
     let prefix = prefix_of(&cfg);
-    assert!(prefix.contains("Name: Termo"), "{prefix}");
+    assert!(prefix.contains("Name: the operator"), "{prefix}");
     assert!(prefix.contains("short and direct"), "{prefix}");
     assert!(!prefix.contains(VARIABLE_MARKER));
     let hash = prompt::hash_prefix(&prefix);
@@ -161,7 +161,7 @@ fn name_and_persona_stay_in_the_stable_prefix() {
 
     let bare = shared_with("");
     let off = bare.config.read().unwrap().clone();
-    assert!(stable_instructions(&off).contains("friendly operator for Rimas"));
+    assert!(stable_instructions(&off).contains("friendly operator for the owner"));
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn memory_init_permissions_and_injection_cap() {
         r#"
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 [telegram.agent.memory]
 enabled = true
 dir = "{root}/mem"
@@ -326,7 +326,7 @@ allow_issue_labels = false
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#,
     );
@@ -376,7 +376,7 @@ enabled = false
 enabled = true
 intake_labels = ["atr:go"]
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[repo]]
 name = "nixer-app"
@@ -455,17 +455,17 @@ fn hub_swarm_status_cap_and_stale_cache() {
         r#"
 [telegram.agent]
 enabled = true
-name = "Termo"
+name = "the operator"
 status_inject_chars = 80
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 "#,
     );
     let worker = status::PolledWorker {
-        name: "mini".into(),
+        name: "mhost".into(),
         reachable: true,
         healthy: true,
         running: vec![("job1".into(), "grok".into())],
@@ -492,7 +492,7 @@ local = true
             .map(|o| o.text.clone())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("🟡 mini"), "{text}");
+        assert!(text.contains("🟡 mhost"), "{text}");
         assert!(text.contains("job1</code> (grok)"), "{text}");
         assert!(text.contains("lock held"), "{text}");
         assert!(text.contains("older than 5 min"), "{text}");
@@ -506,7 +506,7 @@ local = true
     });
 
     let who = handle_update(&shared, &msg("/whoami")).unwrap();
-    assert!(who[0].text.contains("Termo"), "{}", who[0].text);
+    assert!(who[0].text.contains("the operator"), "{}", who[0].text);
     assert!(who[0].text.contains("memory: off"), "{}", who[0].text);
 }
 
@@ -556,7 +556,7 @@ fn status_and_doctor_lines_when_enabled() {
     memory::remember(&cfg, "one fact").unwrap();
     let line = status_line(&cfg).unwrap();
     assert!(
-        line.starts_with("telegram agent: on (Termo, memory "),
+        line.starts_with("telegram agent: on (the operator, memory "),
         "{line}"
     );
     assert!(line.contains("1 facts, 7 log days"), "{line}");
@@ -575,7 +575,7 @@ fn status_and_doctor_lines_when_enabled() {
     assert!(check.hint.unwrap().contains("chmod 700"));
     let dash = crate::dashboard::snapshot(&shared);
     let field = &dash["telegram_agent"];
-    assert_eq!(field["name"], "Termo");
+    assert_eq!(field["name"], "the operator");
     assert_eq!(field["facts"], 1);
     assert_eq!(field["memory"], true);
     assert!(!dash.to_string().contains("one fact"), "{dash}");

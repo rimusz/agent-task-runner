@@ -875,7 +875,7 @@ intake_labels = ["atr:go", "atr:code"]
 coding_labels = ["atr:code"]
 
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 
 [[worker]]
@@ -886,7 +886,7 @@ status_url = "https://m1.example.ts.net/status"
 name = "app"
 path = "/tmp/atr-test-app"
 github = "acme/app"
-label = "atr:code,atr:mini,atr:mini:ios,atr:mini:android"
+label = "atr:code,atr:mhost,atr:mhost:ios,atr:mhost:android"
 
 [[repo]]
 name = "only-intake"
@@ -911,7 +911,7 @@ label = "atr:go"
         let home = tempfile::tempdir().unwrap();
         let pair = pair_in(home.path(), "127.0.0.1:7420", BOTH);
         let plan = plan(&pair, free).unwrap();
-        assert_eq!(plan.worker_name, "mini");
+        assert_eq!(plan.worker_name, "mhost");
         assert_eq!(plan.hub_listen, "127.0.0.1:7421");
         assert!(plan.hub_was_on);
 
@@ -919,9 +919,9 @@ label = "atr:go"
         assert!(h.hub.enabled);
         assert_eq!(h.listen, "127.0.0.1:7421");
         assert_eq!(h.hub.intake_labels, vec!["atr:go", "atr:code"]);
-        let mini = h.workers.iter().find(|w| w.name == "mini").unwrap();
-        assert!(!mini.local, "the hub runs no tasks: no worker is local");
-        assert_eq!(mini.status_url, "http://127.0.0.1:7420/status");
+        let mhost = h.workers.iter().find(|w| w.name == "mhost").unwrap();
+        assert!(!mhost.local, "the hub runs no tasks: no worker is local");
+        assert_eq!(mhost.status_url, "http://127.0.0.1:7420/status");
         assert_eq!(
             h.workers
                 .iter()
@@ -935,7 +935,10 @@ label = "atr:go"
         assert!(h.host.runner_lock_path.as_os_str().is_empty());
         assert_eq!(h.log.path, Path::new("/tmp/atr-test-logs/atr-hub.log"));
         assert!(h.hub_report.hub_url.is_empty());
-        assert_eq!(h.repos[0].label, "atr:mini,atr:mini:ios,atr:mini:android");
+        assert_eq!(
+            h.repos[0].label,
+            "atr:mhost,atr:mhost:ios,atr:mhost:android"
+        );
         assert!(h.hub_allowed_problems().is_empty());
 
         let w = parse_config_toml(&plan.worker_text).unwrap();
@@ -943,10 +946,16 @@ label = "atr:go"
         assert!(w.telegram.enabled, "the bot stays on the worker");
         assert_eq!(w.listen, "127.0.0.1:7420");
         assert_eq!(w.hub_report.hub_url, "http://127.0.0.1:7421");
-        assert_eq!(w.hub_report.worker, "mini");
+        assert_eq!(w.hub_report.worker, "mhost");
         // Intake labels are the hub's; the worker keeps its own.
-        assert_eq!(w.repos[0].label, "atr:mini,atr:mini:ios,atr:mini:android");
-        assert_eq!(w.repos[1].label, "atr:mini,atr:mini:ios,atr:mini:android");
+        assert_eq!(
+            w.repos[0].label,
+            "atr:mhost,atr:mhost:ios,atr:mhost:android"
+        );
+        assert_eq!(
+            w.repos[1].label,
+            "atr:mhost,atr:mhost:ios,atr:mhost:android"
+        );
 
         // The two never share a state folder (runner reap files live there).
         assert_ne!(h.state_db.parent(), w.state_db.parent());
@@ -1136,8 +1145,8 @@ label = "atr:go"
                 lane: "ios".into(),
                 intake: "atr:go".into(),
                 kind: "proof".into(),
-                worker: "mini".into(),
-                label: "atr:mini:ios".into(),
+                worker: "mhost".into(),
+                label: "atr:mhost:ios".into(),
                 state: "assigned".into(),
                 tries: 0,
                 misses: 0,
@@ -1291,7 +1300,7 @@ label = "atr:go"
             out.contains("ATR_ROLE=hub") && out.contains("ATR_ROLE=worker"),
             "{out}"
         );
-        assert!(out.contains("[[worker]] mini"), "{out}");
+        assert!(out.contains("[[worker]] mhost"), "{out}");
         assert!(ops.calls().is_empty());
         assert!(!pair.hub_cfg.exists() && !pair.file(Kind::Worker).exists());
         assert!(!backup_root(&pair).exists());

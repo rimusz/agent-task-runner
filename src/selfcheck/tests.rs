@@ -91,7 +91,7 @@ enabled = true
 intake_labels = ["atr:go"]
 notify_agent = "ops"
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -277,7 +277,7 @@ fn alert_off_records_but_sends_nothing() {
 fn missing_worker_heartbeat_alerts_and_wakes_hub_agent() {
     let (_d, shared, cfg) = harness("", HUB);
     let io = Mock {
-        down: vec!["m1".into(), "mini".into()],
+        down: vec!["m1".into(), "mhost".into()],
         ..Mock::default()
     };
     let s = sweep(&shared, &cfg, &io);
@@ -346,7 +346,7 @@ fn local_or_fresh_assignment_is_not_reassigned() {
     let (_d, shared, cfg) = harness("", HUB);
     shared
         .db
-        .hub_replace_issue("o/r", 7, &[lane("mini", 0)])
+        .hub_replace_issue("o/r", 7, &[lane("mhost", 0)])
         .unwrap();
     let s = sweep(&shared, &cfg, &Mock::default());
     assert_eq!(find(&s, "assignment")[0].outcome, "alert");

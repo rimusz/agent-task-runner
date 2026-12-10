@@ -675,7 +675,7 @@ context_files = ["{root}/brain.md"]
         .expect("assistant task queued");
     assert_eq!(task.source_kind, "slack");
 
-    // Same persona + shared-brain context_files are injected for the assistant.
+    // Same persona + shared notes context_files are injected for the assistant.
     let cfg = shared.config.read().unwrap().clone();
     let mut prefix = String::new();
     crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
@@ -1639,7 +1639,7 @@ enabled = true
 enabled = true
 name = "Atr"
 [[telegram.agent.owner]]
-name = "Rimas"
+name = "the owner"
 telegram = 42
 slack = "U_OWNER"
 "#
@@ -1738,18 +1738,18 @@ fn one_person_across_telegram_and_slack() {
 enabled = true
 name = "Atr"
 [[telegram.agent.owner]]
-name = "Rimas"
-telegram = 873752741
+name = "the owner"
+telegram = 12345
 slack = "U_OWNER"
 "#,
     );
     let cfg = shared.config.read().unwrap().clone();
     assert_eq!(cfg.telegram.agent.owners.len(), 1);
-    let tg = crate::tgagent::speaker_block(&cfg, "telegram:873752741", "tg873752741");
-    assert!(tg.contains("Rimas (owner), on Telegram."), "{tg}");
+    let tg = crate::tgagent::speaker_block(&cfg, "telegram:12345", "tg12345");
+    assert!(tg.contains("the owner (owner), on Telegram."), "{tg}");
     let sl = crate::tgagent::speaker_block(&cfg, "slack:U_OWNER", "sl_C42_t1700000000-000100");
     assert!(
-        sl.contains("Rimas (owner), on a Slack thread in channel C42."),
+        sl.contains("the owner (owner), on a Slack thread in channel C42."),
         "{sl}"
     );
     let dm = crate::tgagent::speaker_block(&cfg, "slack:U_OWNER", "sl_D9");
@@ -1760,7 +1760,7 @@ slack = "U_OWNER"
     crate::tgagent::record_speaker(&shared, "sl_D9", "slack:U_OWNER");
     let tail = crate::tgagent::variable_tail(&shared, "sl_D9");
     assert!(
-        tail.contains("## Who you are talking to\nRimas (owner)"),
+        tail.contains("## Who you are talking to\nthe owner (owner)"),
         "{tail}"
     );
     // Same persona text for both: one assistant.
@@ -1868,7 +1868,7 @@ allowed_chat_ids = [42, 43]
 enabled = true
 name = "Atr"
 [[telegram.agent.owner]]
-name = "Rimas"
+name = "the owner"
 telegram = 42
 "#,
     );
@@ -1975,7 +1975,7 @@ enabled = true
 enabled = true
 name = "Atr"
 [[telegram.agent.owner]]
-name = "Rimas"
+name = "the owner"
 slack = "U_OWNER"
 "#,
     );

@@ -881,7 +881,7 @@ fn grok_usage_cli_subtracts_cache_reads() {
     assert_eq!(u.cache_write, 5);
     assert_eq!(u.output, 8);
     assert!((u.cost_usd.unwrap() - 2.5e-7).abs() < 1e-15);
-    // Real Grok Build 1.0.52 output from the Mini: 126833600 ticks = $0.0126836.
+    // Real Grok Build 1.0.52 output from the hub host: 126833600 ticks = $0.0126836.
     let real: Value = serde_json::from_str(
         r#"{"sessionId":"s","session":{"inputTokens":19090,"outputTokens":142,"cachedReadTokens":1152,"cacheCreationTokens":0,"costUsdTicks":126833600,"primaryModelId":"grok-4.7-build"}}"#,
     )
@@ -893,7 +893,7 @@ fn grok_usage_cli_subtracts_cache_reads() {
 
 #[test]
 fn grok_usage_record_keeps_cache_reads() {
-    // Run 128 on the Mini (E-ATR-CACHE): `grok usage` reported 81792 of
+    // Run 128 on the hub host: `grok usage` reported 81792 of
     // 117874 input tokens as cache reads (69.4%); atr stored cache_read 0.
     let raw: Value = serde_json::from_str(
         r#"{"sessionId":"0f5cd62a-4e84-4649-9e0b-4d9558d478f6","source":"grok usage","usage":{"cacheCreationTokens":0,"cachedReadTokens":81792,"cost_usd":0.03995612,"inputTokens":117874,"outputTokens":743}}"#,
@@ -987,7 +987,7 @@ fn permission_denials_is_not_success() {
     .unwrap();
     assert!(result_needs_attention(&stopped));
 
-    // Recovered denial on a finished successful turn (Mini #277 final result,
+    // Recovered denial on a finished successful turn (#277 final result,
     // and M1 #277 intermediate result events). Must not poison the run.
     let recovered: Value = serde_json::from_str(
         r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"VERDICT: PASS. TOTAL: 48/48","permission_denials":[{"tool_name":"Bash"}],"usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -1415,7 +1415,7 @@ fn grok_usage_cost_is_ticks_not_dollars() {
 
 #[test]
 fn stderr_quota_line_finds_agy_quota_errors_only() {
-    // #361: what agy printed on the Mini and the M1, exit 3, empty stdout.
+    // #361: what agy printed on the hub host and the M1, exit 3, empty stdout.
     let agy = "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m34s.";
     assert_eq!(stderr_quota_line(agy), Some(agy));
     let noisy = format!("loading config\n  {agy}\n");

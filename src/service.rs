@@ -890,7 +890,7 @@ impl Ops for SystemOps {
             }
             // launchd can still be removing the job when `print` already
             // fails: a bootstrap straight after a bootout returned rc 5 on a
-            // live Mini (2026-12-04) and worked a few seconds later.
+            // a live host (2026-12-04) and worked a few seconds later.
             let domain = format!("gui/{uid}");
             let plist = file.display().to_string();
             let mut last = String::new();
@@ -2476,13 +2476,13 @@ mod tests {
     /// launchd and systemd know them by name, not by home.
     #[test]
     fn a_foreign_home_cannot_touch_the_live_service_names() {
-        let real = Path::new("/Users/tom");
+        let real = Path::new("/Users/me");
         let temp = Path::new("/tmp/atr-stage");
         for name in ["dev.atr.serve", "dev.atr.hub", "atr", "atr-hub"] {
             let why = foreign_home_refusal(name, temp, Some(real)).expect(name);
             assert!(why.contains("refusing to touch"), "{why}");
             assert!(
-                why.contains("/Users/tom") && why.contains("/tmp/atr-stage"),
+                why.contains("/Users/me") && why.contains("/tmp/atr-stage"),
                 "{why}"
             );
             assert!(
@@ -2521,10 +2521,10 @@ mod tests {
             assert!(url_is_local(u), "{u}");
         }
         for u in [
-            "https://mini.example.ts.net",
-            "https://mini.example.ts.net:8443/x",
+            "https://mhost.example.ts.net",
+            "https://mhost.example.ts.net:8443/x",
             "http://10.0.0.5:7421",
-            "http://127.example.com.evil.net@mini.ts.net",
+            "http://127.example.com.evil.net@mhost.ts.net",
         ] {
             assert!(!url_is_local(u), "{u}");
         }
@@ -2816,7 +2816,7 @@ mod tests {
         let pair = pair_in(
             home.path(),
             "127.0.0.1:47432",
-            "[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\n",
+            "[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\n",
         );
         let opts = InstallOpts {
             role: Some(InstallRole::Worker),
@@ -2863,17 +2863,17 @@ mod tests {
         let pair = pair_in(
             home.path(),
             "127.0.0.1:47429",
-            "[hub_report]\nhub_url = \"https://mini.example.ts.net:8443\"\nworker = \"m1\"\n",
+            "[hub_report]\nhub_url = \"https://mhost.example.ts.net:8443\"\nworker = \"m1\"\n",
         );
         let (role, why) = default_role(&pair);
         assert_eq!(role, InstallRole::Worker);
-        assert!(why.unwrap().contains("mini.example.ts.net"));
+        assert!(why.unwrap().contains("mhost.example.ts.net"));
 
         let home = tempfile::tempdir().unwrap();
         let pair = pair_in(
             home.path(),
             "127.0.0.1:47430",
-            "[hub_report]\nhub_url = \"http://127.0.0.1:7421\"\nworker = \"mini\"\n",
+            "[hub_report]\nhub_url = \"http://127.0.0.1:7421\"\nworker = \"mhost\"\n",
         );
         assert_eq!(default_role(&pair).0, InstallRole::Split);
 
@@ -3845,8 +3845,8 @@ mod tests {
     #[test]
     fn auto_login_reads_the_answer_of_defaults() {
         assert_eq!(
-            auto_login_from(true, "tom\n", ""),
-            AutoLogin::User("tom".into())
+            auto_login_from(true, "alice\n", ""),
+            AutoLogin::User("alice".into())
         );
         assert_eq!(auto_login_from(true, "\n", ""), AutoLogin::Off);
         // The key is not set: macOS 27 and older releases word it differently.

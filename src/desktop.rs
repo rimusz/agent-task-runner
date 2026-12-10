@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn linux_parsing() {
-        let list = "  2 1000 rimas seat0 tty2\n  5 1001 bob - -\n  7 1000 rimas - pts/1\n";
+        let list = "  2 1000 alice seat0 tty2\n  5 1001 bob - -\n  7 1000 alice - pts/1\n";
         assert_eq!(session_ids_for_uid(list, "1000"), vec!["2", "7"]);
         assert!(linux_session_usable(
             "Type=wayland\nActive=yes\nRemote=no\nLockedHint=no\n"
@@ -180,11 +180,11 @@ mod tests {
 
     #[test]
     fn macos_parsing() {
-        assert!(macos_session_usable("tom", "tom", "| {}"));
-        assert!(!macos_session_usable("root", "tom", ""));
+        assert!(macos_session_usable("alice", "alice", "| {}"));
+        assert!(!macos_session_usable("root", "alice", ""));
         assert!(!macos_session_usable(
-            "tom",
-            "tom",
+            "alice",
+            "alice",
             "\"CGSSessionScreenIsLocked\"=Yes"
         ));
     }
