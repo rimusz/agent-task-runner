@@ -4247,3 +4247,49 @@ fn window_buttons_are_the_shared_list() {
         out[0].text
     );
 }
+
+/// #403: the digest's provider lines cover the same window as its task line,
+/// the last 24 hours: a run and its usage 25 h old are left out, the ones
+/// 23 h old (the day before, most hours of the day) are in.
+#[test]
+fn daily_summary_provider_lines_cover_the_last_24_hours() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let now = Timestamp::now();
+    let ago = |h: i64| crate::rfc3339::secs(now - jiff::SignedDuration::from_hours(h));
+    for (key, hours, outcome, cost) in [
+        ("old-25h", 25, "failed", 5.0),
+        ("new-23h", 23, "success", 0.7),
+    ] {
+        shared.db.upsert_task(key, "/repo", None).unwrap();
+        let run = shared.db.start_run(key, "claude", "m").unwrap();
+        shared.db.finish_run(run, outcome, Some(0)).unwrap();
+        shared
+            .db
+            .set_run_times(run, &ago(hours), &ago(hours))
+            .unwrap();
+        shared
+            .db
+            .insert_usage_at(
+                run,
+                None,
+                "claude",
+                100,
+                5,
+                0,
+                0,
+                Some(cost),
+                Some("est"),
+                "{}",
+                &ago(hours),
+            )
+            .unwrap();
+    }
+    let text = daily_summary_text(&shared);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("claude $"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.starts_with("claude $0.70 "), "{line}");
+    assert!(line.contains(" ok=1 fail=0"), "{line}");
+}
