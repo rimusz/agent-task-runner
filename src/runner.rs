@@ -2556,7 +2556,7 @@ sleep 30
     #[tokio::test]
     async fn run_cli_stops_proof_lane_early_on_hard_flow_failure() {
         let ev_dir = tempfile::tempdir().unwrap();
-        let run_dir = ev_dir.path().join("E-356-M1PRO-0bb1067b-android");
+        let run_dir = ev_dir.path().join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
         let lanes = run_dir.join("lanes.txt");
         let flow_log = run_dir.join("flow.log");
@@ -2695,7 +2695,7 @@ echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tok
     #[tokio::test]
     async fn run_cli_allows_proof_agent_to_exit_within_grace() {
         let ev_dir = tempfile::tempdir().unwrap();
-        let run_dir = ev_dir.path().join("E-356-M1PRO-0bb1067b-android");
+        let run_dir = ev_dir.path().join("E-356-M1-0bb1067b-android");
         std::fs::create_dir_all(&run_dir).unwrap();
         let lanes = run_dir.join("lanes.txt");
         let script = format!(

@@ -25,7 +25,7 @@ const HUB: &str = r#"
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -68,29 +68,29 @@ fn settings_are_off_by_default_and_validate_the_url_and_worker() {
     };
     // A trailing slash or the full route is accepted and normalised.
     for url in [
-        "https://mini.example.ts.net",
-        "https://mini.example.ts.net/",
-        "https://mini.example.ts.net/hub/report",
+        "https://mhost.example.ts.net",
+        "https://mhost.example.ts.net/",
+        "https://mhost.example.ts.net/hub/report",
     ] {
         let s = parse_settings(raw(url, "m1", "10s")).unwrap();
-        assert_eq!(s.hub_url, "https://mini.example.ts.net");
+        assert_eq!(s.hub_url, "https://mhost.example.ts.net");
         assert_eq!(s.heartbeat_interval, Duration::from_secs(10));
     }
     assert_eq!(
-        parse_settings(raw("http://127.0.0.1:7421", "mini", ""))
+        parse_settings(raw("http://127.0.0.1:7421", "mhost", ""))
             .unwrap()
             .hub_url,
         "http://127.0.0.1:7421"
     );
     for (url, worker, every, want) in [
-        ("mini.example.ts.net", "m1", "", "http:// or https://"),
+        ("mhost.example.ts.net", "m1", "", "http:// or https://"),
         ("https://", "m1", "", "plain base URL"),
-        ("https://user:pw@mini", "m1", "", "plain base URL"),
-        ("https://mini/?token=x", "m1", "", "plain base URL"),
-        ("https://mini", "", "", "[[worker]] name"),
-        ("https://mini", "bad name", "", "[[worker]] name"),
-        ("https://mini", "m1", "1s", "between 5s and 10m"),
-        ("https://mini", "m1", "1h", "between 5s and 10m"),
+        ("https://user:pw@mhost", "m1", "", "plain base URL"),
+        ("https://mhost/?token=x", "m1", "", "plain base URL"),
+        ("https://mhost", "", "", "[[worker]] name"),
+        ("https://mhost", "bad name", "", "[[worker]] name"),
+        ("https://mhost", "m1", "1s", "between 5s and 10m"),
+        ("https://mhost", "m1", "1h", "between 5s and 10m"),
         ("", "", "soon", "heartbeat_interval"),
     ] {
         let err = format!("{:#}", parse_settings(raw(url, worker, every)).unwrap_err());
@@ -123,7 +123,7 @@ fn config_key_parses_and_picks_the_target() {
     assert_eq!(
         target(&both.config.read().unwrap()),
         Some(Target::Local {
-            worker: "mini".into()
+            worker: "mhost".into()
         })
     );
     // A hub with remote workers only has nothing to report itself.
@@ -480,11 +480,11 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     assert_eq!(beats.len(), 1, "{beats:?}");
     assert_eq!(beats[0]["worker"], "m1");
     assert_eq!(beats[0]["last_event"], "start nixer-app-7");
-    // This hub is also the local worker `mini`: it reports in process.
+    // This hub is also the local worker `mhost`: it reports in process.
     assert_eq!(st["hub_report"]["target"], "this process");
     let lines = status_lines(&st).join("\n");
     assert!(
-        lines.starts_with("hub report: as mini to this process")
+        lines.starts_with("hub report: as mhost to this process")
             && lines.contains("hub heartbeats: m1 heartbeat ")
             && lines.contains("s ago, last report start nixer-app-7"),
         "{lines}"
@@ -509,7 +509,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
             && line("m1").contains("s ago, last report start nixer-app-7 "),
         "{text}"
     );
-    assert!(line("mini").ends_with("· no heartbeat yet"), "{text}");
+    assert!(line("mhost").ends_with("· no heartbeat yet"), "{text}");
     assert_eq!(rows[1]["heartbeat"]["worker"], "m1");
     assert!(rows[0]["heartbeat"].is_null());
     // Without the lookup the rows and text are as before.
@@ -531,7 +531,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     // First step: a boot report with the heartbeat and no events (baseline).
     let first = rep.step(&s, &cfg, &tgt).expect("first report is due");
     assert!(first.boot);
-    assert_eq!(first.worker, "mini");
+    assert_eq!(first.worker, "mhost");
     assert_eq!(first.interval_secs, 30);
     assert!(first.events.is_empty());
     assert_eq!(first.heartbeat.queued, 1);
@@ -579,7 +579,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     // (other processes) see what the serve process sees.
     let other = Shared::from_config(s.config_path.clone(), cfg.clone()).unwrap();
     let st = other.status_json();
-    assert_eq!(st["hub_report"]["worker"], "mini");
+    assert_eq!(st["hub_report"]["worker"], "mhost");
     assert_eq!(st["hub_report"]["failures"], 0);
     assert!(
         st["hub_report"]["last_ok_age_secs"].is_u64(),
@@ -608,10 +608,10 @@ fn local_delivery_stores_the_heartbeat_and_wakes_the_hub_loop() {
     let mut rep = Reporter::default();
     let report = rep.step(&s, &cfg, &tgt).unwrap();
     let got = deliver(&s, &tgt, report).unwrap();
-    assert_eq!(got["worker"], "mini");
+    assert_eq!(got["worker"], "mhost");
     // The boot report asks for one outcome pass.
     assert!(s.hub_link.take_pushed());
-    assert_eq!(s.db.hub_heartbeats().unwrap()[0].worker, "mini");
+    assert_eq!(s.db.hub_heartbeats().unwrap()[0].worker, "mhost");
 }
 
 #[test]
@@ -716,14 +716,14 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     let d = tempfile::tempdir().unwrap();
     let hub = shared_with(
         d.path(),
-        "[hub]\nenabled = true\n[[worker]]\nname = \"mini\"\nlocal = true\ndrain = true\n[[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
+        "[hub]\nenabled = true\n[[worker]]\nname = \"mhost\"\nlocal = true\ndrain = true\n[[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
     );
     let report = |worker: &str| Report {
         worker: worker.into(),
         interval_secs: 30,
         ..Report::default()
     };
-    assert_eq!(receive(&hub, report("mini")).body["drain"], true);
+    assert_eq!(receive(&hub, report("mhost")).body["drain"], true);
     assert_eq!(receive(&hub, report("m1")).body["drain"], false);
 
     let cfg = hub.config.read().unwrap().clone();

@@ -10,7 +10,7 @@ use crate::providers::ErrorClass;
 use anyhow::Result;
 use std::time::Duration;
 
-/// Ordered Claude ids from a signed-in `agy models` listing on the Mini
+/// Ordered Claude ids from a signed-in `agy models` listing on the hub host
 /// (2026-12-01): `claude-sonnet-5-5-medium`, then `claude-opus-5-5-medium`.
 /// That listing has Gemini and Claude effort tiers only. There is no OpenAI
 /// model, so an OpenAI fallback is not possible. Override with

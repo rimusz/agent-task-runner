@@ -162,7 +162,7 @@ pub fn names_allow(events: &[String], event: Event) -> bool {
     if events.is_empty() {
         return !event.is_opt_in();
     }
-    // Existing configs that list `stalled` (Mini) still receive cap alerts.
+    // Existing configs that list `stalled` (a live host) still receive cap alerts.
     // The Telegram text is never stall / CLI hang / heartbeat.
     event == Event::CapReached && events.iter().any(|e| e == Event::Stalled.as_str())
 }

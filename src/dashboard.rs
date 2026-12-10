@@ -1285,13 +1285,13 @@ kind = "claude"
             )
         };
         let off = crate::config::parse_config_toml(&base(
-            "[github]\nenabled = false\nrepo = \"owner/nixer\"\n[shadow]\nenabled = true\nrepo = \"TaskrApps/nixer-app\"\nrepo_path = \"/tmp/s\"\ngh_token_env = \"ATR_SHADOW_GH_TOKEN\"\n[telegram]\nenabled = true\n[telegram.assistant]\nenabled = true\n",
+            "[github]\nenabled = false\nrepo = \"owner/nixer\"\n[shadow]\nenabled = true\nrepo = \"OtherOrg/nixer-app\"\nrepo_path = \"/tmp/s\"\ngh_token_env = \"ATR_SHADOW_GH_TOKEN\"\n[telegram]\nenabled = true\n[telegram.assistant]\nenabled = true\n",
         ))
         .unwrap();
         let rows = repo_rows(&off, &dir.path().join("c.toml"));
         let modes: Vec<&str> = rows.iter().map(|r| r["mode"].as_str().unwrap()).collect();
         assert_eq!(modes, ["shadow"], "assistant is not a repo: {rows:?}");
-        assert_eq!(rows[0]["github"], "TaskrApps/nixer-app");
+        assert_eq!(rows[0]["github"], "OtherOrg/nixer-app");
         assert_eq!(rows[0]["token_env"], "ATR_SHADOW_GH_TOKEN");
         let on = crate::config::parse_config_toml(&base(
             "[github]\nenabled = true\nrepo = \"acme/app\"\nlabel = \"for:atr\"\n",
@@ -1449,7 +1449,7 @@ kind = "claude"
     #[test]
     fn finished_excludes_telegram_assistant_runs() {
         let (shared, _dir) = harness();
-        for key in ["tg873752741", "job-1"] {
+        for key in ["tg12345", "job-1"] {
             shared.db.upsert_task(key, "/tmp/my-repo", None).unwrap();
             let run = shared.db.start_run(key, "claude", "opus").unwrap();
             shared.db.finish_run(run, "success", Some(0)).unwrap();
@@ -2042,7 +2042,7 @@ kind = "claude"
         crate::plan_usage::cache_clear();
         let (shared, _dir) = harness();
         let reason =
-            "tier=easy -> spark (windows: spark unknown; host: mini (load 0.25/0.85, mem 24576 MiB))";
+            "tier=easy -> spark (windows: spark unknown; host: mhost (load 0.25/0.85, mem 24576 MiB))";
         shared.db.upsert_task("demo-rt1", "/repo", Some(1)).unwrap();
         shared.db.set_task_route_reason("demo-rt1", reason).unwrap();
 

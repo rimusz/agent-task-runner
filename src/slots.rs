@@ -647,7 +647,7 @@ kind = "claude"
             TaskSlot::Testing
         );
         assert_eq!(
-            classify(&cfg, &task("mini-ab12cd34-ios", "", "reply", "git", false)),
+            classify(&cfg, &task("mhost-ab12cd34-ios", "", "reply", "git", false)),
             TaskSlot::Testing
         );
         assert_eq!(

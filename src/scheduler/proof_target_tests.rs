@@ -352,3 +352,186 @@ async fn coding_task_is_not_asked_about_on_github() {
     assert_eq!(fx.claude_runs(), 1);
     assert_eq!(fx.gh_log(), "", "gh must not be called for a coding task");
 }
+
+impl Fixture {
+    /// Push a new commit to pull request 7 on the remote, adding
+    /// `tests/more.sh`, and point the fake `gh` at it. Returns the new head.
+    fn push_to_pull_request(&self) -> String {
+        let seed = self.dir.path().join("seed");
+        std::fs::write(seed.join("tests/more.sh"), "MORE\n").unwrap();
+        git(&seed, &["add", "tests/more.sh"]);
+        git(&seed, &["commit", "-m", "pull request adds a test"]);
+        let head = rev(&seed, "HEAD");
+        let origin = self.dir.path().join("origin.git");
+        git(
+            &seed,
+            &[
+                "push",
+                "--force",
+                &origin.display().to_string(),
+                "pr:refs/pull/7/head",
+            ],
+        );
+        std::fs::write(
+            self.dir.path().join("gh/pull.json"),
+            format!(r#"{{"state":"open","merged":false,"head":{{"sha":"{head}"}}}}"#),
+        )
+        .unwrap();
+        head
+    }
+}
+
+/// #404: a proof lane that gets its kept tree back (its pool slot, or its own
+/// tree from an earlier turn) and has no start note must get one at the pull
+/// request head. Without it `protect_tests` diffed against `develop` and
+/// blamed the pull request's own test edits (`tests_modified`).
+#[tokio::test]
+async fn kept_tree_without_a_start_note_records_the_pull_request_head() {
+    for pool in [true, false] {
+        let fx = Fixture::new(pool, "PR");
+        fx.github_says(OPEN_PR);
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str())
+        );
+
+        // The note is gone (an older atr made the tree, or it was lost). A
+        // comment on the pull request queues a follow-up on the same tree.
+        worktree::clear_proof_start(&fx.repo, KEY);
+        assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), "develop");
+        let db = &fx.shared.db;
+        db.enqueue_message(KEY, "run it again", "github-comment")
+            .unwrap();
+        db.set_status(KEY, "running").unwrap();
+        let provider = fx.cfg.provider("claude").unwrap().clone();
+        run_claimed(fx.shared.clone(), KEY.into(), provider)
+            .await
+            .unwrap();
+        let t = db.get_task(KEY).unwrap().unwrap();
+
+        assert_eq!(
+            t.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "pool={pool}: the follow-up keeps its tree"
+        );
+        assert_eq!(fx.claude_runs(), 2, "pool={pool}");
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(
+            db.last_run_outcome(KEY).unwrap().as_deref(),
+            Some("success"),
+            "pool={pool}: protect_tests must not blame the pull request's own test edit"
+        );
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str()),
+            "pool={pool}: the note is written again on the kept tree"
+        );
+        assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), fx.pr_head);
+    }
+}
+
+/// The pull request moved on while the lane kept its tree at the older head:
+/// the note is the older head the tree holds, not the new one (which would
+/// show the new push's test files as removed by the run).
+#[tokio::test]
+async fn kept_tree_at_an_older_pull_request_head_records_that_head() {
+    for pool in [true, false] {
+        let fx = Fixture::new(pool, "PR");
+        fx.github_says(OPEN_PR);
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        worktree::clear_proof_start(&fx.repo, KEY);
+
+        let new_head = fx.push_to_pull_request();
+        assert_ne!(new_head, fx.pr_head);
+        let t = fx.run("one more round").await;
+
+        assert_eq!(
+            t.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "pool={pool}"
+        );
+        assert_eq!(rev(&wt, "HEAD"), fx.pr_head, "pool={pool}: tree not reset");
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str()),
+            "pool={pool}: the note is the head the tree was made at"
+        );
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(
+            fx.shared.db.last_run_outcome(KEY).unwrap().as_deref(),
+            Some("success"),
+            "pool={pool}"
+        );
+    }
+}
+
+/// A kept tree that started at the base branch (GitHub could not be asked
+/// then) holds none of the pull request: it gets no note, and the base
+/// branch stays the baseline.
+#[tokio::test]
+async fn kept_tree_that_started_at_the_base_branch_gets_no_note() {
+    for pool in [true, false] {
+        let fx = Fixture::new(pool, "DEVELOP");
+        fx.github_says(OPEN_PR);
+        let down = fx.dir.path().join("gh/down");
+        std::fs::write(&down, "").unwrap();
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        assert_eq!(rev(&wt, "HEAD"), fx.develop);
+
+        std::fs::remove_file(&down).unwrap();
+        let t = fx.run("one more round").await;
+        assert_eq!(
+            t.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "pool={pool}"
+        );
+        assert_eq!(worktree::proof_start(&fx.repo, KEY), None, "pool={pool}");
+        assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), "develop");
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+    }
+}
+
+#[test]
+fn item_for_says_why_a_proof_lane_cannot_be_looked_up() {
+    let fx = Fixture::new(false, "PR");
+    let lane = |repo: Option<&str>, issue: Option<i64>, key: &str| crate::db::Task {
+        key: key.into(),
+        repo: repo.map(str::to_string),
+        issue,
+        ..crate::db::Task::default()
+    };
+    let repo = fx.repo.display().to_string();
+    assert_eq!(
+        crate::proof_target::item_for(&fx.cfg, &lane(Some(&repo), Some(7), KEY)),
+        Some(Ok(("o/app".to_string(), 7)))
+    );
+    // The hub names the repo by its `[[repo]]` name.
+    assert_eq!(
+        crate::proof_target::item_for(&fx.cfg, &lane(Some("app"), None, KEY)),
+        Some(Ok(("o/app".to_string(), 7))),
+        "the number comes from the key"
+    );
+    let no_number = crate::proof_target::item_for(&fx.cfg, &lane(Some(&repo), None, "app-ios"));
+    assert!(
+        matches!(&no_number, Some(Err(why)) if why.contains("number")),
+        "{no_number:?}"
+    );
+    let no_slug =
+        crate::proof_target::item_for(&fx.cfg, &lane(Some("/elsewhere/other-repo"), Some(7), KEY));
+    assert!(
+        matches!(&no_slug, Some(Err(why)) if why.contains("GitHub slug")),
+        "{no_slug:?}"
+    );
+    assert_eq!(
+        crate::proof_target::item_for(&fx.cfg, &lane(Some(&repo), Some(7), "app-7")),
+        None,
+        "a coding task is never looked up"
+    );
+}

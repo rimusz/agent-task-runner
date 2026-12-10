@@ -19,7 +19,7 @@ serve = true
 [hub]
 enabled = true
 [[worker]]
-name = "mini"
+name = "mhost"
 local = true
 [[worker]]
 name = "m1"
@@ -34,13 +34,13 @@ providers = ["grok", "claude"]
 name = "app"
 path = "/hub/app"
 github = "acme/app"
-label = "atr:mini,atr:mini:ios,atr:mini:android"
+label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
 notify_agent = "nixer"
 [[repo]]
 name = "atr"
 path = "/hub/atr"
 github = "acme/agent-task-runner"
-label = "atr:mini"
+label = "atr:mhost"
 "#;
 
 fn hub() -> Config {
@@ -135,8 +135,8 @@ fn the_hub_publishes_class_lists_repos_and_worker_labels_and_nothing_local() {
                 label: "atr:m1".into()
             },
             SharedWorker {
-                name: "mini".into(),
-                label: "atr:mini".into()
+                name: "mhost".into(),
+                label: "atr:mhost".into()
             },
         ]
     );
@@ -170,7 +170,7 @@ fn the_version_follows_the_shared_lists_only() {
         ),
         ("strict = true", "strict = false"),
         ("priority = 10", "priority = 5"),
-        ("notify_agent = \"nixer\"", "notify_agent = \"termo\""),
+        ("notify_agent = \"nixer\"", "notify_agent = \"operator\""),
         ("github = \"acme/app\"", "github = \"acme/app2\""),
         ("name = \"m1\"", "name = \"m2\""),
     ] {
@@ -201,11 +201,11 @@ fn the_repo_list_is_the_hub_routed_enabled_repos_with_a_slug() {
 
 #[test]
 fn a_repo_kept_on_other_workers_is_not_missing_here() {
-    // [hub.allowed_workers] keeps the atr repo on rsmbp (by [[repo]] name).
-    let text = format!("{PROVIDERS}{HUB}\n[hub.allowed_workers]\natr = [\"rsmbp\"]\n");
+    // [hub.allowed_workers] keeps the atr repo on rhost (by [[repo]] name).
+    let text = format!("{PROVIDERS}{HUB}\n[hub.allowed_workers]\natr = [\"rhost\"]\n");
     let doc = Published::from_config(&parse_config_toml(&text).unwrap());
     assert!(doc.repos[0].workers.is_empty(), "app: every worker");
-    assert_eq!(doc.repos[1].workers, vec!["rsmbp"]);
+    assert_eq!(doc.repos[1].workers, vec!["rhost"]);
     assert_ne!(doc.version, Published::from_config(&hub()).version);
     doc.validate().unwrap();
 
@@ -214,7 +214,7 @@ fn a_repo_kept_on_other_workers_is_not_missing_here() {
     let a = overlay(&mut c, &doc, "");
     assert!(a.missing_repos.is_empty(), "{:?}", a.missing_repos);
     // A worker in the list, or one that did not say who it is, still hears about it.
-    for who in ["worker = \"rsmbp\"", ""] {
+    for who in ["worker = \"rhost\"", ""] {
         let mut c = cfg(&WORKER.replace("worker = \"m1\"", who));
         let a = overlay(&mut c, &doc, "");
         assert_eq!(
@@ -516,7 +516,7 @@ fn status_json_is_null_off_and_shows_each_side() {
     assert_eq!(v["mode"], "hub");
     assert_eq!(v["version"], json!(version));
     assert_eq!(v["revision"], 1);
-    assert_eq!(v["workers"][0]["name"], "mini");
+    assert_eq!(v["workers"][0]["name"], "mhost");
     assert_eq!(v["workers"][0]["state"], "local");
     assert_eq!(v["workers"][1]["state"], "not checked");
     assert_eq!(v["flagged"], 0);
@@ -679,7 +679,7 @@ fn the_text_view_names_the_lists_the_version_and_each_worker() {
     let version = Published::from_config(&h).version;
     let drifts = vec![
         (
-            "mini".to_string(),
+            "mhost".to_string(),
             Drift {
                 state: DriftState::Local,
                 version: None,
@@ -704,7 +704,7 @@ fn the_text_view_names_the_lists_the_version_and_each_worker() {
         "{t}"
     );
     assert!(t.contains("  app  acme/app  notify nixer\n"), "{t}");
-    assert!(t.contains("  mini  local\n"), "{t}");
+    assert!(t.contains("  mhost  local\n"), "{t}");
     assert!(
         t.contains(&format!("  m1  DRIFT: has 0123456789ab (hub {version})\n")),
         "{t}"

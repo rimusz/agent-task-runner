@@ -72,9 +72,9 @@ fn line(views: &[WorkerView], kind: &IntakeKind) -> String {
     line
 }
 
-/// The wait of nixer-app #399 (2026-12-05): an iOS + Android proof, `mini`
+/// The wait of an app repo issue (2026-12-05): an iOS + Android proof, `mhost`
 /// and `m1` up and idle with 2 of 2 slots free, both reporting
-/// `capabilities.android = false`, and `rsmbp` draining with only its coding
+/// `capabilities.android = false`, and `rhost` draining with only its coding
 /// label on the repo.
 #[test]
 fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
@@ -82,13 +82,13 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
     let mut cfg = r.cfg.clone();
     cfg.workers[2].drain = true;
     let r = Rig { cfg, ..r };
-    r.st.set("mini", Some(idle("mini", true, false)));
+    r.st.set("mhost", Some(idle("mhost", true, false)));
     r.st.set("m1", Some(idle("m1", true, false)));
-    let mut rsmbp = idle("rsmbp", true, true);
-    rsmbp["repos"] = json!([
-        {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": "atr:rsmbp"},
+    let mut rhost = idle("rhost", true, true);
+    rhost["repos"] = json!([
+        {"name": "nixer-app", "enabled": true, "mode": "direct", "github": REPO, "label": "atr:rhost"},
     ]);
-    r.st.set("rsmbp", Some(rsmbp));
+    r.st.set("rhost", Some(rhost));
     r.gh.issue(REPO, 399, &["atr:go"]);
 
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
@@ -98,20 +98,20 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
     // take it", which is what puts the issue in the dashboard's top line.
     assert_eq!(
         recorded(&r, "acme/nixer-app#399"),
-        "no worker can take it (mini: needs android, this worker has none; \
+        "no worker can take it (mhost: needs android, this worker has none; \
          m1: needs android, this worker has none; \
-         rsmbp: draining (does not watch atr:rsmbp:ios or atr:rsmbp:android on acme/nixer-app))"
+         rhost: draining (does not watch atr:rhost:ios or atr:rhost:android on acme/nixer-app))"
     );
     // `atr status` prints the same line, beside workers it shows as free.
     let memo = r.memo.status_json();
     let lines = placement::status_lines(&memo);
     assert!(
-        lines[0].contains("mini free") && lines[0].contains("m1 free"),
+        lines[0].contains("mhost free") && lines[0].contains("m1 free"),
         "{lines:?}"
     );
     assert!(
         lines.iter().any(|l| l.starts_with(
-            "hub waiting: acme/nixer-app#399 — no worker can take it (mini: needs android, this worker has none; "
+            "hub waiting: acme/nixer-app#399 — no worker can take it (mhost: needs android, this worker has none; "
         )),
         "{lines:?}"
     );
@@ -130,7 +130,7 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
         got,
         vec![
             ("android".to_string(), "m1".to_string()),
-            ("ios".to_string(), "mini".to_string())
+            ("ios".to_string(), "mhost".to_string())
         ]
     );
     assert!(r.memo.status_json()["waiting"]
@@ -143,16 +143,16 @@ fn an_idle_worker_without_android_says_so_and_a_draining_one_says_draining() {
 /// two that may take it say what they lack.
 #[test]
 fn a_worker_not_allowed_for_the_class_closes_the_line() {
-    let r = fleet_rig("[hub.allowed_workers]\nproof = [\"mini\", \"m1\"]\n");
-    r.st.set("mini", Some(idle("mini", true, false)));
+    let r = fleet_rig("[hub.allowed_workers]\nproof = [\"mhost\", \"m1\"]\n");
+    r.st.set("mhost", Some(idle("mhost", true, false)));
     r.st.set("m1", Some(idle("m1", false, false)));
     r.gh.issue(REPO, 7, &["atr:go"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert_eq!(
         recorded(&r, "acme/nixer-app#7"),
-        "no worker can take it (mini: needs android, this worker has none; \
+        "no worker can take it (mhost: needs android, this worker has none; \
          m1: needs ios and android, this worker has neither; \
-         not allowed for acme/nixer-app proof: rsmbp)"
+         not allowed for acme/nixer-app proof: rhost)"
     );
 }
 
@@ -161,11 +161,11 @@ fn a_worker_not_allowed_for_the_class_closes_the_line() {
 #[test]
 fn a_lane_label_that_is_not_watched_is_named() {
     let r = fleet_rig("");
-    // mini runs a proof lane of another issue. m1 watches only its iOS label.
+    // mhost runs a proof lane of another issue. m1 watches only its iOS label.
     r.st.set(
-        "mini",
+        "mhost",
         Some(fleet_status(
-            "mini",
+            "mhost",
             vec![cli_task("nixer-app-5-ios", "nixer-app", "running", "")],
         )),
     );
@@ -174,27 +174,27 @@ fn a_lane_label_that_is_not_watched_is_named() {
     r.st.set("m1", Some(m1));
     r.gh.issue(REPO, 8, &["atr:go"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
-    // It ends by itself: mini has Android and is only busy.
+    // It ends by itself: mhost has Android and is only busy.
     assert_eq!(
         recorded(&r, "acme/nixer-app#8"),
-        "no worker under limits (mini: busy (proof lane); \
+        "no worker under limits (mhost: busy (proof lane); \
          m1: does not watch atr:m1:android on acme/nixer-app; \
-         rsmbp: has no [[repo]] for acme/nixer-app)"
+         rhost: has no [[repo]] for acme/nixer-app)"
     );
     // A coding issue of a repo whose label the worker does not watch.
     r.gh.issue(ATR_REPO, 9, &["atr:code"]);
     r.st.set(
-        "rsmbp",
+        "rhost",
         Some(fleet_status(
-            "rsmbp",
+            "rhost",
             vec![cli_task("x-1", "scratch", "running", "")],
         )),
     );
     assert_eq!(r.hub().intake_tick().unwrap(), 0);
     assert_eq!(
         recorded(&r, "acme/agent-task-runner#9"),
-        "no worker under limits (mini: does not watch atr:mini on acme/agent-task-runner; \
-         m1: has no [[repo]] for acme/agent-task-runner; rsmbp: busy (coding))"
+        "no worker under limits (mhost: does not watch atr:mhost on acme/agent-task-runner; \
+         m1: has no [[repo]] for acme/agent-task-runner; rhost: busy (coding))"
     );
 }
 
@@ -382,15 +382,15 @@ fn busy_is_the_reason_only_for_work_it_keeps_out() {
 /// anyway follows in brackets. A state that passes still gives way (#253).
 #[test]
 fn a_draining_worker_reads_draining_also_for_a_repo_it_does_not_watch() {
-    let gap = || "does not watch atr:rsmbp on acme/nixer-app".to_string();
+    let gap = || "does not watch atr:rhost on acme/nixer-app".to_string();
     let blocked = |why: &str| Avail::Blocked(why.into());
     assert_eq!(
         placement::with_gap(&blocked("draining"), gap()),
-        "draining (does not watch atr:rsmbp on acme/nixer-app)"
+        "draining (does not watch atr:rhost on acme/nixer-app)"
     );
     assert_eq!(
         placement::with_gap(&blocked("disabled"), gap()),
-        "disabled (does not watch atr:rsmbp on acme/nixer-app)"
+        "disabled (does not watch atr:rhost on acme/nixer-app)"
     );
     for passing in ["GitHub intake off", "projected load 1.10/core > 0.85"] {
         assert_eq!(placement::with_gap(&blocked(passing), gap()), gap());
