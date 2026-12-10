@@ -1547,12 +1547,21 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         .iter()
         .filter(|t| matches!(t.status.as_str(), "needs_attention" | "failed") && is_today(t))
         .map(|t| {
-            let state = if t.status == "needs_attention" {
-                "needs you"
-            } else {
-                "failed"
-            };
             let reason = digest_task_reason(t);
+            // #424: one its repo owner handles says who has it.
+            let state = if t.status == "needs_attention" {
+                match crate::notify::needs_attention_owner(
+                    &cfg,
+                    crate::notify::Event::NeedsAttention,
+                    &format!("{} {reason}", t.result_text),
+                    t.repo.as_deref(),
+                ) {
+                    Some(o) => format!("sent back to {o}"),
+                    None => "needs you".to_string(),
+                }
+            } else {
+                "failed".to_string()
+            };
             let link = digest_task_link(&cfg, t);
             let mut s = format!("• {} — {state}", t.key);
             if !reason.is_empty() {
