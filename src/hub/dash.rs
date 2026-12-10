@@ -1904,12 +1904,20 @@ fn worker_rows(
                     }
                     recent_failure = at.is_none_or(|a| when.recent(a));
                     let lead = if status == "needs_attention" {
-                        "needs you"
+                        match crate::notify::needs_attention_owner(
+                            i.cfg,
+                            crate::notify::Event::NeedsAttention,
+                            s(t, "why"),
+                            Some(s(t, "repo")),
+                        ) {
+                            Some(o) => format!("sent back to {o}"),
+                            None => "needs you".to_string(),
+                        }
                     } else {
-                        "failed"
+                        "failed".to_string()
                     };
                     let reason = if why.is_empty() {
-                        lead.to_string()
+                        lead
                     } else {
                         format!("{lead}: {why}")
                     };

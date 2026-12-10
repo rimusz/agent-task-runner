@@ -2923,4 +2923,14 @@ owner = "app-bot"
     let summary = v["overall"]["summary"].as_str().unwrap();
     assert!(summary.ends_with("· sent back to app-bot (2)"), "{summary}");
     assert!(summary.contains("0 stuck"), "{summary}");
+    let failed = v["tasks"]["failed_7d"]["rows"].as_array().unwrap();
+    let r = failed
+        .iter()
+        .find(|r| r["what"] == "example-app #2")
+        .unwrap();
+    assert_eq!(
+        r["reason"], "sent back to app-bot: NO-OP example-app-2: no file changes",
+        "{r}"
+    );
+    assert!(r.get("stuck").is_none(), "{r}");
 }
