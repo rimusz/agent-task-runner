@@ -536,6 +536,10 @@ pub fn snapshot_period(
                 "output": u.map(|u| u.output).unwrap_or(0),
                 "cached": u.map(|u| u.cache_read).unwrap_or(0),
                 "cache_write": u.map(|u| u.cache_write).unwrap_or(0),
+                // Everything read, by the kind's rule (as the hub and /usage).
+                "read": u
+                    .map(|u| crate::usage::prompt_tokens(kind, u.input, u.cache_read, u.cache_write))
+                    .unwrap_or(0),
                 "hit": hit,
             })
         })

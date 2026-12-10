@@ -5,8 +5,15 @@ use super::*;
 /// `/status failed` can still reach older rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TgStatusScope {
-    Recent,
+    /// One of [`crate::period::FIXED`]; bare `/status` is the default.
+    Window(crate::period::Choice),
     AllTime,
+}
+
+impl TgStatusScope {
+    pub(super) fn recent() -> Self {
+        TgStatusScope::Window(crate::period::DEFAULT)
+    }
 }
 
 pub(super) struct TgStatusQuery {
@@ -22,10 +29,13 @@ pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
             filter: status::GroupFilter::all(),
             full: true,
             repo: None,
-            scope: TgStatusScope::Recent,
+            scope: TgStatusScope::recent(),
         };
     };
-    if crate::period::Choice::parse(first) == Some(crate::period::DEFAULT) {
+    // `/status 7d [repo]`: any of the fixed windows.
+    if let Some(c) =
+        crate::period::Choice::parse(first).filter(|c| crate::period::FIXED.contains(c))
+    {
         let repo = rest
             .get(1)
             .copied()
@@ -35,7 +45,7 @@ pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
             filter: status::GroupFilter::all(),
             full: true,
             repo,
-            scope: TgStatusScope::Recent,
+            scope: TgStatusScope::Window(c),
         };
     }
     if let Some(filter) = status::GroupFilter::from_name(first) {
@@ -55,7 +65,7 @@ pub(super) fn parse_status_args(rest: &[&str]) -> TgStatusQuery {
         filter: status::GroupFilter::all(),
         full: true,
         repo: Some(first.to_string()),
-        scope: TgStatusScope::Recent,
+        scope: TgStatusScope::recent(),
     }
 }
 
@@ -339,10 +349,9 @@ pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool
     let cfg = shared.config.read().unwrap().clone();
     let opts = crate::app::StatusJsonOpts {
         repo: q.repo.as_deref(),
-        since_ts: if q.scope == TgStatusScope::Recent {
-            crate::period::DEFAULT.since(Timestamp::now())
-        } else {
-            None
+        since_ts: match q.scope {
+            TgStatusScope::Window(c) => c.since(Timestamp::now()),
+            TgStatusScope::AllTime => None,
         },
         ..crate::app::StatusJsonOpts::default()
     };
@@ -372,10 +381,9 @@ pub(super) fn format_status_body_with(
 ) -> String {
     let now = Timestamp::now();
     let day_label = utc_tz().format_day_label(now);
-    let scope = if q.scope == TgStatusScope::Recent {
-        format!("{day_label} · {} (UTC)", crate::period::DEFAULT.label())
-    } else {
-        "All (UTC)".to_string()
+    let scope = match q.scope {
+        TgStatusScope::Window(c) => format!("{day_label} · {} (UTC)", c.label()),
+        TgStatusScope::AllTime => "All (UTC)".to_string(),
     };
     let intake = if paused { "paused" } else { "on" };
     let mut out = String::new();
@@ -425,7 +433,7 @@ pub(super) fn format_status_body_with(
         });
         out.push_str(&providers);
     }
-    if q.scope == TgStatusScope::Recent {
+    if matches!(q.scope, TgStatusScope::Window(_)) {
         let failing = v
             .get("hidden_older_failing")
             .and_then(|n| n.as_u64())
@@ -512,7 +520,7 @@ fn status_keyboard(q: &TgStatusQuery) -> Value {
             "callback_data": id,
         })
     };
-    let recent = q.scope == TgStatusScope::Recent && q.filter.is_all();
+    let recent = q.scope == TgStatusScope::recent() && q.filter.is_all();
     let running = q.filter.running && !q.filter.failing && !q.filter.done;
     let failed = q.filter.failing && !q.filter.running && !q.filter.done;
     let all = q.scope == TgStatusScope::AllTime && q.filter.is_all();
@@ -569,17 +577,19 @@ pub(super) fn nav_outgoing(
 pub(super) fn status_callback(data: &str) -> Option<TgStatusQuery> {
     let q = match data {
         "st:refresh" => parse_status_args(&[]),
-        // `st:today` is the button of an older card.
-        d if d.strip_prefix("st:").and_then(crate::period::Choice::parse)
-            == Some(crate::period::DEFAULT) =>
+        // `st:24h` (and `st:today`, the button of an older card).
+        d if d
+            .strip_prefix("st:")
+            .and_then(crate::period::Choice::parse)
+            .is_some_and(|c| crate::period::FIXED.contains(&c)) =>
         {
-            parse_status_args(&[])
+            parse_status_args(&[d.trim_start_matches("st:")])
         }
         "st:run" => TgStatusQuery {
             filter: status::GroupFilter::from_name("running").unwrap(),
             full: true,
             repo: None,
-            scope: TgStatusScope::Recent,
+            scope: TgStatusScope::recent(),
         },
         "st:fail" => parse_status_args(&["failed"]),
         "st:all" => parse_status_args(&["all"]),
@@ -789,6 +799,8 @@ fn parse_task_args(repo: Option<&str>) -> (TaskListScope, Option<String>, usize)
     match first.to_ascii_lowercase().as_str() {
         "all" => (TaskListScope::All, None, 0),
         "failed" | "fail" => (TaskListScope::Failed, None, 0),
+        // `/tasks 7` was the 7 day tab before the shared windows.
+        "7" => (TaskListScope::Window(crate::period::Choice::Days7), None, 0),
         w => match crate::period::Choice::parse(w).filter(|c| crate::period::FIXED.contains(c)) {
             Some(c) => (TaskListScope::Window(c), None, 0),
             None => (TaskListScope::recent(), Some(first.to_string()), 0),
@@ -1258,12 +1270,14 @@ pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String 
         out.push_str(&format!(
             "• {} — {}\n",
             html_escape(&r.provider),
-            usage_row_line(r)
+            usage_row_line(r, row_read(r))
         ));
     }
+    // The total row has no kind: its "in" is each provider's own, summed.
+    let read: i64 = report.by_provider.iter().map(row_read).sum();
     out.push_str(&format!(
         "\n<b>Total</b>: {}\n",
-        usage_row_line(&report.total)
+        usage_row_line(&report.total, read)
     ));
     let min = fmt_tokens(report.headline_min_input);
     out.push_str(&format!(
@@ -1277,11 +1291,17 @@ pub(super) fn format_usage_body(report: &crate::usage::SavingsReport) -> String 
     out
 }
 
+/// Everything a provider row read, by its kind's rule (`prompt_tokens`: a
+/// codex input already holds its cache writes).
+pub(super) fn row_read(r: &crate::usage::SavingsRow) -> i64 {
+    crate::usage::prompt_tokens(&r.kind, r.input, r.cache_read, r.cache_write)
+}
+
 /// `219k in · 39% cached · 2.2k out · saved $0.06`, human units: the same
-/// figures as a provider row on the hub dashboard (#403). "in" is everything
-/// read (uncached, cached and cache write).
-pub(super) fn usage_row_line(r: &crate::usage::SavingsRow) -> String {
-    let input = format!("{} in", fmt_tokens(r.input + r.cache_read + r.cache_write));
+/// figures as a provider row on the hub dashboard (#403). `read` ("in") is
+/// everything read ([`row_read`], or the providers' sum for the total).
+pub(super) fn usage_row_line(r: &crate::usage::SavingsRow, read: i64) -> String {
+    let input = format!("{} in", fmt_tokens(read));
     let cached = format!("{} cached", fmt_pct(r.hit));
     let output = format!("{} out", fmt_tokens(r.output));
     let saved = fmt_saved(r.saved_usd);

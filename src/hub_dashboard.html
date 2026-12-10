@@ -325,6 +325,7 @@ summary:hover { color: var(--ink); }
   .work td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); }
   .work td.empty-cell { display: none; }
   .work td.title { font-weight: 600; }
+  .work td.title::before { content: none; }
   .work td.nowrap { white-space: normal; }
 }
 pre {
@@ -753,7 +754,7 @@ function workRow(r, when) {
   return "<tr" + (r.stuck ? ' class="stuck"' : "") + ">" +
     cell("Machine", esc(r.machine || "")) +
     cell("Task", (r.what ? esc(r.what) : "") + (links ? '<div class="small">' + links + "</div>" : ""), "nowrap") +
-    '<td class="title">' + esc(r.title) + "</td>" +
+    '<td class="title" data-label="Title">' + esc(r.title) + "</td>" +
     cell("Provider", esc(r.provider || "")) +
     cell("Class", esc(r.class || "")) +
     cell(when, esc(r.since || ""), "nowrap") +
@@ -785,28 +786,41 @@ function tasks(t) {
 
 // BEGIN usage helpers (pure; tested under node by src/hub/dash/tests.rs)
 const PALETTE = ["#2a78d6", "#e08a1e", "#1aa37a", "#9a5bd1", "#d03b6e", "#5f6b7a", "#b0a21b", "#2aa5b8"];
-function cellTokens(c) {
-  return (c.input || 0) + (c.cached || 0) + (c.cache_write || 0) + (c.output || 0);
+// Everything read, by the provider kind's rule (as `usage::prompt_tokens`):
+// a codex input already holds its cache writes, other kinds add them.
+function readTokens(c, kind) {
+  const r = (c.input || 0) + (c.cached || 0);
+  return kind === "codex" ? r : r + (c.cache_write || 0);
 }
+// Read plus written: the height of a bar in the tokens chart.
+function cellTokens(c, kind) { return readTokens(c, kind) + (c.output || 0); }
 // Cached tokens over everything read: null when nothing was read.
-function cacheHit(c) {
-  const all = (c.input || 0) + (c.cached || 0) + (c.cache_write || 0);
+function cacheHit(c, kind) {
+  const all = readTokens(c, kind);
   return all > 0 ? Math.round(100 * (c.cached || 0) / all) : null;
 }
-function addCells(list) {
+// Cells of one provider (`kind`) added up; `read` and `tokens` by its rule.
+function addCells(list, kind) {
   const t = {runs: 0, successes: 0, input: 0, cached: 0, cache_write: 0, output: 0, cost_usd: null};
   list.forEach(c => {
     ["runs", "successes", "input", "cached", "cache_write", "output"].forEach(k => { t[k] += c[k] || 0; });
     if (c.cost_usd != null) t.cost_usd = (t.cost_usd || 0) + c.cost_usd;
   });
-  t.tokens = cellTokens(t);
+  t.read = readTokens(t, kind);
+  t.tokens = cellTokens(t, kind);
   return t;
 }
 // The last n cells of a by_day list (the list ends today).
 function lastDays(list, n) { return (list || []).slice(-n); }
-function providerTotals(p, n) { return addCells(lastDays(p.by_day, n)); }
+function providerTotals(p, n) { return addCells(lastDays(p.by_day, n), p.kind); }
+// Every provider added up; `read` and `tokens` are each provider's own,
+// summed (merged fields have no kind).
 function historyTotals(h, n) {
-  return addCells(((h && h.providers) || []).flatMap(p => lastDays(p.by_day, n)));
+  const per = ((h && h.providers) || []).map(p => providerTotals(p, n));
+  const t = addCells(per, "");
+  t.read = per.reduce((a, x) => a + x.read, 0);
+  t.tokens = per.reduce((a, x) => a + x.tokens, 0);
+  return t;
 }
 // One entry per day in the range, with each provider's cell for that day.
 function dailySeries(h, n) {
@@ -815,8 +829,8 @@ function dailySeries(h, n) {
   const total = ((h && h.days) || []).length;
   return days.map((day, i) => {
     const at = total - days.length + i;
-    const cells = provs.map(p => ({name: p.name, cell: (p.by_day || [])[at] || {}}));
-    return {day, cells, tokens: cells.reduce((a, c) => a + cellTokens(c.cell), 0)};
+    const cells = provs.map(p => ({name: p.name, kind: p.kind, cell: (p.by_day || [])[at] || {}}));
+    return {day, cells, tokens: cells.reduce((a, c) => a + cellTokens(c.cell, c.kind), 0)};
   });
 }
 function fmtTok(n) {
@@ -882,8 +896,8 @@ function kpi(k, v, s) {
 function kpis(h, n) {
   if (!hasHistory(h)) return "";
   const t = h.totals || historyTotals(h, n);
-  const read = t.read != null ? t.read : (t.input || 0) + (t.cached || 0) + (t.cache_write || 0);
-  const hit = t.hit_pct != null ? t.hit_pct : cacheHit(t);
+  const read = t.read != null ? t.read : historyTotals(h, n).read;
+  const hit = t.hit_pct != null ? t.hit_pct : (read > 0 ? Math.round(100 * (t.cached || 0) / read) : null);
   return kpi("Tokens in", fmtTok(read), (t.runs || 0) + " runs") +
     kpi("Served from cache", hit == null ? "–" : hit + "%", fmtTok(t.cached) + " cached") +
     kpi("Tokens out", fmtTok(t.output), (t.successes || 0) + " runs succeeded") +
@@ -894,15 +908,15 @@ function colorOf(h, name) {
   return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
 }
 function dayTitle(h, d) {
-  return bucketLabel(h, d.day) + "\n" + d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
-    c.name + ": " + fmtTok((c.cell.input || 0) + (c.cell.cached || 0) + (c.cell.cache_write || 0)) + " in, " + fmtTok(c.cell.output) + " out, " + (c.cell.runs || 0) + " runs").join("\n");
+  return bucketLabel(h, d.day) + "\n" + d.cells.filter(c => cellTokens(c.cell, c.kind) || c.cell.runs).map(c =>
+    c.name + ": " + fmtTok(readTokens(c.cell, c.kind)) + " in, " + fmtTok(c.cell.output) + " out, " + (c.cell.runs || 0) + " runs").join("\n");
 }
 function chart(h, n) {
   const series = dailySeries(h, n);
   const max = Math.max(1, ...series.map(d => d.tokens));
   const bars = series.map(d => '<div class="day" tabindex="0" title="' + esc(dayTitle(h, d)) + '" aria-label="' + esc(dayTitle(h, d).replace(/\n/g, "; ")) + '">' +
     d.cells.map(c => {
-      const t = cellTokens(c.cell);
+      const t = cellTokens(c.cell, c.kind);
       return t ? '<i style="height:' + (100 * t / max).toFixed(2) + '%;background:' + colorOf(h, c.name) + '"></i>' : "";
     }).join("") + "</div>").join("");
   const first = series[0] ? bucketLabel(h, series[0].day) : "", last = series.length ? bucketLabel(h, series[series.length - 1].day) : "";
@@ -915,17 +929,17 @@ function chart(h, n) {
 function tableView(h, n) {
   const series = dailySeries(h, n).slice().reverse();
   return '<div class="scroll"><table><thead><tr><th>' + (isHourly(h) ? "Hour" : "Day") + "</th><th>Provider</th><th>Runs</th><th>In</th><th>Out</th><th>Cached</th></tr></thead><tbody>" +
-    series.flatMap(d => d.cells.filter(c => cellTokens(c.cell) || c.cell.runs).map(c =>
-      "<tr><td>" + esc(bucketLabel(h, d.day)) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok((c.cell.input || 0) + (c.cell.cache_write || 0)) +
+    series.flatMap(d => d.cells.filter(c => cellTokens(c.cell, c.kind) || c.cell.runs).map(c =>
+      "<tr><td>" + esc(bucketLabel(h, d.day)) + "</td><td>" + esc(c.name) + "</td><td>" + (c.cell.runs || 0) + "</td><td>" + fmtTok(readTokens(c.cell, c.kind)) +
       "</td><td>" + fmtTok(c.cell.output) + "</td><td>" + fmtTok(c.cell.cached) + "</td></tr>")).join("") +
     "</tbody></table></div>";
 }
 let usageView = "chart";
 function dayBars(h, p) {
   const days = (p.by_day || []).slice(-92);
-  const max = Math.max(1, ...days.map(cellTokens));
+  const max = Math.max(1, ...days.map(c => cellTokens(c, p.kind)));
   return '<span class="daybars" style="--c:' + colorOf(h, p.name) + '" title="' + esc("Tokens per " + (isHourly(h) ? "hour" : "day") + ", " + (h.label || "")) + '">' +
-    days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c) / max).toFixed(1) + '%"></i>').join("") + "</span>";
+    days.map(c => '<i style="height:' + Math.max(0, 100 * cellTokens(c, p.kind) / max).toFixed(1) + '%"></i>').join("") + "</span>";
 }
 function trend(t) {
   if (!t || !(t.points || []).length || t.to <= t.from) return "";
@@ -1110,6 +1124,13 @@ $("tasks").addEventListener("change", e => {
   work[f] = e.target.value;
   paintWork();
 });
+// The open cards that still exist; the saved list drops the others.
+function keepKnown(open, names, key) {
+  if (!names.length) return open;
+  const kept = open.filter(n => names.includes(n));
+  if (kept.length !== open.length) { try { localStorage.setItem(key, JSON.stringify(kept)); } catch (e) {} }
+  return kept;
+}
 // A card opens and closes in place (no redraw), and the page remembers it.
 function toggleCard(btn, attr, list, key) {
   const name = btn.dataset[attr];
@@ -1143,10 +1164,17 @@ $("hero").addEventListener("click", e => {
 });
 // A section is redrawn only when what it shows changed, so an open card, a
 // focused control and the scroll position stay put on a refresh (#403).
+// When it is redrawn, a box that scrolls inside it (a wide table, a log)
+// keeps its scroll position.
 function setHtml(el, html) {
   if (el._html === html) return;
+  const boxes = el.querySelectorAll(".scroll, pre");
+  const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
   el._html = html;
   el.innerHTML = html;
+  el.querySelectorAll(".scroll, pre").forEach((x, i) => {
+    if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
+  });
 }
 // Keep the focused card toggle focused across a redraw.
 function keepFocus(draw) {
@@ -1166,6 +1194,10 @@ function paint(d) {
   h.className = "card hero " + d.overall.level;
   setHtml(h, hero(d.overall, null));
   const workers = orderMachines(d.workers || []);
+  openMachines = keepKnown(openMachines, workers.map(w => w.name), "atr-hub-open-machines");
+  const provNames = ((d.usage || {}).providers || []).map(p => p.name)
+    .concat(((d.history || {}).providers || []).map(p => p.name));
+  if (provNames.length) openProviders = keepKnown(openProviders, provNames, "atr-hub-open-providers");
   // The count only: how many are up is in the headline already.
   $("machines-count").textContent = workers.length ? String(workers.length) : "";
   keepFocus(() => setHtml($("machines"), workers.map(machine).join("") ||

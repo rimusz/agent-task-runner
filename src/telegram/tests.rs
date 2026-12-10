@@ -337,10 +337,13 @@ fn parse_status_args_treats_group_names_not_as_repo() {
     let repo = parse_status_args(&["nixer"]);
     assert!(repo.full);
     assert_eq!(repo.repo.as_deref(), Some("nixer"));
-    assert!(matches!(
-        repo.scope,
-        crate::telegram::format::TgStatusScope::Recent
-    ));
+    assert!(repo.scope == crate::telegram::format::TgStatusScope::recent());
+    // #403: every fixed window is a window, not a repo name.
+    let week = parse_status_args(&["7d", "app"]);
+    assert!(
+        week.scope == crate::telegram::format::TgStatusScope::Window(crate::period::Choice::Days7)
+    );
+    assert_eq!(week.repo.as_deref(), Some("app"));
     let both = parse_status_args(&["failed", "nixer"]);
     assert!(both.full);
     assert!(both.filter.failing && !both.filter.done);
@@ -4250,4 +4253,48 @@ fn window_buttons_are_the_shared_list() {
         "{}",
         out[0].text
     );
+}
+
+/// #403: a `/usage` line's "in" is everything read by the provider kind's
+/// rule: a codex input already holds its cache writes (40 / 160 / 10 is 200
+/// in, 80% cached), and the total is each provider's own "in", summed.
+#[test]
+fn usage_in_follows_the_kind_and_the_total_sums_each_provider() {
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[[provider]]
+name = "codex"
+kind = "codex"
+cli = "/bin/true"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+    )
+    .unwrap();
+    let day = |provider: &str, input: i64, cache_read: i64, cache_write: i64| crate::db::UsageDay {
+        provider: provider.into(),
+        day: "2026-12-07".into(),
+        input,
+        output: 5,
+        cache_read,
+        cache_write,
+        cost_usd: 0.0,
+        runs: 1,
+    };
+    let d = crate::usage::parse_ymd("2026-12-07").unwrap();
+    let report = crate::usage::report_from_days(
+        &cfg,
+        &crate::usage::Period::Days(1),
+        d,
+        d,
+        &[day("codex", 40, 160, 10), day("claude", 100, 800, 20)],
+    );
+    let body = super::format::format_usage_body(&report);
+    assert!(body.contains("codex — 200 in · 80% cached"), "{body}");
+    assert!(body.contains("claude — 920 in · 87% cached"), "{body}");
+    assert!(body.contains("<b>Total</b>: 1.1k in"), "{body}");
+    let total: i64 = report.by_provider.iter().map(super::format::row_read).sum();
+    assert_eq!(total, 1120);
 }

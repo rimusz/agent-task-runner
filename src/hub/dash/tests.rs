@@ -1797,6 +1797,7 @@ fn done_is_capped_newest_first_and_the_total_kept() {
 #[test]
 fn the_work_helpers_label_done_by_range_and_filter_it() {
     let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        assert!(std::env::var_os("CI").is_none(), "CI has no node");
         eprintln!("node is not installed: skipping");
         return;
     };
@@ -1946,6 +1947,7 @@ fn the_page_order_is_work_machines_then_provider_totals_and_rows() {
 #[test]
 fn the_history_helpers_total_a_range_and_format_it() {
     let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        assert!(std::env::var_os("CI").is_none(), "CI has no node");
         eprintln!("node is not installed: skipping");
         return;
     };
@@ -2660,6 +2662,7 @@ setTimeout(() => {
 /// and `// END {name}`; skipped where node is not installed.
 fn node_check(name: &str, body: &str) {
     let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        assert!(std::env::var_os("CI").is_none(), "CI has no node");
         eprintln!("node is not installed: skipping");
         return;
     };
@@ -2742,6 +2745,17 @@ assert.deepStrictEqual(orderProviders(ps).map(p => p.name), ["grok", "agy", "cla
 assert.strictEqual(fmtUsd(null), "–");
 assert.strictEqual(fmtUsd(22.319), "$22.32");
 assert.strictEqual(fmtUsd(1991.4), "$1,991");
+// "in" by the kind's rule: a codex input already holds its cache writes.
+const cx = {input: 40, cached: 160, cache_write: 10, output: 5};
+assert.strictEqual(readTokens(cx, "codex"), 200);
+assert.strictEqual(cacheHit(cx, "codex"), 80);
+assert.strictEqual(readTokens(cx, "claude"), 210);
+assert.strictEqual(cellTokens(cx, "codex"), 205);
+const mixed = {days: ["d"], providers: [
+  {name: "codex", kind: "codex", by_day: [cx]},
+  {name: "claude", kind: "claude", by_day: [{input: 100, cached: 800, cache_write: 20, output: 5}]},
+]};
+assert.strictEqual(historyTotals(mixed, 1).read, 1120);
 // Stuck rows come first in a Work tab.
 "#,
     );
@@ -2814,4 +2828,19 @@ status_url = "http://127.0.0.1:4/status"
     assert_eq!(claude["classes"], json!(["atr:code 1st"]));
     assert_eq!(p[2]["state"], "off");
     assert_eq!(p[2]["level"], "muted");
+}
+
+#[test]
+fn class_places_read_as_ordinals() {
+    let got: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111, 112]
+        .into_iter()
+        .map(ordinal)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd", "101st",
+            "111th", "112th"
+        ]
+    );
 }

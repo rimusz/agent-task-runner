@@ -476,7 +476,9 @@ impl Cell {
             "cached": self.cached,
             "cache_write": self.cache_write,
             "output": self.output,
-            "read": self.input + self.cached + self.cache_write,
+            // Everything read, by the provider kind's rule (`prompt_tokens`:
+            // a codex input already holds its cache writes).
+            "read": crate::usage::prompt_tokens(kind, self.input, self.cached, self.cache_write),
             "cost_usd": self.cost,
             "hit_pct": kind_hit(kind, self),
             "saved_usd": self.cost.and_then(|c| {
@@ -592,6 +594,7 @@ pub fn build_range(
     let mut all = Cell::default();
     let mut saved_all: Option<f64> = None;
     let mut hit_den = 0i64;
+    let mut read_all = 0i64;
     let providers: Vec<Value> = provs
         .into_iter()
         .map(|(name, (kind, by_day, by_worker))| {
@@ -603,6 +606,7 @@ pub fn build_range(
             let totals = sum.totals(&kind);
             all.merge(&sum);
             hit_den += crate::usage::hit_denom(&kind, sum.input, sum.cached, sum.cache_write);
+            read_all += crate::usage::prompt_tokens(&kind, sum.input, sum.cached, sum.cache_write);
             if let Some(v) = totals["saved_usd"].as_f64() {
                 saved_all = Some(saved_all.unwrap_or(0.0) + v);
             }
@@ -618,6 +622,8 @@ pub fn build_range(
     // The section's totals (#403): every provider in the range, with the
     // money caching saved where a provider reports cost.
     let mut totals = all.totals("");
+    // Each provider's own "read", summed: merged fields have no kind.
+    totals["read"] = json!(read_all);
     // Cached over each provider's own denominator, as the `/usage` total.
     totals["hit_pct"] =
         json!((hit_den > 0).then(|| ((all.cached as f64 / hit_den as f64) * 100.0).round() as i64));
@@ -1051,6 +1057,54 @@ status_url = "http://127.0.0.1:2/status"
         assert_eq!(h["days"], json!(["2026-11-19", "2026-11-20", "2026-11-21"]));
         assert_eq!(h["providers"][0]["by_day"][1]["input"], 140);
         assert_eq!(h["providers"].as_array().unwrap().len(), 1);
+    }
+
+    /// #403: "in" is everything read by the provider kind's rule. A codex
+    /// input already holds its cache writes (stored input 40, cache read 160,
+    /// cache write 10 is 200 read, 80% cached, not 210); the section total is
+    /// each provider's own read, summed.
+    #[test]
+    fn read_follows_the_kind_and_the_total_sums_each_provider() {
+        let (_d, db) = db();
+        let cache = HistoryCache::default();
+        let cfg = cfg();
+        let first = cfg.workers[0].name.clone();
+        let cell = |provider: &str, kind: &str, input: i64, cached: i64, write: i64| {
+            json!({"day": "2026-12-07", "provider": provider, "kind": kind, "runs": 1,
+                   "successes": 1, "input": input, "cached": cached, "cache_write": write,
+                   "output": 5, "cost_usd": null})
+        };
+        refresh_with(&db, &cache, &cfg.workers, now(), INTERVAL, &|w| {
+            Ok(body(if w.name == first {
+                vec![
+                    cell("codex", "codex", 40, 160, 10),
+                    cell("claude", "claude", 100, 800, 20),
+                ]
+            } else {
+                vec![]
+            }))
+        });
+        let range = Range::from_query(Some("period=7d"), now()).unwrap();
+        let h = build_range(&db, &cfg, &cache, now(), &range);
+        let p = |name: &str| {
+            h["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .unwrap()["totals"]
+                .clone()
+        };
+        assert_eq!(p("codex")["read"], 200);
+        assert_eq!(p("codex")["hit_pct"], 80);
+        assert_eq!(p("claude")["read"], 920);
+        assert_eq!(p("claude")["hit_pct"], 87);
+        let codex = crate::usage::prompt_tokens("codex", 40, 160, 10);
+        let claude = crate::usage::prompt_tokens("claude", 100, 800, 20);
+        assert_eq!(h["totals"]["read"], codex + claude);
+        assert_eq!(h["totals"]["read"], 1120);
+        // 960 cached over 200 + 920 read.
+        assert_eq!(h["totals"]["hit_pct"], 86);
     }
 
     #[test]

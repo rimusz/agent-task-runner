@@ -2383,6 +2383,18 @@ fn usage(i: &Input<'_>, when: &When<'_>) -> Value {
     })
 }
 
+/// `1st`, `2nd`, `3rd`, `4th`, `11th`, `21st`, `112th`.
+pub(crate) fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 /// One provider on one machine, from its `/status` `providers[]`.
 struct ProvOn {
     machine: String,
@@ -2466,12 +2478,6 @@ fn provider_summary(i: &Input<'_>, when: &When<'_>) -> Value {
         }
     }
     let classes = i.cfg.class_lists();
-    let ordinal = |n: usize| match n {
-        1 => "1st".to_string(),
-        2 => "2nd".to_string(),
-        3 => "3rd".to_string(),
-        n => format!("{n}th"),
-    };
     let mut rows: Vec<(u8, usize, Value)> = Vec::new();
     for (idx, name) in order.iter().enumerate() {
         let Some(list) = on.get(name) else {
