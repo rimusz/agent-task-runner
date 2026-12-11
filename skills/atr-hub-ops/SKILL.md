@@ -36,7 +36,8 @@ atr worker add --name <n> --status-url <https url>     # checks /status first
 atr worker drain --name <n> | undrain --name <n>
 # <n> may be a [[worker]] alias. This sets hold; a daytime window does not clear it.
 # Hub chat (owner allow-list only): /drain <n> [--cancel] and /undrain <n>
-# Bot in the worker service, hub in its own: the bot sends them (and /workers) to the hub;
+# Bot in the worker service, hub in its own: the bot sends them (and /workers, /hosts,
+# /hub cycles|reassign|reset) to the hub;
 # needs the same key file in [hub] command_token_file and [hub_report] command_token_file
 # Or the bot in the hub service: [telegram]/[slack] enabled = true in hub.toml, false in
 # config.toml (never both: the second one does not poll). Task commands then answer "runs no tasks"
