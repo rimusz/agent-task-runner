@@ -4694,6 +4694,9 @@ local = true
     );
     assert!(!marked(12).0);
     assert!(marked(14).0, "another worker keeps its mark");
+    // The queued cancel for m1 is dropped, so m1 is not told to stop it.
+    assert!(o.text.contains("1 queued cancel(s) dropped"), "{}", o.text);
+    assert!(crate::hub_report::pending_worker_cancels(&shared.db, "m1").is_empty());
 }
 
 /// #418: `/hosts` names this host's atr release (a hub adds the same summary

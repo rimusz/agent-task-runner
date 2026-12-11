@@ -4850,3 +4850,58 @@ fn a_pass_that_read_the_lane_before_the_drain_cancel_keeps_the_mark() {
         a(&r).detail
     );
 }
+
+/// `/undrain m1` lands while a hub pass holds m1's lane read with the
+/// `--cancel` mark: that pass neither moves the lane (no label edit) nor
+/// writes the mark back, and the next pass leaves it on m1.
+#[test]
+fn an_undrain_during_a_pass_keeps_the_lane_where_it_is() {
+    let r = rig("");
+    two_lane_issue(&r, 47);
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-47-ios", 47, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-47-android"],
+            vec![task("nixer-app-47-android", 47, "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 47 && l.lane == "android")
+            .unwrap();
+    assert_eq!(stale.seen_detail, crate::db::HUB_REASSIGN_MARK);
+    assert_eq!(r.db.hub_clear_reassign_worker("m1").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(
+            stale,
+            "reassign requested by the owner",
+            FailKind::ReassignRequested,
+            &statuses,
+        )
+        .unwrap();
+    let a = |r: &Rig| {
+        r.lanes(47)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+    };
+    assert_eq!((a(&r).worker.as_str(), a(&r).detail.as_str()), ("m1", ""));
+    assert!(!r.gh.labels(47).contains(&"atr:mhost:android".to_string()));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        (a(&r).worker.as_str(), a(&r).state.as_str()),
+        ("m1", "assigned")
+    );
+}

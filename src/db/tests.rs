@@ -2819,3 +2819,45 @@ fn a_stale_lane_write_does_not_clear_a_reassign_mark() {
     db.hub_update_lane(&stale).unwrap();
     assert_eq!(read().worker, "m2");
 }
+
+/// A lane read with the reassign mark, which `/undrain` then clears: a write
+/// from that read neither restores the mark nor moves the lane.
+#[test]
+fn a_write_from_a_read_with_a_cleared_mark_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 8,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "m1".into(),
+        label: "atr:m1:ios".into(),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 8, std::slice::from_ref(&lane))
+        .unwrap();
+    db.hub_mark_reassign_worker("m1").unwrap();
+    let read = || db.hub_lanes_for("acme/app", 8).unwrap().remove(0);
+    let stale = read();
+    assert_eq!(stale.seen_detail, HUB_REASSIGN_MARK);
+    assert_eq!(db.hub_clear_reassign_worker("m1").unwrap(), 1);
+    // A pending write keeps the mark it read: not written back.
+    let mut pending = stale.clone();
+    pending.misses = 1;
+    db.hub_update_lane(&pending).unwrap();
+    assert_eq!((read().detail.as_str(), read().misses), ("", 0));
+    // A move from that read does not go through either.
+    let mut moved = stale;
+    moved.worker = "m2".into();
+    moved.detail = "moved from m1".into();
+    db.hub_update_lane(&moved).unwrap();
+    assert_eq!(read().worker, "m1");
+    // A fresh read writes as usual.
+    let mut fresh = read();
+    fresh.misses = 2;
+    db.hub_update_lane(&fresh).unwrap();
+    assert_eq!(read().misses, 2);
+}

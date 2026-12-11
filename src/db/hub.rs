@@ -356,7 +356,9 @@ impl Db {
     /// An owner's reassign mark (`/hub reassign`, `/drain --cancel`) written
     /// after this lane was read is kept: the write is skipped unless it sets
     /// the mark itself, was read with the mark, or moves the lane to another
-    /// worker. The next hub pass reads the mark and acts on it.
+    /// worker. The next hub pass reads the mark and acts on it. A mark that
+    /// was cleared after the read (`/undrain`) is not written back, and a
+    /// write from that read is skipped altogether.
     pub fn hub_update_lane(&self, l: &HubLane) -> Result<()> {
         let conn = self.lock();
         let n = conn.execute(
@@ -364,7 +366,8 @@ impl Db {
                  task_key = ?9, detail = ?10, updated = ?11, created = ?12,
                  head_sha = ?13, labels_sig = ?14, route_reason = ?15
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3
-               AND (detail != ?17 OR ?10 = ?17 OR ?16 = ?17 OR worker != ?4)",
+               AND (detail != ?17 OR ?10 = ?17 OR ?16 = ?17 OR worker != ?4)
+               AND NOT (?16 = ?17 AND detail != ?17)",
             params![
                 l.repo,
                 l.issue,

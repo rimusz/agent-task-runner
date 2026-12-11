@@ -294,6 +294,12 @@ fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String
             Ok(n) => out.push_str(&format!("{n} lane(s) no longer waiting to move\n")),
             Err(e) => out.push_str(&format!("clear reassign: {e:#}\n")),
         }
+        let dropped = crate::hub_report::clear_worker_cancels(&shared.db, &wname);
+        if dropped > 0 {
+            out.push_str(&format!(
+                "{dropped} queued cancel(s) dropped; a run the worker already stopped stays stopped\n"
+            ));
+        }
         return out;
     }
     if !cancel {

@@ -46,6 +46,17 @@ pub(crate) fn queue_worker_cancels(db: &crate::db::Db, worker: &str, keys: &[Str
     }
 }
 
+/// Drop every cancel still waiting for `worker` (an undrain). Returns how
+/// many were dropped. A cancel the worker already applied is not undone.
+pub(crate) fn clear_worker_cancels(db: &crate::db::Db, worker: &str) -> usize {
+    let n = pending_worker_cancels(db, worker).len();
+    if let Err(e) = db.hub_notes_clear(worker, 0, CANCEL_NOTE) {
+        tracing::warn!(worker, "hub: cancels not cleared: {e:#}");
+        return 0;
+    }
+    n
+}
+
 /// Keys still waiting for `worker` to stop them, oldest first.
 pub(crate) fn pending_worker_cancels(db: &crate::db::Db, worker: &str) -> Vec<String> {
     let mut keys = db.hub_notes_of(worker, 0, CANCEL_NOTE).unwrap_or_default();

@@ -2182,6 +2182,15 @@ impl Hub<'_> {
         Ok(())
     }
 
+    /// Whether the stored row of this lane still carries the reassign mark.
+    fn mark_still_set(&self, lane: &HubLane) -> Result<bool> {
+        Ok(self
+            .db
+            .hub_lanes_for(&lane.repo, lane.issue)?
+            .iter()
+            .any(|l| l.lane == lane.lane && l.detail == crate::db::HUB_REASSIGN_MARK))
+    }
+
     /// `/drain <worker> --cancel` marked this lane for a move. A run of it on
     /// that held worker, also one that started after the command (the move
     /// may wait for a free worker), is stopped: the hub's own worker cancels
@@ -2271,6 +2280,17 @@ impl Hub<'_> {
         statuses: &Statuses,
     ) -> Result<()> {
         if self.drop_if_closed(&lane.repo, lane.issue)? {
+            return Ok(());
+        }
+        // Read with an owner's reassign mark that is gone now (`/undrain`
+        // cleared it): leave the lane to the next pass, before any label edit.
+        if lane.seen_detail == crate::db::HUB_REASSIGN_MARK && !self.mark_still_set(&lane)? {
+            tracing::info!(
+                repo = %lane.repo,
+                issue = lane.issue,
+                lane = %lane_name(&lane),
+                "hub: reassign mark cleared during this pass; nothing moved"
+            );
             return Ok(());
         }
         let observed = lane.intake.is_empty();
