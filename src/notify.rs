@@ -480,7 +480,8 @@ pub fn task_class(db: &crate::db::Db, task: &Task) -> String {
 /// for any other status, a human class or a repo without `[[repo]] owner`.
 /// `/status`, MCP, `atr status` and the digest show it.
 pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Option<String> {
-    if task.status != "needs_attention" {
+    // A shadow task is never sent anywhere, so it is not "sent back" either.
+    if task.status != "needs_attention" || task.shadow {
         return None;
     }
     if is_human_class_name(cfg, &task_class(db, task)) {
@@ -497,6 +498,10 @@ pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Optio
 pub fn row_sent_back_to(cfg: Option<&Config>, row: &serde_json::Value) -> Option<String> {
     let s = |k: &str| row.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
     if s("status") != "needs_attention" {
+        return None;
+    }
+    // A shadow task is never sent anywhere: it stays a person's to see.
+    if row.get("shadow").and_then(serde_json::Value::as_bool) == Some(true) {
         return None;
     }
     if let Some(cfg) = cfg {

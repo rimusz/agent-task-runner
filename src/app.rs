@@ -3744,6 +3744,27 @@ owner = "app-bot"
             Some("app-bot")
         );
 
+        // A shadow task is never sent anywhere, so `/status` does not say
+        // it was sent back.
+        shared.db.upsert_task("app-5", &repo, Some(5)).unwrap();
+        shared
+            .db
+            .set_task_result("app-5", "NO-OP: no file changes in the worktree", "", None)
+            .unwrap();
+        shared.db.set_status("app-5", "needs_attention").unwrap();
+        shared.db.mark_shadow("app-5").unwrap();
+        let v = shared.status_json();
+        let row5 = v["groups"]["failing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "app-5")
+            .unwrap()
+            .clone();
+        assert!(row5.get("sent_back_to").is_none(), "{row5}");
+        assert_eq!(owners(&shared).len(), 3);
+        shared.db.delete_task("app-5").unwrap();
+
         shared.retry("app-1").unwrap();
         assert_eq!(owners(&shared).len(), 2, "retry");
         shared.cancel("app-2", false).unwrap();
