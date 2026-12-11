@@ -717,6 +717,22 @@ adds `labels:` and the class list that will pick the provider
 (`class atr:test: claude > grok`, or `(no class list — global order)`).
 Chat turns themselves still use `[telegram.assistant] providers`.
 
+**One bot token, one receiver.** Turn `[telegram] enabled` (and `[slack]
+enabled`) on in one config per token. On a host with a hub service that is
+either `config.toml` (the worker service; the default after
+`atr service install`) or `hub.toml` (the hub service runs the bot), never
+both. A second atr on the same host with the same token turned on does not
+poll or open a socket: a lock file beside its config
+(`.atr-telegram-bot-<hash>.lock`, `.atr-slack-bot-<hash>.lock`; a hash, never
+the token) is taken, and it logs an error every 10 minutes until the first one
+stops, then takes over. It still sends its own alerts. A poller on another
+host gets HTTP 409 from Telegram, which atr logs as an error. A bot in the hub
+service (`--role hub`) runs the hub commands there and answers task commands
+and chat with "this bot runs in the hub service, which runs no tasks". With
+`enabled = false` and `bot_token_env` plus `allowed_chat_ids` still set, a
+process sends its alerts without polling. Details:
+[hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service).
+
 ### Telegram agent (`[telegram.agent]`)
 
 Off unless `enabled = true`. Deleting the table is the off switch: no new

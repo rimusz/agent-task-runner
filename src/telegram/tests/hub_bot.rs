@@ -1,0 +1,160 @@
+//! The bot in the hub service (role `hub`, #447): hub commands run there,
+//! anything that needs a task runner gets a plain answer instead of a task
+//! that would wait for ever in a process that runs none.
+
+use super::*;
+use crate::app::Role;
+use commands::{needs_task_runner, HUB_RUNS_NO_TASKS};
+
+const HUB: &str = r#"
+[hub]
+enabled = true
+[[worker]]
+name = "m1"
+status_url = "http://127.0.0.1:9/m1/status"
+[[worker]]
+name = "mini"
+status_url = "http://127.0.0.1:9/status"
+"#;
+
+fn shared_as(role: Role, extra: &str) -> Arc<Shared> {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(extra);
+    shared.role.set(role).unwrap();
+    shared
+}
+
+fn say(shared: &Shared, text: &str) -> String {
+    handle_update(shared, &tg_msg(text)).unwrap().remove(0).text
+}
+
+#[test]
+fn what_needs_a_task_runner() {
+    for t in [
+        "/add fix the tests",
+        "/code app --pr fix it",
+        "/test app #12",
+        "/cancel app-3",
+        "/retry app-3",
+        "/steer app-3 stop",
+        "/new",
+        "/model claude",
+        "/assistant auto",
+        "/watch on",
+        "/add@mybot fix",
+        "hello there",
+        "@claude what is up",
+        "drain m1",
+    ] {
+        assert!(needs_task_runner(t, false), "{t}");
+    }
+    for t in [
+        "/workers",
+        "/drain m1",
+        "/undrain m1",
+        "/hub cycles",
+        "/hosts",
+        "/status",
+        "/dashboard",
+        "/help",
+        "/start",
+        "/doctor",
+        "/memory",
+        "/nosuchcommand",
+    ] {
+        assert!(!needs_task_runner(t, false), "{t}");
+    }
+    // Plain text that runs a command is not chat.
+    assert!(!needs_task_runner("drain m1", true));
+}
+
+#[test]
+fn a_hub_bot_answers_task_commands_and_chat_without_queuing_anything() {
+    let hub = shared_as(Role::Hub, HUB);
+    for t in [
+        "/add fix the flaky test",
+        "/code app fix it",
+        "hello",
+        "@claude hi",
+    ] {
+        assert_eq!(say(&hub, t), HUB_RUNS_NO_TASKS, "{t}");
+    }
+    assert!(
+        hub.db.list_tasks().unwrap().is_empty(),
+        "no task was queued in the hub's process"
+    );
+    // Slack goes through the same core.
+    let outs = handle_slack_message(&hub, "D123", None, "U1", "fix the build").unwrap();
+    assert_eq!(outs[0].text, HUB_RUNS_NO_TASKS);
+    assert!(hub.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn a_hub_bot_runs_hub_commands_in_its_own_process() {
+    let hub = shared_as(Role::Hub, HUB);
+    let out = say(&hub, "/workers");
+    assert!(out.contains("m1") && out.contains("mini"), "{out}");
+    // Drain is applied here: no forwarding, no key needed.
+    let out = say(&hub, "/drain m1");
+    assert!(out.contains("draining m1"), "{out}");
+    assert!(hub
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .any(|w| w.name == "m1" && w.hold));
+    // Plain words work too on Telegram.
+    let out = say(&hub, "undrain m1");
+    assert!(out.contains("takes new lanes"), "{out}");
+    assert_ne!(say(&hub, "/help"), HUB_RUNS_NO_TASKS);
+}
+
+#[test]
+fn single_host_and_worker_bots_are_unchanged() {
+    for role in [Role::Both, Role::Worker] {
+        let s = shared_as(role, "");
+        for t in ["/add fix the flaky test", "hello"] {
+            assert_ne!(say(&s, t), HUB_RUNS_NO_TASKS, "{role:?} {t}");
+        }
+    }
+}
+
+/// Telegram's 409 (another poller of this token anywhere, or a webhook) is
+/// an error with a longer wait, not the usual quick retry.
+#[test]
+fn telegram_409_is_a_second_poller_and_waits_longer() {
+    let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_l.set_nonblocking(true).unwrap();
+    let addr = std_l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::from_std(std_l).unwrap();
+                let app = axum::Router::new().fallback(|| async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(json!({
+                            "ok": false,
+                            "error_code": 409,
+                            "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"
+                        })),
+                    )
+                });
+                axum::serve(l, app).await.ok();
+            });
+    });
+    let s = shared_as(Role::Hub, "");
+    s.config.write().unwrap().telegram.api_base = format!("http://{addr}");
+    match poll_once(&s) {
+        PollOutcome::Backoff(Some(secs)) => assert_eq!(secs, CONFLICT_BACKOFF_SECS),
+        _ => panic!("409 must back off for CONFLICT_BACKOFF_SECS"),
+    }
+    let text = conflict_text("getUpdates status 409: Conflict");
+    assert!(text.contains("one poller"), "{text}");
+    assert!(text.contains("never both"), "{text}");
+    assert!(!text.contains("tok-secret"), "{text}");
+}

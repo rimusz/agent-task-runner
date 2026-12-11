@@ -442,10 +442,13 @@ pub(super) fn redact(s: &str, secret: &str) -> String {
 pub async fn bot_loop(shared: Arc<Shared>) {
     ensure_typing_ticker(shared.clone());
     let mut err_streak = 0u32;
+    // One poller per bot token on this host (#447): see `bot_lock`.
+    let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Telegram);
     loop {
         let cfg = shared.config.read().unwrap().telegram.clone();
         if !cfg.enabled {
             err_streak = 0;
+            lock.release();
             tokio::time::sleep(Duration::from_secs(2)).await;
             let shared2 = shared.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -458,6 +461,19 @@ pub async fn bot_loop(shared: Arc<Shared>) {
         if bot_token(&cfg).is_none() || allowed_chats(&cfg).is_empty() {
             tracing::warn!("telegram enabled but bot_token_env or allowed_chat_ids is missing");
             tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+        let token = bot_token(&cfg).unwrap_or_default();
+        if !lock.may_receive(&shared.config_path, &api_base(&cfg), &token) {
+            // Another process polls this token: send, never poll.
+            err_streak = 0;
+            let shared2 = shared.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                maybe_daily(&shared2);
+                flush_due(&shared2);
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
         let shared2 = shared.clone();
@@ -482,6 +498,32 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             }
         }
     }
+}
+
+/// How long a poller waits after Telegram's 409 (another poller, or a
+/// webhook, has the token) before it tries again.
+pub(super) const CONFLICT_BACKOFF_SECS: u64 = 60;
+
+/// Telegram answered `getUpdates` with 409: another process polls this bot
+/// token (on this host or any other), or a webhook is set. Updates go to one
+/// of them at random, so this is an error, said once per
+/// [`crate::bot_lock::REPEAT`].
+fn say_conflict(msg: &str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < crate::bot_lock::REPEAT) {
+        return;
+    }
+    *last = Some(Instant::now());
+    tracing::error!("{}", conflict_text(msg));
+}
+
+pub(super) fn conflict_text(msg: &str) -> String {
+    format!(
+        "telegram: {msg}. Another process polls this bot token (or a webhook is set). \
+         One bot token has one poller: set [telegram] enabled = false in every config that uses it but one, \
+         on every host (with a hub service: on in hub.toml or in config.toml, never both)."
+    )
 }
 
 pub(super) enum PollOutcome {
@@ -920,6 +962,10 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
                 .unwrap_or("http error");
             let msg = redact(&format!("getUpdates status {code}: {desc}"), &token);
             crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
+            if code == 409 {
+                say_conflict(&msg);
+                return PollOutcome::Backoff(Some(CONFLICT_BACKOFF_SECS));
+            }
             return PollOutcome::Backoff(retry_after);
         }
         Err(e) => {
