@@ -309,7 +309,7 @@ impl Db {
         Ok(conn.execute(
             "UPDATE hub_lanes SET detail = ?2, tries = 0, updated = ?3
              WHERE worker = ?1 AND state = 'assigned' AND intake != ''",
-            params![worker, HUB_REASSIGN_MARK, now_rfc3339()],
+            params![worker, HUB_DRAIN_CANCEL_MARK, now_rfc3339()],
         )?)
     }
 
@@ -319,8 +319,13 @@ impl Db {
         let conn = self.lock();
         Ok(conn.execute(
             "UPDATE hub_lanes SET detail = '', updated = ?3
-             WHERE worker = ?1 AND state = 'assigned' AND detail = ?2",
-            params![worker, HUB_REASSIGN_MARK, now_rfc3339()],
+             WHERE worker = ?1 AND state = 'assigned' AND detail IN (?2, ?4)",
+            params![
+                worker,
+                HUB_REASSIGN_MARK,
+                now_rfc3339(),
+                HUB_DRAIN_CANCEL_MARK
+            ],
         )?)
     }
 
@@ -366,8 +371,9 @@ impl Db {
                  task_key = ?9, detail = ?10, updated = ?11, created = ?12,
                  head_sha = ?13, labels_sig = ?14, route_reason = ?15
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3
-               AND (detail != ?17 OR ?10 = ?17 OR ?16 = ?17 OR worker != ?4)
-               AND NOT (?16 = ?17 AND detail != ?17)",
+               AND (detail NOT IN (?17, ?18) OR ?10 IN (?17, ?18) OR ?16 IN (?17, ?18)
+                    OR worker != ?4)
+               AND NOT (?16 IN (?17, ?18) AND detail NOT IN (?17, ?18))",
             params![
                 l.repo,
                 l.issue,
@@ -386,6 +392,7 @@ impl Db {
                 l.route_reason,
                 l.seen_detail,
                 HUB_REASSIGN_MARK,
+                HUB_DRAIN_CANCEL_MARK,
             ],
         )?;
         if n == 0 {

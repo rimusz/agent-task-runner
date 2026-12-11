@@ -4663,7 +4663,7 @@ local = true
             .hub_lanes_for("acme/app", issue)
             .unwrap()
             .remove(0);
-        (l.detail == crate::db::HUB_REASSIGN_MARK, l.tries)
+        (l.detail == crate::db::HUB_DRAIN_CANCEL_MARK, l.tries)
     };
     assert_eq!(marked(12), (true, 0), "a started lane is marked too");
     assert_eq!(marked(13), (true, 0));

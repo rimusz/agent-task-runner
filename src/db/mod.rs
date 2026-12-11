@@ -488,6 +488,18 @@ pub struct HubHeartbeat {
 /// `detail` marker set by `/hub reassign`; the hub moves the lane on its next poll.
 pub const HUB_REASSIGN_MARK: &str = "reassign requested";
 
+/// `detail` marker set by `/drain <worker> --cancel` (#429): move the lane
+/// like [`HUB_REASSIGN_MARK`], and stop its run on that worker. Only this
+/// mark lets the hub cancel a run; `/hub reassign` never does.
+pub const HUB_DRAIN_CANCEL_MARK: &str = "reassign requested (drain --cancel)";
+
+/// Either owner reassign mark, if `detail` is one.
+pub fn reassign_mark(detail: &str) -> Option<&'static str> {
+    [HUB_REASSIGN_MARK, HUB_DRAIN_CANCEL_MARK]
+        .into_iter()
+        .find(|m| *m == detail)
+}
+
 pub(super) struct ForeignKeysOff<'a>(std::sync::MutexGuard<'a, Connection>);
 
 impl<'a> ForeignKeysOff<'a> {

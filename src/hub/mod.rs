@@ -2225,25 +2225,32 @@ impl Hub<'_> {
         Ok(())
     }
 
-    /// Whether the stored row of this lane still carries the reassign mark.
-    fn mark_still_set(&self, lane: &HubLane) -> Result<bool> {
+    /// The owner reassign mark the stored row of this lane carries now.
+    fn stored_mark(&self, lane: &HubLane) -> Result<Option<&'static str>> {
         Ok(self
             .db
             .hub_lanes_for(&lane.repo, lane.issue)?
             .iter()
-            .any(|l| l.lane == lane.lane && l.detail == crate::db::HUB_REASSIGN_MARK))
+            .find(|l| l.lane == lane.lane)
+            .and_then(|l| crate::db::reassign_mark(&l.detail)))
     }
 
     /// `/drain <worker> --cancel` marked this lane for a move. A run of it on
     /// that held worker, also one that started after the command (the move
     /// may wait for a free worker), is stopped: the hub's own worker cancels
     /// it now, a remote one gets it on its report replies until it acks.
+    /// Only that mark stops a run (not `/hub reassign`, not a plain drain),
+    /// and only while a fresh read still shows it (an `/undrain` clears it).
     fn stop_drained_run(&self, lane: &HubLane, o: &LaneOutcome) {
-        if lane.detail != crate::db::HUB_REASSIGN_MARK
+        if lane.detail != crate::db::HUB_DRAIN_CANCEL_MARK
             || lane.task_key.is_empty()
             || !matches!(o, LaneOutcome::Pending)
         {
             return;
+        }
+        match self.stored_mark(lane) {
+            Ok(Some(m)) if m == crate::db::HUB_DRAIN_CANCEL_MARK => {}
+            _ => return,
         }
         let Some(w) = self
             .cfg
@@ -2274,15 +2281,17 @@ impl Hub<'_> {
             return None;
         }
         // A local worker's run is only left behind by a move when the owner
-        // also stopped it: `/drain <worker> --cancel` holds the worker and
-        // cancels its runs. `/hub reassign` alone keeps waiting for the fail.
-        let movable = self
-            .cfg
-            .workers
-            .iter()
-            .find(|w| w.name == lane.worker)
-            .is_some_and(|w| !w.local || w.held());
-        if lane.detail == crate::db::HUB_REASSIGN_MARK && movable {
+        // also stopped it: `/drain <worker> --cancel` cancels its runs.
+        // `/hub reassign` alone (or with a plain drain) waits for the fail.
+        let mark = crate::db::reassign_mark(&lane.detail);
+        let movable = mark == Some(crate::db::HUB_DRAIN_CANCEL_MARK)
+            || self
+                .cfg
+                .workers
+                .iter()
+                .find(|w| w.name == lane.worker)
+                .is_some_and(|w| !w.local);
+        if mark.is_some() && movable {
             return Some((
                 FailKind::ReassignRequested,
                 "reassign requested by the owner".into(),
@@ -2328,8 +2337,7 @@ impl Hub<'_> {
         // An owner's reassign mark came (`/drain --cancel`, `/hub reassign`)
         // or went (`/undrain`) after this pass read the lane: leave it to the
         // next pass, before any retry, label edit or event.
-        let seen_mark = lane.seen_detail == crate::db::HUB_REASSIGN_MARK;
-        if seen_mark != self.mark_still_set(&lane)? {
+        if crate::db::reassign_mark(&lane.seen_detail) != self.stored_mark(&lane)? {
             tracing::info!(
                 repo = %lane.repo,
                 issue = lane.issue,
@@ -2455,7 +2463,7 @@ impl Hub<'_> {
         // there, with the usual retry (#429).
         let requested = !observed
             && (fail_kind == FailKind::ReassignRequested
-                || lane.detail == crate::db::HUB_REASSIGN_MARK);
+                || crate::db::reassign_mark(&lane.detail).is_some());
         let budget = self.cfg.hub.retry_once && lane.tries == 0;
         if !observed && (budget || requested) {
             if local && !requested && !lane.task_key.is_empty() {
@@ -2525,7 +2533,9 @@ impl Hub<'_> {
                 "hub: reassign requested, no other worker can take the lane yet; trying again next pass"
             );
             lane.state = "assigned".into();
-            lane.detail = crate::db::HUB_REASSIGN_MARK.into();
+            if crate::db::reassign_mark(&lane.detail).is_none() {
+                lane.detail = crate::db::HUB_REASSIGN_MARK.into();
+            }
             return self.db.hub_update_lane(&lane);
         }
         lane.state = "failed".into();

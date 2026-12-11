@@ -2203,7 +2203,7 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
         };
         let since = created.map(|c| when.ago(c)).unwrap_or_default();
         match l.state.as_str() {
-            "assigned" if l.detail == crate::db::HUB_REASSIGN_MARK => out.waiting.push(row(
+            "assigned" if crate::db::reassign_mark(&l.detail).is_some() => out.waiting.push(row(
                 "a move was asked for; the hub moves it at its next check".into(),
                 since,
             )),

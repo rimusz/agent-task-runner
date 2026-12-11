@@ -2804,7 +2804,7 @@ fn a_stale_lane_write_does_not_clear_a_reassign_mark() {
     let now = read();
     assert_eq!(
         (now.state.as_str(), now.detail.as_str(), now.tries),
-        ("assigned", HUB_REASSIGN_MARK, 0)
+        ("assigned", HUB_DRAIN_CANCEL_MARK, 0)
     );
     // A write that read the mark may end it.
     let mut seen = read();
@@ -2842,7 +2842,7 @@ fn a_write_from_a_read_with_a_cleared_mark_is_skipped() {
     db.hub_mark_reassign_worker("m1").unwrap();
     let read = || db.hub_lanes_for("acme/app", 8).unwrap().remove(0);
     let stale = read();
-    assert_eq!(stale.seen_detail, HUB_REASSIGN_MARK);
+    assert_eq!(stale.seen_detail, HUB_DRAIN_CANCEL_MARK);
     assert_eq!(db.hub_clear_reassign_worker("m1").unwrap(), 1);
     // A pending write keeps the mark it read: not written back.
     let mut pending = stale.clone();
