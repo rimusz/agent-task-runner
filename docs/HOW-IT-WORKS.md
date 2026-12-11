@@ -491,11 +491,17 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   returns at once; on it runs under `catch_unwind`, logs an error and keeps
   it in `meta` (`items.last_error`) for doctor, and sends the owner's
   question on its own thread (`items_cmds::ask_owner`). `handle_add` makes
-  the item of a chat-started task after the task is queued; the assistant's
+  the item of a chat-started task, linked, before the task is queued (and
+  cancels it when the task is not queued); the assistant's
   stable prefix gets `items::PROMPT_INSTRUCTIONS` and each chat turn
   `items::prompt_block` after `VARIABLE_MARKER`, both only while on. The
   block holds only the items whose origin is the turn's own chat or thread
-  (`telegram::item_origin_of_session`), never another chat's.
+  (`telegram::item_origin_of_session`), never another chat's. The
+  dashboards add `items` (`items::dashboard_view`, reads only) to
+  `hub.json` (`hub::dash::snapshot`) and `dashboard.json`
+  (`dashboard::snapshot_period`) only while on; both pages draw the Items
+  box from it (the hub page's pure helpers sit between `BEGIN items
+  helpers` / `END items helpers` and are tested under node).
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"

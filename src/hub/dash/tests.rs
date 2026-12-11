@@ -1971,6 +1971,57 @@ fn the_page_order_is_work_machines_then_provider_totals_and_rows() {
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 }
 
+/// The Items box (#402): hidden while the key is absent, and its pure
+/// helpers' wording, run under node.
+#[test]
+fn the_items_box_reads_in_plain_words() {
+    assert!(PAGE.contains(r#"<section class="card work" id="items" hidden></section>"#));
+    assert!(PAGE.contains(r#"<h2 id="items-h" hidden>"#));
+    let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        assert!(std::env::var_os("CI").is_none(), "CI has no node");
+        eprintln!("node is not installed: skipping");
+        return;
+    };
+    assert!(node.status.success());
+    let begin = PAGE.find("// BEGIN items helpers").unwrap();
+    let end = PAGE.find("// END items helpers").unwrap();
+    let helpers = &PAGE[begin..end];
+    let script = format!(
+        r##"const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+{helpers}
+const assert = require("assert");
+assert.strictEqual(itemsSummary({{open: 0}}), "Nothing open");
+assert.strictEqual(itemsSummary({{open: 3, needs_you: 1}}), "3 open, 1 needs you");
+assert.strictEqual(itemsSummary({{open: 3, needs_you: 2}}), "3 open, 2 need you");
+const ask = {{id: 2, title: "Decide", status: "needs_you", status_label: "needs you", question: "Which?", options: ["A", "B"], done_means: "", tasks: 0, prs: 0, issues: 0, changed: "11:05 UTC"}};
+assert.strictEqual(itemNext(ask), "Needs you: Which? (A / B)");
+const work = {{id: 1, title: "Fix <login>", status: "in_progress", status_label: "in progress", question: "", options: [], done_means: "PR merged", tasks: 1, prs: 2, issues: 0, changed: "11:00 UTC"}};
+assert.strictEqual(itemNext(work), "Done means: PR merged");
+assert.strictEqual(itemLinks(work), "1 task, 2 pull requests");
+assert.strictEqual(itemNext({{status: "done", closed: "Dec 10 09:00 UTC"}}), "Done Dec 10 09:00 UTC");
+const box = itemsBox({{open: 2, needs_you: 1, rows: [ask, work], closed: [], closed_days: 7, more_open: 0}});
+assert.ok(box.includes("<th>Item</th><th>Status</th><th>Next</th>"), box);
+assert.ok(box.includes("#1 Fix &lt;login>"), box);
+assert.ok(box.includes('data-label="Next">Needs you: Which? (A / B)'), box);
+assert.ok(itemsBox({{open: 0, rows: [], closed: []}}).includes("No items."));
+assert.ok(itemsBox({{error: "items cannot be read; see atr doctor"}}).includes("cannot be read"));
+assert.ok(itemsBox({{open: 101, rows: [work], closed: [], more_open: 1}}).includes("and 1 more open"));
+"##
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("items.js");
+    std::fs::write(&file, script).unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The page's pure history helpers, run under node against a small `history`.
 #[test]
 fn the_history_helpers_total_a_range_and_format_it() {

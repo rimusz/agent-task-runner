@@ -600,6 +600,11 @@ pub fn snapshot_period(
     if let Some(extra) = crate::tgagent::dashboard_field(&cfg) {
         v["telegram_agent"] = extra;
     }
+    // Items (#402): this process's (its bot's) items, only while on.
+    if crate::items::enabled(&cfg) {
+        let tz = &cfg.display_timezone;
+        v["items"] = crate::items::dashboard_view(&shared.db, Timestamp::now(), &|t| tz.format(t));
+    }
     // Hub: each worker's last pushed heartbeat. Worker: where it reports.
     v["hub_heartbeats"] = json!(crate::hub_report::hub_status_json(&cfg, &shared.db));
     v["hub_report"] = json!(crate::hub_report::worker_status_json(&cfg, &shared.db));
@@ -1257,6 +1262,20 @@ cli = "/bin/true"
         let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
         let parsed = crate::config::Config::from_raw(raw).unwrap();
         (Shared::from_config(path, parsed).unwrap(), dir)
+    }
+
+    #[test]
+    fn items_are_on_the_machine_page_only_while_on() {
+        let (shared, _dir) = harness();
+        shared.db.item_create("Ship it", "", "tg:1").unwrap();
+        let snap = snapshot(&shared);
+        assert!(snap.get("items").is_none(), "items off: no key");
+        shared.config.write().unwrap().telegram.items.enabled = true;
+        let snap = snapshot(&shared);
+        assert_eq!(snap["items"]["open"], 1, "{}", snap["items"]);
+        assert_eq!(snap["items"]["rows"][0]["title"], "Ship it");
+        let page = include_str!("dashboard.html");
+        assert!(page.contains(r#"id="itemsCard" hidden"#));
     }
 
     #[test]

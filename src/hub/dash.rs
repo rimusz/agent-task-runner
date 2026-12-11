@@ -398,6 +398,14 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         logs.drain(..logs.len() - LOG_LINES);
     }
     v["logs"] = json!(logs);
+    // Items (#402): the hub's own (its bot's) items, only while on.
+    if crate::items::enabled(cfg) {
+        let when = When {
+            tz: &cfg.display_timezone,
+            now,
+        };
+        v["items"] = crate::items::dashboard_view(&shared.db, now, &|t| when.stamp(t));
+    }
     v
 }
 

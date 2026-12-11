@@ -214,7 +214,9 @@ fn list(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<O
     if rows.is_empty() {
         return Ok(reply(
             chat,
-            if all {
+            if scope.origin.is_some() {
+                "No open items in this chat."
+            } else if all {
                 "No items yet. /item new <title> adds one."
             } else {
                 "No open items. /items all shows closed ones; /item new <title> adds one."

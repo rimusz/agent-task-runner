@@ -1019,7 +1019,21 @@ The assistant and task events (while items are on):
   gets no item. The done question goes to the Telegram chat, not to a
   forum topic in it.
 
-The dashboard follows in the last part of #402.
+The dashboard (while items are on): the page of the process that runs the
+bot shows an **Items** box, with the Work box's look (compact when short,
+scrolling inside when long, one block per row on a phone). It lists the
+open items (those that need you first, then the newest change), each with
+its status, what is next (the open question and its options, or what done
+means), how many tasks, pull requests and issues it links, and when it last
+changed, then the items closed in the last 7 days. No task keys and no
+buttons: the page stays read-only. Where it shows: the hub dashboard (`/`
+of the hub service) when the bot runs in the hub service, and this machine's
+page (`/`, or `/machine` on a hub) when the bot runs in a single process.
+With the bot in the worker service of a split host the items are in the
+worker's state db, which the hub page does not read: use `/items` in chat
+(or `[dashboard] worker_page = true` and the worker's `/machine` page).
+While items are off, `hub.json` and `dashboard.json` have no `items` key and
+the box is hidden.
 
 Session and answer rules for the chat (#400):
 

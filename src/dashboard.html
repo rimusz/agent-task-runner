@@ -225,6 +225,10 @@ a { color: inherit; }
   <h2>Telegram assistant</h2>
   <p class="meta" id="tgAssistant" hidden></p>
 </section>
+<section class="card" id="itemsCard" hidden>
+  <h2>Items</h2>
+  <div id="items"></div>
+</section>
 <section class="card">
   <h2>Running</h2>
   <div id="running"></div>
@@ -565,6 +569,23 @@ function paint(d) {
   } else {
     tae.hidden = true;
     if (tac) tac.hidden = true;
+  }
+  // Items (#402): the key is absent while `[telegram.items]` is off.
+  const it = d.items, itc = $("itemsCard");
+  itc.hidden = !it;
+  if (it) {
+    const n = it.open || 0, y = it.needs_you || 0;
+    const head = '<p class="meta">' + (n ? n + " open" + (y ? ", " + y + " need" + (y === 1 ? "s" : "") + " you" : "") : "nothing open") +
+      " · closed ones for " + esc(it.closed_days || 7) + " days · /items in chat</p>";
+    const next = r => r.status === "needs_you"
+      ? "needs you" + (r.question ? ": " + r.question : "") + ((r.options || []).length ? " (" + r.options.join(" / ") + ")" : "")
+      : r.closed ? r.status_label + " " + r.closed : (r.done_means ? "done means: " + r.done_means : "");
+    $("items").innerHTML = it.error ? '<p class="empty">' + esc(it.error) + "</p>" : head +
+      rows("items", ["#", "item", "status", "next", "tasks / PRs / issues", "changed"],
+        (it.rows || []).concat(it.closed || []), r => [
+          esc(r.id), esc(r.title), esc(r.status_label), esc(next(r)),
+          esc((r.tasks || 0) + " / " + (r.prs || 0) + " / " + (r.issues || 0)), esc(r.changed)
+        ], null, ["", "wrap", "", "wrap", "", ""], true);
   }
   const run = (d.running || []).filter(t => keep(t, "running", t.started_utc));
   $("running").innerHTML = rows("running", ["key","repo","role","provider / model","elapsed","progress"], run, t => [

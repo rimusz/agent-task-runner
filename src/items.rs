@@ -439,6 +439,84 @@ pub fn prompt_block(db: &crate::db::Db, origin: &str) -> String {
     out
 }
 
+/// How many open items the dashboard lists, and closed ones (of the last
+/// [`DASH_CLOSED_DAYS`] days).
+const DASH_OPEN_MAX: usize = 100;
+const DASH_CLOSED_MAX: usize = 20;
+const DASH_CLOSED_DAYS: i64 = 7;
+
+/// The `items` block of a dashboard (#402), only while items are on (the
+/// caller checks [`enabled`]; the key is absent while off): counts, the
+/// open items (needs you first, then newest change), and those closed in
+/// the last 7 days. Plain words: no task keys. `stamp` writes a time the
+/// way that page does. Reads only; nothing is created. A read error is a
+/// line on the page, never a failed page.
+pub fn dashboard_view(
+    db: &crate::db::Db,
+    now: jiff::Timestamp,
+    stamp: &dyn Fn(jiff::Timestamp) -> String,
+) -> serde_json::Value {
+    use serde_json::json;
+    let all = match db.items_list(false, 1000) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("items: not read for the dashboard: {e:#}");
+            return json!({"error": "items cannot be read; see atr doctor"});
+        }
+    };
+    let since = now - jiff::SignedDuration::from_hours(24 * DASH_CLOSED_DAYS);
+    let when = |t: &str| -> String {
+        t.parse::<jiff::Timestamp>()
+            .map(stamp)
+            .unwrap_or_else(|_| t.to_string())
+    };
+    let mut open: Vec<&Item> = all.iter().filter(|it| !it.status.is_closed()).collect();
+    // Needs you first; the list is already newest change first.
+    open.sort_by_key(|it| it.status != Status::NeedsYou);
+    let needs_you = open
+        .iter()
+        .filter(|it| it.status == Status::NeedsYou)
+        .count();
+    let closed: Vec<&Item> = all
+        .iter()
+        .filter(|it| {
+            it.status.is_closed()
+                && it
+                    .closed_at
+                    .as_deref()
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                    .is_some_and(|t| t >= since)
+        })
+        .take(DASH_CLOSED_MAX)
+        .collect();
+    let row = |it: &Item| {
+        let links = db.item_links(it.id).unwrap_or_default();
+        let count = |k: LinkKind| links.iter().filter(|l| l.kind == k).count();
+        json!({
+            "id": it.id,
+            "title": it.title,
+            "status": it.status.as_str(),
+            "status_label": it.status.label(),
+            "done_means": it.done_means,
+            "question": if it.status == Status::NeedsYou { it.question.as_str() } else { "" },
+            "options": if it.status == Status::NeedsYou { it.options.clone() } else { Vec::new() },
+            "changed": when(&it.updated),
+            "closed": it.closed_at.as_deref().map(when),
+            "tasks": count(LinkKind::Task),
+            "prs": count(LinkKind::Pr),
+            "issues": count(LinkKind::Issue),
+        })
+    };
+    json!({
+        "open": open.len(),
+        "needs_you": needs_you,
+        "rows": open.iter().take(DASH_OPEN_MAX).map(|it| row(it)).collect::<Vec<_>>(),
+        "more_open": open.len().saturating_sub(DASH_OPEN_MAX),
+        "closed": closed.iter().map(|it| row(it)).collect::<Vec<_>>(),
+        "closed_days": DASH_CLOSED_DAYS,
+    })
+}
+
 /// Stable instructions for the assistant while items are on (part of the
 /// cached prompt prefix; absent while off, so the prefix is unchanged).
 pub const PROMPT_INSTRUCTIONS: &str = "\n## Items\n\
@@ -648,5 +726,74 @@ mod tests {
         );
         assert_eq!(recent_error("2026-12-09T10:00:00.000Z old", now), None);
         assert_eq!(recent_error("garbage", now), None);
+    }
+
+    #[test]
+    fn the_dashboard_view_lists_open_items_needs_you_first_and_recent_closed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let stamp = |t: jiff::Timestamp| format!("at {}", t.as_second());
+        let now = jiff::Timestamp::now();
+        // Before the first item: empty, and nothing is made.
+        let v = dashboard_view(&db, now, &stamp);
+        assert_eq!(
+            (v["open"].as_u64(), v["needs_you"].as_u64()),
+            (Some(0), Some(0))
+        );
+        assert_eq!(v["rows"].as_array().unwrap().len(), 0);
+        let a = db
+            .item_create_linked("Fix login", "PR merged", "tg:1", LinkKind::Task, "k1")
+            .unwrap();
+        db.item_link(a, LinkKind::Pr, "example/app-repo#7").unwrap();
+        let b = db.item_create("Decide", "", "tg:1").unwrap();
+        db.item_needs_you(b, "Which?", &["A".to_string(), "B".to_string()])
+            .unwrap();
+        let c = db.item_create("Old one", "", "").unwrap();
+        db.item_set_status(c, Status::Done).unwrap();
+        let gone = db.item_create("Long ago", "", "").unwrap();
+        db.item_set_status(gone, Status::Cancelled).unwrap();
+        db.execute_batch_for_test(&format!(
+            "UPDATE items SET closed_at = '2020-01-01T00:00:00.000Z' WHERE id = {gone}"
+        ))
+        .unwrap();
+        // Touch `a` last: it is the newest change, but needs-you comes first.
+        db.item_comment(a, "owner", "bump").unwrap();
+
+        let v = dashboard_view(&db, now, &stamp);
+        assert_eq!(v["open"], 2);
+        assert_eq!(v["needs_you"], 1);
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["id"], b);
+        assert_eq!(rows[0]["question"], "Which?");
+        assert_eq!(rows[0]["options"], serde_json::json!(["A", "B"]));
+        assert_eq!(rows[1]["id"], a);
+        assert_eq!(rows[1]["done_means"], "PR merged");
+        assert_eq!(rows[1]["question"], "");
+        assert_eq!(
+            (rows[1]["tasks"].as_u64(), rows[1]["prs"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert!(rows[1]["changed"].as_str().unwrap().starts_with("at "));
+        assert!(
+            !v.to_string().contains("k1"),
+            "no task keys on the page: {v}"
+        );
+        let closed = v["closed"].as_array().unwrap();
+        assert_eq!(closed.len(), 1, "only the last 7 days: {closed:?}");
+        assert_eq!(closed[0]["id"], c);
+        assert!(closed[0]["closed"].as_str().unwrap().starts_with("at "));
+    }
+
+    #[test]
+    fn a_broken_items_store_is_a_line_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        db.execute_batch_for_test(
+            "CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT);
+             CREATE TABLE item_comments (z TEXT)",
+        )
+        .unwrap();
+        let v = dashboard_view(&db, jiff::Timestamp::now(), &|t| t.to_string());
+        assert_eq!(v["error"], "items cannot be read; see atr doctor");
     }
 }
