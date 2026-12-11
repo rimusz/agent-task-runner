@@ -2861,3 +2861,54 @@ fn a_write_from_a_read_with_a_cleared_mark_is_skipped() {
     db.hub_update_lane(&fresh).unwrap();
     assert_eq!(read().misses, 2);
 }
+
+// --- #402: the items tables are not a schema step ---
+
+/// An old db (one schema back, with a finished task) opened by this atr:
+/// it migrates as always and has no items tables. The first item makes them
+/// without moving `user_version`, so the db stays the schema an atr of this
+/// schema (and any older binary that opens it today) reads, the old rows are
+/// untouched, and no backup is taken for them.
+#[test]
+fn items_tables_come_on_first_use_and_leave_the_schema_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let older = CURRENT_SCHEMA_VERSION - 1;
+    db_at_schema(&path, older);
+
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(!super::items::items_tables_exist_for_test(&db));
+    // Items off: nothing touches them; reading is safe and makes nothing.
+    assert!(db.items_list(false, 10).unwrap().is_empty());
+    assert!(!super::items::items_tables_exist_for_test(&db));
+
+    let id = db.item_create("Ship it", "merged", "").unwrap();
+    db.item_link(id, crate::items::LinkKind::Task, "old-1")
+        .unwrap();
+    drop(db);
+    assert_eq!(
+        user_version_at(&path),
+        CURRENT_SCHEMA_VERSION,
+        "items are not a schema step"
+    );
+    assert!(!schema::migration_backup_path(&path, CURRENT_SCHEMA_VERSION).exists());
+
+    // A binary of the same schema without items (the release before this
+    // one) opens it, reads its own rows and writes as before.
+    let same = Db::open_as_schema(&path, CURRENT_SCHEMA_VERSION, Newer::Refuse).unwrap();
+    assert_eq!(same.get_task("old-1").unwrap().unwrap().status, "done");
+    same.upsert_task("after", "/repo", None).unwrap();
+    drop(same);
+
+    // And this atr still has the item; opening again is idempotent.
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.item_get(id).unwrap().unwrap().title, "Ship it");
+    assert_eq!(
+        db.items_linked_to(crate::items::LinkKind::Task, "old-1")
+            .unwrap(),
+        vec![id]
+    );
+    db.item_create("second", "", "").unwrap();
+    assert_eq!(db.item_counts().unwrap().open(), 2);
+}

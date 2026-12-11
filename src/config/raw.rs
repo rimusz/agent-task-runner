@@ -512,6 +512,9 @@ pub struct RawTelegram {
     /// Exception-only supervision of tasks by the assistant (#402).
     #[serde(default)]
     pub watch: RawWatch,
+    /// The assistant's items list (#402). Absent = off.
+    #[serde(default)]
+    pub items: RawItems,
     /// Plain-dir ops workspace for `/add host` (created if missing).
     #[serde(default)]
     pub host_dir: String,
@@ -588,6 +591,13 @@ impl Default for RawSlack {
             alerts: RawSlackAlerts::default(),
         }
     }
+}
+
+/// `[telegram.items]` (#402): the durable list of what the assistant took on.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawItems {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// `[telegram.watch]` (#402): exception-only task supervision.

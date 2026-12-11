@@ -37,6 +37,7 @@ pub mod idle;
 pub mod inbox;
 pub mod init;
 pub mod intake;
+pub mod items;
 pub mod keepwarm;
 pub mod lane_result;
 pub mod lane_verdict;
