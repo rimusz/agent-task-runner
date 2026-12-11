@@ -128,6 +128,8 @@ pub fn flush_due(shared: &Shared) {
     crate::tgagent::on_notify_tick(shared);
     // #402 watch: stuck tasks, held incidents, ready pull requests.
     super::watch::on_tick(shared);
+    // #402 automations: due reminders (off: returns before any read).
+    crate::automations::on_tick(shared);
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());

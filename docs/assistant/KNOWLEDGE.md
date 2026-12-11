@@ -115,6 +115,16 @@ the likely cause (code, infrastructure flake or quota), using the given
 context. Do not add `ATR:` lines; the message gets Retry, Switch provider,
 Cancel and Show log buttons.
 
+## Reminders (with `[telegram.automations]` on)
+
+The owner sets reminders with `/remind <when> <text>` (`17:00`, `tomorrow
+09:00`, `2026-12-24 09:00`, `in 30m`; display time zone) and lists or
+cancels them with `/automations` and `/automation <n> cancel`. atr sends
+each one itself at its time, to the chat where it was set. When the owner
+asks you to remind them, add `ATR: /remind <when> <text>`. When automations
+are off, say they can be switched on with `[telegram.automations] enabled =
+true` in the file of the service that runs the chat bot.
+
 ## Items (with `[telegram.items]` on)
 
 Items are the owner's list of what you took on: a title, what "done"

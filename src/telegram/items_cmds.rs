@@ -66,13 +66,7 @@ pub(super) fn handle_for_session(
     if !items::enabled(&cfg) {
         return reply(chat, ITEMS_OFF);
     }
-    let speaker = shared
-        .db
-        .meta_get(&crate::tgagent::speaker_key(session_key))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if !session_is_owners(&cfg, session_key, &speaker) {
+    if !session_is_owners(shared, &cfg, session_key) {
         return reply(chat, OWNER_ONLY);
     }
     let Some(origin) = super::item_origin_of_session(session_key) else {
@@ -95,11 +89,17 @@ pub(super) fn handle_for_session(
 /// With owners listed (and the agent on), whether a chat session belongs to
 /// an owner alone. Without owners everyone allowed passes, as for every
 /// command.
-fn session_is_owners(cfg: &Config, session_key: &str, speaker: &str) -> bool {
+pub(super) fn session_is_owners(shared: &Shared, cfg: &Config, session_key: &str) -> bool {
     let owners = &cfg.telegram.agent.owners;
     if !cfg.telegram.agent.enabled || owners.is_empty() {
         return true;
     }
+    let speaker = shared
+        .db
+        .meta_get(&crate::tgagent::speaker_key(session_key))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     if let Some(channel) = crate::slack::channel_from_assistant_key(session_key) {
         // A DM has one person; a channel thread is shared.
         let dm = channel.starts_with('D')
@@ -596,7 +596,12 @@ pub(crate) fn ask_owner(cfg: &Config, it: &Item) {
 }
 
 #[cfg(not(test))]
-fn send(cfg: &Config, target: &super::watch::Target, text: String, markup: Option<Value>) {
+pub(super) fn send(
+    cfg: &Config,
+    target: &super::watch::Target,
+    text: String,
+    markup: Option<Value>,
+) {
     use super::watch::Target;
     match target {
         Target::Telegram(chat) => {
@@ -638,6 +643,12 @@ pub(crate) static ASKED: std::sync::Mutex<Vec<(String, String, Option<Value>)>> 
 /// `/items`, `/item` and `/needs_you` (never `/done`: the owner closes an
 /// item). Read like [`super::parse_atr_commands`], fenced code ignored.
 pub(super) fn extra_commands(text: &str) -> Vec<String> {
+    atr_lines(text, &["/items", "/item", "/needs_you", "/needs-you"])
+}
+
+/// The `ATR:` lines of `text` whose command is one of `names`, once each,
+/// in order; fenced code is ignored (as [`super::parse_atr_commands`]).
+pub(super) fn atr_lines(text: &str, names: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_fence = false;
     for raw in text.lines() {
@@ -657,9 +668,7 @@ pub(super) fn extra_commands(text: &str) -> Vec<String> {
         };
         let cmd = rest.trim();
         let name = cmd.split_whitespace().next().unwrap_or("");
-        if matches!(name, "/items" | "/item" | "/needs_you" | "/needs-you")
-            && !out.iter().any(|c| c == cmd)
-        {
+        if names.contains(&name) && !out.iter().any(|c| c == cmd) {
             out.push(cmd.to_string());
         }
     }

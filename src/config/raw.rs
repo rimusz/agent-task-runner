@@ -515,6 +515,9 @@ pub struct RawTelegram {
     /// The assistant's items list (#402). Absent = off.
     #[serde(default)]
     pub items: RawItems,
+    /// Reminders and other automations (#402). Absent = off.
+    #[serde(default)]
+    pub automations: RawAutomations,
     /// Plain-dir ops workspace for `/add host` (created if missing).
     #[serde(default)]
     pub host_dir: String,
@@ -591,6 +594,13 @@ impl Default for RawSlack {
             alerts: RawSlackAlerts::default(),
         }
     }
+}
+
+/// `[telegram.automations]` (#402): reminders and other automations.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawAutomations {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// `[telegram.items]` (#402): the durable list of what the assistant took on.

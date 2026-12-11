@@ -1,0 +1,264 @@
+//! `/remind`, `/automations`, `/automation` (#402, part B) in Telegram and
+//! Slack (one command table). With `[telegram.automations]` off every
+//! command answers that automations are off and nothing touches the db.
+//! With owners listed (`[[telegram.agent.owner]]`) only an owner may use
+//! them. They live in this process's state db and are sent by its notify
+//! tick, so the bot serves them where it runs (worker or hub service).
+
+use super::*;
+use crate::automations::{self, Automation, State};
+
+pub(super) const AUTOMATIONS_OFF: &str =
+    "automations are off; set [telegram.automations] enabled = true";
+const OWNER_ONLY: &str = "only an owner ([[telegram.agent.owner]]) can use automations";
+const LIST_MAX: usize = 30;
+const REMIND_USAGE: &str =
+    "usage: /remind <when> <text> · when: 17:00, tomorrow 09:00, 2026-12-24 09:00 or in 30m";
+
+fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text: text.into(),
+        markup: None,
+        edit_message_id: None,
+        callback_toast: None,
+        task_key: None,
+        thread_id: None,
+    }
+}
+
+/// Which automations a command may see: all of them for a typed command,
+/// one chat's for an `ATR:` line of the assistant.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    origin: Option<&'a str>,
+}
+
+impl Scope<'_> {
+    fn sees(&self, a: &Automation) -> bool {
+        self.origin.is_none_or(|o| a.origin == o)
+    }
+}
+
+/// A typed command (`name` from the command table, without the slash).
+pub(super) fn handle(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    if !automations::enabled(&cfg) {
+        return reply(chat, AUTOMATIONS_OFF);
+    }
+    if super::commands::owner_refusal(&cfg, chat).is_some() {
+        return reply(chat, OWNER_ONLY);
+    }
+    let origin = super::watch::Target::here(chat).encode();
+    run(
+        shared,
+        &cfg,
+        chat,
+        name,
+        rest,
+        &origin,
+        Scope { origin: None },
+    )
+}
+
+/// An `ATR:` line of the assistant's reply in chat session `session_key`:
+/// only that chat's automations, and with owners listed only in an owner's
+/// own chat (the rule of the items lines).
+pub(super) fn handle_for_session(
+    shared: &Shared,
+    chat: i64,
+    session_key: &str,
+    cmd: &str,
+) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    if !automations::enabled(&cfg) {
+        return reply(chat, AUTOMATIONS_OFF);
+    }
+    if !super::items_cmds::session_is_owners(shared, &cfg, session_key) {
+        return reply(chat, OWNER_ONLY);
+    }
+    let Some(origin) = super::item_origin_of_session(session_key) else {
+        return reply(chat, OWNER_ONLY);
+    };
+    let text = strip_bot_mention(cmd);
+    let text = text.trim();
+    let (name, rest) = match text.split_once(char::is_whitespace) {
+        Some((n, r)) => (n, r.trim()),
+        None => (text, ""),
+    };
+    let name = name.trim_start_matches('/').to_string();
+    run(
+        shared,
+        &cfg,
+        chat,
+        &name,
+        rest,
+        &origin,
+        Scope {
+            origin: Some(&origin),
+        },
+    )
+}
+
+fn run(
+    shared: &Shared,
+    cfg: &Config,
+    chat: i64,
+    name: &str,
+    rest: &str,
+    origin: &str,
+    scope: Scope<'_>,
+) -> Outgoing {
+    let out = match name {
+        "remind" => remind(shared, cfg, chat, rest, origin),
+        "automations" => list(shared, cfg, chat, rest, scope),
+        "automation" => one(shared, cfg, chat, rest, scope),
+        _ => Ok(reply(chat, REMIND_USAGE)),
+    };
+    out.unwrap_or_else(|e| {
+        tracing::warn!("automations command /{name} failed: {e:#}");
+        reply(chat, format!("automations: {e:#}"))
+    })
+}
+
+fn remind(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+    let now = jiff::Timestamp::now();
+    let (at, spec, text) = match automations::parse_when(rest, &cfg.display_timezone, now) {
+        Ok(x) => x,
+        Err(e) => return Ok(reply(chat, format!("{e}\n{REMIND_USAGE}"))),
+    };
+    let id = shared.db.automation_create(
+        automations::Kind::Remind,
+        &spec,
+        &text,
+        origin,
+        Some(&crate::rfc3339::millis(at)),
+    )?;
+    Ok(reply(
+        chat,
+        format!(
+            "⏰ Reminder #{id} at {} (in {}): {}\n/automation {id} cancel to drop it",
+            cfg.display_timezone.format_short(at),
+            automations::until(now, at),
+            automations::clean(&text, automations::TEXT_MAX)
+        ),
+    ))
+}
+
+fn line(cfg: &Config, a: &Automation) -> String {
+    let when = match (
+        a.state,
+        a.next_at.as_deref().and_then(crate::rfc3339::parse),
+    ) {
+        (State::Active, Some(t)) => format!("at {}", cfg.display_timezone.format_short(t)),
+        (State::Done, _) => match a.fired_at.as_deref().and_then(crate::rfc3339::parse) {
+            Some(t) => format!("sent {}", cfg.display_timezone.format_short(t)),
+            None => "done".into(),
+        },
+        (State::Cancelled, _) => "cancelled".into(),
+        (State::Active, None) => "active".into(),
+    };
+    format!("#{} ⏰ {when} · {}", a.id, a.text)
+}
+
+fn list(
+    shared: &Shared,
+    cfg: &Config,
+    chat: i64,
+    rest: &str,
+    scope: Scope<'_>,
+) -> Result<Outgoing> {
+    let all = match rest {
+        "" => false,
+        "all" => true,
+        _ => return Ok(reply(chat, "usage: /automations [all]")),
+    };
+    let rows: Vec<Automation> = shared
+        .db
+        .automations_list(all, LIST_MAX)?
+        .into_iter()
+        .filter(|a| scope.sees(a))
+        .collect();
+    if rows.is_empty() {
+        return Ok(reply(
+            chat,
+            if all {
+                "No automations yet. /remind <when> <text> adds a reminder."
+            } else {
+                "No active automations. /remind <when> <text> adds a reminder."
+            },
+        ));
+    }
+    let mut text = String::from("Automations\n");
+    for a in &rows {
+        text.push_str(&line(cfg, a));
+        text.push('\n');
+    }
+    text.push_str("/automation <n> cancel · /remind <when> <text>");
+    if !all {
+        text.push_str(" · /automations all");
+    }
+    Ok(reply(chat, text))
+}
+
+fn one(shared: &Shared, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Result<Outgoing> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let usage = "usage: /automation <n> [cancel]";
+    let Some(id) = words
+        .first()
+        .and_then(|n| n.trim_start_matches('#').parse::<i64>().ok())
+    else {
+        return Ok(reply(chat, usage));
+    };
+    let Some(a) = shared.db.automation_get(id)?.filter(|a| scope.sees(a)) else {
+        return Ok(reply(chat, format!("no automation #{id}")));
+    };
+    match words.get(1..) {
+        Some([]) | None => Ok(reply(
+            chat,
+            format!(
+                "{}\nasked as: {}\n{}",
+                line(cfg, &a),
+                if a.spec.is_empty() { "-" } else { &a.spec },
+                if a.state == State::Active {
+                    format!("/automation {id} cancel")
+                } else {
+                    String::new()
+                }
+            )
+            .trim_end()
+            .to_string(),
+        )),
+        Some(["cancel"]) => {
+            if shared.db.automation_cancel(id)? {
+                Ok(reply(
+                    chat,
+                    format!("✖ automation #{id} cancelled: {}", a.text),
+                ))
+            } else {
+                Ok(reply(chat, format!("automation #{id} is not active")))
+            }
+        }
+        _ => Ok(reply(chat, usage)),
+    }
+}
+
+/// `ATR:` lines for automations the assistant may drive while they are on:
+/// `/remind`, `/automations` and `/automation`.
+pub(super) fn extra_commands(text: &str) -> Vec<String> {
+    super::items_cmds::atr_lines(text, &["/remind", "/automations", "/automation"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_assistant_drives_reminder_lines() {
+        let reply = "Sure.\nATR: /remind 17:00 call back\nATR: /automations\nATR: /pause\n```\nATR: /remind 18:00 x\n```\n";
+        assert_eq!(
+            extra_commands(reply),
+            vec!["/remind 17:00 call back", "/automations"]
+        );
+    }
+}

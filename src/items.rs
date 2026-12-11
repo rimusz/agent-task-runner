@@ -229,7 +229,7 @@ pub fn clean_options(options: &[String]) -> Vec<String> {
 
 /// The message of a stored last error (`<time> <message>`) when it is from
 /// the last 24 hours.
-fn recent_error(stored: &str, now: jiff::Timestamp) -> Option<String> {
+pub(crate) fn recent_error(stored: &str, now: jiff::Timestamp) -> Option<String> {
     let (at, msg) = stored.split_once(' ')?;
     let at: jiff::Timestamp = at.parse().ok()?;
     (now.duration_since(at) < jiff::SignedDuration::from_hours(24)).then(|| msg.to_string())

@@ -73,6 +73,21 @@ impl DisplayTz {
         utc.to_zoned_datetime(self.zone())
     }
 
+    /// `utc` as a date and time in this zone.
+    pub fn local(&self, utc: Timestamp) -> jiff::civil::DateTime {
+        self.zoned(utc).datetime()
+    }
+
+    /// The instant a wall-clock date and time in this zone means (a time
+    /// that falls in a DST gap moves forward, as clocks do).
+    pub fn instant(&self, local: jiff::civil::DateTime) -> Result<Timestamp> {
+        Ok(self
+            .zone()
+            .to_ambiguous_zoned_datetime(local)
+            .compatible()?
+            .timestamp())
+    }
+
     pub fn day(&self, utc: Timestamp) -> String {
         format!("{}", self.zoned(utc).strftime("%Y-%m-%d"))
     }

@@ -195,6 +195,15 @@ pub struct ItemsConfig {
     pub enabled: bool,
 }
 
+/// `[telegram.automations]` (#402): reminders ("remind me at 17:00 …")
+/// kept in the state db of the process that runs the chat bot and sent by
+/// its notify tick to the chat that asked. Off: nothing reads or writes the
+/// automations table, and it is never created.
+#[derive(Debug, Clone, Default)]
+pub struct AutomationsConfig {
+    pub enabled: bool,
+}
+
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
@@ -416,6 +425,8 @@ pub struct TelegramConfig {
     pub watch: WatchConfig,
     /// `[telegram.items]`: the items list (#402).
     pub items: ItemsConfig,
+    /// `[telegram.automations]`: reminders (#402).
+    pub automations: AutomationsConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
@@ -443,6 +454,7 @@ impl Default for TelegramConfig {
             assistant: TelegramAssistant::default(),
             watch: WatchConfig::default(),
             items: ItemsConfig::default(),
+            automations: AutomationsConfig::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
@@ -1660,6 +1672,9 @@ impl Config {
                     },
                     items: ItemsConfig {
                         enabled: t.items.enabled,
+                    },
+                    automations: AutomationsConfig {
+                        enabled: t.automations.enabled,
                     },
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,

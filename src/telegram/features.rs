@@ -36,6 +36,13 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
         ("model commands", t.model_commands, None),
         ("watch", t.watch.enabled, None),
         (
+            "automations",
+            t.automations.enabled,
+            (t.automations.enabled && !t.enabled && !cfg.slack.enabled).then(|| {
+                "[telegram.automations] is on but neither [telegram] nor [slack] is on".to_string()
+            }),
+        ),
+        (
             "items",
             t.items.enabled,
             (t.items.enabled && !t.enabled && !cfg.slack.enabled).then(|| {
@@ -58,19 +65,24 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
 /// chat's use in the last 24 hours (runs and tokens) when the assistant is on.
 pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     let mut c = doctor_check_without_usage(cfg);
-    match crate::items::doctor_detail(cfg) {
-        Some(Ok(items)) => {
-            c.detail.push_str("; ");
-            c.detail.push_str(&items);
+    for detail in [
+        crate::items::doctor_detail(cfg),
+        crate::automations::doctor_detail(cfg),
+    ] {
+        match detail {
+            Some(Ok(line)) => {
+                c.detail.push_str("; ");
+                c.detail.push_str(&line);
+            }
+            Some(Err(e)) => {
+                c.status = crate::doctor::Status::Warn;
+                c.hint = Some(match c.hint.take() {
+                    Some(h) => format!("{h}; {e}"),
+                    None => e,
+                });
+            }
+            None => {}
         }
-        Some(Err(e)) => {
-            c.status = crate::doctor::Status::Warn;
-            c.hint = Some(match c.hint.take() {
-                Some(h) => format!("{h}; {e}"),
-                None => e,
-            });
-        }
-        None => {}
     }
     if cfg.telegram.assistant.enabled && cfg.state_db.exists() {
         if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
@@ -260,5 +272,35 @@ mod tests {
         assert_eq!(c.status, crate::doctor::Status::Warn, "{c:?}");
         assert!(c.hint.unwrap().contains("items cannot be read"));
         assert!(c.detail.contains("items on"));
+    }
+
+    #[test]
+    fn automations_are_off_by_default_and_doctor_counts_active_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base();
+        cfg.state_db = dir.path().join("s.db");
+        let c = doctor_check(&cfg);
+        assert!(c.detail.contains("automations off"), "{}", c.detail);
+        assert!(!cfg.state_db.exists(), "off opens no db");
+        cfg.telegram.enabled = true;
+        cfg.telegram.automations.enabled = true;
+        let db = crate::db::Db::open(&cfg.state_db).unwrap();
+        db.automation_create(
+            crate::automations::Kind::Remind,
+            "",
+            "x",
+            "tg:1",
+            Some("2030-01-01T00:00:00.000Z"),
+        )
+        .unwrap();
+        drop(db);
+        let c = doctor_check(&cfg);
+        assert_eq!(c.status, crate::doctor::Status::Ok, "{c:?}");
+        assert!(c.detail.contains("automations on"), "{}", c.detail);
+        assert!(c.detail.contains("automations: 1 active"), "{}", c.detail);
+        cfg.telegram.enabled = false;
+        let c = doctor_check(&cfg);
+        assert_eq!(c.status, crate::doctor::Status::Warn);
+        assert!(c.hint.unwrap().contains("[telegram.automations]"));
     }
 }

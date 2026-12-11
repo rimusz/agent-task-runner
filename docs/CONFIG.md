@@ -1035,6 +1035,50 @@ worker's state db, which the hub page does not read: use `/items` in chat
 While items are off, `hub.json` and `dashboard.json` have no `items` key and
 the box is hidden.
 
+Reminders and automations (`[telegram.automations]`, #402). Off by default:
+with `enabled = false` atr never creates, reads or writes the automations
+table and the notify tick does nothing for them.
+
+```toml
+[telegram.automations]
+enabled = false                # reminders the bot sends at a time
+```
+
+- `/remind <when> <text>` sets a reminder. `<when>` is `17:00` (today, or
+  tomorrow once 17:00 has passed), `today 17:00`, `tomorrow 09:00`,
+  `2026-12-24 09:00` or `in 30m` / `in 2h` / `in 1h30m`, in the display time
+  zone (`display_timezone`). An optional `me` and `at` before it and `to`
+  after it are read too: `/remind me at 17:00 to call back`. The reply says
+  when it is due and how long until then.
+- `/automations` lists the active ones, soonest first (`/automations all`
+  adds the sent and cancelled ones); `/automation <n>` shows one and
+  `/automation <n> cancel` drops it.
+- With `[slack] word_commands` on, the plain words work in a Slack DM:
+  `remind` followed by a time (`remind me at 17:00 to …`; "remind me what we
+  did" stays chat), `automations`, `automation <n> [cancel]`.
+- The notify tick of the process that runs the bot (between Telegram polls,
+  so within about half a minute of the time) sends each due reminder once to the chat or thread it was set in:
+  `⏰ Reminder #3: call back`, with `(late: it was due at …)` when atr was
+  down at the time. It is marked sent before it is sent, so it never goes
+  twice. A reminder is plain text from atr: no LLM turn, no tokens, no slot.
+- The assistant's prompt says how to set one (only while on), and it may
+  add `ATR: /remind <when> <text>` and `ATR: /automations`; those see only
+  the reminders of their own chat and, with owners listed, run only in an
+  owner's own Telegram chat or Slack DM (the rule of the items lines).
+- With owners listed (`[[telegram.agent.owner]]`, which needs
+  `[telegram.agent] enabled`) only an owner may use the commands. With
+  automations off they answer `automations are off; set
+  [telegram.automations] enabled = true` and read nothing, and the Slack
+  words are chat as before.
+- The table lives in the state db of the process that runs the bot (set the
+  switch in that file); the hub service sends them too when the bot runs
+  there. `atr doctor` shows `automations on` with the number of active ones,
+  and warns when automations are on but neither `[telegram]` nor `[slack]`
+  is, or when the tick failed in the last 24 hours (a warning only).
+
+"Tell me when …" waits on task and pull request events and repeating
+schedules follow in the next parts of #402.
+
 Session and answer rules for the chat (#400):
 
 ```toml

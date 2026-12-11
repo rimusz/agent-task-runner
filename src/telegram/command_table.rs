@@ -13,6 +13,8 @@ pub enum Group {
     Agent,
     /// Only with `[telegram.items] enabled = true`.
     Items,
+    /// Only with `[telegram.automations] enabled = true`.
+    Automations,
 }
 
 impl Group {
@@ -24,6 +26,7 @@ impl Group {
             Group::Chat => "Chat",
             Group::Agent => "Agent (with [telegram.agent] on)",
             Group::Items => "Items (with [telegram.items] on)",
+            Group::Automations => "Automations (with [telegram.automations] on)",
         }
     }
 }
@@ -264,6 +267,27 @@ pub const TABLE: &[Cmd] = &[
         "Mark an item as needing you",
         Items,
     ),
+    c(
+        "remind",
+        &[],
+        "<when> <text>",
+        "Remind me at a time",
+        Automations,
+    ),
+    c(
+        "automations",
+        &[],
+        "[all]",
+        "Reminders and automations",
+        Automations,
+    ),
+    c(
+        "automation",
+        &[],
+        "<n> [cancel]",
+        "Show or cancel an automation",
+        Automations,
+    ),
 ];
 
 /// Which optional command groups are shown (menu and `/help`).
@@ -271,6 +295,7 @@ pub const TABLE: &[Cmd] = &[
 pub struct Shown {
     pub agent: bool,
     pub items: bool,
+    pub automations: bool,
 }
 
 impl Shown {
@@ -278,6 +303,7 @@ impl Shown {
         Shown {
             agent: cfg.agent.enabled,
             items: cfg.items.enabled,
+            automations: cfg.automations.enabled,
         }
     }
 
@@ -285,6 +311,7 @@ impl Shown {
         match g {
             Agent => self.agent,
             Items => self.items,
+            Automations => self.automations,
             _ => true,
         }
     }
@@ -331,7 +358,7 @@ fn alias_note(c: &Cmd) -> String {
     }
 }
 
-const GROUPS: [Group; 6] = [Watch, Work, Control, Chat, Agent, Items];
+const GROUPS: [Group; 7] = [Watch, Work, Control, Chat, Agent, Items, Automations];
 
 /// `/help` text (plain, HTML-escaped by the caller).
 pub fn help_text(shown: Shown) -> String {
@@ -422,22 +449,29 @@ mod tests {
         let on = help_text(Shown {
             agent: true,
             items: true,
+            automations: true,
         });
         for c in TABLE {
             assert!(on.contains(&format!("/{}", c.name)), "{}", c.name);
             assert_eq!(
                 off.contains(&format!("• /{} ", c.name))
                     || off.contains(&format!("• /{} —", c.name)),
-                c.group != Agent && c.group != Items,
+                c.group != Agent && c.group != Items && c.group != Automations,
                 "{}",
                 c.name
             );
         }
         let items_only = help_text(Shown {
-            agent: false,
             items: true,
+            ..Shown::default()
         });
         assert!(items_only.contains("• /done <n>"), "{items_only}");
+        assert!(!items_only.contains("• /remind"), "{items_only}");
+        let reminders = help_text(Shown {
+            automations: true,
+            ..Shown::default()
+        });
+        assert!(reminders.contains("• /remind <when> <text>"), "{reminders}");
         assert!(!items_only.contains("• /whoami"), "{items_only}");
         assert_eq!(
             menu(Shown::default())
@@ -448,8 +482,8 @@ mod tests {
         );
         assert_eq!(
             menu(Shown {
-                agent: false,
-                items: true
+                items: true,
+                ..Shown::default()
             })
             .iter()
             .filter(|(n, _)| *n == "items")

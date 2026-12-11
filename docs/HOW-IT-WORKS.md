@@ -475,6 +475,17 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   automatic action, and otherwise queues one assistant turn with source
   `watch` in the watch chat; the reply gets the incident's buttons. A handled
   event skips atr's own chat alert.
+- **Automations** (`src/automations.rs`, `src/db/automations.rs`,
+  `src/telegram/automations_cmds.rs`, `[telegram.automations]`, #402):
+  reminders in the `automations` table of the process that runs the bot
+  (made on the first write, not a schema step). `automations::on_tick`
+  runs from `notify_batch::flush_due`, the bot's notify tick: off it
+  returns before any read; on it takes the due rows (`next_at` passed),
+  marks each fired (`Db::automation_fired`, only an active row) and then
+  sends `⏰ Reminder #n: …` with `telegram::send_to_origin`. It runs under
+  `catch_unwind`; an error goes to the log and `meta`
+  (`automations.last_error`) for doctor. `parse_when` reads the time in
+  the display zone (`DisplayTz::instant`).
 - **Items** (`src/items.rs`, `src/db/items.rs`, `[telegram.items]`, #402):
   the store for the assistant's items in the state db of the process that
   runs the chat bot. The tables (`items`, `item_links`, `item_comments`) are

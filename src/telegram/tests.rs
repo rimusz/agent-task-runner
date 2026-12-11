@@ -4,6 +4,7 @@ use client::{draft_due, draft_payload, send_message_mode};
 use commands::update_thread_id;
 use std::sync::Arc;
 
+mod automations;
 mod hub_bot;
 mod hub_forward;
 mod items;
@@ -612,7 +613,9 @@ fn bot_commands_menu_equals_the_command_table() {
     let table: Vec<&str> = command_table::TABLE
         .iter()
         .filter(|c| {
-            c.group != command_table::Group::Agent && c.group != command_table::Group::Items
+            c.group != command_table::Group::Agent
+                && c.group != command_table::Group::Items
+                && c.group != command_table::Group::Automations
         })
         .map(|c| c.name)
         .collect();
@@ -644,12 +647,14 @@ fn bot_commands_menu_equals_the_command_table() {
     assert!(help.contains("/doctor") && help.contains("/tokens"));
     assert!(help.contains("/status [done|failed|running|waiting|idle|all]"));
     // With the agent on the menu adds exactly the agent commands; with
-    // items on too, every command.
+    // items and automations on too, every command.
     let mut cfg = TelegramConfig::default();
     cfg.agent.enabled = true;
     let items = command_table::TABLE
         .iter()
-        .filter(|c| c.group == command_table::Group::Items)
+        .filter(|c| {
+            c.group == command_table::Group::Items || c.group == command_table::Group::Automations
+        })
         .count();
     let on = agent_commands_payload(&cfg);
     assert_eq!(
@@ -657,6 +662,7 @@ fn bot_commands_menu_equals_the_command_table() {
         command_table::TABLE.len() - items
     );
     cfg.items.enabled = true;
+    cfg.automations.enabled = true;
     let all = agent_commands_payload(&cfg);
     assert_eq!(
         all["commands"].as_array().unwrap().len(),
@@ -1078,7 +1084,9 @@ fn help_lists_commands() {
     // The full reference is generated from the command table (#400): every
     // command is in it, and it still fits one Telegram message.
     for c in command_table::TABLE.iter().filter(|c| {
-        c.group != command_table::Group::Agent && c.group != command_table::Group::Items
+        c.group != command_table::Group::Agent
+            && c.group != command_table::Group::Items
+            && c.group != command_table::Group::Automations
     }) {
         assert!(
             admin[0].text.contains(&format!("• /{}", c.name)),
@@ -3813,20 +3821,26 @@ local = true
 fn slack_word_command_matches_any_case_and_only_drain_takes_args() {
     use super::commands::slack_word_command as w;
     assert_eq!(
-        w(true, false, "Drain macbook --cancel").as_deref(),
+        w(true, false, false, "Drain macbook --cancel").as_deref(),
         Some("/drain macbook --cancel")
     );
     assert_eq!(
-        w(true, false, "UNDRAIN Mini").as_deref(),
+        w(true, false, false, "UNDRAIN Mini").as_deref(),
         Some("/undrain Mini")
     );
-    assert_eq!(w(true, false, "Workers").as_deref(), Some("/workers"));
-    assert_eq!(w(true, false, "dashboard").as_deref(), Some("/dashboard"));
+    assert_eq!(
+        w(true, false, false, "Workers").as_deref(),
+        Some("/workers")
+    );
+    assert_eq!(
+        w(true, false, false, "dashboard").as_deref(),
+        Some("/dashboard")
+    );
     // Any other command word followed by text stays chat.
-    assert_eq!(w(true, false, "status of the build"), None);
-    assert_eq!(w(true, false, "drainage is slow"), None);
-    assert_eq!(w(true, false, "/drain m1"), None);
-    assert_eq!(w(false, false, "drain m1"), None);
+    assert_eq!(w(true, false, false, "status of the build"), None);
+    assert_eq!(w(true, false, false, "drainage is slow"), None);
+    assert_eq!(w(true, false, false, "/drain m1"), None);
+    assert_eq!(w(false, false, false, "drain m1"), None);
 }
 
 #[test]
