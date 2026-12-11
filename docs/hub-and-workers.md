@@ -414,7 +414,7 @@ The hub service can run the Telegram and Slack bot itself: turn the bot on in `h
 | Where | Setting |
 |---|---|
 | hub (`hub.toml`) | `[telegram] enabled = true` (and `bot_token_env`, `allowed_chat_ids`), `[slack] enabled = true` (and its token settings, `allowed_user_ids`) |
-| worker (`config.toml`) | `[telegram] enabled = false`, `[slack] enabled = false`; keep `bot_token_env` and `allowed_chat_ids` there: the worker still sends its own task alerts with them, without polling |
+| worker (`config.toml`) | `[telegram] enabled = false`, `[slack] enabled = false`; keep `[telegram] bot_token_env` and `allowed_chat_ids` there: the worker still sends its own Telegram task alerts with them, without polling. Slack has no such path: with `[slack] enabled = false` the worker posts no Slack task alerts, so keep Slack in the worker service until the hub sends the workers' alerts |
 
 Then `atr service restart`. The bot in the hub runs `/workers`, `/drain`, `/undrain`, `/hosts` and `/hub cycles` / `/hub reset` itself, in the process that has the hub's config and state: no `command_token_file` is needed for them. The hub runs no tasks, so for now it answers `/add`, `/code`, `/test`, the other task commands, `/watch`, replies to task messages and chat with the assistant with `This bot runs in the hub service, which runs no tasks…` and queues nothing. Keep the bot in the worker service while you need those from chat; then `/drain` and `/undrain` go to the hub as [above](#drain-and-undrain-from-chat-on-a-split-host).
 
