@@ -606,9 +606,12 @@ fn the_hub_keeps_whether_a_needs_attention_pull_request_is_merged() {
     let mut e = fresh(task("app-repo-80", 80, "failed", ""));
     e["pr_url"] = json!(format!("https://github.com/{REPO}/pull/81"));
     r.st.set("m1", Some(status(&[], vec![a, b, c, d, e])));
+    // A pushed report never asks GitHub, also before any scheduled poll.
+    r.hub().outcome_tick_pushed().unwrap();
+    assert_eq!(r.gh.state_calls(41), 0);
+    assert!(attention_notes(&r).is_empty());
     for _ in 0..2 {
         r.hub().outcome_tick().unwrap();
-        // A pushed report never asks GitHub.
         r.hub().outcome_tick_pushed().unwrap();
     }
     let merged: HashMap<(String, i64), String> =
@@ -631,4 +634,49 @@ fn the_hub_keeps_whether_a_needs_attention_pull_request_is_merged() {
     let closed: HashMap<(String, i64), String> =
         [((REPO.to_string(), 50), "closed".to_string())].into();
     assert_eq!(attention_notes(&r), closed);
+}
+
+/// Make one needs_attention answer `mins` old.
+fn age_attention_note(r: &Rig, n: i64, mins: i64) {
+    let at = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_mins(mins))
+        .unwrap();
+    let conn = rusqlite::Connection::open(r._dir.path().join("s.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE hub_notes SET at = ?1 WHERE repo = ?2 AND issue = ?3 AND kind = ?4",
+            rusqlite::params![crate::rfc3339::millis(at), REPO, n, NOTE_ATTENTION_GH],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no attention note for #{n}");
+}
+
+/// A needs_attention answer is kept as long as the Failed tab reaches back
+/// (30 days), so an older merged row there does not read "needs you" again;
+/// past that it is pruned. No task asks GitHub here, so the poll only prunes.
+#[test]
+fn needs_attention_answers_are_kept_as_long_as_the_failed_tab_reaches_back() {
+    let r = rig("");
+    let day = 24 * 60;
+    for (n, mins) in [
+        (3, 3 * day),
+        (29, 29 * day),
+        (31, 31 * day),
+        (30, 30 * day + 60),
+    ] {
+        r.db.hub_note(REPO, n, NOTE_ATTENTION_GH, "merged").unwrap();
+        age_attention_note(&r, n, mins);
+    }
+    r.hub().outcome_tick().unwrap();
+    let mut kept: Vec<i64> = attention_notes(&r).into_keys().map(|(_, n)| n).collect();
+    kept.sort();
+    assert_eq!(kept, [3, 29], "kept 30 days, not two");
+    assert_eq!(
+        crate::hub::dash::FAILED_KEEP_DAYS,
+        30,
+        "the Failed tab's longest window"
+    );
+    for n in [3, 29, 30, 31] {
+        assert_eq!(r.gh.state_calls(n), 0, "#{n} asked");
+    }
 }

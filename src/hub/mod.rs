@@ -1782,8 +1782,11 @@ impl Hub<'_> {
         let now = jiff::Timestamp::now();
         let day = jiff::SignedDuration::from_hours(dash::RECENT_HOURS);
         let recheck = jiff::SignedDuration::from_mins(CLOSED_RECHECK_MINS);
+        // Kept as long as the Failed tab reaches back, so an older row still
+        // reads as merged or closed there.
+        let keep = jiff::SignedDuration::from_hours(24 * dash::FAILED_KEEP_DAYS);
         self.db
-            .hub_notes_prune(NOTE_ATTENTION_GH, &crate::rfc3339::millis(now - day - day))?;
+            .hub_notes_prune(NOTE_ATTENTION_GH, &crate::rfc3339::millis(now - keep))?;
         let asked: HashMap<(String, i64), jiff::Timestamp> = self
             .db
             .hub_notes_kind(NOTE_ATTENTION_GH)?
@@ -2863,19 +2866,25 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                     router_memo: router::global(),
                     gh_seen: GhSeen::default(),
                 };
-                if outcome {
-                    hub.outcome_tick()?;
-                } else if pushed {
-                    hub.outcome_tick_pushed()?;
-                }
-                if intake {
-                    hub.intake_tick()?;
-                }
-                // Usage history: 5 min cache per worker, so a call is cheap.
-                history::refresh(&s.db, &s.hub_view.history, &c);
-                // #424: needs_attention a worker left to the hub.
-                crate::hub_report::flush_sent_back(&c, &s.db);
-                anyhow::Ok(())
+                let ticked = (|| {
+                    if outcome {
+                        hub.outcome_tick()?;
+                    } else if pushed {
+                        hub.outcome_tick_pushed()?;
+                    }
+                    if intake {
+                        hub.intake_tick()?;
+                    }
+                    // Usage history: 5 min cache per worker, so a call is cheap.
+                    history::refresh(&s.db, &s.hub_view.history, &c);
+                    // #424: needs_attention a worker left to the hub.
+                    crate::hub_report::flush_sent_back(&c, &s.db);
+                    anyhow::Ok(())
+                })();
+                // #447: worker task alerts for this hub's chat bot, also
+                // after a failed tick: the worker already dropped its copy.
+                crate::hub_report::flush_chat_alerts(&c, &s.db);
+                ticked
             })
             .await;
             match res {

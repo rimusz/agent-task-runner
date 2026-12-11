@@ -132,8 +132,21 @@ pub fn send_unfiltered_alert(cfg: &Config, body: &str) {
 
 /// Deliver a non-assistant task reply back to where it was queued: a DM
 /// channel (`<channel>`) or a channel thread (`<channel>/<thread ts>`, #400).
+/// Needs the bot token only, not `[slack] enabled` (that gates the socket):
+/// a worker whose bot moved to the hub (#447) still answers the DM or thread
+/// that started one of its tasks.
 pub fn deliver_task_reply(cfg: &Config, channel: &str, body: &str) {
-    if !cfg.slack.enabled || channel.trim().is_empty() {
+    if channel.trim().is_empty() {
+        return;
+    }
+    if bot_token(&cfg.slack).is_none() {
+        if !cfg.slack.enabled {
+            tracing::warn!(
+                env = %cfg.slack.bot_token_env,
+                "slack task reply not sent: [slack] is off here and its bot token is not set \
+                 (keep the token on a worker whose bot runs in the hub service)"
+            );
+        }
         return;
     }
     let slack_cfg = cfg.slack.clone();
