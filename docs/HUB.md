@@ -401,7 +401,7 @@ A reopened issue is claimed again when someone puts an intake label on it.
 
 ## Needs attention: sent back to the repo owner
 
-A task that ends `needs_attention` can be handed to the agent that owns its repo, instead of a person. Two keys do it, and both are empty by default. Set them on every host that should send the note: the worker's `config.toml`, and the same `[[repo]] owner` on the hub's `hub.toml`. Without the keys nothing changes: the alerts, the dashboard wording and the end wake stay as they are.
+A task that ends `needs_attention` can be handed to the agent that owns its repo, instead of a person. Two keys do it, and both are empty by default. Set them the same on every host that should send or show the note: the worker's `config.toml`, and `[[repo]] owner` plus `[notify] human_classes` on the hub's `hub.toml`. The hub also needs `[notify.tincan] enabled = true`. Without the keys nothing changes: the alerts, the dashboard wording and the end wake stay as they are. A shadow task is never sent back; it stays on the usual "needs you" path.
 
 | Key | What |
 |---|---|
@@ -411,13 +411,13 @@ A task that ends `needs_attention` can be handed to the agent that owns its repo
 **Who hears it.** The class is read from the notify text. A class listed in `human_classes`, or a repo with no `owner`, keeps today's route: Telegram and Slack still say it needs a person, and Tincan still uses `default_agent` or the first `[labels.<name>] notify_agent`. Otherwise:
 
 - A worker that does not report to a hub sends the `needs_attention` event once on its own `[notify.tincan]` path, to that `owner` instead of the usual agent. The message adds `owner=<agent>` and `class=<class>` beside the task, repo, issue or pull request, and branch or SHA it already carried.
-- A worker with `[hub_report] hub_url` does not post that event itself. A `local` worker (one process that is hub and worker) still does. The hub sends one short note on the hub's `[notify.tincan]`: the first line of the task result, at most 300 bytes, once per worker, task and event time. The hub's own `[[repo]] owner` is the name it uses; when the hub has none, it uses the owner the worker reported. The process that sends needs `[notify.tincan] enabled = true`.
+- A worker with `[hub_report] hub_url` does not post that event itself. A `local` worker (one process that is hub and worker) still does. The hub sends one short note on the hub's `[notify.tincan]`: the first line of the task result, control characters stripped, at most 300 bytes, once per worker, task and event time, and only to an agent the hub already lists as some `[[repo]] owner`. When the hub has no matching owner, or Tincan is off, it logs and still accepts the report: the worker has already stayed quiet, so nobody is told and the event is not retried. The note can be kept and retried; one that still has not gone out after a day is dropped. The dashboard line is not that delivery. It is the hub's own `owner` and `human_classes` (a worker's `sent_back_to` only when the hub has no owner for that repo).
 
 This note is separate from the [end wake](#end-wake). The end wake is still one ping per issue, to `[hub] notify_agent` (or that repo's `notify_agent`), when every lane has passed or a lane has finally failed.
 
 **What the dashboard and Telegram say.** A row the owner handles reads `sent back to <owner>: <why>`. It is not counted as stuck, it adds no "asked for you" line, and it does not turn the page headline into "Needs attention". The summary ends `sent back to <owner> (N), <other> (M)`, and `hub.json` carries the same counts as `overall.sent_back`. `atr status`, Telegram `/status` and the daily digest say `Sent back`, not `Needs you`. A card that a worker still sends itself reads `↩️ <key> sent back to <owner>: <what happened>`. `/status` rows for these tasks add `attention_class` and, when an owner handles them, `sent_back_to`. The hub's own `owner` and `human_classes` decide the words; a worker's `sent_back_to` is used only when the hub has no owner for that repo.
 
-**How the owner resolves it.** The task stays `needs_attention` on the worker that ran it, and its worktree stays. The owner uses the commands that already exist, on that worker: `atr retry <key>` runs it again, `atr cancel <key>` stops it. There is no new command.
+**How the owner resolves it.** The task stays `needs_attention` on the worker that ran it, and its worktree stays. The owner uses the commands that already exist, on that worker: `atr retry <key>` runs it again, `atr cancel <key>` stops it, and `atr tasks rm <key>` removes it. Each of those drops it from the sent-back count. There is no new command.
 
 Settings: [CONFIG.md](CONFIG.md) (`[[repo]] owner`, `[notify] human_classes`).
 
