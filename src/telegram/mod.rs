@@ -95,6 +95,11 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
+
+/// Ask the owner about an item (#402), off the caller's thread.
+pub(crate) fn ask_owner_about_item(cfg: &Config, item: &crate::items::Item) {
+    items_cmds::ask_owner(cfg, item)
+}
 pub(crate) use task_card::{report_back, report_back_watched};
 
 pub(super) const MAX_TEXT: usize = 3500;

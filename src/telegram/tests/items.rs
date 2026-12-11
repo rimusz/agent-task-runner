@@ -238,3 +238,147 @@ fn slack_items_words_need_items_on_and_a_number() {
     assert_eq!(w(true, false, "done 3"), None);
     assert_eq!(w(false, true, "done 3"), None);
 }
+
+// --- part 3: the assistant and task events ---
+
+fn asked() -> Vec<(String, String, Option<Value>)> {
+    std::mem::take(&mut *items_cmds::ASKED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[test]
+fn a_task_started_from_chat_gets_an_item_and_its_events_update_it() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ITEMS_ON);
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(body.contains("· item #1"), "{body}");
+    let key = shared.db.list_tasks().unwrap()[0].key.clone();
+    let it = shared.db.item_get(1).unwrap().unwrap();
+    assert_eq!(it.title, "what is 2+2?");
+    assert_eq!(it.origin, "tg:42");
+    assert_eq!(
+        shared
+            .db
+            .items_linked_to(crate::items::LinkKind::Task, &key)
+            .unwrap(),
+        vec![1]
+    );
+
+    // The task's events, as the scheduler sends them.
+    let cfg = shared.config.read().unwrap().clone();
+    let mut task = shared.db.get_task(&key).unwrap().unwrap();
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::InProgress
+    );
+    task.status = "waiting".into();
+    let _ = asked();
+    crate::items::on_task_event(
+        &shared,
+        &cfg,
+        crate::notify::Event::Finished,
+        &format!("finished {key} provider=claude"),
+        &task,
+    );
+    let it = shared.db.item_get(1).unwrap().unwrap();
+    assert_eq!(it.status, crate::items::Status::NeedsYou);
+    assert_eq!(it.options, vec!["Done", "Not yet"]);
+    let sent: Vec<_> = asked()
+        .into_iter()
+        .filter(|(_, text, _)| text.contains(&key))
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (target, text, markup) = &sent[0];
+    assert_eq!(target, "tg:42");
+    assert!(text.contains("Is this done?"), "{text}");
+    // The owner taps Done: the item is closed.
+    let done = markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = tap(&shared, &done);
+    assert!(o.text.contains("you answered: Done (done)"), "{}", o.text);
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::Done
+    );
+}
+
+#[test]
+fn items_off_a_chat_task_gets_no_item_and_events_read_nothing() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(!body.contains("item #"), "{body}");
+    let cfg = shared.config.read().unwrap().clone();
+    let mut task = shared.db.list_tasks().unwrap().remove(0);
+    task.status = "waiting".into();
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "x", &task);
+    assert_eq!(items_tables(&shared), 0);
+    assert_eq!(
+        shared.db.meta_get(crate::items::LAST_ERROR_KEY).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_broken_items_store_never_stops_a_chat_task_or_an_event() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ITEMS_ON);
+    let path = shared.config.read().unwrap().state_db.clone();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT); CREATE TABLE item_comments (z TEXT)")
+        .unwrap();
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(
+        body.contains("queued") && !body.contains("item #"),
+        "{body}"
+    );
+    assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
+    let cfg = shared.config.read().unwrap().clone();
+    let task = shared.db.list_tasks().unwrap().remove(0);
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
+    let last = shared
+        .db
+        .meta_get(crate::items::LAST_ERROR_KEY)
+        .unwrap()
+        .expect("the error is kept for doctor");
+    assert!(!last.is_empty());
+}
+
+#[test]
+fn the_assistant_drives_items_commands_only_while_items_are_on() {
+    let reply = "Sure.\nATR: /item new Tidy the docs | page merged\nATR: /needs_you 2 Which first? | A | B\nATR: /done 2\nATR: /items\n```\nATR: /items all\n```\n";
+    assert_eq!(
+        items_cmds::extra_commands(reply),
+        vec![
+            "/item new Tidy the docs | page merged",
+            "/needs_you 2 Which first? | A | B",
+            "/items",
+        ]
+    );
+    // Not in the always-driveable list: off, an `ATR: /items` line does nothing.
+    assert!(parse_atr_commands(reply).is_empty());
+}
+
+#[test]
+fn the_prompt_prefix_is_unchanged_with_items_off_and_says_how_with_items_on() {
+    let shared = harness_shared();
+    let off_cfg = shared.config.read().unwrap().clone();
+    let mut off = String::new();
+    extend_assistant_prefix(&off_cfg, &mut off);
+    assert!(!off.contains("## Items"));
+    let mut on_cfg = off_cfg.clone();
+    on_cfg.telegram.items.enabled = true;
+    let mut on = String::new();
+    extend_assistant_prefix(&on_cfg, &mut on);
+    assert!(
+        on.starts_with(&off),
+        "items only add to the end of the prefix"
+    );
+    assert!(
+        on.contains("## Items") && on.contains("ATR: /needs_you"),
+        "{on}"
+    );
+}

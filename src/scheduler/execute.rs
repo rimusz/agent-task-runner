@@ -806,6 +806,21 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
+    // Items (#402): the open items, after VARIABLE_MARKER, only while on.
+    if assistant && cfg.telegram.items.enabled {
+        let block = crate::items::prompt_block(&shared.db);
+        if !block.is_empty() {
+            if resume_delta {
+                if !rendered.ends_with('\n') {
+                    rendered.push('\n');
+                }
+                rendered.push_str(&block);
+                rendered.push('\n');
+            } else {
+                rendered = crate::task::insert_before_messages(&rendered, &block);
+            }
+        }
+    }
     if assistant {
         rendered.push('\n');
         rendered.push_str(&crate::telegram::assistant_snapshot(&shared).await);

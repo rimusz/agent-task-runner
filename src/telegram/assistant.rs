@@ -51,6 +51,10 @@ pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String)
         // context, cached with the session (only the turn log is per turn).
         prefix.push_str(&crate::tgagent::stable_context(cfg));
     }
+    // Items (#402): stable, config-derived; off, the prefix is unchanged.
+    if cfg.telegram.items.enabled {
+        prefix.push_str(crate::items::PROMPT_INSTRUCTIONS);
+    }
 }
 
 /// Stable prompt suffix: skill + no-shell contract. Same bytes every assistant turn.
@@ -709,6 +713,14 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     // telegram agent: /remember and /label are driveable only while the agent is on.
     if shared.config.read().unwrap().telegram.agent.enabled {
         for extra in crate::tgagent::extra_commands(&raw) {
+            if !cmds.iter().any(|c| c == &extra) {
+                cmds.push(extra);
+            }
+        }
+    }
+    // Items (#402): /items, /item and /needs_you are driveable only while on.
+    if shared.config.read().unwrap().telegram.items.enabled {
+        for extra in super::items_cmds::extra_commands(&raw) {
             if !cmds.iter().any(|c| c == &extra) {
                 cmds.push(extra);
             }

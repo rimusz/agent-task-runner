@@ -47,7 +47,14 @@ const ITEMS_TABLES: &str = r#"
 /// transaction: a crash part way leaves none of them, never `items` alone.
 /// Only the write paths call it.
 fn ensure_items_tables(conn: &Connection) -> Result<()> {
-    if items_tables_exist(conn)? {
+    // All three, so a set left partial by an older build is completed.
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+         AND name IN ('items', 'item_links', 'item_comments')",
+        [],
+        |r| r.get(0),
+    )?;
+    if n == 3 {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
@@ -307,6 +314,49 @@ impl Db {
         Ok(rows)
     }
 
+    /// The owner's answer to a needs-you question, in one transaction: only
+    /// while the item still needs you with exactly `question` and `options`
+    /// (else nothing changes and the answer is `false`). The answer is kept
+    /// as a note (`answered: <choice>`) and the item goes to `then`.
+    pub fn item_answer(
+        &self,
+        id: i64,
+        question: &str,
+        options: &[String],
+        choice: &str,
+        then: Status,
+    ) -> Result<bool> {
+        let body = items::clean(&format!("answered: {choice}"), items::COMMENT_MAX);
+        let now = now_rfc3339();
+        let options = serde_json::to_string(options)?;
+        let conn = self.lock();
+        if !items_tables_exist(&conn)? {
+            return Ok(false);
+        }
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
+            "UPDATE items SET
+                status = ?1,
+                question = '',
+                options = '[]',
+                closed_at = CASE
+                    WHEN ?1 IN ('done', 'cancelled') THEN COALESCE(closed_at, ?2)
+                    ELSE NULL END,
+                updated = ?2
+             WHERE id = ?3 AND status = 'needs_you' AND question = ?4 AND options = ?5",
+            params![then.as_str(), now, id, question, options],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO item_comments (item_id, at, author, body) VALUES (?1, ?2, 'owner', ?3)",
+            params![id, now, body],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// How many items are in each status (all zero before the first item).
     pub fn item_counts(&self) -> Result<Counts> {
         let conn = self.lock();
@@ -383,6 +433,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_partial_table_set_is_completed_on_the_next_write() {
+        let (_d, db) = db();
+        db.execute_batch_for_test(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                done_means TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'in_progress',
+                question TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '[]',
+                origin TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, updated TEXT NOT NULL,
+                closed_at TEXT)",
+        )
+        .unwrap();
+        let id = db.item_create("a", "", "").unwrap();
+        assert!(db.item_link(id, LinkKind::Task, "t1").unwrap());
+        assert!(db.item_comment(id, "owner", "x").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_the_question_asked_and_lands_once() {
+        let (_d, db) = db();
+        let id = db.item_create("a", "", "").unwrap();
+        let opts: Vec<String> = vec!["Done".into(), "Not yet".into()];
+        db.item_needs_you(id, "Is it done?", &opts).unwrap();
+        // Another question: nothing changes.
+        assert!(!db
+            .item_answer(id, "Other?", &opts, "Done", Status::Done)
+            .unwrap());
+        assert!(db
+            .item_answer(id, "Is it done?", &opts, "Done", Status::Done)
+            .unwrap());
+        let it = db.item_get(id).unwrap().unwrap();
+        assert_eq!(it.status, Status::Done);
+        assert!(it.closed_at.is_some() && it.question.is_empty());
+        // The same answer again: already answered.
+        assert!(!db
+            .item_answer(id, "Is it done?", &opts, "Done", Status::Done)
+            .unwrap());
+        let notes = db.item_comments(id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "answered: Done");
     }
 
     #[test]

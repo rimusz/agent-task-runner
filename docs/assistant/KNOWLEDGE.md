@@ -116,7 +116,13 @@ Items are the owner's list of what you took on: a title, what "done"
 means, a status (in progress, waiting, needs you, done, cancelled), links
 and notes. The owner reads and changes them with `/items`, `/item <n>`,
 `/done <n>` and `/needs_you <n> [question | option | …]`; options become
-quick-reply buttons. When items are off, say they can be switched on with
+quick-reply buttons (an answer of `Done` closes the item). atr makes an
+item for each task started from the chat and updates it from the task's
+events; when a task finishes it asks the owner "Is this done?". Your turn
+lists the open items under `## Your items (open)`. You may add
+`ATR: /item new <title> | <what done means>`, `ATR: /item <n> note <text>`
+and `ATR: /needs_you <n> <question> | <option> | <option>`; never close an
+item yourself. When items are off, say they can be switched on with
 `[telegram.items] enabled = true` in the file of the service that runs the
 chat bot.
 

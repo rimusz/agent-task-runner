@@ -290,13 +290,14 @@ impl Shown {
     }
 }
 
-/// The command a name or alias runs (without the slash), or `None`. A
-/// hyphen reads as an underscore (`needs-you` is `needs_you`).
+/// The command a name or alias runs (without the slash), or `None`.
+/// `needs-you` is `needs_you` (a Telegram command name has no hyphen); no
+/// other hyphen is read as an underscore.
 pub fn lookup(word: &str) -> Option<&'static Cmd> {
-    let w = word
-        .trim_start_matches('/')
-        .to_ascii_lowercase()
-        .replace('-', "_");
+    let mut w = word.trim_start_matches('/').to_ascii_lowercase();
+    if w == "needs-you" {
+        w = "needs_you".into();
+    }
     TABLE
         .iter()
         .find(|c| c.name == w || c.aliases.contains(&w.as_str()))
@@ -408,6 +409,10 @@ mod tests {
         assert_eq!(lookup("swarm").unwrap().name, "hosts");
         assert_eq!(lookup("/needs-you").unwrap().name, "needs_you");
         assert_eq!(lookup("needs_you").unwrap().name, "needs_you");
+        assert!(
+            lookup("task-model").is_none(),
+            "only needs-you takes a hyphen"
+        );
         assert!(lookup("sh").is_none());
     }
 

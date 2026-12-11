@@ -1274,6 +1274,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         None => chat.to_string(),
     };
     let source_name = source_kind.as_str();
+    let item_title = title.clone();
     match shared.submit_with_model(
         &key,
         &prompt,
@@ -1287,7 +1288,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             output_kind: Some(if spec.pr { "pr" } else { "reply" }.into()),
             output_spec: Some(output_spec),
             source_kind: Some(source_name.into()),
-            title: Some(title),
+            title: Some(title.clone()),
             allow_empty_repo: allow_empty,
             provider_hint: provider_hint.clone(),
             needs: Vec::new(),
@@ -1303,14 +1304,18 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         Ok(SubmitOutcome::Accepted) => {
             // telegram agent: remember the key (no-op unless memory is on).
             crate::tgagent::note_queued(shared, &key);
+            // Items (#402): one item per task started from chat (off: nothing).
+            let item = super::items_cmds::item_for_new_task(shared, chat, &key, &item_title)
+                .map(|id| format!(" · item #{id}"))
+                .unwrap_or_default();
             Outgoing {
                 chat_id: chat,
                 text: if report_back {
                     format!(
-                        "queued {key} ({kind_label}){on}; I will report back here when it finishes, fails or needs attention"
+                        "queued {key} ({kind_label}){on}{item}; I will report back here when it finishes, fails or needs attention"
                     )
                 } else {
-                    format!("queued {key} ({kind_label}){on}")
+                    format!("queued {key} ({kind_label}){on}{item}")
                 },
                 markup: None,
                 edit_message_id: None,

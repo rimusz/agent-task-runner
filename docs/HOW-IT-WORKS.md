@@ -483,9 +483,17 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   empty and makes nothing; the three tables are made in one transaction.
   Nothing calls the store while items are off. The commands are
   `src/telegram/items_cmds.rs` (`Group::Items` in the command table, shown
-  only while on); a quick-reply button carries `iy:<item>:<option>:<check>`,
+  only while on); a quick-reply button carries `iy:<item>:<index>:<check>`,
   where the check is a hash of the question and its options, so a button
-  from an older question changes nothing.
+  from an older question changes nothing; an answer is one transaction
+  (`Db::item_answer`). Task events reach items through
+  `items::on_task_event`, called first in `scheduler::notify_run`: off it
+  returns at once; on it runs under `catch_unwind`, logs an error and keeps
+  it in `meta` (`items.last_error`) for doctor, and sends the owner's
+  question on its own thread (`items_cmds::ask_owner`). `handle_add` makes
+  the item of a chat-started task after the task is queued; the assistant's
+  stable prefix gets `items::PROMPT_INSTRUCTIONS` and each chat turn
+  `items::prompt_block` after `VARIABLE_MARKER`, both only while on.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"
