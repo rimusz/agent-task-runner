@@ -21,6 +21,8 @@ pub const TITLE_MAX: usize = 200;
 pub const TEXT_MAX: usize = 1000;
 /// Longest stored comment, in characters.
 pub const COMMENT_MAX: usize = 2000;
+/// Longest stored link reference or origin, in characters.
+pub const REF_MAX: usize = 300;
 /// At most this many quick-reply options on a needs-you item.
 pub const OPTIONS_MAX: usize = 4;
 /// Longest quick-reply option, in characters.

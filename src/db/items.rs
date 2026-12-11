@@ -85,19 +85,14 @@ impl Db {
         let title = items::clean(title, items::TITLE_MAX);
         anyhow::ensure!(!title.is_empty(), "an item needs a title");
         let done_means = items::clean(done_means, items::TEXT_MAX);
+        let origin = items::clean(origin, items::REF_MAX);
         let now = now_rfc3339();
         let conn = self.lock();
         ensure_items_tables(&conn)?;
         conn.execute(
             "INSERT INTO items (title, done_means, status, origin, created, updated)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![
-                title,
-                done_means,
-                Status::InProgress.as_str(),
-                origin.trim(),
-                now
-            ],
+            params![title, done_means, Status::InProgress.as_str(), origin, now],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -184,7 +179,7 @@ impl Db {
     /// Link a task, pull request or issue. Linking the same one twice
     /// changes nothing. False when there is no such item.
     pub fn item_link(&self, id: i64, kind: LinkKind, reference: &str) -> Result<bool> {
-        let reference = reference.trim();
+        let reference = items::clean(reference, items::REF_MAX);
         anyhow::ensure!(!reference.is_empty(), "a link needs a reference");
         let now = now_rfc3339();
         let conn = self.lock();
@@ -200,7 +195,7 @@ impl Db {
         }
         let n = conn.execute(
             "INSERT OR IGNORE INTO item_links (item_id, kind, ref, added) VALUES (?1, ?2, ?3, ?4)",
-            params![id, kind.as_str(), reference, now],
+            params![id, kind.as_str(), reference.as_str(), now],
         )?;
         if n > 0 {
             conn.execute(
@@ -243,7 +238,10 @@ impl Db {
              ORDER BY l.item_id",
         )?;
         let rows = stmt
-            .query_map(params![kind.as_str(), reference.trim()], |r| r.get(0))?
+            .query_map(
+                params![kind.as_str(), items::clean(reference, items::REF_MAX)],
+                |r| r.get(0),
+            )?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         Ok(rows)
     }
@@ -314,9 +312,10 @@ impl Db {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (s, n) in rows {
-            if let Some(s) = Status::parse(&s) {
-                counts.add(s, n.max(0) as u64);
-            }
+            // The same reading as `row_to_item`: a status this atr does not
+            // know counts as in progress, so the list and the counts agree.
+            let s = Status::parse(&s).unwrap_or(Status::InProgress);
+            counts.add(s, n.max(0) as u64);
         }
         Ok(counts)
     }
@@ -482,5 +481,10 @@ mod tests {
         assert_eq!(db.items_list(false, 1).unwrap().len(), 1);
         let counts = db.item_counts().unwrap();
         assert_eq!((counts.open(), counts.done), (2, 1));
+        // A status this atr does not know: open in the list and in the counts.
+        db.execute_batch_for_test(&format!("UPDATE items SET status = 'later' WHERE id = {c}"))
+            .unwrap();
+        assert_eq!(db.items_list(true, 10).unwrap().len(), 2);
+        assert_eq!(db.item_counts().unwrap().open(), 2);
     }
 }
