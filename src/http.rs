@@ -444,9 +444,11 @@ async fn shared_config(State(shared): State<Arc<Shared>>) -> Response {
 }
 
 /// Hub only: a worker's pushed task report or heartbeat (`[hub_report]` on
-/// the worker). No token, like `/status`: the report only stores a heartbeat
-/// and makes the hub read that worker's `/status` now; it never decides a
-/// lane. A browser page cannot post here (foreign `Origin` is refused).
+/// the worker). No token, like `/status`: the report stores a heartbeat,
+/// makes the hub read that worker's `/status` now and, for a needs_attention
+/// left to the hub (#424), queues one line for an agent the hub's own config
+/// names as a `[[repo]] owner`; it never decides a lane. A browser page
+/// cannot post here (foreign `Origin` is refused).
 async fn hub_report(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
