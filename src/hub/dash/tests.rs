@@ -3647,3 +3647,26 @@ fn a_read_is_ended_before_it_signals_done() {
     assert!(r.is_err());
     assert!(cache.snapshot()["w"].reading_since.is_none());
 }
+
+/// #466: a `proof = false` worker's card says it tests nothing and only
+/// codes, in the main view and in its details; the others are unchanged.
+#[test]
+fn a_coding_only_worker_card_says_it_takes_no_proof_lane() {
+    let f = Fix::new(
+        "[[worker]]\nname = \"host-c\"\nstatus_url = \"http://127.0.0.1:3/status\"\nproof = false\n",
+    )
+    .snap("mhost", up(status(vec![]), 5))
+    .snap("m1", up(status(vec![]), 5))
+    .snap("host-c", up(status(vec![]), 5));
+    let v = f.build();
+    let c = card(&v, "host-c");
+    assert_eq!(c["capabilities"], "nothing, coding only");
+    assert!(
+        c["details"]
+            .to_string()
+            .contains("nothing: coding only (proof = false)"),
+        "{}",
+        c["details"]
+    );
+    assert_eq!(card(&v, "m1")["capabilities"], "ios, android (both ready)");
+}

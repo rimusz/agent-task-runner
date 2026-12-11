@@ -525,7 +525,7 @@ impl Hub<'_> {
             self.memo.note_workers(
                 ws.iter()
                     .zip(&views)
-                    .map(|(w, v)| placement::worker_json(&w.name, v, &self.cfg.hub))
+                    .map(|(w, v)| placement::worker_json(w, v, &self.cfg.hub))
                     .collect(),
             );
         }

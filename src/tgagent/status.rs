@@ -53,7 +53,11 @@ pub fn note_worker_poll(cfg: &Config, statuses: &HashMap<String, Option<Value>>)
             healthy,
             running: running_of(st),
             runner_lock: lock_line(w.runner_lock, st),
-            capabilities: caps_line(&w.capabilities, st),
+            capabilities: if w.proof {
+                caps_line(&w.capabilities, st)
+            } else {
+                "coding-only".into()
+            },
             why,
         });
     }

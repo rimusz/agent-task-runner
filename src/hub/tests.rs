@@ -5,6 +5,7 @@ use std::sync::Mutex;
 mod ack_prior;
 mod closed;
 mod delivery;
+mod proof_opt_out;
 mod reasons;
 mod review;
 mod verdict;
@@ -861,8 +862,24 @@ fn new_rig(hub_extra: &str) -> Rig {
     ))
 }
 
+/// The two workers of [`rig`]: `mhost` in the hub's process, `m1` remote.
+const RIG_WORKERS: &str = r#"[[worker]]
+name = "mhost"
+local = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+runner_lock = true
+"#;
+
 /// [`new_rig`] with the whole `[hub]` body (after `enabled = true`) given.
 fn rig_with_hub(hub_body: &str) -> Rig {
+    rig_with_workers(hub_body, RIG_WORKERS)
+}
+
+/// [`rig_with_hub`] with the `[[worker]]` tables given. Each worker starts
+/// idle.
+fn rig_with_workers(hub_body: &str, workers: &str) -> Rig {
     // The hub's end-wake agent (no built-in default).
     let hub_body = if hub_body.contains("notify_agent =") {
         hub_body.to_string()
@@ -884,13 +901,7 @@ label = "atr:mhost,atr:mhost:ios,atr:mhost:android"
 [hub]
 enabled = true
 {hub_body}
-[[worker]]
-name = "mhost"
-local = true
-[[worker]]
-name = "m1"
-status_url = "https://m1.example.ts.net/status"
-runner_lock = true
+{workers}
 "#,
         p = dir.path().display()
     ))
@@ -906,8 +917,9 @@ runner_lock = true
         memo: placement::Memo::new(),
         router_memo: router::Memo::new(),
     };
-    r.st.set("mhost", Some(status(&[], vec![])));
-    r.st.set("m1", Some(status(&[], vec![])));
+    for w in &r.cfg.workers {
+        r.st.set(&w.name, Some(status(&[], vec![])));
+    }
     r
 }
 
