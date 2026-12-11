@@ -1307,6 +1307,25 @@ fn page_is_read_only() {
     assert!(PAGE.contains("data-theme"));
 }
 
+#[test]
+fn work_box_sizes_to_its_content_and_scrolls_when_full() {
+    // No fixed height: an empty tab is a compact box (the tab row and one
+    // line). A full tab stops at max-height and its rows scroll inside.
+    let css = |sel: &str| -> String {
+        let at = PAGE.find(sel).unwrap_or_else(|| panic!("{sel} missing"));
+        PAGE[at..at + PAGE[at..].find('}').unwrap()].to_string()
+    };
+    let work = css(".work { padding: 0;");
+    assert!(!work.contains("height: max("), "{work}");
+    assert!(work.contains("max-height: 60vh"), "{work}");
+    let scroll = css(".work > .scroll {");
+    assert!(scroll.contains("overflow-y: auto"), "{scroll}");
+    assert!(scroll.contains("min-height: 0"), "{scroll}");
+    assert!(PAGE.contains(".work thead th { position: sticky; top: 0;"));
+    assert!(!PAGE.contains(".work { height:"));
+    assert!(PAGE.contains(".work { max-height: 80vh; }"));
+}
+
 // Until #254 this machine left the top line on "All good": the hub can hand
 // it nothing until someone turns GitHub intake on, so it is a problem.
 #[test]
