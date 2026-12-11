@@ -959,9 +959,34 @@ so `atr rollback` and an older atr are unaffected. Text is stored with
 token-shaped strings replaced. `atr doctor` shows `items on` with the number
 of open items and how many need you, and warns when items are on but neither
 `[telegram]` nor `[slack]` is, or when the items cannot be read (a warning
-only: tasks are never affected). This release adds the store; the `/items`,
-`/item`, `/done` and `/needs-you` commands, the assistant creating and
-updating items from task events, and the dashboard follow in the next parts.
+only: tasks are never affected).
+
+Commands (Telegram, and Slack as `/atr <command>` or `/<command>` in a DM;
+in the `/` menu and `/help` only while items are on):
+
+- `/items` lists the open items, newest change first (`/items all` adds the
+  closed ones), with how many need you.
+- `/item <n>` shows one: status, what done means, the open question, links
+  and the newest notes. `/item <n> note <text>` adds a note; `/item new
+  <title> [| what done means]` adds an item by hand.
+- `/done <n>` marks it done.
+- `/needs_you <n> [question [| option | option …]]` (also `/needs-you`)
+  marks it as needing you; up to four options become quick-reply buttons.
+  A tap keeps the answer as a note (`answered: <option>`) and puts the item
+  back to in progress; a button from an older question changes nothing.
+
+With `[slack] word_commands` on, the plain words work in a Slack DM too:
+`items`, `items all`, and `item`, `done` or `needs-you` followed by an item
+number (`done 3`, `item 3 note …`, `item new …`). "done" alone, or followed
+by anything other than a number, stays chat. With owners listed
+(`[[telegram.agent.owner]]`) only an owner may use the items commands and
+buttons; otherwise the chat allow-list decides, as for every command. With
+items off, the commands answer `items are off; set [telegram.items] enabled
+= true` and read nothing, and the Slack words are chat as before. The
+commands work in the hub service too when the bot runs there: they read and
+write that process's own state db, and nothing is forwarded. The assistant
+creating and updating items from task events, and the dashboard, follow in
+the next parts of #402.
 
 Session and answer rules for the chat (#400):
 

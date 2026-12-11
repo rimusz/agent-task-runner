@@ -11,6 +11,8 @@ pub enum Group {
     Chat,
     /// Only with `[telegram.agent] enabled = true`.
     Agent,
+    /// Only with `[telegram.items] enabled = true`.
+    Items,
 }
 
 impl Group {
@@ -21,6 +23,7 @@ impl Group {
             Group::Control => "Control",
             Group::Chat => "Chat",
             Group::Agent => "Agent (with [telegram.agent] on)",
+            Group::Items => "Items (with [telegram.items] on)",
         }
     }
 }
@@ -245,22 +248,66 @@ pub const TABLE: &[Cmd] = &[
         "Hub intake label (Confirm)",
         Agent,
     ),
+    c("items", &[], "[all]", "What the assistant took on", Items),
+    c(
+        "item",
+        &[],
+        "<n> [note <text>]|new <title>",
+        "Show, note or add an item",
+        Items,
+    ),
+    c("done", &[], "<n>", "Mark an item done", Items),
+    c(
+        "needs_you",
+        &[],
+        "<n> [question [| option …]]",
+        "Mark an item as needing you",
+        Items,
+    ),
 ];
 
-/// The command a name or alias runs (without the slash), or `None`.
+/// Which optional command groups are shown (menu and `/help`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub agent: bool,
+    pub items: bool,
+}
+
+impl Shown {
+    pub fn of(cfg: &crate::config::TelegramConfig) -> Self {
+        Shown {
+            agent: cfg.agent.enabled,
+            items: cfg.items.enabled,
+        }
+    }
+
+    fn has(self, g: Group) -> bool {
+        match g {
+            Agent => self.agent,
+            Items => self.items,
+            _ => true,
+        }
+    }
+}
+
+/// The command a name or alias runs (without the slash), or `None`. A
+/// hyphen reads as an underscore (`needs-you` is `needs_you`).
 pub fn lookup(word: &str) -> Option<&'static Cmd> {
-    let w = word.trim_start_matches('/').to_ascii_lowercase();
+    let w = word
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+        .replace('-', "_");
     TABLE
         .iter()
         .find(|c| c.name == w || c.aliases.contains(&w.as_str()))
 }
 
-/// `setMyCommands` entries: every command, the agent ones only when the
-/// agent is on.
-pub fn menu(agent_on: bool) -> Vec<(&'static str, &'static str)> {
+/// `setMyCommands` entries: every command, the agent and items ones only
+/// when that feature is on.
+pub fn menu(shown: Shown) -> Vec<(&'static str, &'static str)> {
     TABLE
         .iter()
-        .filter(|c| agent_on || c.group != Agent)
+        .filter(|c| shown.has(c.group))
         .map(|c| (c.name, c.desc))
         .collect()
 }
@@ -283,13 +330,13 @@ fn alias_note(c: &Cmd) -> String {
     }
 }
 
-const GROUPS: [Group; 5] = [Watch, Work, Control, Chat, Agent];
+const GROUPS: [Group; 6] = [Watch, Work, Control, Chat, Agent, Items];
 
 /// `/help` text (plain, HTML-escaped by the caller).
-pub fn help_text(agent_on: bool) -> String {
+pub fn help_text(shown: Shown) -> String {
     let mut out = String::from("atr · all commands\n");
     for g in GROUPS {
-        if g == Agent && !agent_on {
+        if !shown.has(g) {
             continue;
         }
         out.push('\n');
@@ -359,23 +406,51 @@ mod tests {
         assert_eq!(lookup("/ui").unwrap().name, "dashboard");
         assert_eq!(lookup("Dashboard").unwrap().name, "dashboard");
         assert_eq!(lookup("swarm").unwrap().name, "hosts");
+        assert_eq!(lookup("/needs-you").unwrap().name, "needs_you");
+        assert_eq!(lookup("needs_you").unwrap().name, "needs_you");
         assert!(lookup("sh").is_none());
     }
 
     #[test]
     fn help_lists_every_command() {
-        let off = help_text(false);
-        let on = help_text(true);
+        let off = help_text(Shown::default());
+        let on = help_text(Shown {
+            agent: true,
+            items: true,
+        });
         for c in TABLE {
             assert!(on.contains(&format!("/{}", c.name)), "{}", c.name);
             assert_eq!(
                 off.contains(&format!("• /{} ", c.name))
                     || off.contains(&format!("• /{} —", c.name)),
-                c.group != Agent,
+                c.group != Agent && c.group != Items,
                 "{}",
                 c.name
             );
         }
+        let items_only = help_text(Shown {
+            agent: false,
+            items: true,
+        });
+        assert!(items_only.contains("• /done <n>"), "{items_only}");
+        assert!(!items_only.contains("• /whoami"), "{items_only}");
+        assert_eq!(
+            menu(Shown::default())
+                .iter()
+                .filter(|(n, _)| *n == "items")
+                .count(),
+            0
+        );
+        assert_eq!(
+            menu(Shown {
+                agent: false,
+                items: true
+            })
+            .iter()
+            .filter(|(n, _)| *n == "items")
+            .count(),
+            1
+        );
         assert!(
             on.contains("/dashboard — Dashboard link (also /ui)"),
             "{on}"

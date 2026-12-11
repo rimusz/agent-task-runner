@@ -8,6 +8,7 @@ pub mod diag;
 pub mod features;
 mod format;
 mod hub_cmds;
+mod items_cmds;
 pub mod knowledge;
 mod markdown;
 mod model_cmd;
@@ -98,8 +99,8 @@ pub(crate) use task_card::{report_back, report_back_watched};
 
 pub(super) const MAX_TEXT: usize = 3500;
 /// Full `/help` guide, generated from [`command_table::TABLE`].
-pub(super) fn commands_text(agent_on: bool) -> String {
-    command_table::help_text(agent_on)
+pub(super) fn commands_text(shown: command_table::Shown) -> String {
+    command_table::help_text(shown)
 }
 
 /// Marks an `Outgoing` text as Telegram HTML; stripped before sending.
@@ -1046,16 +1047,16 @@ pub(super) fn answer_callback(cfg: &TelegramConfig, token: &str, id: &str, toast
 }
 
 /// `setMyCommands` payload (the `/` menu): every command in
-/// [`command_table::TABLE`], the agent ones only while the agent is on.
-pub fn bot_commands_payload(agent_on: bool) -> Value {
-    json!({"commands": command_table::menu(agent_on)
+/// [`command_table::TABLE`], the agent and items ones only while on.
+pub fn bot_commands_payload(shown: command_table::Shown) -> Value {
+    json!({"commands": command_table::menu(shown)
         .into_iter()
         .map(|(c, d)| json!({"command": c, "description": d}))
         .collect::<Vec<_>>()})
 }
 
 pub(super) fn agent_commands_payload(cfg: &TelegramConfig) -> Value {
-    bot_commands_payload(cfg.agent.enabled)
+    bot_commands_payload(command_table::Shown::of(cfg))
 }
 
 pub(super) static COMMANDS_SET: OnceLock<()> = OnceLock::new();

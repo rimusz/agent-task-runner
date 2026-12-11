@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod hub_bot;
 mod hub_forward;
+mod items;
 
 #[test]
 fn human_reset_date_uses_the_offset_local_date() {
@@ -602,7 +603,7 @@ fn doctor_problems_text_only_bad_lines() {
 #[test]
 fn bot_commands_menu_equals_the_command_table() {
     // One command table (#400): the `/` menu is exactly the table.
-    let p = bot_commands_payload(false);
+    let p = bot_commands_payload(command_table::Shown::default());
     let cmds = p["commands"].as_array().unwrap();
     let names: Vec<&str> = cmds
         .iter()
@@ -610,7 +611,9 @@ fn bot_commands_menu_equals_the_command_table() {
         .collect();
     let table: Vec<&str> = command_table::TABLE
         .iter()
-        .filter(|c| c.group != command_table::Group::Agent)
+        .filter(|c| {
+            c.group != command_table::Group::Agent && c.group != command_table::Group::Items
+        })
         .map(|c| c.name)
         .collect();
     assert_eq!(names, table);
@@ -636,16 +639,27 @@ fn bot_commands_menu_equals_the_command_table() {
     assert!(!names.iter().any(|c| *c == "sh" || *c == "shell"));
     assert!(!is_driveable_command("/sh"));
     assert!(is_driveable_command("/dashboard") && is_driveable_command("/ui"));
-    let help = commands_text(false);
+    let help = commands_text(command_table::Shown::default());
     assert!(!help.contains("/sh "));
     assert!(help.contains("/doctor") && help.contains("/tokens"));
     assert!(help.contains("/status [done|failed|running|waiting|idle|all]"));
-    // With the agent on the menu adds exactly the agent commands.
+    // With the agent on the menu adds exactly the agent commands; with
+    // items on too, every command.
     let mut cfg = TelegramConfig::default();
     cfg.agent.enabled = true;
+    let items = command_table::TABLE
+        .iter()
+        .filter(|c| c.group == command_table::Group::Items)
+        .count();
     let on = agent_commands_payload(&cfg);
     assert_eq!(
         on["commands"].as_array().unwrap().len(),
+        command_table::TABLE.len() - items
+    );
+    cfg.items.enabled = true;
+    let all = agent_commands_payload(&cfg);
+    assert_eq!(
+        all["commands"].as_array().unwrap().len(),
         command_table::TABLE.len()
     );
     assert_eq!(agent_commands_payload(&TelegramConfig::default()), p);
@@ -919,7 +933,8 @@ fn ui_sends_public_url_as_html_link() {
     assert!(t.starts_with(HTML_MARK), "{t}");
     assert!(t.contains(r#"<a href="https://ai.t.ts.net/">"#), "{t}");
     assert!(!t.contains("Local only"), "{t}");
-    assert!(commands_text(false).contains("/dashboard — Dashboard link (also /ui)"));
+    assert!(commands_text(command_table::Shown::default())
+        .contains("/dashboard — Dashboard link (also /ui)"));
     assert!(is_driveable_command("/ui"));
 }
 
@@ -1062,10 +1077,9 @@ fn help_lists_commands() {
     );
     // The full reference is generated from the command table (#400): every
     // command is in it, and it still fits one Telegram message.
-    for c in command_table::TABLE
-        .iter()
-        .filter(|c| c.group != command_table::Group::Agent)
-    {
+    for c in command_table::TABLE.iter().filter(|c| {
+        c.group != command_table::Group::Agent && c.group != command_table::Group::Items
+    }) {
         assert!(
             admin[0].text.contains(&format!("• /{}", c.name)),
             "{}",
@@ -3799,17 +3813,20 @@ local = true
 fn slack_word_command_matches_any_case_and_only_drain_takes_args() {
     use super::commands::slack_word_command as w;
     assert_eq!(
-        w(true, "Drain macbook --cancel").as_deref(),
+        w(true, false, "Drain macbook --cancel").as_deref(),
         Some("/drain macbook --cancel")
     );
-    assert_eq!(w(true, "UNDRAIN Mini").as_deref(), Some("/undrain Mini"));
-    assert_eq!(w(true, "Workers").as_deref(), Some("/workers"));
-    assert_eq!(w(true, "dashboard").as_deref(), Some("/dashboard"));
+    assert_eq!(
+        w(true, false, "UNDRAIN Mini").as_deref(),
+        Some("/undrain Mini")
+    );
+    assert_eq!(w(true, false, "Workers").as_deref(), Some("/workers"));
+    assert_eq!(w(true, false, "dashboard").as_deref(), Some("/dashboard"));
     // Any other command word followed by text stays chat.
-    assert_eq!(w(true, "status of the build"), None);
-    assert_eq!(w(true, "drainage is slow"), None);
-    assert_eq!(w(true, "/drain m1"), None);
-    assert_eq!(w(false, "drain m1"), None);
+    assert_eq!(w(true, false, "status of the build"), None);
+    assert_eq!(w(true, false, "drainage is slow"), None);
+    assert_eq!(w(true, false, "/drain m1"), None);
+    assert_eq!(w(false, false, "drain m1"), None);
 }
 
 #[test]

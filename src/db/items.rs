@@ -43,9 +43,16 @@ const ITEMS_TABLES: &str = r#"
     CREATE INDEX IF NOT EXISTS idx_item_comments_item ON item_comments(item_id, id);
 "#;
 
-/// Create the items tables when they are missing. Only the write paths call it.
+/// Create the items tables when they are missing, all three in one
+/// transaction: a crash part way leaves none of them, never `items` alone.
+/// Only the write paths call it.
 fn ensure_items_tables(conn: &Connection) -> Result<()> {
-    conn.execute_batch(ITEMS_TABLES)?;
+    if items_tables_exist(conn)? {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(ITEMS_TABLES)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -352,6 +359,30 @@ mod tests {
         assert!(!items_tables_exist_for_test(&db), "a read made the tables");
         db.item_create("first", "", "").unwrap();
         assert!(items_tables_exist_for_test(&db));
+    }
+
+    #[test]
+    fn the_tables_are_made_together_or_not_at_all() {
+        let (_d, db) = db();
+        // A step that fails after `items` was made rolls the whole set back.
+        let conn = db.lock();
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY); CREATE TABLE broken (")
+            .unwrap_err();
+        drop(tx);
+        assert!(!items_tables_exist(&conn).unwrap());
+        drop(conn);
+        db.item_create("a", "", "").unwrap();
+        let conn = db.lock();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('items', 'item_links', 'item_comments')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 3);
     }
 
     #[test]
