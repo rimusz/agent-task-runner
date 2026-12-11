@@ -730,7 +730,11 @@ host gets HTTP 409 from Telegram, which atr logs as an error. A bot in the hub
 service (`--role hub`) runs the hub commands there and answers task commands
 and chat with "this bot runs in the hub service, which runs no tasks". With
 `enabled = false` and `bot_token_env` plus `allowed_chat_ids` still set, a
-process sends its alerts without polling. Details:
+process sends its alerts without polling. A hub with its bot on also sends
+the task alert cards of the workers that report to it and have no bot of
+their own (`[telegram]` and `[slack] enabled = false`); a worker sends a card
+itself only when the hub refuses it, has not taken it in 10 minutes, or is
+older. No setting: it follows from where the bot is on. Details:
 [hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service).
 
 ### Telegram agent (`[telegram.agent]`)

@@ -71,7 +71,7 @@ use failover::{settle_no_provider, waiting_on_cooldown};
 #[cfg(test)]
 use pick::unavailable;
 
-pub(super) fn notify_run(
+pub(crate) fn notify_run(
     shared: &Shared,
     cfg: &Config,
     event: notify::Event,
@@ -123,7 +123,12 @@ pub(super) fn notify_run(
         return;
     }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
-    notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
+    // #447: the hub's chat bot sends the card; Tincan stays here.
+    if crate::hub_report::leave_alert_to_hub(shared, cfg, event, &card, &snap) {
+        crate::tincan::notify(cfg, event, body, snap.shadow, Some(&snap));
+    } else {
+        notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
+    }
     crate::telegram::report_back(shared, cfg, event, &card, &snap);
 }
 

@@ -2807,6 +2807,8 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 history::refresh(&s.db, &s.hub_view.history, &c);
                 // #424: needs_attention a worker left to the hub.
                 crate::hub_report::flush_sent_back(&c, &s.db);
+                // #447: worker task alerts for this hub's chat bot.
+                crate::hub_report::flush_chat_alerts(&c, &s.db);
                 anyhow::Ok(())
             })
             .await;

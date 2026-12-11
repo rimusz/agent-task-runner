@@ -514,6 +514,15 @@ owner's env var, ok/warn/fail and days left without printing values.
   `[slack] enabled = false`) in one of them and restart it. `getUpdates status
   409` with `Another process polls this bot token` is the same on two hosts,
   or a webhook on the token.
+- Task alerts missing after the bot moved to `hub.toml`: `atr status` on the
+  worker should say `task alerts: sent by the hub's chat bot`. If not, the
+  worker still has `[telegram]` or `[slack] enabled = true`, does not report
+  over HTTP (`[hub_report] hub_url`), or its hub is older; it then sends its
+  own cards, and with `[slack] enabled = false` none to Slack. `atr logs` on
+  the worker shows `task alert left to the hub's chat bot` per card, and on
+  the hub `hub: worker task alert sent to chat`; a card the hub did not take
+  in 10 minutes is sent by the worker (`the hub did not take a task alert in
+  time`).
 - The bot answers `This bot runs in the hub service, which runs no tasks`:
   the bot is on in `hub.toml`. Hub commands work there; for `/add`, `/code`,
   `/test` and chat move it back to `config.toml`
