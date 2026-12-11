@@ -895,6 +895,13 @@ cli = "/bin/sh"
         shared.db.get_task(key).unwrap().unwrap()
     }
 
+    /// A quiet-hours range around now with an hour of margin each side, so a
+    /// test that runs across the top of an hour is still inside it.
+    fn quiet_now_range(shared: &Shared) -> String {
+        let (h, _) = cfg(shared).display_timezone.now_local_hm();
+        format!("{:02}:00-{:02}:00", (h + 23) % 24, (h + 2) % 24)
+    }
+
     fn cfg(shared: &Shared) -> Config {
         shared.config.read().unwrap().clone()
     }
@@ -1061,9 +1068,7 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("quiet_hours = \"00:00-00:00\"", false);
         // 00:00-00:00 is empty: use a range that covers now instead.
-        let (h, _) = cfg(&shared).display_timezone.now_local_hm();
-        let all_day = format!("{:02}:00-{:02}:59", h, h);
-        shared.config.write().unwrap().telegram.watch.quiet_hours = all_day;
+        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
         let t = failed_task(&shared, "demo-8", "boom");
         assert_eq!(
             incident(&shared, &cfg(&shared), &t, Kind::Failed),
@@ -1083,8 +1088,7 @@ cli = "/bin/sh"
     fn quiet_hours_replay_a_stuck_or_ready_incident_as_itself() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        let (h, _) = cfg(&shared).display_timezone.now_local_hm();
-        shared.config.write().unwrap().telegram.watch.quiet_hours = format!("{h:02}:00-{h:02}:59");
+        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
         // A stuck task that finished during quiet hours is not replayed.
         shared.db.upsert_task("demo-s", "/repo", None).unwrap();
         shared.db.set_status("demo-s", "running").unwrap();
