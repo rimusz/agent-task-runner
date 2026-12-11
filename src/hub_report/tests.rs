@@ -1182,13 +1182,14 @@ github = "example/other-repo"
     worker.db.set_status("app-4", "needs_attention").unwrap();
     crate::notify::record_class(&worker.db, "app-4", body);
     // What `notify_run` does for a task `left_to_hub` keeps quiet.
-    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body);
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
     hold_for_hub(
         &worker.db,
         "app-3",
         Event::NeedsAttention,
         "needs_attention app-3 (review)",
-    );
+    )
+    .unwrap();
     let t1 = worker.db.get_task("app-1").unwrap().unwrap();
     let t2 = worker.db.get_task("app-2").unwrap().unwrap();
     let t4 = worker.db.get_task("app-4").unwrap().unwrap();
@@ -1405,7 +1406,7 @@ github = "example/other-repo"
     assert_eq!(asks(), 3, "already sent, not sent again: {}", sent());
 
     // Not taken by the hub in time: sent from the worker, and no longer held.
-    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body);
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
     let mut h: Held = serde_json::from_str(&held()[0].1).unwrap();
     h.at = "2026-01-01T00:00:00Z".into();
     worker
@@ -1415,7 +1416,7 @@ github = "example/other-repo"
     assert!(held_events(&worker, &cfg).is_empty());
     assert!(held().is_empty(), "{:?}", held());
     // A retried task is not held any more either.
-    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body);
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
     worker.db.set_status("app-1", "queued").unwrap();
     assert!(held_events(&worker, &cfg).is_empty());
     assert!(held().is_empty(), "{:?}", held());
@@ -1585,4 +1586,90 @@ fn the_reporter_carries_the_ask_and_keeps_the_slot_for_it() {
     rep.settle(&w, 0, &Ok(json!({"ok": true})));
     assert_eq!(link().upgrade_slot, "");
     assert_eq!(link().upgrade_hold, None);
+}
+
+/// #424: a hub with `[notify.tincan]` off cannot send a needs_attention on,
+/// so it refuses it; the worker then sends it the usual way (here its own
+/// Tincan ping to the repo owner) and holds it no longer.
+#[test]
+fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
+    use crate::notify::Event;
+    let d = tempfile::tempdir().unwrap();
+    let app = d.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let bin = wd.join("tincan");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[[repo]]\nname = \"app\"\npath = \"{}\"\ngithub = \"example/app-repo\"\n\
+             owner = \"app-bot\"\n[notify.tincan]\nenabled = true\nbin = \"{}\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            app.display(),
+            bin.display()
+        ),
+    );
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let body = "NO-OP app-1: no file changes in the worktree";
+    worker
+        .db
+        .upsert_task("app-1", &app.display().to_string(), Some(1))
+        .unwrap();
+    worker.db.set_task_result("app-1", body, "", None).unwrap();
+    worker.db.set_status("app-1", "needs_attention").unwrap();
+    crate::notify::record_class(&worker.db, "app-1", body);
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
+
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[[repo]]\nname = \"app\"\npath = \"{}\"\ngithub = \"example/app-repo\"\n\
+             owner = \"app-bot\"\n",
+            hd.join("checkout").display()
+        ),
+    );
+    let mut rep = Reporter::default();
+    let r = rep.step(&worker, &cfg, &tgt).expect("boot report");
+    let e = r
+        .events
+        .iter()
+        .find(|e| !e.owner.is_empty())
+        .unwrap()
+        .clone();
+    let answer = receive(&hub, r.clone());
+    assert_eq!(answer.code, 200);
+    assert_eq!(
+        answer.body["sent_back_refused"],
+        json!([format!("app-1|{}", e.at)]),
+        "{}",
+        answer.body
+    );
+    assert!(hub.db.meta_with_prefix(OUTBOX).unwrap().is_empty());
+    rep.settle(&worker, r.events.len(), &Ok(answer.body));
+    assert!(worker.db.meta_with_prefix(HELD).unwrap().is_empty());
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("ask\napp-bot\n")
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let got = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(got.contains("ask\napp-bot\n"), "{got}");
+    assert!(got.contains("owner=app-bot"), "{got}");
 }
