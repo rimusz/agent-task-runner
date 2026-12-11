@@ -96,6 +96,22 @@ pub(super) fn notify_run(
         snap.key = task.key.clone();
     }
     snap.shadow = task.shadow;
+    if notify::is_attention(event, body) {
+        // #424 (a cap park too): the views that read this task later name the same class.
+        notify::record_class(&shared.db, &snap, body);
+    }
+    // #424: left to the hub: no card, no Slack thread report either.
+    if notify::left_to_hub(cfg, event, body, Some(&snap)) {
+        // Held in the state db until the hub has it (or sent from here). If
+        // it cannot be held, it goes the usual way now.
+        match crate::hub_report::hold_for_hub(&shared.db, &snap.key, event, body) {
+            Ok(()) => return,
+            Err(e) => tracing::warn!(
+                task = %snap.key,
+                "needs_attention for the hub not held, sending it from here: {e:#}"
+            ),
+        }
+    }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
     notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
     crate::telegram::report_back(shared, cfg, event, &card, &snap);

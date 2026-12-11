@@ -305,6 +305,50 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     redact_secrets(&lines.join("\n"))
 }
 
+/// One line for the hub to send on to the repo owner (#424): a worker that
+/// reports to a hub leaves a needs_attention of an owned repo to the hub and
+/// puts this in its report: the class, where the work is (repo, issue, pull
+/// request, branch and head of the worktree), then what happened. The hub
+/// adds the task key and the owner it chose.
+///
+/// `class` is the stored class ([`crate::notify::task_class`]): the result
+/// text alone does not name `tests_modified`, `verify_failed` or `review`.
+pub fn sent_back_note(cfg: &Config, task: &Task, class: &str) -> String {
+    let why: String = first_line(&task.result_text).chars().take(120).collect();
+    let mut fields = vec![
+        format!("class={class}"),
+        format!("repo={}", cfg.task_repo_name(task)),
+    ];
+    if let Some(n) = task.issue {
+        fields.push(format!("issue={n}"));
+    }
+    let pr = task.result_pr_url.trim();
+    if !pr.is_empty() {
+        fields.push(format!("pr={pr}"));
+    }
+    if let Some(wt) = task
+        .worktree
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (branch, sha) = git_head(wt);
+        if let Some(b) = branch {
+            fields.push(format!("branch={b}"));
+        }
+        if let Some(s) = sha {
+            fields.push(format!("sha={s}"));
+        }
+    }
+    // The hub names the owner it chose; fields first, so a cut drops the
+    // model's words, not where the work is.
+    if why.is_empty() {
+        redact_secrets(&fields.join(" "))
+    } else {
+        redact_secrets(&format!("{} · {why}", fields.join(" ")))
+    }
+}
+
 fn first_line(body: &str) -> String {
     let line = body.lines().next().unwrap_or("").trim();
     if line.is_empty() {
@@ -984,6 +1028,33 @@ github = "example/other-repo"
             Some("app-bot")
         );
         assert_eq!(cfg.repo_owner_for(None, "apple-9"), None);
+        // The longest `[[repo]] name` prefix wins.
+        let two = crate::config::parse_config_toml(
+            r#"
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "app-bot"
+[[repo]]
+name = "app-web"
+path = "/tmp/app-web"
+github = "example/app-web"
+owner = "web-bot"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            two.repo_owner_for(None, "app-web-3").as_deref(),
+            Some("web-bot")
+        );
+        assert_eq!(
+            two.repo_owner_for(None, "app-3").as_deref(),
+            Some("app-bot")
+        );
         let body = "needs_attention app-7 (passed with nothing delivered: 1 unpushed commit and no pull request)";
         let path = Some("/tmp/app");
         assert_eq!(

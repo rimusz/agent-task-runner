@@ -390,8 +390,9 @@ On a hub with remote `[[worker]]` entries, `/status` appends an **Other hosts**
 section by polling each enabled remote worker's `/status` in parallel (3s
 timeout), showing running, waiting, held, and needs-you tasks with their reason
 and PR/issue link (or `unreachable`). Setting `[telegram] daily_summary = "04:00 UTC"`
-sends a morning digest with **Needs you**, **Still open**, and **Done** task
-lists (with links) plus provider usage.
+sends a morning digest with **Needs you**, **Sent back** (needs_attention tasks a
+`[[repo]] owner` has), **Still open**, and **Done** task lists (with links) plus
+provider usage.
 
 `/add [repo|host] [--provider P] [--model M] [--agent A] [--labels a,b] <prompt>` parses
 flags, then posts Confirm (workspace, provider, model, agent, prompt

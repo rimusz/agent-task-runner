@@ -664,6 +664,9 @@ struct Groups {
     /// or handed to a machine that is not answering. Each row is also in
     /// `failed` and carries `stuck` (why, in words) for the page's badge.
     stuck: Vec<Value>,
+    /// needs_attention rows sent back to their repo owner (#424): counted
+    /// per owner in a neutral line, never a "Needs attention" headline.
+    sent_back: Vec<Value>,
     /// Every failed task of the last 30 days; each row has `age_s` (or null).
     failed: Vec<Value>,
     done: Vec<Value>,
@@ -865,6 +868,7 @@ pub fn build(i: &Input<'_>) -> Value {
             });
         }
     }
+    let sent_back = sent_back_line(&groups.sent_back);
     let all_down = expected > 0 && up == 0;
     let none = i.cfg.workers.iter().filter(|w| w.enabled).count() == 0;
     if none {
@@ -912,6 +916,8 @@ pub fn build(i: &Input<'_>) -> Value {
         "No machine is answering the hub.".to_string()
     } else if expected == 0 && !none {
         "No machine is due to be up right now (all resting or turned off).".to_string()
+    } else if let Some(sb) = &sent_back {
+        format!("{summary} · {sb}")
     } else {
         summary
     };
@@ -948,6 +954,7 @@ pub fn build(i: &Input<'_>) -> Value {
             "level": level,
             "headline": headline,
             "summary": sub,
+            "sent_back": sent_back,
             "problems": problems.iter().map(|p| {
                 let mut v = json!({
                     "level": if p.fail { "fail" } else { "warn" },
@@ -1196,7 +1203,9 @@ fn worker_card(
     let (now_running, running_total) = st
         .map(|v| worker_running_rows(i, &w.name, v))
         .unwrap_or_default();
-    let recent = st.map(|v| worker_recent_rows(when, v)).unwrap_or_default();
+    let recent = st
+        .map(|v| worker_recent_rows(i.cfg, when, v))
+        .unwrap_or_default();
     let caps = w.capabilities.join(", ");
     let cap_text = capabilities_text(&w.capabilities, st);
     let live_caps = st
@@ -1701,7 +1710,7 @@ fn worker_running_rows(i: &Input<'_>, machine: &str, st: &Value) -> (Vec<Value>,
     (out, total)
 }
 
-fn worker_recent_rows(when: &When<'_>, st: &Value) -> Vec<Value> {
+fn worker_recent_rows(cfg: &Config, when: &When<'_>, st: &Value) -> Vec<Value> {
     let updated: HashMap<&str, Timestamp> = st
         .get("tasks")
         .and_then(Value::as_array)
@@ -1748,9 +1757,18 @@ fn worker_recent_rows(when: &When<'_>, st: &Value) -> Vec<Value> {
                 let w = clip(s(t, "why"), 160);
                 if w.is_empty() {
                     if status == "needs_attention" {
-                        "needs you".to_string()
+                        match sent_back_owner(cfg, t) {
+                            Some(o) => format!("sent back to {o}"),
+                            None => "needs you".to_string(),
+                        }
                     } else {
                         "failed".to_string()
+                    }
+                } else if status == "needs_attention" {
+                    // #424: say who has it.
+                    match sent_back_owner(cfg, t) {
+                        Some(o) => format!("sent back to {o}: {w}"),
+                        None => w,
                     }
                 } else {
                     w
@@ -1942,12 +1960,15 @@ fn worker_rows(
                     }
                     recent_failure = at.is_none_or(|a| when.recent(a));
                     let lead = if status == "needs_attention" {
-                        "needs you"
+                        match sent_back_owner(i.cfg, t) {
+                            Some(o) => format!("sent back to {o}"),
+                            None => "needs you".to_string(),
+                        }
                     } else {
-                        "failed"
+                        "failed".to_string()
                     };
                     let reason = if why.is_empty() {
-                        lead.to_string()
+                        lead
                     } else {
                         format!("{lead}: {why}")
                     };
@@ -2067,13 +2088,26 @@ fn worker_rows(
                 row["tokens"] = json!(tokens);
                 row["cost_usd"] = json!(cost_usd);
             }
+            // #424: a needs_attention task its repo owner handles is not
+            // stuck on a person; it is counted as sent back to that owner.
+            let owner = (status == "needs_attention")
+                .then(|| sent_back_owner(i.cfg, t))
+                .flatten();
+            if let Some(o) = &owner {
+                row["sent_back_to"] = json!(o);
+            }
             if recent_failure {
-                row["stuck"] = json!(if status == "needs_attention" {
-                    STUCK_NEEDS
+                if let Some(o) = owner {
+                    row["sent_back"] = json!(o);
+                    out.sent_back.push(row.clone());
                 } else {
-                    STUCK_FAILED
-                });
-                out.stuck.push(row.clone());
+                    row["stuck"] = json!(if status == "needs_attention" {
+                        STUCK_NEEDS
+                    } else {
+                        STUCK_FAILED
+                    });
+                    out.stuck.push(row.clone());
+                }
             }
             group.push(row);
         }
@@ -2656,3 +2690,18 @@ fn no_meter_reason(cfg: &Config, name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+/// `sent back to app-bot (2), other-bot (1)` over the rows' `sent_back`
+/// owners; `None` when there are none (#424).
+fn sent_back_line(rows: &[Value]) -> Option<String> {
+    crate::notify::sent_back_summary(
+        rows.iter()
+            .filter_map(|r| r.get("sent_back").and_then(Value::as_str)),
+    )
+}
+
+/// The owner a worker's needs_attention row went back to (#424); see
+/// [`crate::notify::row_sent_back_to`].
+fn sent_back_owner(cfg: &Config, t: &Value) -> Option<String> {
+    crate::notify::row_sent_back_to(Some(cfg), t)
+}

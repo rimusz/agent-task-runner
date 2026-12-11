@@ -38,6 +38,9 @@ pub struct AlertContext {
     pub tests_changed: Vec<(String, Option<(u64, u64)>)>,
     pub failed_check: Option<(String, i64, Option<String>)>,
     pub last_exit_code: Option<i64>,
+    /// `[[repo]] owner` this needs_attention went back to (#424); `None` =
+    /// no owner or a human class, and the card reads as before.
+    pub owner: Option<String>,
 }
 
 pub fn short_hostname() -> String {
@@ -220,7 +223,9 @@ pub fn build_task_alert(
         .and_then(nonempty)
         .unwrap_or(&task.key)
         .to_string();
+    let owner = crate::notify::task_needs_attention_owner(cfg, event, raw_body, task);
     let ctx = AlertContext {
+        owner,
         task_key: task.key.clone(),
         chain_key,
         title: task.title.clone(),
@@ -259,6 +264,26 @@ fn is_cap_exhausted(ctx: &AlertContext) -> bool {
             && ctx.result_text.contains("run wall-clock cap exceeded"))
 }
 
+/// `<key> sent back to <owner>: <what happened> (try N/M)` (#424): no ✋ and
+/// no "your attention" for a task its repo owner handles.
+fn sent_back_header(key: &str, owner: &str, ctx: &AlertContext) -> String {
+    let what = match crate::notify::needs_attention_class(&ctx.raw_body) {
+        "tests_modified" => "the agent changed existing tests",
+        "cap_exhausted" => "hit the run time cap",
+        "verify_failed" => "checks failed",
+        "review" => "review hit the round limit",
+        "no_op" => "no changes made",
+        "check_only_modified" => "check-only run modified files",
+        "nothing_delivered" => "nothing delivered",
+        _ => "needs a decision",
+    };
+    let tries = match (ctx.attempt, ctx.max_attempts) {
+        (Some(n), Some(m)) if m > 0 => format!(" (try {n}/{m})"),
+        _ => String::new(),
+    };
+    format!("↩️ {key} sent back to {owner}: {what}{tries}")
+}
+
 pub fn render_card(ctx: &AlertContext) -> AlertCard {
     let key = &ctx.task_key;
     let tests_mod = is_tests_modified(ctx);
@@ -269,6 +294,10 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
     ) || cap_exhausted;
 
     let (state_key, header) = match ctx.event {
+        Event::NeedsAttention if ctx.owner.is_some() => (
+            "needs_attention".to_string(),
+            sent_back_header(key, ctx.owner.as_deref().unwrap_or_default(), ctx),
+        ),
         Event::NeedsAttention if tests_mod => (
             "needs_attention:tests_modified".to_string(),
             format!("✋ {key}: Waiting for your OK: the agent changed existing tests"),
@@ -310,6 +339,11 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         Event::Stalled => (
             "stalled".to_string(),
             format!("⏱ {key}: Stalled (no output from agent)"),
+        ),
+        // #424: a cap park its repo owner has (the owner is set only then).
+        Event::CapReached if ctx.owner.is_some() => (
+            "cap_reached:exhausted".to_string(),
+            sent_back_header(key, ctx.owner.as_deref().unwrap_or_default(), ctx),
         ),
         Event::CapReached if cap_exhausted => (
             "cap_reached:exhausted".to_string(),
@@ -597,6 +631,7 @@ mod tests {
 
     fn base_ctx(event: Event) -> AlertContext {
         AlertContext {
+            owner: None,
             task_key: "ops-fix-170".into(),
             chain_key: "ops-fix-170".into(),
             title: "Fix flaky login test".into(),
@@ -619,6 +654,53 @@ mod tests {
             failed_check: None,
             last_exit_code: None,
         }
+    }
+
+    #[test]
+    fn a_card_sent_back_to_the_repo_owner_does_not_address_the_reader() {
+        let mut ctx = base_ctx(Event::NeedsAttention);
+        ctx.raw_body = "NO-OP app-7: no file changes in the worktree".into();
+        ctx.owner = Some("app-bot".into());
+        ctx.attempt = Some(2);
+        ctx.max_attempts = Some(4);
+        let card = render_card(&ctx);
+        assert_eq!(card.state_key, "needs_attention");
+        assert!(
+            card.text
+                .contains("sent back to app-bot: no changes made (try 2/4)"),
+            "{}",
+            card.text
+        );
+        assert!(!card.text.contains('✋'), "{}", card.text);
+        assert!(!card.text.contains("your attention"), "{}", card.text);
+        // Without an owner the card is as before.
+        ctx.owner = None;
+        assert!(render_card(&ctx).text.contains("Needs your attention"));
+    }
+
+    /// #424: a wall-clock cap park its repo owner has reads the same way.
+    #[test]
+    fn a_cap_park_sent_back_to_the_repo_owner_has_no_hourglass_alarm() {
+        let mut ctx = base_ctx(Event::CapReached);
+        ctx.raw_body = crate::scheduler::cap_exhausted_text(
+            "ops-fix-170",
+            2,
+            2,
+            "not overflowing; marking needs_attention",
+        );
+        ctx.owner = Some("app-bot".into());
+        let card = render_card(&ctx);
+        assert_eq!(card.state_key, "cap_reached:exhausted");
+        assert!(
+            card.text
+                .contains("sent back to app-bot: hit the run time cap"),
+            "{}",
+            card.text
+        );
+        ctx.owner = None;
+        assert!(render_card(&ctx)
+            .text
+            .contains("Hit the run time cap (no resumes left)"));
     }
 
     #[test]

@@ -1015,6 +1015,17 @@ impl Shared {
             if let Some(issue_url) = crate::telegram::alert::issue_url_for_task(&cfg, t) {
                 val["issue_url"] = json!(issue_url);
             }
+            // #424: who a needs_attention task went back to; the hub and
+            // the Telegram "Other hosts" view read it from here.
+            if t.status == "needs_attention" {
+                // Only when a notify went out for this rest (#424).
+                if let Some(class) = crate::notify::notified_class(&self.db, t) {
+                    val["attention_class"] = json!(class);
+                }
+                if let Some(owner) = crate::notify::task_sent_back_to(&cfg, &self.db, t) {
+                    val["sent_back_to"] = json!(owner);
+                }
+            }
             task_vals.push(val.clone());
             let bucket = status::classify(&t.status, live);
             let last = latest_by_key.get(&t.key);
@@ -3655,6 +3666,161 @@ status_url = "http://127.0.0.1:1/status"
         assert!(!reset.is_empty(), "{json}");
         assert!(json.get("groups").is_some(), "{json}");
         std::mem::forget(dir);
+    }
+
+    /// #424: a needs_attention task of a repo with `[[repo]] owner` is
+    /// "sent back to" that owner in `/status`, MCP and `atr status`; the
+    /// owner resolves it with `atr retry`, `atr cancel` or `atr tasks rm`,
+    /// and each takes it out of the count. A human class is not counted.
+    #[test]
+    fn owner_resolve_takes_a_task_out_of_the_sent_back_count() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+        let cfg = format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}/wt"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[notify]
+human_classes = ["tests_modified"]
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app"
+path = "{app}"
+github = "example/app-repo"
+owner = "app-bot"
+"#,
+            db = dir.path().join("s.db").display(),
+            root = dir.path().display(),
+            app = app.display(),
+        );
+        let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
+        let parsed = crate::config::Config::from_raw(raw).unwrap();
+        let shared = Shared::from_config(dir.path().join("c.toml"), parsed).unwrap();
+        let repo = app.display().to_string();
+        for key in ["app-1", "app-2", "app-3", "app-4"] {
+            shared.db.upsert_task(key, &repo, Some(1)).unwrap();
+            shared
+                .db
+                .set_task_result(key, "NO-OP: no file changes in the worktree", "", None)
+                .unwrap();
+            shared.db.set_status(key, "needs_attention").unwrap();
+            // What `notify_run` keeps for a needs_attention it sent.
+            let t = shared.db.get_task(key).unwrap().unwrap();
+            crate::notify::record_class(&shared.db, &t, "NO-OP: no file changes in the worktree");
+        }
+        // The notify named tests_modified, a human class: not sent back.
+        crate::notify::record_class(
+            &shared.db,
+            &shared.db.get_task("app-4").unwrap().unwrap(),
+            "needs_attention app-4 (tests_modified)",
+        );
+
+        let owners = |shared: &Shared| -> Vec<String> {
+            let v = shared.status_json();
+            v["groups"]["failing"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["sent_back_to"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(owners(&shared), vec!["app-bot"; 3]);
+        let text = format_status_table(&shared, None);
+        assert!(
+            text.contains("failing (4) · sent back to app-bot (3)"),
+            "{text}"
+        );
+        assert!(text.contains("sent back to app-bot"), "{text}");
+        let row4 = text.lines().find(|l| l.contains("app-4")).unwrap();
+        assert!(row4.contains("needs_attention"), "{row4}");
+        assert!(!row4.contains("sent back"), "{row4}");
+        let t1 = shared.db.get_task("app-1").unwrap().unwrap();
+        assert_eq!(
+            crate::notify::task_sent_back_to(&shared.config.read().unwrap(), &shared.db, &t1)
+                .as_deref(),
+            Some("app-bot")
+        );
+
+        // A shadow task is never sent anywhere, so `/status` does not say
+        // it was sent back.
+        shared.db.upsert_task("app-5", &repo, Some(5)).unwrap();
+        shared
+            .db
+            .set_task_result("app-5", "NO-OP: no file changes in the worktree", "", None)
+            .unwrap();
+        shared.db.set_status("app-5", "needs_attention").unwrap();
+        shared.db.mark_shadow("app-5").unwrap();
+        let v = shared.status_json();
+        let row5 = v["groups"]["failing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "app-5")
+            .unwrap()
+            .clone();
+        assert!(row5.get("sent_back_to").is_none(), "{row5}");
+        assert_eq!(owners(&shared).len(), 3);
+        shared.db.delete_task("app-5").unwrap();
+
+        // A park that told nobody (self-heal sets needs_attention and sends
+        // nothing) is not "sent back": no notify, no class, it stays a
+        // person's. A class kept for an earlier rest does not count either.
+        shared.db.upsert_task("app-6", &repo, Some(6)).unwrap();
+        shared
+            .db
+            .set_task_result("app-6", "NO-OP: no file changes in the worktree", "", None)
+            .unwrap();
+        shared.db.set_status("app-6", "needs_attention").unwrap();
+        let t6 = shared.db.get_task("app-6").unwrap().unwrap();
+        crate::notify::record_class(&shared.db, &t6, "NO-OP app-6: no file changes");
+        assert_eq!(owners(&shared).len(), 4);
+        shared.db.set_status("app-6", "queued").unwrap();
+        shared
+            .db
+            .set_task_result(
+                "app-6",
+                "selfheal: agent process gone after one automatic re-queue",
+                "",
+                None,
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        shared.db.set_status("app-6", "needs_attention").unwrap();
+        let v = shared.status_json();
+        let row6 = v["groups"]["failing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == "app-6")
+            .unwrap()
+            .clone();
+        assert!(row6.get("sent_back_to").is_none(), "{row6}");
+        assert!(row6.get("attention_class").is_none(), "{row6}");
+        assert_eq!(owners(&shared).len(), 3);
+        shared.db.delete_task("app-6").unwrap();
+
+        shared.retry("app-1").unwrap();
+        assert_eq!(owners(&shared).len(), 2, "retry");
+        shared.cancel("app-2", false).unwrap();
+        assert_eq!(owners(&shared).len(), 1, "cancel");
+        remove_tasks(&shared, &["app-3".to_string()], false).unwrap();
+        assert!(owners(&shared).is_empty(), "tasks rm");
+        assert!(shared
+            .db
+            .meta_get(&crate::notify::class_meta_key("app-3"))
+            .unwrap()
+            .is_none());
+        let text = format_status_table(&shared, None);
+        assert!(!text.contains("sent back to"), "{text}");
     }
 
     #[test]

@@ -954,6 +954,12 @@ impl Db {
         Ok(out)
     }
 
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     /// Read one `meta` row, compute its new value and write it, in one
     /// `BEGIN IMMEDIATE` transaction: another connection (another process on
     /// the same db file too) cannot write the row in between. `f` returns
@@ -1072,6 +1078,14 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
     conn.execute(
         "DELETE FROM meta WHERE key = ?1",
         params![super::pool::slot_released_key(key)],
+    )?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![crate::notify::class_meta_key(key)],
+    )?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![format!("hub_held:{key}")],
     )?;
     conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
     Ok(())

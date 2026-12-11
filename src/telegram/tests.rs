@@ -4124,7 +4124,8 @@ github = "acme/app"
             status: Err("connection refused".into()),
         },
     ];
-    let txt = super::format::format_other_hosts(&workers, status::GroupFilter::all(), None, false);
+    let txt =
+        super::format::format_other_hosts(None, &workers, status::GroupFilter::all(), None, false);
     assert!(txt.contains("Other hosts"), "{txt}");
     assert!(
         txt.contains("app-1 — needs you, tests_modified https://github.com/acme/app/issues/1"),
@@ -4142,6 +4143,7 @@ github = "acme/app"
     assert!(txt.contains("mhost (draining) — unreachable"), "{txt}");
 
     let done_only = super::format::format_other_hosts(
+        None,
         &workers,
         status::GroupFilter::from_name("done").unwrap(),
         None,
@@ -4613,6 +4615,77 @@ fn tasks_7_and_30_are_the_day_windows() {
         let kb = out[0].markup.as_ref().unwrap().to_string();
         assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
     }
+}
+
+/// #424: the "Other hosts" view says who a needs_attention task went back
+/// to: this host's `[[repo]] owner` first, else the worker's `sent_back_to`.
+/// A human class (the worker's `attention_class`) and a row with no owner
+/// anywhere still read "needs you".
+#[test]
+fn other_hosts_say_who_a_needs_attention_task_went_back_to() {
+    let cfg = crate::config::parse_config_toml(
+        r#"
+[notify]
+human_classes = ["tests_modified"]
+[[provider]]
+name = "claude"
+kind = "claude"
+[[repo]]
+name = "app"
+path = "/tmp/app"
+github = "example/app-repo"
+owner = "app-bot"
+"#,
+    )
+    .unwrap();
+    let na = |key: &str, repo: &str, extra: serde_json::Value| {
+        let mut v = json!({
+            "key": key,
+            "repo": repo,
+            "status": "needs_attention",
+            "why": "passed with nothing delivered: 1 unpushed commit",
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k.as_str()] = x.clone();
+        }
+        v
+    };
+    let workers = vec![super::format::RemoteHostStatus {
+        name: "m1".into(),
+        draining: false,
+        status: Ok(json!({"groups": {"failing": [
+            na("app-1", "app", json!({"attention_class": "nothing_delivered"})),
+            na(
+                "other-2",
+                "other",
+                json!({"attention_class": "nothing_delivered", "sent_back_to": "Other-Bot"}),
+            ),
+            na("app-3", "app", json!({"attention_class": "tests_modified"})),
+            na("misc-4", "misc", json!({"attention_class": "nothing_delivered"})),
+            // No class: no notify went out for it (a self-heal park).
+            na("app-5", "app", json!({})),
+        ]}})),
+    }];
+    let txt = super::format::format_other_hosts(
+        Some(&cfg),
+        &workers,
+        status::GroupFilter::all(),
+        None,
+        false,
+    );
+    assert!(
+        txt.contains("app-1 — sent back to app-bot, passed with nothing delivered"),
+        "{txt}"
+    );
+    assert!(txt.contains("other-2 — sent back to other-bot,"), "{txt}");
+    assert!(txt.contains("app-3 — needs you,"), "{txt}");
+    assert!(txt.contains("misc-4 — needs you,"), "{txt}");
+    assert!(txt.contains("app-5 — needs you,"), "{txt}");
+    // Without a config here, the worker's word.
+    let bare =
+        super::format::format_other_hosts(None, &workers, status::GroupFilter::all(), None, false);
+    assert!(bare.contains("app-1 — needs you,"), "{bare}");
+    assert!(bare.contains("other-2 — sent back to other-bot,"), "{bare}");
 }
 
 /// `/drain <worker> --cancel` from the chat: every hub lane on that worker is

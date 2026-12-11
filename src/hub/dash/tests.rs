@@ -2988,6 +2988,136 @@ fn class_places_read_as_ordinals() {
     );
 }
 
+/// #424: a needs_attention task whose repo has an owner is "sent back to"
+/// that owner: no stuck row, no "asked for you" line, a neutral headline.
+#[test]
+fn needs_attention_sent_back_to_the_repo_owner_is_counted_per_owner() {
+    let row = |key: &str, issue: i64, why: &str| {
+        let mut t = task(key, issue, "needs_attention", "2026-12-03T10:00:00Z");
+        t["repo"] = json!("example-app");
+        t["why"] = json!(why);
+        // The worker's notify went out for it (#424).
+        t["attention_class"] = json!(crate::notify::needs_attention_class(why));
+        t
+    };
+    let f = Fix::new(
+        r#"
+[[repo]]
+name = "example-app"
+path = "/tmp"
+github = "example/app-repo"
+owner = "app-bot"
+"#,
+    )
+    .snap(
+        "mhost",
+        up(
+            status(vec![
+                row(
+                    "example-app-1",
+                    1,
+                    "passed with nothing delivered: 1 unpushed commit",
+                ),
+                row("example-app-2", 2, "NO-OP example-app-2: no file changes"),
+            ]),
+            2,
+        ),
+    )
+    .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "ok", "{}", v["overall"]);
+    assert_eq!(v["overall"]["sent_back"], "sent back to app-bot (2)");
+    let summary = v["overall"]["summary"].as_str().unwrap();
+    assert!(summary.ends_with("· sent back to app-bot (2)"), "{summary}");
+    assert!(summary.contains("0 stuck"), "{summary}");
+    let failed = v["tasks"]["failed_7d"]["rows"].as_array().unwrap();
+    let r = failed
+        .iter()
+        .find(|r| r["what"] == "example-app #2")
+        .unwrap();
+    assert_eq!(
+        r["reason"], "sent back to app-bot: NO-OP example-app-2: no file changes",
+        "{r}"
+    );
+    assert!(r.get("stuck").is_none(), "{r}");
+}
+
+/// #424: the hub's `[notify] human_classes` read the worker's
+/// `attention_class`: such a row stays a stuck "needs you". A repo the hub
+/// has no owner for uses the worker's `sent_back_to`.
+#[test]
+fn a_human_class_stays_stuck_and_a_worker_owner_is_used_when_the_hub_has_none() {
+    let row = |key: &str, issue: i64, repo: &str, extra: Value| {
+        let mut t = task(key, issue, "needs_attention", "2026-12-03T10:00:00Z");
+        t["repo"] = json!(repo);
+        t["why"] = json!("agent output");
+        for (k, x) in extra.as_object().unwrap() {
+            t[k.as_str()] = x.clone();
+        }
+        t
+    };
+    let f = Fix::new(
+        r#"
+[notify]
+human_classes = ["tests_modified"]
+[[repo]]
+name = "example-app"
+path = "/tmp"
+github = "example/app-repo"
+owner = "app-bot"
+"#,
+    )
+    .snap(
+        "mhost",
+        up(
+            status(vec![
+                row(
+                    "example-app-1",
+                    1,
+                    "example-app",
+                    json!({"attention_class": "tests_modified", "sent_back_to": "app-bot"}),
+                ),
+                row(
+                    "other-2",
+                    2,
+                    "other",
+                    json!({"attention_class": "no_op", "sent_back_to": "other-bot"}),
+                ),
+                // A shadow task is never sent anywhere: it stays stuck.
+                row(
+                    "example-app-3",
+                    3,
+                    "example-app",
+                    json!({"attention_class": "no_op", "shadow": true}),
+                ),
+            ]),
+            2,
+        ),
+    )
+    .snap("m1", up(status(vec![]), 2));
+    let v = f.build();
+    assert_eq!(v["overall"]["sent_back"], "sent back to other-bot (1)");
+    let failed = v["tasks"]["failed_7d"]["rows"].as_array().unwrap();
+    let human = failed
+        .iter()
+        .find(|r| r["what"] == "example-app #1")
+        .unwrap();
+    assert!(
+        human["reason"].as_str().unwrap().starts_with("needs you"),
+        "{human}"
+    );
+    assert!(human.get("stuck").is_some(), "{human}");
+    let shadow = failed
+        .iter()
+        .find(|r| r["what"] == "example-app #3")
+        .unwrap();
+    assert!(
+        shadow["reason"].as_str().unwrap().starts_with("needs you"),
+        "{shadow}"
+    );
+    assert!(shadow.get("stuck").is_some(), "{shadow}");
+}
+
 /// #418: `/hub.json` says which release every host runs against the hub's,
 /// by the shared rule (`crate::versions`); a machine turned off is left out.
 #[test]

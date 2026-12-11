@@ -8,8 +8,10 @@
 //! waiting for `[hub] status_poll_interval`.
 //!
 //! A report is a doorbell, not a verdict: lane outcomes still come only from
-//! the worker's `/status`. So a forged report can make the hub poll early and
-//! show a wrong heartbeat age, and nothing else; no token crosses hosts and
+//! the worker's `/status`. So a forged report can make the hub poll early,
+//! show a wrong heartbeat age and, for a needs_attention left to the hub
+//! (#424), send one line of its text to an agent the hub's own config already
+//! names as a `[[repo]] owner`, and nothing else; no token crosses hosts and
 //! the hub gains no write path to a worker.
 //!
 //! A single process that is both hub and worker (`local = true`) delivers the
@@ -351,6 +353,15 @@ pub struct TaskEvent {
     /// outcome still comes from `/status`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verdict: String,
+    /// On the `fail` of a `needs_attention` task its repo owner has (#424):
+    /// the worker's `[[repo]] owner`. The worker posted nothing itself
+    /// ([`crate::notify::left_to_hub`]); the hub sends [`Self::note`] on.
+    /// Empty for everything else.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// One line for the owner: what happened and where the work is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// The verdict a `finish` report carries for `key` (#362), see
@@ -362,6 +373,333 @@ pub fn finish_verdict(cfg: &Config, task: &crate::db::Task) -> String {
     crate::lane_verdict::parse(&task.result_text)
         .map(|(v, _)| v.as_str().to_string())
         .unwrap_or_else(|| "none".into())
+}
+
+/// Longest owner note a report carries (#424). 100 kept events with a note
+/// each still fit in [`MAX_BODY`].
+const MAX_NOTE_BYTES: usize = 300;
+
+/// `meta` prefix of a needs_attention this worker left to its hub and the
+/// hub has not stored yet (#424). Kept in the state db, so a restart or a
+/// long outage does not lose it.
+const HELD: &str = "hub_held:";
+/// How long a held needs_attention waits for the hub before this worker
+/// sends it the usual way after all.
+const HELD_FALLBACK_SECS: i64 = 30 * 60;
+/// Least time between two reports that carry only held events.
+const HELD_GAP: Duration = Duration::from_secs(15);
+
+/// One needs_attention held for the hub: the event and notify body the
+/// worker did not send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub at: String,
+    pub event: String,
+    pub body: String,
+}
+
+/// Hold a needs_attention this worker leaves to its hub (#424): it rides on
+/// every report until the hub says it stored it. One per task (the latest).
+/// An error means nothing is held: the caller sends it the usual way.
+pub fn hold_for_hub(
+    db: &crate::db::Db,
+    task_key: &str,
+    event: crate::notify::Event,
+    body: &str,
+) -> Result<()> {
+    let held = Held {
+        at: crate::db::now_rfc3339(),
+        event: event.as_str().to_string(),
+        body: crate::util::truncate_utf8(body, 4000).to_string(),
+    };
+    db.meta_set(&format!("{HELD}{task_key}"), &serde_json::to_string(&held)?)
+}
+
+fn has_held(shared: &Shared) -> bool {
+    shared
+        .db
+        .meta_with_prefix(HELD)
+        .is_ok_and(|rows| !rows.is_empty())
+}
+
+/// The report events for what is held: the owner and a note for each task
+/// that still rests in needs_attention. One the hub has not stored after
+/// [`HELD_FALLBACK_SECS`] is sent the usual way here instead; one whose task
+/// moved on (retried, cancelled, removed) is dropped.
+fn held_events(shared: &Shared, cfg: &Config) -> Vec<TaskEvent> {
+    let now = Timestamp::now();
+    let mut out = Vec::new();
+    for (key, raw) in shared.db.meta_with_prefix(HELD).unwrap_or_default() {
+        let meta = format!("{HELD}{key}");
+        let task = shared.db.get_task(&key).ok().flatten();
+        let held = serde_json::from_str::<Held>(&raw).ok();
+        let (Some(task), Some(held)) = (task, held) else {
+            let _ = shared.db.meta_delete(&meta);
+            continue;
+        };
+        if task.status != "needs_attention" {
+            let _ = shared.db.meta_delete(&meta);
+            continue;
+        }
+        let Some(owner) = crate::notify::task_sent_back_to(cfg, &shared.db, &task) else {
+            notify_here(shared, cfg, &task, &held);
+            let _ = shared.db.meta_delete(&meta);
+            continue;
+        };
+        let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
+        if age.is_none_or(|a| a > HELD_FALLBACK_SECS) {
+            tracing::warn!(task = %key, "the hub did not take a needs_attention in time; sending it from this worker");
+            notify_here(shared, cfg, &task, &held);
+            let _ = shared.db.meta_delete(&meta);
+            continue;
+        }
+        let class = crate::notify::task_class(&shared.db, &task);
+        let note = crate::tincan::sent_back_note(cfg, &task, &class);
+        out.push(TaskEvent {
+            kind: "fail".into(),
+            task: clip(&task.key),
+            status: "needs_attention".into(),
+            repo: clip(task.repo.as_deref().unwrap_or("")),
+            issue: task.issue,
+            at: held.at.clone(),
+            verdict: String::new(),
+            owner,
+            note: crate::util::truncate_utf8(&note, MAX_NOTE_BYTES).to_string(),
+        });
+        if out.len() >= MAX_HELD_PER_REPORT {
+            break;
+        }
+    }
+    out
+}
+
+/// Held events one report carries at most (the rest go with the next).
+const MAX_HELD_PER_REPORT: usize = 20;
+
+/// What the hub answered about the held events of a report: `stored` ones
+/// leave this worker; `refused` ones (the hub names no owner for them) are
+/// sent the usual way here. A hub that says neither (one older than #424)
+/// leaves them held, and [`held_events`] sends them here after a while.
+fn settle_held(shared: &Shared, sent: &[(String, String)], reply: &Value) {
+    let ids = |k: &str| -> Vec<String> {
+        reply
+            .get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (stored, refused) = (ids("sent_back_stored"), ids("sent_back_refused"));
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    for (task, at) in sent {
+        let id = format!("{task}|{at}");
+        let meta = format!("{HELD}{task}");
+        let held = shared
+            .db
+            .meta_get(&meta)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Held>(&raw).ok());
+        // A newer hold of the same task, written while the report was on its
+        // way, is not the one the hub answered about: it stays.
+        let Some(held) = held.filter(|h| &h.at == at) else {
+            continue;
+        };
+        if stored.contains(&id) {
+            let _ = shared.db.meta_delete(&meta);
+        } else if refused.contains(&id) {
+            tracing::warn!(task = %task, "the hub will not send this needs_attention; sending it from this worker");
+            if let Some(t) = shared.db.get_task(task).ok().flatten() {
+                notify_here(shared, &cfg, &t, &held);
+            }
+            let _ = shared.db.meta_delete(&meta);
+        }
+    }
+}
+
+/// Send a held needs_attention the usual way, from this worker: the card to
+/// Telegram and Slack and the `[notify.tincan]` ping (the owner, if any).
+fn notify_here(shared: &Shared, cfg: &Config, task: &crate::db::Task, held: &Held) {
+    let event = crate::notify::Event::parse_in(&held.event, "held event")
+        .unwrap_or(crate::notify::Event::NeedsAttention);
+    let card = crate::telegram::alert::build_task_alert(shared, cfg, event, &held.body, task);
+    crate::notify::emit_alert(cfg, event, &held.body, &card, task.shadow, Some(task));
+    crate::telegram::report_back(shared, cfg, event, &card, task);
+}
+
+/// Who the hub sends a worker's needs_attention to (#424): its own `[[repo]]
+/// owner` of the task's repo, else the worker's `owner` when the hub's config
+/// names that agent as the owner of some repo. `None`: not sent.
+fn hub_owner(cfg: &Config, repo: &str, task: &str, theirs: &str) -> Option<String> {
+    let repo = (!repo.is_empty()).then_some(repo);
+    if let Some(o) = cfg.repo_owner_for(repo, task) {
+        return Some(o);
+    }
+    let theirs = crate::tincan::validate_agent("owner", theirs).ok()?;
+    cfg.effective_repos()
+        .iter()
+        .any(|r| !r.owner.is_empty() && r.owner == theirs)
+        .then_some(theirs)
+}
+
+/// `meta` prefix of a needs_attention the hub still has to send on (#424).
+const OUTBOX: &str = "sent_back_outbox:";
+/// `meta` prefix of one it sent: a report that comes again is not sent twice.
+const SENT: &str = "sent_back_done:";
+/// How long a sent marker is kept, and how long an unsendable one is tried.
+const KEEP_SECS: i64 = 7 * 86_400;
+const GIVE_UP_SECS: i64 = 86_400;
+
+/// One needs_attention the hub sends on to a repo owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outgoing {
+    pub owner: String,
+    pub message: String,
+    /// RFC 3339: when the hub took it.
+    pub at: String,
+    #[serde(default)]
+    pub tries: u32,
+    /// RFC 3339: no try before this; empty = now.
+    #[serde(default)]
+    pub next: String,
+}
+
+/// The hub's half of [`crate::notify::left_to_hub`] (#424): each
+/// `needs_attention` event a worker left to the hub goes into the hub's
+/// outbox (its state db) before the hub answers the report, so a stored
+/// event is never lost: [`flush_sent_back`] sends it to the owner over
+/// `[notify.tincan]` and tries again until it goes (for a day). An outbox
+/// write that fails makes the report fail, and the worker keeps the event.
+/// A `local = true` worker notified in process and is skipped.
+fn send_back(
+    cfg: &Config,
+    db: &crate::db::Db,
+    worker: &crate::hub_config::WorkerEntry,
+    events: &[&TaskEvent],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut stored, mut refused) = (Vec::new(), Vec::new());
+    if worker.local {
+        return Ok((stored, refused));
+    }
+    for e in events
+        .iter()
+        .filter(|e| e.status == "needs_attention" && !e.owner.trim().is_empty())
+    {
+        let task = clean(&e.task);
+        // What the worker matches the answer on: its own key and time.
+        let answer = format!("{}|{}", e.task, e.at);
+        // A hub that cannot send (Tincan off) does not take it: the worker
+        // sends it the usual way instead.
+        if !cfg.notify.tincan.enabled {
+            tracing::warn!(
+                worker = %worker.name,
+                task = %task,
+                "hub: needs_attention left to the hub, but [notify.tincan] is off here; \
+                 the worker sends it itself"
+            );
+            refused.push(answer);
+            continue;
+        }
+        let Some(owner) = hub_owner(cfg, &clean(&e.repo), &task, &clean(&e.owner)) else {
+            tracing::warn!(
+                worker = %worker.name,
+                task = %task,
+                "hub: needs_attention left to the hub, but no [[repo]] owner here names it; \
+                 the worker sends it itself"
+            );
+            refused.push(answer);
+            continue;
+        };
+        let id = format!("{}|{task}|{}", worker.name, clean(&e.at));
+        if db.meta_get(&format!("{SENT}{id}"))?.is_some()
+            || db.meta_get(&format!("{OUTBOX}{id}"))?.is_some()
+        {
+            stored.push(answer);
+            continue;
+        }
+        let note: String = crate::util::truncate_utf8(e.note.trim(), MAX_NOTE_BYTES)
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        let out = Outgoing {
+            message: format!(
+                "atr needs_attention {task} sent back to {owner}\nworker={}\n{note}",
+                worker.name
+            ),
+            owner,
+            at: crate::db::now_rfc3339(),
+            tries: 0,
+            next: String::new(),
+        };
+        db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
+        stored.push(answer);
+    }
+    Ok((stored, refused))
+}
+
+/// Send what the hub's outbox holds (#424). The hub loop calls it on every
+/// pass. A sent one leaves the outbox and is remembered (seven days); a
+/// failed one waits (five minutes per try, at most an hour) and is dropped,
+/// with a warning, after a day.
+pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Cleared on every way out, a panic too.
+    struct Free;
+    impl Drop for Free {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    let _free = Free;
+    let now = Timestamp::now();
+    let age = |at: &str| crate::rfc3339::parse(at).map(|t| now.duration_since(t).as_secs());
+    for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
+        if age(&at).is_none_or(|a| a > KEEP_SECS) {
+            let _ = db.meta_delete(&format!("{SENT}{id}"));
+        }
+    }
+    for (id, raw) in db.meta_with_prefix(OUTBOX).unwrap_or_default() {
+        let key = format!("{OUTBOX}{id}");
+        let Ok(mut out) = serde_json::from_str::<Outgoing>(&raw) else {
+            let _ = db.meta_delete(&key);
+            continue;
+        };
+        if crate::rfc3339::parse(&out.next).is_some_and(|t| t > now) {
+            continue;
+        }
+        // Sent already (its outbox row was not removed): do not send twice.
+        if db.meta_get(&format!("{SENT}{id}")).ok().flatten().is_some() {
+            let _ = db.meta_delete(&key);
+            continue;
+        }
+        match crate::tincan::send_message(cfg, &out.owner, &out.message, cfg.notify.tincan.urgent) {
+            Ok(()) => {
+                tracing::info!(owner = %out.owner, id = %id, "hub: needs_attention sent back to the repo owner");
+                let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
+                let _ = db.meta_delete(&key);
+            }
+            Err(e) if age(&out.at).is_none_or(|a| a > GIVE_UP_SECS) => {
+                tracing::warn!(owner = %out.owner, id = %id, "hub: needs_attention for the repo owner dropped after a day: {e:#}");
+                let _ = db.meta_delete(&key);
+            }
+            Err(e) => {
+                out.tries += 1;
+                let wait = (300 * i64::from(out.tries)).min(3600);
+                out.next = crate::rfc3339::secs(now + jiff::SignedDuration::from_secs(wait));
+                tracing::warn!(owner = %out.owner, id = %id, tries = out.tries, "hub: needs_attention for the repo owner not sent yet: {e:#}");
+                if let Ok(text) = serde_json::to_string(&out) {
+                    let _ = db.meta_set(&key, &text);
+                }
+            }
+        }
+    }
 }
 
 // ------------------------------------------------- worker: what changed
@@ -448,6 +786,8 @@ pub fn diff(
                     issue: row.issue,
                     at: now.to_string(),
                     verdict: String::new(),
+                    owner: String::new(),
+                    note: String::new(),
                 });
             }
         }
@@ -490,6 +830,9 @@ pub struct Reporter {
     /// The hub's last `upgrade_hold`; `None` = it never said (an older hub
     /// hands out no slot).
     upgrade_hold: Option<bool>,
+    /// `(task, at)` of the held needs_attention events the report in flight
+    /// carries (#424).
+    held_in_flight: Vec<(String, String)>,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -567,7 +910,11 @@ impl Reporter {
             (Some(_), Some(_)) if self.failures == 0 && upgrade_to != self.asked => true,
             // The last report failed: wait `retry`, whatever is queued.
             (Some(at), _) if self.failures > 0 => at.elapsed() >= retry,
-            (Some(_), Some(ok)) => !self.queue.is_empty() || ok.elapsed() >= interval,
+            (Some(_), Some(ok)) => {
+                !self.queue.is_empty()
+                    || ok.elapsed() >= interval
+                    || (ok.elapsed() >= HELD_GAP && has_held(shared))
+            }
             (Some(at), None) => at.elapsed() >= retry,
         };
         if !due {
@@ -575,13 +922,26 @@ impl Reporter {
         }
         self.last_attempt = Some(Instant::now());
         self.asked = upgrade_to.clone();
+        // #424: the needs_attention events held for the hub ride on every
+        // report, after the queue, until the hub says it stored them.
+        let held = if matches!(target, Target::Http { .. }) {
+            held_events(shared, cfg)
+        } else {
+            Vec::new()
+        };
+        self.held_in_flight = held
+            .iter()
+            .map(|e| (e.task.clone(), e.at.clone()))
+            .collect();
+        let mut events = self.queue.clone();
+        events.extend(held);
         Some(Report {
             worker: target.worker().to_string(),
             version: crate::VERSION.to_string(),
             interval_secs: interval.as_secs(),
             boot: !self.booted,
             heartbeat: beat(shared, cfg, &rows),
-            events: self.queue.clone(),
+            events,
             cancelled: self.cancel_acks.clone(),
             upgrade_to,
         })
@@ -596,6 +956,7 @@ impl Reporter {
             Ok(reply) => {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
+                settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 // The acks went out with this report; the hub forgot them
                 // before it answered, so new ones only come from this reply.
@@ -1081,6 +1442,14 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             );
         }
     }
+    // #424: stored before the answer, or the report fails and is sent again.
+    let (sent_back_stored, sent_back_refused) = match send_back(&cfg, &shared.db, worker, &events) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(worker = %worker.name, "hub: needs_attention outbox not stored: {e:#}");
+            return refuse(500, "the hub could not store the report");
+        }
+    };
     let poll = !events.is_empty() || report.boot;
     if poll {
         shared.hub_link.push();
@@ -1123,6 +1492,11 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             // `hold` is the operator hold; a window does not clear it.
             "drain": worker.held(),
             "cancel": cancels_for_reply(&shared.db, &worker.name, &report),
+            // #424: the needs_attention events the hub took (`task|at`), and
+            // the ones it will not send (no owner here): the worker sends
+            // those itself.
+            "sent_back_stored": sent_back_stored,
+            "sent_back_refused": sent_back_refused,
             // #418: whether this worker may upgrade now, and the hub's hold.
             "upgrade_slot": slot,
             "upgrade_hold": hold,
