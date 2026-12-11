@@ -86,9 +86,7 @@ fn up(v: Value, secs_ago: i64) -> Snap {
         status: Some(v),
         ok_at: Some(t),
         tried_at: Some(t),
-        error: String::new(),
-        last_slots: None,
-        last_heavy: None,
+        ..Snap::default()
     }
 }
 
@@ -98,8 +96,8 @@ fn silent(last_ok_secs_ago: Option<i64>) -> Snap {
         ok_at: last_ok_secs_ago.map(|s| now() - jiff::SignedDuration::from_secs(s)),
         tried_at: Some(now()),
         error: "GET http://127.0.0.1:2/status: connection refused".into(),
-        last_slots: None,
-        last_heavy: None,
+        misses: 1,
+        ..Snap::default()
     }
 }
 
@@ -1270,7 +1268,9 @@ fn cache_keeps_the_last_heartbeat_through_a_failed_read() {
     c.note("m1", Ok(&json!({"version": "1"})), t1);
     c.note("m1", Err("connection refused"), t2);
     let s = &c.snapshot()["m1"];
-    assert!(s.status.is_none());
+    // The last good read is kept; one miss is counted.
+    assert_eq!(s.status.as_ref().unwrap()["version"], "1");
+    assert_eq!(s.misses, 1);
     assert_eq!(s.ok_at, Some(t1));
     assert_eq!(s.tried_at, Some(t2));
     assert_eq!(s.error, "connection refused");
@@ -1278,6 +1278,7 @@ fn cache_keeps_the_last_heartbeat_through_a_failed_read() {
     let s = &c.snapshot()["m1"];
     assert_eq!(s.ok_at, Some(t2));
     assert!(s.error.is_empty());
+    assert_eq!(s.misses, 0);
 }
 
 #[test]
@@ -2133,8 +2134,13 @@ fn cache_keeps_last_slots_and_heavy_across_failed_read() {
     let mut st = status(vec![]);
     st["host"]["heavy"] = json!({"atr": 1, "external": 0, "max": 2});
     c.note("m1", Ok(&st), t1);
-    c.note("m1", Err("timed out"), t2);
-    let snaps = c.snapshot();
+    // Down only after several misses in a row; then the last slots remain.
+    for _ in 0..DOWN_AFTER_MISSES {
+        c.note("m1", Err("timed out"), t2);
+    }
+    let mut snaps = c.snapshot();
+    settle(&mut snaps, t2, REFRESH);
+    assert!(snaps["m1"].status.is_none());
     assert!(snaps["m1"].last_slots.is_some());
     assert!(snaps["m1"].last_heavy.is_some());
     let mut f = Fix::new("").snap("mhost", up(status(vec![]), 1));
@@ -2853,6 +2859,9 @@ for (const state of ["down", "resting", "off"]) {
   assert.strictEqual(machineRank({push_heartbeat: {stale: true}, state, level: "muted"}), 2, state);
 }
 assert.strictEqual(machineDoing({state: "up", note: "working", running: []}), "working");
+// A slow but answering machine stays up with one badge (no "down").
+assert.deepStrictEqual(machineWarnings({state: "up", slow: "slow to answer: 1 of 3 checks missed"}).map(w => w.text), ["slow to answer"]);
+assert.strictEqual(machineRank({state: "up", level: "ok", slow: "slow to answer: 1 of 3 checks missed"}), 1);
 const down = {name: "mac", level: "fail"};
 assert.deepStrictEqual(orderMachines([up, hot, down]).map(w => w === up ? "up" : w === hot ? "hot" : "down"), ["down", "hot", "up"]);
 assert.deepStrictEqual(toggled(["b"], "a"), ["a", "b"]);
@@ -3178,4 +3187,159 @@ assert.strictEqual(versionText({version: "0.1.82 (abc)"}), "0.1.82");
 assert.strictEqual(versionText({}), "version unknown");
 "#,
     );
+}
+
+/// A healthy worker whose `/status` is slow: a missed read or two keeps its
+/// last good read and an "up" card with a slow hint; the third miss in a row
+/// makes it down (#448).
+#[test]
+fn a_slow_worker_stays_up_until_several_reads_in_a_row_are_missed() {
+    let c = Cache::default();
+    let t0 = now() - jiff::SignedDuration::from_secs(20);
+    c.note("m1", Ok(&status(vec![])), t0);
+    c.note("mhost", Ok(&status(vec![])), now());
+    let cfg = cfg("");
+    let down_after = down_after(&cfg);
+    let view = |c: &Cache| {
+        let mut snaps = c.snapshot();
+        settle(&mut snaps, now(), down_after);
+        let mut f = Fix::new("");
+        f.snaps = snaps;
+        f.build()
+    };
+
+    for missed in 1..DOWN_AFTER_MISSES {
+        c.note("m1", Err("GET http://127.0.0.1:2/status: timed out"), now());
+        let v = view(&c);
+        let m1 = card(&v, "m1");
+        assert_eq!(m1["word"], "Up", "{missed}: {m1}");
+        assert_eq!(
+            m1["slow"],
+            format!("slow to answer: {missed} of 3 checks missed; last answered 20 s ago")
+        );
+        assert!(m1["error"].is_null());
+        // Its last good numbers are still shown.
+        assert_eq!(m1["slots"]["text"], "3 of 3 slots free");
+        assert!(
+            v["overall"]["problems"].as_array().unwrap().is_empty(),
+            "{}",
+            v["overall"]
+        );
+    }
+
+    c.note("m1", Err("GET http://127.0.0.1:2/status: timed out"), now());
+    let v = view(&c);
+    let m1 = card(&v, "m1");
+    assert_eq!(m1["word"], "Down");
+    assert_eq!(
+        m1["note"],
+        "not answering; last answered 20 s ago, 3 checks in a row missed"
+    );
+    assert!(m1["slow"].is_null());
+    assert_eq!(
+        v["overall"]["problems"][0]["text"],
+        "m1 is not answering (last answered 20 s ago, 3 checks in a row missed)"
+    );
+
+    // One answer brings it straight back.
+    c.note("m1", Ok(&status(vec![])), now());
+    let v = view(&c);
+    assert_eq!(card(&v, "m1")["word"], "Up");
+    assert!(card(&v, "m1")["slow"].is_null());
+}
+
+#[test]
+fn settle_drops_a_kept_read_only_when_the_worker_counts_as_down() {
+    let mut cfg = cfg("");
+    cfg.hub.status_poll_interval = Duration::from_secs(60);
+    let after = down_after(&cfg);
+    assert_eq!(after, Duration::from_secs(180));
+    // The page's own refresh sets the floor when the hub polls more often.
+    cfg.hub.status_poll_interval = Duration::from_secs(1);
+    assert_eq!(down_after(&cfg), REFRESH * 3);
+    let kept = |misses: u32, ok_ago: i64, reading: bool| {
+        let mut snaps = HashMap::from([(
+            "m1".to_string(),
+            Snap {
+                misses,
+                reading_since: reading.then(now),
+                ..up(json!({"version": "1"}), ok_ago)
+            },
+        )]);
+        settle(&mut snaps, now(), after);
+        snaps["m1"].status.is_some()
+    };
+    // No miss: kept, however old (nothing says it is gone).
+    assert!(kept(0, 3600, false));
+    // A miss with a recent last answer: kept (slow, not down).
+    assert!(kept(1, 30, false));
+    assert!(kept(2, 179, false));
+    // A miss and a last answer older than a few polls: down.
+    assert!(!kept(1, 180, false));
+    // ... unless a read of it is still running.
+    assert!(kept(1, 600, true));
+    // Several misses in a row: down, whatever the age.
+    assert!(!kept(3, 5, false));
+    assert!(!kept(3, 5, true));
+}
+
+#[test]
+fn a_slow_answer_or_a_long_read_is_a_hint_not_down() {
+    let slow = |s: Snap| {
+        let v = Fix::new("")
+            .snap("mhost", up(status(vec![]), 1))
+            .snap("m1", s)
+            .build();
+        let m1 = card(&v, "m1").clone();
+        (m1["word"].as_str().unwrap().to_string(), m1["slow"].clone())
+    };
+    // Answered, but it took longer than the page waits.
+    let (word, hint) = slow(Snap {
+        took: Some(Duration::from_millis(6_600)),
+        ..up(status(vec![]), 3)
+    });
+    assert_eq!(word, "Up");
+    assert_eq!(hint, "slow to answer: the last read took 6.6 s");
+    // A quick answer: no hint.
+    let (_, hint) = slow(Snap {
+        took: Some(Duration::from_millis(1_200)),
+        ..up(status(vec![]), 3)
+    });
+    assert!(hint.is_null());
+    // A read has been running longer than the page waits.
+    let (word, hint) = slow(Snap {
+        reading_since: Some(now() - jiff::SignedDuration::from_secs(7)),
+        ..up(status(vec![]), 15)
+    });
+    assert_eq!(word, "Up");
+    assert_eq!(hint, "slow to answer: a read has been running for 7 s");
+
+    // The very first read is still running: checking, not down.
+    let v = Fix::new("")
+        .snap("mhost", up(status(vec![]), 1))
+        .snap(
+            "m1",
+            Snap {
+                reading_since: Some(now()),
+                ..Snap::default()
+            },
+        )
+        .build();
+    let m1 = card(&v, "m1");
+    assert_eq!(m1["word"], "Checking");
+    assert_eq!(m1["level"], "muted");
+    assert!(v["overall"]["problems"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn begin_lets_one_read_of_a_worker_run_at_a_time() {
+    let c = Cache::default();
+    assert!(c.begin("m1", now()));
+    assert!(!c.begin("m1", now() + jiff::SignedDuration::from_secs(3)));
+    // A read that never ended does not block reads for ever.
+    assert!(c.begin("m1", now() + jiff::SignedDuration::from_secs(60)));
+    c.note("m1", Ok(&json!({"version": "1"})), now());
+    assert!(c.snapshot()["m1"].reading_since.is_none());
+    assert!(c.begin("m1", now()));
+    assert!(c.begin("m2", now()));
 }

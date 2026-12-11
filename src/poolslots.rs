@@ -314,6 +314,7 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
         saved = saved.as_deref().unwrap_or("-"),
         "released held worktree slot"
     );
+    shared.held_slots.clear();
     shared.kick.notify_waiters();
     Ok(Released {
         slot: name.to_string(),
@@ -393,10 +394,28 @@ impl HeldSlot {
 
 /// The slots finished tasks hold (`parked` holders only), oldest first.
 pub fn held(cfg: &Config, db: &Db, now: Timestamp) -> Result<Vec<HeldSlot>> {
+    held_from(cfg, db, db.held_pool_slots()?, now)
+}
+
+/// [`held`] over a holder list read earlier ([`HeldCache`]). A holder whose
+/// task no longer rests (it started again, or is gone) is left out, so a
+/// cached list never shows a slot that a new turn has taken back.
+fn held_from(
+    cfg: &Config,
+    db: &Db,
+    holders: Vec<SlotHolder>,
+    now: Timestamp,
+) -> Result<Vec<HeldSlot>> {
     let after = cfg.worktree.held_slot_release_after;
     let mut out = Vec::new();
-    for holder in db.held_pool_slots()?.into_iter().filter(|h| h.parked) {
+    for mut holder in holders.into_iter().filter(|h| h.parked) {
         let task = db.get_task(&holder.task)?;
+        match task.as_ref() {
+            Some(t) if matches!(t.status.as_str(), "waiting" | "needs_attention") => {
+                holder.status = t.status.clone();
+            }
+            _ => continue,
+        }
         let since = task
             .as_ref()
             .and_then(|t| t.finished_time())
@@ -449,10 +468,107 @@ pub fn held_note(h: &HeldSlot, now: Timestamp) -> String {
 }
 
 /// `/status` `held_slots` (#364): each slot a finished task holds, how long,
-/// and when it is released by itself.
-pub fn held_json(cfg: &Config, db: &Db, now: Timestamp) -> serde_json::Value {
-    let rows: Vec<serde_json::Value> = held(cfg, db, now)
-        .unwrap_or_default()
+/// and when it is released by itself. The holder list comes from
+/// [`Shared::held_slots`] instead of a `git` call per parked tree on every
+/// read. It is read again here when the db side changed (a task came to
+/// rest or started, or a slot was released: [`Db::pool_hold_fingerprint`])
+/// or the list is older than [`HELD_MAX_STALE`];
+/// [`refresh_held_in_background`] keeps it fresh between reads.
+pub fn held_json_cached(shared: &Shared, cfg: &Config, now: Timestamp) -> serde_json::Value {
+    let print = shared.db.pool_hold_fingerprint().ok();
+    let cached = print.and_then(|p| shared.held_slots.get(HELD_MAX_STALE, p));
+    let holders = match cached {
+        Some(h) => h,
+        None => read_holders(shared, print).unwrap_or_default(),
+    };
+    held_rows(
+        cfg,
+        &held_from(cfg, &shared.db, holders, now).unwrap_or_default(),
+        now,
+    )
+}
+
+/// A cached holder list younger than this is used as is.
+pub const HELD_FRESH: Duration = Duration::from_secs(15);
+/// A cached holder list older than this is read again on the request path.
+pub const HELD_MAX_STALE: Duration = Duration::from_secs(120);
+
+/// The worktree pool holders of [`Db::held_pool_slots`] for `/status`, read
+/// off the request path. That read runs `git` in every parked pool tree,
+/// which took seconds on a busy host and made a hub give up on this
+/// worker's `/status` (#448).
+#[derive(Default)]
+pub struct HeldCache {
+    /// When it was read, the db fingerprint it was read at, the list.
+    slot: std::sync::Mutex<Option<(std::time::Instant, u64, Vec<SlotHolder>)>>,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+impl HeldCache {
+    /// The cached list when it is younger than `max_age` and was read at
+    /// the db fingerprint `print`.
+    pub fn get(&self, max_age: Duration, print: u64) -> Option<Vec<SlotHolder>> {
+        crate::util::lock_or_recover(&self.slot)
+            .as_ref()
+            .filter(|(at, p, _)| at.elapsed() < max_age && *p == print)
+            .map(|(_, _, h)| h.clone())
+    }
+
+    /// True when a list (at any fingerprint) is younger than `max_age`.
+    pub fn is_fresh(&self, max_age: Duration) -> bool {
+        crate::util::lock_or_recover(&self.slot)
+            .as_ref()
+            .is_some_and(|(at, _, _)| at.elapsed() < max_age)
+    }
+
+    pub fn put(&self, print: u64, holders: Vec<SlotHolder>) {
+        *crate::util::lock_or_recover(&self.slot) =
+            Some((std::time::Instant::now(), print, holders));
+    }
+
+    /// Forget the list (a slot was released), so the next read is fresh.
+    pub fn clear(&self) {
+        *crate::util::lock_or_recover(&self.slot) = None;
+    }
+}
+
+/// Read the pool holders again in the background when the cached list is
+/// older than [`HELD_FRESH`], and return at once. `/status` and the
+/// dashboards call this, so the `git` calls stay off the request path. At
+/// most one read runs at a time; nothing without the worktree pool.
+pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
+    use std::sync::atomic::Ordering;
+    let pool = crate::util::read_or_recover(&shared.config)
+        .cache
+        .worktree_pool;
+    if !pool || shared.held_slots.is_fresh(HELD_FRESH) {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if shared.held_slots.busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    rt.spawn_blocking(move || {
+        let print = shared.db.pool_hold_fingerprint().ok();
+        let _ = read_holders(&shared, print);
+        shared.held_slots.busy.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Read the holders (`git` per parked tree) and keep them under `print`,
+/// the db fingerprint taken before the read.
+fn read_holders(shared: &Shared, print: Option<u64>) -> Result<Vec<SlotHolder>> {
+    let h = shared.db.held_pool_slots()?;
+    if let Some(p) = print {
+        shared.held_slots.put(p, h.clone());
+    }
+    Ok(h)
+}
+
+fn held_rows(cfg: &Config, held: &[HeldSlot], now: Timestamp) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = held
         .iter()
         .map(|h| {
             let (auto, at) = match h.release {
@@ -479,7 +595,7 @@ pub fn held_json(cfg: &Config, db: &Db, now: Timestamp) -> serde_json::Value {
 }
 
 /// `held slot claude-0 (app): gh-1 needs_attention; held 26h 3m;
-/// auto-release in 2h` per row of [`held_json`], for `atr status`.
+/// auto-release in 2h` per row of [`held_json_cached`], for `atr status`.
 pub fn held_status_lines(v: &serde_json::Value) -> Vec<String> {
     let text = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap_or("-").to_string();
     v.as_array()
