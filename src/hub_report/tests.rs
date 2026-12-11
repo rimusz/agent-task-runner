@@ -1164,11 +1164,15 @@ github = "example/other-repo"
     let body = "NO-OP app-1: no file changes in the worktree";
     worker.db.set_task_result("app-1", body, "", None).unwrap();
     worker.db.set_status("app-1", "needs_attention").unwrap();
-    crate::notify::record_class(&worker.db, "app-1", body);
+    crate::notify::record_class(
+        &worker.db,
+        &worker.db.get_task("app-1").unwrap().unwrap(),
+        body,
+    );
     worker.db.set_status("app-2", "needs_attention").unwrap();
     crate::notify::record_class(
         &worker.db,
-        "app-2",
+        &worker.db.get_task("app-2").unwrap().unwrap(),
         "needs_attention app-2 (tests_modified)",
     );
     // `review`: the result keeps the model's text, the class is in the notify.
@@ -1177,10 +1181,18 @@ github = "example/other-repo"
         .set_task_result("app-3", "Summary of the change.", "", None)
         .unwrap();
     worker.db.set_status("app-3", "needs_attention").unwrap();
-    crate::notify::record_class(&worker.db, "app-3", "needs_attention app-3 (review)");
+    crate::notify::record_class(
+        &worker.db,
+        &worker.db.get_task("app-3").unwrap().unwrap(),
+        "needs_attention app-3 (review)",
+    );
     worker.db.set_task_result("app-4", body, "", None).unwrap();
     worker.db.set_status("app-4", "needs_attention").unwrap();
-    crate::notify::record_class(&worker.db, "app-4", body);
+    crate::notify::record_class(
+        &worker.db,
+        &worker.db.get_task("app-4").unwrap().unwrap(),
+        body,
+    );
     // What `notify_run` does for a task `left_to_hub` keeps quiet.
     hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
     hold_for_hub(
@@ -1628,7 +1640,11 @@ fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
         .unwrap();
     worker.db.set_task_result("app-1", body, "", None).unwrap();
     worker.db.set_status("app-1", "needs_attention").unwrap();
-    crate::notify::record_class(&worker.db, "app-1", body);
+    crate::notify::record_class(
+        &worker.db,
+        &worker.db.get_task("app-1").unwrap().unwrap(),
+        body,
+    );
     hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
 
     let hd = d.path().join("hub");
