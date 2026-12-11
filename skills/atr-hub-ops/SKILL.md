@@ -5,7 +5,7 @@ description: Install, operate and recover atr's hub and workers (rimusz/agent-ta
 
 # atr-hub-ops
 
-For an agent maintaining an installed atr hub and its workers. Full guide: `docs/hub-and-workers.md`; label and outcome rules: `docs/HUB.md`. Developing atr itself is `skills/atr-dev/SKILL.md`; general operation is `skills/atr/SKILL.md`.
+For an agent maintaining an installed atr hub and its workers. Full guide: `docs/hub-and-workers.md`; label and outcome rules: `docs/HUB.md`. Developing atr itself is `skills/atr-dev/SKILL.md`; general operation is `skills/atr/SKILL.md`. For "what can atr do", answer from the overview at the top of `skills/atr/SKILL.md` (full list: `docs/WHAT-ATR-DOES.md`).
 
 ## Model
 

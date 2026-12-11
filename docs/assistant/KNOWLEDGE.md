@@ -23,6 +23,11 @@ these files.
 
 ## atr in one page
 
+For "what can atr do for me", answer in plain words from the section
+"What atr can do (answer this first)" at the top of
+`knowledge/skills/atr/SKILL.md`: what is on by default and what needs a
+setting, then offer details.
+
 - atr is one Rust binary that runs as a service (`atr serve`) and drives the
   official agent CLIs (claude, grok, cursor, codex, gemini, agy, opencode) on
   subscription plans. Each `[[provider]]` is one CLI (plus model).

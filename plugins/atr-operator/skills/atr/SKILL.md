@@ -1,6 +1,6 @@
 ---
 name: atr
-description: Set up and operate atr (agent task runner) — init, providers, OpenCode/Chinese CLIs, Ollama/spark, Telegram, doctor, upgrade, troubleshooting.
+description: Say what atr (agent task runner) can do, and set up and operate it — init, providers, OpenCode/Chinese CLIs, Ollama/spark, Telegram, doctor, upgrade, troubleshooting.
 ---
 
 # atr
@@ -12,6 +12,18 @@ Kinds: `claude`, `grok`, `cursor`, `codex`, `agy`, `gemini` (legacy), `opencode`
 OpenCode covers Ollama and the Chinese providers (Kimi, Qwen, GLM, MiniMax, DeepSeek, MiMo) plus local spark. **Any model OpenCode supports works with atr by its `provider/model` id.** Presets are shortcuts only.
 
 Secrets live in `~/.config/atr/shadow.env` (mode 0600), never in config.
+
+## What atr can do (answer this first)
+
+When someone asks "what can atr do for me", start with this, in these plain words, then point to the details. Full list with every default: `docs/WHAT-ATR-DOES.md` in the atr repo.
+
+- **Run tasks:** queue work from the terminal (`atr add`), GitHub issues labelled `for:atr` (GitHub poller off until `github.enabled = true`), other agents over MCP, HTTP, chat or an inbox folder (off); get back a reply, a pull request, a comment, a branch or a patch. It splits big issues, falls back to the next provider when one hits its limit, retries hiccups, waits on `--after` tasks, and reuses the prompt cache. A bare `atr` is a terminal chat.
+- **Review and prove changes:** run your checks after each change and protect tests (`[verify]`, off), have the driver review the diff (`[review]`, off), check-only proof runs, Maestro proofs on iOS and Android, and two-tool pull request reviews with `atr:review` (hub, off).
+- **Spread work across machines:** a hub hands issue parts (lanes: coding, proof, research, review) to workers by free slots, load, capability and quota; drain and undrain a worker; workers can follow the hub's version (`[upgrade] follow_hub`, off). The hub is installed by `atr service install` but starts paused.
+- **Stay informed:** a read-only dashboard (`atr ui`), `atr status`, `atr usage` (tokens, cost, cache, plan limits), alerts to Telegram, Slack, a shell hook or Agent Tincan (all off until set up), and `/watch` for one message per problem (off).
+- **Control from chat:** Telegram and Slack commands (`/add`, `/code`, `/test`, `/status`, `/retry`, `/drain`, …) with Confirm before any change; a chat assistant, persona and memory are off by default.
+- **Keep it healthy:** `atr doctor`, self-heal and self-check (on), daily disk cleanup (on), `atr pause` / `atr resume`, `atr upgrade` / `atr rollback`, `atr reset`.
+- Optional, off by default: repo lessons, swarm awareness, shadow mode, keep-warm, shared config, local models; on per task: `--compare`, `atr triage`.
 
 ## Driver and models
 
