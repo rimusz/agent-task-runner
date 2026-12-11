@@ -1496,8 +1496,8 @@ fn the_hub_repeats_a_cancel_until_the_worker_acks_it_or_the_task_ends() {
 fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    s.db.upsert_task("app-q", "nixer-app", Some(7)).unwrap();
-    s.db.upsert_task("app-done", "nixer-app", Some(8)).unwrap();
+    s.db.upsert_task("app-q", "app-repo", Some(7)).unwrap();
+    s.db.upsert_task("app-done", "app-repo", Some(8)).unwrap();
     s.db.set_status("app-done", "done").unwrap();
     assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "queued");
 
