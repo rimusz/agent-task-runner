@@ -2339,3 +2339,74 @@ word_commands = true
     let outs = handle_envelope(&off, &slack_dm_envelope("U_OWNER", "D1", "/items"));
     assert!(outs[0].text.contains("items are off"), "{outs:?}");
 }
+
+/// Items (#402) driven by the assistant's reply in Slack with owners listed:
+/// the reply runs with no Slack user on the transport, so the owner check
+/// uses who wrote the session's latest message. The owner's DM drives its
+/// items; a guest's DM does not.
+#[test]
+fn slack_assistant_drives_items_as_the_session_speaker() {
+    let (shared, _dir) = shared_with(
+        r#"
+[telegram.items]
+enabled = true
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_ITEMS_BOT"
+allowed_user_ids = ["U_OWNER", "U_GUEST"]
+[telegram.agent]
+enabled = true
+name = "Atr"
+[[telegram.agent.owner]]
+name = "the owner"
+slack = "U_OWNER"
+"#,
+    );
+    let reply = |channel: &str, key: &str, text: &str| {
+        let run_id = shared.db.start_run(key, "grok", "").unwrap();
+        shared
+            .db
+            .insert_event(run_id, "assistant", &json!({ "text": text }).to_string())
+            .unwrap();
+        shared.db.finish_run(run_id, "success", Some(0)).unwrap();
+        crate::telegram::assistant_reply_for_slack(&shared, channel, key, run_id, "success")
+    };
+    let owner_key = crate::slack::assistant_task_key("D_OWNER", None);
+    shared.db.upsert_task(&owner_key, "/r", None).unwrap();
+    crate::tgagent::record_speaker(&shared, &owner_key, "slack:U_OWNER");
+    let outs = reply(
+        "D_OWNER",
+        &owner_key,
+        "I will track it.\nATR: /item new Ship the release | tag pushed",
+    );
+    assert!(
+        outs.iter().any(|o| o.text.contains("#1 Ship the release")),
+        "{outs:?}"
+    );
+    let it = shared.db.item_get(1).unwrap().unwrap();
+    assert_eq!(it.origin, "sl:D_OWNER");
+    let outs = reply("D_OWNER", &owner_key, "Here.\nATR: /items");
+    assert!(
+        outs.iter().any(|o| o.text.contains("Ship the release")),
+        "{outs:?}"
+    );
+
+    // A guest's DM: the same lines are refused, nothing is listed or made.
+    let guest_key = crate::slack::assistant_task_key("D_GUEST", None);
+    shared.db.upsert_task(&guest_key, "/r", None).unwrap();
+    crate::tgagent::record_speaker(&shared, &guest_key, "slack:U_GUEST");
+    let outs = reply(
+        "D_GUEST",
+        &guest_key,
+        "Sure.\nATR: /items\nATR: /item new Guest thing",
+    );
+    assert!(
+        outs.iter().all(|o| !o.text.contains("Ship the release")),
+        "{outs:?}"
+    );
+    assert!(
+        outs.iter().any(|o| o.text.contains("only an owner")),
+        "{outs:?}"
+    );
+    assert_eq!(shared.db.items_list(false, 10).unwrap().len(), 1);
+}

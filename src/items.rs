@@ -392,12 +392,8 @@ pub fn prompt_block(db: &crate::db::Db, origin: &str) -> String {
     if origin.is_empty() {
         return String::new();
     }
-    let rows: Vec<Item> = match db.items_list(true, 500) {
-        Ok(r) => r
-            .into_iter()
-            .filter(|it| it.origin == origin)
-            .take(10)
-            .collect(),
+    let rows = match db.items_open_from(origin, 10) {
+        Ok(r) => r,
         Err(e) => {
             tracing::warn!("items: open items not read for the chat: {e:#}");
             return String::new();

@@ -250,8 +250,11 @@ mod tests {
         cfg.telegram.enabled = true;
         cfg.telegram.items.enabled = true;
         let db = crate::db::Db::open(&cfg.state_db).unwrap();
-        db.execute_batch_for_test("CREATE TABLE items (x TEXT)")
-            .unwrap();
+        db.execute_batch_for_test(
+            "CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT);
+             CREATE TABLE item_comments (z TEXT)",
+        )
+        .unwrap();
         drop(db);
         let c = doctor_check(&cfg);
         assert_eq!(c.status, crate::doctor::Status::Warn, "{c:?}");

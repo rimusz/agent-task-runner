@@ -48,13 +48,7 @@ const ITEMS_TABLES: &str = r#"
 /// Only the write paths call it.
 fn ensure_items_tables(conn: &Connection) -> Result<()> {
     // All three, so a set left partial by an older build is completed.
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
-         AND name IN ('items', 'item_links', 'item_comments')",
-        [],
-        |r| r.get(0),
-    )?;
-    if n == 3 {
+    if items_table_count(conn)? == 3 {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
@@ -65,6 +59,23 @@ fn ensure_items_tables(conn: &Connection) -> Result<()> {
 
 /// True when the items tables exist (a read never creates them).
 fn items_tables_exist(conn: &Connection) -> Result<bool> {
+    Ok(items_table_count(conn)? == 3)
+}
+
+/// How many of the three items tables exist.
+fn items_table_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+         AND name IN ('items', 'item_links', 'item_comments')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The `items` table itself exists (a write to an item may go on; a set
+/// left partial is completed first). Reads use [`items_tables_exist`]: a
+/// partial set reads as empty and is never an error.
+fn items_table_present(conn: &Connection) -> Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items'",
         [],
@@ -180,13 +191,31 @@ impl Db {
         Ok(rows)
     }
 
+    /// The open items made from one chat or thread (`origin`), newest change
+    /// first, at most `limit`.
+    pub fn items_open_from(&self, origin: &str, limit: usize) -> Result<Vec<Item>> {
+        let conn = self.lock();
+        if !items_tables_exist(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items
+             WHERE origin = ?1 AND status NOT IN ('done', 'cancelled')
+             ORDER BY updated DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt
+            .query_map(params![origin, limit as i64], row_to_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Set the status. Leaving `needs you` clears the question and its
     /// options; done and cancelled stamp `closed_at`, any other status
     /// clears it. False when there is no such item.
     pub fn item_set_status(&self, id: i64, status: Status) -> Result<bool> {
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
         // A set left partial by an older build is completed first.
@@ -214,7 +243,7 @@ impl Db {
         let options = serde_json::to_string(&items::clean_options(options))?;
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
         // A set left partial by an older build is completed first.
@@ -235,7 +264,7 @@ impl Db {
         anyhow::ensure!(!reference.is_empty(), "a link needs a reference");
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
         // A set left partial by an older build is completed first.
@@ -308,7 +337,7 @@ impl Db {
         let author = items::clean(author, 40);
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(None);
         }
         // A set left partial by an older build is completed first.
@@ -372,7 +401,7 @@ impl Db {
         let now = now_rfc3339();
         let options = serde_json::to_string(options)?;
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
         // A set left partial by an older build is completed first.

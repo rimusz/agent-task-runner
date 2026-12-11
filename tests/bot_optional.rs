@@ -86,7 +86,11 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         cfg.telegram.items.enabled = true;
         // A broken items store: a table of that name with none of its columns.
         let conn = rusqlite::Connection::open(&cfg.state_db).unwrap();
-        conn.execute_batch("CREATE TABLE items (x TEXT)").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT);
+             CREATE TABLE item_comments (z TEXT)",
+        )
+        .unwrap();
         let features = atr::telegram::features::list(&cfg);
         assert!(
             features.iter().filter(|(_, on, _)| *on).count() >= 7,

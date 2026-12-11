@@ -1007,8 +1007,10 @@ The assistant and task events (while items are on):
   guest in another allowed chat does not see the owner's). The assistant may add `ATR: /item new <title> | <done means>`,
   `ATR: /item <n> note <text>` and `ATR: /needs_you <n> <question> |
   <option> | …` lines; it never closes an item (`/done` is not one it can
-  drive). A quick-reply answer is a note on the item, which the assistant
-  sees in its next turn.
+  drive). Those lines run as the person who wrote the session's latest
+  message: with owners listed, a guest's chat cannot drive them. A
+  quick-reply answer is a note on the item, which the assistant sees in its
+  next turn.
 - In the hub service the bot starts no tasks, so its items get no task
   events. A hub proof (`/test <repo> #<n>`) runs through GitHub labels and
   gets no item. The done question goes to the Telegram chat, not to a

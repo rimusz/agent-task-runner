@@ -46,6 +46,62 @@ pub(super) fn handle(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> O
     if super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(chat, OWNER_ONLY);
     }
+    run(shared, chat, name, args)
+}
+
+/// An items command from an `ATR:` line of the assistant's reply in the
+/// chat session `session_key`. The reply is delivered later, with no Slack
+/// user on the transport, so with owners listed the owner check uses who
+/// wrote the session's latest message (`assistant.speaker.<key>`): an
+/// owner's own chat drives its items, a guest's chat does not.
+pub(super) fn handle_for_session(
+    shared: &Shared,
+    chat: i64,
+    session_key: &str,
+    cmd: &str,
+) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    if !items::enabled(&cfg) {
+        return reply(chat, ITEMS_OFF);
+    }
+    let speaker = shared
+        .db
+        .meta_get(&crate::tgagent::speaker_key(session_key))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !speaker_is_owner(&cfg, &speaker) {
+        return reply(chat, OWNER_ONLY);
+    }
+    let text = strip_bot_mention(cmd);
+    let mut parts = text.split_whitespace();
+    let name = parts
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .replace('-', "_");
+    run(shared, chat, &name, &parts.collect::<Vec<_>>())
+}
+
+/// The owner rule of [`super::commands::owner_refusal`] for a recorded
+/// speaker (`telegram:<chat>` or `slack:<user>`): everyone passes unless
+/// the agent is on with owners listed.
+fn speaker_is_owner(cfg: &Config, speaker: &str) -> bool {
+    let owners = &cfg.telegram.agent.owners;
+    if !cfg.telegram.agent.enabled || owners.is_empty() {
+        return true;
+    }
+    if let Some(u) = speaker.strip_prefix("slack:") {
+        return !u.is_empty() && owners.iter().any(|o| o.slack == u);
+    }
+    if let Some(c) = speaker.strip_prefix("telegram:") {
+        let c: i64 = c.parse().unwrap_or(0);
+        return c != 0 && owners.iter().any(|o| o.telegram == c);
+    }
+    false
+}
+
+fn run(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> Outgoing {
     let out = match name {
         "items" => list(shared, chat, args),
         "item" => item(shared, chat, args),
