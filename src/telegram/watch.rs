@@ -567,7 +567,9 @@ fn auto_retry(shared: &Shared, cfg: &Config, target: &Target, task: &Task, outpu
 /// runner lock) or an issue-driven task (its issue thread is the record and
 /// another writer may own its branch).
 fn auto_retry_allowed(cfg: &Config, task: &Task) -> bool {
-    task.issue.is_none()
+    // Nor a strictly pinned task (a compare arm): its parent decides.
+    !task.pin_strict
+        && task.issue.is_none()
         && !task.source_kind.starts_with("github")
         && !crate::slots::is_proof_lane(cfg, task)
 }
@@ -1666,6 +1668,44 @@ cli = "/bin/sh"
             ("running", "claude", "claude-opus-5-5"),
             "nothing written"
         );
+    }
+
+    #[test]
+    fn a_strictly_pinned_task_is_not_switched_or_retried_by_itself() {
+        // A compare arm runs only on its pinned provider.
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+        let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
+        let t = failed_task(&shared, "demo-arm", "Could not resolve host: github.com");
+        shared
+            .db
+            .set_provider_session("demo-arm", Some("claude"), None)
+            .unwrap();
+        shared.db.set_pin_strict("demo-arm", true).unwrap();
+        let t = shared.db.get_task("demo-arm").unwrap().unwrap_or(t);
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            Outcome::Posted,
+            "no automatic retry for a strict pin"
+        );
+        let press = |data: &str| {
+            let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
+            super::super::handle_update(&shared, &cb).unwrap()
+        };
+        let card = press("sp:demo-arm");
+        let y = card[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let done = press(&y);
+        assert!(
+            done[0].text.contains("pinned to claude"),
+            "{}",
+            done[0].text
+        );
+        let t = shared.db.get_task("demo-arm").unwrap().unwrap();
+        assert_eq!(t.status, "failed");
+        assert_ne!(t.provider_hint, "grok", "the hint was not moved");
     }
 
     #[test]

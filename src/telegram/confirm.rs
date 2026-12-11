@@ -316,6 +316,12 @@ fn retry_on(shared: &Shared, key: &str, provider: &str) -> String {
     if before.status == "running" || in_flight {
         return format!("retry failed: task {key} is running; cancel it first");
     }
+    // A strictly pinned task (a compare arm) runs only on its pinned
+    // provider; a new hint would not move it, so say so instead.
+    if before.pin_strict {
+        let pinned = before.provider.as_deref().unwrap_or("its provider");
+        return format!("not switched: {key} is pinned to {pinned}; use Retry, or cancel it");
+    }
     if let Err(e) = shared.db.set_provider_hint(key, provider) {
         return format!("retry failed: {e:#}");
     }
