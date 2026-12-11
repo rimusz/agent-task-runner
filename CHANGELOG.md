@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Hub dashboard: a worker the hub has not reached yet whose read fails shows **Down** at once, not sometimes **Checking**. The page could stop waiting as soon as the failed read signalled it was done, but just before the read was marked ended, so the card still saw a first read in flight. The read is now marked ended before it signals.
 - Hub dashboard: a task that ended `needs_attention` no longer raises "Needs attention" or `N tasks asked for you in the last 24 hours` once it is handled. On each scheduled status poll the hub asks GitHub about the pull request (else the issue) of each worker task that ended `needs_attention` in the last 24 hours, for its own `[[repo]]` repos and at most once per 10 minutes each; one that was merged or closed since is not counted as stuck or as sent back, and its row stays in the **Failed** tab reading `needed you, pull request merged since: …` (or `sent back to <owner>, pull request merged since: …`). Only a task no owner has and whose pull request is still open says "asked for you"; one sent back to its owner keeps the `sent back to <owner> (N)` wording. The Failed and Done lists and their counts are unchanged. LOCKSTEP: none (no wire change).
 
 ## v0.1.84 (2026-12-11)
