@@ -255,8 +255,10 @@ dead or the owner task is already terminal or gone, and that same pass removes
 a stale directory so the next task is not blocked on the port. An empty
 `runner_lock_path` does nothing. A lock that lists a live run's CLI pid (or one
 of its children) is never reaped, even when `owner` is not a task key; look for
-`runner lock not reaped: a listed pid belongs to a live run` in the log and make
-the host script write `$ATR_TASK_KEY` as the lock owner.
+`runner lock held by an owner that is not a live task` once in the worker
+log. atr rewrites `owner` to the task key when a listed pid is that run.
+A foreign owner with a live pid that is not a run is reaped two hours after
+`started`. The hub sends one Telegram message for that state.
 
 **Two tasks checked out the same `.atr/wt/<provider>-<n>` folder.** Slots are
 owned by task id. A live task keeps its slot; the next task gets

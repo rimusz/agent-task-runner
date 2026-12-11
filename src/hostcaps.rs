@@ -15,6 +15,9 @@ pub struct RunnerLock {
     pub stale: bool,
     pub since: Option<String>,
     pub owner: Option<String>,
+    /// Held by a live pid whose `owner` is not a live or queued task.
+    /// The hub alerts once for this; the worker does not.
+    pub foreign: bool,
 }
 
 impl RunnerLock {
@@ -25,6 +28,7 @@ impl RunnerLock {
             "stale": self.stale,
             "since": self.since,
             "owner": self.owner,
+            "foreign": self.foreign,
         })
     }
 }
@@ -53,7 +57,12 @@ pub fn runner_lock_with(path: &Path, alive: &dyn Fn(i32) -> bool) -> RunnerLock 
     let read = |name: &str| -> Option<String> {
         std::fs::read_to_string(path.join(name))
             .ok()
-            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .take(crate::intake::MAX_TASK_KEY)
+                    .collect::<String>()
+            })
             .filter(|s| !s.is_empty())
     };
     out.owner = read("owner");
