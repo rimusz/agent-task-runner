@@ -364,6 +364,11 @@ impl Hub<'_> {
                 }
                 continue;
             }
+            if !w.proof {
+                // A coding-only worker (#466) has no lane labels to watch or
+                // create; its view already says `proof = false`.
+                continue;
+            }
             let gaps = [gap(&w.lane_label("ios")), gap(&w.lane_label("android"))];
             if matches!(v.avail, Avail::Blocked(_)) {
                 // Already out: only "watches neither lane" is said as well

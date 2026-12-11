@@ -191,7 +191,10 @@ takes no `ios` or `android` lane: not at the claim, even when it is the only
 free worker, and not as the target of a failed lane's move. It still takes
 coding, research and review as before. An omitted `capabilities` and
 `capabilities = []` keep meaning both platforms; `proof = false` with a
-capability, or an unknown capability, is a config error. `atr worker list`
+capability, or an unknown capability, is a config error. Such a worker needs
+no `atr:<name>:ios` or `atr:<name>:android` label, in its `[[repo]] label`
+or on GitHub: the hub does not look for them and `atr doctor` does not ask
+for them. `atr worker list`
 shows it as `coding-only`, the hub's `/status` (`hub_placement.workers[]`
 `proof`, `capabilities`) and `atr status` (`hub workers: … coding-only`) say
 the same, and its dashboard card reads "Can test: nothing, coding only".

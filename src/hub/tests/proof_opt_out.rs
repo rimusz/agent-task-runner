@@ -214,3 +214,82 @@ fn a_not_proven_lane_is_never_placed_again_in_its_cycle() {
     assert!(r.act.retries.lock().unwrap().is_empty());
     assert!(r.gh.labels(50).contains(&"atr:mhost:ios".to_string()));
 }
+
+/// What a live hub sees: the coding-only worker's `/status` lists its
+/// `[[repo]]` with only `atr:coder`, and GitHub has no `atr:coder:*` lane
+/// labels. Its wait reason stays the coding-only one, not a missing or
+/// unwatched lane label, and no proof lane is claimed or moved there.
+#[test]
+fn a_coding_only_worker_without_lane_labels_still_reads_coding_only() {
+    let r = rig3("proof = false");
+    *r.gh.repo_labels.lock().unwrap() = Some(
+        [
+            "atr:go",
+            "atr:code",
+            "atr:mhost",
+            "atr:mhost:ios",
+            "atr:mhost:android",
+            "atr:m1",
+            "atr:m1:ios",
+            "atr:m1:android",
+            "atr:coder",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    let mut coder = status(&[], vec![]);
+    coder["repos"] = json!([{"name": "app-repo", "enabled": true, "mode": "direct",
+                             "github": REPO, "label": "atr:coder"}]);
+    r.st.set("coder", Some(coder.clone()));
+    for (w, key) in [("mhost", "app-repo-1-ios"), ("m1", "app-repo-2-android")] {
+        r.st.set(w, Some(status(&[key], vec![task(key, 1, "running", "")])));
+    }
+    r.gh.issue(REPO, 60, &["atr:go"]);
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    assert!(r.lanes(60).is_empty());
+    let memo = r.memo.status_json();
+    let why = memo["waiting"][0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        why.contains(&format!("coder: {}", placement::PROOF_OFF)),
+        "{why}"
+    );
+    assert!(!why.contains("atr:coder:"), "{why}");
+    let coder_row = memo["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "coder")
+        .unwrap();
+    assert_eq!(coder_row["state"], "free", "{coder_row}");
+
+    // A proof claimed on the other two: the failed android lane does not
+    // move to `coder`, the only free worker.
+    for w in ["mhost", "m1"] {
+        r.st.set(w, Some(status(&[], vec![])));
+    }
+    r.gh.issue(REPO, 61, &["atr:go"]);
+    r.st.set("coder", None);
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    r.st.set("coder", Some(coder));
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("app-repo-61-android", 61, "failed", "failed")],
+        )),
+    );
+    r.st.set(
+        "mhost",
+        Some(status(
+            &["app-repo-61-ios"],
+            vec![task("app-repo-61-ios", 61, "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    let a = r
+        .lanes(61)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.state.as_str()), ("m1", "failed"));
+}

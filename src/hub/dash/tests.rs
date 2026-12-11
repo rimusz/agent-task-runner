@@ -3668,5 +3668,14 @@ fn a_coding_only_worker_card_says_it_takes_no_proof_lane() {
         "{}",
         c["details"]
     );
+    // Its live probe is not shown as "ready to test" beside that.
+    assert!(
+        !c["details"].to_string().contains("Ready to test right now"),
+        "{}",
+        c["details"]
+    );
     assert_eq!(card(&v, "m1")["capabilities"], "ios, android (both ready)");
+    assert!(card(&v, "m1")["details"]
+        .to_string()
+        .contains("Ready to test right now"));
 }

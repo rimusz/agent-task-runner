@@ -1391,6 +1391,7 @@ fn worker_card(
         )
     };
     let live_caps = st
+        .filter(|_| w.proof)
         .and_then(|v| v.get("capabilities"))
         .and_then(Value::as_object)
         .map(|o| {
