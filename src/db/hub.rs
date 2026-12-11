@@ -609,6 +609,27 @@ impl Db {
             .optional()?)
     }
 
+    /// Every note of one kind, any issue: (repo, issue, sig, at).
+    pub fn hub_notes_kind(&self, kind: &str) -> Result<Vec<(String, i64, String, String)>> {
+        let conn = self.lock();
+        let mut st = conn.prepare("SELECT repo, issue, sig, at FROM hub_notes WHERE kind = ?1")?;
+        let rows = st
+            .query_map(params![kind], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forget the notes of one kind written before `before` (RFC 3339).
+    pub fn hub_notes_prune(&self, kind: &str, before: &str) -> Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM hub_notes WHERE kind = ?1 AND at < ?2",
+            params![kind, before],
+        )?)
+    }
+
     /// Store the latest report of one worker. An empty `last_event` keeps the
     /// one already recorded (a plain heartbeat carries no task report).
     pub fn hub_record_heartbeat(&self, h: &HubHeartbeat) -> Result<()> {

@@ -1,5 +1,6 @@
-//! Chat `/drain`, `/undrain` and `/workers` when the chat bot and the hub
-//! run in different processes (the split hub + worker layout).
+//! Chat `/drain`, `/undrain`, `/workers`, `/hosts` and `/hub cycles|reassign|reset`
+//! when the chat bot and the hub run in different processes (the split hub +
+//! worker layout).
 //!
 //! The bot's process checks the owner allow-list as before, then POSTs the
 //! command to `<[hub_report] hub_url>/hub/command` with the key from
@@ -28,6 +29,22 @@ pub enum Command {
     Drain,
     Undrain,
     Workers,
+    /// The `/hosts` card (Telegram HTML), as the hub sees it.
+    Hosts,
+    /// `/hub cycles`.
+    Cycles,
+    /// `/hub reassign <repo> <issue>` (confirmed on the bot's side).
+    Reassign,
+    /// `/hub reset <repo> <issue>` (confirmed on the bot's side).
+    Reset,
+}
+
+impl Command {
+    /// Only reads: a failure changes nothing, and the bot may show its own
+    /// view instead.
+    pub fn read_only(self) -> bool {
+        matches!(self, Command::Workers | Command::Hosts | Command::Cycles)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +54,28 @@ pub struct Request {
     pub worker: String,
     #[serde(default)]
     pub cancel: bool,
+    /// `owner/repo` for reassign and reset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub issue: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+impl Request {
+    /// A command with no arguments (`/workers`, `/hosts`, `/hub cycles`).
+    pub fn bare(command: Command) -> Self {
+        Request {
+            command,
+            worker: String::new(),
+            cancel: false,
+            repo: String::new(),
+            issue: 0,
+        }
+    }
 }
 
 /// The key in a key file, trimmed. `None` when unreadable or empty.
@@ -64,17 +103,35 @@ pub fn forward_target(shared: &Shared) -> Option<String> {
 /// Bot side: send `req` to the hub at `hub_url` and return the text for the
 /// chat. Every failure says so, and whether anything changed.
 pub fn forward(cfg: &crate::config::Config, hub_url: &str, req: &Request) -> String {
+    send(cfg, hub_url, req).unwrap_or_else(|e| e)
+}
+
+/// Bot side: send `req` to the hub at `hub_url`. `Ok` is the hub's answer;
+/// `Err` is the line for the chat that says what went wrong and whether
+/// anything changed.
+pub fn send(
+    cfg: &crate::config::Config,
+    hub_url: &str,
+    req: &Request,
+) -> std::result::Result<String, String> {
     let Some(path) = cfg.hub_report.command_token_file.as_deref() else {
-        return format!(
-            "{} run on the hub, in another service. To send them from this chat, set [hub_report] command_token_file here and [hub] command_token_file on the hub to files with the same key. Nothing changed.",
-            what(req)
-        );
+        return Err(format!(
+            "{} run on the hub, in another service. To send them from this chat, set [hub_report] command_token_file here and [hub] command_token_file on the hub to files with the same key.{}",
+            what(req),
+            unchanged(req)
+        ));
     };
     let Some(key) = read_key(path) else {
-        return "cannot read the key in [hub_report] command_token_file (missing or empty file). Nothing changed.".into();
+        return Err(format!(
+            "cannot read the key in [hub_report] command_token_file (missing or empty file).{}",
+            unchanged(req)
+        ));
     };
     if !safe_url(hub_url) {
-        return "the key is only sent over https or to a hub on this host (http://127.0.0.1, localhost or [::1]); change [hub_report] hub_url. Nothing changed.".into();
+        return Err(format!(
+            "the key is only sent over https or to a hub on this host (http://127.0.0.1, localhost or [::1]); change [hub_report] hub_url.{}",
+            unchanged(req)
+        ));
     }
     let url = format!("{hub_url}{ROUTE}");
     let resp = ureq::AgentBuilder::new()
@@ -84,48 +141,98 @@ pub fn forward(cfg: &crate::config::Config, hub_url: &str, req: &Request) -> Str
         .post(&url)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(req);
-    let unchanged = if req.command == Command::Workers {
-        ""
-    } else {
-        " Nothing changed."
-    };
+    let unchanged = unchanged(req);
+    let check = check_hint(req);
     match resp {
         Ok(r) if r.status() == 200 => {
             let body: Value = r.into_json().unwrap_or(Value::Null);
             match body.get("text").and_then(Value::as_str) {
-                Some(t) => t.to_string(),
-                None => "the hub answered without a result; check /workers".into(),
+                Some(t) => Ok(t.to_string()),
+                None if req.command.read_only() => {
+                    Err("the hub answered without a result".into())
+                }
+                None => Err(format!("the hub answered without a result; check {check}")),
             }
         }
-        Ok(r) => format!(
-            "the hub answered HTTP {}; check /workers before trying again",
+        Ok(r) if req.command.read_only() => Err(format!("the hub answered HTTP {}", r.status())),
+        Ok(r) => Err(format!(
+            "the hub answered HTTP {}; check {check} before trying again",
             r.status()
-        ),
+        )),
         Err(ureq::Error::Status(code, r)) => {
             let body: Value = r.into_json().unwrap_or(Value::Null);
             let why = body.get("error").and_then(Value::as_str).unwrap_or("");
-            match code {
+            Err(match code {
+                // A hub from before this command: serde names the variant.
+                400 if why.contains("unknown variant") => format!(
+                    "the hub at {hub_url} is an older atr that does not take {} from chat. Upgrade the hub.{unchanged}",
+                    what(req)
+                ),
                 // Refused before anything was applied.
                 400 => format!("the hub refused it ({why}).{unchanged}"),
                 401 => format!("the hub refused the key: [hub_report] command_token_file here must hold the same key as [hub] command_token_file on the hub.{unchanged}"),
-                404 => format!("the hub at {hub_url} has no {ROUTE} (an older atr). Upgrade the hub, or run `atr worker drain` / `atr worker undrain` on it.{unchanged}"),
+                404 => format!(
+                    "the hub at {hub_url} has no {ROUTE} (an older atr). {}{unchanged}",
+                    older_hint(req)
+                ),
                 503 => format!("the hub does not take chat commands: {why}.{unchanged}"),
                 409 => format!("{hub_url} is not a hub: {why}.{unchanged}"),
+                _ if req.command.read_only() => format!("the hub answered HTTP {code} {why}"),
                 // A 500 may come after the config was written.
-                _ => format!("the hub answered HTTP {code} {why}; it may or may not have applied it, check /workers"),
-            }
+                _ => format!("the hub answered HTTP {code} {why}; it may or may not have applied it, check {check}"),
+            })
         }
-        Err(ureq::Error::Transport(t)) => match t.kind() {
+        Err(ureq::Error::Transport(t)) => Err(match t.kind() {
             ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
                 format!("hub not reachable at {hub_url} ({t}).{unchanged}")
             }
-            _ if req.command == Command::Workers => {
+            _ if req.command.read_only() => {
                 format!("no answer from the hub at {hub_url} ({t})")
             }
             _ => format!(
-                "no answer from the hub at {hub_url} ({t}); it may or may not have applied it, check /workers"
+                "no answer from the hub at {hub_url} ({t}); it may or may not have applied it, check {check}"
             ),
-        },
+        }),
+    }
+}
+
+/// " Nothing changed." for a command that changes something; reads say
+/// nothing.
+fn unchanged(req: &Request) -> &'static str {
+    if req.command.read_only() {
+        ""
+    } else {
+        " Nothing changed."
+    }
+}
+
+/// Where to look when the outcome of a change is not known.
+fn check_hint(req: &Request) -> &'static str {
+    match req.command {
+        Command::Reassign | Command::Reset => "/hub cycles",
+        _ => "/workers",
+    }
+}
+
+fn older_hint(req: &Request) -> &'static str {
+    match req.command {
+        Command::Drain | Command::Undrain => {
+            "Upgrade the hub, or run `atr worker drain` / `atr worker undrain` on it."
+        }
+        Command::Workers => "Upgrade the hub, or run `atr worker list` on it.",
+        Command::Cycles => "Upgrade the hub, or run `atr hub cycles` on it.",
+        _ => "Upgrade the hub.",
+    }
+}
+
+/// The hub as this host knows it, for replies that would otherwise say
+/// "this host is not a hub" on a host that reports to one.
+pub fn not_hub_here(cfg: &crate::config::Config) -> String {
+    let url = cfg.hub_report.hub_url.trim();
+    if url.is_empty() {
+        "this host is not a hub".into()
+    } else {
+        format!("this process does not run the hub; it reports to the hub at {url}")
     }
 }
 
@@ -153,7 +260,10 @@ pub fn safe_url(hub_url: &str) -> bool {
 fn what(req: &Request) -> &'static str {
     match req.command {
         Command::Workers => "/workers",
-        _ => "drain and undrain",
+        Command::Drain | Command::Undrain => "drain and undrain",
+        Command::Hosts => "/hosts",
+        Command::Cycles => "/hub cycles",
+        Command::Reassign | Command::Reset => "/hub reassign and /hub reset",
     }
 }
 
@@ -197,6 +307,28 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     };
     let text = match req.command {
         Command::Workers => workers_text(shared),
+        Command::Hosts => crate::tgagent::hosts_html(shared),
+        Command::Cycles => cycles_text(shared),
+        Command::Reassign | Command::Reset => {
+            let Some(repo) = repo_slug(&req.repo) else {
+                return err(400, "bad repo (owner/repo)");
+            };
+            if req.issue <= 0 {
+                return err(400, "bad issue number");
+            }
+            let reassign = req.command == Command::Reassign;
+            tracing::info!(
+                repo,
+                issue = req.issue,
+                reassign,
+                "hub command from a chat bot"
+            );
+            if reassign {
+                reassign_text(shared, repo, req.issue)
+            } else {
+                reset_text(shared, repo, req.issue, "chat /hub reset")
+            }
+        }
         Command::Drain | Command::Undrain => {
             let name = req.worker.trim();
             if !crate::config::valid_repo_name(name) {
@@ -218,11 +350,77 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     }
 }
 
+/// `owner/repo` with both parts plain GitHub names.
+fn repo_slug(s: &str) -> Option<&str> {
+    let s = s.trim();
+    let (owner, name) = s.split_once('/')?;
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (part(owner) && part(name)).then_some(s)
+}
+
+/// `/hub cycles`: lanes the hub is following (not finished) with state and age.
+pub fn cycles_text(shared: &Shared) -> String {
+    let lanes = match shared.db.hub_all_lanes() {
+        Err(e) => return format!("failed: {e:#}"),
+        Ok(l) => l,
+    };
+    if lanes.is_empty() {
+        return "no hub cycles recorded".into();
+    }
+    let mut out = String::from("hub cycles (repo#issue lane → worker: state)\n");
+    for l in lanes.iter().rev().take(25) {
+        out.push_str(&format!(
+            "{}#{} {} → {}: {}{}{}\n",
+            l.repo,
+            l.issue,
+            if l.lane.is_empty() { "whole" } else { &l.lane },
+            l.worker,
+            l.state,
+            if l.tries > 0 { " (moved/retried)" } else { "" },
+            if l.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", l.detail)
+            },
+        ));
+    }
+    out
+}
+
+/// `/hub reassign`: mark the issue's assigned lanes to move on the next poll.
+pub fn reassign_text(shared: &Shared, repo: &str, issue: i64) -> String {
+    match shared.db.hub_request_reassign(repo, issue) {
+        Ok(0) => format!("{repo}#{issue}: no assigned lane to move"),
+        Ok(n) => format!("{repo}#{issue}: {n} lane(s) will move on the next hub poll"),
+        Err(e) => format!("failed: {e:#}"),
+    }
+}
+
+/// `/hub reset`: drop the hub's rows for the issue (labels stay).
+pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
+    match shared.db.hub_reset_issue(repo, issue) {
+        Ok(n) => {
+            if n > 0 {
+                let _ = shared
+                    .db
+                    .hub_record_event(repo, issue, "", "cycle_reset", source);
+            }
+            format!("{repo}#{issue}: dropped {n} hub row(s)")
+        }
+        Err(e) => format!("failed: {e:#}"),
+    }
+}
+
 /// The `atr worker list` view with a live `/status` check, for `/workers`.
 pub fn workers_text(shared: &Shared) -> String {
     let cfg = shared.config.read().unwrap().clone();
     if cfg.workers.is_empty() && !cfg.hub.enabled {
-        return "this host is not a hub (no [hub] enabled, no [[worker]])".into();
+        return format!("{} (no [hub] enabled, no [[worker]])", not_hub_here(&cfg));
     }
     let local = shared.status_json();
     let rows = crate::worker_cmd::list_with_heartbeats(

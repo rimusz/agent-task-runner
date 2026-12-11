@@ -54,7 +54,7 @@ fn gate(cfg: &Config, repo: &str, label: &str) -> Result<RepoEntry, String> {
         return Err("issue labels are off (telegram.agent.allow_issue_labels)".into());
     }
     if !cfg.hub.enabled {
-        return Err("this host is not a hub".into());
+        return Err(crate::hub_command::not_hub_here(cfg));
     }
     let Some(entry) = hub_repo(cfg, repo) else {
         return Err(format!("{repo} is not a hub repo"));

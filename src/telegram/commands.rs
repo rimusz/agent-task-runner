@@ -721,7 +721,7 @@ pub(super) fn hosts_outgoing(shared: &Shared, chat: i64, edit: Option<i64>) -> O
         chat_id: chat,
         text: format!(
             "{HTML_MARK}{}",
-            sanitize_full(&crate::tgagent::hosts_html(shared), &[])
+            sanitize_full(&super::hub_cmds::hosts_html(shared), &[])
         ),
         markup: Some(json!({"inline_keyboard": [[
             {"text": "↻ Refresh", "callback_data": "ho:refresh"},
@@ -1846,9 +1846,9 @@ pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             let hint = "\nFor a local check-only run send /test <repo> <prompt>.";
             if !cfg.hub.enabled || !cfg.telegram.agent.allow_issue_labels {
                 let why = if !cfg.hub.enabled {
-                    "this host is not a hub"
+                    crate::hub_command::not_hub_here(&cfg)
                 } else {
-                    "issue labels are off (telegram.agent.allow_issue_labels)"
+                    "issue labels are off (telegram.agent.allow_issue_labels)".into()
                 };
                 return plain(chat, format!("cannot trigger a hub proof: {why}.{hint}"));
             }
