@@ -21,6 +21,26 @@ pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
         .filter(|t| *t > 0)
 }
 
+/// With `[slack] word_commands`, a command word in a DM or mention runs that
+/// command, like the slash form: "dashboard" is `/dashboard`. Only `drain`
+/// and `undrain` take arguments this way ("drain macbook --cancel"); any
+/// other word followed by more text stays chat. The command word matches in
+/// any case ("Drain" is `/drain`); arguments keep theirs.
+pub(super) fn slack_word_command(words_on: bool, text: &str) -> Option<String> {
+    if !words_on || text.starts_with('/') {
+        return None;
+    }
+    let (first, rest) = match text.find(char::is_whitespace) {
+        Some(i) => (&text[..i], &text[i..]),
+        None => (text, ""),
+    };
+    let cmd = super::command_table::lookup(first)?;
+    if !rest.trim().is_empty() && !matches!(cmd.name, "drain" | "undrain") {
+        return None;
+    }
+    Some(format!("/{}{}", first.to_ascii_lowercase(), rest))
+}
+
 /// Handle one Slack DM message through the shared Telegram/agent core.
 pub(crate) fn handle_slack_message(
     shared: &Shared,
@@ -34,17 +54,11 @@ pub(crate) fn handle_slack_message(
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    // A plain command word in a DM or mention ("dashboard", "status") runs
+    // A command word in a DM or mention ("dashboard", "drain macbook") runs
     // that command, like `/dashboard` (one command table).
-    let word_cmd;
     let words_on = shared.config.read().unwrap().slack.word_commands;
-    let text = match super::command_table::lookup(text) {
-        Some(_) if words_on && !text.starts_with('/') && !text.contains(char::is_whitespace) => {
-            word_cmd = format!("/{}", text.to_ascii_lowercase());
-            word_cmd.as_str()
-        }
-        _ => text,
-    };
+    let word_cmd = slack_word_command(words_on, text);
+    let text = word_cmd.as_deref().unwrap_or(text);
     Ok(with_transport(
         Transport::Slack {
             channel: channel.to_string(),
@@ -613,6 +627,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             )
         }
         "/workers" => super::hub_cmds::workers(shared, chat),
+        "/drain" => super::hub_cmds::drain_word(shared, chat, true, &mut parts),
+        "/undrain" => super::hub_cmds::drain_word(shared, chat, false, &mut parts),
         "/worker" => super::hub_cmds::handle_worker(shared, chat, &mut parts),
         "/hub" if parts.clone().next().is_some() => {
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
@@ -1241,7 +1257,7 @@ const HELP_CARD: &str = "\
 📊 <b>Ops</b>
 • /status — last 24 hours · /tasks — task list · /dashboard — dashboard link
 • /usage [24h|7d|30d|from to] — quotas &amp; spend · /hosts — hub &amp; workers
-• /workers · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
+• /workers · /drain &lt;worker&gt; [--cancel] · /undrain &lt;worker&gt; · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
 • /doctor — health checks · /diag &lt;command&gt; — read-only atr output";
 

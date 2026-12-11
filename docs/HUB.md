@@ -176,7 +176,11 @@ The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
 if the host got busy between assignment and start, instead of overloading it.
 `daytime_only` + `window` is the per-worker active time window (for example a
-laptop that only works 09:00-18:00).
+laptop that only works 11:00-19:00). `timezone` is the IANA zone that window
+is read in; empty uses the hub's `display_timezone`. `weekends = false`
+takes no new lanes on Saturday or Sunday in UTC. Neither rule clears an
+operator hold (`hold`, set by `atr worker drain` and by `/drain`). Only
+`atr worker undrain` or `/undrain` clears that hold.
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
@@ -188,7 +192,7 @@ altogether says its state; a worker that is up says what it lacks.
 
 | Reason | What it means |
 |---|---|
-| `disabled`, `draining`, `outside its daytime window`, `unreachable`, `GitHub auth failing`, `GitHub intake off`, `intake paused`, `runner lock held`, `host gate (load or memory)` | The worker's state. It takes nothing for now. |
+| `disabled`, `draining`, `outside its daytime window`, `weekend off`, `unreachable`, `GitHub auth failing`, `GitHub intake off`, `intake paused`, `runner lock held`, `host gate (load or memory)` | The worker's state. It takes nothing for now. `draining` is also an operator hold. `weekend off` is Saturday and Sunday in UTC. |
 | `projected load 1.10/core > 0.85`, `projected memory … MiB < … MiB`, `heavy runs full (2/2)` | Adding this task would put it over a limit ([Compute-aware placement](#compute-aware-placement)). |
 | `busy (coding)` | It runs or holds a coding task. Said for a coding issue only: a proof lane and research still go to a worker that codes. |
 | `busy (proof lane)` | It runs or holds a proof lane. Said for coding and proof issues; research runs beside it. |

@@ -230,9 +230,15 @@ pub fn remove(config_path: &Path, name: &str) -> Result<String> {
     ))
 }
 
-/// `atr worker drain|undrain`: set `drain` on a worker. A drained worker gets
-/// no new lanes; its in-flight lanes are still followed to the end.
+/// `atr worker drain|undrain`: set `drain` and `hold` on a worker.
+///
+/// `hold` is the operator hold. A `daytime_only` window or `weekends = false`
+/// does not clear it; only undrain does. `drain` stays in step so a config
+/// that only reads `drain` still sees the worker as drained.
 pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> {
+    let cfg = crate::config::load_config(config_path)?;
+    let worker = crate::hub_config::find_worker(&cfg.workers, name)?;
+    let canonical = worker.name.clone();
     let mut doc = read_doc(config_path)?;
     let arr = doc
         .get_mut("worker")
@@ -240,12 +246,14 @@ pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> 
         .ok_or_else(|| anyhow::anyhow!("unknown worker {name}"))?;
     let t = arr
         .iter_mut()
-        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(canonical.as_str()))
         .ok_or_else(|| anyhow::anyhow!("unknown worker {name}"))?;
     if drain {
         t["drain"] = toml_edit::value(true);
+        t["hold"] = toml_edit::value(true);
     } else {
         t.remove("drain");
+        t.remove("hold");
     }
     let text = doc.to_string();
     crate::config::parse_config_toml(&text).context("config would be invalid after this edit")?;
@@ -253,10 +261,15 @@ pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> 
     std::fs::write(config_path, text)
         .with_context(|| format!("write {}", config_path.display()))?;
     sighup(config_path);
-    Ok(if drain {
-        format!("draining {name}: no new lanes; in-flight lanes finish. Upgrade it, then `atr worker undrain --name {name}`\n")
+    let shown = if canonical == name.trim() {
+        canonical.clone()
     } else {
-        format!("{name} takes new lanes again\n")
+        format!("{canonical} (from {})", name.trim())
+    };
+    Ok(if drain {
+        format!("draining {shown}: no new lanes; in-flight lanes finish. This hold stays until `atr worker undrain --name {canonical}`\n")
+    } else {
+        format!("{shown} takes new lanes again\n")
     })
 }
 
@@ -268,7 +281,9 @@ pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value 
         "label": w.label,
         "local": w.local,
         "enabled": w.enabled,
-        "drain": w.drain,
+        "drain": w.drain || w.hold,
+        "hold": w.hold,
+        "aliases": w.aliases,
         "status_url": w.status_url,
         "capabilities": w.capabilities,
         "daytime_only": w.daytime_only,
@@ -457,7 +472,26 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
     for r in rows {
         let g = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
         let b = |k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-        let drain = if b("drain") { " [draining]" } else { "" };
+        // `drain` is `drain || hold`; a hold stays until an undrain.
+        let drain = if b("hold") {
+            " [draining, hold]"
+        } else if b("drain") {
+            " [draining]"
+        } else {
+            ""
+        };
+        let aliases = r
+            .get("aliases")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" aliases: {s}"))
+            .unwrap_or_default();
         let state = if !b("enabled") {
             "disabled".to_string()
         } else if r.get("reachable").and_then(|v| v.as_bool()) == Some(true) {
@@ -524,7 +558,7 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
             _ => String::new(),
         };
         out.push_str(&format!(
-            "{:<10} {:<12} {} {}{day} [{state}]{drain}{slots}{shared}{beat}\n",
+            "{:<10} {:<12} {} {}{day} [{state}]{drain}{aliases}{slots}{shared}{beat}\n",
             g("name"),
             g("label"),
             if b("local") { "local " } else { "remote" },
@@ -560,6 +594,30 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
     out
 }
 
+/// After an undrain (`atr worker undrain`, `/worker undrain`, `/undrain`):
+/// drop what a `/drain <worker> --cancel` left on the hub, the move mark on
+/// that worker's lanes and the cancels not yet sent to it, so the worker
+/// takes its lanes back. A run it already stopped stays stopped. Returns
+/// lines for the reply; empty when there was nothing to drop.
+pub fn undrain_cleanup(cfg: &Config, db: &crate::db::Db, name: &str) -> String {
+    let Ok(w) = crate::hub_config::find_worker(&cfg.workers, name) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    match db.hub_clear_reassign_worker(&w.name) {
+        Ok(0) => {}
+        Ok(n) => out.push_str(&format!("{n} lane(s) no longer waiting to move\n")),
+        Err(e) => out.push_str(&format!("clear reassign: {e:#}\n")),
+    }
+    let dropped = crate::hub_report::clear_worker_cancels(db, &w.name);
+    if dropped > 0 {
+        out.push_str(&format!(
+            "{dropped} queued cancel(s) dropped; a run the worker already stopped stays stopped\n"
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +637,89 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("drain"), "{text}");
         assert!(set_drain(&p, "nope", true).is_err());
+    }
+
+    /// `atr worker undrain` on the hub drops what `/drain --cancel` left:
+    /// the move mark and the unsent cancels. A `/hub reassign` mark stays.
+    #[test]
+    fn undrain_cleanup_drops_the_cancel_mark_and_queued_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            "{BASE}\n[[worker]]\nname = \"m1\"\naliases = [\"macbook\"]\nstatus_url = \"https://m1.example.ts.net/status\"\n"
+        ))
+        .unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let lane = |issue: i64| crate::db::HubLane {
+            repo: "acme/app".into(),
+            issue,
+            intake: "atr:code".into(),
+            kind: "coding".into(),
+            worker: "m1".into(),
+            label: "atr:m1".into(),
+            state: "assigned".into(),
+            ..crate::db::HubLane::default()
+        };
+        for i in [1, 2] {
+            db.hub_replace_issue("acme/app", i, &[lane(i)]).unwrap();
+        }
+        assert_eq!(db.hub_mark_reassign_worker("m1").unwrap(), 2);
+        db.hub_request_reassign("acme/app", 2).unwrap();
+        crate::hub_report::queue_worker_cancels(&db, "m1", &["atr-1".into()]);
+        let out = undrain_cleanup(&cfg, &db, "macbook");
+        assert!(out.contains("1 lane(s) no longer waiting"), "{out}");
+        assert!(out.contains("1 queued cancel(s) dropped"), "{out}");
+        let detail = |i: i64| db.hub_lanes_for("acme/app", i).unwrap().remove(0).detail;
+        assert_eq!(detail(1), "");
+        assert_eq!(detail(2), crate::db::HUB_REASSIGN_MARK);
+        assert!(crate::hub_report::pending_worker_cancels(&db, "m1").is_empty());
+        assert_eq!(undrain_cleanup(&cfg, &db, "m1"), "", "nothing left");
+        assert_eq!(undrain_cleanup(&cfg, &db, "nope"), "");
+    }
+
+    #[test]
+    fn list_text_says_hold_apart_from_a_plain_drain() {
+        let cfg = crate::config::parse_config_toml(BASE).unwrap();
+        let row = |name: &str, drain: bool, hold: bool| serde_json::json!({"name": name, "enabled": true, "drain": drain, "hold": hold});
+        let text = list_text(
+            &cfg,
+            &[
+                row("a", true, true),
+                row("b", true, false),
+                row("c", false, false),
+            ],
+        );
+        let line = |n: &str| {
+            text.lines()
+                .find(|l| l.contains(&format!("{n} ")) || l.ends_with(n))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(line("a").contains("[draining, hold]"), "{text}");
+        assert!(
+            line("b").contains("[draining]") && !line("b").contains("hold"),
+            "{text}"
+        );
+        assert!(!line("c").contains("draining"), "{text}");
+    }
+
+    #[test]
+    fn drain_by_alias_sets_hold_and_undrain_clears_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            format!("{BASE}\n[[worker]]\nname = \"m1\"\naliases = [\"macbook\"]\nstatus_url = \"https://m1.example.ts.net/status\"\n"),
+        )
+        .unwrap();
+        let msg = set_drain(&p, "macbook", true).unwrap();
+        assert!(msg.contains("m1"), "{msg}");
+        let cfg = crate::config::load_config(&p).unwrap();
+        let w = cfg.workers.iter().find(|w| w.name == "m1").unwrap();
+        assert!(w.drain && w.hold);
+        set_drain(&p, "m1", false).unwrap();
+        let cfg = crate::config::load_config(&p).unwrap();
+        let w = cfg.workers.iter().find(|w| w.name == "m1").unwrap();
+        assert!(!w.drain && !w.hold);
     }
 
     const BASE: &str = r#"# my config

@@ -952,7 +952,7 @@ allowed_user_ids = []                   # Slack user IDs allowed to DM atr assis
 events = []                             # empty = all standard task events except opt-in cache_miss; same names & filter as [telegram] events
 prefix = "atr:"                         # prefix on Slack alerts
 daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
-word_commands = false                   # true: a single command word in a DM or mention ("dashboard") runs that command
+word_commands = false                   # true: a command word in a DM or mention ("dashboard", "drain macbook") runs that command
 
 [slack.alerts]
 channel = ""                            # Slack channel ID (e.g. "C01234567") for atr alerts
@@ -1830,10 +1830,14 @@ label = "atr:mhost"            # default atr:<name>; starts with atr:, no lane s
 local = true                  # this process; at most one local worker (a hub-only service has none)
 capabilities = ["ios", "android"]   # default both
 daytime_only = false
-window = ""                   # HH:MM-HH:MM in the display timezone; default 08:00-20:00 when daytime_only
+window = ""                   # HH:MM-HH:MM; default 08:00-20:00 when daytime_only. Zone is `timezone`, else the display timezone
+timezone = ""                 # IANA zone for `window`; empty = display_timezone
+weekends = true               # false = no new lanes on Saturday and Sunday (UTC)
+aliases = []                  # extra names for /drain, /undrain and `atr worker drain --name`
 runner_lock = false           # treat the worker's /status runner_lock.held as busy
 enabled = true
-drain = false                 # true = no new lanes, in-flight lanes finish (atr worker drain)
+drain = false                 # true = no new lanes, in-flight lanes finish
+hold = false                  # operator hold from drain; a window or weekend rule does not clear it
 
 [[worker]]
 name = "m1"

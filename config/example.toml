@@ -311,10 +311,14 @@ bind = "127.0.0.1"
 # local = false                   # true only when hub and worker are one process (--role both)
 # capabilities = ["ios", "android"]
 # daytime_only = false            # true: gets work only inside `window`
-# window = ""                     # "HH:MM-HH:MM" in the display timezone; default 08:00-20:00
+# window = ""                     # "HH:MM-HH:MM"; default 08:00-20:00. Zone is `timezone`, or the display timezone
+# timezone = ""                   # IANA zone for `window` (empty = display_timezone)
+# weekends = true                 # false: no new lanes on Saturday or Sunday (UTC)
+# aliases = []                    # other names for drain and undrain, such as "macbook"
 # runner_lock = false             # true: busy while that host's runner lock is held
 # enabled = true
 # drain = false                   # true: no new work, running work finishes (atr worker drain)
+# hold = false                    # operator hold; a window or weekend rule does not clear it
 #
 # [[worker]]
 # name = "m1"

@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::github_auth::redact_secrets;
-use crate::hub::{view_for, Avail};
+use crate::hub::{view_for_at, Avail};
 use crate::tgagent::memory;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
@@ -38,11 +38,11 @@ pub fn note_worker_poll(cfg: &Config, statuses: &HashMap<String, Option<Value>>)
         return;
     }
     let _ops = CACHE_OPS.lock().unwrap();
-    let hm = cfg.display_timezone.now_local_hm();
+    let now = Timestamp::now();
     let mut workers = Vec::new();
     for w in cfg.workers.iter().filter(|w| w.enabled) {
         let st = statuses.get(&w.name).and_then(|s| s.as_ref());
-        let view = view_for(w, st, &[], hm);
+        let view = view_for_at(w, st, &[], w.zone_hm(now, &cfg.display_timezone), Some(now));
         let (healthy, why) = match &view.avail {
             Avail::Blocked(why) => (false, why.clone()),
             _ => (true, String::new()),

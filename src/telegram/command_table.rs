@@ -175,6 +175,20 @@ pub const TABLE: &[Cmd] = &[
         Control,
     ),
     c(
+        "drain",
+        &[],
+        "<worker> [--cancel]",
+        "Hold a hub worker (hub)",
+        Control,
+    ),
+    c(
+        "undrain",
+        &[],
+        "<worker>",
+        "Release a hub worker (hub)",
+        Control,
+    ),
+    c(
         "worker",
         &[],
         "add|drain|undrain|remove …",
