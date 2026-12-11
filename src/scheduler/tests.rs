@@ -3694,6 +3694,14 @@ fn status_held_slots_come_from_a_short_lived_cache() {
     shared.held_slots.clear();
     assert!(rows(&shared).is_empty());
 
+    // The fingerprint is stable, and an outcome-only change moves it.
+    let run = shared.db.start_run("gh-1", "claude", "m").unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let print = shared.db.pool_hold_fingerprint().unwrap();
+    assert_eq!(shared.db.pool_hold_fingerprint().unwrap(), print);
+    shared.db.set_run_outcome(run, "checked").unwrap();
+    assert_ne!(shared.db.pool_hold_fingerprint().unwrap(), print);
+
     // `atr slots release` forgets the kept list.
     let dir = tempfile::tempdir().unwrap();
     let (shared, _repo, _wt) = held_slot_fixture(dir.path(), "", "needs_attention");

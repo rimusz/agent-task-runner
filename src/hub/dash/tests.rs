@@ -3329,6 +3329,36 @@ fn a_slow_answer_or_a_long_read_is_a_hint_not_down() {
     assert_eq!(m1["word"], "Checking");
     assert_eq!(m1["level"], "muted");
     assert!(v["overall"]["problems"].as_array().unwrap().is_empty());
+    // Not counted as up until it answers.
+    assert!(
+        v["overall"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("1 of 2 machines up"),
+        "{}",
+        v["overall"]
+    );
+
+    // Every machine still on its first read: not "Down" either.
+    let checking = || Snap {
+        reading_since: Some(now()),
+        ..Snap::default()
+    };
+    let v = Fix::new("")
+        .snap("mhost", checking())
+        .snap("m1", checking())
+        .build();
+    assert_ne!(v["overall"]["headline"], "Down", "{}", v["overall"]);
+    assert_ne!(v["overall"]["level"], "down", "{}", v["overall"]);
+    assert!(
+        v["overall"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("0 of 2 machines up"),
+        "{}",
+        v["overall"]
+    );
+    assert!(v["overall"]["problems"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -3338,7 +3368,14 @@ fn begin_lets_one_read_of_a_worker_run_at_a_time() {
     assert!(!c.begin("m1", now() + jiff::SignedDuration::from_secs(3)));
     // A read that never ended does not block reads for ever.
     assert!(c.begin("m1", now() + jiff::SignedDuration::from_secs(60)));
+    let newer = now() + jiff::SignedDuration::from_secs(60);
+    // A hub poll that ends meanwhile leaves the page's read marked.
     c.note("m1", Ok(&json!({"version": "1"})), now());
+    assert_eq!(c.snapshot()["m1"].reading_since, Some(newer));
+    // The old read that outlived its window does not clear the newer mark.
+    c.end("m1", now());
+    assert_eq!(c.snapshot()["m1"].reading_since, Some(newer));
+    c.end("m1", newer);
     assert!(c.snapshot()["m1"].reading_since.is_none());
     assert!(c.begin("m1", now()));
     assert!(c.begin("m2", now()));
