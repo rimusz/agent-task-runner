@@ -340,6 +340,7 @@ pub fn fetch_worker(
     w: &WorkerEntry,
     timeout: Duration,
 ) -> Result<Value> {
+    let started = std::time::Instant::now();
     let res = if w.local {
         Ok(shared.status_json())
     } else {
@@ -349,10 +350,11 @@ pub fn fetch_worker(
         got
     };
     let noted = res.as_ref().map_err(|e| format!("{e:#}"));
-    shared.hub_view.note(
+    shared.hub_view.record(
         &w.name,
         noted.as_ref().map(|v| *v).map_err(String::as_str),
         jiff::Timestamp::now(),
+        Some(started.elapsed()),
     );
     if let Ok(st) = &res {
         let cfg = crate::util::read_or_recover(&shared.config).clone();

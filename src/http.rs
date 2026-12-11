@@ -334,6 +334,8 @@ async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
 async fn status(State(shared): State<Arc<Shared>>) -> Response {
     // Keeps `plan_usage` fresh for a hub that reads this; never waits for it.
     crate::plan_usage::refresh_in_background(shared.clone());
+    // Held pool slots need `git` per parked tree: read off the request path.
+    crate::poolslots::refresh_held_in_background(shared.clone());
     // Blocking DB/host work runs on the blocking pool, not the async workers.
     let built = tokio::task::spawn_blocking(move || {
         let raw = shared.status_json();
@@ -1421,6 +1423,86 @@ token_file = "{token}"
         // The read was cached as the worker's heartbeat.
         assert!(s.hub_view.snapshot()["up"].ok_at.is_some());
         assert!(s.hub_view.snapshot()["gone"].error.contains("GET http://"));
+    }
+
+    /// A worker whose `/status` answers after `delay`, counting the reads.
+    async fn slow_worker(
+        delay: std::time::Duration,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/status",
+            get({
+                let reads = reads.clone();
+                move || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        Json(json!({"version": "9.9.9", "intake_paused": false, "running": []}))
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (format!("http://{addr}/status"), reads)
+    }
+
+    /// A worker slower than the page waits is not cut off: the page answers
+    /// with what it has ("checking"), the read goes on and lands, and no
+    /// second read of it is started meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hub_page_does_not_cut_off_a_slow_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, reads) = slow_worker(std::time::Duration::from_millis(1500)).await;
+        let extra =
+            format!("[hub]\nenabled = true\n[[worker]]\nname = \"slow\"\nstatus_url = \"{url}\"\n");
+        let s = shared(dir.path(), &extra);
+        let cfg = s.config.read().unwrap().clone();
+        let short = std::time::Duration::from_millis(200);
+        let snap = tokio::task::spawn_blocking({
+            let (s, cfg) = (s.clone(), cfg.clone());
+            move || {
+                crate::hub::dash::refresh_waiting(&s, &cfg, std::time::Duration::ZERO, short);
+                // Again while the first read runs: no second read.
+                crate::hub::dash::refresh_waiting(&s, &cfg, std::time::Duration::ZERO, short);
+                s.hub_view.snapshot()["slow"].clone()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(snap.reading_since.is_some());
+        assert_eq!(snap.misses, 0);
+        assert!(snap.ok_at.is_none());
+        let range = crate::hub::history::Range::from_query(None, jiff::Timestamp::now()).unwrap();
+        let v = crate::hub::dash::snapshot(&s, &cfg, &range);
+        let card = v["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "slow")
+            .unwrap()
+            .clone();
+        assert_eq!(card["word"], "Checking", "{card}");
+        // The read ends on its own and is recorded.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let done = loop {
+            let s = s.hub_view.snapshot()["slow"].clone();
+            if s.ok_at.is_some() || std::time::Instant::now() > deadline {
+                break s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(done.ok_at.is_some(), "{done:?}");
+        assert!(done.reading_since.is_none());
+        assert!(done.took.unwrap() >= std::time::Duration::from_millis(1400));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let v = crate::hub::dash::snapshot(&s, &cfg, &range);
+        let card = &v["workers"][0];
+        assert_eq!(card["word"], "Up", "{card}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3650,6 +3650,59 @@ fn held_slot_past_the_threshold_is_released_with_its_work_saved() {
     assert!(crate::poolslots::auto_release(&shared, hours_from_now(48)).is_empty());
 }
 
+/// `/status` `held_slots` reads the pool holders (a `git` call per parked
+/// tree) once and keeps the list for a short while, so a busy host answers
+/// `/status` fast. A holder whose task no longer rests drops out at once, and
+/// a release forgets the list.
+#[test]
+fn status_held_slots_come_from_a_short_lived_cache() {
+    let rows = |shared: &Shared| -> Vec<String> {
+        shared.status_json()["held_slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r["task"].as_str().unwrap(),
+                    r["status"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo, wt) = held_slot_fixture(dir.path(), "", "needs_attention");
+    assert!(!shared.held_slots.is_fresh(crate::poolslots::HELD_MAX_STALE));
+    assert_eq!(rows(&shared), vec!["gh-1 needs_attention"]);
+    assert!(shared.held_slots.is_fresh(crate::poolslots::HELD_FRESH));
+
+    // The task started again: the db changed, so the list is read again.
+    shared.db.set_status("gh-1", "queued").unwrap();
+    assert!(rows(&shared).is_empty());
+    shared.db.set_status("gh-1", "waiting").unwrap();
+    assert_eq!(rows(&shared), vec!["gh-1 waiting"]);
+
+    // Only the tree changed (no db change): the kept list is used until it
+    // is read again.
+    let st = crate::util::git_command()
+        .current_dir(&wt)
+        .args(["checkout", "-q", "--", "README.md"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(rows(&shared), vec!["gh-1 waiting"]);
+    shared.held_slots.clear();
+    assert!(rows(&shared).is_empty());
+
+    // `atr slots release` forgets the kept list.
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), "", "needs_attention");
+    assert_eq!(rows(&shared), vec!["gh-1 needs_attention"]);
+    crate::poolslots::release(&shared, "gh-1").unwrap();
+    assert!(!shared.held_slots.is_fresh(crate::poolslots::HELD_MAX_STALE));
+    assert!(rows(&shared).is_empty());
+}
+
 /// #364: an idle (`waiting`) holder is released the same way.
 #[test]
 fn an_idle_holder_is_released_after_the_threshold_too() {

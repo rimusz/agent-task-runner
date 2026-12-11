@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The hub dashboard no longer shows a healthy worker as `Down` when its `/status` is slow (#448). Worker: `/status` built the `held_slots` list with a `git` call in every parked worktree pool tree on every request; that list is now kept and read again only when the state db changes for it (a task comes to rest or starts, a slot is released; a cheap fingerprint query, about 0.3 ms) or in the background every 15 seconds, and once at start. On a copy of a worker's state db (about 550 MB, 7 held slots) the `/status` build went from about 1.1 to 1.4 s to about 14 ms. Hub: a page read no longer gives up after 4 s; the page waits up to 4 s and a slower read goes on (up to 10 s, as the hub's own poll) and lands on the next refresh, with one read per worker at a time. A failed read keeps the worker's last good `/status`; the card shows `Down` only after three failed reads in a row, or after a failed read when the last answer is older than three status polls. Until then it stays up with a `slow to answer` badge and says why (checks missed, a long last read, or a read still running); a worker whose first read is still running shows `Checking`. No wire change.
+
 ## v0.1.83 (2026-12-11)
 
 ### Upgrade note

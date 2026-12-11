@@ -76,6 +76,9 @@ pub struct Shared {
     /// Shared config: this worker's pull result, and what the hub last saw of
     /// each worker's applied version.
     pub shared_cfg: crate::shared_config::Runtime,
+    /// Worktree pool holders for `/status` `held_slots`, read off the request
+    /// path (`git` per parked tree).
+    pub held_slots: crate::poolslots::HeldCache,
 }
 
 /// One queued task waiting for a worktree pool slot.
@@ -246,6 +249,7 @@ impl Shared {
             role: std::sync::OnceLock::new(),
             hub_view: crate::hub::dash::Cache::default(),
             shared_cfg: crate::shared_config::Runtime::default(),
+            held_slots: crate::poolslots::HeldCache::default(),
         }))
     }
 
@@ -1237,7 +1241,7 @@ impl Shared {
             "driver": cfg.driver_name(),
             "class_lists": cfg.class_lists_value(),
             "held_slots": if cfg.cache.worktree_pool {
-                crate::poolslots::held_json(&cfg, &self.db, Timestamp::now())
+                crate::poolslots::held_json_cached(self, &cfg, Timestamp::now())
             } else {
                 json!([])
             },
@@ -1296,6 +1300,8 @@ async fn prepare_serve(
     let listener = TcpListener::bind(&cfg.listen).await?;
     let addr = listener.local_addr()?;
     shared.http_bound.store(true, Ordering::Relaxed);
+    // The first `/status` then finds held pool slots already read.
+    crate::poolslots::refresh_held_in_background(shared.clone());
     Ok((cfg, listener, addr))
 }
 
