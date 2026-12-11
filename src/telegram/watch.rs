@@ -528,6 +528,34 @@ fn can_ask(shared: &Shared, target: &Target) -> bool {
             .unwrap_or(false)
 }
 
+/// Watch was switched off (`/watch off` or the config) while incidents
+/// were held for quiet hours: each goes out now as atr's own alert, if the
+/// task is still in that state, and the hold is cleared. A held stuck task
+/// or ready pull request has no atr alert of its own and is dropped.
+fn release_held_to_atr(shared: &Shared, cfg: &Config) {
+    for t in shared.db.list_tasks().unwrap_or_default() {
+        let Some(json) = meta(shared, &held_key(&t.key)) else {
+            continue;
+        };
+        let _ = shared.db.meta_set(&held_key(&t.key), "");
+        let Ok(kind) = serde_json::from_str::<Kind>(&json) else {
+            continue;
+        };
+        let (event, body) = match kind {
+            Kind::Failed if t.status == "failed" => {
+                (crate::notify::Event::Failed, format!("failed {}", t.key))
+            }
+            Kind::NeedsAttention if t.status == "needs_attention" => (
+                crate::notify::Event::NeedsAttention,
+                format!("needs attention {}", t.key),
+            ),
+            _ => continue,
+        };
+        let card = super::alert::build_task_alert(shared, cfg, event, &body, &t);
+        crate::notify::emit_alert(cfg, event, &body, &card, t.shadow, Some(&t));
+    }
+}
+
 fn retry_pending_key(key: &str) -> String {
     format!("watch.retry_pending.{key}")
 }
@@ -780,7 +808,11 @@ fn sent_for_test(_target: &Target, _o: &Outgoing) {
 pub fn on_tick(shared: &Shared) {
     let cfg = shared.config.read().unwrap().clone();
     drain_pending_retries(shared, &cfg);
-    if !enabled(shared, &cfg) || quiet_now(&cfg) {
+    if !enabled(shared, &cfg) {
+        release_held_to_atr(shared, &cfg);
+        return;
+    }
+    if quiet_now(&cfg) {
         return;
     }
     // Held incidents, one per task, if the task is still in that state.
@@ -1531,6 +1563,34 @@ cli = "/bin/sh"
             "{}",
             sent[0].1
         );
+    }
+
+    #[test]
+    fn a_held_failure_goes_out_as_atrs_alert_when_watch_is_switched_off() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        let t = failed_task(&shared, "demo-off", "boom");
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            Outcome::Held
+        );
+        // The owner turns watch off before quiet hours end.
+        let _ = shared.db.meta_set(META_ON, "off");
+        let before = super::super::notify_batch::pending_notify_lines().len();
+        on_tick(&shared);
+        let lines = super::super::notify_batch::pending_notify_lines();
+        assert!(
+            lines[before.min(lines.len())..]
+                .iter()
+                .any(|l| l.contains("demo-off")),
+            "atr's own alert: {lines:?}"
+        );
+        assert!(
+            meta(&shared, &held_key("demo-off")).is_none(),
+            "hold cleared"
+        );
+        assert!(take_sent_for_test().is_empty(), "not a watch message");
     }
 
     #[test]
