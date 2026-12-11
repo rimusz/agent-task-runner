@@ -566,6 +566,8 @@ function machineWarnings(w) {
   if (w.version_behind) out.push({level: "warn", text: "atr behind the hub"});
   if (w.version_ahead) out.push({level: "warn", text: "atr newer than the hub"});
   if (w.push_heartbeat && w.push_heartbeat.stale && ANSWERS.includes(w.state)) out.push({level: "warn", text: "heartbeat late"});
+  // Still up on its last good read, but slow or a check or two missed.
+  if (w.slow) out.push({level: "warn", text: "slow to answer"});
   if (w.lists && w.lists.level === "warn") out.push({level: "warn", text: "lists differ from the hub"});
   if (bad(c.load_level)) out.push({level: c.load_level, text: "heavy load"});
   if (bad(c.mem_level)) out.push({level: c.mem_level, text: "low memory"});
@@ -633,6 +635,7 @@ function machineBody(w) {
   const ident = "<div>" +
     (subParts.length ? '<div class="sub">' + esc(subParts.join(" · ")) + "</div>" : "") +
     (w.state !== "up" && w.note ? '<div class="note">' + esc(w.note) + "</div>" : "") +
+    (w.slow ? '<div class="note">' + esc(w.slow) + "</div>" : "") +
     '<dl class="facts">' +
     "<dt>atr</dt><dd>" + esc(versionText(w)) + "</dd>" +
     "<dt>Heartbeat</dt><dd>" + heartbeatHtml(w) + "</dd>" +

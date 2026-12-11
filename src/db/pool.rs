@@ -346,6 +346,45 @@ impl Db {
         Ok(out)
     }
 
+    /// A cheap fingerprint of every db row [`Db::held_pool_slots`] reads:
+    /// the slot rows, and each task that is on a tree or may hold one (its
+    /// status, tree, latest run and whether that run is open, and a release
+    /// mark). Equal fingerprints mean the db side of the answer is the same;
+    /// only the trees themselves (`git`) can differ. No `git` here.
+    pub fn pool_hold_fingerprint(&self) -> Result<u64> {
+        use std::hash::{Hash, Hasher};
+        let conn = self.lock();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for r in load_pool_slots(&conn)? {
+            (r.path, r.task_key, r.slot, r.acquired).hash(&mut h);
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT t.key, t.status, IFNULL(t.worktree, ''), IFNULL(t.check_only, 0),
+                    (SELECT MAX(r.id) FROM runs r WHERE r.task_key = t.key),
+                    (SELECT COUNT(*) FROM runs r WHERE r.task_key = t.key AND r.ended IS NULL),
+                    {RELEASED}
+             FROM tasks t
+             WHERE t.status IN ('waiting', 'needs_attention', 'running', 'queued')
+                OR t.key IN (SELECT task_key FROM pool_slots)
+             ORDER BY t.key"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        })?;
+        for row in rows {
+            row?.hash(&mut h);
+        }
+        Ok(h.finish())
+    }
+
     /// Operator and automatic release (#212, #364): a parked task gives up
     /// the pool tree at `path`. Drops its slot rows and marks the tree
     /// released (`tasks.worktree` stays, as the directory its next turn

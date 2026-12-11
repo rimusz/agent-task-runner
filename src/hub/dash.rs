@@ -27,8 +27,13 @@ use std::time::Duration;
 const PAGE: &str = include_str!("../hub_dashboard.html");
 /// A worker read older than this is fetched again when the page asks.
 pub const REFRESH: Duration = Duration::from_secs(10);
-/// Per-worker timeout for a page-driven read (the hub loop keeps its own).
-const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a page waits for its worker reads before it answers with what
+/// is cached. A read still running then records its answer when it ends.
+pub const PAGE_WAIT: Duration = Duration::from_secs(4);
+/// Per-worker timeout for a page-driven read (the hub loop's is the same).
+/// A busy worker can take several seconds to answer `/status`; that is slow,
+/// not down.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Failed tasks and hub events older than this leave the main view.
 const RECENT_HOURS: i64 = 24;
 /// The Failed tab reaches back this many days: the page picks the window by
@@ -47,12 +52,20 @@ const UNTAKEN_NAMED: usize = 3;
 /// The last `/status` read of one worker.
 #[derive(Debug, Clone, Default)]
 pub struct Snap {
-    /// The worker's `/status`; `None` when the last read failed.
+    /// The worker's last good `/status`. A failed read keeps it: one slow or
+    /// missed read does not make a worker down; [`settle`] drops it once
+    /// the worker counts as not answering.
     pub status: Option<Value>,
     /// Last read that answered: the heartbeat.
     pub ok_at: Option<Timestamp>,
     pub tried_at: Option<Timestamp>,
     pub error: String,
+    /// Failed reads in a row since the last answer.
+    pub misses: u32,
+    /// When a read that has not ended yet started.
+    pub reading_since: Option<Timestamp>,
+    /// How long the last answered read took.
+    pub took: Option<Duration>,
     /// Last known `/host/slots` and `/host/heavy` from a successful `/status` read.
     pub last_slots: Option<Value>,
     pub last_heavy: Option<Value>,
@@ -69,11 +82,24 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Record a read. A failure keeps the last heartbeat time and slot sizes.
+    /// Record a read. A failure keeps the last good `/status`, heartbeat
+    /// time and slot sizes, and counts one more miss.
     pub fn note(&self, worker: &str, res: Result<&Value, &str>, at: Timestamp) {
+        self.record(worker, res, at, None);
+    }
+
+    /// [`Cache::note`] with how long the read took.
+    pub fn record(
+        &self,
+        worker: &str,
+        res: Result<&Value, &str>,
+        at: Timestamp,
+        took: Option<Duration>,
+    ) {
         let mut m = crate::util::lock_or_recover(&self.snaps);
         let s = m.entry(worker.to_string()).or_default();
         s.tried_at = Some(at);
+        s.reading_since = None;
         match res {
             Ok(v) => {
                 if let Some(slots) = v.pointer("/host/slots").filter(|x| x.is_object()) {
@@ -85,12 +111,28 @@ impl Cache {
                 s.status = Some(v.clone());
                 s.ok_at = Some(at);
                 s.error.clear();
+                s.misses = 0;
+                s.took = took;
             }
             Err(e) => {
-                s.status = None;
                 s.error = e.to_string();
+                s.misses = s.misses.saturating_add(1);
             }
         }
+    }
+
+    /// Mark a read of `worker` as started. False when one is already
+    /// running (started within [`FETCH_TIMEOUT`] and a little), so a page
+    /// does not stack reads of a slow worker.
+    pub fn begin(&self, worker: &str, at: Timestamp) -> bool {
+        let mut m = crate::util::lock_or_recover(&self.snaps);
+        let s = m.entry(worker.to_string()).or_default();
+        let limit = FETCH_TIMEOUT.as_secs() as i64 + 5;
+        if s.reading_since.is_some_and(|t| (at - t).as_secs() < limit) {
+            return false;
+        }
+        s.reading_since = Some(at);
+        true
     }
 
     pub fn snapshot(&self) -> HashMap<String, Snap> {
@@ -99,14 +141,26 @@ impl Cache {
 }
 
 /// Read every enabled worker whose last read is older than `max_age`, in
-/// parallel. Blocking. A second caller returns at once and uses the cache.
+/// parallel, and wait up to [`PAGE_WAIT`] for the answers. Blocking. A read
+/// still running then goes on in the background and records its answer when
+/// it ends, so a slow worker is never cut off at the page's wait. A second
+/// caller returns at once and uses the cache.
 pub fn refresh(shared: &Arc<Shared>, cfg: &Config, max_age: Duration) {
+    refresh_waiting(shared, cfg, max_age, PAGE_WAIT);
+}
+
+pub(crate) fn refresh_waiting(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    max_age: Duration,
+    wait: Duration,
+) {
     let Ok(_one) = shared.hub_view.refreshing.try_lock() else {
         return;
     };
     let now = Timestamp::now();
     let seen = shared.hub_view.snapshot();
-    let due: Vec<&WorkerEntry> = cfg
+    let due: Vec<WorkerEntry> = cfg
         .workers
         .iter()
         .filter(|w| w.enabled)
@@ -115,16 +169,57 @@ pub fn refresh(shared: &Arc<Shared>, cfg: &Config, max_age: Duration) {
                 .and_then(|s| s.tried_at)
                 .is_none_or(|t| (now - t).as_secs() >= max_age.as_secs() as i64)
         })
+        .filter(|w| shared.hub_view.begin(&w.name, now))
+        .cloned()
         .collect();
     // Usage history: its own 5 min cache per worker, so this is mostly a no-op.
     super::history::refresh(&shared.db, &shared.hub_view.history, cfg);
-    std::thread::scope(|scope| {
-        for w in due {
-            scope.spawn(move || {
-                let _ = super::io::fetch_worker(shared, w, FETCH_TIMEOUT);
-            });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let n = due.len();
+    for w in due {
+        let (shared, tx) = (shared.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let _ = super::io::fetch_worker(&shared, &w, FETCH_TIMEOUT);
+            let _ = tx.send(());
+        });
+    }
+    let deadline = std::time::Instant::now() + wait;
+    for _ in 0..n {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if rx.recv_timeout(left).is_err() {
+            break;
         }
-    });
+    }
+}
+
+/// Failed reads in a row after which a worker shows as down: the same count
+/// the hub allows a handed-over task ([`super::MISS_LIMIT`]).
+pub const DOWN_AFTER_MISSES: u32 = super::MISS_LIMIT as u32;
+
+/// A worker whose last answer is older than this, with no read running,
+/// shows as down even before [`DOWN_AFTER_MISSES`]: three of the slower of
+/// the hub's own status poll and the page's refresh.
+pub fn down_after(cfg: &Config) -> Duration {
+    cfg.hub.status_poll_interval.max(REFRESH) * 3
+}
+
+/// Drop the kept `/status` of each worker that counts as not answering:
+/// [`DOWN_AFTER_MISSES`] failed reads in a row, or a failed read and a last
+/// answer older than `down_after` with no read running. A worker that only
+/// missed a read or two, or is still answering a slow one, keeps its last
+/// good `/status` (the card says it is slow instead).
+pub fn settle(snaps: &mut HashMap<String, Snap>, now: Timestamp, down_after: Duration) {
+    for s in snaps.values_mut() {
+        if s.misses == 0 {
+            continue;
+        }
+        let old = s
+            .ok_at
+            .is_none_or(|t| (now - t).as_secs() >= down_after.as_secs() as i64);
+        if s.misses >= DOWN_AFTER_MISSES || (old && s.reading_since.is_none()) {
+            s.status = None;
+        }
+    }
 }
 
 pub async fn page() -> Response {
@@ -149,6 +244,7 @@ pub async fn page() -> Response {
 pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Response {
     // The local worker's meters (remote workers refresh theirs on `/status`).
     crate::plan_usage::refresh_in_background(shared.clone());
+    crate::poolslots::refresh_held_in_background(shared.clone());
     let built = tokio::task::spawn_blocking(move || {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         refresh(&shared, &cfg, REFRESH);
@@ -193,10 +289,11 @@ pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Respon
 /// The model for this process: cached worker reads plus the hub's own rows,
 /// with usage history over `range`.
 pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) -> Value {
-    let snaps = shared.hub_view.snapshot();
+    let now = Timestamp::now();
+    let mut snaps = shared.hub_view.snapshot();
+    settle(&mut snaps, now, down_after(cfg));
     let lanes = shared.db.hub_all_lanes().unwrap_or_default();
     let events = shared.db.hub_recent_events(50).unwrap_or_default();
-    let now = Timestamp::now();
     let samples = shared
         .db
         .hub_quota_samples_since(&crate::rfc3339::millis(now - TREND_SPAN))
@@ -1052,12 +1149,25 @@ fn worker_card(
         ("off", "Off", "muted", "turned off in the hub's list".into())
     } else if let Some(note) = off_hours().filter(|_| st.is_none()) {
         ("resting", "Off hours", "muted", note)
+    } else if st.is_none() && pull_at.is_none() && snap.reading_since.is_some() {
+        // The hub's first read of it is still running: not down yet.
+        (
+            "checking",
+            "Checking",
+            "muted",
+            "the hub's first read of it is still running".into(),
+        )
     } else if st.is_none() {
         let (note, prob) = if let Some(t) = pull_at {
             let a = when.ago(t);
+            let missed = if snap.misses > 1 {
+                format!(", {} checks in a row missed", snap.misses)
+            } else {
+                String::new()
+            };
             (
-                format!("not answering; last answered {a}"),
-                format!("{} is not answering (last answered {a})", w.name),
+                format!("not answering; last answered {a}{missed}"),
+                format!("{} is not answering (last answered {a}{missed})", w.name),
             )
         } else if let Some(t) = push_at {
             let a = when.ago(t);
@@ -1255,6 +1365,7 @@ fn worker_card(
         (None, None) => Value::Null,
     };
     let error = (st.is_none() && !snap.error.trim().is_empty()).then(|| clip(&snap.error, 160));
+    let slow = st.and_then(|_| slow_hint(snap, when));
     json!({
         "name": w.name,
         "state": state,
@@ -1275,6 +1386,7 @@ fn worker_card(
         "window": window_str,
         "drain": w.held(),
         "error": error,
+        "slow": slow,
         "compute": compute,
         "slots": slots,
         "lists": lists,
@@ -1305,6 +1417,36 @@ fn worker_card(
             ("Shared lists", lists_detail),
             ("Why the last check failed", snap.error.clone()),
         ]),
+    })
+}
+
+/// A worker that still counts as answering but was slow about it (the card
+/// stays up and says this instead of down): a read or two missed, a read
+/// running longer than the page waits, or a last answer that took that long.
+fn slow_hint(snap: &Snap, when: &When<'_>) -> Option<String> {
+    let wait = PAGE_WAIT.as_secs() as i64;
+    if snap.misses > 0 {
+        let last = snap
+            .ok_at
+            .map(|t| format!("; last answered {}", when.ago(t)))
+            .unwrap_or_default();
+        return Some(format!(
+            "slow to answer: {} of {} checks missed{last}",
+            snap.misses.min(DOWN_AFTER_MISSES),
+            DOWN_AFTER_MISSES
+        ));
+    }
+    if let Some(t) = snap.reading_since.filter(|t| when.secs_since(*t) >= wait) {
+        return Some(format!(
+            "slow to answer: a read has been running for {}",
+            span_text(when.secs_since(t))
+        ));
+    }
+    snap.took.filter(|d| d.as_secs() as i64 >= wait).map(|d| {
+        format!(
+            "slow to answer: the last read took {:.1} s",
+            d.as_secs_f64()
+        )
     })
 }
 

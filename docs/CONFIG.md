@@ -256,7 +256,10 @@ Each release logs `auto-released held worktree slot` with the task, the slot,
 the reason (`needs_attention for 1d 2h (held_slot_release_after 1d)`) and the
 leftover ref. `atr status` lists every held slot with its age and when it is
 released (`held slot claude-0 (app): app-repo-359 needs_attention; held 26h
-3m; auto-release due now`; `/status` `held_slots`). A slot whose work is all
+3m; auto-release due now`; `/status` `held_slots`). `/status` keeps that list
+and reads the pool trees again (a `git` call per parked tree) only when a task
+comes to rest, starts or is released, or in the background every 15 seconds,
+so a busy host still answers `/status` quickly. A slot whose work is all
 delivered is never held, so it needs no timeout. Set it with
 `atr config set worktree.held_slot_release_after 12h` (or `off`).
 
