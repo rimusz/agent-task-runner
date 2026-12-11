@@ -264,6 +264,20 @@ pub fn emit_alert(
     if left_to_hub(cfg, event, body, task) {
         return;
     }
+    emit_alert_here(cfg, event, body, card, shadow, task);
+}
+
+/// [`emit_alert`] without the hub check: what a worker sends itself. Also
+/// the way a needs_attention held for the hub goes out when the hub does not
+/// take it (#424).
+pub fn emit_alert_here(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    card: &crate::telegram::AlertCard,
+    shadow: bool,
+    task: Option<&Task>,
+) {
     if !shadow
         && allows_event(&cfg.telegram, event)
         && alerts_allow(cfg.telegram.alerts, event, card.is_terminal_failure)

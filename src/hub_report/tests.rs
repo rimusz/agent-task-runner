@@ -1181,6 +1181,14 @@ github = "example/other-repo"
     worker.db.set_task_result("app-4", body, "", None).unwrap();
     worker.db.set_status("app-4", "needs_attention").unwrap();
     crate::notify::record_class(&worker.db, "app-4", body);
+    // What `notify_run` does for a task `left_to_hub` keeps quiet.
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body);
+    hold_for_hub(
+        &worker.db,
+        "app-3",
+        Event::NeedsAttention,
+        "needs_attention app-3 (review)",
+    );
     let t1 = worker.db.get_task("app-1").unwrap().unwrap();
     let t2 = worker.db.get_task("app-2").unwrap().unwrap();
     let t4 = worker.db.get_task("app-4").unwrap().unwrap();
@@ -1216,7 +1224,14 @@ github = "example/other-repo"
     ));
 
     let r = rep.step(&worker, &cfg, &tgt).expect("fail events are due");
-    let ev = |k: &str| r.events.iter().find(|e| e.task == k).unwrap().clone();
+    // The held events ride after the status events, with owner and note.
+    let owned = |k: &str| {
+        r.events
+            .iter()
+            .find(|e| e.task == k && !e.owner.is_empty())
+            .cloned()
+    };
+    let ev = |k: &str| owned(k).unwrap();
     let e1 = ev("app-1");
     assert_eq!((e1.kind.as_str(), e1.owner.as_str()), ("fail", "app-bot"));
     // Where the work is first, the model's words last; the hub names the
@@ -1232,8 +1247,7 @@ github = "example/other-repo"
         "{}",
         e1.note
     );
-    let e2 = ev("app-2");
-    assert!(e2.owner.is_empty() && e2.note.is_empty(), "{e2:?}");
+    assert!(owned("app-2").is_none(), "{:?}", r.events);
     let e3 = ev("app-3");
     assert_eq!(e3.owner, "app-bot");
     assert!(
@@ -1242,8 +1256,9 @@ github = "example/other-repo"
         e3.note
     );
     assert!(e3.note.ends_with("· Summary of the change."), "{}", e3.note);
-    let e4 = ev("app-4");
-    assert!(e4.owner.is_empty() && e4.note.is_empty(), "{e4:?}");
+    assert!(owned("app-4").is_none(), "{:?}", r.events);
+    let e2 = r.events.iter().find(|e| e.task == "app-2").unwrap().clone();
+    let e4 = r.events.iter().find(|e| e.task == "app-4").unwrap().clone();
 
     // The hub: a fake tincan records what it was asked to send.
     let hd = d.path().join("hub");
@@ -1293,7 +1308,21 @@ github = "example/other-repo"
         ..Report::default()
     };
     // Stored before the answer; nothing is sent until the hub loop flushes.
-    assert_eq!(receive(&hub, report.clone()).code, 200);
+    // The answer names what was stored and what the hub will not send.
+    let reply = receive(&hub, report.clone());
+    assert_eq!(reply.code, 200);
+    assert_eq!(
+        reply.body["sent_back_stored"],
+        json!([format!("app-1|{}", e1.at)]),
+        "{}",
+        reply.body
+    );
+    assert_eq!(
+        reply.body["sent_back_refused"],
+        json!(["misc-9|2026-12-10T10:00:00Z"]),
+        "{}",
+        reply.body
+    );
     assert_eq!(outbox().len(), 1, "{:?}", outbox());
     assert_eq!(asks(), 0);
     flush();
@@ -1355,6 +1384,41 @@ github = "example/other-repo"
         "{}",
         sent()
     );
+
+    // The worker: what the hub stored leaves its state db; nothing is lost
+    // before that (it rides on every report, a restart too).
+    let held = || worker.db.meta_with_prefix(HELD).unwrap();
+    assert_eq!(held().len(), 2, "{:?}", held());
+    let mut again = Reporter::default();
+    let boot = again.step(&worker, &cfg, &tgt).expect("boot report");
+    assert_eq!(
+        boot.events.iter().filter(|e| !e.owner.is_empty()).count(),
+        2,
+        "a restart sends the held ones again: {:?}",
+        boot.events
+    );
+    let answer = receive(&hub, boot.clone());
+    assert_eq!(answer.code, 200);
+    again.settle(&worker, boot.events.len(), &Ok(answer.body));
+    assert!(held().is_empty(), "{:?}", held());
+    flush();
+    assert_eq!(asks(), 3, "already sent, not sent again: {}", sent());
+
+    // Not taken by the hub in time: sent from the worker, and no longer held.
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body);
+    let mut h: Held = serde_json::from_str(&held()[0].1).unwrap();
+    h.at = "2026-01-01T00:00:00Z".into();
+    worker
+        .db
+        .meta_set(&format!("{HELD}app-1"), &serde_json::to_string(&h).unwrap())
+        .unwrap();
+    assert!(held_events(&worker, &cfg).is_empty());
+    assert!(held().is_empty(), "{:?}", held());
+    // A retried task is not held any more either.
+    hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body);
+    worker.db.set_status("app-1", "queued").unwrap();
+    assert!(held_events(&worker, &cfg).is_empty());
+    assert!(held().is_empty(), "{:?}", held());
 }
 
 /// #418: one worker at a time holds the upgrade slot; it is given back when

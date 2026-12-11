@@ -518,9 +518,12 @@ impl Config {
                 return Some(r.clone());
             }
         }
+        // The longest name wins (`app-web-3` is `app-web`, not `app`), the
+        // same rule as `repo_owner_for`.
         if let Some(r) = repos
             .iter()
-            .find(|r| task.key == r.name || task.key.starts_with(&format!("{}-", r.name)))
+            .filter(|r| task.key == r.name || task.key.starts_with(&format!("{}-", r.name)))
+            .max_by_key(|r| r.name.len())
         {
             return Some(r.clone());
         }
