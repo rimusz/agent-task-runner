@@ -134,12 +134,13 @@ impl Cache {
         true
     }
 
-    /// The read [`Cache::begin`] started has ended (after its
+    /// The read [`Cache::begin`] started at `at` has ended (after its
     /// [`Cache::record`]). Only that read clears the mark: a hub poll that
-    /// ends meanwhile does not.
-    pub fn end(&self, worker: &str) {
+    /// ends meanwhile does not, nor does an old read that outlived the
+    /// [`Cache::begin`] window after a newer read took the mark.
+    pub fn end(&self, worker: &str, at: Timestamp) {
         let mut m = crate::util::lock_or_recover(&self.snaps);
-        if let Some(s) = m.get_mut(worker) {
+        if let Some(s) = m.get_mut(worker).filter(|s| s.reading_since == Some(at)) {
             s.reading_since = None;
         }
     }
@@ -188,8 +189,15 @@ pub(crate) fn refresh_waiting(
     for w in due {
         let (shared, tx) = (shared.clone(), tx.clone());
         std::thread::spawn(move || {
+            // Ends the read even if `fetch_worker` panics.
+            struct End<'a>(&'a Shared, &'a str, Timestamp);
+            impl Drop for End<'_> {
+                fn drop(&mut self) {
+                    self.0.hub_view.end(self.1, self.2);
+                }
+            }
+            let _end = End(&shared, &w.name, now);
             let _ = super::io::fetch_worker(&shared, &w, FETCH_TIMEOUT);
-            shared.hub_view.end(&w.name);
             let _ = tx.send(());
         });
     }
@@ -877,7 +885,7 @@ pub fn build(i: &Input<'_>) -> Value {
     // (worker, task key) of every task a reachable worker reports.
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut cards = Vec::new();
-    let (mut up, mut expected) = (0usize, 0usize);
+    let (mut up, mut down, mut expected) = (0usize, 0usize, 0usize);
     // The hub's own version of the shared lists, when it publishes them.
     let lists_version = i
         .cfg
@@ -907,8 +915,12 @@ pub fn build(i: &Input<'_>) -> Value {
         );
         match card.get("state").and_then(Value::as_str) {
             Some("off") | Some("resting") => {}
-            // Not known to be up until its first read answers.
-            Some("down") | Some("checking") => expected += 1,
+            Some("down") => {
+                expected += 1;
+                down += 1;
+            }
+            // Not known to be up until its first read answers, nor down.
+            Some("checking") => expected += 1,
             _ => {
                 expected += 1;
                 up += 1;
@@ -977,7 +989,8 @@ pub fn build(i: &Input<'_>) -> Value {
         }
     }
     let sent_back = sent_back_line(&groups.sent_back);
-    let all_down = expected > 0 && up == 0;
+    // Every expected machine is down; one still on its first read is not.
+    let all_down = expected > 0 && down == expected;
     let none = i.cfg.workers.iter().filter(|w| w.enabled).count() == 0;
     if none {
         problems.insert(

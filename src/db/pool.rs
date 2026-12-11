@@ -347,9 +347,9 @@ impl Db {
     }
 
     /// A cheap fingerprint of every db row [`Db::held_pool_slots`] reads:
-    /// the slot rows, and each task that is on a tree or may hold one (its
-    /// status, tree, latest run and whether that run is open, and a release
-    /// mark). Equal fingerprints mean the db side of the answer is the same;
+    /// the slot rows (in path order), and each task that is on a tree or may
+    /// hold one (its status, tree, latest run, that run's outcome, whether a
+    /// run is open, and a release mark). Equal fingerprints mean the db side of the answer is the same;
     /// only the trees themselves (`git`) can differ. No `git` here.
     pub fn pool_hold_fingerprint(&self) -> Result<u64> {
         use std::hash::{Hash, Hasher};
