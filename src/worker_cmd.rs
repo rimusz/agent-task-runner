@@ -594,6 +594,30 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
     out
 }
 
+/// After an undrain (`atr worker undrain`, `/worker undrain`, `/undrain`):
+/// drop what a `/drain <worker> --cancel` left on the hub, the move mark on
+/// that worker's lanes and the cancels not yet sent to it, so the worker
+/// takes its lanes back. A run it already stopped stays stopped. Returns
+/// lines for the reply; empty when there was nothing to drop.
+pub fn undrain_cleanup(cfg: &Config, db: &crate::db::Db, name: &str) -> String {
+    let Ok(w) = crate::hub_config::find_worker(&cfg.workers, name) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    match db.hub_clear_reassign_worker(&w.name) {
+        Ok(0) => {}
+        Ok(n) => out.push_str(&format!("{n} lane(s) no longer waiting to move\n")),
+        Err(e) => out.push_str(&format!("clear reassign: {e:#}\n")),
+    }
+    let dropped = crate::hub_report::clear_worker_cancels(db, &w.name);
+    if dropped > 0 {
+        out.push_str(&format!(
+            "{dropped} queued cancel(s) dropped; a run the worker already stopped stays stopped\n"
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +637,43 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("drain"), "{text}");
         assert!(set_drain(&p, "nope", true).is_err());
+    }
+
+    /// `atr worker undrain` on the hub drops what `/drain --cancel` left:
+    /// the move mark and the unsent cancels. A `/hub reassign` mark stays.
+    #[test]
+    fn undrain_cleanup_drops_the_cancel_mark_and_queued_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            "{BASE}\n[[worker]]\nname = \"m1\"\naliases = [\"macbook\"]\nstatus_url = \"https://m1.example.ts.net/status\"\n"
+        ))
+        .unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let lane = |issue: i64| crate::db::HubLane {
+            repo: "acme/app".into(),
+            issue,
+            intake: "atr:code".into(),
+            kind: "coding".into(),
+            worker: "m1".into(),
+            label: "atr:m1".into(),
+            state: "assigned".into(),
+            ..crate::db::HubLane::default()
+        };
+        for i in [1, 2] {
+            db.hub_replace_issue("acme/app", i, &[lane(i)]).unwrap();
+        }
+        assert_eq!(db.hub_mark_reassign_worker("m1").unwrap(), 2);
+        db.hub_request_reassign("acme/app", 2).unwrap();
+        crate::hub_report::queue_worker_cancels(&db, "m1", &["atr-1".into()]);
+        let out = undrain_cleanup(&cfg, &db, "macbook");
+        assert!(out.contains("1 lane(s) no longer waiting"), "{out}");
+        assert!(out.contains("1 queued cancel(s) dropped"), "{out}");
+        let detail = |i: i64| db.hub_lanes_for("acme/app", i).unwrap().remove(0).detail;
+        assert_eq!(detail(1), "");
+        assert_eq!(detail(2), crate::db::HUB_REASSIGN_MARK);
+        assert!(crate::hub_report::pending_worker_cancels(&db, "m1").is_empty());
+        assert_eq!(undrain_cleanup(&cfg, &db, "m1"), "", "nothing left");
+        assert_eq!(undrain_cleanup(&cfg, &db, "nope"), "");
     }
 
     #[test]

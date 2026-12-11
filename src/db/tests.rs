@@ -2847,7 +2847,7 @@ fn a_write_from_a_read_with_a_cleared_mark_is_skipped() {
     // A pending write keeps the mark it read: not written back.
     let mut pending = stale.clone();
     pending.misses = 1;
-    db.hub_update_lane(&pending).unwrap();
+    assert!(!db.hub_update_lane_checked(&pending).unwrap());
     assert_eq!((read().detail.as_str(), read().misses), ("", 0));
     // A move from that read does not go through either.
     let mut moved = stale;

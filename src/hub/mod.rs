@@ -2225,6 +2225,30 @@ impl Hub<'_> {
         Ok(())
     }
 
+    /// Store a lane moved to `lane.worker` after its labels were edited. A
+    /// write the db skips (an owner's mark changed since the read) puts the
+    /// labels back, and the caller records no move.
+    fn commit_move(&self, lane: &HubLane, prev_label: &str) -> Result<bool> {
+        if self.db.hub_update_lane_checked(lane)? {
+            return Ok(true);
+        }
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            lane = %lane_name(lane),
+            "hub: move not stored (its reassign mark changed meanwhile); labels put back"
+        );
+        if let Err(e) = self.edit_labels_if_any(
+            &lane.repo,
+            lane.issue,
+            &[prev_label.to_string()],
+            std::slice::from_ref(&lane.label),
+        ) {
+            tracing::warn!(repo = %lane.repo, issue = lane.issue, "hub: labels not put back: {e:#}");
+        }
+        Ok(false)
+    }
+
     /// The owner reassign mark the stored row of this lane carries now.
     fn stored_mark(&self, lane: &HubLane) -> Result<Option<&'static str>> {
         Ok(self
@@ -2375,7 +2399,9 @@ impl Hub<'_> {
                             if !route_reason.is_empty() {
                                 lane.route_reason = route_reason;
                             }
-                            self.db.hub_update_lane(&lane)?;
+                            if !self.commit_move(&lane, &prev_label)? {
+                                return Ok(());
+                            }
                             self.update_sig_after_move(
                                 &lane.repo,
                                 lane.issue,
@@ -2419,6 +2445,17 @@ impl Hub<'_> {
                     }
                 }
             }
+            lane.state = "failed".into();
+            lane.detail = if lane.tries > 0 {
+                format!("released after move: {why}")
+            } else {
+                format!("released: {why}")
+            };
+            // The row first: a write skipped because an owner's mark changed
+            // meanwhile leaves the label where it is.
+            if !self.db.hub_update_lane_checked(&lane)? {
+                return Ok(());
+            }
             if !observed && !prev_label.is_empty() {
                 if let Err(e) = self.edit_labels_if_any(
                     &lane.repo,
@@ -2434,13 +2471,6 @@ impl Hub<'_> {
                 }
                 let _ = self.update_sig_after_move(&lane.repo, lane.issue, &prev_label, "");
             }
-            lane.state = "failed".into();
-            lane.detail = if lane.tries > 0 {
-                format!("released after move: {why}")
-            } else {
-                format!("released: {why}")
-            };
-            self.db.hub_update_lane(&lane)?;
             let _ = self.db.hub_record_event(
                 &lane.repo,
                 lane.issue,
@@ -2495,7 +2525,9 @@ impl Hub<'_> {
                             if !route_reason.is_empty() {
                                 lane.route_reason = route_reason;
                             }
-                            self.db.hub_update_lane(&lane)?;
+                            if !self.commit_move(&lane, &prev_label)? {
+                                return Ok(());
+                            }
                             self.update_sig_after_move(
                                 &lane.repo,
                                 lane.issue,

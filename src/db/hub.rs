@@ -313,19 +313,14 @@ impl Db {
         )?)
     }
 
-    /// Drop the reassign mark from this worker's still-assigned lanes (an
-    /// undrain). Returns the rows changed.
+    /// Drop the `/drain --cancel` mark from this worker's still-assigned
+    /// lanes (an undrain). A `/hub reassign` mark stays. Returns the rows changed.
     pub fn hub_clear_reassign_worker(&self, worker: &str) -> Result<usize> {
         let conn = self.lock();
         Ok(conn.execute(
             "UPDATE hub_lanes SET detail = '', updated = ?3
-             WHERE worker = ?1 AND state = 'assigned' AND detail IN (?2, ?4)",
-            params![
-                worker,
-                HUB_REASSIGN_MARK,
-                now_rfc3339(),
-                HUB_DRAIN_CANCEL_MARK
-            ],
+             WHERE worker = ?1 AND state = 'assigned' AND detail = ?2",
+            params![worker, HUB_DRAIN_CANCEL_MARK, now_rfc3339()],
         )?)
     }
 
@@ -365,12 +360,20 @@ impl Db {
     /// was cleared after the read (`/undrain`) is not written back, and a
     /// write from that read is skipped altogether.
     pub fn hub_update_lane(&self, l: &HubLane) -> Result<()> {
+        self.hub_update_lane_checked(l).map(|_| ())
+    }
+
+    /// [`Self::hub_update_lane`], saying whether the row was written (false:
+    /// skipped for a changed reassign mark, or the row is gone).
+    pub fn hub_update_lane_checked(&self, l: &HubLane) -> Result<bool> {
         let conn = self.lock();
         let n = conn.execute(
             "UPDATE hub_lanes SET worker = ?4, label = ?5, state = ?6, tries = ?7, misses = ?8,
                  task_key = ?9, detail = ?10, updated = ?11, created = ?12,
                  head_sha = ?13, labels_sig = ?14, route_reason = ?15
              WHERE repo = ?1 AND issue = ?2 AND lane = ?3
+               -- A move to another worker may replace a mark it did not see:
+               -- the lane leaves that worker, which is what the mark asked.
                AND (detail NOT IN (?17, ?18) OR ?10 IN (?17, ?18) OR ?16 IN (?17, ?18)
                     OR worker != ?4)
                AND NOT (?16 IN (?17, ?18) AND detail NOT IN (?17, ?18))",
@@ -403,7 +406,7 @@ impl Db {
                 "hub: lane write skipped: its reassign mark changed after it was read, or the row is gone"
             );
         }
-        Ok(())
+        Ok(n > 0)
     }
 
     /// Update `labels_sig` on all lane rows for `(repo, issue)`.

@@ -246,6 +246,10 @@ pub(super) fn drain_word<'a>(
 
 fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
     let msg = match crate::worker_cmd::set_drain(&shared.config_path, name, drain) {
+        Ok(m) if cancel => m.replace(
+            "in-flight lanes finish",
+            "in-flight lanes are cancelled and moved",
+        ),
         Ok(m) => m,
         Err(e) => return format!("failed: {e:#}"),
     };
@@ -289,17 +293,10 @@ fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String
     if !drain {
         // Back in service: lanes a `--cancel` left waiting for a free worker
         // stay here and follow the usual retry.
-        match shared.db.hub_clear_reassign_worker(&wname) {
-            Ok(0) => {}
-            Ok(n) => out.push_str(&format!("{n} lane(s) no longer waiting to move\n")),
-            Err(e) => out.push_str(&format!("clear reassign: {e:#}\n")),
-        }
-        let dropped = crate::hub_report::clear_worker_cancels(&shared.db, &wname);
-        if dropped > 0 {
-            out.push_str(&format!(
-                "{dropped} queued cancel(s) dropped; a run the worker already stopped stays stopped\n"
-            ));
-        }
+        let cfg = shared.config.read().unwrap().clone();
+        out.push_str(&crate::worker_cmd::undrain_cleanup(
+            &cfg, &shared.db, &wname,
+        ));
         return out;
     }
     if !cancel {
@@ -363,7 +360,9 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
         }),
         HubAction::Drain(n) => apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, true)),
         HubAction::Undrain(n) => {
-            apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false))
+            let msg = apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false));
+            let cfg = shared.config.read().unwrap().clone();
+            msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n)
         }
         HubAction::Remove(n) => apply_edit(shared, || crate::worker_cmd::remove(path, &n)),
         HubAction::Reassign { repo, issue } => match shared.db.hub_request_reassign(&repo, issue) {

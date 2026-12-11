@@ -5116,3 +5116,44 @@ fn an_undrain_after_the_read_stops_no_run() {
         );
     }
 }
+
+/// A move whose row write the db skips (the `--cancel` mark was cleared by
+/// an undrain after the read) puts the labels back and is not a move.
+#[test]
+fn a_move_whose_write_is_skipped_puts_the_labels_back() {
+    let r = rig("");
+    two_lane_issue(&r, 52);
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let mut lane =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 52 && l.lane == "android")
+            .unwrap();
+    let prev = lane.label.clone();
+    // The undrain lands while the hub edits the labels.
+    let to = "atr:mhost:android".to_string();
+    r.hub()
+        .edit_labels_if_any(
+            REPO,
+            52,
+            std::slice::from_ref(&to),
+            std::slice::from_ref(&prev),
+        )
+        .unwrap();
+    assert_eq!(r.db.hub_clear_reassign_worker("m1").unwrap(), 1);
+    lane.worker = "mhost".into();
+    lane.label = to.clone();
+    assert!(!r.hub().commit_move(&lane, &prev).unwrap());
+    let labels = r.gh.labels(52);
+    assert!(
+        labels.contains(&prev) && !labels.contains(&to),
+        "{labels:?}"
+    );
+    let a = r
+        .lanes(52)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.detail.as_str()), ("m1", ""));
+}

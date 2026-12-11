@@ -4697,6 +4697,28 @@ local = true
     // The queued cancel for m1 is dropped, so m1 is not told to stop it.
     assert!(o.text.contains("1 queued cancel(s) dropped"), "{}", o.text);
     assert!(crate::hub_report::pending_worker_cancels(&shared.db, "m1").is_empty());
+
+    // The confirmed `/worker undrain` does the same cleanup.
+    let o = handle_update(&shared, &tg_msg("/drain m1 --cancel"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("in-flight lanes are cancelled and moved"),
+        "{}",
+        o.text
+    );
+    assert!(marked(12).0);
+    assert_eq!(
+        crate::hub_report::pending_worker_cancels(&shared.db, "m1"),
+        vec!["atr-12"]
+    );
+    let o = handle_update(&shared, &tg_msg("/worker undrain m1"))
+        .unwrap()
+        .remove(0);
+    let o = tap(&shared, &confirm_id(&o));
+    assert!(o.text.contains("no longer waiting to move"), "{}", o.text);
+    assert!(!marked(12).0 && !marked(13).0);
+    assert!(crate::hub_report::pending_worker_cancels(&shared.db, "m1").is_empty());
 }
 
 /// #418: `/hosts` names this host's atr release (a hub adds the same summary
