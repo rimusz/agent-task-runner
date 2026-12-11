@@ -1377,11 +1377,9 @@ token_file = "{token}"
                        "issue_url": "https://github.com/acme/acme/issues/7"}],
         }))
         .await;
-        // A port nothing listens on: bind, read the address, drop.
-        let gone = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/status", l.local_addr().unwrap())
-        };
+        // Port 1: nothing listens and no test can bind it (a freed
+        // ephemeral port could be taken by another test meanwhile).
+        let gone = "http://127.0.0.1:1/status";
         let extra = format!(
             "[hub]\nenabled = true\n[[worker]]\nname = \"up\"\nstatus_url = \"{up}\"\n[[worker]]\nname = \"gone\"\nstatus_url = \"{gone}\"\n"
         );
@@ -1557,10 +1555,10 @@ token_file = "{token}"
     #[tokio::test(flavor = "multi_thread")]
     async fn hub_json_falls_back_to_hub_heartbeats_for_unreachable_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let gone = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/status", l.local_addr().unwrap())
-        };
+        // Port 1: nothing listens and no test can bind it, so the read is
+        // refused at once. A freed ephemeral port could be taken by another
+        // test meanwhile and hold the read open ("Checking", not "Down").
+        let gone = "http://127.0.0.1:1/status";
         let extra = format!(
             "[hub]\nenabled = true\n[[worker]]\nname = \"rhost\"\nstatus_url = \"{gone}\"\nwindow = \"05:00-17:00\"\ndrain = true\n"
         );
